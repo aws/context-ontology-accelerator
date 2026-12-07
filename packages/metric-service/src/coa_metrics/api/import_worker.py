@@ -5,15 +5,22 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from collections.abc import Mapping
-from typing import Any
+from contextlib import closing
+from typing import TYPE_CHECKING, Any
 
 import boto3
 import structlog
+from coa_common.constants import NamespaceStatus
+from coa_common.governed_model.refusals import ModelError
 from coa_common.logging import setup_logging
 
+from coa_metrics import metric_grant
+from coa_metrics.api import main_writer
+from coa_metrics.api.contract import IMPORT_CONTENT_MAX_LENGTH
 from coa_metrics.api.import_job_store import (
     UNVERIFIABLE_IMPORT_PROGRESS_ERROR,
     MetricDisposition,
@@ -21,6 +28,7 @@ from coa_metrics.api.import_job_store import (
     OffsetPlan,
     OffsetPlanReference,
     UnverifiableImportProgressError,
+    chunk_warnings_budget,
     claim_job_offset,
     complete_job,
     fail_claimed_job,
@@ -34,10 +42,16 @@ from coa_metrics.api.import_job_store import (
     store_job_offset_plan,
 )
 from coa_metrics.api.import_osi import (
+    UnreadableUploadError,
     _get_lookup,
     _osi_metric_to_definition,
     _overwrite_warning,
+    fragment_warnings,
+    governed_conflict,
+    ignored_expression_names,
+    ignored_expression_warning,
     label_cleared_detail,
+    read_import_text,
 )
 from coa_metrics.api.import_plan_payload import (
     OffsetPlanPayload,
@@ -53,14 +67,24 @@ from coa_metrics.api.import_queue_message import (
     message_attributes,
     parse_import_queue_record,
 )
+from coa_metrics.api.import_s3_key import is_immutable_version
 from coa_metrics.dataset_resolver import resolve_datasets
-from coa_metrics.neptune_client import InvalidMetricDefinitionError, MetricDefinition, MetricNeptuneClient
+from coa_metrics.namespace_status import namespace_status
+from coa_metrics.neptune_client import (
+    InvalidMetricDefinitionError,
+    MetricDefinition,
+    MetricNameTakenError,
+    MetricNeptuneClient,
+)
 from coa_metrics.osi_parser import OsiDocument, OsiMetric, parse_osi_yaml
 from coa_metrics.source_status import (
     SourceValidationUnavailableError,
     check_source_approved,
     check_source_table_exists,
 )
+
+if TYPE_CHECKING:
+    from coa_metrics.api.metric_writer import MetricWriter
 
 setup_logging(os.environ.get("LOG_LEVEL", "INFO"))
 logger = structlog.get_logger(__name__)
@@ -70,6 +94,7 @@ _BUCKET = os.environ.get("OSI_BUCKET_NAME", "")
 _OFFSET_LEASE_SECONDS = int(os.environ.get("IMPORT_OFFSET_LEASE_SECONDS", "960"))
 # Job error recorded when source approval / table catalog checks are unavailable.
 SOURCE_VALIDATION_UNAVAILABLE_ERROR = "Data source validation is unavailable — retry the import later"
+NAMESPACE_NOT_ACTIVE_ERROR = "The namespace is no longer active, so the import stopped before its next chunk"
 
 _neptune: MetricNeptuneClient | None = None
 _s3 = None
@@ -246,15 +271,25 @@ def _build_offset_plan(
     chunk: list[OsiMetric],
     document: OsiDocument,
     neptune: MetricNeptuneClient,
+    grant: metric_grant.MetricGrant,
 ) -> OffsetPlanPayload:
-    """Choose logical outcomes and exact write payloads before any mutation."""
+    """Choose logical outcomes and exact write payloads before any mutation.
+
+    An ungranted target becomes a generic ERROR entry before any existence or conflict lookup.
+    """
     entries: list[PlannedMetric] = []
     planned: dict[str, MetricDefinition] = {}
     approval_results: dict[str, str | None] = {}
     table_results: dict[tuple[str, str], str | None] = {}
 
+    writer: MetricWriter | None = None  # read once per chunk, with the first metric that needs it
     for relative_index, osi_metric in enumerate(chunk):
         source_index = offset + relative_index
+        try:
+            grant.require_write(osi_metric.name)
+        except metric_grant.GrantRefusedError:
+            entries.append(_durable_error(source_index, osi_metric, ValueError("Access denied")))
+            continue
         try:
             metric_definition = _osi_metric_to_definition(osi_metric, document, "import-worker")
             _validate_source_reference(namespace_id, metric_definition, approval_results, table_results)
@@ -279,7 +314,21 @@ def _build_offset_plan(
                 metric_definition.name, planned[metric_definition.name], metric_definition
             )
         else:
-            existing = neptune.get_metric(namespace_id, metric_definition.name)
+            writer = _writer(namespace_id) if writer is None else writer
+            held = writer.governed(metric_definition.name) is not None
+            existing = (
+                writer.definition(metric_definition.name)
+                if held
+                else neptune.get_metric(namespace_id, metric_definition.name)
+            )
+            if (existing is not None or held) and not grant.permits(metric_definition.name):
+                conflict = ValueError(metric_grant.overwrite_conflict(metric_definition.name, namespace_id))
+                entries.append(_durable_error(source_index, osi_metric, conflict))
+                continue
+            if held and existing is None:
+                conflict = ValueError(governed_conflict(metric_definition.name, namespace_id))
+                entries.append(_durable_error(source_index, osi_metric, conflict))
+                continue
             if existing is None:
                 disposition = MetricDisposition.CREATE
                 warning = None
@@ -322,6 +371,7 @@ def _rebuild_legacy_plan(
     chunk: list[OsiMetric],
     document: OsiDocument,
     neptune: MetricNeptuneClient,
+    grant: metric_grant.MetricGrant,
 ) -> OffsetPlanPayload:
     """Compatibility path for disposition-only checkpoints created before schema v2."""
     entries: list[PlannedMetric] = []
@@ -329,6 +379,18 @@ def _rebuild_legacy_plan(
     table_results: dict[tuple[str, str], str | None] = {}
     for relative_index, (entry, osi_metric) in enumerate(zip(plan.entries, chunk, strict=True)):
         source_index = plan.offset + relative_index
+        try:
+            grant.require_write(entry.name)
+        except metric_grant.GrantRefusedError:
+            entries.append(
+                PlannedMetric(
+                    source_index=source_index,
+                    name=entry.name,
+                    disposition=MetricDisposition.ERROR,
+                    error=f"{entry.name}: Access denied",
+                )
+            )
+            continue
         if entry.disposition == MetricDisposition.ERROR:
             entries.append(
                 PlannedMetric(
@@ -383,7 +445,7 @@ def _store_plan_payload(
         ContentType="application/json",
     )
     version_id = result.get("VersionId") if isinstance(result, Mapping) else None
-    if not isinstance(version_id, str) or not version_id.strip():
+    if not is_immutable_version(version_id):
         raise RuntimeError("versioned offset-plan write did not return VersionId")
     return OffsetPlanReference(
         offset=plan.offset,
@@ -425,13 +487,13 @@ def _load_plan_payload(namespace_id: str, job_id: str, reference: OffsetPlanRefe
         Key=reference.payload_key,
         VersionId=reference.payload_version_id,
     )
-    response_version_id = response.get("VersionId") if isinstance(response, Mapping) else None
-    if response_version_id != reference.payload_version_id:
-        raise ValueError("offset plan payload VersionId does not match its durable reference")
     body = response.get("Body") if isinstance(response, Mapping) else None
     if body is None or not hasattr(body, "read"):
         raise ValueError("offset plan payload response did not contain a readable Body")
-    payload = body.read()
+    with closing(body):
+        if response.get("VersionId") != reference.payload_version_id:
+            raise ValueError("offset plan payload VersionId does not match its durable reference")
+        payload = body.read(reference.payload_bytes + 1)
     if not isinstance(payload, bytes):
         raise ValueError("offset plan payload body must be bytes")
     if len(payload) != reference.payload_bytes:
@@ -447,18 +509,138 @@ def _load_plan_payload(namespace_id: str, job_id: str, reference: OffsetPlanRefe
     return plan
 
 
+def _changed_since_planned(name: str) -> str:
+    """Why a planned metric was not written: another writer created it, or changed this import's own earlier write.
+
+    UpdateMetric rewrites a metric without this import's write token, so a replay can't tell the two apart, and says
+    both. A metric another writer deleted after this import created it is created again on a replay.
+    """
+    return (
+        f"a metric named '{name}' was created or changed by another writer since this import planned it; "
+        "it was not imported"
+    )
+
+
+def _plan_token(job_id: str, offset: int, entry: PlannedMetric) -> str:
+    """The token a planned CREATE writes with: the same on every apply of that plan, so a replay knows its write."""
+    return hashlib.sha256(f"{job_id}/{offset}/{entry.source_index}/{entry.name}".encode()).hexdigest()[:32]
+
+
+def _writer(namespace_id: str) -> MetricWriter:
+    return main_writer.for_namespace(namespace_id)
+
+
+def _converge(
+    namespace_id: str,
+    definition: MetricDefinition,
+    neptune: MetricNeptuneClient,
+    token: str | None = None,
+    writer: MetricWriter | None = None,
+) -> bool:
+    """Write one planned metric; False when another writer created it meanwhile.
+
+    A planned UPDATE (``token`` None) overwrites the stored metric, or creates it. A planned CREATE writes with the
+    plan's ``token``; a metric of its name already stored is this plan's own earlier write (a replayed chunk) only
+    while it still holds that token. Another writer's is left as it is.
+
+    A fragment metric, and a metric a governed metric holds, go through the one writer, without a token: a replayed
+    fragment create reads as created meanwhile. A raw SQL metric no governed metric holds is still written to the
+    metric store with its token (the spike's shortcut: the governed writer carries no write token yet).
+    """
+    writer = writer or _writer(namespace_id)
+    if definition.fragment is not None or writer.governed(definition.name) is not None:
+        return _converge_governed(writer, definition, token)
+    if neptune.get_metric(namespace_id, definition.name) is None:
+        try:
+            neptune.create_metric(namespace_id, definition, keep_token=token is not None, token=token)
+        except MetricNameTakenError:
+            return False
+        return True
+    if token is None:
+        neptune.update_metric(namespace_id, definition.name, definition)
+        return True
+    return neptune.holds_token(namespace_id, definition.name, token)
+
+
+def _converge_governed(writer: MetricWriter, definition: MetricDefinition, token: str | None) -> bool:
+    principal = definition.defined_by or ""
+    if token is None:
+        writer.save(definition, principal)
+        return True
+    try:
+        writer.create(definition, principal)
+    except ModelError as error:
+        if error.code != "duplicate_name":
+            raise
+        return False
+    return True
+
+
+def _release_created(
+    namespace_id: str,
+    plan: OffsetPlanPayload,
+    job_id: str,
+    neptune: MetricNeptuneClient,
+    *,
+    accounted: bool,
+    grant: metric_grant.MetricGrant | None = None,
+    job: dict[str, Any] | None = None,
+) -> None:
+    """Drop the tokens a chunk's creates wrote, once the chunk is accounted (never before: a replay needs them)."""
+    if not accounted:
+        return
+    for entry in plan.entries:
+        if entry.disposition != MetricDisposition.CREATE:
+            continue
+        try:
+            current = (
+                metric_grant.for_job(job, namespace_id, "ImportOsi", entry_name=entry.name)
+                if job is not None
+                else grant
+            )
+            if current is not None and not current.permits(entry.name):
+                continue
+            neptune.release_token(namespace_id, entry.name, _plan_token(job_id, plan.offset, entry))
+        except metric_grant.GrantRefusedError as exc:
+            logger.warning("import_token_authorization_failed", job_id=job_id, offset=plan.offset, error=exc.reason)
+        except Exception as exc:  # a token left behind only marks the metric's first write
+            logger.warning("import_token_not_released", job_id=job_id, metric=entry.name, error=type(exc).__name__)
+
+
 def _apply_offset_plan(
     namespace_id: str,
     plan: OffsetPlanPayload,
     neptune: MetricNeptuneClient,
+    ignored: frozenset[str] = frozenset(),
+    *,
+    job_id: str,
+    grant: metric_grant.MetricGrant | None = None,
+    job: dict[str, Any] | None = None,
 ) -> tuple[int, int, list[str], list[str]]:
-    """Converge physical state while accounting from the immutable logical plan."""
+    """Converge physical state while accounting from the immutable logical plan.
+
+    A planned CREATE never overwrites a metric another writer created before the apply: that one is named as created
+    meanwhile and counted nowhere (``_converge``).
+
+    ``ignored`` names the metrics whose expression the file sets beside a fragment: the plan entry holds the
+    fragment alone (the format the previous release reads back), so the dropped expression is named here.
+    """
     created = 0
     updated = 0
     errors: list[str] = []
     warnings: list[str] = []
+    writer: MetricWriter | None = None
 
     for entry in plan.entries:
+        current = (
+            metric_grant.for_job(job, namespace_id, "ImportOsi", entry_name=entry.name) if job is not None else grant
+        )
+        if current is not None:
+            try:
+                current.require_write(entry.name)
+            except metric_grant.GrantRefusedError:
+                errors.append(f"{entry.name}: Access denied")
+                continue
         if entry.disposition == MetricDisposition.ERROR:
             if entry.error is None:
                 raise RuntimeError(f"durable ERROR plan entry {entry.name!r} has no error")
@@ -467,12 +649,15 @@ def _apply_offset_plan(
         if entry.definition is None:
             raise RuntimeError(f"durable plan entry {entry.name!r} has no metric definition")
 
-        existing = neptune.get_metric(namespace_id, entry.definition.name)
-        if existing is None:
-            neptune.create_metric(namespace_id, entry.definition)
-        else:
-            neptune.update_metric(namespace_id, entry.definition.name, entry.definition)
+        token = _plan_token(job_id, plan.offset, entry) if entry.disposition == MetricDisposition.CREATE else None
+        writer = _writer(namespace_id) if writer is None else writer
+        if not _converge(namespace_id, entry.definition, neptune, token, writer):
+            errors.append(f"{entry.name}: {_changed_since_planned(entry.name)}")
+            continue
 
+        warnings.extend(fragment_warnings(entry.definition))
+        if entry.name in ignored:
+            warnings.append(ignored_expression_warning(entry.name))
         if entry.disposition == MetricDisposition.CREATE:
             created += 1
         elif entry.disposition == MetricDisposition.UPDATE:
@@ -484,6 +669,19 @@ def _apply_offset_plan(
     return created, updated, errors, warnings
 
 
+def _ignored_in_source(job: Any, s3_key: str, metrics_total: int, offset: int, count: int) -> frozenset[str]:
+    """For a plan read back from its reference: the chunk's dropped expressions, from the pinned source file.
+
+    Best effort: the plan is applied whatever this finds, and a source that can't be read names nothing (logged).
+    """
+    try:
+        document = _load_source_document(job, s3_key, metrics_total)
+    except Exception as exc:  # best effort: naming the dropped expressions never stops the plan's apply
+        logger.warning("import_ignored_expressions_unread", offset=offset, error=type(exc).__name__)
+        return frozenset()
+    return ignored_expression_names(document.metrics[offset : offset + count])
+
+
 def _expected_entry_count(offset: int, chunk_size: int, metrics_total: int) -> int:
     if offset >= metrics_total:
         raise ValueError("import queue offset is outside the job metric range")
@@ -492,26 +690,14 @@ def _expected_entry_count(offset: int, chunk_size: int, metrics_total: int) -> i
 
 def _load_source_document(job: Mapping[str, Any], s3_key: str, metrics_total: int) -> OsiDocument:
     """Load the job's exact source version and validate its immutable metric count."""
-    get_kwargs: dict[str, str] = {"Bucket": _BUCKET, "Key": s3_key}
-    source_version_id = job.get("s3VersionId")
-    if source_version_id is not None:
-        if not isinstance(source_version_id, str) or not source_version_id.strip():
-            raise InvalidImportSourceError("import job s3VersionId must be a non-empty string")
-        get_kwargs["VersionId"] = source_version_id
-    else:
-        logger.warning("legacy_import_source_unversioned", s3_key=s3_key)
-
-    response = _get_s3().get_object(**get_kwargs)
-    body = response.get("Body") if isinstance(response, Mapping) else None
-    if body is None or not hasattr(body, "read"):
-        raise InvalidImportSourceError("S3 source response did not contain a readable Body")
-    raw_content = body.read()
-    if not isinstance(raw_content, bytes):
-        raise InvalidImportSourceError("S3 source body must be bytes")
+    version = job.get("s3VersionId")
+    if not is_immutable_version(version):
+        raise InvalidImportSourceError("Import source has no immutable S3 version. Resubmit the import.")
+    response = _get_s3().get_object(Bucket=_BUCKET, Key=s3_key, VersionId=version)
     try:
-        content = raw_content.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise InvalidImportSourceError("S3 source must contain UTF-8 text") from exc
+        content = read_import_text(response, IMPORT_CONTENT_MAX_LENGTH)
+    except UnreadableUploadError as exc:
+        raise InvalidImportSourceError(str(exc)) from exc
 
     parse_result = parse_osi_yaml(content)
     if not parse_result.success:
@@ -572,6 +758,25 @@ def _fail_unverifiable_import_progress(namespace_id: str, job_id: str, frontier:
     raise OffsetLeaseHeldError("cannot fail unverifiable import progress while its frontier is active")
 
 
+def _fail_invalid_queue_message(namespace_id: str, job_id: str, lease_error: str) -> None:
+    """Fail an idle job for an invalid queue message; raise for an SQS retry while a lease is active."""
+    if fail_job(namespace_id, job_id, INVALID_IMPORT_QUEUE_MESSAGE_ERROR, require_idle=True):
+        return
+    observed = get_job(namespace_id, job_id, consistent_read=True)
+    if observed and observed.get("status") == "IN_PROGRESS":
+        raise OffsetLeaseHeldError(lease_error)
+
+
+def _stopped_for_namespace(namespace_id: str, job_id: str) -> bool:
+    """Fail the job, and say so, when its namespace is no longer ACTIVE (archived, deleting or gone)."""
+    if namespace_status(namespace_id) == NamespaceStatus.ACTIVE:
+        return False
+    logger.warning("import_namespace_not_active", job_id=job_id, namespace=namespace_id)
+    if not fail_job(namespace_id, job_id, NAMESPACE_NOT_ACTIVE_ERROR, require_idle=True):
+        raise OffsetLeaseHeldError("cannot stop the import while an import offset lease is active")
+    return True
+
+
 def _process_chunk(msg: ImportQueueMessage | dict[str, Any]) -> None:
     """Process or safely resume a single validated import chunk."""
     message = msg if isinstance(msg, ImportQueueMessage) else ImportQueueMessage.model_validate(msg)
@@ -595,12 +800,13 @@ def _process_chunk(msg: ImportQueueMessage | dict[str, Any]) -> None:
 
     stored_s3_key = job.get("s3Key")
     if not isinstance(stored_s3_key, str) or stored_s3_key != s3_key:
-        logger.error("import_message_s3_key_mismatch", job_id=job_id, s3_key=s3_key)
-        if fail_job(namespace_id, job_id, INVALID_IMPORT_QUEUE_MESSAGE_ERROR, require_idle=True):
-            return
-        observed = get_job(namespace_id, job_id, consistent_read=True)
-        if observed and observed.get("status") == "IN_PROGRESS":
-            raise OffsetLeaseHeldError("cannot fail mismatched queue message while an import offset lease is active")
+        logger.error("import_message_s3_key_mismatch", job_id=job_id)
+        _fail_invalid_queue_message(
+            namespace_id, job_id, "cannot fail mismatched queue message while an import offset lease is active"
+        )
+        return
+
+    if _stopped_for_namespace(namespace_id, job_id):
         return
 
     metrics_total = job_metrics_total(job)
@@ -622,6 +828,9 @@ def _process_chunk(msg: ImportQueueMessage | dict[str, Any]) -> None:
             job_id=job_id,
             offset=offset,
             chunk_size=message.chunk_size,
+        )
+        _fail_invalid_queue_message(
+            namespace_id, job_id, "cannot fail an invalid queue interval while an import offset lease is active"
         )
         return
     expected_entry_count = _expected_entry_count(offset, chunk_size, metrics_total)
@@ -661,9 +870,12 @@ def _process_chunk(msg: ImportQueueMessage | dict[str, Any]) -> None:
         raise RuntimeError("acquired import offset claim did not contain a fencing token")
 
     neptune: MetricNeptuneClient | None = None
+    ignored: frozenset[str] = frozenset()
+    grant = metric_grant.for_job(job, namespace_id, "ImportOsi")
     try:
         if isinstance(claim.plan, OffsetPlanReference):
             plan = _load_plan_payload(namespace_id, job_id, claim.plan)
+            ignored = _ignored_in_source(job, s3_key, metrics_total, offset, expected_entry_count)
         else:
             try:
                 document = _load_source_document(job, s3_key, metrics_total)
@@ -671,6 +883,7 @@ def _process_chunk(msg: ImportQueueMessage | dict[str, Any]) -> None:
                 chunk = document.metrics[offset : offset + expected_entry_count]
                 if len(chunk) != expected_entry_count:
                     raise InvalidImportSourceError("pinned import source does not contain the claimed chunk")
+                ignored = ignored_expression_names(chunk)
             except InvalidImportSourceError as exc:
                 logger.error("invalid_import_source", job_id=job_id, offset=offset, error=str(exc))
                 _fail_owned_import(namespace_id, job_id, offset, claim.token, str(exc))
@@ -679,10 +892,10 @@ def _process_chunk(msg: ImportQueueMessage | dict[str, Any]) -> None:
             if isinstance(claim.plan, OffsetPlan):
                 _validate_legacy_offset_plan(claim.plan, offset, chunk)
                 neptune = _get_neptune()
-                plan = _rebuild_legacy_plan(namespace_id, claim.plan, chunk, document, neptune)
+                plan = _rebuild_legacy_plan(namespace_id, claim.plan, chunk, document, neptune, grant)
             elif claim.plan is None:
                 neptune = _get_neptune()
-                plan = _build_offset_plan(namespace_id, offset, chunk, document, neptune)
+                plan = _build_offset_plan(namespace_id, offset, chunk, document, neptune, grant)
                 if not _checkpoint_offset_plan(
                     namespace_id,
                     job_id,
@@ -713,7 +926,9 @@ def _process_chunk(msg: ImportQueueMessage | dict[str, Any]) -> None:
 
     if neptune is None:
         neptune = _get_neptune()
-    created, updated, errors, warnings = _apply_offset_plan(namespace_id, plan, neptune)
+    created, updated, errors, warnings = _apply_offset_plan(
+        namespace_id, plan, neptune, ignored, job_id=job_id, grant=grant, job=job
+    )
     next_offset = offset + len(plan.entries)
     is_final_chunk = next_offset == metrics_total
 
@@ -727,8 +942,10 @@ def _process_chunk(msg: ImportQueueMessage | dict[str, Any]) -> None:
         metrics_updated=updated,
         errors=errors or None,
         warnings=warnings or None,
+        warnings_stored=chunk_warnings_budget(metrics_total, chunk_size, offset),
         mark_job_completed=is_final_chunk,
     )
+    _release_created(namespace_id, plan, job_id, neptune, accounted=progress_recorded, grant=grant, job=job)
     if not progress_recorded:
         logger.warning("import_chunk_claim_lost_or_terminal", job_id=job_id, offset=offset)
         return

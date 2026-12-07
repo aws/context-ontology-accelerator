@@ -15,6 +15,8 @@ const SECTIONS: NavSection[] = [
     { id: 'authentication-setup', label: 'Authentication' },
     { id: 'role-permissions', label: 'Roles & Permissions' },
     { id: 'agent-access', label: 'Agent Access' },
+    { id: 'workflow-agents', label: 'Workflow Agents' },
+    { id: 'workflow-agents-tutorial', label: 'Workflow Agents Tutorial' },
     { id: 'cedar-policies', label: 'Cedar Policies' },
   ]},
   { stage: 'Scan', items: [
@@ -26,7 +28,10 @@ const SECTIONS: NavSection[] = [
   ]},
   { stage: 'Model', items: [
     { id: 'ontologies', label: 'Ontologies' },
+    { id: 'rules', label: 'Rules' },
     { id: 'metrics', label: 'Metrics' },
+    { id: 'coa-native', label: 'COA-Native Files (not yet supported)' },
+    { id: 'ossie-fragment-metrics', label: 'Fragment Metrics in Ossie (not yet supported)' },
   ]},
   { stage: 'Serve', items: [{ id: 'serve', label: 'Serve' }] },
   { stage: 'Developer', items: [

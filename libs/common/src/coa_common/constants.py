@@ -13,6 +13,8 @@ from __future__ import annotations
 import os
 import re
 from enum import StrEnum
+from pathlib import PurePosixPath
+from urllib.parse import unquote
 
 # ---------------------------------------------------------------------------
 # Brand tokens — parameterized via environment variables so different
@@ -58,6 +60,12 @@ VOCAB_PREFIX: str = os.environ.get("VOCAB_PREFIX", BRAND)
 
 VOCAB_URI: str = os.environ.get("VOCAB_URI", f"{GRAPH_BASE_URI}/vocab/{VOCAB_PREFIX}#")
 """Full RDF vocabulary namespace URI for platform-defined predicates."""
+
+WORKBENCH_VOCAB_URI: str = "https://ontology-workbench.local/vocab#"
+"""Namespace of the ontology engine's own predicates."""
+
+WORKBENCH_DEFINED_BY: str = f"{WORKBENCH_VOCAB_URI}definedBy"
+"""Predicate the ontology engine writes from every class and property to its ontology node."""
 
 IMPORT_VOCAB_URI: str = os.environ.get("IMPORT_VOCAB_URI", f"{GRAPH_BASE_URI}/vocab/{VOCAB_PREFIX}_import#")
 """Namespace of AUTHOR-supplied import directives (e.g. ``coa_import:dataSourceName``).
@@ -121,6 +129,8 @@ ACTIVE_INGESTION_STATUSES: frozenset[str] = frozenset(
 # reference them without importing the generated server models.
 
 # Statuses where delete/rescan should be rejected (409) for unified sources.
+# STOPPING is a document source whose stopped run is still being removed; it
+# blocks rescan, source delete and namespace delete until the removal ends.
 SOURCE_ACTIVE_STATUSES: frozenset[str] = frozenset(
     {
         "REGISTERED",
@@ -128,9 +138,130 @@ SOURCE_ACTIVE_STATUSES: frozenset[str] = frozenset(
         "SCANNING_ENTITY_EXTRACTION",
         "SCANNING_KG_BUILD",
         "ENRICHING",
+        "STOPPING",
         "DELETING",
     }
 )
+
+# The stop statuses of a document source, for the run cleanup Lambda, which
+# does not ship the generated models.
+SOURCE_STATUS_STOPPING = "STOPPING"
+SOURCE_STATUS_SCAN_STOPPED = "SCAN_STOPPED"
+SOURCE_STATUS_STOP_FAILED = "STOP_FAILED"
+
+# Copies of Smithy SourceStatus / SourceType values used by run_visibility,
+# because its readers do not ship the generated models.
+SOURCE_STATUS_DELETING = "DELETING"
+SOURCE_STATUS_DELETE_FAILED = "DELETE_FAILED"
+SOURCE_TYPE_DOCUMENTS = "DOCUMENTS"
+
+# A delete moves the source row to one of these and clears the row LAST, without
+# clearing ``queryable``, so a source in one of them must be left out of query
+# routing even while its row lingers. Defined once here so the serve SQL routes
+# (sources_registry, athena, composite_executor) and the SPARQL strategy share
+# one set rather than each keeping a copy that could drift out of step.
+LEAVING_SOURCE_STATUSES: frozenset[str] = frozenset({SOURCE_STATUS_DELETING, SOURCE_STATUS_DELETE_FAILED})
+
+
+def is_source_leaving(item: dict[str, object]) -> bool:
+    """Whether a source row is being deleted (status DELETING / DELETE_FAILED).
+
+    Compares the row's ``status`` uppercased, so a lowercased value is caught too.
+    """
+    return str(item.get("status", "")).upper() in LEAVING_SOURCE_STATUSES
+
+
+# Document ingestion run identity. Each
+# create or rescan owns one run: ``currentRunId`` (UUID), a per-source monotonic
+# ``ingestionGeneration`` and ``cancellationState``. Every write made on behalf of
+# a run is conditional on all three still matching, with cancellation ``NONE``, so
+# a delayed or superseded writer cannot change the source.
+CANCELLATION_STATE_NONE = "NONE"
+# Written by StopSourceIngestion before it stops the workflow.
+# Every run-fenced write requires NONE, so no later write of the stopped run lands.
+CANCELLATION_STATE_REQUESTED = "REQUESTED"
+RUN_FENCE_CONDITION = "#run = :run AND #generation = :generation AND #cancel = :none"
+RUN_FENCE_NAMES: dict[str, str] = {
+    "#run": "currentRunId",
+    "#generation": "ingestionGeneration",
+    "#cancel": "cancellationState",
+}
+
+
+def run_fence_values(run_id: str, generation: int) -> dict[str, object]:
+    """Condition values for ``RUN_FENCE_CONDITION`` (DynamoDB resource API types)."""
+    return {":run": run_id, ":generation": generation, ":none": CANCELLATION_STATE_NONE}
+
+
+# Run tags on lexical-graph documents. Preprocessing
+# writes them into each document's metadata sidecar, and the KG build task sets
+# them on every Document it indexes, so the toolkit stores them on the Source node
+# and in the vector documents' source metadata. They name the source and the run
+# that wrote a row.
+RUN_TAG_SOURCE_ID = "doc_source_id"
+RUN_TAG_RUN_ID = "coa_run_id"
+RUN_TAG_GENERATION = "coa_generation"
+
+# The committed-run value that stands for a source's untagged rows, written before
+# runs were tagged. A source item never stores it as committedRunId:
+# an absent committedRunId means the source holds only such rows, or none.
+LEGACY_COMMITTED_RUN = "legacy"
+
+
+def source_staging_prefix(namespace_id: str, doc_source_id: str) -> str:
+    """Staging prefix of one document source: ``<ns>/staging/<ds>/``.
+
+    Holds one sub-prefix per ingestion run and, for a source last ingested before
+    run identity, the flat pre-run layout. Deleting the source deletes this whole
+    prefix, which covers both.
+    """
+    return f"{namespace_id}/staging/{doc_source_id}/"
+
+
+def run_staging_prefix(namespace_id: str, doc_source_id: str, run_id: str) -> str:
+    """Staging prefix of one ingestion run: ``<ns>/staging/<ds>/<runId>/``.
+
+    Preprocessing writes only here and the KG build task reads only here, so a
+    later run never reads text that an earlier, stopped or failed run staged.
+    """
+    return f"{source_staging_prefix(namespace_id, doc_source_id)}{run_id}/"
+
+
+def staged_document_key(staging_prefix: str, source_key: str, suffix: str) -> str:
+    """The key preprocessing stages ``source_key`` under, ending in ``suffix``.
+
+    ``suffix`` is the processor's output extension (``.txt``, ``.md``, always
+    lowercase) or ``.metadata.json`` for the sidecar. The source's directory is kept
+    as ``PurePosixPath`` normalises it, so ``a//b.txt`` stages as ``a/b.txt``.
+    """
+    source_path = PurePosixPath(source_key)
+    relative_dir = str(source_path.parent) if str(source_path.parent) != "." else ""
+    name = f"{source_path.stem}{suffix}"
+    return f"{staging_prefix}{relative_dir}/{name}" if relative_dir else f"{staging_prefix}{name}"
+
+
+def stop_cleanup_execution_name(run_id: str, generation: int, attempt: int) -> str:
+    """Step Functions execution name of one stop cleanup.
+
+    Derived from the stopped run, its generation and the cleanup attempt, so a
+    restart while the attempt is still running starts nothing new (the same
+    name and input return the running execution) and a restart after a failed
+    attempt, which moves to the next attempt, gets a fresh name. Step Functions
+    keeps a closed execution's name for 90 days, so a failed attempt's name
+    cannot be reused.
+    """
+    return f"stop-{run_id}-g{int(generation)}-a{int(attempt)}"
+
+
+# The sources-table item that holds the document-ingestion slots. The trigger
+# (acquire) and the reaper (release) must address the same item, so both read
+# these names from here.
+DOC_INGESTION_SEMAPHORE_PK: str = "SYSTEM#DOC_INGESTION"
+DOC_INGESTION_SEMAPHORE_SK: str = "SEMAPHORE"
+DOC_INGESTION_ACTIVE_EXECUTIONS_ATTR: str = "activeExecutions"
+#: ``<prefix><execution name>`` holds the epoch second a slot was taken. Written
+#: and removed in the same update as the set member.
+DOC_INGESTION_SLOT_ACQUIRED_AT_PREFIX: str = "acquiredAt#"
 
 # The DATABASE members of the Smithy SourceSubType enum, mirrored for the same reason as
 # the statuses above. Consumers DERIVE their own sets from these rather than re-listing
@@ -152,8 +283,8 @@ class DatabaseSubType(StrEnum):
 DATABASE_SUB_TYPES: frozenset[str] = frozenset(s.value for s in DatabaseSubType)
 
 # Sub-types whose source is served by a federation connector Lambda under its own
-# top-level Athena ``LAMBDA`` catalog, and so resolves its own database rather than a
-# Glue-crawled schema. Tested as MEMBERSHIP, never equality against one of them: that
+# top-level Athena ``LAMBDA`` catalog, and so resolves its own database rather than being
+# keyed by schema. Tested as MEMBERSHIP, never equality against one of them: that
 # shape fails open for every other member.
 CONNECTOR_BACKED_SUB_TYPES: frozenset[str] = frozenset(
     {
@@ -183,10 +314,40 @@ GRAPH_BACKED_SUB_TYPES: frozenset[str] = frozenset({DatabaseSubType.RDF_SPARQL.v
 
 
 class ExtractionMode(StrEnum):
-    """KG Build extraction mode."""
+    """KG Build extraction mode.
+
+    Mirrors ``ExtractionMode`` in models/src/main/smithy/unified-sources.smithy;
+    ``test_extraction_mode_contract`` fails when the two drift.
+    """
 
     CONTINUOUS = "continuous"
     SEPARATED = "separated"
+
+
+class PdfTextExtraction(StrEnum):
+    """How a PDF's pages become text. There is no automatic fallback between modes.
+
+    Mirrors ``PdfTextExtraction`` in models/src/main/smithy/unified-sources.smithy;
+    ``test_pdf_text_extraction_contract`` fails when the two drift.
+    """
+
+    EMBEDDED_TEXT = "embedded_text"
+    VISION_LLM = "vision_llm"
+
+
+DEFAULT_PDF_TEXT_EXTRACTION: PdfTextExtraction = PdfTextExtraction.EMBEDDED_TEXT
+
+#: Used when the deployment sets no VISION_MODEL_ID. It must accept images at the
+#: size VISION_RENDER_DPI produces. A ``global.`` profile may process a page image
+#: in any commercial Region.
+DEFAULT_VISION_MODEL_ID: str = "global.anthropic.claude-sonnet-5-5"
+
+#: Keep the rendered page within the configured model's image size limit: above
+#: it Bedrock downscales the image silently instead of failing.
+VISION_RENDER_DPI: int = 150
+
+#: Ceiling on paid vision page reads in one source ingestion.
+MAX_VISION_PAGES_PER_SOURCE: int = 5000
 
 
 # ---------------------------------------------------------------------------
@@ -285,6 +446,7 @@ EXTRACTION_DEFAULTS: dict[str, object] = {
     "enable_table_extraction": DEFAULT_ENABLE_TABLE_EXTRACTION.lower() == "true",
     "chunk_size": DEFAULT_CHUNK_SIZE,
     "chunk_overlap": DEFAULT_CHUNK_OVERLAP,
+    "pdf_text_extraction": DEFAULT_PDF_TEXT_EXTRACTION.value,
 }
 
 
@@ -436,6 +598,32 @@ def validate_s3_prefix(value: str, name: str) -> None:
         return
     if value.startswith("/") or ".." in value or value.startswith("s3://") or not SAFE_S3_PREFIX_RE.fullmatch(value):
         raise ValueError(f"Invalid {name}. Must be a relative path like 'healthcare/' or 'documents/2024/'.")
+
+
+def validate_namespace_scoped_key(value: str, namespace_id: str, name: str) -> None:
+    """Raise ``ValueError`` unless *value* is a key under this namespace's own upload prefix.
+
+    Valid form is ``{namespace_id}/raw/{uploadId}/{filename}``. Used where a
+    caller-supplied S3 key is handed to a backend task that reads from a
+    shared bucket on the caller's behalf (e.g.
+    ``ExtractionConfig.ontologyGuide.ontologyS3Uri``) — without this check, a
+    steward of namespace A could supply a key under namespace B's prefix and
+    have the backend read namespace B's object into namespace A's job. Only
+    this form is ever produced by any caller in this repo (the console always
+    uploads via ``GetDocumentUploadUrls`` first), so a full ``s3://`` URI or
+    any other namespace's prefix is rejected outright rather than accepted and
+    then silently failing at read time.
+    """
+    prefix = f"{namespace_id}/raw/"
+    if not value.startswith(prefix) or ".." in value:
+        raise ValueError(f"Invalid {name}. Must be a key under this namespace's own upload prefix.")
+    upload_id, _, filename = value[len(prefix) :].partition("/")
+    try:
+        validate_id(upload_id, "uploadId")
+    except ValueError:
+        raise ValueError(f"Invalid {name}. Must be a key under this namespace's own upload prefix.") from None
+    if not filename or "/" in filename or filename.startswith("."):
+        raise ValueError(f"Invalid {name}. Must be a key under this namespace's own upload prefix.")
 
 
 # Grant principal IDs: emails, IdP ``sub`` UUIDs, group names, agent IDs.
@@ -777,6 +965,24 @@ class NamespaceStatus(StrEnum):
 
 ONTOLOGY_ARTIFACTS_PREFIX = "ontologies"
 ONTOLOGY_ARTIFACT_EXAMPLES = "examples.json"
+ONTOLOGY_ARTIFACT_MANIFEST = "manifest.json"
+# R2RML mapping turtle (column↔property reverse map) published per namespace-live
+# ontology version. Consumed by serve's runtime SHACL row→RDF reverse map.
+#
+# Must match the key the accept path writes (``proposals.py`` ->
+# ``{latest}/mappings.r2rml``), which VKG also reads. With any other name the
+# reverse map is empty and every runtime validation skips as "pruned".
+ONTOLOGY_ARTIFACT_R2RML = "mappings.r2rml"
+# Compiled SHACL shapes turtle (property-based constraints) published per
+# namespace-live ontology version. NET-NEW for runtime SHACL validation; distinct from the
+# ConstraintConfig JSON the proposal store keeps under its own "constraints" key,
+# so it never clobbers that artifact. Consumed by serve's ShapeSource.
+ONTOLOGY_ARTIFACT_SHACL = "constraints_shacl.ttl"
+# Compiled SHACL-AF *rules* turtle (sh:rule — triple/SPARQL rules), distinct from
+# the constraints artifact above. NET-NEW for the pluggable-validation
+# follow-up; optional (the rules validation plugin no-ops when this artifact is
+# absent). Consumed by serve's ShaclRule plugin.
+ONTOLOGY_ARTIFACT_SHACL_RULES = "rules_shacl.ttl"
 
 
 def ontology_artifact_s3_key(namespace: str, version: str, filename: str) -> str:
@@ -804,6 +1010,7 @@ MAX_PAGE_SIZE: int = 100
 # common.smithy PaginationToken @length(max: 8192): the longest nextToken a
 # list operation accepts.
 PAGINATION_TOKEN_MAX_LENGTH: int = 8192
+NAMESPACE_API_LAMBDA_ARN_ENV: str = "NAMESPACE_API_LAMBDA_ARN"
 
 
 # ---------------------------------------------------------------------------
@@ -831,6 +1038,16 @@ METRIC_SERVICE_LAMBDA_ARN_ENV: str = "METRIC_SERVICE_LAMBDA_ARN"
 # ``models/src/main/smithy/serve.smithy`` — the canonical wire contract.
 LIST_METRICS_RESOURCE: str = "/namespaces/{namespaceId}/metrics"
 DESCRIBE_SCHEMA_RESOURCE: str = "/namespaces/{namespaceId}/schema"
+# metric-service.smithy: GetMetric / UpdateMetric, ValidateMetric and CompileMetrics (CreateMetric is
+# LIST_METRICS_RESOURCE with POST).
+METRIC_RESOURCE: str = "/namespaces/{namespaceId}/metrics/{name}"
+VALIDATE_METRIC_RESOURCE: str = "/namespaces/{namespaceId}/metrics/validate"
+COMPILE_METRICS_RESOURCE: str = "/namespaces/{namespaceId}/evaluate-metrics/compile"
+EVALUATE_METRICS_RESOURCE: str = "/namespaces/{namespaceId}/evaluate-metrics"
+EVALUATE_CATALOG_RESOURCE: str = "/namespaces/{namespaceId}/evaluate-metrics/catalog"
+IMPORT_METRICS_RESOURCE: str = "/namespaces/{namespaceId}/import-metrics"
+LIST_SEGMENTS_RESOURCE: str = "/namespaces/{namespaceId}/segments"
+SEGMENT_RESOURCE: str = "/namespaces/{namespaceId}/segments/{segmentId}"
 
 
 # ---------------------------------------------------------------------------
@@ -853,9 +1070,39 @@ class SqlDialect(StrEnum):
 # Governed Metrics — ontology integration constants
 # ---------------------------------------------------------------------------
 
+# The governed-metric vocabulary. Only metric-service writes it, into the governed-metrics graph; an ontology
+# import strips it, so no imported class can become a governed metric.
+GOVERNED_VOCAB_URI: str = f"urn:{URN_PREFIX}:vocab#"
+
 # The ontology_id under which all governed metrics are stored in the
 # per-namespace named graph (same graph scheme as ontology-engine classes).
-GOVERNED_METRICS_ONTOLOGY_ID: str = f"urn:{URN_PREFIX}:vocab#GovernedMetrics"
+# Reserved: no ontology may be imported under it.
+GOVERNED_METRICS_ONTOLOGY_ID: str = f"{GOVERNED_VOCAB_URI}GovernedMetrics"
+
+
+def governed_envelope_graph(namespace: str) -> str:
+    """The named graph of a namespace's governed envelopes, their revisions and its catalog revision.
+
+    Outside ``{graph base}/{namespace}/``, where every ontology lives, so no ontology read (a download, a graph search,
+    a vertex read) ever reaches it. The projection Tier 1 reads stays in the governed-metrics ontology graph.
+    """
+    return f"urn:{URN_PREFIX}:{namespace}:governed"
+
+
+def is_reserved_ontology_id(ontology_id: str | None) -> bool:
+    """Whether ``ontology_id`` names the governed-metrics graph, also when percent-encoded up to 3 times.
+
+    A route that took it would read, replace or drop every governed metric and segment of the namespace.
+    """
+    candidate = ontology_id or ""
+    for _ in range(3):
+        if candidate == GOVERNED_METRICS_ONTOLOGY_ID:
+            return True
+        decoded = unquote(candidate)
+        if decoded == candidate:
+            return False
+        candidate = decoded
+    return candidate == GOVERNED_METRICS_ONTOLOGY_ID
 
 
 # ---------------------------------------------------------------------------
@@ -893,8 +1140,12 @@ def namespace_tag_key(prefix: str | None = None) -> str:
     """Resource-tag key binding a resource to one or more namespaces.
 
     ``prefix`` defaults to the deployment's bare resource prefix from
-    ``RESOURCE_TAG_PREFIX`` (CDK injects ``resolveContext().prefix``), falling
-    back to :data:`BRAND` (``"coa"``).
+    ``RESOURCE_TAG_PREFIX`` (CDK injects ``resolveContext().prefix``), then from
+    ``SSM_PREFIX`` with its leading ``/`` removed, falling back to :data:`BRAND`
+    (``"coa"``). ``SSM_PREFIX`` is always ``/<prefix>`` (``resolveContext`` and
+    the Terraform ``local.ssm_prefix``); it is read for runtimes that already
+    carry it, such as serve, whose AgentCore runtime is at its environment
+    variable limit.
 
     Deliberately NOT derived from ``RESOURCE_PREFIX``: that variable means
     different things in different runtimes — CDK injects ``{prefix}-{env}-``
@@ -903,7 +1154,9 @@ def namespace_tag_key(prefix: str | None = None) -> str:
     registration check, the IAM conditions, and whoever tags the secret, so it
     gets its own unambiguous variable rather than a guess at which form arrived.
     """
-    resolved = (prefix if prefix is not None else os.environ.get("RESOURCE_TAG_PREFIX", "")) or BRAND
+    if prefix is None:
+        prefix = os.environ.get("RESOURCE_TAG_PREFIX", "") or os.environ.get("SSM_PREFIX", "").strip().lstrip("/")
+    resolved = prefix or BRAND
     return f"{resolved.strip().rstrip('-')}:namespace"
 
 

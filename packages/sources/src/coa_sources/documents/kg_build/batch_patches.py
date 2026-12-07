@@ -93,7 +93,7 @@ def _patch_graphrag_batch_request_body() -> None:
 _toolkit_init_worker: Callable[..., None] | None = None
 
 
-def _batch_worker_init(config_snapshot) -> None:
+def _batch_worker_init(config_snapshot, *args) -> None:
     """Spawn-worker initializer: run the toolkit's init AND the serializer patch.
 
     ``run_pipeline`` starts its ProcessPoolExecutor with ``mp_context="spawn"``,
@@ -101,6 +101,15 @@ def _batch_worker_init(config_snapshot) -> None:
     ``get_request_body`` patch is absent there. This initializer delegates to the
     original ``_init_worker`` (captured in ``_toolkit_init_worker``, or re-resolved
     from ``pipeline_utils`` in a spawned worker) and re-applies the patch.
+
+    Accepts ``*args`` and forwards them to the toolkit's ``_init_worker`` so this
+    stays in step with its ``initargs`` across versions: graphrag-lexical-graph
+    3.20.0 widened ``_init_worker(config_snapshot)`` to
+    ``_init_worker(config_snapshot, logging_config=None)`` and the executor now
+    passes ``initargs=(config_snapshot, logging_config)``; a fixed 1-arg signature
+    here raised ``TypeError: _batch_worker_init() takes 1 positional argument but 2
+    were given`` in every spawn worker (BrokenProcessPool → KG build failed).
+    Verified unchanged in 3.21.0.
 
     MUST be a module-level function: spawn pickles the initializer by reference.
     """
@@ -110,9 +119,9 @@ def _batch_worker_init(config_snapshot) -> None:
         # freshly-imported, unpatched pipeline_utils and call it directly.
         from graphrag_toolkit.lexical_graph.indexing.utils.pipeline_utils import _init_worker
 
-        _init_worker(config_snapshot)
+        _init_worker(config_snapshot, *args)
     else:
-        init(config_snapshot)
+        init(config_snapshot, *args)
     _patch_graphrag_batch_request_body()
 
 

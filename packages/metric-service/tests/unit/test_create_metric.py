@@ -66,6 +66,33 @@ def _valid_body() -> dict:
     }
 
 
+def _fragment_body() -> dict:
+    """A valid fragment-only create body (no top-level expression)."""
+    return {
+        "name": "affinity_to",
+        "description": "Members with an affinity to a topic",
+        "dataSourceId": "ds-abc123",
+        "sourceTable": "members",
+        "fragment": {
+            "memberKey": "m.id",
+            "joins": [
+                {
+                    "table": "affinities",
+                    "alias": "a",
+                    "on": [{"left": "a.member_id", "right": "m.id"}],
+                    "relationship": "ONE_TO_MANY",
+                }
+            ],
+            "filters": [{"column": "a.topic_id", "op": "EQ", "param": "topic"}],
+            "parameters": [{"name": "topic", "type": "ENTITY"}],
+            "dimensions": {"region": "m.region"},
+        },
+    }
+
+
+# ── Validation tests ────────────────────────────────────────────────────
+
+
 class TestValidation:
     @patch("coa_metrics.api.create_metric._get_neptune")
     def test_missing_body_returns_400(self, mock_neptune: MagicMock) -> None:
@@ -124,9 +151,12 @@ class TestValidation:
 
     @patch("coa_metrics.api.create_metric._get_neptune")
     def test_flat_top_level_dialects_returns_400_with_shape_hint(self, mock_neptune: MagicMock) -> None:
-        """A flat top-level 'dialects' (no 'expression' wrapper) is
-        the reported mistake — the 400 message must hint at the correct nested
-        shape, not just Pydantic's generic 'Field required'."""
+        """A flat top-level 'dialects' (no 'expression' wrapper) leaves a metric
+        with neither an expression nor a fragment — the 400 must still hint at the
+        correct nested shape rather than only stating a field is missing.
+
+        ('expression' is optional now that a metric may be a typed fragment
+        instead, so Pydantic no longer rejects the missing wrapper itself.)"""
         body = _valid_body()
         del body["expression"]
         body["dialects"] = [{"dialect": "TRINO", "expression": "SUM(orders.total_amount)"}]
@@ -134,9 +164,33 @@ class TestValidation:
         resp = handler(_make_event(body=body), None)
         assert resp["statusCode"] == 400
         msg = json.loads(resp["body"])["message"]
-        assert "Field required" in msg
+        assert "either an expression or a fragment" in msg
         assert '"dialects"' in msg
         assert "must be nested" in msg
+
+    @patch("coa_metrics.api.create_metric._get_neptune")
+    def test_structurally_broken_fragment_returns_400(self, mock_neptune: MagicMock) -> None:
+        """A fragment whose filter references an undeclared parameter is rejected on
+        write, not persisted for the composer to refuse later."""
+        body = _fragment_body()
+        body["fragment"]["filters"] = [{"column": "a.topic_id", "op": "EQ", "param": "ghost"}]
+        mock_neptune.return_value.get_metric.return_value = None
+        resp = handler(_make_event(body=body), None)
+        assert resp["statusCode"] == 400
+        assert "undeclared parameter" in json.loads(resp["body"])["message"]
+        mock_neptune.return_value.create_metric.assert_not_called()
+
+    @patch("coa_metrics.api.create_metric._get_neptune")
+    def test_both_expression_and_fragment_keeps_the_fragment(self, mock_neptune: MagicMock) -> None:
+        """A metric is one or the other: beside a fragment, the expression is dropped and named in the warnings."""
+        body = _valid_body()
+        body["fragment"] = _fragment_body()["fragment"]
+        mock_neptune.return_value.get_metric.return_value = None
+        resp = handler(_make_event(body=body), None)
+        assert resp["statusCode"] == 201, resp["body"]
+        assert mock_neptune.return_value.create_metric.call_args[0][1].expression_dialects == []
+        warnings = json.loads(resp["body"]).get("warnings", [])
+        assert [w["field"] for w in warnings if w["field"] == "expression_ignored"] == ["expression_ignored"]
 
 
 class TestDataSourceIdFormat:
@@ -181,7 +235,7 @@ class TestSuccess:
     ) -> None:
         mock_neptune.return_value.get_metric.return_value = None  # doesn't exist
         mock_neptune.return_value.create_metric.return_value = None
-        mock_opensearch.return_value.embed_metric.return_value = None
+        mock_opensearch.return_value.embed_metrics.return_value = None
         mock_eventbridge.return_value.put_events.return_value = {}
 
         resp = handler(_make_event(body=_valid_body()), None)
@@ -192,6 +246,33 @@ class TestSuccess:
         assert body["metric"]["dataSourceId"] == "ds-abc123"
         assert body["metric"]["definedBy"] == "test@example.com"
         assert "effectiveFrom" in body["metric"]
+
+    @patch("coa_metrics.api.create_metric._get_eventbridge")
+    @patch("coa_metrics.api.create_metric._get_opensearch")
+    @patch("coa_metrics.api.create_metric._get_neptune")
+    def test_fragment_only_create_returns_201_and_round_trips(
+        self,
+        mock_neptune: MagicMock,
+        mock_opensearch: MagicMock,
+        mock_eventbridge: MagicMock,
+    ) -> None:
+        mock_neptune.return_value.get_metric.return_value = None
+        mock_eventbridge.return_value.put_events.return_value = {}
+
+        resp = handler(_make_event(body=_fragment_body()), None)
+
+        assert resp["statusCode"] == 201
+        body = json.loads(resp["body"])
+        # Soft validation must see the fragment — never "neither expression nor fragment".
+        assert not any(w["field"] in ("metric_body", "expression_xor_fragment") for w in body.get("warnings", []))
+        # a fragment metric is answered as a read answers it in model, never as main's shape without an expression
+        assert "metric" not in body and body["model"]["kind"] == "fragment"
+        assert "fragment" in body["model"] and "sql" not in body["model"]
+
+        # Stored metric carries the parsed fragment (enums lower-cased internally).
+        stored = mock_neptune.return_value.create_metric.call_args[0][1]
+        assert stored.fragment is not None
+        assert stored.fragment.filters[0].op == "eq"
 
     @patch("coa_metrics.api.create_metric._get_eventbridge")
     @patch("coa_metrics.api.create_metric._get_opensearch")
@@ -226,7 +307,7 @@ class TestSuccess:
 
         handler(_make_event(body=_valid_body()), None)
 
-        mock_opensearch.return_value.embed_metric.assert_called_once()
+        mock_opensearch.return_value.embed_metrics.assert_called_once()
 
     @patch("coa_metrics.api.create_metric._get_eventbridge")
     @patch("coa_metrics.api.create_metric._get_opensearch")
@@ -261,7 +342,7 @@ class TestSuccess:
         mock_eventbridge: MagicMock,
     ) -> None:
         mock_neptune.return_value.get_metric.return_value = None
-        mock_opensearch.return_value.embed_metric.side_effect = RuntimeError("OSS down")
+        mock_opensearch.return_value.embed_metrics.return_value = ["monthly_revenue"]
         mock_eventbridge.return_value.put_events.return_value = {}
 
         resp = handler(_make_event(body=_valid_body()), None)
@@ -708,3 +789,43 @@ class TestSourceTableEnforcement:
         resp = handler(_make_event(body=_valid_body()), None)
         assert resp["statusCode"] == 400, resp
         mock_neptune.create_metric.assert_not_called()
+
+
+class TestFragmentRejectedThroughTheRealRequestModel:
+    """Each defect goes through the generated Pydantic request model, as on the API.
+
+    Regression: model_dump() kept Enum members (str() == "ParamType.NUMBER"), so every
+    type-dependent fragment check silently passed and these were stored with a 201.
+    """
+
+    @pytest.mark.parametrize(
+        "mutate,needle",
+        [
+            (
+                lambda f: f["parameters"].append({"name": "t", "type": "NUMBER", "minimum": 5, "maximum": 1}),
+                "greater than maximum",
+            ),
+            (
+                lambda f: f["parameters"].append({"name": "t", "type": "NUMBER", "defaultValue": "abc"}),
+                "is not a number",
+            ),
+            (lambda f: f["parameters"].append({"name": "t", "type": "ENUM"}), "declares no allowedValues"),
+            (lambda f: f.update(measures=[{"name": "spend", "agg": "SUM"}]), "needs a column"),
+            (
+                lambda f: f.update(
+                    dimensionJoins={"x": {"table": "t; DROP", "alias": "w", "on": [{"left": "w.id", "right": "m.id"}]}}
+                ),
+                "not a valid SQL identifier",
+            ),
+            (lambda f: f.update(measures=[{"name": "n FROM secret --", "agg": "COUNT"}]), "not a valid SQL identifier"),
+        ],
+    )
+    @patch("coa_metrics.api.create_metric._get_neptune")
+    def test_defect_returns_400(self, mock_neptune: MagicMock, mutate, needle: str) -> None:
+        body = _fragment_body()
+        mutate(body["fragment"])
+        mock_neptune.return_value.get_metric.return_value = None
+        resp = handler(_make_event(body=body), None)
+        assert resp["statusCode"] == 400, resp["body"]
+        assert needle in json.loads(resp["body"])["message"]
+        mock_neptune.return_value.create_metric.assert_not_called()

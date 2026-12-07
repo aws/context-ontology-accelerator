@@ -4,11 +4,13 @@
 
 ## Overview
 
-Exposes Context Ontology Accelerator capabilities as 6 discoverable MCP tools for AI agents via Streamable HTTP
-on AgentCore Runtime (`--protocol MCP`, port 8000).
+Exposes seven core MCP tools and thirteen metric tools via Streamable HTTP on
+AgentCore Runtime (`--protocol MCP`, port 8000).
 
 **Architecture**: Thin protocol adapter on a separate AgentCore Runtime.
-- Discovery tools (list_metrics, describe_schema) invoke backend Lambdas directly via `lambda:InvokeFunction`
+- Discovery tools (`list_namespaces`, `list_metrics`, and `describe_schema`) invoke backend Lambdas directly via `lambda:InvokeFunction`
+- Metric tools (authoring, model import and validation, catalog, segments, evaluation and deletion) invoke the
+  metric-service Lambda directly the same way, with the REST operation's own method, path and body
 - Execution tools (query, translate_sparql, rag_retrieval, graph_traversal) delegate to the Context Manager via its AgentCore HTTP invocations endpoint
 - MCP server handles: MCP protocol framing, JWT extraction, pre-auth (Cedar), audit logging
 - Context Manager handles: orchestration, data access (Neptune, Athena, OpenSearch, Bedrock)
@@ -20,19 +22,62 @@ Needs DynamoDB (role resolution), Lambda invoke (discovery), and HTTPS egress (t
 
 | Tool | Category | Description |
 |------|----------|-------------|
-| `list_metrics` | Discovery | List governed metric definitions (name, description, dimensions) |
+| `list_namespaces` | Discovery | List namespaces visible to the authenticated direct user, paginated with `maxResults` and `nextToken`; explicit acting-agent assertions are refused |
+| `list_metrics` | Discovery | List readable metric definitions of every kind: `models` (every kind, `kind` is `raw`, `fragment` or `aggregate`) and `metrics` (raw SQL); `view="models"` or `view="metrics"` for one member |
 | `describe_schema` | Discovery | Describe ontology classes, properties, and data source tables |
 | `query` | Execution | End-to-end NL query with tiered resolution |
 | `translate_sparql` | Execution | Translate NL to SPARQL using the published ontology |
 | `rag_retrieval` | Execution | Retrieve semantically similar document chunks |
 | `graph_traversal` | Execution | Traverse the semantic graph for entity relationships |
+| `get_metric` | Metrics | Get one metric definition of any kind as `model`, with `metric` (its SQL) beside it for a raw SQL metric |
+| `validate_metric` | Metrics | Validate a metric definition without saving it |
+| `create_metric` | Metrics (writes, opt-in) | Create a metric definition |
+| `update_metric` | Metrics (writes, opt-in) | Replace a metric definition; turns a fragment metric into raw SQL only with `convertToRawSql=true` |
+| `compile_metrics` | Metrics | Show the SQL or SPARQL a metric call runs without executing it |
+| `get_metric_catalog` | Metrics | Read visible model entities, segments, metrics and schema |
+| `evaluate_metrics` | Metrics | Answer a structured SQL or Graph call under current grants |
+| `validate_metric_model` | Metrics | Validate inline model documents through `ImportMetrics` with `dryRun=true` |
+| `import_metric_model` | Metrics (writes, opt-in) | Atomically import inline model documents through `ImportMetrics` |
+| `list_segments` | Metrics | List readable segments with optional paging |
+| `get_segment` | Metrics | Read a segment by stable id |
+| `delete_segment` | Metrics (writes, opt-in) | Delete a segment subject to grants and reference checks |
+| `delete_metric` | Metrics (writes, opt-in) | Delete a metric of any kind by name; `view="metrics"` deletes raw SQL metrics only |
+
+The tools marked opt-in are registered only on a deployment that sets `mcp_metric_write_tools` (CDK context or the
+Terraform `mcp` root's variable; `SCL_MCP_METRIC_WRITE_TOOLS=true` for `scripts/deploy.sh`), which puts
+`MCP_METRIC_WRITE_TOOLS_ENABLED=true` on the runtime. Without it the server lists the other 15 tools only. For a local
+run, export `MCP_METRIC_WRITE_TOOLS_ENABLED=true` before starting the server. See
+[Deploying: MCP metric write tools](../../external-docs/content/deploying.md#mcp-metric-write-tools).
+
+See
+[Tool results and errors](../../external-docs/content/agent-access.md#tool-results-and-errors) for the core tools'
+`OK`/`EMPTY` states and stable semantic error codes. Every metric call requires an authenticated identity.
+
+Each metric tool takes the input keys of its Smithy operation (`GetMetric`, `ValidateMetric`, `CreateMetric`,
+`UpdateMetric`, `CompileMetrics`) and returns its output, so the MCP and REST surfaces answer the same input the
+same way. An agent authoring a metric reads it with `get_metric`, checks the change with `validate_metric`, then
+sends the whole definition to `update_metric` (a replacement, not a patch). For a fragment metric that definition
+includes its `fragment`: an `expression` with no `fragment` is refused (`409`, `kind_mismatch`) unless the agent
+passes `convertToRawSql=true`, which it should do only when the user asks for the conversion. `compile_metrics` takes the same call
+as EvaluateMetrics and returns the statement EvaluateMetrics hands to its query engine, or the refusal it would give.
+
+For model authoring, pass `dataSourceId` and `documents` to `validate_metric_model`, then the same arguments to
+`import_metric_model`. Each document is `{kind, key, document}`; supported kinds are dataset, relationship, entity,
+segment and metric. SQL models bind datasets to declared source tables. Graph models bind them to imported
+ontology classes, use `RDF_IRI` entity identities, and express segments as SPARQL patterns over allowed predicates.
+Read actual source schema with `describe_schema` rather than inventing identifiers. The adapters select the
+service's inline-document format and preserve its atomic import, dry-run, grant and reference checks.
+
+`get_metric_catalog`, `list_segments` and `get_segment` preserve the caller's independent `viewSource` and
+`viewOntology` rights. Model validation, import and deletion require `manageMetric` and an active namespace.
 
 ## Running Locally
 
 ```bash
-# Full mode (needs deployed metric-service + ontology-engine Lambdas + Context Manager)
+# Local startup with auth disabled (needs deployed service backends)
 SCL_AUTH_ENABLED=false \
 CM_RUNTIME_ARN=arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/your_cm_runtime \
+NAMESPACE_API_LAMBDA_ARN=arn:aws:lambda:us-east-1:123456789012:function:coa-dev-namespace-api \
 METRIC_SERVICE_LAMBDA_ARN=arn:aws:lambda:us-east-1:123456789012:function:coa-dev-metric-api \
 ONTOLOGY_PROXY_LAMBDA_ARN=arn:aws:lambda:us-east-1:123456789012:function:coa-dev-ontology-api-proxy \
   uv run python -m coa_mcp
@@ -40,6 +85,19 @@ ONTOLOGY_PROXY_LAMBDA_ARN=arn:aws:lambda:us-east-1:123456789012:function:coa-dev
 # Test with MCP Inspector
 npx @modelcontextprotocol/inspector uv run python -m coa_mcp
 ```
+
+The server listens on port 8000 (`SCL_MCP_PORT`), on `127.0.0.1` by default, so it cannot be reached from
+another host or from outside a Docker container. Set `SCL_MCP_HOST` to choose the address yourself. The deployed
+AgentCore container sets `SCL_MCP_HOST=0.0.0.0`, because AgentCore's ingress and authorizer sit in front of it. If
+you run the server in Docker locally with authentication on, set `SCL_MCP_HOST=0.0.0.0` inside the container and
+publish the port on loopback only (`-p 127.0.0.1:8000:8000`). With `SCL_AUTH_ENABLED=false` the server refuses to
+start unless `SCL_MCP_HOST` is a loopback address (`127.0.0.1`, `::1` or `localhost`).
+
+With `SCL_AUTH_ENABLED=false`, there is no authenticated caller. All metric tools,
+including `list_metrics`, and `describe_schema` refuse with **403** before contacting a
+backend. To exercise them, enable authentication and send a valid bearer token
+for a caller with access to the namespace. The `mcp-proxy` bridge described below
+authenticates requests as your own identity.
 
 ## IDE Integration (Kiro / Claude Desktop)
 
@@ -103,7 +161,10 @@ pointing `command` at the `dist/index.js` path from Step 1:
         "query",
         "translate_sparql",
         "rag_retrieval",
-        "graph_traversal"
+        "graph_traversal",
+        "get_metric",
+        "validate_metric",
+        "compile_metrics"
       ]
     }
   }
@@ -118,7 +179,11 @@ claude mcp add coa -- \
   node /absolute/path/to/mcp-proxy/dist/index.js
 ```
 
-Do **not** set `AWS_PROFILE` to a profile you don't have: the proxy uses the
+Leave `create_metric`, `update_metric`, `import_metric_model`, `delete_metric` and `delete_segment` out of
+`autoApprove`: they change the namespace's definitions, so the IDE should ask before each call. A deployment
+registers them only with `mcp_metric_write_tools` on.
+
+Do **not** set `AWS_PROFILE` to a profile you don't have — the proxy uses the
 default credential chain, and a bogus profile breaks SSM discovery.
 
 ### Step 3: Verify
@@ -127,7 +192,7 @@ Reconnect the `coa` server from the IDE's MCP panel (Kiro: Cmd+Shift+P →
 "Reconnect MCP Servers"), or just invoke a tool. The first call opens a browser
 for the Cognito login; after you sign in, `~/.scl/tokens.json` is written and the
 tools become available. Ask the agent to run `list_metrics` for a namespace you
-can access. A working setup returns the governed metrics.
+can access. A working setup returns the readable SQL and Graph metrics.
 
 ### Token / session lifetime
 
@@ -191,20 +256,35 @@ the server loads Cedar policies from DynamoDB and evaluates them before tool exe
 |----------|----------|-------------|
 | `ROLES_TABLE_NAME` | Yes (prod) | DynamoDB table containing Cedar policies per role. When empty, Cedar evaluation is skipped (local dev). |
 | `RRM_TABLE_NAME` | Yes (prod) | ResourceRoleMappings table for role resolution. |
+| `NAMESPACES_TABLE_NAME` | Yes (prod) | Namespaces table. A metric write tool reads the namespace's status so writes are refused while it is not ACTIVE, as on the REST API. When unset, write tools are refused. |
+| `NAMESPACE_API_LAMBDA_ARN` | Yes (`list_namespaces`) | Namespace API Lambda invoked for authoritative direct-user visibility filtering and pagination. The MCP stack sets it from the `/namespace/api-fn-arn` SSM parameter. |
 | `AWS_REGION` | Yes | AWS region for DynamoDB access. |
 
 ### Tool to Cedar Action Mapping
 
 | MCP Tool | Cedar Action | Required Role |
 |----------|-------------|---------------|
-| `list_metrics` | `viewNamespace` | data-analyst, data-steward, namespace-owner |
+| `list_namespaces` | Delegated to the namespace API `ListNamespaces` handler using direct-user identity and resolved global roles; no namespace-scoped MCP Cedar action | Authenticated direct user with an email claim; explicit acting-agent assertions are refused |
+| `list_metrics` | `readMetric` (on `Metric`) | data-analyst, data-steward, namespace-owner |
 | `describe_schema` | `viewNamespace` | data-analyst, data-steward, namespace-owner |
 | `query` | `query` | data-analyst, data-steward, namespace-owner |
 | `translate_sparql` | `query` | data-analyst, data-steward, namespace-owner |
 | `rag_retrieval` | `searchDocuments` | data-analyst, data-steward, namespace-owner |
 | `graph_traversal` | `viewNamespace` | data-analyst, data-steward, namespace-owner |
+| `get_metric` | `readMetric` | data-analyst, data-steward, namespace-maintainer, namespace-owner |
+| `compile_metrics` | `readMetric` | data-analyst, data-steward, namespace-maintainer, namespace-owner |
+| `validate_metric` | `manageMetric` | data-steward, namespace-maintainer, namespace-owner |
+| `create_metric` | `manageMetric` | data-steward, namespace-maintainer, namespace-owner |
+| `update_metric` | `manageMetric` | data-steward, namespace-maintainer, namespace-owner |
+| `get_metric_catalog`, `evaluate_metrics`, `list_segments`, `get_segment` | `readMetric` | data-analyst, data-steward, namespace-maintainer, namespace-owner |
+| `validate_metric_model`, `import_metric_model`, `delete_segment`, `delete_metric` | `manageMetric` | data-steward, namespace-maintainer, namespace-owner |
 
-The Playground/SSE path (context-manager) does not pass `cedar_action`, so Cedar evaluation does not apply to it. Every MCP tool passes one, and if `ROLES_TABLE_NAME` is unset the call is denied (fail closed).
+The metric tools use the REST API's action and resource type for the same operation (Cedar resource type
+`Metric`). Like the REST API, `manageMetric` tools are refused on a namespace that is not ACTIVE.
+
+The Playground/SSE path (context-manager) does not pass `cedar_action`, so Cedar evaluation does not apply to it. Namespace discovery is also an explicit exception: `list_namespaces` delegates visibility filtering to the namespace API's `ListNamespaces` handler using direct-user identity and persisted global roles. Other MCP tools pass a Cedar action, and if `ROLES_TABLE_NAME` is unset the call is denied (fail closed).
+
+The MCP role invokes the exact namespace API Lambda ARN, following the existing internal service-router pattern. That Lambda serves other namespace routes as well; IAM does not restrict the invocation event to `GET /namespaces`. Normal MCP callers cannot select the Lambda, route, method, or authorizer context.
 
 For Cedar policy syntax and schema, see `libs/common/src/coa_authorization/seed/`.
 

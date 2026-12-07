@@ -80,20 +80,40 @@ class TestListDatasourcesFiltering:
 
         assert result == []
 
-    def test_includes_jdbc_database_source(self):
+    @pytest.mark.parametrize(
+        ("sk", "name", "source_sub_type", "tables_discovered", "tables_approved", "expected"),
+        [
+            pytest.param("SRC#jdbc1", "jdbc-db", "JDBC_DATABASE", 10, 10, "jdbc1", id="includes_jdbc_database_source"),
+            # The DATABASE sub-types are an inline literal tuple here rather than the
+            pytest.param(
+                "SRC#conn1", "acme-sap", "CUSTOM_CONNECTOR", 4, 4, "conn1", id="includes_custom_connector_source"
+            ),
+            # Missing this sub-type fails CLOSED: the source never appears in the workbench's
+            pytest.param(
+                "SRC#dbx1",
+                "acme-databricks",
+                "DATABRICKS_SQL_WAREHOUSE",
+                6,
+                6,
+                "dbx1",
+                id="includes_databricks_sql_warehouse_source",
+            ),
+        ],
+    )
+    def test_list_datasources(self, sk, name, source_sub_type, tables_discovered, tables_approved, expected):
         from coa_ontology.induce_catalog import list_datasources
 
         request, mock_resource = _make_request(
             [
                 {
                     "PK": "NS#ns1",
-                    "SK": "SRC#jdbc1",
-                    "name": "jdbc-db",
+                    "SK": sk,
+                    "name": name,
                     "status": "APPROVED",
                     "sourceType": "DATABASE",
-                    "sourceSubType": "JDBC_DATABASE",
-                    "tablesDiscovered": 10,
-                    "tablesApproved": 10,
+                    "sourceSubType": source_sub_type,
+                    "tablesDiscovered": tables_discovered,
+                    "tablesApproved": tables_approved,
                     "namespaceId": "ns1",
                 },
             ]
@@ -103,126 +123,44 @@ class TestListDatasourcesFiltering:
             result = list_datasources(request, "ns1")
 
         assert len(result) == 1
-        assert result[0]["datasourceId"] == "jdbc1"
+        assert result[0]["datasourceId"] == expected
 
-    def test_includes_custom_connector_source(self):
-        """The DATABASE sub-types are an inline literal tuple here rather than the
-        Smithy enum, so a sub-type renamed or added upstream drops out of induction
-        silently — the source simply stops appearing, with no error anywhere."""
+    @pytest.mark.parametrize(
+        ("sk", "name", "status", "source_type", "source_sub_type", "tables_discovered", "tables_approved"),
+        [
+            # An unrecognised DATABASE sub-type is dropped rather than induced on a guess.
+            pytest.param(
+                "SRC#future1",
+                "not-yet-supported",
+                "APPROVED",
+                "DATABASE",
+                "SOME_FUTURE_WAREHOUSE",
+                1,
+                1,
+                id="excludes_an_unknown_database_sub_type",
+            ),
+            pytest.param("SRC#doc1", "my-docs", "COMPLETED", "DOCUMENTS", "S3", 0, 0, id="excludes_document_s3_source"),
+            pytest.param(
+                "SRC#up1", "upload", "COMPLETED", "DOCUMENTS", "LOCAL_UPLOAD", 0, 0, id="excludes_local_upload_source"
+            ),
+        ],
+    )
+    def test_list_datasources_table(
+        self, sk, name, status, source_type, source_sub_type, tables_discovered, tables_approved
+    ):
         from coa_ontology.induce_catalog import list_datasources
 
         request, mock_resource = _make_request(
             [
                 {
                     "PK": "NS#ns1",
-                    "SK": "SRC#conn1",
-                    "name": "acme-sap",
-                    "status": "APPROVED",
-                    "sourceType": "DATABASE",
-                    "sourceSubType": "CUSTOM_CONNECTOR",
-                    "tablesDiscovered": 4,
-                    "tablesApproved": 4,
-                    "namespaceId": "ns1",
-                },
-            ]
-        )
-
-        with patch("boto3.resource", return_value=mock_resource):
-            result = list_datasources(request, "ns1")
-
-        assert len(result) == 1
-        assert result[0]["datasourceId"] == "conn1"
-
-    def test_includes_databricks_sql_warehouse_source(self):
-        """Missing this sub-type fails CLOSED: the source never appears in the workbench's
-        datasource list, so it can never be induced, with no error raised anywhere."""
-        from coa_ontology.induce_catalog import list_datasources
-
-        request, mock_resource = _make_request(
-            [
-                {
-                    "PK": "NS#ns1",
-                    "SK": "SRC#dbx1",
-                    "name": "acme-databricks",
-                    "status": "APPROVED",
-                    "sourceType": "DATABASE",
-                    "sourceSubType": "DATABRICKS_SQL_WAREHOUSE",
-                    "tablesDiscovered": 6,
-                    "tablesApproved": 6,
-                    "namespaceId": "ns1",
-                },
-            ]
-        )
-
-        with patch("boto3.resource", return_value=mock_resource):
-            result = list_datasources(request, "ns1")
-
-        assert len(result) == 1
-        assert result[0]["datasourceId"] == "dbx1"
-
-    def test_excludes_an_unknown_database_sub_type(self):
-        """An unrecognised DATABASE sub-type is dropped rather than induced on a guess."""
-        from coa_ontology.induce_catalog import list_datasources
-
-        request, mock_resource = _make_request(
-            [
-                {
-                    "PK": "NS#ns1",
-                    "SK": "SRC#future1",
-                    "name": "not-yet-supported",
-                    "status": "APPROVED",
-                    "sourceType": "DATABASE",
-                    "sourceSubType": "SOME_FUTURE_WAREHOUSE",
-                    "tablesDiscovered": 1,
-                    "tablesApproved": 1,
-                    "namespaceId": "ns1",
-                },
-            ]
-        )
-
-        with patch("boto3.resource", return_value=mock_resource):
-            result = list_datasources(request, "ns1")
-
-        assert result == []
-
-    def test_excludes_document_s3_source(self):
-        from coa_ontology.induce_catalog import list_datasources
-
-        request, mock_resource = _make_request(
-            [
-                {
-                    "PK": "NS#ns1",
-                    "SK": "SRC#doc1",
-                    "name": "my-docs",
-                    "status": "COMPLETED",
-                    "sourceType": "DOCUMENTS",
-                    "sourceSubType": "S3",
-                    "tablesDiscovered": 0,
-                    "tablesApproved": 0,
-                    "namespaceId": "ns1",
-                },
-            ]
-        )
-
-        with patch("boto3.resource", return_value=mock_resource):
-            result = list_datasources(request, "ns1")
-
-        assert result == []
-
-    def test_excludes_local_upload_source(self):
-        from coa_ontology.induce_catalog import list_datasources
-
-        request, mock_resource = _make_request(
-            [
-                {
-                    "PK": "NS#ns1",
-                    "SK": "SRC#up1",
-                    "name": "upload",
-                    "status": "COMPLETED",
-                    "sourceType": "DOCUMENTS",
-                    "sourceSubType": "LOCAL_UPLOAD",
-                    "tablesDiscovered": 0,
-                    "tablesApproved": 0,
+                    "SK": sk,
+                    "name": name,
+                    "status": status,
+                    "sourceType": source_type,
+                    "sourceSubType": source_sub_type,
+                    "tablesDiscovered": tables_discovered,
+                    "tablesApproved": tables_approved,
                     "namespaceId": "ns1",
                 },
             ]

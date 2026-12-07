@@ -13,6 +13,9 @@ const ACTIVE_STATUSES = new Set([
   "APPROVING",
   "REJECTING",
   "DELETING",
+  // A stop's cleanup runs for minutes; keep polling so the page reaches
+  // SCAN_STOPPED or STOP_FAILED without a reload.
+  "STOPPING",
 ]);
 const POLL_INTERVAL_MS = 10_000;
 

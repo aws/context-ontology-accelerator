@@ -6,6 +6,54 @@
  * SSE streaming request/response schema.
  */
 
+import type {
+  Clarification,
+  ClarificationAnswer,
+  ClarificationOption,
+} from "@coa/data-layer-client";
+
+/** Every member of a generated shape present: what a validated response carries. */
+type Present<T> = { readonly [K in keyof T]-?: NonNullable<T[K]> };
+
+/** One meaning of an ambiguous question, after the response was validated. */
+export type ClarificationOptionView = Present<ClarificationOption>;
+
+/**
+ * A follow-up returned instead of an answer (Smithy `Clarification`), after the
+ * response was validated, so every member is present.
+ */
+export interface ClarificationView extends Omit<
+  Present<Clarification>,
+  "options"
+> {
+  readonly options: readonly ClarificationOptionView[];
+}
+
+/**
+ * A reply to a clarification: the `query` to send, the `answersClarification`
+ * option, and the text the chat shows as the user's turn. For a chosen option
+ * the query is the option's reworded question; for the user's own answer it is
+ * the original question, and the typed text goes in `answersClarification.text`.
+ */
+export interface ClarificationReply {
+  readonly query: string;
+  readonly answersClarification: Present<Pick<ClarificationAnswer, "id">> &
+    Pick<ClarificationAnswer, "text">;
+  readonly display: string;
+}
+
+/** What a clarification reply sent, kept on the user message so retry resends it. */
+export type SentClarificationRequest = Pick<
+  ClarificationReply,
+  "query" | "answersClarification"
+>;
+
+/**
+ * The longest typed answer the contract accepts, in Unicode code points
+ * (Smithy `NaturalLanguageQuery`, `@length(max: 4000)`).
+ */
+export const MAX_CLARIFICATION_ANSWER_CHARS = 4000;
+
 /** A single message in a conversation history (user or assistant turn). */
 export interface HistoryMessage {
   role: string;
@@ -21,6 +69,11 @@ export interface HistoryMessage {
     sparqlGenerated?: string;
     guardrailBlocked?: boolean;
     graphContext?: GraphContextItem | GraphContextEntity[];
+    /** Validated on restore like a live response's, so it is `unknown` here. */
+    clarification?: unknown;
+    /** Validated on restore like a live response's. */
+    subAnswers?: unknown;
+    sqlSources?: unknown;
     metadata?: {
       modelId?: string;
       namespace?: string;
@@ -56,7 +109,8 @@ export type QueryStrategy =
   | "nl_to_sql"
   | "ontop_first"
   | "nl_to_sql_first"
-  | "deep-reasoning";
+  | "deep-reasoning"
+  | "nl_to_sparql";
 
 /** Session summary for history sidebar listing. */
 export interface SessionSummary {
@@ -74,11 +128,39 @@ export interface PlaygroundRequest {
   sessionId?: string;
   profile?: Record<string, unknown>;
   options?: Record<string, unknown>;
+  /** An EvaluateMetrics call sent by a structured sample prompt; serve answers it through the engine route. */
+  structuredRequest?: Record<string, unknown>;
 }
 
 export interface ConfidenceScore {
-  score: number;
+  /** 0-1, when serve reports one; missing stays missing, never 0. */
+  score?: number;
   rationale: string;
+}
+
+/**
+ * A single per-row SHACL conformance warning (runtime validation).
+ * Informational only — the row is still returned. `row` is the 0-based index
+ * into resultRows; `shape` is the violated property/shape URI; `message` is the
+ * human-readable pyshacl reason.
+ */
+export interface ConformanceWarning {
+  row: number;
+  shape: string;
+  message: string;
+  /** Local name of the violated SHACL constraint component
+   * (e.g. "MaxInclusiveConstraintComponent"). Used to group violations by
+   * constraint kind in the trace UI; optional (older traces omit it). */
+  component?: string;
+  /** True when the violated value was DERIVED by a SHACL-AF `sh:rule` at query
+   * time rather than asserted by a source row. Distinguishes "the source data is
+   * bad" from "a rule inferred a value that then failed a check". Derived
+   * triples are validated then discarded — never returned as query data. */
+  derived?: boolean;
+  /** Entity IRI of the violating node for the Tier-3 graph source (there is no
+   * result row — the warning identifies the namespace instance that failed).
+   * Absent for the row (Tier-1/Tier-2) source. */
+  focusNode?: string;
 }
 
 export interface TraceStep {
@@ -89,6 +171,14 @@ export interface TraceStep {
   toolUsed?: string;
   parallelGroup?: string;
   wallMs?: number;
+  /** SHACL runtime validation warnings — present only on the shacl_validate step. */
+  conformanceWarnings?: ConformanceWarning[];
+  /** Positions (0-based) of every result row a rule flagged, apart from the
+   * capped `conformanceWarnings`; positions only. Capped: see `flaggedRowCount`. */
+  flaggedRows?: number[];
+  /** How many distinct result rows were flagged; above `flaggedRows.length`
+   * when that list is capped. */
+  flaggedRowCount?: number;
 }
 
 export interface QueryResult {
@@ -108,6 +198,15 @@ export interface QueryResult {
   /** Execution mode that produced this result; when absent the panel falls
    *  back to the tier label. */
   executionMode?: ExecutionMode;
+  /**
+   * Set when the question has more than one meaning: the follow-up and its
+   * options. `synthesizedAnswer` carries the same text as prose.
+   */
+  clarification?: ClarificationView;
+  /** Each part's or step's answer, for a compound or task answer. */
+  subAnswers?: SubAnswerView[];
+  /** The queries the answer's `[^sql:n]` tags name. */
+  sqlSources?: SqlSourceView[];
   metadata?: {
     suppressedRows?: number;
     modelId?: string;
@@ -115,6 +214,19 @@ export interface QueryResult {
     principal?: string;
     [key: string]: unknown;
   };
+}
+
+/** One part's or step's answer (Smithy `SubAnswer`); `sub:n` cites step `sqn`. */
+export interface SubAnswerView {
+  readonly id: string;
+  readonly question: string;
+  readonly answer?: string;
+}
+
+/** A query behind the answer's figures (Smithy `SqlSource`), cited as `sql:n`. */
+export interface SqlSourceView {
+  readonly id: string;
+  readonly query?: string;
 }
 
 export interface SupportingContentItem {
@@ -194,6 +306,9 @@ export interface StepEvent extends StreamingEventBase {
     durationMs: number;
     detail?: string;
     toolUsed?: string;
+    conformanceWarnings?: ConformanceWarning[];
+    flaggedRows?: number[];
+    flaggedRowCount?: number;
   };
 }
 
@@ -240,6 +355,11 @@ export interface ChatMessage {
   requestId?: string;
   /** Links an assistant message to the user message it responds to. */
   replyToId?: string;
+  /**
+   * On a user message that replied to a clarification: what was sent, which
+   * differs from `content` when the user typed their own answer. Retry resends it.
+   */
+  request?: SentClarificationRequest;
 
   // Streaming state (populated progressively by events)
   stage?: string;

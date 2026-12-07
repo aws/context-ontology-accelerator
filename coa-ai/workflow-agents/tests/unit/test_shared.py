@@ -21,8 +21,11 @@ from coa_workflow_agents.tools._shared import (
     envelope_items,
     read_local_file,
     redact_presigned_urls,
+    refuse_existing,
     safe_relative_path,
     tolerate_initial_not_found,
+    write_local_file,
+    write_new_local_file,
 )
 from structlog.testing import capture_logs
 
@@ -174,6 +177,13 @@ def test_read_local_file_reads_within_bounds_and_refuses_empty_or_oversized(tmp_
             read_local_file(name, label="path", max_bytes=3)
 
 
+def test_read_local_file_refuses_a_fifo_without_blocking(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    os.mkfifo(tmp_path / "pipe.json")
+    with pytest.raises(ValueError, match="not a regular file"):
+        read_local_file("pipe.json", label="path")
+
+
 def test_datasource_ids_reads_top_level_and_metadata_in_either_case():
     assert datasource_ids({"datasourceId": "d1", "metadata": {"datasource_ids": ["d2", None, 3]}}) == ["d1", "d2", "3"]
     assert datasource_ids({"metadata": "not a dict"}) == []
@@ -190,6 +200,68 @@ def test_safe_relative_path_rejects_a_symlink_that_points_outside_the_working_di
         safe_relative_path("link/file.ttl", label="path")
     with pytest.raises(ValueError, match="escapes"):
         read_local_file("link/file.ttl", label="path")
+
+
+def test_write_local_file_creates_a_private_file_and_refuses_an_existing_one(tmp_path):
+    fresh = tmp_path / "new.ttl"
+    write_local_file(str(fresh), b"x")
+    assert fresh.read_bytes() == b"x"
+    assert fresh.stat().st_mode & 0o777 == 0o600
+    with pytest.raises(FileExistsError):
+        write_local_file(str(fresh), b"y")
+    assert fresh.read_bytes() == b"x"
+
+
+def test_write_local_file_removes_the_partial_file_when_the_write_fails(tmp_path, monkeypatch):
+    def failing_fdopen(fd, mode):
+        os.close(fd)
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(os, "fdopen", failing_fdopen)
+    with pytest.raises(OSError, match="No space"):
+        write_local_file(str(tmp_path / "out.ttl"), b"x")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_write_local_file_closes_the_descriptor_when_fdopen_itself_fails(tmp_path, monkeypatch):
+    closed: list[int] = []
+    real_close = os.close
+
+    def failing_fdopen(fd, mode):
+        raise MemoryError
+
+    def spying_close(fd):
+        closed.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(os, "fdopen", failing_fdopen)
+    monkeypatch.setattr(os, "close", spying_close)
+    with pytest.raises(MemoryError):
+        write_local_file(str(tmp_path / "out.ttl"), b"x")
+    assert len(closed) == 1 and list(tmp_path.iterdir()) == []
+
+
+def test_refuse_existing_and_write_new_local_file_never_replace_a_file_or_a_link(tmp_path):
+    kept = tmp_path / "kept.ttl"
+    kept.write_text("mine")
+    (tmp_path / "link.ttl").symlink_to(kept)
+    for name in ("kept.ttl", "link.ttl"):
+        with pytest.raises(ValueError, match="already exists"):
+            refuse_existing(str(tmp_path / name), "path")
+        with pytest.raises(ValueError, match="already exists"):
+            write_new_local_file(str(tmp_path / name), b"x", "path")
+    refuse_existing(str(tmp_path / "new.ttl"), "path")
+    write_new_local_file(str(tmp_path / "new.ttl"), b"x", "path")
+    assert kept.read_text() == "mine" and (tmp_path / "new.ttl").read_bytes() == b"x"
+
+
+def test_write_local_file_refuses_a_symlink_and_leaves_its_target_alone(tmp_path):
+    target = tmp_path / "target.txt"
+    target.write_text("keep")
+    os.symlink(target, tmp_path / "link.ttl")
+    with pytest.raises(OSError):
+        write_local_file(str(tmp_path / "link.ttl"), b"overwritten")
+    assert target.read_text() == "keep"
 
 
 def _paged(*pages: dict[str, Any]):
@@ -240,3 +312,18 @@ def test_the_item_limit_event_logs_the_cap_not_a_count():
     with capture_logs() as logs:
         collect_pages_capped(fetch, max_items=2)
     assert logs == [{"event": "collect_pages.item_limit_reached", "max_items": 2, "log_level": "warning"}]
+
+
+def test_read_local_file_judges_the_opened_path_for_hidden_parts_and_extensions(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".secret.ttl").write_text("a")
+    (tmp_path / "notes.txt").write_text("a")
+    (tmp_path / "ok.ttl").write_text("a")
+    (tmp_path / "link.ttl").symlink_to(tmp_path / ".secret.ttl")
+    with pytest.raises(ValueError, match="hidden"):
+        read_local_file(".secret.ttl", label="path")
+    with pytest.raises(ValueError, match="hidden"):
+        read_local_file("link.ttl", label="path", extensions=(".ttl",))
+    with pytest.raises(ValueError, match="must be a .ttl file"):
+        read_local_file("notes.txt", label="path", extensions=(".ttl",))
+    assert read_local_file("ok.ttl", label="path", extensions=(".ttl", ".owl"))[1] == b"a"

@@ -48,6 +48,7 @@ MANIFEST_GLOBS = (
     "pyproject.toml",
     "package.json",
     "infra/package.json",
+    "examples/*/package.json",
     "libs/*/pyproject.toml",
     "libs/*/package.json",
     "packages/*/pyproject.toml",

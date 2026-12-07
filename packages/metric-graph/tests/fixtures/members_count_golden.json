@@ -1,0 +1,68 @@
+{
+ "base": "96cb0b621584dc02638f3f6903d6d483fd3d2fef",
+ "requests": {
+  "members_interest_jazz": {
+   "conditions": [
+    {
+     "metric": "interest",
+     "preset": "jazz_direct"
+    }
+   ],
+   "read": "members"
+  },
+  "count_interest_jazz": {
+   "conditions": [
+    {
+     "metric": "interest",
+     "preset": "jazz_direct"
+    }
+   ],
+   "read": "count"
+  },
+  "count_two_conditions": {
+   "conditions": [
+    {
+     "metric": "soccer_demographic",
+     "preset": "soccer_female"
+    },
+    {
+     "metric": "interest",
+     "preset": "jazz_direct"
+    }
+   ],
+   "read": "count"
+  },
+  "members_example": {
+   "conditions": [
+    {
+     "metric": "soccer_demographic",
+     "preset": "soccer_female"
+    },
+    {
+     "metric": "interest",
+     "preset": "jazz_direct"
+    }
+   ],
+   "read": "members"
+  },
+  "count_params": {
+   "conditions": [
+    {
+     "metric": "interest",
+     "params": {
+      "target": "https://example.test/entity/soccer",
+      "minimum": 7
+     }
+    }
+   ],
+   "read": "count"
+  }
+ },
+ "queries": {
+  "members_interest_jazz": "SELECT DISTINCT ?member WHERE {\n  GRAPH <https://example.test/graph/primary> {\n    ?member <https://example.test/schema/affinity> ?c0_v1 .\n    ?c0_v1 <https://example.test/schema/target> <https://example.test/entity/jazz> .\n    ?c0_v1 <https://example.test/schema/strength> ?c0_v5 .\n    ?c0_v1 <https://example.test/schema/category> \"direct\"^^<http://www.w3.org/2001/XMLSchema#string> .\n    FILTER (isNumeric(?c0_v5) && ?c0_v5 >= \"6.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>)\n  }\n}\nORDER BY ASC(isIRI(?member)) ?member\nLIMIT 21",
+  "count_interest_jazz": "SELECT (COUNT(DISTINCT ?member) AS ?count) (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE {\n  GRAPH <https://example.test/graph/primary> {\n    ?member <https://example.test/schema/affinity> ?c0_v1 .\n    ?c0_v1 <https://example.test/schema/target> <https://example.test/entity/jazz> .\n    ?c0_v1 <https://example.test/schema/strength> ?c0_v5 .\n    ?c0_v1 <https://example.test/schema/category> \"direct\"^^<http://www.w3.org/2001/XMLSchema#string> .\n    FILTER (isNumeric(?c0_v5) && ?c0_v5 >= \"6.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>)\n  }\n}\nLIMIT 1",
+  "count_two_conditions": "SELECT (COUNT(DISTINCT ?member) AS ?count) (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE {\n  GRAPH <https://example.test/graph/primary> {\n    ?member <https://example.test/schema/gender> <https://example.test/entity/female> .\n    ?member <https://example.test/schema/affinity> ?c0_v2 .\n    ?c0_v2 <https://example.test/schema/target> <https://example.test/entity/soccer> .\n    ?c0_v2 <https://example.test/schema/strength> ?c0_v6 .\n    ?c0_v2 <https://example.test/schema/category> \"direct\"^^<http://www.w3.org/2001/XMLSchema#string> .\n    FILTER (isNumeric(?c0_v6) && ?c0_v6 >= \"6.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>)\n    ?member <https://example.test/schema/affinity> ?c1_v1 .\n    ?c1_v1 <https://example.test/schema/target> <https://example.test/entity/jazz> .\n    ?c1_v1 <https://example.test/schema/strength> ?c1_v5 .\n    ?c1_v1 <https://example.test/schema/category> \"direct\"^^<http://www.w3.org/2001/XMLSchema#string> .\n    FILTER (isNumeric(?c1_v5) && ?c1_v5 >= \"6.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>)\n  }\n}\nLIMIT 1",
+  "members_example": "SELECT DISTINCT ?member WHERE {\n  GRAPH <https://example.test/graph/primary> {\n    ?member <https://example.test/schema/gender> <https://example.test/entity/female> .\n    ?member <https://example.test/schema/affinity> ?c0_v2 .\n    ?c0_v2 <https://example.test/schema/target> <https://example.test/entity/soccer> .\n    ?c0_v2 <https://example.test/schema/strength> ?c0_v6 .\n    ?c0_v2 <https://example.test/schema/category> \"direct\"^^<http://www.w3.org/2001/XMLSchema#string> .\n    FILTER (isNumeric(?c0_v6) && ?c0_v6 >= \"6.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>)\n    ?member <https://example.test/schema/affinity> ?c1_v1 .\n    ?c1_v1 <https://example.test/schema/target> <https://example.test/entity/jazz> .\n    ?c1_v1 <https://example.test/schema/strength> ?c1_v5 .\n    ?c1_v1 <https://example.test/schema/category> \"direct\"^^<http://www.w3.org/2001/XMLSchema#string> .\n    FILTER (isNumeric(?c1_v5) && ?c1_v5 >= \"6.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>)\n  }\n}\nORDER BY ASC(isIRI(?member)) ?member\nLIMIT 21",
+  "count_params": "SELECT (COUNT(DISTINCT ?member) AS ?count) (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE {\n  GRAPH <https://example.test/graph/primary> {\n    ?member <https://example.test/schema/affinity> ?c0_v1 .\n    ?c0_v1 <https://example.test/schema/target> <https://example.test/entity/soccer> .\n    ?c0_v1 <https://example.test/schema/strength> ?c0_v5 .\n    ?c0_v1 <https://example.test/schema/category> \"direct\"^^<http://www.w3.org/2001/XMLSchema#string> .\n    FILTER (isNumeric(?c0_v5) && ?c0_v5 >= \"7.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>)\n  }\n}\nLIMIT 1"
+ }
+}

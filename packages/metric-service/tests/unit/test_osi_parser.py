@@ -8,6 +8,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import yaml
+from coa_metrics import coa_native, osi_parser
 from coa_metrics.osi_parser import (
     MAX_SQL_EXPRESSION_LENGTH,
     OsiAiContext,
@@ -729,3 +731,82 @@ metrics:
         ext = result.document.metrics[0].custom_extensions
         assert ext is not None
         assert ext.ontology_concepts == ["Revenue"]
+
+
+class TestMergeKeysAreBounded:
+    """A merge key (``<<``) copies the pairs it names, so a short chain of them is held to the alias cap."""
+
+    @staticmethod
+    def _merge_chain(levels: int) -> str:
+        lines = ["a0: &a0 {k: v}"]
+        lines += [f"a{i}: &a{i} {{<<: [*a{i - 1}, *a{i - 1}]}}" for i in range(1, levels + 1)]
+        return "\n".join(lines) + "\n"
+
+    def test_merge_chain_over_the_cap_is_a_located_refusal(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(osi_parser, "_MAX_ALIAS_VALUES", 1_000)
+        result = parse_osi_yaml(self._merge_chain(12))
+        assert not result.success
+        assert len(result.errors) == 1
+        message = result.errors[0].message
+        assert "Invalid YAML" in message
+        assert "merge keys" in message
+        assert "line " in message
+
+    def test_short_merge_chain_is_refused_before_it_copies_past_the_cap(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Read in full, 24 levels copy about 33 million pairs; the refusal stops at the cap. Counted, not timed: a
+        # wall-clock bound failed on a loaded CI runner.
+        copied: list[int] = []
+        merge = osi_parser._ExactLoader._merge_pairs
+
+        def counting(loader: osi_parser._ExactLoader, node: object, value_node: object) -> list[object]:
+            pairs = merge(loader, node, value_node)
+            copied.append(len(pairs))
+            return pairs
+
+        monkeypatch.setattr(osi_parser._ExactLoader, "_merge_pairs", counting)
+        content = self._merge_chain(24)
+        assert len(content) < 1_000
+        result = parse_osi_yaml(content)
+        assert not result.success
+        assert "merge keys" in result.errors[0].message
+        assert sum(copied) <= osi_parser._MAX_ALIAS_VALUES
+
+    def test_a_merge_key_still_merges(self) -> None:
+        loaded, findings = osi_parser.load_yaml("base: &b {x: 1, y: 2}\nmore:\n  <<: [*b, {x: 9, z: 3}]\n  y: 5\n")
+        assert loaded["more"] == {"x": 1, "y": 5, "z": 3}
+        assert findings == []
+
+
+class TestAnEqualsKeyIsText:
+    """A plain ``=`` key is the text "=" (yaml.safe_load reads it so), never a refused value-tagged key."""
+
+    def test_a_document_holding_an_equals_key_parses(self) -> None:
+        content = (
+            MINIMAL_OSI_YAML + "    custom_extensions:\n      - vendor_name: ACME\n        data:\n          =: equals\n"
+        )
+        result = parse_osi_yaml(content)
+        assert result.errors == []
+        assert result.success
+
+    def test_the_equals_key_reads_as_text(self) -> None:
+        loaded, findings = osi_parser.load_yaml("a:\n  =: 1\n")
+        assert loaded == {"a": {"=": 1}}
+        assert findings == []
+
+
+@pytest.mark.parametrize("text", ["a\x85b", "a\u2028b", "a\u2029b", "a\x9fb", "naïve 日本"])
+def test_a_yaml_export_reads_back_as_written(text: str) -> None:
+    """U+0085, U+2028 and U+2029 are YAML line breaks: written raw they read back as a space."""
+    doc = OsiDocument(
+        metrics=[
+            OsiMetric(
+                name="m",
+                description=text,
+                expression=[OsiDialectExpression(dialect="ANSI_SQL", expression="COUNT(*)")],
+            )
+        ]
+    )
+    result = parse_osi_yaml(serialize_osi_yaml(doc))
+    assert result.document is not None
+    assert result.document.metrics[0].description == text
+    assert yaml.safe_load(coa_native.dump_yaml({"description": text})) == {"description": text}

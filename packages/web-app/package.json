@@ -1,6 +1,6 @@
 {
   "name": "coa-web-app",
-  "version": "0.3.11",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -9,7 +9,7 @@
     "pack:mcp-proxy": "node scripts/pack-mcp-proxy.mjs",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "lint": "eslint src/ && prettier --check src/",
+    "lint": "eslint --max-warnings 0 src/ && prettier --check src/",
     "format": "eslint --fix src/ && prettier --write src/",
     "format:check": "prettier --check src/",
     "test": "vitest run --coverage",
@@ -37,9 +37,11 @@
     "react-intersection-observer": "10.0.3",
     "react-markdown": "^10.1.0",
     "react-router-dom": "^7.18.4",
-    "remark-gfm": "^4.0.1"
+    "remark-gfm": "^4.0.1",
+    "yaml": "2.9.0"
   },
   "devDependencies": {
+    "@axe-core/playwright": "4.14.0",
     "@eslint/js": "^10.0.1",
     "@playwright/test": "1.61.0",
     "@testing-library/jest-dom": "^6.9.1",

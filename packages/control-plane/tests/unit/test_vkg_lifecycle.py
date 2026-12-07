@@ -94,9 +94,15 @@ class TestTeardownVkgService:
         assert mock_time.sleep.call_count == 2
 
     @patch.dict("os.environ", {"AWS_REGION": "us-east-1", "VKG_CLUSTER_ARN": "", "RESOURCE_PREFIX": ""})
+    @patch("coa_control_plane.namespace.cleanup._delete_vkg_task_role")
     @patch("coa_control_plane.namespace.cleanup.boto3")
-    def test_skips_when_cluster_not_configured(self, mock_boto3):
+    def test_skips_when_cluster_not_configured(self, mock_boto3, mock_delete_role):
+        """No cluster ARN: teardown builds no ECS/Cloud Map/log client, but it still
+        deletes the per-namespace task role, which the reload Lambda creates
+        independently of the cluster (skipping it would leak the role)."""
         cleanup.teardown_vkg_service("skip-ns")
+
+        mock_delete_role.assert_called_once_with("us-east-1", "skip-ns", "vkg-task-skip-ns")
         mock_boto3.client.assert_not_called()
 
     @patch.dict("os.environ", ENV)
@@ -118,6 +124,38 @@ class TestTeardownVkgService:
         td_paginator.paginate.assert_called_once_with(familyPrefix="coa-dev-vkg-test-ns", status="ACTIVE")
         deregistered = [c.kwargs["taskDefinition"] for c in mock_ecs.deregister_task_definition.call_args_list]
         assert deregistered == [f"{td}coa-dev-vkg-test-ns:1", f"{td}coa-dev-vkg-test-ns:2"]  # not test-ns2's
+
+    @patch.dict("os.environ", ENV)
+    @patch("coa_control_plane.namespace.cleanup._delete_vkg_task_role")
+    @patch("coa_control_plane.namespace.cleanup.boto3")
+    def test_deletes_the_namespaces_task_role(self, mock_boto3, mock_delete_role):
+        """Teardown removes the namespace's own VKG task role, named as the reload Lambda built it."""
+        mock_ecs = MagicMock()
+        mock_ecs.delete_service.return_value = {"service": {"status": "DRAINING"}}
+        mock_sd = MagicMock()
+        mock_sd.get_paginator.return_value.paginate.return_value = [{"Services": []}]
+        mock_boto3.client.side_effect = lambda service, **kw: mock_ecs if service == "ecs" else mock_sd
+
+        cleanup.teardown_vkg_service("test-ns")
+
+        mock_delete_role.assert_called_once_with("us-east-1", "test-ns", f"{RESOURCE_PREFIX}-dev-vkg-task-test-ns")
+
+    @patch.dict("os.environ", {**ENV, "RESOURCE_PREFIX": ""})
+    @patch("coa_control_plane.namespace.cleanup._delete_vkg_task_role")
+    @patch("coa_control_plane.namespace.cleanup.boto3")
+    def test_deletes_task_role_with_empty_prefix(self, mock_boto3, mock_delete_role):
+        """With no RESOURCE_PREFIX the role name is the unprefixed ``vkg-task-<ns>``
+        form — the same branch ``_vkg_task_role_name`` takes in the reload Lambda —
+        so teardown deletes exactly the role the Lambda created."""
+        mock_ecs = MagicMock()
+        mock_ecs.delete_service.return_value = {"service": {"status": "DRAINING"}}
+        mock_sd = MagicMock()
+        mock_sd.get_paginator.return_value.paginate.return_value = [{"Services": []}]
+        mock_boto3.client.side_effect = lambda service, **kw: mock_ecs if service == "ecs" else mock_sd
+
+        cleanup.teardown_vkg_service("test-ns")
+
+        mock_delete_role.assert_called_once_with("us-east-1", "test-ns", "vkg-task-test-ns")
 
     @patch.dict("os.environ", ENV)
     @patch("coa_control_plane.namespace.cleanup.boto3")
@@ -162,6 +200,9 @@ def aws_stubs(monkeypatch):
     stubs = {name: Stubber(client) for name, client in clients.items()}
     monkeypatch.setattr(cleanup, "boto3", SimpleNamespace(client=lambda name, **_: clients[name]))
     monkeypatch.setattr(cleanup.time, "sleep", lambda _seconds: None)
+    # Per-namespace task-role deletion builds its own IAM client and is covered by
+    # TestDeleteVkgTaskRole; these ECS/Cloud Map/log teardown tests ignore it.
+    monkeypatch.setattr(cleanup, "_delete_vkg_task_role", lambda *_args, **_kwargs: None)
     for stub in stubs.values():
         stub.activate()
     yield SimpleNamespace(ecs=stubs["ecs"], sd=stubs["servicediscovery"], logs=stubs["logs"])
@@ -369,3 +410,62 @@ class TestTeardownVkgServiceDeletesLogGroups:
         assert logger.error.call_args.args[0] == "vkg_log_group_delete_failed"
         assert logger.error.call_args.kwargs["log_group"] == "/ecs/coa-dev-vkg-ns1"
         assert "AccessDeniedException" in logger.error.call_args.kwargs["error"]
+
+
+@pytest.mark.unit
+class TestDeleteVkgTaskRole:
+    """_delete_vkg_task_role removes the per-namespace VKG task role and its inline policy."""
+
+    ROLE_NAME = "coa-dev-vkg-task-ns1"
+
+    @staticmethod
+    def _mock_iam():
+        mock_iam = MagicMock()
+        mock_iam.exceptions.NoSuchEntityException = type("NoSuchEntityException", (Exception,), {})
+        return mock_iam
+
+    @patch("coa_control_plane.namespace.cleanup.boto3")
+    def test_deletes_inline_policies_then_the_role(self, mock_boto3):
+        mock_iam = self._mock_iam()
+        paginator = MagicMock()
+        paginator.paginate.return_value = [{"PolicyNames": ["ontology-read"]}]
+        mock_iam.get_paginator.return_value = paginator
+        mock_boto3.client.return_value = mock_iam
+
+        cleanup._delete_vkg_task_role("us-east-1", "ns1", self.ROLE_NAME)
+
+        paginator.paginate.assert_called_once_with(RoleName=self.ROLE_NAME)
+        mock_iam.delete_role_policy.assert_called_once_with(RoleName=self.ROLE_NAME, PolicyName="ontology-read")
+        mock_iam.delete_role.assert_called_once_with(RoleName=self.ROLE_NAME)
+
+    @patch("coa_control_plane.namespace.cleanup.boto3")
+    def test_absent_role_is_not_an_error(self, mock_boto3):
+        mock_iam = self._mock_iam()
+        paginator = MagicMock()
+        paginator.paginate.side_effect = mock_iam.exceptions.NoSuchEntityException("gone")
+        mock_iam.get_paginator.return_value = paginator
+        mock_boto3.client.return_value = mock_iam
+
+        with patch.object(cleanup, "logger") as logger:
+            cleanup._delete_vkg_task_role("us-east-1", "ns1", self.ROLE_NAME)
+
+        mock_iam.delete_role.assert_not_called()
+        logger.error.assert_not_called()
+
+    @patch("coa_control_plane.namespace.cleanup.boto3")
+    def test_delete_failure_is_raised(self, mock_boto3):
+        """A non-NoSuchEntity failure is logged at error level with the role name and
+        re-raised, so DeletePlatform fails retryably instead of leaking the role."""
+        mock_iam = self._mock_iam()
+        paginator = MagicMock()
+        paginator.paginate.return_value = [{"PolicyNames": []}]
+        mock_iam.get_paginator.return_value = paginator
+        mock_iam.delete_role.side_effect = RuntimeError("throttled")
+        mock_boto3.client.return_value = mock_iam
+
+        with patch.object(cleanup, "logger") as logger, pytest.raises(RuntimeError, match="throttled"):
+            cleanup._delete_vkg_task_role("us-east-1", "ns1", self.ROLE_NAME)
+
+        logger.error.assert_called_once()
+        assert logger.error.call_args.args[0] == "vkg_task_role_delete_failed"
+        assert logger.error.call_args.kwargs["role_name"] == self.ROLE_NAME

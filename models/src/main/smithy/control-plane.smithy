@@ -18,15 +18,46 @@ use com.amazon.semanticcontext.grant#DeletePlatformGrant
 use com.amazon.semanticcontext.grant#ListNamespaceGrants
 use com.amazon.semanticcontext.grant#ListPlatformGrants
 use com.amazon.semanticcontext.grant#ListPrincipalGrants
+use com.amazon.semanticcontext.graphstudio#ApplyStudioChangeSet
+use com.amazon.semanticcontext.graphstudio#ApplyStudioChanges
+use com.amazon.semanticcontext.graphstudio#CheckStudioQuestion
+use com.amazon.semanticcontext.graphstudio#DeleteStudioQuestion
+use com.amazon.semanticcontext.graphstudio#DiscardStudioChangeSet
+use com.amazon.semanticcontext.graphstudio#GetStudioAcceptPreview
+use com.amazon.semanticcontext.graphstudio#GetStudioChecks
+use com.amazon.semanticcontext.graphstudio#GetStudioDraft
+use com.amazon.semanticcontext.graphstudio#GetStudioGraph
+use com.amazon.semanticcontext.graphstudio#GetStudioTerm
+use com.amazon.semanticcontext.graphstudio#ListStudioChangeSets
+use com.amazon.semanticcontext.graphstudio#ListStudioEvents
+use com.amazon.semanticcontext.graphstudio#ListStudioHistory
+use com.amazon.semanticcontext.graphstudio#ListStudioQuestions
+use com.amazon.semanticcontext.graphstudio#OpenStudioDraft
+use com.amazon.semanticcontext.graphstudio#PreviewStudioChangeSet
+use com.amazon.semanticcontext.graphstudio#PutStudioQuestion
+use com.amazon.semanticcontext.graphstudio#RebaseStudioDraft
+use com.amazon.semanticcontext.graphstudio#RedoStudioChange
+use com.amazon.semanticcontext.graphstudio#RunStudioQuery
+use com.amazon.semanticcontext.graphstudio#SearchStudioTerms
+use com.amazon.semanticcontext.graphstudio#SendStudioMessage
+use com.amazon.semanticcontext.graphstudio#UndoStudioChange
 use com.amazon.semanticcontext.metric#BulkDeleteMetrics
+use com.amazon.semanticcontext.metric#CompileMetrics
 use com.amazon.semanticcontext.metric#CreateMetric
 use com.amazon.semanticcontext.metric#DeleteMetric
+use com.amazon.semanticcontext.metric#DeleteSegment
+use com.amazon.semanticcontext.metric#EvaluateMetrics
+use com.amazon.semanticcontext.metric#ExportMetrics
 use com.amazon.semanticcontext.metric#ExportOsi
+use com.amazon.semanticcontext.metric#GetEvaluateCatalog
 use com.amazon.semanticcontext.metric#GetImportJob
 use com.amazon.semanticcontext.metric#GetMetric
 use com.amazon.semanticcontext.metric#GetOsiUploadUrl
+use com.amazon.semanticcontext.metric#GetSegment
+use com.amazon.semanticcontext.metric#ImportMetrics
 use com.amazon.semanticcontext.metric#ImportOsi
 use com.amazon.semanticcontext.metric#ListMetrics
+use com.amazon.semanticcontext.metric#ListSegments
 use com.amazon.semanticcontext.metric#UpdateMetric
 use com.amazon.semanticcontext.metric#ValidateMetric
 use com.amazon.semanticcontext.namespace#CreateNamespace
@@ -36,6 +67,7 @@ use com.amazon.semanticcontext.namespace#ListNamespaces
 use com.amazon.semanticcontext.namespace#UpdateNamespace
 use com.amazon.semanticcontext.namespace#UpdateNamespaceStatus
 use com.amazon.semanticcontext.ontologygraph#DeleteOntology
+use com.amazon.semanticcontext.ontologygraph#DeployOntologyVersion
 use com.amazon.semanticcontext.ontologygraph#DownloadOntology
 use com.amazon.semanticcontext.ontologygraph#FetchOntology
 use com.amazon.semanticcontext.ontologygraph#GetGraphClass
@@ -43,30 +75,48 @@ use com.amazon.semanticcontext.ontologygraph#GetGraphDatatypeProperty
 use com.amazon.semanticcontext.ontologygraph#GetGraphObjectProperty
 use com.amazon.semanticcontext.ontologygraph#GetIngestStatus
 use com.amazon.semanticcontext.ontologygraph#GetOntology
+use com.amazon.semanticcontext.ontologygraph#GetOntologyDeployment
 use com.amazon.semanticcontext.ontologygraph#GetOntologyOverview
 use com.amazon.semanticcontext.ontologygraph#GetOntologyUploadUrl
+use com.amazon.semanticcontext.ontologygraph#GetOntologyVersion
 use com.amazon.semanticcontext.ontologygraph#GraphSearch
 use com.amazon.semanticcontext.ontologygraph#IngestOntologyFromS3
 use com.amazon.semanticcontext.ontologygraph#ListOntologies
+use com.amazon.semanticcontext.ontologygraph#ListOntologyVersions
 use com.amazon.semanticcontext.ontologygraph#UploadOntology
 use com.amazon.semanticcontext.ontologyinduction#AcceptProposal
 use com.amazon.semanticcontext.ontologyinduction#CancelProposal
 use com.amazon.semanticcontext.ontologyinduction#CompileConstraints
+use com.amazon.semanticcontext.ontologyinduction#CreateRule
+use com.amazon.semanticcontext.ontologyinduction#DeleteRule
+use com.amazon.semanticcontext.ontologyinduction#DraftRule
+use com.amazon.semanticcontext.ontologyinduction#DryRunRules
+use com.amazon.semanticcontext.ontologyinduction#GetDryRunRulesJob
 use com.amazon.semanticcontext.ontologyinduction#GetInductionJob
 use com.amazon.semanticcontext.ontologyinduction#GetInferConstraintsJob
+use com.amazon.semanticcontext.ontologyinduction#GetInferRulesJob
 use com.amazon.semanticcontext.ontologyinduction#GetProposal
 use com.amazon.semanticcontext.ontologyinduction#GetProposalUploadUrls
 use com.amazon.semanticcontext.ontologyinduction#GetProposalValidationJob
+use com.amazon.semanticcontext.ontologyinduction#GetRule
+use com.amazon.semanticcontext.ontologyinduction#GetRuleImportJob
+use com.amazon.semanticcontext.ontologyinduction#GetRuleTurtle
+use com.amazon.semanticcontext.ontologyinduction#GetRuleUploadUrl
+use com.amazon.semanticcontext.ontologyinduction#ImportRules
 use com.amazon.semanticcontext.ontologyinduction#InferConstraints
+use com.amazon.semanticcontext.ontologyinduction#InferRules
 use com.amazon.semanticcontext.ontologyinduction#ListFoundationalOntologies
 use com.amazon.semanticcontext.ontologyinduction#ListInducedDatasources
 use com.amazon.semanticcontext.ontologyinduction#ListInductionJobs
 use com.amazon.semanticcontext.ontologyinduction#ListProposals
+use com.amazon.semanticcontext.ontologyinduction#ListRules
 use com.amazon.semanticcontext.ontologyinduction#LoadFoundationalOntology
+use com.amazon.semanticcontext.ontologyinduction#PublishRules
 use com.amazon.semanticcontext.ontologyinduction#RejectProposals
 use com.amazon.semanticcontext.ontologyinduction#RepairProposalDatatypes
 use com.amazon.semanticcontext.ontologyinduction#StartInduction
 use com.amazon.semanticcontext.ontologyinduction#UpdateProposal
+use com.amazon.semanticcontext.ontologyinduction#UpdateRule
 use com.amazon.semanticcontext.ontologyinduction#ValidateProposal
 use com.amazon.semanticcontext.role#GetNamespaceRole
 use com.amazon.semanticcontext.role#ListNamespaceRoles
@@ -88,6 +138,7 @@ use com.amazon.semanticcontext.unifiedsources#RejectSource
 use com.amazon.semanticcontext.unifiedsources#RescanSource
 use com.amazon.semanticcontext.unifiedsources#ReviewSourceColumn
 use com.amazon.semanticcontext.unifiedsources#ReviewSourceTable
+use com.amazon.semanticcontext.unifiedsources#StopSourceIngestion
 use com.amazon.semanticcontext.unifiedsources#UpdateSourceColumnMetadata
 use com.amazon.semanticcontext.unifiedsources#UpdateSourceMetadata
 use com.amazon.semanticcontext.unifiedsources#UpdateSourceTableKeys
@@ -154,6 +205,7 @@ service ControlPlaneService {
         GetSource
         DeleteSource
         RescanSource
+        StopSourceIngestion
         GetSourceUploadUrls
         ListSourceTables
         ListSourceScanJobs
@@ -179,8 +231,16 @@ service ControlPlaneService {
         UpdateMetric
         DeleteMetric
         ValidateMetric
+        EvaluateMetrics
+        CompileMetrics
+        ListSegments
+        GetSegment
+        DeleteSegment
+        GetEvaluateCatalog
         BulkDeleteMetrics
+        ImportMetrics
         ImportOsi
+        ExportMetrics
         ExportOsi
         GetOsiUploadUrl
         GetImportJob
@@ -202,6 +262,22 @@ service ControlPlaneService {
         GetProposalValidationJob
         RepairProposalDatatypes
         GetInferConstraintsJob
+        // ── Governance → Rules (standalone SHACL CRUD) ─────────────────
+        CreateRule
+        GetRule
+        GetRuleTurtle
+        ListRules
+        UpdateRule
+        DeleteRule
+        DraftRule
+        PublishRules
+        InferRules
+        GetInferRulesJob
+        GetRuleUploadUrl
+        ImportRules
+        GetRuleImportJob
+        DryRunRules
+        GetDryRunRulesJob
         // ── Foundational ontologies ─────────────────────────────────────
         ListFoundationalOntologies
         LoadFoundationalOntology
@@ -220,6 +296,37 @@ service ControlPlaneService {
         GetGraphObjectProperty
         GetGraphDatatypeProperty
         GetOntologyOverview
+        // ── Ontology versions ───────────────────────────────────────────
+        ListOntologyVersions
+        GetOntologyVersion
+        DeployOntologyVersion
+        GetOntologyDeployment
+        // ── Ontology designer ──────────────────────────────────────
+        OpenStudioDraft
+        GetStudioDraft
+        GetStudioGraph
+        GetStudioTerm
+        SearchStudioTerms
+        ApplyStudioChanges
+        UndoStudioChange
+        RedoStudioChange
+        ListStudioHistory
+        RebaseStudioDraft
+        GetStudioAcceptPreview
+        // ── Ontology designer assistant ────────────────────────────
+        SendStudioMessage
+        ListStudioEvents
+        ListStudioChangeSets
+        PreviewStudioChangeSet
+        ApplyStudioChangeSet
+        DiscardStudioChangeSet
+        // ── Ontology designer checks, queries and questions ────────
+        GetStudioChecks
+        RunStudioQuery
+        ListStudioQuestions
+        PutStudioQuestion
+        DeleteStudioQuestion
+        CheckStudioQuestion
     ]
     errors: [
         ValidationError

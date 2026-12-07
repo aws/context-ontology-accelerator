@@ -29,7 +29,12 @@ import structlog
 from coa_common.logging import setup_logging
 from coa_control_plane_server.models.scan_trigger import ScanTrigger
 
-from coa_sources.api.sources_handler import _automated_rescan_skip_reason, _handle_rescan
+from coa_sources.api.sources_handler import (
+    _TRIGGER_OUTLIVED_SOURCE,
+    _automated_rescan_skip_reason,
+    _disable_event_rule,
+    _handle_rescan,
+)
 
 setup_logging(os.environ.get("LOG_LEVEL", "INFO"))
 logger = structlog.get_logger(__name__)
@@ -70,6 +75,15 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
 
         try:
             skip_reason = _automated_rescan_skip_reason(namespace_id, source_id, ScanTrigger.EVENT)
+            if skip_reason in _TRIGGER_OUTLIVED_SOURCE and not _disable_event_rule(source_id):
+                # The rule outlived its source and routes every later change in
+                # the database here until something removes it.
+                logger.error(
+                    "rescan_trigger_reap_failed",
+                    namespace_id=namespace_id,
+                    source_id=source_id,
+                    trigger="event_rule",
+                )
             if skip_reason:
                 # Consumed, not failed: a message for a source whose event
                 # re-scans are off (or that is not a database source) will never

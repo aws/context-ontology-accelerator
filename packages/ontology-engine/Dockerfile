@@ -38,7 +38,7 @@ RUN pip install --no-cache-dir /tmp/control-plane-server/ && rm -rf /tmp/control
 # Install ontology-engine dependencies, then remediate the two packages scanners flag
 # as HIGH, in the SAME final layer (a separate RUN would leave the old versions in a
 # lower layer that scanners still attribute to the image):
-#   - setuptools (CVE-2025-47273): build toolchain, not a declared dependency — bump it.
+#   - setuptools (CVE-2025-47273, GHSA-xmj3-9gf7-h52w): build toolchain, not a declared dependency — bump it.
 #     pip is NOT upgraded (see scripts/pip_sbom_check.py).
 #   - msgpack: an ORPHAN — nothing in first-party code or any installed package imports
 #     or declares it (verified via grep + pipdeptree --reverse); it is pulled in
@@ -46,7 +46,7 @@ RUN pip install --no-cache-dir /tmp/control-plane-server/ && rm -rf /tmp/control
 #     a patched-but-dead package (`pip uninstall -y` is a no-op exit 0 if it is absent).
 COPY packages/ontology-engine/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt && \
-    pip install --no-cache-dir --upgrade "setuptools>=78.1.1" && \
+    pip install --no-cache-dir --upgrade "setuptools>=84.2.1" && \
     pip uninstall -y msgpack
 
 # Strip the unused Pellet reasoner that owlready2 vendors. Tier-1 validation uses

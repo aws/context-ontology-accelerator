@@ -21,6 +21,20 @@ from coa_serve.tier2.sql_firewall import (
 
 _DENY_SSN = {"columnDenylist": {"customers": ["ssn"]}}
 _SSN = "Access denied to column(s): customers.ssn"
+
+# The real columns of the tables these tests read, as the source scan records them.
+# A qualified name on a table under a columnDenylist is checked against them.
+_SCANNED_COLUMNS = {
+    "public.customers": {"id", "name", "ssn", "email", "tags", "region", "customer_id"},
+    "public.orders": {"id", "customer_id", "cust_id", "amount", "status", "ssn", "name", "total"},
+}
+
+
+@pytest.fixture(autouse=True)
+def _scanned_columns(scan_columns):
+    return scan_columns(_SCANNED_COLUMNS)
+
+
 _WHOLE_ROW = "Access denied: whole-row reference may expose restricted columns of 'customers'"
 
 
@@ -37,6 +51,15 @@ class TestSQLFirewallValidate:
     def test_accepts_simple_select(self):
         fw = SQLFirewall()
         fw.validate("SELECT id, name FROM orders WHERE id > 5")
+
+    @pytest.mark.parametrize(
+        ("sql", "reason"),
+        [("SELECT (", "Failed to parse SQL statement"), ("SELECT 1; SELECT 2", "Expected a single SQL statement")],
+    )
+    def test_parse_failure_reports_the_reason(self, sql, reason):
+        with pytest.raises(UnsafeSQLError) as error:
+            SQLFirewall().validate(sql)
+        assert str(error.value) == reason
 
     def test_accepts_subquery(self):
         fw = SQLFirewall()
@@ -893,6 +916,30 @@ class TestNamespaceSQLScope:
         with pytest.raises(NamespaceSQLScopeError, match="not available in the requested namespace"):
             self._validate_jdbc("SELECT * FROM sclds_b.sales.customers")
 
+    def test_jdbc_bare_name_single_onboarded_schema_is_allowed(self):
+        """A bare name is placeable (and later qualified) when the selected source
+        has exactly one onboarded schema."""
+        assert self._validate_jdbc("SELECT * FROM orders", frozenset({"sales"}))
+
+    def test_jdbc_bare_name_multiple_onboarded_schemas_is_denied(self):
+        """A bare name on a source with several onboarded schemas cannot be placed,
+        so it is refused rather than left for the engine's search_path to resolve."""
+        with pytest.raises(NamespaceSQLScopeError, match="unqualified"):
+            self._validate_jdbc("SELECT * FROM orders", frozenset({"sales", "crm"}))
+
+    def test_jdbc_bare_name_no_onboarded_schema_is_denied(self):
+        """A bare name with zero onboarded schemas has nowhere to resolve → refused."""
+        with pytest.raises(NamespaceSQLScopeError, match="unqualified"):
+            self._validate_jdbc("SELECT * FROM orders", frozenset())
+
+    def test_jdbc_bare_cte_reference_is_not_refused(self):
+        """A bare reference to a CTE is not a stored table, so the bare-name rule
+        does not refuse it even on a multi-schema source."""
+        assert self._validate_jdbc(
+            "WITH recent AS (SELECT id FROM sales.orders) SELECT id FROM recent",
+            frozenset({"sales", "crm"}),
+        )
+
     def _validate_redshift(self, sql: str) -> bool:
         """The Redshift executor's re-check of its rewritten statement."""
         return SQLFirewall.validate_namespace_sql_scope(
@@ -946,6 +993,53 @@ class TestParseErrorLogsOmitSql:
 @pytest.mark.unit
 class TestSameNamedTableGrants:
     """Two databases holding a table of one name: a database-qualified grant tells them apart."""
+
+    def test_empty_string_table_allowlist_entry_denies_unqualified_table(self):
+        for entry in ("", "   "):
+            result = SQLFirewall().evaluate("SELECT id FROM customers", profile={"tableAllowlist": [entry]})
+            assert result.denied
+            assert result.authorized_sql == ""
+
+    @pytest.mark.parametrize(
+        ("grant", "sql"),
+        [
+            ("crm.customers", 'SELECT id FROM "crm.customers"'),
+            ("my.db.customers", 'SELECT id FROM "my.db".customers'),
+            ("crm.customers.v2", 'SELECT id FROM crm."customers.v2"'),
+        ],
+    )
+    def test_quoted_identifier_component_with_a_dot_fails_closed(self, grant, sql):
+        result = SQLFirewall().evaluate(sql, profile={"tableAllowlist": [grant]})
+        assert result.denied
+        assert result.authorized_sql == ""
+
+    def test_quoted_identifier_component_with_a_dot_fails_closed_without_a_table_list(self):
+        result = SQLFirewall().evaluate('SELECT id FROM "crm.customers"', profile={})
+        assert result.denied
+        assert result.authorized_sql == ""
+
+    def test_three_part_column_denylist_key_denies_exact_reference(self):
+        result = SQLFirewall().evaluate(
+            "SELECT ssn FROM othercat.crm_db.customers",
+            profile={"columnDenylist": {"othercat.crm_db.customers": ["ssn"]}},
+        )
+        assert result.denied
+        assert result.authorized_sql == ""
+        assert "customers.ssn" in result.reason
+
+    def test_four_part_reference_not_authorized_by_shorter_entry(self):
+        result = SQLFirewall().evaluate(
+            "SELECT id FROM region.othercat.crm_db.customers",
+            profile={"tableAllowlist": ["othercat.crm_db.customers"]},
+        )
+        assert result.denied
+        assert result.authorized_sql == ""
+
+    def test_non_glue_catalog_exact_allowlist_entry_allows_exact_reference(self):
+        sql = "SELECT id FROM othercat.crm_db.customers"
+        result = SQLFirewall().evaluate(sql, profile={"tableAllowlist": ["othercat.crm_db.customers"]})
+        assert not result.denied
+        assert result.authorized_sql == sql
 
     @pytest.mark.parametrize(
         "sql",
@@ -1389,9 +1483,10 @@ class TestWholeRowReferences:
             "SELECT row_to_json(c) FROM customers c",
             "SELECT json_agg(customers) FROM customers",
             "SELECT CAST(c AS VARCHAR) FROM customers c",
-            # PostgreSQL functional notation: ssn(c) is c.ssn.
-            "SELECT ssn(c) FROM customers c",
-            "SELECT (c).ssn FROM customers c",
+            # ``ssn(c)`` functional notation (an unlisted name) is now refused up
+            # front by the function allowlist and never reaches this
+            # column-authorization path; see the allowlist suite
+            # (test_sql_firewall_function_allowlist.py).
             "SELECT (c).* FROM customers c",
             # Schema-qualified table name as a value.
             "SELECT crm.customers FROM crm.customers",
@@ -1411,6 +1506,11 @@ class TestWholeRowReferences:
         result = SQLFirewall().evaluate(sql, profile=_DENY_SSN, dialect=dialect)
         assert result.denied
         assert result.reason == _WHOLE_ROW
+
+    @pytest.mark.parametrize("dialect", ["trino", "postgres"])
+    def test_parenthesized_row_attribute_is_refused_before_column_resolution(self, dialect):
+        with pytest.raises(UnsafeSQLError, match="Ambiguous SQL function"):
+            SQLFirewall().evaluate("SELECT (c).ssn FROM customers c", profile=_DENY_SSN, dialect=dialect)
 
     def test_qualified_denylist_key_applies(self):
         result = SQLFirewall().evaluate(
@@ -1667,7 +1767,8 @@ class TestAliasHidesOwnTableName:
             "SELECT (SELECT orders.ssn FROM orders o LIMIT 1) FROM customers orders",
             "SELECT (SELECT to_json(orders) FROM orders o LIMIT 1) FROM customers orders",
             "SELECT (SELECT orders.* FROM orders o LIMIT 1) FROM customers orders",
-            "SELECT (SELECT ssn(orders) FROM orders o LIMIT 1) FROM customers orders",
+            # ``ssn(orders)`` functional notation (an unlisted name) is now
+            # refused up front by the function allowlist; see the allowlist suite.
             "SELECT (SELECT orders FROM orders o LIMIT 1) FROM customers orders",
             'SELECT (SELECT "orders".ssn FROM orders o LIMIT 1) FROM customers orders',
             "SELECT (SELECT orders.ssn FROM crm.orders o LIMIT 1) FROM customers orders",
@@ -1898,23 +1999,28 @@ class TestTableFunctionsRefused:
         assert refs.tables == frozenset()
 
     def test_authorization_denial_names_the_refused_relation_and_logs_it(self):
-        # T-SQL's legacy hint form parses as a call that names no stored table, so
-        # the safety check allows it but the authorization check cannot see
-        # `customers`. It is refused with its own reason, not a parse error.
         sql = "SELECT o.id FROM orders o JOIN customers (NOLOCK) ON 1 = 1"
+        target = sqlglot.parse_one(sql, read="tsql").args["joins"][0].this.this
+        # sqlglot reads the legacy hint as either a table hint or an anonymous call.
+        if isinstance(target, sqlglot.exp.Identifier):
+            reason = "Access denied to table(s): customers"
+            relation_warnings = []
+        else:
+            assert isinstance(target, sqlglot.exp.Anonymous)
+            reason = "Query reads a relation the firewall cannot attribute to stored tables: TableFunction(customers)"
+            relation_warnings = [{"event": "sql_firewall_unattributed_relation", "reason": "TableFunction(customers)"}]
+        firewall = SQLFirewall()
         with structlog.testing.capture_logs() as logs:
-            result = SQLFirewall().evaluate(sql, profile=self._ALLOW_ORDERS, dialect="tsql")
-        assert result.denied
-        assert result.reason == (
-            "Query reads a relation the firewall cannot attribute to stored tables: TableFunction(customers)"
-        )
-        events = [e for e in logs if e["event"] == "sql_firewall_unattributed_relation"]
-        assert events == [
-            {
-                "event": "sql_firewall_unattributed_relation",
-                "reason": "TableFunction(customers)",
-                "log_level": "warning",
-            }
+            result = firewall.evaluate(sql, profile=self._ALLOW_ORDERS, dialect="tsql")
+        assert result.denied and not result.authorized_sql and result.reason == reason
+        warnings = [
+            {k: v for k, v in event.items() if k != "log_level"}
+            for event in logs
+            if event["event"].startswith("sql_firewall_") and event["log_level"] == "warning"
+        ]
+        assert warnings == [
+            *relation_warnings,
+            {"event": "sql_firewall_evaluate", "decision": "deny", "reason": reason},
         ]
 
     @pytest.mark.parametrize(
@@ -2104,3 +2210,136 @@ class TestSQLFirewallAuthorizesWhatEachEngineRuns:
         assert "ssn" in engine_columns
         result = SQLFirewall().evaluate(sql, profile={"columnDenylist": {"customers": ["ssn"]}})
         assert result.denied
+
+
+# PostgreSQL built-ins that run a query, or read a relation, schema, database,
+# large object or server directory named in an argument, and return the result.
+# The firewall sees only the outer statement, so the relation inside the call
+# escapes the table/column/scope checks; the database runs the text with the
+# source's stored credential. Every one must be refused as a dangerous function.
+_QUERY_TEXT_FUNCTIONS = [
+    # XML export family.
+    "query_to_xml",
+    "query_to_xml_and_xmlschema",
+    "query_to_xmlschema",
+    "table_to_xml",
+    "table_to_xml_and_xmlschema",
+    "table_to_xmlschema",
+    "cursor_to_xml",
+    "cursor_to_xmlschema",
+    "schema_to_xml",
+    "schema_to_xml_and_xmlschema",
+    "schema_to_xmlschema",
+    "database_to_xml",
+    "database_to_xml_and_xmlschema",
+    "database_to_xmlschema",
+    # Full-text search over a query given as text.
+    "ts_stat",
+    "ts_rewrite",
+    # Large-object readers.
+    "lo_get",
+    "loread",
+    # Server-directory listers.
+    "pg_ls_logdir",
+    "pg_ls_waldir",
+    "pg_ls_tmpdir",
+    "pg_ls_archive_statusdir",
+    "pg_ls_logicalmapdir",
+    "pg_ls_logicalsnapdir",
+    "pg_ls_replslotdir",
+    # dblink entrypoints that run or fetch a remote query.
+    "dblink_send_query",
+    "dblink_get_result",
+    "dblink_open",
+    "dblink_fetch",
+    # Activity-stats functions that expose concurrent sessions' query text under
+    # the shared credential.
+    "pg_stat_get_activity",
+    "pg_stat_statements",
+    "pg_stat_statements_info",
+]
+
+
+def _mixed_case(name: str) -> str:
+    """``name`` with alternating letter case, to prove matching is case-insensitive."""
+    return "".join(ch.upper() if i % 2 else ch.lower() for i, ch in enumerate(name))
+
+
+def _call_spellings(fn: str) -> list[str]:
+    """The call to ``fn`` bare, schema-qualified, and in mixed case."""
+    return [f"{fn}('a', 'b')", f"pg_catalog.{fn}('a', 'b')", f"{_mixed_case(fn)}('a', 'b')"]
+
+
+def _placements(call: str) -> list[str]:
+    """``call`` placed in the select list, WHERE, a subquery, a CTE and ORDER BY."""
+    return [
+        f"SELECT {call} AS v FROM orders",
+        f"SELECT id FROM orders WHERE {call} IS NOT NULL",
+        f"SELECT id FROM orders WHERE id IN (SELECT {call} FROM customers)",
+        f"WITH c AS (SELECT {call} AS v FROM orders) SELECT v FROM c",
+        f"SELECT id FROM orders ORDER BY {call}",
+    ]
+
+
+@pytest.mark.unit
+class TestQueryTextFunctionsRefused:
+    """Each PostgreSQL built-in that runs a query or reads a relation by argument is refused.
+
+    Refused by ``validate`` in the ``trino`` and ``postgres`` dialects and by
+    ``evaluate`` under a ``tableAllowlist`` and a ``columnDenylist`` profile,
+    wherever the call sits (select list, WHERE, subquery, CTE, ORDER BY), bare
+    and schema-qualified, in any letter case. These are the same relations the
+    outer statement's checks cannot see, so the denial must come from the
+    dangerous-function gate (raising ``UnsafeSQLError``), before authorization.
+    """
+
+    _ALLOWLIST = {"tableAllowlist": ["orders", "customers"]}
+    _DENYLIST = {"columnDenylist": {"orders": ["secret"]}}
+
+    @pytest.mark.parametrize("fn", _QUERY_TEXT_FUNCTIONS)
+    @pytest.mark.parametrize("dialect", ["trino", "postgres"])
+    def test_validate_refuses_everywhere(self, fn: str, dialect: str):
+        fw = SQLFirewall()
+        for call in _call_spellings(fn):
+            for sql in _placements(call):
+                with pytest.raises(UnsafeSQLError, match="Function not allowed"):
+                    fw.validate(sql, dialect=dialect)
+
+    @pytest.mark.parametrize("fn", _QUERY_TEXT_FUNCTIONS)
+    @pytest.mark.parametrize("dialect", ["trino", "postgres"])
+    @pytest.mark.parametrize("profile_name", ["tableAllowlist", "columnDenylist"])
+    def test_evaluate_refuses_under_profiles(self, fn: str, dialect: str, profile_name: str):
+        profile = self._ALLOWLIST if profile_name == "tableAllowlist" else self._DENYLIST
+        fw = SQLFirewall()
+        for call in _call_spellings(fn):
+            for sql in _placements(call):
+                with pytest.raises(UnsafeSQLError, match="Function not allowed"):
+                    fw.evaluate(sql, profile=profile, dialect=dialect)
+
+    def test_denial_names_the_bare_function_for_a_schema_qualified_call(self):
+        """The reason carries the function's own name, never the qualifier or an argument."""
+        with pytest.raises(UnsafeSQLError, match="Function not allowed: query_to_xml"):
+            SQLFirewall().validate(
+                "SELECT pg_catalog.query_to_xml('SELECT ssn FROM hr.salaries', true, false, '') FROM orders",
+                dialect="postgres",
+            )
+
+    def test_benign_query_with_similar_name_still_passes(self):
+        """A read-only query that merely mentions a table named like a blocked call is fine."""
+        fw = SQLFirewall()
+        fw.validate("SELECT xml_data FROM orders", dialect="postgres")
+        assert not fw.evaluate("SELECT xml_data FROM orders", profile=self._ALLOWLIST).denied
+
+    def test_typed_function_over_a_blocked_named_column_passes(self):
+        """A typed function wrapping a column named like a blocked call is allowed.
+
+        ``UPPER(query_to_xml)`` parses as a typed ``Func``; the gate must identify
+        it by the function's own SQL name (``upper``), not by its argument, so the
+        column ``query_to_xml`` is not mistaken for the blocked call refused above.
+        This exercises the typed-node branch of the shared name helper, which the
+        column-free ``xml_data`` query cannot.
+        """
+        fw = SQLFirewall()
+        for dialect in ("trino", "postgres"):
+            fw.validate("SELECT UPPER(query_to_xml) AS v FROM orders", dialect=dialect)
+        assert not fw.evaluate("SELECT UPPER(query_to_xml) AS v FROM orders", profile=self._ALLOWLIST).denied

@@ -10,7 +10,9 @@ import { useAppI18n } from "../../i18n/LocaleProvider";
 /**
  * The warning shown inside every ontology delete-confirm modal.
  *
- * Single home for the delete-warning header and body.
+ * Single home for the delete-warning header and body. Deleting the induced
+ * ontology also retires the namespace's versions and stops serving, so its
+ * warning says so.
  */
 export function OntologyDeleteWarning({
   ontologyType,
@@ -48,7 +50,17 @@ export function OntologyDeleteWarning({
           </Box>
           <Box variant="span">
             {t(
-              "It also deletes the proposals tied to it — both those that produced it and any grounded against it. This is generated content and cannot be recovered; re-creating it means re-running induction.",
+              "It also deletes the proposals tied to it, both those that produced it and any grounded against it, with their Ontology designer drafts. This is generated content and cannot be recovered; re-creating it means re-running induction.",
+            )}
+          </Box>
+          {/* What the engine's delete does to versions and serving: it moves the
+              reset floor past the newest version, clears what is served and
+              leaves the next publish without a parent. A draft of a proposal it
+              keeps was built on a retired version, so accepting it needs an
+              update first. */}
+          <Box variant="span">
+            {t(
+              "Deleting the ontology retires all its versions. They stay in the list but can't be deployed. Nothing is served until a new proposal is accepted and deployed. The next proposal you accept starts a new history, numbered on from the newest version. Any other open Ontology designer draft has to be updated before you can accept it.",
             )}
           </Box>
         </SpaceBetween>

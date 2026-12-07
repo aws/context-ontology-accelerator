@@ -10,6 +10,9 @@ export {
   DEFAULT_BEDROCK_CHAT_MODEL_ID,
   DEFAULT_BEDROCK_INDUCTION_MODEL_ID,
   DEFAULT_BEDROCK_LLM_MODEL_ID,
+  DEFAULT_VISION_MODEL_ID,
+  DEFAULT_BEDROCK_RULE_MODEL_ID,
+  DEFAULT_BEDROCK_ROUTER_MODEL_ID,
   DEFAULT_GRAPH_BASE_URI,
   DEFAULT_URN_PREFIX,
   DEFAULT_VOCAB_PREFIX,
@@ -21,6 +24,18 @@ export {
   CONNECTOR_SPILL_KMS_TAG_VALUE,
   CONNECTOR_SPILL_KEY_GLOB,
 } from "@coa/shared";
+
+/** Document-search relevance threshold the router uses (serve's DOC_SIGNAL_MIN_SCORE).
+ *  Calibrated for the default embedding model (Cohere Embed v4); pinned to the
+ *  Python fallback in coa_serve/config.py by test/model-id-defaults.test.ts. */
+export const DEFAULT_DOC_SIGNAL_MIN_SCORE = 0.41;
+
+/** Document standout margin the router uses (serve's DOC_SIGNAL_STANDOUT_MARGIN):
+ *  how far the top relevant document must lead the next relevant one for a figure
+ *  question to escalate to deep reasoning. Calibrated for the default embedding
+ *  model (Cohere Embed v4); pinned to the Python fallback in coa_serve/config.py
+ *  by test/model-id-defaults.test.ts. */
+export const DEFAULT_DOC_SIGNAL_STANDOUT_MARGIN = 0.02;
 
 /** CDK context key names. */
 export const CTX_RESOURCE_PREFIX = "resource_prefix";
@@ -42,9 +57,9 @@ export const CTX_PREFER_IPV4 = "prefer_ipv4";
 export const DEFAULT_PROJECT_TAG = "semantic-context";
 
 /**
- * Default reserved concurrency for the two Lambdas that request it
- * (VKG reload, doc preprocessing). Bounds each function's blast radius; it is
- * NOT load-bearing for a single-tenant deployment. Set the
+ * Default reserved concurrency for the VKG reload Lambda. The reservation
+ * bounds the function's blast radius; it is NOT load-bearing for a
+ * single-tenant deployment. Set the
  * `lambda_reserved_concurrency` context to `0` to omit the reservation
  * entirely — required on accounts whose Lambda concurrent-executions quota
  * (`L-B99A9384`) is at the reduced default of 10, where reserving any
@@ -55,6 +70,14 @@ export const DEFAULT_LAMBDA_RESERVED_CONCURRENCY = 5;
 export const DEFAULT_CALLBACK_URLS = ["https://localhost/authenticate/"];
 export const DEFAULT_LOGOUT_URLS = ["https://localhost/"];
 export const DEFAULT_GROUP_CLAIM = "cognito:groups";
+
+/**
+ * OAuth scopes every client (web app, MCP proxy) requests from the IdP. Extra
+ * scopes from `oidcSettings.extraScopes` are appended to these; the three
+ * standard OIDC scopes are always requested. A custom scope an IdP needs to
+ * emit a claim (e.g. an Okta group scope) goes in `extraScopes`.
+ */
+export const DEFAULT_OIDC_SCOPES: readonly string[] = ["openid", "email", "profile"];
 
 /** Default initial Cognito user attributes. */
 export const DEFAULT_ADMIN_USERNAME = "nobody@amazon.com";
@@ -74,6 +97,9 @@ export const SourceStatus = {
   COMPLETED: "COMPLETED",
   APPROVED: "APPROVED",
   SCAN_FAILED: "SCAN_FAILED",
+  STOPPING: "STOPPING",
+  SCAN_STOPPED: "SCAN_STOPPED",
+  STOP_FAILED: "STOP_FAILED",
   DELETING: "DELETING",
   DELETED: "DELETED",
   DELETE_FAILED: "DELETE_FAILED",
@@ -85,7 +111,7 @@ export const ExtractionMode = {
   SEPARATED: "separated",
 } as const;
 
-/** Default per-file size limit in MB for the preprocessing Lambda. */
+/** Default per-file size limit in MB for the preprocessing task. */
 export const DEFAULT_MAX_FILE_SIZE_MB = 200;
 
 /**
@@ -125,8 +151,16 @@ export const EXPENSIVE_API_OPERATIONS: ReadonlyArray<{
     method: "POST",
     path: "/namespaces/{namespaceId}/sources/{sourceId}/rescan",
   },
+  // Document ingestion stop — launches a run cleanup workflow (ECS graph cleanup).
+  {
+    method: "POST",
+    path: "/namespaces/{namespaceId}/sources/{sourceId}/stop",
+  },
   // Metric OSI import — launches an import worker job.
   { method: "POST", path: "/namespaces/{namespaceId}/import-osi" },
+  // Unified file import/validation and namespace export share one expensive tier per operation.
+  { method: "POST", path: "/namespaces/{namespaceId}/import-metrics" },
+  { method: "GET", path: "/namespaces/{namespaceId}/export-metrics" },
   // Constraint inference — LLM-backed async job.
   {
     method: "POST",
@@ -147,6 +181,30 @@ export const EXPENSIVE_API_OPERATIONS: ReadonlyArray<{
     method: "POST",
     path: "/namespaces/{namespaceId}/proposals/{proposalId}/accept",
   },
+  // Ontology version deploy: starts an async graph swap + embedding rebuild.
+  {
+    method: "POST",
+    path: "/namespaces/{namespaceId}/ontology/versions/{version}/deploy",
+  },
+  // Ontology designer message: runs an agent turn of up to 25 Bedrock tool calls.
+  {
+    method: "POST",
+    path: "/namespaces/{namespaceId}/proposals/{proposalId}/studio/messages",
+  },
+  // Ontology designer query: up to 20 s of Neptune work, after loading the draft graph.
+  {
+    method: "POST",
+    path: "/namespaces/{namespaceId}/proposals/{proposalId}/studio/queries",
+  },
+  // VKG SPARQL (Ontology designer query console): translates, then runs SQL on the sources.
+  { method: "POST", path: "/namespaces/{namespaceId}/sparql" },
+  // Ontology designer question check: an agent turn, like a message.
+  {
+    method: "POST",
+    path: "/namespaces/{namespaceId}/proposals/{proposalId}/studio/questions/{questionId}/check",
+  },
+  // Metric evaluation — runs composed SQL on the customer's warehouse within the request.
+  { method: "POST", path: "/namespaces/{namespaceId}/evaluate-metrics" },
 ];
 
 /**

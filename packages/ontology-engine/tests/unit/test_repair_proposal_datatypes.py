@@ -32,7 +32,7 @@ _CLEAN = """@prefix owl: <http://www.w3.org/2002/07/owl#> .
 def _stub_store(monkeypatch, item, put_sink, update_sink):
     from coa_ontology import proposals
 
-    monkeypatch.setattr(proposals.dynamo_store, "get_proposal_by_id", lambda pid, namespace="default": item)
+    monkeypatch.setattr(proposals.dynamo_store, "get_proposal_by_id", lambda pid, namespace="default", **_: item)
     monkeypatch.setattr(
         proposals.dynamo_store,
         "_put_artifact_s3",
@@ -105,7 +105,7 @@ def test_repair_clean_proposal_is_noop(monkeypatch):
 def test_repair_not_found(monkeypatch):
     from coa_ontology import proposals
 
-    monkeypatch.setattr(proposals.dynamo_store, "get_proposal_by_id", lambda pid, namespace="default": None)
+    monkeypatch.setattr(proposals.dynamo_store, "get_proposal_by_id", lambda pid, namespace="default", **_: None)
     with pytest.raises(HTTPException) as exc:
         proposals.repair_proposal_datatypes("missing", namespace="ns")
     assert exc.value.status_code == 404
@@ -206,7 +206,7 @@ def test_repair_does_not_publish_partial_revision_when_second_s3_write_fails(mon
         "ontology_turtle": _MALFORMED,
         "r2rml_turtle": r2rml,
     }
-    monkeypatch.setattr(proposals.dynamo_store, "get_proposal_by_id", lambda pid, namespace="default": item)
+    monkeypatch.setattr(proposals.dynamo_store, "get_proposal_by_id", lambda pid, namespace="default", **_: item)
     writes: list[tuple[str, str]] = []
 
     def _put(namespace, pid, artifact, content, version="latest"):

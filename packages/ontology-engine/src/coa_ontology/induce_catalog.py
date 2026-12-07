@@ -14,9 +14,8 @@ import logging
 import os
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from datetime import UTC, datetime
-from decimal import Decimal
 from threading import Event, Thread
 from typing import TYPE_CHECKING, Any
 
@@ -29,6 +28,7 @@ from coa_common.bedrock_metrics import (
 from coa_common.constants import DATABASE_SUB_TYPES, GRAPH_BACKED_SUB_TYPES, validate_ontology_uri_prefix
 from coa_common.language_tags import DEFAULT_LANGUAGE
 from coa_control_plane_server.models.induction_job_status import InductionJobStatus
+from coa_control_plane_server.models.source_status import SourceStatus
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
@@ -45,6 +45,8 @@ from coa_ontology.namespace_language import (
 )
 from coa_ontology.pagination import InvalidNextToken, decode_next_token, page_body
 from coa_ontology.query_params import require_enum_value
+from coa_ontology.studio import chat_store
+from coa_ontology.versions import registry as version_registry
 
 if TYPE_CHECKING:
     # Type-only: ``inducer.schemas`` is deliberately NOT imported at runtime here
@@ -165,19 +167,7 @@ def _compute_structural_fingerprint(tables) -> str:
     return hashlib.sha256(str(parts).encode()).hexdigest()[:16]
 
 
-def _floats_to_decimal(obj):
-    """Recursively convert float values to Decimal for DynamoDB compatibility."""
-    if isinstance(obj, float):
-        import math
-
-        if math.isnan(obj) or math.isinf(obj):
-            return None
-        return Decimal(str(obj))
-    if isinstance(obj, dict):
-        return {k: _floats_to_decimal(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_floats_to_decimal(i) for i in obj]
-    return obj
+_floats_to_decimal = dynamo_store.floats_to_decimal
 
 
 class NamespaceNotFoundError(ValueError):
@@ -432,6 +422,62 @@ def fetch_datasource_catalog(config: dict, datasource_id: str, *, namespace: str
     if config.get("catalog_source") == "smus":
         return _fetch_catalog_from_smus(config, datasource_id, namespace=namespace)
     return _fetch_catalog(config["data_catalog_url"], datasource_id)
+
+
+# The statuses a source's row has while its deletion runs (DELETING) and after its cleanup
+# failed (DELETE_FAILED). The deletion deletes the row last.
+_SOURCE_DELETE_STATUSES = frozenset({SourceStatus.DELETING, SourceStatus.DELETE_FAILED})
+
+
+def deleted_datasources(datasource_ids: Iterable[str], *, namespace: str) -> list[str]:
+    """The bare ids of ``datasource_ids`` that are deleted or being deleted from ``namespace``, sorted.
+
+    A datasource is reported when its row in the sources table is gone or has a status in
+    :data:`_SOURCE_DELETE_STATUSES`; a source in any other status is not. The SMUS catalog
+    read (``read_approved_catalog``) skips a datasource with no row and one that is not
+    ``APPROVED``, so the tables of such a source drop out of its catalog without an error.
+    This reads the same rows, strongly consistent, with the namespace resolved as that read
+    resolves it. The settings come from the environment, where the version publish's
+    schema.sql reads them too.
+
+    Only a definitive answer counts: nothing is reported unless ``CATALOG_SOURCE`` is
+    ``smus`` (the HTTP data catalog does not read the sources table) and both tables are
+    configured, a mock id (ending in ``-mock``) is never looked up, and an id whose
+    namespace or row cannot be read is not reported.
+    """
+    ids = sorted({bare_datasource_id(d) for d in datasource_ids} - {""})
+    ids = [ds_id for ds_id in ids if not ds_id.endswith("-mock")]
+    sources_table = os.environ.get("SOURCES_TABLE", "") or os.environ.get("DATASOURCES_TABLE", "")
+    namespaces_table = os.environ.get("NAMESPACES_TABLE", "")
+    if os.environ.get("CATALOG_SOURCE", "http") != "smus" or not ids or not sources_table or not namespaces_table:
+        return []
+
+    import boto3
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    region = os.environ.get("AWS_REGION", "us-east-1")
+    try:
+        _, namespace_id = _resolve_datazone_project_id(namespace, namespaces_table, region)
+    except (ValueError, ClientError, BotoCoreError):
+        _log.warning("deleted_datasources: namespace %s could not be resolved; none reported", namespace, exc_info=True)
+        return []
+    table = boto3.resource("dynamodb", region_name=region).Table(sources_table)
+    deleted: list[str] = []
+    for ds_id in ids:
+        try:
+            resp = table.get_item(
+                Key={"PK": f"NS#{namespace_id}", "SK": f"SRC#{ds_id}"},
+                ConsistentRead=True,
+                ProjectionExpression="SK, #st",
+                ExpressionAttributeNames={"#st": "status"},
+            )
+        except (ClientError, BotoCoreError):
+            _log.warning("deleted_datasources: source %s could not be read; not reported", ds_id, exc_info=True)
+            continue
+        item = resp.get("Item")
+        if item is None or item.get("status") in _SOURCE_DELETE_STATUSES:
+            deleted.append(ds_id)
+    return deleted
 
 
 def _string_list(value: object) -> list[str]:
@@ -1038,6 +1084,10 @@ def _run_induction(
                     # list back (all consumers use novel_classes_created).
                     "novel_tables_count": len(novel_tables),
                     "datasource_ids": body.datasource_ids,
+                    # Publish treats this proposal's R2RML as the full mapping of its
+                    # datasources only for a complete table_to_ontology run.
+                    "induction_strategy": body.strategy,
+                    "dropped_tables_count": len(dropped_tables),
                     # Matches are offloaded to S3 by create_proposal (popped from
                     # this dict before the DynamoDB write) to stay under the 400 KB
                     # item limit. The S3 artifact receives the FULL match set.
@@ -1650,15 +1700,15 @@ _TERMINAL_INGEST_STATUSES = {"completed", "failed"}
 # ontology-induction.smithy). "pending" is intentionally included here: a
 # proposal awaiting steward review has no active writer and is not a race
 # risk for namespace deletion. Only "accepting" represents a background
-# thread actively writing to the namespace's ontology data (catalog
-# projection, Turtle bulk load, embedding writes, S3 persist — see
+# thread actively writing to the namespace's ontology data (publishing a
+# version snapshot, then possibly starting its deployment; see
 # proposals.py) — that is the one proposal state that must block deletion.
 _ACCEPTING_PROPOSAL_STATUS = "accepting"
 
 
 @router.get("/active-jobs")
 def count_active_jobs(namespace: str) -> dict[str, int]:
-    """Count non-terminal induction jobs, ingest jobs, and accepting proposals.
+    """Count non-terminal induction jobs, ingest jobs, accepting proposals, deployments and publishes.
 
     Backed by durable DynamoDB reads (dynamo_store.list_jobs /
     list_ingest_jobs / list_proposals).
@@ -1668,8 +1718,14 @@ def count_active_jobs(namespace: str) -> dict[str, int]:
     about to tear down:
       - an induction run (structured or unstructured)
       - an async ontology-ingest job (uploading a custom ontology file)
-      - a proposal accept in progress ("accepting" — catalog projection,
-        Turtle bulk load, embeddings, S3 persist)
+      - a proposal accept in progress ("accepting": publishing a version
+        snapshot, then possibly starting its deployment)
+      - a running deployment (a live deploy lock: staging and domain graph,
+        embeddings, ``latest/``)
+      - a live publish (the newest version row is still PUBLISHING; a dead one
+        is swept to PUBLISH_FAILED by ``list_versions``)
+      - a running Ontology designer agent turn (a live ``STUDIOTURN#`` lease; it writes
+        the proposal's chat rows and files until it ends)
 
     A pending/accepted/rejected/cancelled/updated proposal has no
     background writer and does not count — only "accepting" does.
@@ -1688,7 +1744,19 @@ def count_active_jobs(namespace: str) -> dict[str, int]:
         namespace=namespace, status=_ACCEPTING_PROPOSAL_STATUS, limit=1000
     )
 
-    return {"activeJobs": active_jobs + active_ingest_jobs + len(accepting_proposals)}
+    deploying = 1 if version_registry.deploy_lock_holder(namespace) else 0
+    versions = version_registry.list_versions(namespace)
+    publishing = 1 if versions and versions[0].get("status") == version_registry.PUBLISHING else 0
+    studio_turns = chat_store.live_turns(namespace)
+
+    return {
+        "activeJobs": active_jobs
+        + active_ingest_jobs
+        + len(accepting_proposals)
+        + deploying
+        + publishing
+        + studio_turns
+    }
 
 
 @router.get("/datasources")

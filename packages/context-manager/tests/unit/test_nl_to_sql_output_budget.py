@@ -253,7 +253,7 @@ class TestContextObservability:
         assert _context_tables(self.HITS, ["customers", "orders"]) == ["customers", "orders"]
 
     @pytest.mark.asyncio
-    async def test_context_log_states_the_tables_and_flags_the_preview_cap(self, generator, mock_vector):
+    async def test_context_log_reports_schema_size_without_column_values(self, generator, mock_vector):
         long_text = "Table: wide | Columns: " + ", ".join(f"c{i} (int)" for i in range(400))
         mock_vector.search.return_value = [VectorHit(id="1", text=long_text, score=0.9, metadata={})]
 
@@ -264,16 +264,14 @@ class TestContextObservability:
         assert entry["context_tables"] == ["wide"]
         assert entry["n_context_tables"] == 1
         assert entry["context_chars"] == len(long_text)
-        assert entry["context_preview_truncated"] is True
-        assert len(entry["context_preview"]) == 2000
+        assert "c399" not in str(entry) and "c0 (int)" not in str(entry)
 
     @pytest.mark.asyncio
-    async def test_short_context_is_not_flagged_as_capped(self, generator):
+    async def test_short_context_logs_table_names(self, generator):
         with structlog.testing.capture_logs() as logs:
             await generator.generate("how many orders?", namespace="ns")
 
         entry = next(log for log in logs if log["event"] == "nl_to_sql_context")
-        assert entry["context_preview_truncated"] is False
         assert entry["context_tables"] == ["orders", "customers"]
 
 

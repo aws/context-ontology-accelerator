@@ -26,6 +26,12 @@ interface TokenCache {
   access_token: string;
   id_token: string;
   refresh_token: string;
+  /**
+   * Scope the cached refresh token was granted with. Optional so a cache
+   * file written before this field existed still loads (as a mismatch,
+   * forcing one re-authentication rather than failing to parse).
+   */
+  scope?: string;
   cached_at: number;
 }
 
@@ -57,15 +63,28 @@ function parseTokenResponse(value: unknown): TokenResponse {
   return value;
 }
 
-export async function getToken(clientId: string, issuerUrl: string): Promise<string> {
+/**
+ * Whether a cached refresh token may be used to refresh for `scope`. A refresh
+ * grant normally returns a token with the scopes of its original grant, so a
+ * cache written under a different scope (or one written before this field
+ * existed) must not be reused: doing so would silently drop a newly
+ * configured extra scope and leave an IdP's group claim missing.
+ */
+export function cacheMatchesScope(cached: TokenCache | null, scope: string): boolean {
+  return Boolean(cached?.refresh_token) && cached?.scope === scope;
+}
+
+export async function getToken(clientId: string, issuerUrl: string, scope: string): Promise<string> {
   const cached = loadCache();
 
-  if (cached?.refresh_token) {
-    const token = await refreshToken(clientId, issuerUrl, cached.refresh_token);
+  if (cacheMatchesScope(cached, scope)) {
+    const token = await refreshToken(clientId, issuerUrl, cached!.refresh_token, scope);
     if (token) return token;
+  } else if (cached?.refresh_token) {
+    process.stderr.write("Configured scopes changed since the last login; re-authenticating.\n");
   }
 
-  return pkceFlow(clientId, issuerUrl);
+  return pkceFlow(clientId, issuerUrl, scope);
 }
 
 function isOidcConfig(value: unknown): value is OidcConfig {
@@ -90,6 +109,7 @@ export async function refreshToken(
   clientId: string,
   issuerUrl: string,
   refreshTokenValue: string,
+  scope: string,
 ): Promise<string | null> {
   try {
     const { token_endpoint } = await discoverEndpoints(issuerUrl);
@@ -109,6 +129,7 @@ export async function refreshToken(
         access_token: data.access_token,
         id_token: data.id_token || "",
         refresh_token: data.refresh_token || refreshTokenValue,
+        scope,
       });
       return data.id_token || data.access_token;
     }
@@ -163,7 +184,7 @@ function openInBrowser(url: string): void {
   const [command, args] = browserOpenCommand(process.platform, url);
   spawn(command, args, { detached: true, stdio: "ignore" }).unref();
 }
-async function pkceFlow(clientId: string, issuerUrl: string): Promise<string> {
+async function pkceFlow(clientId: string, issuerUrl: string, scope: string): Promise<string> {
   const verifier = randomBytes(64).toString("base64url").slice(0, 128);
   const challenge = createHash("sha256").update(verifier).digest("base64url");
   const state = randomBytes(32).toString("base64url");
@@ -211,7 +232,7 @@ async function pkceFlow(clientId: string, issuerUrl: string): Promise<string> {
         response_type: "code",
         client_id: clientId,
         redirect_uri: redirectUri,
-        scope: "openid email profile",
+        scope,
         state,
         code_challenge: challenge,
         code_challenge_method: "S256",
@@ -260,6 +281,7 @@ async function pkceFlow(clientId: string, issuerUrl: string): Promise<string> {
     access_token: data.access_token,
     id_token: data.id_token || "",
     refresh_token: data.refresh_token || "",
+    scope,
   });
 
   return data.id_token || data.access_token;
@@ -272,6 +294,7 @@ function isTokenCache(value: unknown): value is TokenCache {
     typeof value.access_token === "string" &&
     typeof value.id_token === "string" &&
     typeof value.refresh_token === "string" &&
+    (value.scope === undefined || typeof value.scope === "string") &&
     typeof value.cached_at === "number"
   );
 }

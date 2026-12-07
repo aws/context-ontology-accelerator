@@ -16,11 +16,19 @@ import {
 import type { TraceStep } from "@app-types";
 import { formatStepDetail } from "@components/Chat/RationalePanel/format-step-detail";
 import {
+  countText,
+  getShaclSummary,
+  groupLineText,
+} from "@components/Chat/shacl-summary";
+import {
   HIDDEN_UNLESS_DENIED,
   PARALLEL_RETRIEVE_GROUP,
   RETRIEVE_CHILD_STEPS,
   localizeTraceStep,
+  isShaclStep,
   mapTraceStatus,
+  shaclStepCount,
+  shaclStepStatus,
 } from "@components/Chat/step-labels";
 import { useAppI18n } from "../../../i18n/LocaleProvider";
 import "../chat.css";
@@ -94,12 +102,22 @@ function TraceStepRow({
 }) {
   const { t } = useAppI18n();
   const [expanded, setExpanded] = useState(false);
-  const hasDetail = Boolean(step.detail || step.toolUsed);
+  const warnings = step.conformanceWarnings ?? [];
+  const hasWarnings = warnings.length > 0;
+  const hasDetail = Boolean(step.detail || step.toolUsed || hasWarnings);
   const durationLabel =
     step.wallMs != null
       ? t("{duration}ms wall", { duration: step.wallMs })
       : t("{duration}ms", { duration: step.durationMs });
-  const stepLabel = localizeTraceStep(t, step.step);
+  // Both SHACL steps report status="success" even when degraded (warnings /
+  // withheld rows), so route them through shaclStepStatus. isShaclStep keeps
+  // shacl_blocking from being missed the way an inline == "shacl_validate" did.
+  const statusType = isShaclStep(step.step)
+    ? shaclStepStatus(step.status, shaclStepCount(step))
+    : mapTraceStatus(step.status);
+  // localizeTraceStep resolves the curated SHACL display label (via
+  // STEP_DISPLAY_NAMES) for SHACL steps and the i18n label for all others.
+  const label = localizeTraceStep(t, step.step);
 
   return (
     <div>
@@ -116,12 +134,15 @@ function TraceStepRow({
         role={hasDetail ? "button" : undefined}
         tabIndex={hasDetail ? 0 : undefined}
         aria-expanded={hasDetail ? expanded : undefined}
-        aria-label={t("Trace step: {step}", { step: stepLabel })}
+        aria-label={t("Trace step: {step}", { step: label })}
       >
-        <StatusIndicator type={mapTraceStatus(step.status)}>
-          {stepLabel}
-        </StatusIndicator>
+        <StatusIndicator type={statusType}>{label}</StatusIndicator>
         <Badge color="blue">{durationLabel}</Badge>
+        {hasWarnings && (
+          <Badge color="severity-medium">
+            {countText(warnings.length, "rule warning", t)}
+          </Badge>
+        )}
         {hasDetail && (
           <Box variant="span" fontSize="body-s" color="text-body-secondary">
             {expanded ? "▾" : "▸"}
@@ -137,9 +158,10 @@ function TraceStepRow({
           )}
           {step.detail && (
             <pre className="trace-step-code">
-              {formatStepDetail(step.step, step.detail)}
+              {formatStepDetail(step.step, step.detail, t)}
             </pre>
           )}
+          {hasWarnings && <ConformanceWarnings step={step} />}
         </div>
       )}
       {childSteps.length > 0 && (
@@ -175,5 +197,45 @@ function TraceStepRow({
         </div>
       )}
     </div>
+  );
+}
+
+/**
+ * Grouped SHACL conformance summary for the shacl_validate step in the inline
+ * trace panel: one line per (shape, constraint-component) with a distinct-row
+ * count, capped with a "+N more" line. Uses the shared summary helper so it reads
+ * the backend `violationsByGroup` aggregate (exact even when the raw per-row list
+ * is capped) and matches the full TraceDetail page. Informational — rows were
+ * still returned to the user.
+ */
+function ConformanceWarnings({ step }: { step: TraceStep }) {
+  const { t } = useAppI18n();
+  const MAX_SHOWN = 6;
+  const summary = getShaclSummary([step]);
+  if (!summary) return null;
+  const shown = summary.groups.slice(0, MAX_SHOWN);
+  const hidden = summary.groups.length - shown.length;
+  return (
+    <Box padding={{ top: "xxs" }}>
+      <Box fontSize="body-s" color="text-status-warning" fontWeight="bold">
+        {summary.unit === "instance"
+          ? t("Rule warnings (informational — the answer was still returned):")
+          : t("Rule warnings (informational — rows were still returned):")}
+      </Box>
+      <ul className="shacl-warning-list">
+        {shown.map((g, i) => (
+          <li key={`${g.label}-${g.component}-${i}`}>
+            <Box variant="span" fontSize="body-s">
+              {groupLineText(g, summary.unit, t)}
+            </Box>
+          </li>
+        ))}
+      </ul>
+      {hidden > 0 && (
+        <Box fontSize="body-s" color="text-body-secondary">
+          +{countText(hidden, "more rule group", t)}
+        </Box>
+      )}
+    </Box>
   );
 }

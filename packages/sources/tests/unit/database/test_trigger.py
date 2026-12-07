@@ -111,6 +111,20 @@ def test_derives_source_id_when_the_message_lacks_it(mock_sfn):
     assert _execution_input(mock_sfn, body)["sourceId"] == "src-2"
 
 
+@patch("index.sfn_client")
+def test_forwards_the_run_id_from_the_message(mock_sfn):
+    # The reaper compares it with the source's current run.
+    body = {"datasourceId": "DS#x", "runId": "run-1", "scanJobId": "SCAN#y", "namespaceId": "ns", "scanType": "full"}
+    assert _execution_input(mock_sfn, body)["runId"] == "run-1"
+
+
+@patch("index.sfn_client")
+def test_message_without_a_run_id_starts_an_execution_without_one(mock_sfn):
+    # Queued before run IDs, or redriven from the DLQ.
+    body = {"datasourceId": "DS#x", "scanJobId": "SCAN#y", "namespaceId": "ns", "scanType": "full"}
+    assert "runId" not in _execution_input(mock_sfn, body)
+
+
 @pytest.mark.parametrize("datasource_id", ["src-3", "DS#", ""])
 @patch("index.sfn_client")
 def test_does_not_invent_a_source_id_from_an_unprefixed_datasource_id(mock_sfn, datasource_id):

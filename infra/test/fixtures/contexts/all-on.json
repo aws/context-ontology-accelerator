@@ -1,0 +1,12 @@
+{
+  "resource_prefix": "coa",
+  "env": "dev",
+  "project_tag": "coa-example",
+  "playground": "false",
+  "serve": "true",
+  "deny_bedrock": "true",
+  "evaluate_panel": "false",
+  "serve_graph_tier1": "true",
+  "serve_evaluate_api_url": "https://abc123def4.execute-api.us-west-2.amazonaws.com/prod/",
+  "serve_tier1_refresh_interval_s": "60"
+}

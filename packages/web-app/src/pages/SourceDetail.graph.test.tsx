@@ -24,6 +24,12 @@ vi.mock("@api-hooks", () => ({
     isPending: false,
     error: null,
   }),
+  useStopIngestion: () => ({
+    mutate: vi.fn(),
+    isPending: false,
+    error: null,
+    reset: vi.fn(),
+  }),
   useListSourceTables: mockListTables,
   useListSourceScanJobs: mockListScanJobs,
   useApproveSource: () => ({ mutate: vi.fn(), isPending: false, error: null }),
@@ -86,7 +92,7 @@ const BASE_RUNTIME_CONFIG: RuntimeContext = {
   },
 };
 
-function wrapperWithRuntimeConfig(ctx: RuntimeContext | undefined) {
+function wrapperWithRuntimeConfig(ctx: RuntimeContext) {
   return ({ children }: { children: React.ReactNode }) => (
     <RuntimeConfigContext.Provider value={ctx}>
       <QueryClientProvider client={new QueryClient()}>
@@ -103,11 +109,7 @@ function wrapperWithRuntimeConfig(ctx: RuntimeContext | undefined) {
   );
 }
 
-// The graph-source views below are the switch-on deployment.
-const wrapper = wrapperWithRuntimeConfig({
-  ...BASE_RUNTIME_CONFIG,
-  graphSourcesEnabled: true,
-});
+const wrapper = wrapperWithRuntimeConfig(BASE_RUNTIME_CONFIG);
 
 const user = userEvent.setup({ delay: null });
 
@@ -270,7 +272,7 @@ describe("SourceDetail — RDF_SPARQL graph source", () => {
   });
 });
 
-describe("SourceDetail — graph sources switch", () => {
+describe("SourceDetail — a graph source's verify and delete", () => {
   beforeEach(() => {
     mockGetSource.mockReset();
     mockGetSourceScanJob.mockReset();
@@ -281,59 +283,15 @@ describe("SourceDetail — graph sources switch", () => {
     mockListScanJobs.mockReturnValue({ data: { items: [] }, isLoading: false });
   });
 
-  it.each([
-    ["no runtime config", undefined],
-    [
-      "graphSourcesEnabled false",
-      { ...BASE_RUNTIME_CONFIG, graphSourcesEnabled: false },
-    ],
-  ])(
-    "with %s, hides Re-verify but keeps Delete and the read-only view",
-    (_label, ctx) => {
-      setGraphSource();
-      render(<SourceDetail />, { wrapper: wrapperWithRuntimeConfig(ctx) });
-      expect(
-        screen.queryByRole("button", { name: /^re-verify$/i }),
-      ).not.toBeInTheDocument();
-      expect(
-        screen.queryByRole("button", { name: /^re-scan$/i }),
-      ).not.toBeInTheDocument();
-      expect(
-        screen.getByRole("button", { name: /^delete$/i }),
-      ).toBeInTheDocument();
-      expect(screen.getAllByText(ENDPOINT).length).toBeGreaterThanOrEqual(1);
-    },
-  );
-
-  it("says a verified graph source answers nothing while graph sources are off", () => {
-    setGraphSource();
-    render(<SourceDetail />, { wrapper: wrapperWithRuntimeConfig(undefined) });
-    expect(
-      screen.getByText(/Graph sources are turned off in this deployment/),
-    ).toBeInTheDocument();
-    expect(
-      screen.queryByText(/Questions are answered from it/),
-    ).not.toBeInTheDocument();
-  });
-
-  it("keeps the endpoint-verified note when graph sources are on", () => {
+  it("keeps the endpoint-verified note", () => {
     setGraphSource();
     render(<SourceDetail />, { wrapper });
     expect(
       screen.getByText(/Questions are answered from it/),
     ).toBeInTheDocument();
-    expect(
-      screen.queryByText(/Graph sources are turned off in this deployment/),
-    ).not.toBeInTheDocument();
   });
 
-  it("enables Delete for a graph source still waiting for its verify while graph sources are off", () => {
-    setGraphSource({ status: "REGISTERED" });
-    render(<SourceDetail />, { wrapper: wrapperWithRuntimeConfig(undefined) });
-    expect(screen.getByRole("button", { name: /^delete$/i })).toBeEnabled();
-  });
-
-  it("keeps Delete disabled for a graph source waiting for its verify while graph sources are on", () => {
+  it("keeps Delete disabled for a graph source waiting for its verify", () => {
     setGraphSource({ status: "REGISTERED" });
     render(<SourceDetail />, { wrapper });
     expect(screen.getByRole("button", { name: /^delete$/i })).toBeDisabled();
@@ -342,7 +300,7 @@ describe("SourceDetail — graph sources switch", () => {
   const minutesAgo = (m: number) =>
     new Date(Date.now() - m * 60_000).toISOString();
 
-  it("offers Re-verify for a graph source left waiting for more than 15 minutes while graph sources are on", async () => {
+  it("offers Re-verify for a graph source left waiting for more than 15 minutes", async () => {
     mockRescan.mockReset();
     setGraphSource({ status: "REGISTERED", updatedAt: minutesAgo(60) });
     render(<SourceDetail />, { wrapper });
@@ -358,7 +316,7 @@ describe("SourceDetail — graph sources switch", () => {
     expect(screen.getByRole("button", { name: /^re-verify$/i })).toBeDisabled();
   });
 
-  it("keeps Delete disabled for a graph source left waiting while graph sources are on, as the API does", () => {
+  it("keeps Delete disabled for a graph source left waiting, as the API does", () => {
     setGraphSource({ status: "REGISTERED", updatedAt: minutesAgo(60) });
     render(<SourceDetail />, { wrapper });
     expect(screen.getByRole("button", { name: /^delete$/i })).toBeDisabled();

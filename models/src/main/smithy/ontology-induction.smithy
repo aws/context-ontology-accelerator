@@ -18,7 +18,10 @@ use com.amazon.semanticcontext.common#PresignedUrl
 use com.amazon.semanticcontext.common#ServiceUnavailableError
 use com.amazon.semanticcontext.common#Uuid
 use com.amazon.semanticcontext.common#ValidationError
+use com.amazon.semanticcontext.graphstudio#StudioConflictError
+use com.amazon.semanticcontext.graphstudio#StudioRevision
 use com.amazon.semanticcontext.metric#DataSourceId
+use com.amazon.semanticcontext.ontologygraph#OntologyDeploymentStatus
 
 // ── Local constrained primitives ────────────────────────────────────
 /// Ontology URI prefix (IRI base for generated classes/properties).
@@ -175,14 +178,22 @@ enum InductionSourceType {
 /// to observe the transition.
 ///
 /// ``accepting`` is a later in-flight state: the user submitted ``AcceptProposal``
-/// and a background worker is merging the ontology. It is followed by
-/// ``embeddingsSync`` while the just-written embeddings become searchable in the
-/// (eventually-consistent) vector index. The status then flips to ``accepted``
-/// on success, or to ``acceptFailed`` with ``acceptError`` naming the pipeline
-/// step that failed. An ``acceptFailed`` proposal is re-acceptable — the accept
-/// pipeline is idempotent on re-run — so the client may submit
-/// ``AcceptProposal`` again once the cause is resolved. Clients poll
+/// and a background worker is publishing the proposal as the namespace's next
+/// immutable ontology version, merged onto the newest version (a proposal open in
+/// the Ontology designer is published as its draft, which becomes the whole next
+/// version). Publishing changes nothing that is served. The status then flips to
+/// ``accepted`` with ``publishedVersion``, or to ``accept_failed`` with
+/// ``acceptError`` giving the reason. A deployment of the published version starts
+/// right after the accept unless ``deploy`` was false (``autoDeployId`` with its
+/// ``autoDeployStatus``, or ``autoDeployHeld`` when it could not start), and
+/// ``DeployOntologyVersion`` deploys the version otherwise. A failed publish leaves
+/// serving untouched, so an ``accept_failed`` proposal is re-acceptable: the client
+/// may submit ``AcceptProposal`` again once the cause is resolved. Clients poll
 /// ``GetProposal`` to observe the transitions.
+///
+/// ``embeddings_sync`` is no longer entered. The accept pipeline before ontology
+/// versions set it while the embeddings it had written became searchable; a
+/// proposal still in it counts as an accept in progress.
 enum ProposalStatus {
     /// First in-flight state: induction triggered, a worker is building the ontology.
     INDUCING = "inducing"
@@ -190,21 +201,21 @@ enum ProposalStatus {
     /// The ontology finished building and the proposal awaits review.
     PENDING = "pending"
 
-    /// In-flight state: a worker is merging the accepted ontology into the namespace.
+    /// In-flight state: a worker is publishing the accepted proposal as the namespace's next ontology version.
     ACCEPTING = "accepting"
 
-    /// In-flight state following ``accepting``: the ontology is merged and the
-    /// worker is waiting for the embeddings it wrote to become searchable in the
-    /// eventually-consistent vector index.
+    /// In-flight state of the accept pipeline before ontology versions, no longer entered: it waited
+    /// for the embeddings that accept wrote to become searchable. A proposal still in it counts as an
+    /// accept in progress.
     EMBEDDINGS_SYNC = "embeddings_sync"
 
-    /// The proposal was accepted and merged successfully.
+    /// The accept published the proposal as version ``publishedVersion``; deploying that version is a
+    /// separate step (see ``autoDeployStatus``).
     ACCEPTED = "accepted"
 
-    /// An accept ran but a pipeline step exhausted its retries. ``acceptError``
-    /// names the failing step. Terminal for that attempt, but the proposal stays
-    /// re-acceptable: the pipeline is idempotent, so re-submitting
-    /// ``AcceptProposal`` after fixing the cause converges.
+    /// An accept ran but its publish failed; ``acceptError`` gives the reason. Terminal for that
+    /// attempt, but the proposal stays re-acceptable: a failed publish leaves serving untouched, so
+    /// re-submitting ``AcceptProposal`` after fixing the cause publishes again.
     ACCEPT_FAILED = "accept_failed"
 
     /// The proposal was rejected by a reviewer.
@@ -658,6 +669,33 @@ operation GetProposal {
         /// Populated when an ``accepting`` → ``pending`` rollback occurred;
         /// cleared on the next ``AcceptProposal`` call.
         acceptError: String
+
+        /// Version this proposal's accept published; absent until the accept succeeds.
+        publishedVersion: Integer
+
+        /// Why the automatic deployment after accept did not start (`reason`, optional `metrics`,
+        /// `metricsHidden` or `error`); absent when it started or was not requested.
+        autoDeployHeld: Document
+
+        /// Identifier of the deployment started automatically after accept; absent when none was started.
+        autoDeployId: String
+
+        /// Status of the deployment `autoDeployId` names, read from that deployment on each call. It
+        /// becomes `DEPLOYED` once the knowledge graph, the search embeddings and `ListOntologies` have
+        /// the published version and the VKG reload has been requested; the VKG loads the version's
+        /// mappings a few minutes later, or not at all when the reload fails. It stays `DEPLOYED` after a
+        /// later deployment or rollback replaces the version.
+        /// Absent when no deployment was started automatically or its deployment record no longer exists.
+        autoDeployStatus: OntologyDeploymentStatus
+
+        /// Progress of the latest accept (`step`, `state`, and `code` for a failure that has one, such as
+        /// `RebaseRequired`); absent until an accept runs.
+        acceptProgress: Document
+
+        /// Ontology designer draft state (`base_version`, `revision`, `ontology_id`, `style`, `applied`, `redo`,
+        /// `counts`, `opened_at`, `opened_by`, `updated_at`, `updated_by`); absent until the proposal is
+        /// opened in the Ontology designer, after which its Turtle edits go through the designer only.
+        studio: Document
     }
 
     errors: [
@@ -665,15 +703,46 @@ operation GetProposal {
     ]
 }
 
-/// Accept a proposal asynchronously — merge its ontology into the target
-/// namespace on a background worker. Returns 202 immediately with the
-/// proposal flipped to ``accepting``. Clients poll ``GetProposal`` until
-/// ``status`` becomes ``accepted`` (success) or ``pending`` (failed —
-/// ``acceptError`` on the proposal record carries the reason).
+/// Accept a proposal asynchronously: publish it as the namespace's next immutable ontology
+/// version, and deploy that version unless `deploy` is false. Returns 202 with the proposal
+/// flipped to ``accepting``. Clients poll ``GetProposal`` until ``status`` becomes ``accepted``
+/// (with ``publishedVersion``) or ``accept_failed`` (``acceptError`` carries the reason).
+/// ``accepted`` means published, not served. With `deploy` true, ``autoDeployStatus`` gives the
+/// status of the deployment the accept started. It becomes ``DEPLOYED`` once the knowledge graph,
+/// the search embeddings and ``ListOntologies`` have the version; the VKG loads the version's
+/// mappings a few minutes later, or not at all when its reload fails. It stays ``DEPLOYED`` after a
+/// later deployment or rollback replaces the version.
+/// ``autoDeployHeld`` says why no deployment started. For ``BREAKING_METRICS`` it lists the ``metrics``; for a caller
+/// whose grant declares `allowedMetrics` the list is empty and ``metricsHidden`` is true, with no count.
 ///
 /// Naturally idempotent, so there is no `clientToken`: accepting an
-/// already-accepted proposal returns ``accepted`` without starting a new job,
+/// already-accepted proposal returns ``accepted`` without publishing again,
 /// and a repeat while the first accept is in progress is a ConflictError (409).
+///
+/// An accept checks the R2RML it would publish: the proposal's or, for a proposal open in the Ontology
+/// designer, its draft's. R2RML that declares an `rr:sqlQuery` view (stored before views were refused)
+/// is refused with 422, `{"detail": "<message>"}`, before anything is published. R2RML with an
+/// `rr:tableName` that is not a SQL identifier path is not published either: the proposal reads
+/// ``accept_failed``, with an ``acceptError`` that names the literal. A map of the version the
+/// proposal merges onto that reads a view or names such a table (a version published before these
+/// checks) is left out of the new version, and the rest is published. Nor is a new version published
+/// whose mapping reads a table or column that the approved source catalog does not have (removed by
+/// a re-scan, or not approved): the proposal reads ``accept_failed``, with an ``acceptError`` that
+/// names them.
+///
+/// A proposal open in the Ontology designer is accepted as its draft: the revision named by `expectedRevision`
+/// is published, in replace mode, as the whole next version. Errors carry `detail.code`: 422
+/// `ExpectedRevisionRequired` without `expectedRevision`; 409 `DraftConflict` (with the current
+/// `revision`) when the draft moved on; 409 `ProposalNotEditable` (with `status`) when another accept,
+/// a reject or a cancel changed the proposal's status while this request ran: this accept did not
+/// run, and when `status` is `accepting`, ``GetProposal`` shows the other accept's result once it ends;
+/// 409 `RebaseRequired` (with `baseVersion` and `headVersion`) when a newer version was published
+/// after the draft was built. When a newer version lands after those checks the publish fails
+/// instead: ``accept_failed``, with an ``acceptError`` that advises a rebase and `acceptProgress.code`
+/// set to `RebaseRequired` on the proposal row.
+///
+/// Those three 409s are a `StudioConflictError`, `{"detail": {"code", "message", ...}}`. The other 409s
+/// are a `ConflictError`, which the engine sends as `{"detail": "<message>"}`.
 @http(method: "POST", uri: "/namespaces/{namespaceId}/proposals/{proposalId}/accept", code: 202)
 operation AcceptProposal {
     input := {
@@ -685,8 +754,20 @@ operation AcceptProposal {
         @httpLabel
         proposalId: Uuid
 
-        /// Target ontology ID to merge into. If omitted, uses the proposal's own ontology ID.
+        /// Target ontology ID to merge into. If omitted, uses the proposal's own ontology ID. While the
+        /// namespace publishes versions of an ontology, an ID other than that ontology's is refused with 409.
+        /// A target that is a foundational, uploaded or user-created ontology, or the governed metrics
+        /// graph, is refused with 409 too: deploying the version would replace it.
         ontologyId: OntologyId
+
+        /// Deploy the published version immediately (default true). When false the version is only published.
+        deploy: Boolean
+
+        /// Required for a proposal open in the Ontology designer: the draft revision the user reviewed. The accept
+        /// publishes that revision as the whole next version; 409 `DraftConflict` when the draft moved on,
+        /// 409 `ProposalNotEditable` when another accept changed the proposal first, 409 `RebaseRequired`
+        /// when a newer version was published after it was built.
+        expectedRevision: StudioRevision
     }
 
     output := {
@@ -697,9 +778,12 @@ operation AcceptProposal {
         status: ProposalStatus
     }
 
+    // The structured 409 goes last: the OpenAPI keeps only the last error listed for a status code.
     errors: [
         NotFoundError
         ConflictError
+        StudioConflictError
+        ValidationError
     ]
 }
 
@@ -766,6 +850,17 @@ operation CancelProposal {
 /// ``PATCH /{proposalId}`` because PATCH ergonomics are awkward with
 /// API Gateway request validation here. Either Turtle artifact may be
 /// independently revised.
+///
+/// A proposal open in the Ontology designer refuses the update with 409 `StudioDraftOpen`: edit it in the designer.
+/// Only a proposal in review (`pending`, `updated` or `accept_failed`) is updated; any other status is a 409.
+/// Both refusals also hold when the proposal is opened in the designer, or leaves review, while the update runs.
+/// `StudioDraftOpen` is a `StudioConflictError`, `{"detail": {"code", "message"}}`. The other 409s are a
+/// `ConflictError`, which the engine sends as `{"detail": "<message>"}`.
+///
+/// Revised R2RML, inline or uploaded, that declares an `rr:sqlQuery` view or an `rr:tableName` that is not
+/// a SQL identifier path (a bare or double-quoted identifier, optionally schema-qualified with `.`) is
+/// refused with 422, `{"detail": "<message>"}`, and nothing is saved. For table names the message lists
+/// the rejected ones.
 @http(method: "POST", uri: "/namespaces/{namespaceId}/proposals/update", code: 200)
 operation UpdateProposal {
     input := {
@@ -813,6 +908,34 @@ operation UpdateProposal {
         /// either uploaded flag is true so an upload cannot overwrite the
         /// proposal's currently active artifacts before validation succeeds.
         uploadRevisionId: Uuid
+
+        /// Reviewed ConstraintConfig to persist on the proposal (steward edits to
+        /// the constraint/rule review list). Stored on the proposal artifact and
+        /// compiled to the published SHACL artifacts on ACCEPT — this is the
+        /// Steward-review-only gate: persisting here does NOT enforce anything.
+        @tags(["bounded-at-runtime"])
+        constraint_config: Document
+
+        /// Steward-authored SHACL-AF rules Turtle (`sh:sparql` and/or `sh:rule`)
+        /// persisted alongside `constraint_config` and appended to the published
+        /// rules artifact on ACCEPT. Parse-validated on preview.
+        ///
+        /// TARGETS `rules_shacl.ttl`. Independent of `custom_turtle` below —
+        /// the two pastes are stored as sibling keys and compiled to SEPARATE
+        /// published artifacts; neither leaks into the other.
+        custom_rules_turtle: TurtleDocument
+
+        /// Steward-authored SHACL *constraint* shapes Turtle (`sh:property` /
+        /// `sh:datatype` / `sh:minCount` …) persisted alongside
+        /// `constraint_config` and appended to the published CONSTRAINTS
+        /// artifact on ACCEPT. Parse-validated before append, so a malformed
+        /// paste is rejected at authoring time rather than breaking shape
+        /// loading at query time.
+        ///
+        /// TARGETS `constraints_shacl.ttl` — the sibling of
+        /// `custom_rules_turtle`. Use this box for value constraints and that
+        /// one for inference rules / SPARQL-based checks.
+        custom_turtle: TurtleDocument
     }
 
     output := {
@@ -823,9 +946,11 @@ operation UpdateProposal {
         status: ProposalStatus
     }
 
+    // The structured 409 goes last: the OpenAPI keeps only the last error listed for a status code.
     errors: [
         NotFoundError
         ConflictError
+        StudioConflictError
         ValidationError
         ServiceUnavailableError
     ]
@@ -838,6 +963,11 @@ operation UpdateProposal {
 /// A 409, 412, or ambiguous network outcome requires requesting a fresh
 /// revision and re-uploading every changed artifact; callers must not reuse the
 /// prior URLs or assume that an uncertain write succeeded.
+///
+/// A proposal open in the Ontology designer refuses with 409 `StudioDraftOpen`: edit it in the designer.
+/// A proposal that UpdateProposal would refuse for its status gets a 409 here too.
+/// `StudioDraftOpen` is a `StudioConflictError`, `{"detail": {"code", "message"}}`. The other 409s are a
+/// `ConflictError`, which the engine sends as `{"detail": "<message>"}`.
 @http(method: "POST", uri: "/namespaces/{namespaceId}/proposals/{proposalId}/upload-url", code: 200)
 operation GetProposalUploadUrls {
     input := {
@@ -870,8 +1000,11 @@ operation GetProposalUploadUrls {
         r2rmlPutUrl: PresignedUrl
     }
 
+    // The structured 409 goes last: the OpenAPI keeps only the last error listed for a status code.
     errors: [
         NotFoundError
+        ConflictError
+        StudioConflictError
         ValidationError
     ]
 }
@@ -959,7 +1092,8 @@ operation GetInferConstraintsJob {
     ]
 }
 
-/// Compile a reviewed ConstraintConfig into SHACL Turtle.
+/// Compile a reviewed ConstraintConfig into SHACL Turtle. Preview only — nothing
+/// is persisted or enforced by this call; publication happens on proposal accept.
 ///
 /// Pure computation over the request and the stored proposal; nothing is
 /// persisted, so a retry is harmless and there is no `clientToken`.
@@ -981,16 +1115,26 @@ operation CompileConstraints {
         constraint_config: Document
 
         /// Optional custom SHACL Turtle to merge with the compiled shapes.
+        /// Appended to the CONSTRAINTS artifact (per-value shapes).
         custom_turtle: TurtleDocument
+
+        /// Optional custom SHACL-AF Turtle (`sh:sparql` checks and/or `sh:rule`
+        /// inference rules) appended to the RULES artifact. Parse-validated: a
+        /// malformed body returns 400 rather than compiling.
+        custom_rules_turtle: TurtleDocument
     }
 
     output := {
         @required
         proposalId: Uuid
 
-        /// Compiled SHACL shapes in Turtle format.
+        /// Compiled SHACL shapes in Turtle format (-> constraints_shacl.ttl).
         @required
         shapes_turtle: String
+
+        /// Compiled SHACL-AF rules in Turtle format (-> rules_shacl.ttl).
+        /// Empty string when the config yields no rule and nothing was pasted.
+        rules_turtle: String
     }
 
     errors: [
@@ -1108,8 +1252,25 @@ operation GetProposalValidationJob {
 /// persisting — used by the accept-time guard to detect unrepaired datatype
 /// issues before an accept, without mutating the proposal.
 ///
+/// A proposal open in the Ontology designer is repaired in its draft, not in the stored Turtle: the change list
+/// is computed over the draft's current revision, and a repair (no `dryRun`) applies it as one change
+/// set of `replace_datatype` ops, a new revision that can be undone. It needs `expectedRevision`, and
+/// the output carries the draft's `revision` afterwards (unchanged when there was nothing to repair).
+/// Errors carry `detail.code`: 422 `ExpectedRevisionRequired` without `expectedRevision`; 409
+/// `DraftConflict` (with the current `revision`) when the draft moved on; 409 `ProposalNotEditable`
+/// (with `status`) once the proposal left review; 409 `InvalidChange` when a token cannot be rewritten
+/// (for example one that is not an XSD datatype). These 409s are a `StudioConflictError`,
+/// `{"detail": {"code", "message", ...}}`; the other 409s are a `ConflictError`, which the engine
+/// sends as `{"detail": "<message>"}`.
+///
+/// The stored Turtle of a proposal not open in the designer is repaired only while the proposal is
+/// `pending`, `updated` or `accept_failed` (409 otherwise). A repair that the designer's open
+/// overtakes is a 422 `ExpectedRevisionRequired`, as a retry would be.
+///
 /// Naturally idempotent, so there is no `clientToken`: a repeat finds the
-/// tokens already canonical and rewrites nothing (`repairedCount` 0).
+/// tokens already canonical and rewrites nothing (`repairedCount` 0). For a
+/// designer draft a repeat that names the revision the first repair moved
+/// on from is a 409 `DraftConflict`, whose `revision` shows the repair landed.
 @http(method: "POST", uri: "/namespaces/{namespaceId}/proposals/{proposalId}/repair-datatypes", code: 200)
 operation RepairProposalDatatypes {
     input := {
@@ -1124,6 +1285,10 @@ operation RepairProposalDatatypes {
         /// When true, preview the repairs (return the change list) without
         /// persisting anything or changing the proposal's status. Defaults false.
         dryRun: Boolean
+
+        /// Required to repair (not to preview) a proposal open in the Ontology designer: the draft revision the
+        /// user reviewed. 409 `DraftConflict` when the draft moved on.
+        expectedRevision: StudioRevision
     }
 
     output := {
@@ -1142,11 +1307,17 @@ operation RepairProposalDatatypes {
 
         /// Echoes the request mode: true when this was a non-persisting preview.
         dryRun: Boolean
+
+        /// The designer draft's revision after the repair; absent for a proposal not open in the designer
+        /// and for a dry run.
+        revision: Integer
     }
 
+    // The structured 409 goes last: the OpenAPI keeps only the last error listed for a status code.
     errors: [
         NotFoundError
         ConflictError
+        StudioConflictError
         ValidationError
     ]
 }

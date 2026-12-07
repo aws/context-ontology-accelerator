@@ -112,6 +112,15 @@ vi.mock("@coa/control-plane-client", () => ({
   PrincipalType: { USER: "User", GROUP: "Group", AGENT: "Agent" },
 }));
 
+let mockMayAuthor = true;
+const authorChecks: string[] = [];
+vi.mock("@api-hooks/use-authoring-access", () => ({
+  useMayAuthor: (_namespaceId: string, action: string) => {
+    authorChecks.push(action);
+    return mockMayAuthor;
+  },
+}));
+
 const wrapper = ({ children }: { children: React.ReactNode }) => (
   <QueryClientProvider client={new QueryClient()}>
     <MemoryRouter initialEntries={["/namespaces/ns-1/permissions"]}>
@@ -126,6 +135,8 @@ describe("NamespacePermissions", () => {
   beforeEach(() => {
     deleteGrantMock.mutateAsync.mockClear();
     deleteGrantMock.mutateAsync.mockResolvedValue({});
+    mockMayAuthor = true;
+    authorChecks.length = 0;
   });
 
   it("renders the permissions header with the namespace name", () => {
@@ -304,5 +315,19 @@ describe("NamespacePermissions", () => {
     await user.clear(filter);
     await user.type(filter, "bob");
     await waitFor(() => expect(shownMembers()).toEqual(["bob@example.com"]));
+  });
+
+  it("offers no Grant access, Revoke or member selection to a caller who may not grant permissions", () => {
+    mockMayAuthor = false;
+    render(<NamespacePermissions />, { wrapper });
+    expect(authorChecks).toContain("grantPermissions");
+    expect(screen.getByText("alice@example.com")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /grant access/i })).toBeNull();
+    expect(
+      screen
+        .queryAllByRole("button", { name: "Revoke" })
+        .filter((b) => !b.closest('[role="dialog"]')),
+    ).toHaveLength(0);
+    expect(screen.queryAllByRole("checkbox")).toHaveLength(0);
   });
 });

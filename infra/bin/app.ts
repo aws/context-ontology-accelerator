@@ -8,20 +8,32 @@ import * as lambda from "aws-cdk-lib/aws-lambda";
 import { SSMClient, GetParameterCommand } from "@aws-sdk/client-ssm";
 import type { IAlarmActionStrategy } from "cdk-monitoring-constructs/lib/common/alarm/action";
 import {
-  CTX_RESOURCE_PREFIX,
-  CTX_ENV,
-  DEFAULT_RESOURCE_PREFIX,
-  DEFAULT_ENV,
+  DEFAULT_BEDROCK_LLM_MODEL_ID,
+  DEFAULT_BEDROCK_ROUTER_MODEL_ID,
 } from "../lib/constants";
+import {
+  assertNoRetiredContextKeys,
+  contextFlag,
+  resolveContext,
+  warnOnHyphenatedEnv,
+  warnOnHyphenatedPrefix,
+} from "../lib/context";
+import { apiSsmPathHandlers, DATA_LAYER_PATHS } from "../lib/api-routes";
 import { Paths } from "../lib/paths";
 import { SsmConfig, CustomDomainConfig, IdpType } from "../lib/types";
 import {
   resolveAgentCoreAzNames,
   resolveEndpointServiceAzNames,
 } from "../lib/utils/agentcore-az";
+import {
+  DenyBedrock,
+  assertEmbeddingModelOpen,
+} from "../lib/aspects/deny-bedrock";
 import { BrandEnvAspect } from "../lib/utils/brand-env";
+import { metricApiGraphNeptuneEndpoint } from "../lib/utils/metric-graph-endpoint";
 import {
   assertModelIdsInvocableFromRegion,
+  effectiveRouterModelId,
   parseDeploymentConfig,
   resolveConfiguredModelIds,
 } from "../lib/utils/model-region";
@@ -36,6 +48,7 @@ import {
   NetworkStack,
   StorageStack,
   WebStack,
+  evaluatePanelEnabled,
 } from "../lib/stacks/foundation";
 
 // Service stacks
@@ -52,12 +65,21 @@ import {
 } from "../lib/stacks/services";
 
 const app = new cdk.App();
+assertNoRetiredContextKeys(app.node);
+metricApiGraphNeptuneEndpoint(app);
 
-const prefix =
-  (app.node.tryGetContext(CTX_RESOURCE_PREFIX) as string) ??
-  DEFAULT_RESOURCE_PREFIX;
-const envName = (app.node.tryGetContext(CTX_ENV) as string) ?? DEFAULT_ENV;
+const { prefix, envName } = resolveContext(app.node);
 const stackPrefix = `${prefix}-${envName}`;
+/** `-c playground=false` leaves out the serve, data-layer, mcp and vkg stacks. */
+const playground = contextFlag(app.node, "playground", true);
+/**
+ * `-c serve=true` with playground off: the serve, data-layer and vkg stacks
+ * without mcp, and the metric Lambda stays the Athena query consumer.
+ */
+const serveOnly = !playground && contextFlag(app.node, "serve", false);
+const withServe = playground || serveOnly;
+/** `-c deny_bedrock=true`: no Bedrock in the account: a Deny on every role and no guardrail stack. */
+const denyBedrock = contextFlag(app.node, "deny_bedrock", false);
 
 /** SSM parameter holding the deploy config; named in synth-time error messages. */
 const configParameterName =
@@ -117,7 +139,7 @@ async function deploy(): Promise<void> {
   // geographic inference profile the deploy region does not publish. Otherwise a non-US
   // deploy with no config reaches CREATE_COMPLETE and every Bedrock call fails.
   assertModelIdsInvocableFromRegion(
-    resolveConfiguredModelIds(config),
+    resolveConfiguredModelIds(config, deployRegion),
     deployRegion,
     configParameterName,
   );
@@ -220,6 +242,8 @@ async function deploy(): Promise<void> {
   const network = new NetworkStack(app, `${stackPrefix}-network`, {
     agentCoreAzNames,
   });
+  warnOnHyphenatedEnv(network);
+  warnOnHyphenatedPrefix(network);
   // Pre-warms the Lambda Hyperplane ENIs off the critical path (see EniWarmStack).
   const eniWarm = new EniWarmStack(app, `${stackPrefix}-eni-warm`, {
     vpc: network.vpc,
@@ -234,7 +258,9 @@ async function deploy(): Promise<void> {
     `${stackPrefix}-auth`,
     authProps,
   );
-  const guardrail = new GuardrailStack(app, `${stackPrefix}-guardrail`);
+  const guardrail = denyBedrock
+    ? undefined
+    : new GuardrailStack(app, `${stackPrefix}-guardrail`);
   const storage = new StorageStack(app, `${stackPrefix}-storage`, {
     network,
     allowedOrigin,
@@ -242,12 +268,14 @@ async function deploy(): Promise<void> {
   const authnz = new AuthnzStack(app, `${stackPrefix}-authnz`, {
     claimsMappings: auth.initialClaimsMappings,
   });
-  const vkg = new VkgStack(app, `${stackPrefix}-vkg`, {
-    network,
-    serviceNamespace: network.serviceNamespace,
-    ontologyBucket: storage.ontologyArtifactsBucket,
-    alarmAction,
-  });
+  const vkg = withServe
+    ? new VkgStack(app, `${stackPrefix}-vkg`, {
+        network,
+        serviceNamespace: network.serviceNamespace,
+        ontologyBucket: storage.ontologyArtifactsBucket,
+        alarmAction,
+      })
+    : undefined;
 
   const smusDomain = new NamespaceStack(app, `${stackPrefix}-namespace`, {
     vpc: network.vpc,
@@ -255,7 +283,7 @@ async function deploy(): Promise<void> {
     rolesTable: authnz.rolesTable,
     resourceRoleMappingsTable: authnz.resourceRoleMappingsTable,
     allowedOrigin,
-    vkgClusterArn: vkg.cluster.clusterArn,
+    ...(vkg && { vkgClusterArn: vkg.cluster.clusterArn }),
     cloudMapNamespaceId: network.serviceNamespace.namespaceId,
     ontologyBucketName: storage.ontologyArtifactsBucket.bucketName,
     ontologyEngineEndpoint: `http://ontology-engine.${prefix}-${envName}-services.local:8001`,
@@ -280,6 +308,12 @@ async function deploy(): Promise<void> {
       allowedOrigin,
       bedrockModelId: config.bedrockEmbedModelId,
       alarmAction,
+      athenaResultsBucketName: storage.athenaResultsBucket.bucketName,
+      // Without the serve stack the metric Lambda is the query consumer the sources pipeline grants.
+      publishQueryConsumerRole: !playground,
+      rolesTable: authnz.rolesTable,
+      resourceRoleMappingsTable: authnz.resourceRoleMappingsTable,
+      metricGrantMode: config.metricGrantMode,
     },
   );
   // Metric validation reads SMUS catalog via SSM-resolved params.
@@ -297,158 +331,81 @@ async function deploy(): Promise<void> {
     rolesTable: authnz.rolesTable,
     resourceRoleMappingsTable: authnz.resourceRoleMappingsTable,
     cacheInvalidationTable: authnz.cacheInvalidationTable,
-    ssmPathHandlers: {
-      // Namespace CRUD + status lifecycle (GET/PUT/DELETE + PATCH status)
-      "/namespaces": `/${prefix}/namespace/api-fn-arn`,
-      "/namespaces/{namespaceId}": `/${prefix}/namespace/api-fn-arn`,
-      "/namespaces/{namespaceId}/status": `/${prefix}/namespace/api-fn-arn`,
-      "/namespaces/{namespaceId}/sources": `/${prefix}/sources/api-fn-arn`,
-      "/namespaces/{namespaceId}/sources/{sourceId}": `/${prefix}/sources/api-fn-arn`,
-      "/namespaces/{namespaceId}/sources/{sourceId}/rescan": `/${prefix}/sources/api-fn-arn`,
-      "/namespaces/{namespaceId}/sources/{sourceId}/tables": `/${prefix}/sources/api-fn-arn`,
-      "/namespaces/{namespaceId}/sources/{sourceId}/tables/{tableId}": `/${prefix}/sources/api-fn-arn`,
-      // Resource-oriented review endpoints
-      "/namespaces/{namespaceId}/sources/{sourceId}/approve": `/${prefix}/sources/api-fn-arn`,
-      "/namespaces/{namespaceId}/sources/{sourceId}/reject": `/${prefix}/sources/api-fn-arn`,
-      "/namespaces/{namespaceId}/sources/{sourceId}/tables/{tableId}/review": `/${prefix}/sources/api-fn-arn`,
-      "/namespaces/{namespaceId}/sources/{sourceId}/tables/{tableId}/metadata": `/${prefix}/sources/api-fn-arn`,
-      "/namespaces/{namespaceId}/sources/{sourceId}/tables/{tableId}/keys": `/${prefix}/sources/api-fn-arn`,
-      // Re-scan: keep (decline) a table/column the re-scan flagged as removed
-      "/namespaces/{namespaceId}/sources/{sourceId}/tables/{tableId}/keep": `/${prefix}/sources/api-fn-arn`,
-      "/namespaces/{namespaceId}/sources/{sourceId}/tables/{tableId}/columns/{columnName}/review": `/${prefix}/sources/api-fn-arn`,
-      "/namespaces/{namespaceId}/sources/{sourceId}/tables/{tableId}/columns/{columnName}/metadata": `/${prefix}/sources/api-fn-arn`,
-      // Scan history: list a source's scan + steward-review events. Without an
-      // entry here the route falls back to the not-implemented stub (501).
-      "/namespaces/{namespaceId}/sources/{sourceId}/scan": `/${prefix}/sources/api-fn-arn`,
-      "/namespaces/{namespaceId}/sources/{sourceId}/scan/{jobId}": `/${prefix}/sources/api-fn-arn`,
-      "/namespaces/{namespaceId}/sources/{sourceId}/rescan-schedule": `/${prefix}/sources/api-fn-arn`,
-      "/namespaces/{namespaceId}/sources/{sourceId}/event-rescan": `/${prefix}/sources/api-fn-arn`,
-      "/namespaces/{namespaceId}/sources/{sourceId}/metadata": `/${prefix}/sources/api-fn-arn`,
-      "/namespaces/{namespaceId}/sources/upload-urls": `/${prefix}/sources/api-fn-arn`,
-      "/roles": `/${prefix}/namespace/platform-roles-api-fn-arn`,
-      "/namespaces/{namespaceId}/roles": `/${prefix}/namespace/roles-api-fn-arn`,
-      "/namespaces/{namespaceId}/roles/{roleId}": `/${prefix}/namespace/roles-api-fn-arn`,
-      "/namespaces/{namespaceId}/grants": `/${prefix}/namespace/grants-api-fn-arn`,
-      "/namespaces/{namespaceId}/grants/{grantId}": `/${prefix}/namespace/grants-api-fn-arn`,
-      "/principals/{principalId}/grants": `/${prefix}/namespace/grants-api-fn-arn`,
-      // Platform-scoped grants (cross-namespace roles: platform-admin/viewer)
-      "/grants": `/${prefix}/namespace/grants-api-fn-arn`,
-      "/grants/{grantId}": `/${prefix}/namespace/grants-api-fn-arn`,
-      // ── Metric service ──────────────────────────────────────────
-      "/namespaces/{namespaceId}/metrics": `/${prefix}/metric/api-fn-arn`,
-      "/namespaces/{namespaceId}/metrics/{name}": `/${prefix}/metric/api-fn-arn`,
-      "/namespaces/{namespaceId}/metrics/validate": `/${prefix}/metric/api-fn-arn`,
-      "/namespaces/{namespaceId}/bulk-delete-metrics": `/${prefix}/metric/api-fn-arn`,
-      "/namespaces/{namespaceId}/import-osi": `/${prefix}/metric/api-fn-arn`,
-      "/namespaces/{namespaceId}/import-osi/upload-url": `/${prefix}/metric/api-fn-arn`,
-      "/namespaces/{namespaceId}/import-jobs/{jobId}": `/${prefix}/metric/api-fn-arn`,
-      "/namespaces/{namespaceId}/export-osi": `/${prefix}/metric/api-fn-arn`,
-      // ── Ontology induction ────────────────────────────────────────
-      "/namespaces/{namespaceId}/induce": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/induce/jobs": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/induce/jobs/{jobId}": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/induce/datasources": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/induce/datasources/induced": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/proposals": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/proposals/{proposalId}": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/proposals/{proposalId}/accept": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/proposals/{proposalId}/cancel": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/proposals/{proposalId}/infer-constraints": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/proposals/{proposalId}/infer-constraints/jobs/{jobId}": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/proposals/{proposalId}/compile-constraints": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/proposals/{proposalId}/validate": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/proposals/{proposalId}/validate/jobs/{jobId}": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/proposals/{proposalId}/repair-datatypes": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/proposals/{proposalId}/upload-url": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/proposals/update": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/proposals/reject": `/${prefix}/ontology-engine/api-fn-arn`,
-      // ── Ontology engine — graph, ontologies, embeddings, validation ─
-      "/namespaces/{namespaceId}/ontology/foundational": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/ontology/foundational/{key}/load": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/graph/search": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/graph/ontology-overview": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/graph/class": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/graph/object-property": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/graph/datatype-property": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/ontologies": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/ontologies/{ontologyId}": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/ontologies/{ontologyId}/download": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/ontologies/upload-url": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/ontologies/{ontologyId}/fetch": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/ontologies/{ontologyId}/ingest-from-s3": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/ontologies/{ontologyId}/ingest-status/{jobId}": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/embeddings": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/embeddings/batch": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/embeddings/search": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/embeddings/by-entity/{entityUri}": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/embeddings/by-ontology/{ontologyId}": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/validate": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/validate/jobs": `/${prefix}/ontology-engine/api-fn-arn`,
-      "/namespaces/{namespaceId}/validate/jobs/{jobId}": `/${prefix}/ontology-engine/api-fn-arn`,
-      // ── System health ──────────────────────────────────────────────
-      "/system-health": `/${prefix}/ontology-engine/api-fn-arn`,
-      // ── Data Layer (Serve) — runtime query/retrieval ───────────────
-      "/namespaces/{namespaceId}/query": `/${prefix}/data-layer/api-fn-arn`,
-      "/namespaces/{namespaceId}/translate": `/${prefix}/data-layer/api-fn-arn`,
-      "/namespaces/{namespaceId}/kb/search": `/${prefix}/data-layer/api-fn-arn`,
-      "/namespaces/{namespaceId}/graph/traverse": `/${prefix}/data-layer/api-fn-arn`,
-      // DescribeSchema — data-layer proxies to the ontology-engine api-fn.
-      "/namespaces/{namespaceId}/schema": `/${prefix}/data-layer/api-fn-arn`,
-    },
+    ssmPathHandlers: apiSsmPathHandlers(prefix, { playground: withServe }),
+    extraStubbedPaths: !withServe ? DATA_LAYER_PATHS : [],
   });
 
   const webAppDist = Paths.webAppDist;
 
-  const serve = new ServeStack(app, `${stackPrefix}-serve`, {
-    vpc: network.vpc,
-    rolesTable: authnz.rolesTable,
-    resourceRoleMappingsTable: authnz.resourceRoleMappingsTable,
-    aossSecurityGroup: network.aossSecurityGroup,
-    neptuneSecurityGroup: network.neptuneSecurityGroup,
-    lambdaSecurityGroup: network.lambdaSecurityGroup,
-    neptuneClusterArn: storage.neptuneClusterArn,
-    neptuneEndpoint: storage.neptuneClusterEndpoint,
-    ontologyBucketArn: storage.ontologyArtifactsBucket.bucketArn,
-    athenaResultsBucketName: storage.athenaResultsBucket.bucketName,
-    vkgEndpoint: `http://vkg.${prefix}-${envName}-services.local:${vkg.containerPort}`,
-    agentCoreAzNames,
-    bedrockLlmModelId: config.bedrockLlmModelId,
-    bedrockEmbedModelId: config.bedrockEmbedModelId,
-    allowedOverrideModels: config.allowedOverrideModels,
-    alarmAction,
-  });
-  serve.addDependency(smusDomain); // needs /namespace/namespaces-table-name SSM param
-  serve.addDependency(auth); // needs /issuer, /userpool-client-id, /mcp-client-id SSM params
+  const serve = vkg
+    ? new ServeStack(app, `${stackPrefix}-serve`, {
+        vpc: network.vpc,
+        rolesTable: authnz.rolesTable,
+        resourceRoleMappingsTable: authnz.resourceRoleMappingsTable,
+        aossSecurityGroup: network.aossSecurityGroup,
+        neptuneSecurityGroup: network.neptuneSecurityGroup,
+        vkgSecurityGroup: network.ecsSecurityGroup,
+        lambdaSecurityGroup: network.lambdaSecurityGroup,
+        neptuneClusterArn: storage.neptuneClusterArn,
+        neptuneEndpoint: storage.neptuneClusterEndpoint,
+        ontologyBucketArn: storage.ontologyArtifactsBucket.bucketArn,
+        ontologyBucketName: storage.ontologyArtifactsBucket.bucketName,
+        athenaResultsBucketName: storage.athenaResultsBucket.bucketName,
+        vkgEndpoint: `http://vkg.${prefix}-${envName}-services.local:${vkg.containerPort}`,
+        agentCoreAzNames,
+        bedrockLlmModelId: config.bedrockLlmModelId,
+        routerModelId: effectiveRouterModelId(config, deployRegion),
+        docSignalMinScore: config.docSignalMinScore,
+        docSignalStandoutMargin: config.docSignalStandoutMargin,
+        bedrockEmbedModelId: config.bedrockEmbedModelId,
+        allowedOverrideModels: config.allowedOverrideModels,
+        alarmAction,
+        // Serve-only keeps the metric Lambda as the query consumer.
+        publishQueryConsumerRole: playground,
+        deployRegion,
+      })
+    : undefined;
+  if (serve) {
+    serve.addDependency(smusDomain); // needs /namespace/namespaces-table-name, /smus/domain-id, /smus/dz-project-access-role-arn SSM params
+    serve.addDependency(auth); // needs /issuer, /userpool-client-id, /mcp-client-id SSM params
+  }
 
   const sources = new SourcesStack(app, `${stackPrefix}-sources`, {
     network,
     storage,
     allowedOrigin,
     bedrockChatModelId: config.bedrockChatModelId,
+    visionModelId: config.bedrockVisionModelId,
     bedrockEmbedModelId: config.bedrockEmbedModelId,
     bedrockEmbedDimensions: config.bedrockEmbedDimensions,
     alarmAction,
+    bedrockGuardrails: !denyBedrock,
   });
   sources.addDependency(smusDomain); // needs SSM params from namespace stack
   sources.addDependency(storage); // needs Neptune/OpenSearch endpoints
   // No dependency on serve: DbConnectorFn reads the serve runtime role ARN from SSM at runtime.
-  sources.addDependency(guardrail); // reads /bedrock/retrieval-guardrail-{id,version} at deploy time
+  if (guardrail) sources.addDependency(guardrail); // reads /bedrock/retrieval-guardrail-{id,version} at deploy time
   sources.addDependency(authnz); // /authnz/idempotency-table-name
 
   api.addDependency(sources);
-  api.addDependency(metricService);
+  // The lossless authorizer must be serving before a handler starts requiring groupsJson.
+  metricService.addDependency(api);
   api.addDependency(auth); // needs /issuer, /userpool-client-id SSM params
   api.addDependency(smusDomain); // needs /namespace/namespaces-table-name SSM param (authorizer)
 
   metricService.addDependency(sources); // /sources/sources-table-name SSM param
 
-  const dataLayer = new DataLayerStack(app, `${stackPrefix}-data-layer`, {
-    vpc: network.vpc,
-    lambdaSecurityGroup: network.lambdaSecurityGroup,
-    allowedOrigin,
-  });
-  dataLayer.addDependency(serve); // needs /{prefix}/serve/runtime-arn SSM param
-  api.addDependency(dataLayer);
+  const dataLayer = serve
+    ? new DataLayerStack(app, `${stackPrefix}-data-layer`, {
+        vpc: network.vpc,
+        lambdaSecurityGroup: network.lambdaSecurityGroup,
+        allowedOrigin,
+      })
+    : undefined;
+  if (serve && dataLayer) {
+    dataLayer.addDependency(serve); // needs /{prefix}/serve/runtime-arn SSM param
+    dataLayer.addDependency(api);
+  }
 
   // CloudFront WebACL: use a caller-provided ARN, else auto-create in
   // us-east-1 via EdgeWafStack and have WebStack read the ARN from SSM.
@@ -467,6 +424,9 @@ async function deploy(): Promise<void> {
     // idpType path, see idp-authentication-stack.ts. Derived from the same SSM config `auth`
     // was built from, so this stack has no direct reference into the auth stack's resources.
     isCognitoMode: config.idpType !== IdpType.OIDC,
+    // The MCP stack is created only with serve and the playground (below); without it
+    // the web stack reads no /mcp/runtime-arn parameter.
+    mcpEnabled: Boolean(serve) && playground,
     federatedIdentityProviderNames:
       IdpAuthenticationStack.federatedProviderNames(authProps),
     apiEndpoint: api.api.url,
@@ -477,7 +437,7 @@ async function deploy(): Promise<void> {
       : cfAutoWebAclParam
         ? { autoWebAclParam: cfAutoWebAclParam }
         : {}),
-    serveRuntimeArn: serve.queryEndpoint,
+    ...(serve && { serveRuntimeArn: serve.queryEndpoint }),
     ...(app.node.tryGetContext("content_security_policy") && {
       contentSecurityPolicy: String(
         app.node.tryGetContext("content_security_policy"),
@@ -485,10 +445,11 @@ async function deploy(): Promise<void> {
     }),
     ...(customDomain && { customDomain }),
     ...(fs.existsSync(webAppDist) && { websiteContentPath: webAppDist }),
+    evaluatePanel: evaluatePanelEnabled(app),
   });
   web.addDependency(auth);
   web.addDependency(api);
-  web.addDependency(serve);
+  if (serve) web.addDependency(serve);
   if (edgeWaf) web.addDependency(edgeWaf);
 
   // ── Ontology Engine ────────────────────────────────────────────────
@@ -503,35 +464,57 @@ async function deploy(): Promise<void> {
     ontologyArtifactsBucket: storage.ontologyArtifactsBucket,
     smusDomainId: smusDomain.domainId,
     allowedOrigin,
+    resourceRoleMappingsTable: authnz.resourceRoleMappingsTable,
     bedrockEmbedModelId: config.bedrockEmbedModelId,
     bedrockEmbedDimensions: config.bedrockEmbedDimensions,
     bedrockInductionLlmModelId: config.bedrockInductionLlmModelId,
     bedrockChatModelId: config.bedrockChatModelId,
     bedrockGroundingLlmModelId: config.bedrockGroundingLlmModelId,
+    bedrockRuleModelId: config.bedrockRuleModelId,
     alarmAction,
+    bedrockGuardrails: !denyBedrock,
   });
   ontology.addDependency(smusDomain); // /namespace/namespaces-table-name, /smus/dz-project-access-role-arn
   ontology.addDependency(sources); // /sources/sources-table-name
   ontology.addDependency(authnz); // /authnz/idempotency-table-name (api-proxy StartInduction)
+  if (guardrail) ontology.addDependency(guardrail); // reads /bedrock/retrieval-guardrail-{id,version} at deploy time
 
   // ApiStack reads /ontology-engine/api-fn-arn via SSM (CFN dynamic ref).
   api.addDependency(ontology);
 
-  // DataLayerStack reads /{prefix}/ontology-engine/api-fn-arn via SSM for its
-  // DescribeSchema handler; declare the ordering explicitly (see above).
-  dataLayer.addDependency(ontology);
+  // DataLayerStack reads /{prefix}/ontology-engine/api-fn-arn via SSM (CFN
+  // dynamic refs) for its direct-invoke DescribeSchema handler — the same
+  // source MCP's discovery tools read. CDK cannot infer dependency ordering
+  // from ``valueForStringParameter``, so declare it explicitly. Without this,
+  // a fresh-account ``cdk deploy --all`` can resolve dataLayer before the
+  // parent stack publishes its ARN, silently baking a dummy value into
+  // the Lambda env and 502ing schema calls until a redeploy.
+  dataLayer?.addDependency(ontology);
 
-  const mcp = new McpStack(app, `${stackPrefix}-mcp`, {
-    vpc: network.vpc,
-    rolesTable: authnz.rolesTable,
-    resourceRoleMappingsTable: authnz.resourceRoleMappingsTable,
-    agentCoreAzNames,
-  });
-  mcp.addDependency(serve); // needs CM runtime-arn SSM param
-  mcp.addDependency(auth); // needs /issuer, /mcp-client-id, /authentication-group-token-name SSM params
-  // web reads ${ssmPrefix}/mcp/runtime-arn (published by mcp) for runtime-config.json;
-  // declare the ordering explicitly (see above).
-  web.addDependency(mcp);
+  // TODO: Re-enable other service stacks as they are implemented
+  // const controlPlane = new ControlPlaneStack(app, `${stackPrefix}-control-plane`);
+  // const structured = new StructuredStack(app, `${stackPrefix}-structured`);
+
+  if (serve && playground) {
+    const mcp = new McpStack(app, `${stackPrefix}-mcp`, {
+      vpc: network.vpc,
+      rolesTable: authnz.rolesTable,
+      resourceRoleMappingsTable: authnz.resourceRoleMappingsTable,
+      agentCoreAzNames,
+    });
+    // MCP also constructs authorizer context when it invokes handlers directly.
+    metricService.addDependency(mcp);
+    dataLayer?.addDependency(mcp);
+    mcp.addDependency(serve); // needs CM runtime-arn SSM param
+    mcp.addDependency(auth); // needs /issuer, /mcp-client-id, /authentication-group-token-name SSM params
+    mcp.addDependency(smusDomain); // needs namespace API ARN and namespaces-table-name SSM params
+    // web reads ${ssmPrefix}/mcp/runtime-arn (published by mcp) to surface the MCP
+    // endpoint in runtime-config.json for the console's MCP page (#1166). CDK can't
+    // infer the ordering from valueForStringParameter, so declare it explicitly —
+    // otherwise a fresh-account deploy can write runtime-config.json before the
+    // parameter exists. Without the MCP stack (playground off) web reads nothing.
+    web.addDependency(mcp);
+  }
 
   // Every stack with a VPC Lambda waits for EniWarmStack, so its functions reuse
   // the pre-warmed Hyperplane ENIs instead of each paying a ~4 min create.
@@ -558,6 +541,32 @@ async function deploy(): Promise<void> {
   // AgentCore runtimes are not constructs the aspect can reach, so serve-stack
   // and mcp-stack spread `brandEnv()` into their environmentVariables directly.
   cdk.Aspects.of(app).add(new BrandEnvAspect());
+  if (denyBedrock) {
+    assertEmbeddingModelOpen(
+      resolveConfiguredModelIds(config).find(
+        (m) => m.key === "bedrockEmbedModelId",
+      )!.modelId,
+    );
+    cdk.Aspects.of(app).add(
+      new DenyBedrock(
+        serve?.runtimeRole && serve.bedrockRole && serve.memoryArn
+          ? {
+              bedrockRole: {
+                role: serve.bedrockRole,
+                memoryArn: serve.memoryArn,
+                // The query model and the router's model.
+                modelIds: [
+                  config.bedrockLlmModelId ?? DEFAULT_BEDROCK_LLM_MODEL_ID,
+                  effectiveRouterModelId(config, deployRegion) ??
+                    DEFAULT_BEDROCK_ROUTER_MODEL_ID,
+                ],
+              },
+              serveRuntime: { role: serve.runtimeRole },
+            }
+          : {},
+      ),
+    );
+  }
 
   app.synth();
 }

@@ -163,3 +163,15 @@ describe("useGetNamespace retries (app defaults)", () => {
     expect(mockSend).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("useGetNamespace on a status that will not change", () => {
+  it.each([404, 400])(
+    "fails at once on a %i, so a deleted or invalid namespace is not left loading",
+    async (status) => {
+      mockSend.mockReset().mockRejectedValue(serviceError(status));
+      const { result } = renderWithAppDefaults();
+      await waitFor(() => expect(result.current.isError).toBe(true));
+      expect(mockSend).toHaveBeenCalledTimes(1);
+    },
+  );
+});

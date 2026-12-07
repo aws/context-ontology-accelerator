@@ -6,10 +6,12 @@ import {
   DEFAULT_BEDROCK_INDUCTION_MODEL_ID,
   DEFAULT_BEDROCK_LLM_MODEL_ID,
   DEFAULT_BEDROCK_MODEL_ID,
+  DEFAULT_VISION_MODEL_ID,
 } from "../../lib/constants";
 import {
   MODEL_ID_CONFIG_KEYS,
   assertModelIdsInvocableFromRegion,
+  effectiveRouterModelId,
   geoPrefixOf,
   modelIdRegionConflict,
   normalizeModelIdConfig,
@@ -86,6 +88,29 @@ describe("modelIdRegionConflict", () => {
     );
   });
 
+  // The vision default is a `global.` profile, so it needs no override in any
+  // commercial region; partitions without `global.` profiles still need one.
+  it.each([
+    "us-east-1",
+    "eu-west-1",
+    "ap-northeast-1",
+    "ap-southeast-2",
+    "sa-east-1",
+  ])("accepts the built-in vision default in %s", (region) => {
+    expect(
+      modelIdRegionConflict(DEFAULT_VISION_MODEL_ID, region),
+    ).toBeUndefined();
+  });
+
+  it.each(["us-gov-west-1", "cn-north-1"])(
+    "flags the built-in vision default in %s",
+    (region) => {
+      expect(
+        modelIdRegionConflict(DEFAULT_VISION_MODEL_ID, region),
+      ).toBeDefined();
+    },
+  );
+
   it.each([
     // The verified Tokyo workaround plus the docs' example config.
     ["global.anthropic.claude-sonnet-5", "ap-northeast-1"],
@@ -157,6 +182,11 @@ describe("resolveConfiguredModelIds", () => {
           modelId: DEFAULT_BEDROCK_CHAT_MODEL_ID,
           origin: "default",
         },
+        {
+          key: "bedrockVisionModelId",
+          modelId: DEFAULT_VISION_MODEL_ID,
+          origin: "default",
+        },
       ]),
     );
   });
@@ -176,6 +206,7 @@ describe("resolveConfiguredModelIds", () => {
     const resolved = resolveConfiguredModelIds({
       bedrockLlmModelId: "",
       bedrockEmbedModelId: "   ",
+      bedrockVisionModelId: " ",
     });
     expect(resolved).toContainEqual({
       key: "bedrockLlmModelId",
@@ -186,6 +217,34 @@ describe("resolveConfiguredModelIds", () => {
       key: "bedrockEmbedModelId",
       modelId: DEFAULT_BEDROCK_MODEL_ID,
       origin: "default",
+    });
+    expect(resolved).toContainEqual({
+      key: "bedrockVisionModelId",
+      modelId: DEFAULT_VISION_MODEL_ID,
+      origin: "default",
+    });
+  });
+
+  it("keeps the vision default when only the query LLM is configured", () => {
+    const resolved = resolveConfiguredModelIds({
+      bedrockLlmModelId: "jp.anthropic.claude-sonnet-4-6",
+    });
+    expect(resolved).toContainEqual({
+      key: "bedrockVisionModelId",
+      modelId: DEFAULT_VISION_MODEL_ID,
+      origin: "default",
+    });
+  });
+
+  it("uses the configured vision model when one is set", () => {
+    const resolved = resolveConfiguredModelIds({
+      bedrockLlmModelId: "global.anthropic.claude-sonnet-5",
+      bedrockVisionModelId: "jp.anthropic.claude-sonnet-4-6",
+    });
+    expect(resolved).toContainEqual({
+      key: "bedrockVisionModelId",
+      modelId: "jp.anthropic.claude-sonnet-4-6",
+      origin: "config",
     });
   });
 });
@@ -199,6 +258,7 @@ describe("deployment config parsing", () => {
         bedrockLlmModelId: "",
         bedrockEmbedModelId: " ",
         bedrockChatModelId: "jp.anthropic.claude-haiku-4-5-20251001-v1:0",
+        bedrockVisionModelId: " ",
       }),
     ).toEqual({
       bedrockChatModelId: "jp.anthropic.claude-haiku-4-5-20251001-v1:0",
@@ -253,6 +313,14 @@ describe("assertModelIdsInvocableFromRegion", () => {
     }
     expect(message).toContain("deploy region ap-northeast-1");
     for (const key of MODEL_ID_CONFIG_KEYS) {
+      // The vision model defaults to a `global.` profile, valid in
+      // ap-northeast-1. The rule model is a request-time default (resolved from
+      // BEDROCK_RULE_MODEL_ID per request), so its default-origin `us.` id does
+      // not block synth. Neither is reported here.
+      if (key === "bedrockVisionModelId" || key === "bedrockRuleModelId") {
+        expect(message).not.toContain(`- ${key}:`);
+        continue;
+      }
       expect(message).toContain(`- ${key}:`);
     }
     // Where the bad value came from, and the fix.
@@ -269,12 +337,16 @@ describe("assertModelIdsInvocableFromRegion", () => {
   it("passes the verified Tokyo configuration", () => {
     expect(() =>
       assertModelIdsInvocableFromRegion(
-        resolveConfiguredModelIds({
-          bedrockLlmModelId: "global.anthropic.claude-sonnet-5",
-          bedrockEmbedModelId: "global.cohere.embed-v4:0",
-          bedrockInductionLlmModelId: "global.anthropic.claude-sonnet-4-6",
-          bedrockChatModelId: "global.anthropic.claude-haiku-4-5-20251001-v1:0",
-        }),
+        resolveConfiguredModelIds(
+          {
+            bedrockLlmModelId: "global.anthropic.claude-sonnet-5",
+            bedrockEmbedModelId: "global.cohere.embed-v4:0",
+            bedrockInductionLlmModelId: "global.anthropic.claude-sonnet-4-6",
+            bedrockChatModelId:
+              "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+          },
+          "ap-northeast-1",
+        ),
         "ap-northeast-1",
         PARAM,
       ),
@@ -320,6 +392,42 @@ describe("assertModelIdsInvocableFromRegion", () => {
     expect(message).toContain("a 'eu.' geographic profile");
   });
 
+  it("exempts the default-origin rule model but still flags a configured one", () => {
+    // A default-origin `us.` rule model is a request-time fallback and must not
+    // block a non-US deploy that never uses the NL->rule route.
+    expect(() =>
+      assertModelIdsInvocableFromRegion(
+        resolveConfiguredModelIds({
+          // Everything else region-valid so only the rule model could conflict.
+          bedrockLlmModelId: "global.anthropic.claude-sonnet-5",
+          bedrockEmbedModelId: "global.cohere.embed-v4:0",
+          bedrockInductionLlmModelId: "global.anthropic.claude-sonnet-4-6",
+          bedrockChatModelId: "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+          bedrockRouterModelId: "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+          // bedrockRuleModelId left at its us. default.
+        }),
+        "ap-northeast-1",
+        PARAM,
+      ),
+    ).not.toThrow();
+
+    // But an operator who *configures* a region-invalid rule model is told.
+    let message = "";
+    try {
+      assertModelIdsInvocableFromRegion(
+        resolveConfiguredModelIds({
+          bedrockRuleModelId: "us.anthropic.claude-opus-5-5",
+        }),
+        "ap-northeast-1",
+        "/acme/config",
+      );
+    } catch (err) {
+      message = err instanceof Error ? err.message : String(err);
+    }
+    expect(message).toContain("- bedrockRuleModelId:");
+    expect(message).toContain("(set in /acme/config)");
+  });
+
   it("does not offer a 'global.' profile where none is published", () => {
     let message = "";
     try {
@@ -333,5 +441,46 @@ describe("assertModelIdsInvocableFromRegion", () => {
     }
     expect(message).toContain("a 'us-gov.' geographic profile");
     expect(message).not.toContain("'global.' profile");
+  });
+});
+
+describe("router model id outside the US", () => {
+  const chat = "jp.anthropic.claude-haiku-4-5-20251001-v1:0";
+
+  it("keeps the router's own default inside the US", () => {
+    expect(
+      effectiveRouterModelId({ bedrockChatModelId: chat }, "us-west-2"),
+    ).toBeUndefined();
+  });
+
+  it("follows the configured chat model outside the US when unset", () => {
+    expect(
+      effectiveRouterModelId({ bedrockChatModelId: chat }, "ap-northeast-1"),
+    ).toBe(chat);
+  });
+
+  it("uses an explicitly configured router id everywhere", () => {
+    const router = "global.anthropic.claude-haiku-5-5";
+    expect(
+      effectiveRouterModelId(
+        { bedrockRouterModelId: router, bedrockChatModelId: chat },
+        "ap-northeast-1",
+      ),
+    ).toBe(router);
+    expect(
+      effectiveRouterModelId({ bedrockRouterModelId: router }, "us-east-1"),
+    ).toBe(router);
+  });
+
+  it("checks the unset router id as the chat model outside the US", () => {
+    const resolved = resolveConfiguredModelIds(
+      { bedrockChatModelId: chat },
+      "ap-northeast-1",
+    );
+    expect(resolved.find((r) => r.key === "bedrockRouterModelId")).toEqual({
+      key: "bedrockRouterModelId",
+      modelId: chat,
+      origin: "config",
+    });
   });
 });

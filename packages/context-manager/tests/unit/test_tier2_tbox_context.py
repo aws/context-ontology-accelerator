@@ -8,6 +8,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock
 
 import pytest
+from coa_serve.tier1.metric_resolver import MetricResolver
 from coa_serve.tier2.ontop.tbox_context import (
     _ANNOTATION_BUDGET_SHARE,
     MetricContext,
@@ -88,7 +89,21 @@ class TestTBoxContextBuilder:
 
     async def test_build_with_metric_hits(self):
         client = _make_graph_client([])
-        builder = TBoxContextBuilder(client, graph_uri_template="https://test.local/{namespace}")
+        resolver = MetricResolver(
+            seed=[
+                {
+                    "metric_id": name,
+                    "name": name,
+                    "namespace": "demo",
+                    "sql_template": f"SUM({name})",
+                    "dimensions": ["region", "quarter"],
+                }
+                for name in ("revenue", "orders")
+            ]
+        )
+        builder = TBoxContextBuilder(
+            client, graph_uri_template="https://test.local/{namespace}", metric_resolver=resolver
+        )
 
         hits = [_make_metric_hit("revenue"), _make_metric_hit("orders")]
 

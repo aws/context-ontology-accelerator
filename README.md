@@ -59,8 +59,10 @@ semantic-context/
 │   ├── sources/                 # Unified data source ingestion (database + documents)
 │   ├── ontology-engine/         # Ontology induction, reasoning (HermiT/ELK)
 │   ├── metric-service/          # Metric authoring and resolution
+│   ├── metric-graph/            # Parameterized graph (SPARQL) metrics: binding, fragment composition, export (graph sources)
 │   ├── vkg/                     # Virtual Knowledge Graph (Ontop)
 │   ├── mcp-server/              # MCP tools for AI agents
+│   ├── mcp-proxy/               # Stdio bridge from local MCP clients to the MCP server on AgentCore Runtime
 │   ├── context-manager/         # Serve layer Context Manager (query orchestration, upstream clients)
 │   └── web-app/                 # React + Cloudscape frontend
 ├── libs/common/         # Shared Python config, logging, exceptions

@@ -18,11 +18,16 @@ from urllib.parse import unquote
 import structlog
 from botocore.exceptions import BotoCoreError, ClientError
 from coa_common.constants import (
+    CANCELLATION_STATE_NONE,
+    RUN_FENCE_CONDITION,
+    RUN_FENCE_NAMES,
     SUPPORTED_UPLOAD_CONTENT_TYPES,
     bucket_grants_namespace,
     bucket_namespace_tag_key,
+    run_fence_values,
     to_graphrag_tenant_id,
     validate_id,
+    validate_namespace_scoped_key,
     validate_s3_prefix,
 )
 from coa_common.dao.base import QueryParams
@@ -176,6 +181,21 @@ def _create_document_source(
     except ValueError as exc:
         return api_response(400, {"error": str(exc)})
 
+    # ontologyGuide.ontologyS3Uri is caller-supplied but read by a backend task
+    # on this namespace's behalf — without this check a steward of namespace A
+    # could point it at namespace B's object and have kg-build hand B's
+    # ontology to A's extraction prompt. Only a same-namespace upload key
+    # (what GetDocumentUploadUrls produces) is ever legitimate; reject a full
+    # s3:// URI or any other namespace's prefix outright.
+    ontology_guide = extraction_config.get("ontology_guide")
+    if ontology_guide:
+        try:
+            validate_namespace_scoped_key(
+                ontology_guide["ontology_s3_uri"], namespace_id, "extractionConfig.ontologyGuide.ontologyS3Uri"
+            )
+        except ValueError as exc:
+            return api_response(400, {"error": str(exc)})
+
     # Reject duplicate names via the ByName GSI
     try:
         gsi_result = _get_dao().query(
@@ -204,6 +224,10 @@ def _create_document_source(
         return api_response(500, {"error": "Internal server error"})
 
     source_id = str(uuid.uuid4())
+    # Run 1 of this source. The trigger, workflow and
+    # KG task write the source only while this run identity still matches.
+    run_id = str(uuid.uuid4())
+    generation = 1
     tenant_id = to_graphrag_tenant_id(namespace_id, source_id)
     now = _now_iso()
 
@@ -222,6 +246,9 @@ def _create_document_source(
         "docSourceType": doc_source_type,
         "status": SourceStatus.REGISTERED,
         "tenantId": tenant_id,
+        "currentRunId": run_id,
+        "ingestionGeneration": generation,
+        "cancellationState": CANCELLATION_STATE_NONE,
         "s3Prefixes": s3_prefixes,
         "extractionConfig": extraction_config_stored,
         "createdBy": get_caller_identity(event),
@@ -247,6 +274,8 @@ def _create_document_source(
             "namespace_id": namespace_id,
             "doc_source_id": source_id,
             "tenant_id": tenant_id,
+            "run_id": run_id,
+            "ingestion_generation": generation,
             "source_type": doc_source_type,
             "s3_prefixes": s3_prefixes,
             "extraction_config": extraction_config,
@@ -262,17 +291,34 @@ def _create_document_source(
                 MessageBody=json.dumps(sqs_body, default=str),
             )
         except ClientError:
-            logger.exception("sqs_send_failed", source_id=source_id)
+            logger.exception("sqs_send_failed", source_id=source_id, run_id=run_id)
             try:
+                # Fenced like every other write for this run: a failure here must
+                # not overwrite a status that a later run already owns. Removing
+                # the run means a message SQS accepted despite the error cannot
+                # start work (the trigger's fenced registration stops it).
                 _get_dao().update(
                     {"PK": f"NS#{namespace_id}", "SK": f"SRC#{source_id}"},
                     {"status": SourceStatus.SCAN_FAILED, "errorMessage": "Failed to enqueue ingestion job"},
+                    remove_fields=["currentRunId"],
+                    condition=f"#status = :registered AND {RUN_FENCE_CONDITION}",
+                    condition_values={
+                        ":registered": SourceStatus.REGISTERED,
+                        **run_fence_values(run_id, generation),
+                    },
+                    condition_names={"#status": "status", **RUN_FENCE_NAMES},
                 )
             except ClientError:
-                logger.exception("ddb_update_scan_failed_status_failed", source_id=source_id)
+                logger.exception("ddb_update_scan_failed_status_failed", source_id=source_id, run_id=run_id)
             return api_response(500, {"error": "Internal server error"})
 
-    logger.info("document_source_created", source_id=source_id, namespace_id=namespace_id)
+    logger.info(
+        "document_source_created",
+        source_id=source_id,
+        namespace_id=namespace_id,
+        run_id=run_id,
+        generation=generation,
+    )
     return api_response(201, _item_to_detail(item))
 
 
@@ -302,8 +348,21 @@ def _handle_upload_urls(event: dict[str, Any], namespace_id: str) -> dict[str, A
             return api_response(400, {"error": f"files[{i}].filename must not be blank"})
         # Decode percent-encoding before checking for path traversal
         decoded = unquote(filename)
-        if any(c in decoded for c in ["/", "\\", "\0"]) or ".." in decoded or decoded.startswith("."):
-            return api_response(400, {"error": f"files[{i}].filename contains invalid characters"})
+        if any(c in decoded for c in ["/", "\\", "\0"]):
+            return api_response(
+                400,
+                {"error": f"files[{i}].filename must not contain '/', '\\', or a NUL byte"},
+            )
+        if ".." in decoded:
+            return api_response(
+                400,
+                {"error": f"files[{i}].filename must not contain '..'"},
+            )
+        if decoded.startswith("."):
+            return api_response(
+                400,
+                {"error": f"files[{i}].filename must not start with '.'"},
+            )
         if not content_type:
             return api_response(400, {"error": f"files[{i}].contentType must not be blank"})
         if content_type not in SUPPORTED_UPLOAD_CONTENT_TYPES:

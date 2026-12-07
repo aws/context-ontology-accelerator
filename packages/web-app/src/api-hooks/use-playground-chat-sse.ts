@@ -6,12 +6,18 @@
 import { useCallback, useEffect, useReducer, useRef } from "react";
 import type {
   ChatMessage,
+  ClarificationReply,
   ExecutionMode,
   QueryStrategy,
+  SentClarificationRequest,
   StreamingEvent,
 } from "@app-types/playground";
 import { usePlaygroundStream } from "./use-playground-stream";
-import { INITIAL_STATE, playgroundReducer } from "./playground-reducer";
+import {
+  INITIAL_STATE,
+  playgroundReducer,
+  sentQueryOf,
+} from "./playground-reducer";
 import type { PlaygroundState } from "./playground-reducer";
 import { useSessions } from "./use-sessions";
 import { useTokenBuffer } from "./use-token-buffer";
@@ -30,17 +36,23 @@ import { useTokenBuffer } from "./use-token-buffer";
 export function buildOptions(
   mode?: ExecutionMode,
   strategy?: QueryStrategy,
+  explainViolations?: boolean,
+  answersClarification?: ClarificationReply["answersClarification"],
 ): {
   options: {
     mode?: ExecutionMode;
     strategy?: QueryStrategy;
     includeDebugInfo: boolean;
+    explainViolations?: boolean;
+    answersClarification?: ClarificationReply["answersClarification"];
   };
 } {
   const options = {
     ...(mode && { mode }),
     ...(strategy && { strategy }),
     includeDebugInfo: true,
+    ...(explainViolations && { explainViolations: true }),
+    ...(answersClarification && { answersClarification }),
   };
   return { options };
 }
@@ -59,11 +71,21 @@ export interface UsePlaygroundChatSSEReturn {
   restoreTimedOut: boolean;
   dismissRestoreWarning: () => void;
   isStreaming: boolean;
+  /**
+   * Sends a question. Returns false when nothing was sent (no namespace, busy or restoring).
+   * `structuredRequest`: a structured sample prompt's EvaluateMetrics call.
+   */
   sendQuery: (
     query: string,
     mode?: ExecutionMode,
     strategy?: QueryStrategy,
-  ) => void;
+    structuredRequest?: Record<string, unknown>,
+  ) => boolean;
+  /** Sends a reply to a clarification. Returns false when nothing was sent. */
+  sendClarificationReply: (
+    reply: ClarificationReply,
+    mode?: ExecutionMode,
+  ) => boolean;
   retryQuery: (
     message: ChatMessage,
     mode?: ExecutionMode,
@@ -83,6 +105,8 @@ export function usePlaygroundChatSSE({
   const [state, dispatch] = useReducer(playgroundReducer, INITIAL_STATE);
 
   const messagesRef = useRef(state.messages);
+  // Structured requests by assistant message id, so a retry re-sends the same call.
+  const structuredRef = useRef(new Map<string, Record<string, unknown>>());
   useEffect(() => {
     messagesRef.current = state.messages;
   }, [state.messages]);
@@ -121,6 +145,9 @@ export function usePlaygroundChatSSE({
               durationMs: event.payload.durationMs,
               detail: event.payload.detail,
               toolUsed: event.payload.toolUsed,
+              conformanceWarnings: event.payload.conformanceWarnings,
+              flaggedRows: event.payload.flaggedRows,
+              flaggedRowCount: event.payload.flaggedRowCount,
             },
           });
           break;
@@ -193,24 +220,70 @@ export function usePlaygroundChatSSE({
     onEvent: handleEvent,
   });
 
-  const sendQuery = useCallback(
-    (query: string, mode?: ExecutionMode, strategy?: QueryStrategy) => {
-      if (!namespaceId || isStreaming || sessions.isRestoring) return;
+  // ── Public API ──
+
+  const submitQuery = useCallback(
+    (
+      query: string,
+      shown: string,
+      mode?: ExecutionMode,
+      strategy?: QueryStrategy,
+      request?: SentClarificationRequest,
+      structuredRequest?: Record<string, unknown>,
+    ): boolean => {
+      if (!namespaceId || isStreaming || sessions.isRestoring) return false;
 
       const requestId = crypto.randomUUID();
       const assistantMsgId = crypto.randomUUID();
 
-      dispatch({ type: "SEND_QUERY", id: assistantMsgId, requestId, query });
+      dispatch({
+        type: "SEND_QUERY",
+        id: assistantMsgId,
+        requestId,
+        query: shown,
+        ...(request && { request }),
+      });
+      if (structuredRequest) {
+        structuredRef.current.set(assistantMsgId, structuredRequest);
+      }
 
       void submit({
         query,
         namespace: namespaceId,
         requestId,
         sessionId: sessions.getSessionId() ?? undefined,
-        ...buildOptions(mode, strategy),
+        // Request the SHACL denial-explanation enrichment in the playground:
+        // when a query trips validation, the serve attaches a plain-language
+        // `shaclExplanation` under the result (opt-in per request; off
+        // elsewhere). buildOptions merges it with mode/strategy so neither
+        // clobbers the other.
+        ...buildOptions(mode, strategy, true, request?.answersClarification),
+        ...(structuredRequest && { structuredRequest }),
       });
+      return true;
     },
     [namespaceId, submit, sessions, isStreaming],
+  );
+
+  const sendQuery = useCallback(
+    (
+      query: string,
+      mode?: ExecutionMode,
+      strategy?: QueryStrategy,
+      structuredRequest?: Record<string, unknown>,
+    ) =>
+      submitQuery(query, query, mode, strategy, undefined, structuredRequest),
+    [submitQuery],
+  );
+
+  // A reply sends its own query and shows the user's words as their turn.
+  const sendClarificationReply = useCallback(
+    (reply: ClarificationReply, mode?: ExecutionMode) =>
+      submitQuery(reply.query, reply.display, mode, undefined, {
+        query: reply.query,
+        answersClarification: reply.answersClarification,
+      }),
+    [submitQuery],
   );
 
   const retryQuery = useCallback(
@@ -227,12 +300,24 @@ export function usePlaygroundChatSSE({
       const requestId = crypto.randomUUID();
       dispatch({ type: "RETRY", messageId: message.id, requestId });
 
+      const structuredRequest = structuredRef.current.get(message.id);
       void submit({
-        query: userMsg.content,
+        query: sentQueryOf(userMsg),
         namespace: namespaceId,
         requestId,
         sessionId: sessions.getSessionId() ?? undefined,
-        ...buildOptions(mode, strategy),
+        // Request the SHACL denial-explanation enrichment in the playground:
+        // when a query trips validation, the serve attaches a plain-language
+        // `shaclExplanation` under the result (opt-in per request; off
+        // elsewhere). buildOptions merges it with mode/strategy so neither
+        // clobbers the other.
+        ...buildOptions(
+          mode,
+          strategy,
+          true,
+          userMsg.request?.answersClarification,
+        ),
+        ...(structuredRequest && { structuredRequest }),
       });
     },
     [namespaceId, submit, sessions, isStreaming],
@@ -252,6 +337,7 @@ export function usePlaygroundChatSSE({
     dismissRestoreWarning: sessions.dismissRestoreWarning,
     isStreaming,
     sendQuery,
+    sendClarificationReply,
     newChat,
     retryQuery,
     hasMoreHistory: sessions.hasMoreHistory,

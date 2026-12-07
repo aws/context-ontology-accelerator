@@ -661,9 +661,12 @@ State these before onboarding at scale; none of them is a bug to wait out.
    change is the source's *configuration* (limitation 2).
 2. **Nothing about a registered source can be repaired in place.** A wrong HTTP
    path, a resized warehouse addressed by a new path, or a rotated secret **ARN**
-   means delete and re-create — which discards the approved metadata and the
-   induced ontology built from it. (Rotating the secret's *value* under the same
-   ARN needs no change at all.) Get the HTTP path right the first time.
+   means delete and re-create, which discards the approved metadata. The
+   induced ontology keeps the deleted source's classes and mappings, and every
+   accept in the namespace fails until those mappings are removed (see
+   [Deleting a Data Source](sources.md#deleting-a-data-source)). (Rotating the
+   secret's *value* under the same ARN needs no change at all.) Get the HTTP
+   path right the first time.
 3. **One Unity Catalog schema per source, against a shared Athena quota.** A
    twenty-schema catalog is twenty sources, twenty Athena data catalogs and
    twenty parameters, all sharing one secret and one warehouse. Athena caps data

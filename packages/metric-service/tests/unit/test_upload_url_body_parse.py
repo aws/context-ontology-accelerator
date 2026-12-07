@@ -15,9 +15,12 @@ pytestmark = pytest.mark.unit
 
 @pytest.mark.parametrize("error", [ValueError("too many digits"), RecursionError("too deep")])
 def test_unreadable_body_returns_a_client_error_without_requesting_s3(error: Exception) -> None:
-    event = {"pathParameters": {"namespaceId": "namespace"}, "body": "unreadable"}
+    event = {
+        "pathParameters": {"namespaceId": "namespace"},
+        "body": "unreadable",
+        "requestContext": {"authorizer": {"email": "caller@example.com"}},
+    }
     with (
-        patch.object(get_osi_upload_url, "get_caller_identity", return_value="caller"),
         patch.object(get_osi_upload_url.json, "loads", side_effect=error),
         patch.object(get_osi_upload_url, "_get_s3_client") as client,
     ):

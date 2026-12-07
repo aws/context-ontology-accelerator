@@ -21,11 +21,15 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from typing import Any
 
 import structlog
-from coa_common import make_llama_index_embedding, resolve_region
+from botocore.config import Config as BotoConfig
+from coa_common import resolve_region
 from coa_common.constants import DEFAULT_EMBED_DIMENSIONS, DEFAULT_EMBED_MODEL_ID
+from coa_common.run_visibility import RunVisibility, VisibilityStatus
 
+from ..clients.bedrock_role import bedrock_session
 from ..graph_context import (
     SUPPORTING_STATEMENTS_KEY,
     bound_supporting_statements,
@@ -38,6 +42,7 @@ from ..llm_usage import (
     current_tracker,
     graphrag_retrieval,
 )
+from ..run_scope import request_run_visibility
 from ..step_ids import StepId
 from ..tier3.graph_traverser import GraphEntity
 from ..tier3.vector_retriever import ChunkResult
@@ -80,7 +85,7 @@ def ensure_graphrag_configured() -> None:
 
     Must run before any toolkit store or engine is built (``GraphRAGConfig`` is a
     process singleton read at construction): it patches the retired default
-    models, then pins the region and the embedding model. Idempotent and
+    models, then pins the region and the dedicated-role models. Idempotent and
     thread-safe — retrieval builds engines on worker threads.
     """
     global _graphrag_configured
@@ -102,14 +107,42 @@ def ensure_graphrag_configured() -> None:
         # output_dimension → 1536-dim query vectors vs the 1024-dim index.
         region = resolve_region()
         GraphRAGConfig.aws_region = region
-        GraphRAGConfig.embed_model = make_llama_index_embedding(
-            model_id=os.environ.get("BEDROCK_EMBED_MODEL_ID", DEFAULT_EMBED_MODEL_ID),
-            dimensions=DEFAULT_EMBED_DIMENSIONS,
-            region=region,
-        )
         GraphRAGConfig.embed_dimensions = DEFAULT_EMBED_DIMENSIONS
+        _use_bedrock_role(GraphRAGConfig)
         _graphrag_configured = True
         logger.info("graphrag_toolkit_configured", active_model=_ACTIVE_MODEL)
+
+
+def _use_bedrock_role(config) -> None:
+    """Point the toolkit's LLMs and embedding at the dedicated role.
+
+    Public setters only; the toolkit's own session (S3, AOSS, Neptune) stays on the runtime role. Without a role,
+    ``bedrock_session`` raises before anything is set: no default-chain fallback.
+    """
+    from llama_index.llms.bedrock_converse import BedrockConverse
+
+    from .role_embedding import RoleEmbedding
+
+    region = resolve_region()
+    session = bedrock_session(region)
+    llm_config = BotoConfig(retries={"max_attempts": 50, "mode": "standard"}, read_timeout=60)
+    for setter in ("response_llm", "extraction_llm"):
+        setattr(
+            config,
+            setter,
+            BedrockConverse(
+                model=_ACTIVE_MODEL,
+                temperature=0.0,
+                max_tokens=4096,
+                region_name=region,
+                client=session.client("bedrock-runtime", region_name=region, config=llm_config),
+            ),
+        )
+    config.embed_model = RoleEmbedding(
+        embed_model_id=os.environ.get("BEDROCK_EMBED_MODEL_ID", DEFAULT_EMBED_MODEL_ID),
+        embed_dimensions=DEFAULT_EMBED_DIMENSIONS,
+        embed_region=region,
+    )
 
 
 # Bound the number of worker threads used for synchronous toolkit retrieval.
@@ -429,6 +462,39 @@ class BaselineResult:
     # True when toolkit score preservation could not be installed, so every
     # ``relevance_score`` on ``chunks`` is 0.0 for reasons unrelated to relevance.
     scores_unranked: bool = False
+    # True when nothing was retrieved because the namespace's source list could not be read.
+    source_inventory_unavailable: bool = False
+
+
+@dataclass
+class _EngineEntry:
+    """A cached engine, the view it filters by (``None``: unfiltered) and its stores."""
+
+    fingerprint: str | None
+    engine: object
+    graph_store: object
+    vector_store: object
+
+
+def _no_visible_runs(strategy: StrategySpec, view: RunVisibility) -> BaselineResult:
+    """The empty result for a view without a predicate: success with no sources, degraded when unreadable.
+
+    The trace detail reaches the client, so it leaves out the view's reason, which
+    can name source items and DynamoDB error codes. The request scope logs it.
+    """
+    unavailable = view.status is VisibilityStatus.UNAVAILABLE
+    detail = (
+        f"strategy={strategy.name}; source list unavailable, no document results returned"
+        if unavailable
+        else f"strategy={strategy.name}; no document source is visible"
+    )
+    step = {
+        "step": StepId.LEXICAL_BASELINE_RETRIEVE,
+        "status": "degraded" if unavailable else "success",
+        "durationMs": 0,
+        "detail": detail,
+    }
+    return BaselineResult(chunks=(), entities=(), trace_steps=(step,), source_inventory_unavailable=unavailable)
 
 
 class BaselineLexicalRetriever:
@@ -469,7 +535,9 @@ class BaselineLexicalRetriever:
         self._tenant_id_override = tenant_id_override
         # Engines keyed by (effective_tenant, strategy.name), so neither a
         # per-request strategy nor a tenant override collides with another engine.
-        self._engines: dict[tuple[str | None, str], object] = {}
+        # One entry per key: a changed committed-run view replaces the entry's
+        # engine (built on the same stores) instead of adding another.
+        self._engines: dict[tuple[str | None, str], _EngineEntry] = {}
         # Strategy names whose engine could NOT be patched for score preservation.
         # Their zero scores are indistinguishable from irrelevance, so retrieval on
         # them is marked degraded.
@@ -495,8 +563,13 @@ class BaselineLexicalRetriever:
             timeout_s=timeout_s,
         )
 
-    def _get_engine(self, namespace: str, strategy: StrategySpec):
-        """Get or create a query engine, cached per (effective_tenant, strategy.name)."""
+    def _get_engine(self, namespace: str, strategy: StrategySpec, view: RunVisibility | None = None):
+        """Get or create a query engine, cached per (effective_tenant, strategy.name).
+
+        ``view`` restricts the engine to the runs a reader may return; ``None``
+        builds an unfiltered engine. A cached engine built for another view is
+        rebuilt on the same stores.
+        """
         from coa_common.constants import to_graphrag_tenant_id
 
         override_used = self._tenant_id_override is not None
@@ -508,9 +581,27 @@ class BaselineLexicalRetriever:
             tenant_id = self._tenant_id_override
 
         key = (tenant_id, strategy.name)
+        fingerprint = view.fingerprint if view is not None else None
 
-        if key in self._engines:
-            return self._engines[key]
+        entry = self._engines.get(key)
+        if entry is not None and entry.fingerprint == fingerprint:
+            return entry.engine
+        # Deferred: run_filter imports the toolkit, which must not load at module import.
+        from .run_filter import filter_config_for
+
+        filter_config = filter_config_for(view) if view is not None else None
+        if entry is not None:
+            engine = self._build_engine(
+                strategy, entry.graph_store, entry.vector_store, tenant_id=tenant_id, filter_config=filter_config
+            )
+            self._engines[key] = _EngineEntry(fingerprint, engine, entry.graph_store, entry.vector_store)
+            logger.info(
+                "baseline_lexical_engine_refiltered",
+                tenant_id=tenant_id,
+                strategy=str(strategy.name),
+                **(view.summary() if view is not None else {}),
+            )
+            return engine
 
         # Must set config BEFORE engine creation — singleton pattern.
         ensure_graphrag_configured()
@@ -519,6 +610,7 @@ class BaselineLexicalRetriever:
 
         from .cross_script_prune import patch_cross_script_statement_prune
         from .graphrag_patches import patch_llm_usage_accounting, patch_paginated_search_source
+        from .run_filter import patch_statement_source_filter
 
         # Must run before any index is queried: AOSS NEXTGEN omits knn_vector from the
         # default _source, which silently collapses the TopicBeamSearch beam.
@@ -528,20 +620,19 @@ class BaselineLexicalRetriever:
         # A question in one script must not lose the statements written in another
         # because a few same-script statements share a word with it.
         patch_cross_script_statement_prune()
+        # Other runs' copies of a file must not take the committed run's source slots.
+        patch_statement_source_filter()
 
         graph_store = GraphStoreFactory.for_graph_store(self._graph_store_uri)
         # Open the topic index too, or TopicBeamSearch gets a DummyVectorIndex; see
         # _READ_EMBEDDING_INDEXES.
         vector_store = VectorStoreFactory.for_vector_store(self._vector_store_uri, index_names=_READ_EMBEDDING_INDEXES)
 
-        if self._retrievers is not None or self._post_processors is not None:
-            # Explicit escape hatch for tests: build a traversal engine directly
-            # with the supplied retrievers/post-processors, bypassing the strategy.
-            engine = self._build_engine_with_overrides(graph_store, vector_store, tenant_id=tenant_id)
-        else:
-            engine = strategy.build_engine(graph_store, vector_store, tenant_id=tenant_id)
+        engine = self._build_engine(
+            strategy, graph_store, vector_store, tenant_id=tenant_id, filter_config=filter_config
+        )
 
-        self._engines[key] = engine
+        self._engines[key] = _EngineEntry(fingerprint, engine, graph_store, vector_store)
         score_preservation = score_preservation_installed(engine)
         if not score_preservation:
             self._unranked_strategies.add(str(strategy.name))
@@ -555,13 +646,31 @@ class BaselineLexicalRetriever:
         )
         return engine
 
-    def _build_engine_with_overrides(self, graph_store, vector_store, *, tenant_id):
+    def _build_engine(
+        self,
+        strategy: StrategySpec,
+        graph_store: Any,
+        vector_store: Any,
+        *,
+        tenant_id: str | None,
+        filter_config: Any | None,
+    ) -> Any:
+        """Build the strategy's engine, or the test-hook engine when overrides are set."""
+        if self._retrievers is not None or self._post_processors is not None:
+            # Explicit escape hatch for tests: build a traversal engine directly
+            # with the supplied retrievers/post-processors, bypassing the strategy.
+            return self._build_engine_with_overrides(
+                graph_store, vector_store, tenant_id=tenant_id, filter_config=filter_config
+            )
+        return strategy.build_engine(graph_store, vector_store, tenant_id=tenant_id, filter_config=filter_config)
+
+    def _build_engine_with_overrides(self, graph_store, vector_store, *, tenant_id, filter_config):
         """Build a traversal engine from explicit retrievers/post-processors (test hook)."""
         from graphrag_toolkit.lexical_graph import LexicalGraphQueryEngine
         from graphrag_toolkit.lexical_graph.retrieval.post_processors import BedrockContextFormat
 
         post_processors = self._post_processors if self._post_processors is not None else [BedrockContextFormat()]
-        kwargs = {"tenant_id": tenant_id, "post_processors": post_processors}
+        kwargs = {"tenant_id": tenant_id, "post_processors": post_processors, "filter_config": filter_config}
         if self._retrievers is not None:
             kwargs["retrievers"] = self._retrievers
         return LexicalGraphQueryEngine.for_traversal_based_search(graph_store, vector_store, **kwargs)
@@ -570,17 +679,41 @@ class BaselineLexicalRetriever:
     # client hardcodes ``total_max_attempts=1`` (no retry) and does NOT let us
     # override ``retries`` via config (``create_config`` passes it as an explicit
     # Config kwarg, so an override raises "multiple values for keyword 'retries'").
-    # A reaped pooled connection on an idempotent read surfaces as a GraphQueryError
-    # with one of two messages (matched by substring, since the toolkit wraps every
-    # backend failure in GraphQueryError):
-    #   * "Connection was closed before we received a valid response" (ConnectionClosedError)
-    #   * "SSL: UNEXPECTED_EOF_WHILE_READING" (the TLS socket closed mid-read)
-    # The generic "ssl validation failed" is NOT matched, so a persistent cert
-    # misconfiguration is not silently retried.
+    # Neptune reaps idle/stale pooled connections even when near-idle (so does the
+    # VPC endpoint / NAT, ~350 s idle), so a reused connection can drop on first use
+    # mid-request and surface as a transient fault on an idempotent read (safe to
+    # retry). This retry is the ONLY lever available for the toolkit's own upstream
+    # clients: the graphrag Neptune client hardcodes ``total_max_attempts=1`` and
+    # blocks a ``retries`` config override (see ``store_factory``), and the toolkit's
+    # opensearch-py vector client is equally un-tunable from here — neither lets us
+    # bound pool idle lifetime or enable TCP keepalive. urllib3/botocore do discard a
+    # socket that failed on read, so the next attempt runs on a FRESH connection.
+    # Two upstreams, so two families of signature, both observed on the deployed serve
+    # runtime during the benchmark runs:
+    #   Neptune openCypher (boto3/botocore, wrapped as GraphQueryError):
+    #     * "Connection was closed before we received a valid response" (ConnectionClosedError)
+    #     * "SSL: UNEXPECTED_EOF_WHILE_READING" (the TLS socket closed mid-read)
+    #   OpenSearch _search (opensearch-py ConnectionError over urllib3, NOT wrapped):
+    #     * "Connection reset" (ECONNRESET on a reused socket)
+    #     * "Connection aborted" (urllib3 ProtocolError on a dropped keep-alive)
+    #     * "Remote end closed connection" (http.client RemoteDisconnected)
+    # ``chunk_based_semantic`` is the most exposed strategy because it fans out the
+    # most concurrent Neptune + vector queries (cosine seeds x threaded per-chunk
+    # statement expansion + beam), so a single dropped connection there previously
+    # zeroed the whole retriever. We match on the message substring rather than the
+    # exception type because the toolkit wraps every Neptune failure in a generic
+    # GraphQueryError and the opensearch-py errors arrive as their own type.
+    # ``unexpected_eof_while_reading`` is matched specifically (not the generic
+    # "ssl validation failed") so a genuine, persistent cert misconfiguration is NOT
+    # silently retried. Every retried call is a READ, so no non-idempotent write is
+    # ever retried.
     _RETRIABLE_QUERY_ERROR_MARKERS = (
         "connection was closed",
         "connectionclosederror",
         "unexpected_eof_while_reading",
+        "connection reset",
+        "connection aborted",
+        "remote end closed connection",
     )
     _MAX_QUERY_ATTEMPTS = 3
     _QUERY_RETRY_BACKOFF_S = 0.5
@@ -592,6 +725,7 @@ class BaselineLexicalRetriever:
         strategy: StrategySpec,
         tracker: LlmUsageTracker | None = None,
         work: CallHandle | None = None,
+        view: RunVisibility | None = None,
     ) -> list:
         """Synchronous retrieval call (toolkit does not support async).
 
@@ -608,17 +742,22 @@ class BaselineLexicalRetriever:
         """
         try:
             with graphrag_retrieval(tracker):
-                return self._retrieve_with_retry(query, namespace, strategy, tracker)
+                return self._retrieve_with_retry(query, namespace, strategy, tracker, view)
         finally:
             if tracker is not None and work is not None:
                 tracker.end_work(work)
 
     def _retrieve_with_retry(
-        self, query: str, namespace: str, strategy: StrategySpec, tracker: LlmUsageTracker | None
+        self,
+        query: str,
+        namespace: str,
+        strategy: StrategySpec,
+        tracker: LlmUsageTracker | None,
+        view: RunVisibility | None = None,
     ) -> list:
         from .graphrag_patches import llm_usage_patch_active
 
-        engine = self._get_engine(namespace, strategy)
+        engine = self._get_engine(namespace, strategy, view)
         if tracker is not None and not llm_usage_patch_active():
             tracker.mark_incomplete(REASON_USAGE_PATCH_INACTIVE)
         last_exc: Exception | None = None
@@ -645,7 +784,14 @@ class BaselineLexicalRetriever:
         msg = str(exc).lower()
         return any(marker in msg for marker in cls._RETRIABLE_QUERY_ERROR_MARKERS)
 
-    async def retrieve(self, query: str, namespace: str, strategy: StrategySpec | None = None) -> BaselineResult:
+    async def retrieve(
+        self,
+        query: str,
+        namespace: str,
+        strategy: StrategySpec | None = None,
+        *,
+        run_visibility: RunVisibility | None = None,
+    ) -> BaselineResult:
         """Run the toolkit's retrieval and return chunks + entities.
 
         Args:
@@ -654,6 +800,9 @@ class BaselineLexicalRetriever:
                        scoping retrieval to the correct graph partition.
             strategy: Optional per-request strategy override; when ``None`` the
                       instance default (set at construction) is used.
+            run_visibility: The runs this request may read; ``None`` takes the
+                      request's view (:mod:`coa_serve.run_scope`). A view
+                      without a predicate retrieves nothing.
 
         Returns:
             BaselineResult with chunks and entities mapped from toolkit output.
@@ -664,6 +813,11 @@ class BaselineLexicalRetriever:
         start = time.perf_counter()
         trace_steps: list[dict] = []
 
+        if run_visibility is None:
+            run_visibility = await request_run_visibility(namespace)
+        if run_visibility is not None and run_visibility.status is not VisibilityStatus.AVAILABLE:
+            return _no_visible_runs(resolved, run_visibility)
+
         try:
             loop = asyncio.get_running_loop()
             # Opt-in LLM usage: the worker can outlive this await (timeout below, or a
@@ -671,7 +825,9 @@ class BaselineLexicalRetriever:
             # the retrieval is registered as pending work BEFORE submission.
             tracker = current_tracker()
             work = tracker.begin_work("graphrag_retrieval") if tracker is not None else None
-            fut = loop.run_in_executor(self._executor, self._retrieve_sync, query, namespace, resolved, tracker, work)
+            fut = loop.run_in_executor(
+                self._executor, self._retrieve_sync, query, namespace, resolved, tracker, work, run_visibility
+            )
             nodes = await asyncio.wait_for(asyncio.shield(fut), timeout=self._timeout_s)
             duration_ms = int((time.perf_counter() - start) * 1000)
             trace_steps.append(

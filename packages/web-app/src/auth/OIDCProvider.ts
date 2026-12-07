@@ -13,6 +13,12 @@ export interface OidcConfig {
   authority: string;
   /** OAuth client ID from the OIDC provider. */
   clientId: string;
+  /**
+   * Space-delimited OAuth scopes to request. @default "openid email profile"
+   * Set from the deployment so an IdP that gates a claim behind a custom scope
+   * can request it.
+   */
+  scope?: string;
   /** Path to redirect after login. @default "/authenticate/" */
   onLoginRedirectPath?: string;
   /** Path to redirect after logout. @default "/" */
@@ -45,7 +51,7 @@ export class OIDCProvider {
       redirect_uri: loginRedirect,
       post_logout_redirect_uri: logoutRedirect,
       response_type: "code",
-      scope: "email openid profile",
+      scope: config.scope ?? "openid email profile",
       // Proactively renew the token before it expires so an expired/invalid
       // session is detected promptly. When renewal fails, oidc-client-ts emits
       // `silentRenewError` (and ultimately `accessTokenExpired`), which the

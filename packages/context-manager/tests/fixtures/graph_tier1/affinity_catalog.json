@@ -1,0 +1,360 @@
+{
+ "_source": {
+  "derivedFrom": "prototypes/parameterized-sparql/demo/affinity/demo_catalog.json",
+  "sha256": "e3305341d249696e54cba2694213abb83658c128e5e23b6aea829bee3e3f7665",
+  "how": "GetEvaluateCatalog body (evaluate_catalog.catalog_view shape): coa_common decode_segment + encode_segment of each segment document, entities as listed; the demo declares no metric documents"
+ },
+ "entities": [
+  {
+   "entityId": "household",
+   "name": "household",
+   "dimensions": [
+    "households.dma"
+   ]
+  }
+ ],
+ "segments": [
+  {
+   "segmentId": "appAffinity",
+   "name": "appAffinity",
+   "scope": {
+    "entityId": "household"
+   },
+   "parameters": [
+    {
+     "name": "app",
+     "type": "entity",
+     "entityClass": "https://example.test/affinity/schema/App"
+    },
+    {
+     "name": "minScore",
+     "type": "number",
+     "minimum": "0",
+     "maximum": "1",
+     "default": "0.5",
+     "operator": ">"
+    }
+   ],
+   "presets": {},
+   "body": {
+    "sparql": {
+     "languageVersion": "1.1",
+     "memberVariable": "member",
+     "pattern": [
+      {
+       "s": {
+        "var": "member"
+       },
+       "p": "https://example.test/affinity/schema/appAffinity",
+       "o": {
+        "var": "a"
+       }
+      },
+      {
+       "s": {
+        "var": "a"
+       },
+       "p": "https://example.test/affinity/schema/target",
+       "o": {
+        "param": "app"
+       }
+      },
+      {
+       "s": {
+        "var": "a"
+       },
+       "p": "https://example.test/affinity/schema/score",
+       "o": {
+        "var": "score"
+       }
+      }
+     ],
+     "filters": [
+      {
+       "var": "score",
+       "op": "GT",
+       "value": {
+        "param": "minScore"
+       }
+      }
+     ]
+    }
+   },
+   "absence": "no_row_or_edge"
+  },
+  {
+   "segmentId": "brandAffinity",
+   "name": "brandAffinity",
+   "scope": {
+    "entityId": "household"
+   },
+   "parameters": [
+    {
+     "name": "brand",
+     "type": "entity",
+     "entityClass": "https://example.test/affinity/schema/Brand"
+    },
+    {
+     "name": "minScore",
+     "type": "number",
+     "minimum": "0",
+     "maximum": "1",
+     "default": "0.5",
+     "operator": ">"
+    }
+   ],
+   "presets": {},
+   "body": {
+    "sparql": {
+     "languageVersion": "1.1",
+     "memberVariable": "member",
+     "pattern": [
+      {
+       "s": {
+        "var": "member"
+       },
+       "p": "https://example.test/affinity/schema/brandAffinity",
+       "o": {
+        "var": "a"
+       }
+      },
+      {
+       "s": {
+        "var": "a"
+       },
+       "p": "https://example.test/affinity/schema/target",
+       "o": {
+        "param": "brand"
+       }
+      },
+      {
+       "s": {
+        "var": "a"
+       },
+       "p": "https://example.test/affinity/schema/score",
+       "o": {
+        "var": "score"
+       }
+      }
+     ],
+     "filters": [
+      {
+       "var": "score",
+       "op": "GT",
+       "value": {
+        "param": "minScore"
+       }
+      }
+     ]
+    }
+   },
+   "absence": "no_row_or_edge"
+  },
+  {
+   "segmentId": "genreAffinity",
+   "name": "genreAffinity",
+   "scope": {
+    "entityId": "household"
+   },
+   "parameters": [
+    {
+     "name": "genre",
+     "type": "entity",
+     "entityClass": "https://example.test/affinity/schema/Genre"
+    },
+    {
+     "name": "minScore",
+     "type": "number",
+     "minimum": "0",
+     "maximum": "1",
+     "default": "0.5",
+     "operator": ">"
+    }
+   ],
+   "presets": {},
+   "body": {
+    "sparql": {
+     "languageVersion": "1.1",
+     "memberVariable": "member",
+     "pattern": [
+      {
+       "s": {
+        "var": "member"
+       },
+       "p": "https://example.test/affinity/schema/genreAffinity",
+       "o": {
+        "var": "a"
+       }
+      },
+      {
+       "s": {
+        "var": "a"
+       },
+       "p": "https://example.test/affinity/schema/target",
+       "o": {
+        "param": "genre"
+       }
+      },
+      {
+       "s": {
+        "var": "a"
+       },
+       "p": "https://example.test/affinity/schema/score",
+       "o": {
+        "var": "score"
+       }
+      }
+     ],
+     "filters": [
+      {
+       "var": "score",
+       "op": "GT",
+       "value": {
+        "param": "minScore"
+       }
+      }
+     ]
+    }
+   },
+   "absence": "no_row_or_edge"
+  },
+  {
+   "segmentId": "networkAffinity",
+   "name": "networkAffinity",
+   "scope": {
+    "entityId": "household"
+   },
+   "parameters": [
+    {
+     "name": "network",
+     "type": "entity",
+     "entityClass": "https://example.test/affinity/schema/Network"
+    },
+    {
+     "name": "minScore",
+     "type": "number",
+     "minimum": "0",
+     "maximum": "1",
+     "default": "0.5",
+     "operator": ">"
+    }
+   ],
+   "presets": {},
+   "body": {
+    "sparql": {
+     "languageVersion": "1.1",
+     "memberVariable": "member",
+     "pattern": [
+      {
+       "s": {
+        "var": "member"
+       },
+       "p": "https://example.test/affinity/schema/networkAffinity",
+       "o": {
+        "var": "a"
+       }
+      },
+      {
+       "s": {
+        "var": "a"
+       },
+       "p": "https://example.test/affinity/schema/target",
+       "o": {
+        "param": "network"
+       }
+      },
+      {
+       "s": {
+        "var": "a"
+       },
+       "p": "https://example.test/affinity/schema/score",
+       "o": {
+        "var": "score"
+       }
+      }
+     ],
+     "filters": [
+      {
+       "var": "score",
+       "op": "GT",
+       "value": {
+        "param": "minScore"
+       }
+      }
+     ]
+    }
+   },
+   "absence": "no_row_or_edge"
+  },
+  {
+   "segmentId": "appAffinityAtLeast",
+   "name": "appAffinityAtLeast",
+   "scope": {
+    "entityId": "household"
+   },
+   "parameters": [
+    {
+     "name": "app",
+     "type": "entity",
+     "entityClass": "https://example.test/affinity/schema/App"
+    },
+    {
+     "name": "minScore",
+     "type": "number",
+     "minimum": "0",
+     "maximum": "1",
+     "default": "0.5",
+     "operator": ">=",
+     "operatorOverride": true
+    }
+   ],
+   "presets": {},
+   "body": {
+    "sparql": {
+     "languageVersion": "1.1",
+     "memberVariable": "member",
+     "pattern": [
+      {
+       "s": {
+        "var": "member"
+       },
+       "p": "https://example.test/affinity/schema/appAffinity",
+       "o": {
+        "var": "a"
+       }
+      },
+      {
+       "s": {
+        "var": "a"
+       },
+       "p": "https://example.test/affinity/schema/target",
+       "o": {
+        "param": "app"
+       }
+      },
+      {
+       "s": {
+        "var": "a"
+       },
+       "p": "https://example.test/affinity/schema/score",
+       "o": {
+        "var": "score"
+       }
+      }
+     ],
+     "filters": [
+      {
+       "var": "score",
+       "op": "GTE",
+       "value": {
+        "param": "minScore"
+       }
+      }
+     ]
+    }
+   },
+   "absence": "no_row_or_edge"
+  }
+ ],
+ "metrics": []
+}

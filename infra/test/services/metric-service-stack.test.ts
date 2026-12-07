@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import * as cdk from "aws-cdk-lib";
+import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
 import * as lambda from "aws-cdk-lib/aws-lambda";
 import { Template, Match } from "aws-cdk-lib/assertions";
 import { expectIdempotencyWiring } from "../utils/idempotency-assertions";
@@ -10,7 +11,11 @@ import {
   expectValidAossNames,
 } from "../utils/aoss-name-assertions";
 import { NetworkStack } from "../../lib/stacks/foundation/network-stack";
-import { MetricServiceStack } from "../../lib/stacks/services/metric-service-stack";
+import {
+  MetricGrantMode,
+  MetricServiceStack,
+  type MetricServiceStackProps,
+} from "../../lib/stacks/services/metric-service-stack";
 import { DEFAULT_BEDROCK_MODEL_ID } from "../../lib/constants";
 import { expectAossGrantsCoveredByDataPolicies } from "../utils/aoss-access-assertions";
 
@@ -22,26 +27,94 @@ jest.mock("../../lib/utils/python-bundling", () => ({
 
 const TEST_ENV = { account: "123456789012", region: "us-east-1" };
 const TEST_CONTEXT = { "aws:cdk:bundling-stacks": [] };
+const RRM_TABLE_ARN = "arn:aws:dynamodb:us-east-1:123456789012:table/test-rrm";
+const ROLES_ARN = "arn:aws:dynamodb:us-east-1:123456789012:table/test-roles";
+
+function metricStack(
+  metricGrantMode?: MetricGrantMode | string,
+  context: Record<string, string> = {},
+  props: Partial<MetricServiceStackProps> = {},
+): MetricServiceStack {
+  const app = new cdk.App({ context: { ...TEST_CONTEXT, ...context } });
+  const network = new NetworkStack(app, "TestNetwork", { env: TEST_ENV });
+  return new MetricServiceStack(app, "TestMetricService", {
+    vpc: network.vpc,
+    lambdaSecurityGroup: network.lambdaSecurityGroup,
+    aossSecurityGroup: network.aossSecurityGroup,
+    neptuneEndpoint: "test-neptune.cluster-abc.us-east-1.neptune.amazonaws.com",
+    neptuneClusterArn:
+      "arn:aws:neptune-db:us-east-1:123456789012:cluster-abc123/*",
+    rolesTable: dynamodb.Table.fromTableArn(network, "Roles", ROLES_ARN),
+    resourceRoleMappingsTable: dynamodb.Table.fromTableArn(
+      network,
+      "Rrm",
+      RRM_TABLE_ARN,
+    ),
+    metricGrantMode: metricGrantMode as MetricGrantMode | undefined,
+    env: TEST_ENV,
+    ...props,
+  });
+}
+
+describe("MetricServiceStack graph route", () => {
+  const ENDPOINT = "source.cluster-xyz.us-east-1.neptune.amazonaws.com";
+  const apiFn = (template: Template) => {
+    const fn = Object.values(
+      template.findResources("AWS::Lambda::Function"),
+    ).find(
+      (r) =>
+        r.Properties?.Handler === "coa_metrics.api.metric_api_handler.handler",
+    );
+    if (!fn) throw new Error("Metric API Lambda missing from template");
+    return fn;
+  };
+  it("has no graph endpoint at the default settings", () => {
+    expect(
+      apiFn(Template.fromStack(metricStack())).Properties.Environment.Variables,
+    ).not.toHaveProperty("COA_GRAPH_NEPTUNE_ENDPOINT");
+  });
+  it("reads an explicitly configured source cluster", () => {
+    const template = Template.fromStack(
+      metricStack(undefined, {
+        metric_api_graph_neptune_endpoint: ENDPOINT,
+        graph_source_neptune_clusters: "cluster-DEMO",
+      }),
+    );
+    expect(
+      apiFn(template).Properties.Environment.Variables
+        .COA_GRAPH_NEPTUNE_ENDPOINT,
+    ).toBe(`https://${ENDPOINT}:8182`);
+    const statements = Object.values(template.findResources("AWS::IAM::Policy"))
+      .flatMap((p) => p.Properties.PolicyDocument.Statement)
+      .filter((st) => JSON.stringify(st.Resource).includes("cluster-DEMO"));
+    expect(statements).toHaveLength(1);
+    expect(statements[0].Action).toBe("neptune-db:ReadDataViaQuery");
+  });
+
+  it("gives a raised REST budget time to return before the metric Lambda exits", () => {
+    const template = Template.fromStack(
+      metricStack(undefined, {
+        api_endpoint_type: "REGIONAL",
+        query_integration_timeout_s: "120",
+      }),
+    );
+    const { Timeout, Environment } = apiFn(template).Properties;
+    expect(Timeout).toBe(121);
+    expect(Environment.Variables.QUERY_INTEGRATION_TIMEOUT_S).toBe("120");
+  });
+
+  it("gives direct MCP evaluations their time budget", () => {
+    expect(apiFn(Template.fromStack(metricStack())).Properties.Timeout).toBe(
+      120,
+    );
+  });
+});
 
 describe("MetricServiceStack", () => {
   let template: Template;
 
   beforeAll(() => {
-    const app = new cdk.App({ context: TEST_CONTEXT });
-    const network = new NetworkStack(app, "TestNetwork", { env: TEST_ENV });
-
-    template = Template.fromStack(
-      new MetricServiceStack(app, "TestMetricService", {
-        vpc: network.vpc,
-        lambdaSecurityGroup: network.lambdaSecurityGroup,
-        aossSecurityGroup: network.aossSecurityGroup,
-        neptuneEndpoint:
-          "test-neptune.cluster-abc.us-east-1.neptune.amazonaws.com",
-        neptuneClusterArn:
-          "arn:aws:neptune-db:us-east-1:123456789012:cluster-abc123/*",
-        env: TEST_ENV,
-      }),
-    );
+    template = Template.fromStack(metricStack());
   });
 
   it("names every aoss:APIAccessAll role in an AOSS data-access policy", () => {
@@ -55,7 +128,7 @@ describe("MetricServiceStack", () => {
   test("creates metric API Lambda function", () => {
     template.hasResourceProperties("AWS::Lambda::Function", {
       Runtime: "python3.12",
-      Timeout: 30,
+      Timeout: 120,
       MemorySize: 512,
     });
   });
@@ -644,22 +717,655 @@ describe("MetricServiceStack", () => {
     });
   });
 
+  // ── allowedMetrics grant ────────────────────────────────────────
+
+  test("metric reads look up the caller's grant, strict by default", () => {
+    template.hasResourceProperties("AWS::Lambda::Function", {
+      FunctionName: Match.stringLikeRegexp("-metric-api$"),
+      Environment: Match.objectLike({
+        Variables: Match.objectLike({
+          RRM_TABLE_NAME: "test-rrm",
+          METRIC_GRANT_MODE: "strict",
+        }),
+      }),
+    });
+  });
+
+  test("the metric API and import worker may only Query the ResourceRoleMappings PrincipalIndex", () => {
+    const rrmStatements = Object.values(
+      template.findResources("AWS::IAM::Policy"),
+    )
+      .flatMap((policy) => policy.Properties.PolicyDocument.Statement)
+      .filter((statement) => JSON.stringify(statement).includes("test-rrm"));
+    expect(rrmStatements).toEqual([
+      {
+        Action: "dynamodb:Query",
+        Effect: "Allow",
+        Resource: `${RRM_TABLE_ARN}/index/PrincipalIndex`,
+      },
+      {
+        Action: "dynamodb:Query",
+        Effect: "Allow",
+        Resource: `${RRM_TABLE_ARN}/index/PrincipalIndex`,
+      },
+    ]);
+  });
+
+  test("the import worker can read its owner's current grant", () => {
+    template.hasResourceProperties("AWS::Lambda::Function", {
+      FunctionName: Match.stringLikeRegexp("-metric-import-worker$"),
+      Environment: Match.objectLike({
+        Variables: Match.objectLike({
+          RRM_TABLE_NAME: "test-rrm",
+          ROLES_TABLE_NAME: "test-roles",
+          METRIC_GRANT_MODE: "strict",
+        }),
+      }),
+    });
+    const worker = Object.entries(
+      template.findResources("AWS::Lambda::Function"),
+    ).find(
+      ([, fn]) =>
+        fn.Properties.Handler === "coa_metrics.api.import_worker.handler",
+    )!;
+    const roleId = worker[1].Properties.Role["Fn::GetAtt"][0];
+    const statements = Object.values(template.findResources("AWS::IAM::Policy"))
+      .filter((policy) =>
+        policy.Properties.Roles.some((role: any) => role.Ref === roleId),
+      )
+      .flatMap((policy) => policy.Properties.PolicyDocument.Statement);
+    expect(
+      statements.filter((s) => JSON.stringify(s).includes("test-roles")),
+    ).toEqual([
+      { Action: "dynamodb:GetItem", Effect: "Allow", Resource: [ROLES_ARN] },
+    ]);
+    const mappingStatements = statements.filter((statement) =>
+      JSON.stringify(statement).includes("test-rrm"),
+    );
+    expect(mappingStatements).toEqual([
+      {
+        Action: "dynamodb:Query",
+        Effect: "Allow",
+        Resource: `${RRM_TABLE_ARN}/index/PrincipalIndex`,
+      },
+    ]);
+  });
+
+  const REPORT_UNTIL = { metric_grant_report_until: "2026-11-30" };
+
+  test("a deployment can choose the report window, until the date it names", () => {
+    Template.fromStack(
+      metricStack("report", REPORT_UNTIL),
+    ).hasResourceProperties("AWS::Lambda::Function", {
+      FunctionName: Match.stringLikeRegexp("-metric-api$"),
+      Environment: Match.objectLike({
+        Variables: Match.objectLike({
+          METRIC_GRANT_MODE: "report",
+          METRIC_GRANT_REPORT_UNTIL: "2026-11-30",
+        }),
+      }),
+    });
+  });
+
+  test("the async import worker enforces the same grant mode and report window as the metric API", () => {
+    const worker = {
+      FunctionName: Match.stringLikeRegexp("-metric-import-worker$"),
+    };
+    template.hasResourceProperties("AWS::Lambda::Function", {
+      ...worker,
+      Environment: Match.objectLike({
+        Variables: Match.objectLike({ METRIC_GRANT_MODE: "strict" }),
+      }),
+    });
+    Template.fromStack(
+      metricStack("report", REPORT_UNTIL),
+    ).hasResourceProperties("AWS::Lambda::Function", {
+      ...worker,
+      Environment: Match.objectLike({
+        Variables: Match.objectLike({
+          METRIC_GRANT_MODE: "report",
+          METRIC_GRANT_REPORT_UNTIL: "2026-11-30",
+        }),
+      }),
+    });
+  });
+
+  test("report mode without metric_grant_report_until fails the synth, naming the key and the docs", () => {
+    expect(() => metricStack("report")).toThrow(
+      /metric_grant_report_until.*deploying\.md/s,
+    );
+  });
+
+  test.each(["2026-11-30", "2026-11-30T18:00:00Z"])(
+    "report mode passes metric_grant_report_until %p on unchanged",
+    (value) => {
+      Template.fromStack(
+        metricStack("report", { metric_grant_report_until: value }),
+      ).hasResourceProperties("AWS::Lambda::Function", {
+        FunctionName: Match.stringLikeRegexp("-metric-api$"),
+        Environment: Match.objectLike({
+          Variables: Match.objectLike({ METRIC_GRANT_REPORT_UNTIL: value }),
+        }),
+      });
+    },
+  );
+
+  test.each([
+    "tomorrow",
+    "2026-13-01",
+    "2026-11-31",
+    "30/11/2026",
+    "2026-11-30T18:00:00+02:00",
+    "2026-11-30 18:00:00",
+    "2026-11-30T18:00Z",
+    "2026-11-30T25:00:00Z",
+    "2026-02-30",
+    "2026-11-30T24:00:00Z",
+    "2026-11-30T18:00:00.000Z",
+  ])("report mode refuses metric_grant_report_until %p at synth", (value) => {
+    expect(() =>
+      metricStack("report", { metric_grant_report_until: value }),
+    ).toThrow(/metric_grant_report_until/);
+  });
+
+  test.each(["MetricGrantReportMode", "MetricGrantWouldHide"])(
+    "report mode alarms on any %s",
+    (metricName) => {
+      Template.fromStack(
+        metricStack("report", REPORT_UNTIL),
+      ).hasResourceProperties("AWS::CloudWatch::Alarm", {
+        Namespace: "COA/MetricService",
+        MetricName: metricName,
+        Statistic: "Sum",
+        Period: 300,
+        EvaluationPeriods: 1,
+        Dimensions: Match.absent(),
+        Threshold: 1,
+        ComparisonOperator: "GreaterThanOrEqualToThreshold",
+        TreatMissingData: "notBreaching",
+      });
+    },
+  );
+
+  test("strict mode sets no report date and no report-mode alarm", () => {
+    const strict = Template.fromStack(metricStack("strict"));
+    const fn = Object.values(
+      strict.findResources("AWS::Lambda::Function", {
+        Properties: { FunctionName: Match.stringLikeRegexp("-metric-api$") },
+      }),
+    )[0] as any;
+    expect(fn.Properties.Environment.Variables).not.toHaveProperty(
+      "METRIC_GRANT_REPORT_UNTIL",
+    );
+    for (const metricName of [
+      "MetricGrantReportMode",
+      "MetricGrantWouldHide",
+    ]) {
+      expect(
+        Object.keys(
+          strict.findResources("AWS::CloudWatch::Alarm", {
+            Properties: { MetricName: metricName },
+          }),
+        ),
+      ).toEqual([]);
+    }
+  });
+
+  test("an unknown grant mode fails the synth", () => {
+    expect(() => metricStack("Report")).toThrow(/metricGrantMode/);
+  });
+
+  // ── SSM Parameter ───────────────────────────────────────────────
+
   test("publishes Lambda ARN to SSM", () => {
     template.hasResourceProperties("AWS::SSM::Parameter", {
       Type: "String",
     });
   });
 
+  test("both import handlers wait for the deployment to verify the old queue is drained", () => {
+    const [guard] = Object.keys(
+      template.findResources("Custom::MetricImportOwnerFormat"),
+    );
+    for (const name of ["metric-api", "metric-import-worker"]) {
+      const [handler] = Object.values(
+        template.findResources("AWS::Lambda::Function", {
+          Properties: { FunctionName: Match.stringLikeRegexp(`-${name}$`) },
+        }),
+      );
+      expect(handler.DependsOn).toContain(guard);
+    }
+  });
+
   test("creates expected Lambda functions", () => {
     // MetricApiFn + ImportWorkerFn + ImportDlqRecoveryFn + CDK auto-delete
-    // custom resource for the OSI S3 bucket
-    template.resourceCountIs("AWS::Lambda::Function", 4);
+    // custom resource for the OSI S3 bucket + CDK log-retention custom resource,
+    // which pre-creates MetricApiFn's log group for the grant-failure filter
+    // The one-time import drain adds its handler and the CDK custom-resource provider.
+    template.resourceCountIs("AWS::Lambda::Function", 7);
+  });
+
+  // ── OE Monitoring ────────────────────────────────────────────
+
+  it("counts and alarms on failed grant reads in API and import-worker logs", () => {
+    // A failed grant read answers 503 in every mode; the API's 5xx metrics do not say why.
+    const filters = template.findResources("AWS::Logs::MetricFilter");
+    const grant = Object.values(filters).filter(
+      (f: any) =>
+        f.Properties.FilterPattern ===
+        '{ $.event = "metric_grant_read_failed" }',
+    ) as any[];
+    const logs = grant.map((f) => JSON.stringify(f.Properties.LogGroupName));
+    expect(
+      logs.map((log) => /MetricApiFn|ImportWorkerFn/.exec(log)?.[0]).sort(),
+    ).toEqual(["ImportWorkerFn", "MetricApiFn"]);
+    const [transformation] = grant[0].Properties.MetricTransformations;
+    expect(grant.map((f) => f.Properties.MetricTransformations)).toEqual([
+      [transformation],
+      [transformation],
+    ]);
+    template.hasResourceProperties("AWS::CloudWatch::Alarm", {
+      Namespace: transformation.MetricNamespace,
+      MetricName: transformation.MetricName,
+      Threshold: 1,
+      ComparisonOperator: "GreaterThanOrEqualToThreshold",
+      TreatMissingData: "notBreaching",
+    });
+  });
+
+  it("says which grant reads its alarm counts, and that serve's EMF line is not shown to reach it", () => {
+    const [alarm] = Object.values(
+      template.findResources("AWS::CloudWatch::Alarm", {
+        Properties: { MetricName: "MetricGrantReadFailed" },
+      }),
+    ) as any[];
+    const description: string = alarm.Properties.AlarmDescription;
+    expect(description).toContain(
+      "Counts metric_grant_read_failed in the MetricApiFn and ImportWorkerFn logs.",
+    );
+    expect(description).toContain(
+      "A failed grant read answers 503 in every mode; report mode relaxes only enforcement of a grant that was read.",
+    );
+    expect(description).not.toContain("unrestricted");
+    expect(description).toMatch(
+      /serve .*EMF.* reaches this alarm only if CloudWatch extracts EMF from that log group, which is not shown/,
+    );
+    // serve counts a failed grant read in three places; the hint names each one's log line or function.
+    for (const site of [
+      "metric_grant_read_failed",
+      "namespace_authz_resolve_failed",
+      "_resolve_unscoped_profile",
+    ]) {
+      expect(description).toContain(site);
+    }
+    // The MCP server counts its own failed grant reads on the same metric, logged as grant_resolution_failed.
+    expect(description).toMatch(
+      /MCP server .*EMF.*grant_resolution_failed.*same caveat/,
+    );
   });
 
   it("emits a metric-service OE dashboard and alarms", () => {
     template.resourceCountIs("AWS::CloudWatch::Dashboard", 1);
     const alarms = template.findResources("AWS::CloudWatch::Alarm");
     expect(Object.keys(alarms).length).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe("MetricServiceStack EvaluateMetrics SQL route (Athena)", () => {
+  const RESULTS = "coa-dev-athena-results-123456789012";
+  const athenaTemplate = (context: Record<string, string> = {}): Template => {
+    const app = new cdk.App({
+      context: { ...TEST_CONTEXT, ...context },
+    });
+    const network = new NetworkStack(app, "TestNetwork", { env: TEST_ENV });
+    return Template.fromStack(
+      new MetricServiceStack(app, "TestMetricServiceAthena", {
+        vpc: network.vpc,
+        lambdaSecurityGroup: network.lambdaSecurityGroup,
+        aossSecurityGroup: network.aossSecurityGroup,
+        neptuneEndpoint:
+          "test-neptune.cluster-abc.us-east-1.neptune.amazonaws.com",
+        neptuneClusterArn:
+          "arn:aws:neptune-db:us-east-1:123456789012:cluster-abc123/*",
+        athenaResultsBucketName: RESULTS,
+        rolesTable: dynamodb.Table.fromTableArn(network, "Roles", ROLES_ARN),
+        resourceRoleMappingsTable: dynamodb.Table.fromTableArn(
+          network,
+          "Rrm",
+          RRM_TABLE_ARN,
+        ),
+        env: TEST_ENV,
+      }),
+    );
+  };
+  let template: Template;
+
+  beforeAll(() => {
+    template = athenaTemplate();
+  });
+
+  type Statement = {
+    Effect: string;
+    Action?: string | string[];
+    NotAction?: unknown;
+    Resource?: unknown;
+    NotResource?: unknown;
+  };
+  const asList = <T>(value: T | T[]): T[] =>
+    Array.isArray(value) ? value : [value];
+
+  /** The Allow statements of the metric API Lambda's role. */
+  const isApiRole = (r: unknown): boolean =>
+    typeof (r as { Ref?: unknown })?.Ref === "string" &&
+    (r as { Ref: string }).Ref.startsWith("MetricApiFnServiceRole");
+  const apiRole = (t: Template): { Properties: Record<string, unknown> } => {
+    const roles = Object.entries(t.findResources("AWS::IAM::Role")).filter(
+      ([id]) => id.startsWith("MetricApiFnServiceRole"),
+    );
+    expect(roles).toHaveLength(1);
+    return roles[0][1] as { Properties: Record<string, unknown> };
+  };
+
+  /**
+   * The Allow statements of the metric API Lambda's role, from every place a template can grant them: a policy or a
+   * customer managed policy naming the role, a customer managed policy the role lists, and the role's own inline
+   * policies. (An AWS managed policy's statements are not in the template; the role's are pinned by name below.)
+   */
+  const apiStatements = (t: Template = template): Statement[] => {
+    const role = apiRole(t).Properties;
+    const listed = new Set(
+      asList((role.ManagedPolicyArns as unknown[]) ?? [])
+        .map((a) => (a as { Ref?: string })?.Ref)
+        .filter((id): id is string => typeof id === "string"),
+    );
+    const documents = [
+      ...Object.values(t.findResources("AWS::IAM::Policy")),
+      ...Object.entries(t.findResources("AWS::IAM::ManagedPolicy"))
+        .filter(
+          ([id, p]) =>
+            listed.has(id) || asList(p.Properties.Roles ?? []).some(isApiRole),
+        )
+        .map(([, p]) => ({
+          ...p,
+          Properties: {
+            ...p.Properties,
+            Roles: [{ Ref: "MetricApiFnServiceRole" }],
+          },
+        })),
+    ]
+      .filter((p) => asList(p.Properties.Roles ?? []).some(isApiRole))
+      .map((p) => p.Properties.PolicyDocument);
+    const inline = asList(
+      (role.Policies as Array<{ PolicyDocument: unknown }>) ?? [],
+    ).map((p) => p.PolicyDocument);
+    return [...documents, ...inline]
+      .flatMap((d) =>
+        asList((d as { Statement: Statement | Statement[] }).Statement),
+      )
+      .filter((s) => s.Effect === "Allow");
+  };
+
+  /** The actions granted to the metric API Lambda's role. */
+  const apiActions = (): string[] =>
+    apiStatements().flatMap((s) => asList(s.Action ?? []));
+
+  /** Whether an IAM action pattern ("athena:*", "s3:Get*", "*") covers `action`. */
+  const covers = (pattern: string, action: string): boolean =>
+    new RegExp(
+      `^${pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`,
+      "i",
+    ).test(action);
+
+  /**
+   * A Ref or GetAtt to a resource this template creates. A pseudo-parameter (`AWS::Partition`, `AWS::AccountId`)
+   * is not one, nor a parameter (an SSM-sourced value can hold any ARN, "*" included): either can stand for
+   * anything, so a grant on it is not pinned to the stack's own resources.
+   */
+  const isOwnReference = (value: unknown, t: Template): boolean => {
+    if (typeof value !== "object" || value === null) return false;
+    if (Object.keys(value).length !== 1) return false;
+    const ref = (value as { Ref?: unknown }).Ref;
+    const getAtt = (value as { "Fn::GetAtt"?: unknown })["Fn::GetAtt"];
+    const id =
+      typeof ref === "string"
+        ? ref
+        : Array.isArray(getAtt) && typeof getAtt[0] === "string"
+          ? getAtt[0]
+          : undefined;
+    if (id === undefined || id.startsWith("AWS::")) return false;
+    const resources = t.toJSON().Resources as Record<string, { Type: string }>;
+    // A custom resource's attribute, a nested stack's output or a wait condition's data, like an SSM-sourced value,
+    // can return any ARN.
+    const type = resources[id]?.Type ?? "";
+    return (
+      id in resources &&
+      !type.startsWith("AWS::SSM::Parameter") &&
+      !type.startsWith("Custom::") &&
+      ![
+        "AWS::CloudFormation::CustomResource",
+        "AWS::CloudFormation::Stack",
+        "AWS::CloudFormation::WaitCondition",
+        "AWS::CloudFormation::WaitConditionHandle",
+      ].includes(type)
+    );
+  };
+
+  /** A reference to one of the stack's own resources, or one joined with a path ("<bucket ARN>/*"). */
+  const isOwnResource = (value: unknown, t: Template): boolean => {
+    if (isOwnReference(value, t)) return true;
+    const join = (value as { "Fn::Join"?: [string, unknown[]] })["Fn::Join"];
+    return (
+      Array.isArray(join) &&
+      join[0] === "" &&
+      join[1].length > 0 &&
+      isOwnReference(join[1][0], t) &&
+      join[1].slice(1).every((part) => typeof part === "string") &&
+      (join[1].length === 1 || (join[1][1] as string).startsWith("/"))
+    );
+  };
+
+  /**
+   * The resources the role may call `action` on that are named by ARN text, sorted. Any other resource must be a
+   * reference to the stack's own resources, and no resource may be "*".
+   */
+  const namedResources = (action: string, t: Template = template): string[] => {
+    const resources = apiStatements(t)
+      .filter((s) => asList(s.Action ?? []).some((a) => covers(a, action)))
+      .flatMap((s) => asList(s.Resource));
+    expect(resources).not.toContain("*");
+    const named = resources.filter((r): r is string => typeof r === "string");
+    expect(
+      resources.filter((r) => typeof r !== "string" && !isOwnResource(r, t)),
+    ).toEqual([]);
+    return [...new Set(named)].sort();
+  };
+
+  test("the role's AWS managed policies are only the Lambda execution ones", () => {
+    const arns = asList(
+      (apiRole(template).Properties.ManagedPolicyArns as unknown[]) ?? [],
+    ).map((a) => JSON.stringify(a));
+    expect(
+      arns.filter(
+        (a) =>
+          !/arn:.*:iam::aws:policy\/service-role\/AWSLambda(BasicExecutionRole|VPCAccessExecutionRole)"/.test(
+            a,
+          ) && !/^\{"Ref":"/.test(a),
+      ),
+    ).toEqual([]);
+  });
+
+  test("no statement of the role reaches past its pins with NotAction or NotResource", () => {
+    expect(
+      apiStatements().filter((s) => "NotAction" in s || "NotResource" in s),
+    ).toEqual([]);
+  });
+
+  test("the metric API Lambda writes Athena results to the stack's bucket", () => {
+    template.hasResourceProperties("AWS::Lambda::Function", {
+      FunctionName: Match.stringLikeRegexp("metric-api$"),
+      Environment: {
+        Variables: Match.objectLike({ ATHENA_OUTPUT_S3: `s3://${RESULTS}/` }),
+      },
+    });
+  });
+
+  test.each([
+    "athena:StartQueryExecution",
+    "athena:StopQueryExecution",
+    "athena:GetQueryExecution",
+    "athena:GetQueryResults",
+    "athena:GetWorkGroup",
+    "athena:GetDataCatalog",
+    "glue:GetDatabase",
+    "glue:GetTable",
+    "glue:GetTables",
+    "glue:GetPartitions",
+    "lakeformation:GetDataAccess",
+    "s3:PutObject",
+    "s3:GetBucketLocation",
+  ])("the metric API Lambda may call %s", (action) => {
+    expect(apiActions()).toContain(action);
+  });
+
+  test("the Athena results bucket is readable and writable", () => {
+    const resources = JSON.stringify(
+      template.findResources("AWS::IAM::Policy"),
+    );
+    expect(resources).toContain(`arn:aws:s3:::${RESULTS}/*`);
+  });
+
+  const THIS_ENVIRONMENT = [
+    "arn:aws:s3:::coa-dev-*",
+    "arn:aws:s3:::coa-dev-*/*",
+    `arn:aws:s3:::${RESULTS}`,
+    `arn:aws:s3:::${RESULTS}/*`,
+  ].sort();
+
+  test.each(["s3:GetObject", "s3:ListBucket", "s3:GetBucketLocation"])(
+    "%s reaches exactly this environment's buckets",
+    (action) => {
+      expect(namedResources(action)).toEqual(THIS_ENVIRONMENT);
+    },
+  );
+
+  test.each(["s3:GetObject", "s3:ListBucket", "s3:GetBucketLocation"])(
+    "%s also reaches each bucket metric_api_data_buckets names, and only those",
+    (action) => {
+      const t = athenaTemplate({
+        metric_api_data_buckets:
+          "scl-integ-dbs-structured-123456789012, coa-demo-dbs-123456789012-us-east-1-structured",
+      });
+      expect(namedResources(action, t)).toEqual(
+        [
+          ...THIS_ENVIRONMENT,
+          "arn:aws:s3:::scl-integ-dbs-structured-123456789012",
+          "arn:aws:s3:::scl-integ-dbs-structured-123456789012/*",
+          "arn:aws:s3:::coa-demo-dbs-123456789012-us-east-1-structured",
+          "arn:aws:s3:::coa-demo-dbs-123456789012-us-east-1-structured/*",
+        ].sort(),
+      );
+    },
+  );
+
+  test.each(["*", "coa-*", "bucket/prefix", "Upper-Case", "ab"])(
+    "metric_api_data_buckets refuses %p at synth",
+    (value) => {
+      expect(() =>
+        athenaTemplate({ metric_api_data_buckets: `ok-bucket,${value},` }),
+      ).toThrow(/metric_api_data_buckets/);
+    },
+  );
+
+  const ATHENA_ACTIONS = [
+    "athena:StartQueryExecution",
+    "athena:StopQueryExecution",
+    "athena:GetQueryExecution",
+    "athena:GetQueryResults",
+    "athena:GetWorkGroup",
+    "athena:GetDataCatalog",
+  ];
+
+  test.each(ATHENA_ACTIONS)(
+    "%s reaches only this environment's Athena workgroups and the data catalogs",
+    (action) => {
+      expect(namedResources(action)).toEqual([
+        "arn:aws:athena:us-east-1:123456789012:datacatalog/*",
+        "arn:aws:athena:us-east-1:123456789012:workgroup/coa-dev-*",
+      ]);
+    },
+  );
+
+  const GLUE_ACTIONS = [
+    "glue:GetCatalog",
+    "glue:GetDatabase",
+    "glue:GetTable",
+    "glue:GetTables",
+    "glue:GetPartitions",
+    "glue:GetUnfilteredTableMetadata",
+    "glue:GetUnfilteredPartitionMetadata",
+  ];
+  const GLUE_THIS_ENVIRONMENT = [
+    "arn:aws:glue:us-east-1:123456789012:catalog",
+    "arn:aws:glue:us-east-1:123456789012:database/coa_dev_*",
+    "arn:aws:glue:us-east-1:123456789012:database/default",
+    "arn:aws:glue:us-east-1:123456789012:table/coa_dev_*/*",
+    // This deployment's federated catalogs, as the federation provisioner names them ({prefix}{env}ds_*).
+    "arn:aws:glue:us-east-1:123456789012:catalog/coadevds_*",
+    "arn:aws:glue:us-east-1:123456789012:database/coadevds_*/*",
+    "arn:aws:glue:us-east-1:123456789012:table/coadevds_*/*/*",
+  ].sort();
+
+  test.each(GLUE_ACTIONS)(
+    "%s reaches only the catalog, this environment's databases and their tables",
+    (action) => {
+      expect(namedResources(action)).toEqual(GLUE_THIS_ENVIRONMENT);
+    },
+  );
+
+  test("the metric API Lambda is granted no Athena or Glue action beyond those pinned above", () => {
+    const pinned = [...ATHENA_ACTIONS, ...GLUE_ACTIONS];
+    const unpinned = apiActions().filter(
+      (action) =>
+        (action === "*" || /^(athena|glue):/i.test(action)) &&
+        !pinned.includes(action),
+    );
+    expect(unpinned).toEqual([]);
+  });
+
+  test.each(GLUE_ACTIONS)(
+    "%s also reaches each database metric_api_glue_databases names, and its tables, and only those",
+    (action) => {
+      const t = athenaTemplate({
+        metric_api_glue_databases: "sales_db, crm",
+      });
+      expect(namedResources(action, t)).toEqual(
+        [
+          ...GLUE_THIS_ENVIRONMENT,
+          "arn:aws:glue:us-east-1:123456789012:database/sales_db",
+          "arn:aws:glue:us-east-1:123456789012:table/sales_db/*",
+          "arn:aws:glue:us-east-1:123456789012:database/crm",
+          "arn:aws:glue:us-east-1:123456789012:table/crm/*",
+        ].sort(),
+      );
+    },
+  );
+
+  test.each(["*", "coa_*", "Sales", "sales-db", "db/x"])(
+    "metric_api_glue_databases refuses %p at synth",
+    (value) => {
+      expect(() =>
+        athenaTemplate({ metric_api_glue_databases: `ok_db,${value},x` }),
+      ).toThrow(/metric_api_glue_databases/);
+    },
+  );
+
+  test("a namespace with no recorded workgroup falls back to this environment's name for it", () => {
+    template.hasResourceProperties("AWS::Lambda::Function", {
+      FunctionName: Match.stringLikeRegexp("metric-api$"),
+      Environment: {
+        Variables: Match.objectLike({ ATHENA_WORKGROUP_PREFIX: "coa-dev-" }),
+      },
+    });
   });
 });
 
@@ -678,6 +1384,12 @@ describe("MetricServiceStack with a long resource_prefix", () => {
           "test-neptune.cluster-abc.us-east-1.neptune.amazonaws.com",
         neptuneClusterArn:
           "arn:aws:neptune-db:us-east-1:123456789012:cluster-abc123/*",
+        rolesTable: dynamodb.Table.fromTableArn(network, "Roles", ROLES_ARN),
+        resourceRoleMappingsTable: dynamodb.Table.fromTableArn(
+          network,
+          "Rrm",
+          RRM_TABLE_ARN,
+        ),
         env: TEST_ENV,
       }),
     );

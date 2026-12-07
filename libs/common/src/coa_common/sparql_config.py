@@ -18,26 +18,12 @@ secret) cannot be expressed in Smithy and are enforced here.
 from __future__ import annotations
 
 import json
-import os
 import re
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
-
-# The deploy-time switch for graph sources (CDK context ``graph_sources``). Infra sets the
-# variable only when the switch is on, so an unset variable means off.
-GRAPH_SOURCES_ENV = "GRAPH_SOURCES_ENABLED"
-GRAPH_SOURCES_DISABLED_MESSAGE = (
-    "Graph sources are turned off in this deployment. To register or verify an RDF_SPARQL source, "
-    "redeploy with -c graph_sources=on (SCL_GRAPH_SOURCES=on make deploy-dev)."
-)
-
-
-def graph_sources_enabled() -> bool:
-    """Whether this deployment serves graph (RDF_SPARQL) sources: off unless 1/true/on/yes."""
-    return os.environ.get(GRAPH_SOURCES_ENV, "").strip().lower() in ("1", "true", "on", "yes")
 
 
 class SparqlStore(StrEnum):
@@ -119,6 +105,27 @@ def _split_endpoint(value: str) -> _EndpointParts:
     return _EndpointParts(host=match.group("host"), port=int(port) if port else None, path=match.group("path"))
 
 
+_IRI_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:[^\s<>\"{}|\\^`]+$")
+
+
+class PredicateDeclaration(BaseModel):
+    """A source owner's declaration about one allowed predicate (the graph route's predicate policy)."""
+
+    model_config = ConfigDict(frozen=True, populate_by_name=True, extra="forbid")
+
+    functional: bool | None = None
+    inverse_functional: bool | None = Field(default=None, alias="inverseFunctional")
+    iri_valued: bool | None = Field(default=None, alias="iriValued")
+    datatypes: tuple[str, ...] | None = None
+
+    @field_validator("datatypes")
+    @classmethod
+    def _check_datatypes(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        if value is not None and not all(_IRI_RE.fullmatch(item) for item in value):
+            raise ValueError("datatypes must be absolute IRIs")
+        return value
+
+
 class SparqlSourceConfig(BaseModel):
     """Parsed, validated ``configuration`` of an ``RDF_SPARQL`` source."""
 
@@ -133,6 +140,19 @@ class SparqlSourceConfig(BaseModel):
     data_named_graph: str | None = Field(default=None, alias="dataNamedGraph")
     auth_mode: SparqlAuthMode = Field(default=SparqlAuthMode.SIGV4, alias="authMode")
     credential_secret_arn: str | None = Field(default=None, alias="credentialSecretArn")
+    allowed_predicates: tuple[str, ...] | None = Field(default=None, alias="allowedPredicates")
+    predicate_policy: dict[str, PredicateDeclaration] | None = Field(default=None, alias="predicatePolicy")
+
+    @field_validator("allowed_predicates")
+    @classmethod
+    def _check_allowed_predicates(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        if value is None:
+            return value
+        if not value or not all(_IRI_RE.fullmatch(item) for item in value):
+            raise ValueError("allowedPredicates must be a nonempty list of absolute IRIs")
+        if len(set(value)) != len(value):
+            raise ValueError("allowedPredicates must be unique")
+        return value
 
     @field_validator("data_endpoint")
     @classmethod
@@ -159,9 +179,20 @@ class SparqlSourceConfig(BaseModel):
     @field_validator("credential_secret_arn")
     @classmethod
     def _check_secret_arn(cls, value: str | None) -> str | None:
-        if value is not None and not _SECRET_ARN_RE.match(value):
+        if value is not None and not _SECRET_ARN_RE.fullmatch(value):
             raise ValueError("credentialSecretArn must be a Secrets Manager secret ARN")
         return value
+
+    @model_validator(mode="after")
+    def _check_policy_scope(self) -> SparqlSourceConfig:
+        if self.predicate_policy is None:
+            return self
+        if self.allowed_predicates is None:
+            raise ValueError("predicatePolicy needs allowedPredicates")
+        outside = sorted(set(self.predicate_policy) - set(self.allowed_predicates))
+        if outside:
+            raise ValueError(f"predicatePolicy names predicates outside allowedPredicates: {outside}")
+        return self
 
     @model_validator(mode="after")
     def _check_store_rules(self) -> SparqlSourceConfig:
@@ -214,6 +245,14 @@ class SparqlSourceConfig(BaseModel):
     def base_url(self) -> str:
         """``https://host:port`` — the root a management/status probe addresses."""
         return f"https://{self.host}:{self.effective_port}"
+
+    @property
+    def query_url(self) -> str:
+        """Canonical SPARQL query endpoint used to compare immutable source connections."""
+        path = _split_endpoint(self.data_endpoint).path
+        if not path or path == "/":
+            path = self.spec.default_query_path
+        return f"{self.base_url}{path}"
 
     def signing_region(self, default: str) -> str:
         """Region to sign SigV4 requests for: the configured one, else ``default``."""

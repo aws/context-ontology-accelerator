@@ -54,6 +54,7 @@ from hashlib import sha1, sha256
 from typing import Any
 
 import structlog
+from coa_common.run_visibility import cypher_predicate
 
 from ....graph_context import (
     MAX_SUPPORTING_STATEMENTS_BYTES,
@@ -63,6 +64,7 @@ from ....graph_context import (
     encode_supporting_statements,
     fair_bound_statement_groups,
 )
+from ....run_scope import request_run_visibility
 from ...graph_traverser import GraphEntity
 from ...vector_retriever import ChunkResult
 from ..templates import (
@@ -80,9 +82,11 @@ from ..templates import (
     MIN_ENTITIES,
     MIN_TRAVERSAL_LIMIT,
     URI_EXPANSION,
+    connected_text_source_filter,
     normalize_edge_type,
 )
 from .base import ToolResult
+from .run_view import committed_run_view
 
 logger = structlog.get_logger(__name__)
 
@@ -91,14 +95,22 @@ TOOL_NAME = "graph_traversal"
 # Source-document lookup used by the read_document tool: the lexical graph's
 # ``__Source__`` node is keyed by the toolkit ``sourceId`` (stored as the Neptune
 # node id) and carries the ingest metadata as properties, including the original
-# ``source_s3_key``. ``{source_label}`` is the tenant-scoped, backtick-wrapped label.
-SOURCE_KEY_LOOKUP = "MATCH (s:{source_label})\nWHERE id(s) = $source_id\nRETURN s.source_s3_key AS key\nLIMIT 1"
+# ``source_s3_key`` and the ingest ``doc_source_id``. ``{source_label}`` is the
+# tenant-scoped, backtick-wrapped label. ``{visible_source}`` is empty, or
+# `` AND <predicate>`` on ``s`` (the committed-run view). ``doc_source_id`` names
+# WHICH source emitted the document, so read_document can bind to the right one
+# when two sources hold the same key on different buckets.
+SOURCE_KEY_LOOKUP = (
+    "MATCH (s:{source_label})\nWHERE id(s) = $source_id{visible_source}\n"
+    "RETURN s.source_s3_key AS key, s.doc_source_id AS doc_source_id\nLIMIT 1"
+)
 
 # Entity-name routing to source documents (find_documents): entities whose
 # normalized name equals (quality 2) or contains (quality 1) a term, optionally of
 # one class, then the lexical-graph mention path to the raw chunk and its source.
 # Node labels past the tenant-scoped entity are left anonymous: the relationship
 # types fix the path and the tenant scoping of the anchor keeps it in-namespace.
+# ``{visible_source}`` is empty, or ``WHERE <predicate>`` on ``src``.
 ENTITY_MENTIONS = (
     "UNWIND $terms AS term\n"
     "MATCH (e:{entity_label})\n"
@@ -109,6 +121,7 @@ ENTITY_MENTIONS = (
     "LIMIT {entity_limit}\n"
     "MATCH (e)-[:`__SUBJECT__`|`__OBJECT__`]->()-[:`__SUPPORTS__`]->()-[:`__MENTIONED_IN__`]->(c)"
     "-[:`__EXTRACTED_FROM__`]->(src)\n"
+    "{visible_source}"
     "RETURN DISTINCT term, quality, e.value AS label, e.class AS class, id(c) AS chunk,\n"
     "       c.value AS text, id(src) AS source, src.source_s3_key AS key\n"
     "LIMIT {row_limit}"
@@ -118,7 +131,7 @@ ENTITY_MENTIONS = (
 # rejected before a query is built.
 _SOURCE_ID_PATTERN = re.compile(r"^[A-Za-z0-9:_.\-]{1,256}$")
 
-# Compatibility contract with graphrag-lexical-graph 3.20.0's persisted
+# Compatibility contract with graphrag-lexical-graph 3.21.0's persisted
 # ``Entity.search_str``. Keep this tiny local copy instead of importing the
 # toolkit's private graph_utils module at import time: that module eagerly pulls
 # the toolkit and LlamaIndex graph stack, violating this tool's lazy-import
@@ -127,7 +140,7 @@ _GRAPHRAG_SEARCH_STRING_PATTERN = re.compile(r"([^\s\w]|_)+")
 
 
 def normalize_graphrag_search_text(value: str) -> str:
-    """Normalize a query candidate exactly like toolkit 3.20.0 ``search_str``."""
+    """Normalize a query candidate exactly like toolkit 3.21.0 ``search_str``."""
     normalized = _GRAPHRAG_SEARCH_STRING_PATTERN.sub(" ", value)
     while "  " in normalized:
         normalized = normalized.replace("  ", " ")
@@ -335,12 +348,21 @@ class GraphTraversalTool:
                 originals[norm] = term
         if not originals:
             return []
+        # find_documents has refused a view without a predicate; cypher_predicate raises for one.
+        view = await request_run_visibility(namespace)
+        visible_source, visible_params = "", {}
+        if view is not None:
+            predicate, visible_params = cypher_predicate(view, variable="src")
+            visible_source = f"WHERE {predicate}\n"
         cypher = ENTITY_MENTIONS.format(
             entity_label=self._entity_label(namespace),
             entity_limit=int(entity_limit),
             row_limit=int(row_limit),
+            visible_source=visible_source,
         )
-        rows = await self._run_cypher(cypher, {"terms": list(originals), "entity_class": entity_class or ""})
+        rows = await self._run_cypher(
+            cypher, {"terms": list(originals), "entity_class": entity_class or "", **visible_params}
+        )
         out = []
         for row in rows:
             if not isinstance(row, dict):
@@ -349,24 +371,36 @@ class GraphTraversalTool:
             out.append({**row, "term": originals.get(norm, norm)})
         return out
 
-    async def resolve_source_key(self, namespace: str, source_id: str) -> str:
-        """Return the original S3 key of the source document ``source_id``, or ``""``.
+    async def resolve_source(self, namespace: str, source_id: str) -> tuple[str, str]:
+        """Return the ``(source_s3_key, doc_source_id)`` of the source document ``source_id``.
 
-        Reads the namespace tenant's ``__Source__`` node. Used by the
-        read_document tool to turn a chunk's opaque document id into a readable
-        key; the key it returns is still authorized against the namespace's
-        registered document sources before anything is read. Raises on a backend
-        error or timeout (the caller degrades).
+        Reads the namespace tenant's ``__Source__`` node. Used by the read_document
+        tool to turn a chunk's opaque document id into a readable key; the key it
+        returns is still authorized against the namespace's registered document
+        sources before anything is read, and the ``doc_source_id`` lets that check
+        bind to the EXACT source when a key is shared across sources. Both are
+        ``""`` on a miss. Raises on a backend error or timeout (the caller degrades).
         """
         if not isinstance(source_id, str) or not _SOURCE_ID_PATTERN.match(source_id):
-            return ""
-        cypher = SOURCE_KEY_LOOKUP.format(source_label=self._format_label(namespace, "__Source__"))
-        rows = await self._run_cypher(cypher, {"source_id": source_id})
+            return "", ""
+        # read_document has refused a view without a predicate; cypher_predicate raises for one.
+        view = await request_run_visibility(namespace)
+        visible_source, visible_params = "", {}
+        if view is not None:
+            predicate, visible_params = cypher_predicate(view, variable="s")
+            visible_source = f" AND {predicate}"
+        cypher = SOURCE_KEY_LOOKUP.format(
+            source_label=self._format_label(namespace, "__Source__"), visible_source=visible_source
+        )
+        rows = await self._run_cypher(cypher, {"source_id": source_id, **visible_params})
         for row in rows:
-            key = row.get("key") if isinstance(row, dict) else None
+            if not isinstance(row, dict):
+                continue
+            key = row.get("key")
             if isinstance(key, str) and key:
-                return key
-        return ""
+                doc_source_id = row.get("doc_source_id")
+                return key, (doc_source_id if isinstance(doc_source_id, str) else "")
+        return "", ""
 
     async def _run_cypher(self, cypher: str, params: dict) -> list[dict]:
         """Execute openCypher on the toolkit store under the query timeout.
@@ -588,14 +622,24 @@ class GraphTraversalTool:
 
         text_rows: list[dict] = []
         text_degraded_reason = ""
-        if connected_ids:
+        # Statement text only from committed runs. The relations
+        # above carry no run identity and are not filtered here.
+        view = await committed_run_view(self.name, namespace) if connected_ids else None
+        if isinstance(view, ToolResult):
+            text_degraded_reason = view.degraded_reason
+        elif connected_ids:
+            visible_source, visible_params = "", {}
+            if view is not None:
+                predicate, visible_params = cypher_predicate(view, variable="source")
+                visible_source = connected_text_source_filter(predicate)
             text_cypher = CONNECTED_TEXT_RETRIEVAL.format(
                 entity_label=self._entity_label(namespace),
                 statement_label=self._statement_label(namespace),
                 limit=CONNECTED_TEXT_QUERY_LIMIT,
+                visible_source=visible_source,
             )
             try:
-                text_rows = await self._run_cypher(text_cypher, {"connected_ids": connected_ids})
+                text_rows = await self._run_cypher(text_cypher, {"connected_ids": connected_ids, **visible_params})
             except TimeoutError:
                 logger.warning(
                     "graph_tool_connected_text_timeout",

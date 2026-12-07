@@ -1,0 +1,5 @@
+# Light / copular verbs: no predicate of their own ("customers who HAVE pending orders").
+have
+do
+get
+be

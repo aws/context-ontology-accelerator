@@ -260,6 +260,72 @@ SELECT V1."A" AS "A1m1", V1."B" AS "B1m2" FROM "T" V1"""
     assert translate_server._parse_projection_header(raw, "SELECT ?x WHERE { ?x a <y> }") is None
 
 
+# Captured from Ontop 5 on a namespace whose ontology declares topics as skos:Concept: with
+# LIMIT 5 the ontology's own facts answer, so ?class is the one IRI they share.
+_GT_CLASS_CONSTANT = """ans1(instance, class)
+CONSTRUCT [instance, class] [instance/RDF(v6,IRI), class/<http://www.w3.org/2004/02/skos/core#Concept>]
+   NATIVE [v6]
+SELECT V1."v6" AS "v6"
+FROM (VALUES  ('http://example.org/topic/a'), ('http://example.org/topic/b')) AS V1("v6")
+LIMIT 5"""
+
+
+def test_parse_projection_header_maps_iri_constant():
+    """A variable bound to one IRI has no column; its value is the constant."""
+    sparql = "SELECT ?instance ?class WHERE { ?instance a ?class . } LIMIT 5"
+    proj = translate_server._parse_projection_header(_GT_CLASS_CONSTANT, sparql)
+    assert proj is not None
+    assert proj["selectVars"] == ["instance", "class"]
+    assert proj["varToColumn"] == {"instance": "v6"}
+    assert proj["varToConstant"] == {"class": "http://www.w3.org/2004/02/skos/core#Concept"}
+
+
+def test_parse_projection_header_iri_constant_naming_an_alias_stays_a_constant():
+    """An IRI that contains an alias's name is still a constant, not that column."""
+    raw = """ans1(s, c)
+CONSTRUCT [s, c] [s/RDF(v6,IRI), c/<http://example.org/ontology/v6>]
+   NATIVE [v6]
+SELECT V1."v6" AS "v6" FROM "T" V1"""
+    proj = translate_server._parse_projection_header(raw, "SELECT ?s ?c WHERE { ?s a ?c }")
+    assert proj is not None
+    assert proj["varToColumn"] == {"s": "v6"}
+    assert proj["varToConstant"] == {"c": "http://example.org/ontology/v6"}
+
+
+def test_parse_projection_header_maps_null_constant():
+    """An OPTIONAL that nothing can match binds its variable to NULL (captured from Ontop 5)."""
+    raw = """ans1(s, missing)
+CONSTRUCT [s, missing] [s/RDF(http://example.org/site/{}(INTEGERToTEXT(care_site_id1m82)),IRI), missing/NULL]
+   NATIVE [care_site_id1m82]
+SELECT V1."care_site_id" AS "care_site_id1m82"
+FROM "care_site" V1
+LIMIT 2"""
+    sparql = "SELECT ?s ?missing WHERE { ?s a <x> OPTIONAL { ?s <none> ?missing } } LIMIT 2"
+    proj = translate_server._parse_projection_header(raw, sparql)
+    assert proj is not None
+    assert proj["varToColumn"] == {"s": "care_site_id1m82"}
+    assert proj["varToConstant"] == {"missing": None}
+
+
+@pytest.mark.parametrize(
+    "definition",
+    [
+        'num/"5"^^xsd:integer',
+        'lang/"hi@en"',
+        # A comma inside the IRI splits the definition; the pieces match nothing.
+        "c/<http://example.org/a,b>",
+    ],
+)
+def test_parse_projection_header_unreadable_constant_returns_none(definition):
+    """Literal constants (as Ontop 5 prints them) and IRIs with a comma degrade the projection."""
+    var = definition.split("/", 1)[0]
+    raw = f"""ans1(s, {var})
+CONSTRUCT [s, {var}] [s/RDF(v6,IRI), {definition}]
+   NATIVE [v6]
+SELECT V1."v6" AS "v6" FROM "T" V1"""
+    assert translate_server._parse_projection_header(raw, f"SELECT ?s ?{var} WHERE {{ ?s a <y> }}") is None
+
+
 #
 # A dropped projection silently reverts the namespace to raw SQL aliases (the
 # original bug). Each cause must name itself in the log, or an operator has no

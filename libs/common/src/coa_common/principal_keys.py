@@ -15,7 +15,26 @@ grants for emails with special characters (e.g. ``foo+123@example.com``) resolve
 
 from __future__ import annotations
 
+import json
 import urllib.parse
+from collections.abc import Mapping
+from typing import Any
+
+
+def authorizer_groups(authorizer: Mapping[str, Any]) -> list[str]:
+    """Recover complete IdP group names from the flat API Gateway context or a trusted list."""
+    if "groupsJson" in authorizer:
+        encoded = authorizer["groupsJson"]
+        if not isinstance(encoded, str):
+            raise ValueError("invalid authorizer groups")
+        groups = json.loads(encoded)
+    else:
+        groups = authorizer.get("groups", [])
+        if isinstance(groups, str) and "," not in groups:
+            return [groups] if groups else []
+    if not isinstance(groups, list) or not all(isinstance(group, str) for group in groups):
+        raise ValueError("invalid or ambiguous authorizer groups")
+    return groups
 
 
 def sanitize_principal_key(value: str) -> str:

@@ -1,0 +1,23 @@
+{
+  "name": "metric-graph",
+  "implicitDependencies": ["common"],
+  "targets": {
+    "lint": {
+      "command": "uv run ruff check packages/metric-graph && uv run ruff format --check packages/metric-graph && cd packages/metric-graph && uv run mypy --ignore-missing-imports --cache-dir .mypy_cache"
+    },
+    "test": {
+      "inputs": ["default", "^default"],
+      "command": "uv run pytest packages/metric-graph/tests/unit -n 2 -q --tb=short --junitxml=packages/metric-graph/junit.xml"
+    },
+    "integ": {
+      "inputs": ["default", "^default"],
+      "command": "uv run pytest packages/metric-graph/tests/integ -q --tb=short --junitxml=packages/metric-graph/junit-integ.xml"
+    },
+    "format": {
+      "command": "uv run ruff format packages/metric-graph"
+    },
+    "format:check": {
+      "command": "uv run ruff format --check packages/metric-graph"
+    }
+  }
+}

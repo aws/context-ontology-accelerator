@@ -11,7 +11,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 from coa_common.bedrock import (
     DEFAULT_MODEL_ID,
+    DEFAULT_RULE_MODEL_ID,
     FALLBACK_CHAT_MODEL_ID,
+    FALLBACK_RULE_MODEL_ID,
     BedrockClient,
     BedrockInvocationResult,
     BedrockTruncationError,
@@ -19,8 +21,11 @@ from coa_common.bedrock import (
     InputTooLargeError,
     PromptSegment,
     extract_text_blocks,
+    make_bedrock_runtime_client,
     resolve_chat_model_id,
+    resolve_rule_model_id,
 )
+from coa_common.embeddings import BedrockEmbedder
 
 pytestmark = pytest.mark.unit
 
@@ -56,6 +61,36 @@ class TestDefaultModelIdResolution:
     def test_module_default_uses_the_resolver(self):
         # DEFAULT_MODEL_ID is what the BedrockClient constructor defaults to.
         assert resolve_chat_model_id() == DEFAULT_MODEL_ID
+
+
+class TestResolveRuleModelId:
+    """NL -> rule drafting model resolution (translate_rule / draft-rule route).
+
+    Distinct from the chat model: defaults to Opus 5.5 and reads its OWN env var
+    so rule authoring can be upgraded without perturbing the cheaper paths.
+    """
+
+    def test_env_var_wins(self, monkeypatch):
+        monkeypatch.setenv("BEDROCK_RULE_MODEL_ID", "us.anthropic.claude-sonnet-5")
+        assert resolve_rule_model_id() == "us.anthropic.claude-sonnet-5"
+
+    def test_falls_back_to_opus_5_5(self, monkeypatch):
+        monkeypatch.delenv("BEDROCK_RULE_MODEL_ID", raising=False)
+        assert resolve_rule_model_id() == FALLBACK_RULE_MODEL_ID
+        assert FALLBACK_RULE_MODEL_ID == "us.anthropic.claude-opus-5-5"
+
+    def test_empty_env_var_falls_back(self, monkeypatch):
+        monkeypatch.setenv("BEDROCK_RULE_MODEL_ID", "")
+        assert resolve_rule_model_id() == FALLBACK_RULE_MODEL_ID
+
+    def test_does_not_reuse_the_chat_env_var(self, monkeypatch):
+        # Setting the CHAT var must NOT change the rule model (separate knobs).
+        monkeypatch.setenv("BEDROCK_CHAT_MODEL_ID", "us.anthropic.claude-haiku-4-5-20251001-v1:0")
+        monkeypatch.delenv("BEDROCK_RULE_MODEL_ID", raising=False)
+        assert resolve_rule_model_id() == FALLBACK_RULE_MODEL_ID
+
+    def test_module_default_uses_the_resolver(self):
+        assert resolve_rule_model_id() == DEFAULT_RULE_MODEL_ID
 
 
 class TestExtractTextBlocks:
@@ -267,6 +302,36 @@ class TestBedrockClient:
 
         call_kwargs = mock_client.converse.call_args[1]
         assert call_kwargs["inferenceConfig"] == {"maxTokens": 8192}
+
+    @patch("coa_common.bedrock.boto3")
+    def test_invoke_passes_temperature_when_given(self, mock_boto3):
+        mock_client = MagicMock()
+        mock_boto3.client.return_value = mock_client
+        mock_client.converse.return_value = {
+            "output": {"message": {"content": [{"text": '{"ok": true}'}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 1, "outputTokens": 1},
+        }
+
+        client = BedrockClient(region="us-east-1", model_id="m")
+        client.invoke("sys", "user", max_tokens=10, temperature=0.0)
+
+        assert mock_client.converse.call_args.kwargs["inferenceConfig"] == {"maxTokens": 10, "temperature": 0.0}
+
+    @patch("coa_common.bedrock.boto3")
+    def test_invoke_omits_temperature_by_default(self, mock_boto3):
+        mock_client = MagicMock()
+        mock_boto3.client.return_value = mock_client
+        mock_client.converse.return_value = {
+            "output": {"message": {"content": [{"text": "{}"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 1, "outputTokens": 1},
+        }
+
+        client = BedrockClient(region="us-east-1", model_id="m")
+        client.invoke("sys", "user", max_tokens=10)
+
+        assert mock_client.converse.call_args.kwargs["inferenceConfig"] == {"maxTokens": 10}
 
     @patch("coa_common.bedrock.boto3")
     def test_invoke_rejects_oversized_input(self, mock_boto3):
@@ -767,3 +832,58 @@ class TestGuardrailDecisionMetrics:
             mock_logger.info.side_effect = RuntimeError("stdout closed")
             mock_logger.warning.side_effect = RuntimeError("stdout closed")
             client.invoke("sys", "usr")
+
+
+class TestMakeBedrockRuntimeClient:
+    """One factory builds every bedrock-runtime client; each caller keeps its own settings.
+
+    Contract: the client targets ``bedrock-runtime`` in ``region`` (else
+    ``resolve_region()``), retries in adaptive mode with ``max_attempts``, reads
+    with ``read_timeout``, and pools ``max(pool_size, 10)`` connections.
+    """
+
+    @pytest.mark.parametrize(("pool_size", "expected"), [(1, 10), (9, 10), (10, 10), (11, 11), (60, 60)])
+    def test_pool_is_the_callers_size_floored_at_the_botocore_default(self, pool_size, expected):
+        client = make_bedrock_runtime_client(region="us-east-1", pool_size=pool_size, read_timeout=60, max_attempts=5)
+
+        assert client.meta.config.max_pool_connections == expected
+
+    def test_default_pool_is_the_botocore_default(self):
+        client = make_bedrock_runtime_client(region="us-east-1", read_timeout=60, max_attempts=5)
+
+        assert client.meta.config.max_pool_connections == 10
+
+    def test_service_timeout_and_retries(self):
+        client = make_bedrock_runtime_client(region="eu-west-1", read_timeout=300, max_attempts=5)
+
+        assert client.meta.service_model.service_name == "bedrock-runtime"
+        assert client.meta.region_name == "eu-west-1"
+        assert client.meta.config.read_timeout == 300
+        assert client.meta.config.retries["mode"] == "adaptive"
+        # botocore stores max_attempts as retries after the first call.
+        assert client.meta.config.retries["total_max_attempts"] == 6
+
+    def test_region_falls_back_to_resolve_region(self, monkeypatch):
+        monkeypatch.setenv("AWS_REGION", "ap-northeast-1")
+
+        client = make_bedrock_runtime_client(read_timeout=60, max_attempts=3)
+
+        assert client.meta.region_name == "ap-northeast-1"
+
+    def test_bedrock_client_keeps_three_attempts_and_its_timeout(self):
+        inner = BedrockClient(region="us-west-2", read_timeout=45)._client
+
+        assert inner.meta.region_name == "us-west-2"
+        assert inner.meta.config.read_timeout == 45
+        assert inner.meta.config.retries == {"mode": "adaptive", "total_max_attempts": 4}
+        assert inner.meta.config.max_pool_connections == 10
+
+    def test_embedder_pools_its_worker_count(self):
+        embedder = BedrockEmbedder(
+            model_id="us.cohere.embed-v4:0", region="us-east-1", max_workers=32, read_timeout=120
+        )
+
+        config = embedder.client.meta.config
+        assert config.max_pool_connections == 32
+        assert config.read_timeout == 120
+        assert config.retries == {"mode": "adaptive", "total_max_attempts": 6}

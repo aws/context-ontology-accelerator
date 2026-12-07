@@ -65,6 +65,12 @@ vi.mock("@api-hooks", () => ({
   }),
   useDeleteSource: () => ({ mutate: vi.fn(), isPending: false, error: null }),
   useRescanSource: () => ({ mutate: vi.fn(), isPending: false, error: null }),
+  useStopIngestion: () => ({
+    mutate: vi.fn(),
+    isPending: false,
+    error: null,
+    reset: vi.fn(),
+  }),
   useListSourceTables: listSourceTablesMock,
   useApproveSource: () => ({ mutate: vi.fn(), isPending: false, error: null }),
   useRejectSource: () => ({ mutate: vi.fn(), isPending: false, error: null }),
@@ -88,6 +94,9 @@ vi.mock("@coa/control-plane-client", () => ({
     APPROVING: "APPROVING",
     REJECTING: "REJECTING",
     SCAN_FAILED: "SCAN_FAILED",
+    STOPPING: "STOPPING",
+    SCAN_STOPPED: "SCAN_STOPPED",
+    STOP_FAILED: "STOP_FAILED",
     APPROVAL_FAILED: "APPROVAL_FAILED",
   },
   ReviewSourceTableCommand: class {

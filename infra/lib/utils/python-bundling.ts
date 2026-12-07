@@ -17,6 +17,8 @@ import * as fs from "fs";
 import * as path from "path";
 import * as cdk from "aws-cdk-lib";
 import * as lambda from "aws-cdk-lib/aws-lambda";
+import type * as s3_assets from "aws-cdk-lib/aws-s3-assets";
+import type { Construct } from "constructs";
 import { fromRoot, Paths } from "../paths";
 
 /**
@@ -41,6 +43,8 @@ export interface PythonBundlingOptions {
    * @default "x86_64"
    */
   readonly architecture?: "x86_64" | "arm64";
+  /** Folders copied as they are under a path of the asset (data files, not modules). */
+  readonly dataDirs?: { readonly src: string; readonly dest: string }[];
   /**
    * Constraints applied to an unlocked dependency install and folded into the
    * asset hash. A hash-pinned lock is installed without them, since hash mode
@@ -54,6 +58,19 @@ export interface PythonBundlingOptions {
 /** A path with forward slashes, as Docker and the shell commands need. */
 function toPosix(p: string): string {
   return p.replace(/\\/g, "/");
+}
+
+/** The copy steps: each srcDir's contents to the asset root, then each data folder under its destination. */
+export function _copyCommands(
+  opts: Pick<PythonBundlingOptions, "srcDirs" | "dataDirs">,
+): string[] {
+  return [
+    ...opts.srcDirs.map((d) => `cp -r ${toPosix(d)}/* /asset-output/`),
+    ...(opts.dataDirs ?? []).map(
+      ({ src, dest }) =>
+        `mkdir -p /asset-output/${dest} && cp -r ${toPosix(src)}/. /asset-output/${dest}/`,
+    ),
+  ];
 }
 
 /** The constraints file for this bundle, with forward slashes (Docker-safe). */
@@ -143,9 +160,7 @@ export function bundlePython(opts: PythonBundlingOptions): lambda.Code {
   // running old code or old dependencies, with no error at deploy time.
   const assetHash = _computeSourceHash(opts);
 
-  const copies = opts.srcDirs.map(
-    (d) => `cp -r ${toPosix(d)}/* /asset-output/`,
-  );
+  const copies = _copyCommands(opts);
 
   // Packages provided by the Lambda runtime — must not be overridden.
   const runtimePkgs = [
@@ -185,7 +200,7 @@ export function bundlePython(opts: PythonBundlingOptions): lambda.Code {
     .join(" && ")
     .replace(new RegExp(escapeRegExp(rootForward), "g"), "/asset-input");
 
-  return lambda.Code.fromAsset(Paths.root, {
+  return new RecordedAssetCode(opts, Paths.root, {
     assetHashType: cdk.AssetHashType.CUSTOM,
     assetHash,
     bundling: {
@@ -210,6 +225,37 @@ export function bundlePython(opts: PythonBundlingOptions): lambda.Code {
       },
     },
   });
+}
+
+/**
+ * An asset whose bundle inputs are appended, as one JSON line per function it is
+ * bound to, to the file named by `COA_PYTHON_BUNDLE_MANIFEST` when set. The key
+ * is the S3 object key the function's template references, so a check run after
+ * a synth without bundling (scripts/ci/lambda_import_check.py) can rebuild each
+ * function's import path and dependencies.
+ */
+class RecordedAssetCode extends lambda.AssetCode {
+  constructor(
+    private readonly inputs: PythonBundlingOptions,
+    assetPath: string,
+    options: s3_assets.AssetOptions,
+  ) {
+    super(assetPath, options);
+  }
+
+  bind(scope: Construct): lambda.CodeConfig {
+    const config = super.bind(scope);
+    const manifest = process.env.COA_PYTHON_BUNDLE_MANIFEST;
+    if (manifest && config.s3Location) {
+      const entry = {
+        objectKey: config.s3Location.objectKey,
+        srcDirs: this.inputs.srcDirs,
+        requirementsFile: this.inputs.requirementsFile ?? null,
+      };
+      fs.appendFileSync(manifest, `${JSON.stringify(entry)}\n`);
+    }
+    return config;
+  }
 }
 
 function escapeRegExp(s: string): string {
@@ -298,6 +344,22 @@ export function _computeSourceHash(opts: PythonBundlingOptions): string {
       // srcDir so the hash does not depend on checkout location; `cp -r ${d}/*` flattens
       // every srcDir into one output dir, so the path within the output is what matters.
       hash.update(`${fileHash}  ${_relative(normalizedDir, file)}\n`);
+    }
+  }
+
+  for (const { src, dest } of opts.dataDirs ?? []) {
+    const normalizedDir = toPosix(src);
+    hash.update(`dataDir:${dest}\n`);
+    if (!fs.existsSync(normalizedDir)) {
+      hash.update(`missing:${path.basename(normalizedDir)}\n`);
+      continue;
+    }
+    for (const file of _collectFiles(normalizedDir).sort()) {
+      const fileHash = crypto
+        .createHash("sha256")
+        .update(fs.readFileSync(file))
+        .digest("hex");
+      hash.update(`${fileHash}  ${dest}/${_relative(normalizedDir, file)}\n`);
     }
   }
 

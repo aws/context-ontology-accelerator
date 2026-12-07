@@ -206,7 +206,7 @@ class DatabricksErrorsTest
     @Test
     void aDriverRuntimeExceptionIsClassifiedAndRedacted()
     {
-        // The OAuth failure path. Verified in the 3.4.2 bytecode: OAuthRefreshCredentialsProvider,
+        // The OAuth failure path. Verified in the 3.4.2 and 3.4.6 bytecode: OAuthRefreshCredentialsProvider,
         // DatabricksTokenFederationProvider, DatabricksClientConfiguratorManager and AuthMech all throw
         // DatabricksDriverException, which extends RuntimeException, so a catch on SQLException alone lets
         // it escape both classification and redaction.

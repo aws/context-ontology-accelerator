@@ -123,7 +123,7 @@ or sandbox account it is worth confirming them up front:
 | **VPC** (VPCs per Region) | `L-F678F1CE` | Room for one more VPC in the target region. Only checked when the deploy creates a VPC: not on an update of an existing deployment, and not with `SCL_VPC_ID` | Delete an unused VPC or request an increase |
 | **Internet gateways** (per Region) | `L-A4707A72` | Room for one more, for the new VPC's public subnets. Detached gateways count too. Checked when the VPC quota is | Delete an unused Internet gateway or request an increase |
 | **Elastic IPs** (EC2-VPC Elastic IPs) | `L-0263D0A3` | Room for one more, for the new VPC's NAT gateway. Shared with every other Elastic IP in the region, so it can run out before VPCs do. Checked when the VPC quota is | Release an unused Elastic IP or request an increase |
-| **Lambda** (Concurrent executions) | `L-B99A9384` | Enough unreserved headroom to reserve the deployment's Lambda concurrency (default 5 × 2 functions = 10) above Lambda's account-wide minimum of 10 | Request an increase, **or** deploy with `SCL_LAMBDA_RESERVED_CONCURRENCY=0` (see [Lambda reserved concurrency](#lambda-reserved-concurrency)) |
+| **Lambda** (Concurrent executions) | `L-B99A9384` | Enough unreserved headroom to reserve the VKG reload Lambda's concurrency (default 5) above Lambda's account-wide minimum of 10 | Request an increase, **or** deploy with `SCL_LAMBDA_RESERVED_CONCURRENCY=0` (see [Lambda reserved concurrency](#lambda-reserved-concurrency)) |
 
 Check them with:
 
@@ -213,6 +213,7 @@ or the bare in-region model ID. The models to check:
 | Claude Haiku 4.5 | Grounding rerank, enrichment, document ingestion |
 | Claude Sonnet 5 | Serve query resolution (NL-to-SPARQL, synthesis) |
 | Cohere Embed v4 | All embeddings |
+| Claude Sonnet 5.5 | Rendered PDF page reading (`pdfTextExtraction: vision_llm`); its default is a `global.` profile |
 
 Not every model offers every profile type in every region — Cohere Embed v4, for example, publishes
 only `us.` and `eu.` geographic profiles. Also
@@ -231,12 +232,23 @@ exactly as it does today; outside the US the defaults are unusable (see the warn
 
 | Config key | Sets the model for | Default |
 |------------|--------------------|---------|
-| `bedrockLlmModelId` | Serve query LLM (NL-to-SPARQL, synthesis, GraphRAG lexical retrieval) | `us.anthropic.claude-sonnet-5` |
+| `bedrockLlmModelId` | Serve query LLM (NL-to-SPARQL, synthesis, GraphRAG lexical retrieval, the Tier-1 LLM matcher) | `us.anthropic.claude-sonnet-5` |
 | `bedrockEmbedModelId` | **All** embeddings — induction, doc-KG-build, metric matching, serve retrieval | `us.cohere.embed-v4:0` |
 | `bedrockEmbedDimensions` | Vector dimension for the embedding model above | `1024` |
 | `bedrockInductionLlmModelId` | Ontology induction, description generation | `us.anthropic.claude-sonnet-5` |
 | `bedrockChatModelId` | Source enrichment, constraint inference, document-ingestion extraction | `us.anthropic.claude-haiku-4-5-20251001-v1:0` |
 | `bedrockGroundingLlmModelId` | Ontology-engine grounding reranker | *follows `bedrockChatModelId`* |
+| `bedrockRouterModelId` | Serve query router (picks the answer path for each question) | `us.anthropic.claude-haiku-5-5` in the US; *follows `bedrockChatModelId`* elsewhere |
+| `allowedOverrideModels` | Model IDs accepted in `options.modelId` | Configured query model outside `dev`, any well-formed model ID in `dev` |
+| `bedrockVisionModelId` | Rendered PDF page reading (`pdfTextExtraction: vision_llm`) | `global.anthropic.claude-sonnet-5-5` |
+
+With an omitted or empty `allowedOverrideModels`, deployments outside `dev` accept only the effective
+`bedrockLlmModelId` in `options.modelId`. The `dev` default permits any well-formed model ID. Set a
+nonempty list in any environment to accept only the listed overrides. A request without an override
+always uses the configured query model. Serve's Bedrock role grants the query model and the selected
+overrides, with separate permissions for embeddings.
+
+The router also reads two non-model keys, `docSignalMinScore` and `docSignalStandoutMargin`, described below.
 
 Grounding rerank is a cheap, high-volume call, so `bedrockGroundingLlmModelId` defaults to
 whatever `bedrockChatModelId` resolves to (a Haiku-class model) rather than the heavier
@@ -245,6 +257,47 @@ deploying outside the US so the rerank call does not reject the default `us.` pr
 It feeds the ontology-engine `GROUNDING_LLM_MODEL_ID` environment variable; the
 grounding region follows `LLM_REGION` (the deploy region). Like the other model keys it is
 geography-validated at `cdk synth`.
+
+The query router runs one short call on every question that is not answered by the governed-metric
+fast path, so it uses a fast Haiku-class model. In the US its default is the `us.` Claude Haiku 5.5
+profile. Outside the US that profile cannot be invoked, so when the key is unset the router uses
+`bedrockChatModelId`, which a non-US deployment already sets to a region-valid Haiku-class model; set
+`bedrockRouterModelId` to use a different model, such as a Haiku 5.5 profile your region publishes. It
+feeds serve's `ROUTER_MODEL_ID` and is geography-validated at `cdk synth` like the other model keys.
+
+`docSignalMinScore` (default `0.41`, range `0` to `1`) is the document-search score at or above which a
+document counts as relevant to a question. In a namespace with both database and document sources, a
+figure question answered on a single tier is sent to deep reasoning instead — so the answer includes
+what the document says — only when a relevant document also *stands out*: its score leads the next
+relevant document's by at least the standout margin below. A lone relevant document (nothing else near
+it) always stands out; a cluster of near-equal topical matches does not, and the figure is answered on
+its own tier. This applies to a whole question only: the parts of a compound question and the steps of a
+task plan are exempt, because they run within one shared budget a deep-reasoning run would outlast. A
+higher threshold sends fewer questions to deep reasoning. It feeds serve's `DOC_SIGNAL_MIN_SCORE` and is
+checked at `cdk synth`.
+
+- **One value for the whole deployment.** Every namespace uses the same threshold, so choose it for the
+  documents your namespaces hold.
+- **Specific to the embedding model.** Scores come from `bedrockEmbedModelId`. The default was
+  calibrated for Cohere Embed v4 on a mixed document-and-table namespace; after changing the embedding
+  model, recalibrate it.
+- **How to tune it.** Each routed question logs a `document_search_scored` event with `top_score`,
+  `second_score`, `hits_above_min`, `docs_above_min` and `embed_model` (no document text). Pick a value
+  between the scores of questions that need a document and those that do not, set `docSignalMinScore`,
+  and redeploy the serve stack.
+
+`docSignalStandoutMargin` (default `0.02`, range `0` to `1`) is the standout margin named above: how far
+the top relevant document's score must lead the next relevant document's before a figure question
+escalates to deep reasoning. It guards against a dense namespace (for example one narrative report per
+accident) where every figure question retrieves several near-equal documents that all clear
+`docSignalMinScore`; without the margin each such question would escalate. Like `docSignalMinScore` it is
+one value for the whole deployment and specific to the embedding model — recalibrate it from the
+`second_score` in `document_search_scored` after changing `bedrockEmbedModelId`. It feeds serve's
+`DOC_SIGNAL_STANDOUT_MARGIN` and is checked at `cdk synth`.
+
+To turn query routing off without a code change, deploy the serve stack with `-c router_enabled=false`:
+serve then answers every request through the tier cascade, as before routing. Routing is on when the key is
+not passed.
 
 GraphRAG lexical retrieval calls the model through llama-index's `BedrockConverse`, which accepts only
 the models in its own table (in the 0.15.x releases serve installs: the Claude 4.5, 4.6, 4.7, 4.8, 5 and
@@ -257,6 +310,17 @@ IDs** (e.g. `cohere.embed-v4:0`) are accepted — bare IDs matter because some m
 profiles for only a subset of regions. The same resolved values also drive the Bedrock IAM grants and
 the CloudWatch dashboards' `ModelId` dimensions, so permissions and cost widgets follow your
 configuration automatically.
+
+`bedrockVisionModelId` defaults to Claude Sonnet 5.5 through its `global.` profile, which Bedrock
+publishes in every commercial region, and does not follow `bedrockLlmModelId`. A `global.` profile
+may process a page image in any commercial region. If page images must stay in one geography, set
+a geographic profile instead, for example `jp.anthropic.claude-sonnet-4-6` in `ap-northeast-1`. The
+model must accept image input. A page that needs a long answer is read again at up to 128,000 output
+tokens, and Bedrock rejects a larger value than the model allows, so for a model with a lower limit
+also set the CDK context `vision_max_tokens` to that limit (`--context vision_max_tokens=64000` for
+Claude Sonnet 4.6, or the same key in the `context` block of `infra/cdk.json`). A model that accepts a shorter long edge than 2,576 px (Claude Sonnet
+4.6 accepts 1,568 px) reads pages after Bedrock downscales them, so small figures in drawings can
+become illegible.
 
 Example `/{prefix}/config` for an `ap-northeast-1` deployment (a bare in-region ID for the embedding
 model because Cohere Embed v4 publishes no `jp.` profile):
@@ -374,12 +438,54 @@ This checks Maven, which the connector build below needs, and runs `scripts/depl
 `make deploy-dev` then deploys the [Databricks SQL Warehouse connector](#the-databricks-sql-warehouse-connector). On a first deploy it starts as soon as the stacks it reads from exist, alongside the remaining platform stacks.
 
 !!! note "Existing namespaces move to a new VKG image after the deploy"
-    When a deploy changes the VKG container image (for example after `git pull` to a new release), the VKG stack starts a rollout of every existing namespace's VKG service to the new image as its last step. The rollout runs in the background: the deploy does not wait for it, and a namespace whose VKG cannot start (for example because of bad ontology artifacts) does not fail the deploy. Each service is replaced with zero downtime and rolls back on its own if the new task never becomes healthy. A service whose running tasks already have the image the deploy points at is not restarted. This is checked by image digest, so an image tag that is reused for a new build (for example `-latest`) still rolls out; if the digest cannot be read, the service is restarted to be safe. The weekly VKG sweep works the same way.
+    When a deploy changes the VKG container image (for example after `git pull` to a new release), the VKG stack starts a rollout of every existing namespace's VKG service to the new image as its last step. The rollout runs in the background: the deploy does not wait for it, and a namespace whose VKG cannot start (for example because of bad ontology artifacts) does not fail the deploy. Each service is replaced with zero downtime and rolls back on its own if the new task never becomes healthy. A service whose running tasks already have the image the deploy points at, were started after the namespace's files in `ontologies/<namespace>/latest/` were last written, and run as the namespace's own task role (see [VKG per-namespace task roles](#vkg-per-namespace-task-roles)) is not restarted. The image is checked by digest, so an image tag that is reused for a new build (for example `-latest`) still rolls out; if the digest cannot be read, the service is restarted to be safe. The weekly VKG sweep works the same way.
 
 !!! note "ECR Public authentication is automatic"
     `make deploy-dev` authenticates to ECR Public (`us-east-1`) as part of its preflight checks. No manual `docker login` step is needed.
     The `us-east-1` region here is intentional and unrelated to your deploy region (see "Region Selection" above) — Amazon ECR Public is a single-region service; its registry and control-plane API exist only in `us-east-1` regardless of which region you deploy Context Ontology Accelerator into.
 
+
+### Deploying a reviewed assembly
+
+`infra/scripts/deploy-env.sh` deploys an assembly someone has already reviewed, and nothing else. You synthesize
+once, review the change set, and deploy exactly that assembly, named by its normalized digest:
+
+```bash
+export COA_DEPLOY_PROFILE=my-profile COA_DEPLOY_REGION=us-west-2 COA_DEPLOY_ACCOUNT=111122223333
+export COA_DEPLOY_CONTEXT=infra/contexts/local/coa-dev.json   # the CDK context keys for this environment
+infra/scripts/deploy-env.sh synth /tmp/cdkout-review
+infra/scripts/deploy-env.sh digest /tmp/cdkout-review      # prints the normalized digest you review against
+infra/scripts/deploy-env.sh deploy /tmp/cdkout-review <normalized digest> --concurrency 2
+```
+
+`synth` takes the environment's CDK context keys from a JSON file, never from the command line. The file is
+`COA_DEPLOY_CONTEXT`, by default `infra/contexts/local/<COA_DEPLOY_ENV>.json` (`COA_DEPLOY_ENV` defaults to
+`coa-dev`). `infra/contexts/local/` is git-ignored, so copy `infra/contexts/example.json`, which shows the switches with
+every feature that is not yet supported off, and set your own values. Each key becomes `-c key=value`; a value must be a string, number or boolean, and `synth` stops if
+the file is missing. When the file sets no `vpc_id` and the platform's network stack is already
+deployed, `synth` first checks that the file's `vpc_cidr` (default `10.0.0.0/16`) is that VPC's, because a different
+one would replace the VPC. Unlike `deploy.sh`, it does not adopt the deployed CIDR when the file sets none: it refuses.
+
+Before any AWS call, `deploy` checks that the assembly still has the reviewed digest and that no public SSM parameter
+replaces a resource, then runs `cdk deploy --app <assembly> --all`. It passes on only the arguments that change how
+the assembly is deployed, not what is deployed or with what:
+
+| Argument | Meaning |
+|---|---|
+| `--exclusively`, `-e` | deploy only the selected stacks, without their dependencies |
+| `--concurrency <n>` | deploy up to `n` independent stacks at once (a positive whole number) |
+| `--progress bar` or `--progress events` | how cdk reports progress |
+| `--verbose`, `-v`, `--debug`, `--ci`, `--no-color` | how much cdk prints, and how |
+
+It refuses any other argument: a second `--app`, `--build`, `-p`/`--plugin`, `--parameters`, `-c`/`--context`,
+`--role-arn`, `--hotswap`, `--force` or a stack name. Each would deploy something other than what was reviewed, or
+deploy it with other credentials.
+
+cdk also reads each of its options from an environment variable whose name starts with `CDK` (`CDK_ROLE_ARN`,
+`CDK_BUILD`, `CDK_TAGS`, `CDKPARAMETERS`, ...), so `deploy` refuses every such variable except `CDK_DEFAULT_ACCOUNT`, `CDK_DEFAULT_REGION`,
+`CDK_DOCKER` and `CDK_DISABLE_VERSION_CHECK`. It also refuses to run while a user `~/.cdk.json` exists, because cdk
+merges that file's plugins, tags and toolkit stack name into the deploy. Unset the variable or move the file, then
+run `deploy` again; the reviewed assembly is unchanged.
 
 ### Stacks Deployed
 
@@ -462,6 +568,30 @@ With a trail in place the rest of the chain needs nothing from you: a write unde
 
 ### Configuration Options
 
+#### Deployment shapes
+
+These switches are CDK context keys. Set them with `cdk deploy -c key=value`
+from `infra/`, or in the `context` object of `infra/cdk.json`; the deploy scripts
+do not provide `SCL_*` environment-variable equivalents for them.
+
+| Context key | Default | Effect |
+|---|---|---|
+| `playground` | `true` | Includes Serve, Data Layer, VKG and MCP. Set `-c playground=false` to omit these stacks and keep the metric Lambda as the query consumer. Switching an existing deployment moves the `/{prefix}/{env}/serve/runtime-role-arn` parameter between two stacks, and a deploy of both at once fails on the copy the other still holds. To turn it off, first destroy `<prefix>-<env>-serve`, or deploy only that stack with `-c playground=false -c serve=true` (it drops its copy), then deploy the rest. To turn it back on, first deploy only `<prefix>-<env>-metric-service` with `playground=true` (it drops its copy), then deploy the rest. |
+| `serve` | Off when `playground=false` | With `-c playground=false -c serve=true`, includes Serve, Data Layer and VKG, with MCP omitted. The metric Lambda remains the query consumer. It has no effect when playground is on. |
+| `deny_bedrock` | `false` | With `-c deny_bedrock=true`, omits the guardrail stack and adds explicit Bedrock and AgentCore Deny policies to the app's roles, with the exceptions described below. |
+| `evaluate_panel` | `false` | With `-c evaluate_panel=true`, writes `evaluatePanel: true` to the web app's runtime configuration, for the namespace Evaluate page. The page reads the EvaluateMetrics and catalog routes; the switch deploys nothing itself. |
+
+With `deny_bedrock=true`, the Deny policies leave `bedrock:InvokeModel` open for
+`us.cohere.embed-v4:0` and `amazon.titan-embed-text-v2:0`; each role still needs an
+Allow permission to invoke them. Other Bedrock and AgentCore calls are denied, so model-based
+features outside the Serve exceptions cannot run. When the Serve runtime, its
+model role and its session memory exist, the model role retains query-model
+invocation and memory actions on that memory; the runtime execution role retains
+workload-token actions. The configured embedding model must be one of the allowed
+models or CDK rejects the deployment. These Deny exceptions retain existing
+Allow permissions; they do not grant access or restore the
+guardrail stack.
+
 Override defaults via environment variables:
 
 ```bash
@@ -479,16 +609,44 @@ SCL_CDK_CONCURRENCY=1 make deploy-dev
 # SCL_VPC_ID.
 SCL_VPC_CIDR=10.40.0.0/16 make deploy-dev
 
+# Let the metric API read S3-backed Glue tables in buckets outside
+# {prefix}-{env}-* (comma-separated bucket names, none by default). It reads
+# this deployment's own buckets without this. Pass it on every deploy: a deploy
+# without it removes the extra read grant. For a direct CDK deployment, pass
+# --context metric_api_data_buckets=my-glue-data-bucket.
+# Upgrading: earlier releases let the metric API read any {prefix}-* bucket. If
+# EvaluateMetrics reads Glue tables in a bucket outside {prefix}-{env}-*, list it
+# here, or those reads fail with AccessDenied after the upgrade.
+SCL_METRIC_API_DATA_BUCKETS=my-glue-data-bucket make deploy-dev
+
+# Let the metric API read Glue databases outside {prefix}_{env}_* (a '-' in the
+# prefix or env reads as '_'; comma-separated database names, none by default).
+# It reads this deployment's own databases, and its federated catalogs, without
+# this. Pass it on every deploy. For a direct CDK deployment, pass
+# --context metric_api_glue_databases=sales_db.
+# Upgrading: earlier releases let the metric API read every Glue database and
+# table in the account. If EvaluateMetrics reads a table in a database outside
+# {prefix}_{env}_*, list that database here, or those reads fail with
+# AccessDenied after the upgrade.
+SCL_METRIC_API_GLUE_DATABASES=sales_db make deploy-dev
+
+# Neptune clusters outside this deployment that graph sources live on
+# (comma-separated cluster resource ids, cluster-..., none by default; `aws
+# neptune describe-db-clusters` shows each one's DbClusterResourceId). Serve
+# reads a graph source's data, and the sources verify probes it, only on this
+# deployment's own clusters (the platform cluster and the demo graph's) and
+# these. Pass it on every deploy; scripts/deploy-serve.sh forwards it too.
+# Upgrading: earlier releases let serve read every Neptune cluster in the
+# account and region. A graph source on another cluster fails its verify and
+# its queries with AccessDenied until that cluster is listed here.
+SCL_GRAPH_SOURCE_NEPTUNE_CLUSTERS=cluster-ABCDEFGHIJKLMNOPQRSTUVWXYZ make deploy-dev
+
 # Container images built in parallel (default: 1). Each parallel build needs its
 # own memory; raise it only if the container engine has memory to spare (on
 # macOS that is the Docker Desktop or Finch VM limit, not the Mac's own memory)
 # With Finch on macOS, parallel builds can race on docker login in the keychain
 # credential helper (error -25299); if they do, set this back to 1
 SCL_ASSET_BUILD_CONCURRENCY=2 make deploy-dev
-
-# Turn on graph (RDF_SPARQL) sources (off by default). Pass it on every deploy —
-# a deploy without it turns graph sources off again. See "Graph sources" below.
-SCL_GRAPH_SOURCES=on make deploy-dev
 
 # SMUS admin principal(s) — override the account's `Admin` role fallback.
 # Comma-separated IAM role/user ARN(s) that human admins federate into to
@@ -541,7 +699,10 @@ SCL_OOPS_ENDPOINT=https://oops.example.internal/rest make deploy-dev
     Changing (or adding) it on an existing deployment makes CloudFormation **replace the VPC** and everything in it — Neptune, the OpenSearch endpoints, Lambdas and the AgentCore runtime — which is a full rebuild with data loss. Leave it unset to keep the default `10.0.0.0/16`. The integration-test and demo database stacks (`tests/cdk`) admit `10.0.0.0/16` by default; deploy them with `peer_cidrs=<your CIDR>` to match.
 
 !!! warning "Multi-region deployments"
-    S3 buckets and IAM roles are globally scoped, not region-isolated. Deploying the same `SCL_PREFIX` + `env` to a second region **will collide** with an existing deployment. Use a distinct `SCL_PREFIX` per region (e.g., `coa-w2` for `us-west-2`) — do not rely on region alone to disambiguate.
+    S3 buckets and IAM roles are globally scoped, not region-isolated. Deploying the same `SCL_PREFIX` + `env` to a second region **will collide** with an existing deployment. Use a distinct `SCL_PREFIX` per region (e.g., `coaw2` for `us-west-2`) — do not rely on region alone to disambiguate.
+
+!!! warning "Prefer no hyphen in `env` or the prefix"
+    Grants match a deployment's resources by name (`{prefix}-{env}-*`). With a `-` in the `env` name another environment's grants in the same account can match this one's resources: `dev`'s grants also match an environment named `dev-x`. Synth accepts such a name and warns (`coa:envNameHyphen`), so an existing deployment keeps working. Choose an `env` name without `-` for a new deployment. A prefix may contain `-` too, and synth warns (`coa:resourcePrefixHyphen`): prefix `coa` with env `dev` also matches prefix `coa-dev` with env `x`. Prefer a prefix without hyphens.
 
 #### Deploying into an existing VPC
 
@@ -552,7 +713,8 @@ With `SCL_VPC_ID`, COA looks up your VPC and creates no VPC endpoints, NAT gatew
     - a security group that allows HTTPS (TCP 443) from the CIDRs of the private subnets COA uses. If those subnets are on a secondary VPC CIDR, allowing only the primary CIDR is not enough. COA's own security groups don't exist until the first deploy, so they can't be referenced beforehand.
 - **Other AWS services.** ECS tasks, Lambda functions and the AgentCore Runtimes call S3, DynamoDB, Bedrock, Bedrock AgentCore, ECR, CloudWatch Logs, STS, SSM, Secrets Manager, SQS, Step Functions, EventBridge, Glue, Athena, Lambda, ECS, DataZone, Neptune Analytics and the OpenSearch Serverless control plane (`aoss`). Provide a NAT route from the private subnets, or a VPC endpoint for each of them.
 - **Availability Zones.** In a VPC COA creates, it pins subnets to Availability Zones that AgentCore Runtime supports. An imported VPC is not checked: put its private subnets in supported zones, or the AgentCore Runtime deploy fails with "subnets in unsupported availability zones".
-- **Database connectivity.** COA provisions no peering, Transit Gateway or PrivateLink in an imported VPC; see [Cross-network connectivity](cross-network-connectivity.md).
+- **Subnets (optional).** By default COA spreads its workloads over every private subnet of the VPC. To place every Lambda function, ECS service, the Neptune subnet group and the AgentCore Runtimes in chosen subnets instead (for example, larger subnets from a secondary CIDR block when the primary ones are too small), set the CDK context key `vpc_subnet_ids` to a comma-separated list of private subnet IDs of the VPC. Synth fails if an ID is not a private subnet of the VPC. The Availability Zones note above applies to these subnets too.
+- **Database connectivity.** COA provisions no peering, Transit Gateway or PrivateLink in an imported VPC; see [Cross-network connectivity](cross-network-connectivity.md). The query runtime reaches databases in the VPC's primary CIDR block. For databases in a secondary block, or in a network you route yourself, list their ranges in the CDK context key `jdbc_peer_cidrs`. Without `jdbc_peer_vpc_id` this creates no peering; it only opens the runtime's database ports to those ranges.
 
 Pass the same two variables to `make destroy-dev`.
 
@@ -580,6 +742,24 @@ query alive after its request expires.
 Serve runtime receives the resulting value as `TIER1_METRIC_TIMEOUT_S`; this
 runtime variable is normally managed by the stack rather than set manually.
 
+#### Tier-1 LLM matcher
+
+Tier 1 reads a question with a deterministic spaCy matcher. The check that confirms the
+Tier 1 LLM matcher's reading isn't part of this release, so the matcher declines every
+question before calling a model (`serve_tier1_llm_matcher=true` changes nothing yet).
+
+The LLM matcher is **off by default**: Tier 1 is deterministic only and makes no
+model call. Turn it on per deployment:
+
+```bash
+SCL_TIER1_LLM_MATCHER=true make deploy-dev
+```
+
+`scripts/deploy.sh` maps the variable to the CDK context parameter
+`serve_tier1_llm_matcher` (`true` or `false`; any other value fails the synth).
+For a direct CDK deployment, pass `--context serve_tier1_llm_matcher=true`. Pass
+it on every deploy: a deploy without it turns the matcher off again.
+
 #### Database scan enrichment timeout
 
 A database source scan runs an enrichment step (an ECS Fargate task that calls Bedrock once per discovered table). It is bounded by a deadline; when the deadline is hit the scan fails cleanly to `SCAN_FAILED` so the source can be deleted or re-scanned, rather than being stranded mid-scan. The default deadline is **120 minutes**, sized to comfortably cover a large source (roughly 2,000 tables at ~30–35 s per table with ten tables enriched in parallel).
@@ -592,6 +772,19 @@ SCL_DB_SCAN_ENRICHMENT_TIMEOUT_MINUTES=180 make deploy-dev
 ```
 
 The value is minutes and must be a positive number; CDK fails synth otherwise. On a direct `cdk deploy` (rather than the `make`/`deploy.sh` path) pass it as CDK context instead — `--context dbScanEnrichmentTimeoutMinutes=180`, or set it in the `context` block of `infra/cdk.json`. The Step Functions state-machine ceiling is derived automatically as this value plus two minutes, so the per-task deadline always trips first and routes the source to `SCAN_FAILED`.
+
+#### Document preprocessing
+
+**Behaviour change for existing document sources.** Document preprocessing now runs as an ECS Fargate task (4 vCPU / 8 GB) for **every** `DOCUMENTS` source, including sources on the default `pdfTextExtraction: embedded_text`, where it used to run in a Lambda function. Every ingestion and rescan therefore waits for a Fargate task to start before preprocessing begins, pays Fargate vCPU and memory charges for the task's run time, and counts against the account's Fargate vCPU quota (see [A.3](#a3-quotas-to-check-before-deploying)). A source that never uses `vision_llm` pays this too. In exchange, preprocessing is no longer bound by Lambda's 15-minute limit: it may run for up to 8 hours, inside the ingestion's 24-hour limit.
+
+**Cross-account document sources need a trust policy update.** The preprocessing task assumes a cross-account source's `roleArn` with its own role, not the Lambda role those roles trusted before. After the upgrade deploys, add the ARN published at `/{prefix}/sources/doc-preprocessing-role-arn` to each such role's trust policy, or the source's next ingestion fails on `sts:AssumeRole`. See [S3 Bucket Source (Cross-Account)](sources.md#s3-bucket-source-cross-account).
+
+**Document ingestions share a deployment-wide cap.** At most `doc_ingestion_max_concurrency` (CDK context, default **2**) document ingestions run at once, across every namespace and every document source. An ingestion over the cap is not rejected: the source stays `REGISTERED`, and the trigger logs `ingestion_capacity_full` and tries again every 60 seconds until a running ingestion finishes. While it waits, the source cannot be deleted or rescanned (both return `409`, as they do during any ingestion), and there is no execution to stop yet. Waiting ingestions are not started in the order they arrived, and two long `vision_llm` ingestions can hold both slots for hours. Raise the cap with `--context doc_ingestion_max_concurrency=4` on a direct `cdk deploy`, or in the `context` block of `infra/cdk.json`. Each extra ingestion can add a 4 vCPU preprocessing task and a 4 vCPU KG build task, so check the Fargate vCPU quota first, and under `vision_llm` the Bedrock tokens-per-minute quota too.
+
+
+A document source with `pdfTextExtraction: vision_llm` sends every PDF page to the vision model (`bedrockVisionModelId`). Each preprocessing task keeps up to `vision_concurrency` page reads in flight (CDK context, default **25**). Page reads spend most of their time waiting on the model, so this value sets the throughput, and the model's **tokens-per-minute quota** is what limits it. Bedrock reserves a request's input tokens plus its output-token cap against that quota when the request starts, and when it ends charges its input tokens plus its output tokens times the model's output burndown rate. One ingestion at 60 page reads can exceed the default quota of a Claude Sonnet profile by itself, and `doc_ingestion_max_concurrency` (default **2**) lets two ingestions read pages at once. **Raise `vision_concurrency` only together with the Bedrock tokens-per-minute quota** of the inference profile you invoke (Service Quotas). The client retries a throttled request with backoff; a page still throttled after that is reported as a preprocessing issue, so lower `vision_concurrency` or raise the quota if pages fail with `ThrottlingException`. Set it with `--context vision_concurrency=40` on a direct `cdk deploy`, or in the `context` block of `infra/cdk.json`.
+
+The `{prefix}-{env}-sources-structured-scan` CloudWatch dashboard (for example `coa-dev-sources-structured-scan`) has a vision model section. It charts the model's invocations, throttles, client and server errors and input and output tokens from `AWS/Bedrock`, which are account-wide for that model ID, and the `VisionInputTokens`, `VisionOutputTokens` and `VisionInvocations` metrics the preprocessing task publishes to `COA/Sources` per `NamespaceId` and `SourceId`. It estimates cost only for a model whose list price the stack records, which today is the default `global.anthropic.claude-sonnet-5-5`; any other `bedrockVisionModelId` gets the same charts and no cost estimate.
 
 #### Neptune instance class
 
@@ -616,6 +809,19 @@ cdk deploy --context resolve_timeout_s=240
 ```
 
 The value is seconds and is clamped to 10–300, so passing a larger number does not widen the budget. It is one setting on one runtime: REST, MCP and streaming callers all get the same figure, and it does not lift the transport-level 29-second REST ceiling described below. Raise it when questions on wide namespaces are cut off mid-answer rather than answered wrongly — and note that on the default `nl_to_sql_first` strategy the stages share this budget in order, so time an earlier stage spends is taken off the ones after it.
+
+#### Metric integration timeout
+
+`POST /evaluate-metrics` and `POST /evaluate-metrics/compile` under a namespace default to **29 seconds**. An edge-optimized API supports up to 29 seconds. For a Regional REST API, check the applied **Maximum integration timeout in milliseconds** quota for API Gateway in the deployment account and Region. AWS may require a lower regional throttle quota to approve an increase. [API Gateway integration timeout limits](https://aws.amazon.com/about-aws/whats-new/2024/06/amazon-api-gateway-integration-timeout-limit-29-seconds/)
+
+Read the applied quota in the deployment Region, then configure a Regional API within that allowance. This example requires an applied quota of at least 60,000 ms.
+
+```bash
+aws service-quotas get-service-quota --service-code apigateway --quota-code L-E5AE38E3 --query Quota.Value
+SCL_API_ENDPOINT_TYPE=REGIONAL SCL_QUERY_INTEGRATION_TIMEOUT_S=60 make deploy-dev
+```
+
+The equivalent CDK context keys are `api_endpoint_type` and `query_integration_timeout_s`. COA accepts whole seconds from 29 through 120. Plan an endpoint-type migration separately for an existing edge-optimized deployment. The setting applies to those metric integrations, their handler budget, and the governed metric call from Serve. Synchronous `/query` keeps its 29-second integration timeout. A shorter caller, source, or runtime deadline still applies. MCP `query` and the streaming Playground reach Serve directly, but when Serve evaluates a governed metric it calls the authenticated REST route. The MCP `evaluate_metrics` tool invokes the metric Lambda directly and can use its independent 110-second budget on either endpoint type.
 
 #### Deep-reasoning gather budget
 
@@ -741,7 +947,7 @@ Three further ceilings sit above this knob and it cannot raise any of them: `res
 
 #### Lambda reserved concurrency
 
-Two Lambdas — the VKG reloader and the document preprocessor — reserve concurrent executions (default **5** each) to bound their blast radius. On an account whose **Lambda concurrent-executions quota** (`L-B99A9384`) is at the reduced default of **10** — which AWS applies to some new accounts — reserving *any* concurrency is rejected, because it would drop unreserved capacity below Lambda's account-wide minimum of 10. The deploy runs for ~30 minutes and then fails and rolls back on `<prefix>-<env>-vkg` (and `<prefix>-<env>-sources` after it) with:
+The VKG reloader Lambda reserves concurrent executions (default **5**) to bound its blast radius. Document preprocessing runs on ECS Fargate and does not consume Lambda reserved concurrency. On an account whose **Lambda concurrent-executions quota** (`L-B99A9384`) is at the reduced default of **10** — which AWS applies to some new accounts — reserving any concurrency can be rejected because it would drop unreserved capacity below Lambda's account-wide minimum of 10. The deploy then fails and rolls back on `<prefix>-<env>-vkg` with:
 
 ```
 Specified ReservedConcurrentExecutions for function decreases account's
@@ -751,7 +957,7 @@ UnreservedConcurrentExecution below its minimum value of [10].
 The preflight check (`scripts/preflight-deploy.sh`) catches this before CDK runs. Raising the quota via `request-service-quota-increase` on `L-B99A9384` opens an AWS Support case rather than being granted immediately, so the fast unblock is to deploy without the reservations:
 
 ```bash
-# Deploy without reserving Lambda concurrency (default is 5 per function)
+# Deploy without reserving Lambda concurrency (default is 5)
 SCL_LAMBDA_RESERVED_CONCURRENCY=0 make deploy-dev
 ```
 
@@ -759,7 +965,7 @@ The value must be a non-negative integer; CDK fails synth otherwise. `0` (or uns
 
 #### Guardrail safeguard tier
 
-Both Bedrock guardrails (`<prefix>-<env>-guardrail` for user queries and `<prefix>-<env>-retrieval-guardrail` for ingested documents and retrieved chunks) run on the **Classic** tier by default. Classic content filters support English, French and Spanish only, so prompt injection written in another language, Japanese for example, is not detected. The same limit applies to the denied topics. The "System internals disclosure" topic, which blocks requests for the assistant's system prompt, screens requests only, and on Classic neither it nor the prompt-attack filter supports Japanese, so a request for the prompt written in Japanese is not reliably blocked. If your users or documents are in another language, switch both guardrails to the **Standard** tier, which has [broader language support](https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails-tiers.html). For a deployment whose namespaces are in Japanese, we recommend Standard.
+Both Bedrock guardrails (`<prefix>-<env>-guardrail` for user queries and `<prefix>-<env>-retrieval-guardrail` for ingested documents and retrieved chunks) run on the **Classic** tier by default. Classic content filters support English, French and Spanish only, so prompt injection written in another language, Japanese for example, is not detected. The same limit applies to the denied topics. The "System internals disclosure" topic, which blocks requests for the assistant's system prompt, screens requests only, and on Classic neither it nor the prompt-attack filter supports Japanese, so a request for the prompt written in Japanese is not reliably blocked. If your users or documents are in another language, switch both guardrails to the **Standard** tier, which has [broader language support](https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails-tiers.html). For a deployment whose namespaces are in Japanese, we recommend Standard. The retrieval guardrail also screens what the Ontology designer's assistant reads, a steward's message included (see [Asking the assistant](ontologies.md#asking-the-assistant)), so on Classic a prompt attack written to the assistant in Japanese is not detected either.
 
 The Standard tier requires cross-Region inference through a system-defined guardrail profile, so the text a guardrail screens can be processed in any destination Region of that profile, not only the deployment Region. Pick the profile for your geography (for example `us.guardrail.v1:0`, `eu.guardrail.v1:0`, `apac.guardrail.v1:0`) and check its [destination Regions](https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails-cross-region-support.html) against your data-residency requirements before you enable it. From `ap-northeast-1`, for example, `apac.guardrail.v1:0` can route to `ap-northeast-2`, `ap-northeast-3`, `ap-south-1`, `ap-southeast-1` and `ap-southeast-2`.
 
@@ -778,7 +984,7 @@ Changing the tier updates the existing guardrails in place, and their IDs stay t
 
 #### PII masking in questions
 
-The user-query guardrail (`coa-dev-guardrail`) anonymizes names, email addresses, phone numbers, US Social Security numbers and card numbers on both the question and the answer, so personal data is masked in what the model reads and returns. The retrieval guardrail does not, because named entities are what ingested documents are about.
+The user-query guardrail (`coa-dev-guardrail`) anonymizes names, email addresses, phone numbers, US Social Security numbers and card numbers on both the question and the answer, so personal data is masked in what the model reads and returns. The retrieval guardrail does not, because named entities are what ingested documents are about. The Ontology designer's assistant is screened with the retrieval guardrail, so it masks nothing either: a name in a steward's message, in the draft or in the documents reaches the assistant as it is written.
 
 The trade-off is answer quality: the guardrail cannot tell a person's name from a title, a customer or a product, and in a text-to-SQL question those values are the filter. The NL-to-SQL strategy refuses to run SQL that filters on a masked placeholder (see [Tier 2](serve.md#tier-2--structured-query-nl-to-sql)), so it does not return a confident wrong number for such a question, but the question is not answered from the tables. The VKG (Ontop) strategy and Deep Reasoning do not yet apply this check.
 
@@ -827,45 +1033,27 @@ it is a stack update, not an image rebuild.
 
 #### Graph sources
 
-Graph sources (`RDF_SPARQL`, an Amazon Neptune cluster registered as a source; see the [Sources Guide](sources.md#registering-an-rdfsparql-graph-source)) are **off by default**. One switch turns on the whole feature:
+Every deployment supports graph sources (`RDF_SPARQL`, an Amazon Neptune cluster registered as a source; see the [Sources Guide](sources.md#registering-an-rdfsparql-graph-source)). For them, COA deploys:
 
-```bash
-SCL_GRAPH_SOURCES=on make deploy-dev
-```
+- the graph-verify pipeline (a queue, its dead-letter queue, a Lambda and their alarms);
+- the claim-release alarm, which fires when deleting a graph source fails to release its cluster claim;
+- the SPARQL egress rules;
+- the Neptune read grants for source clusters;
+- the native NL→SPARQL Tier-2 strategy;
+- the "Graph database (SPARQL)" option in Connect Source.
 
-- **`graph_sources`**: `on`/`true`/`1`/`yes` turns it on. Any other value, or leaving it unset, leaves it off.
-- **What it turns on:**
-  - the graph-verify pipeline (a queue, its dead-letter queue, a Lambda and their alarms);
-  - the SPARQL egress rules;
-  - the Neptune read grants for source clusters;
-  - the native NL→SPARQL Tier-2 strategy;
-  - the "Graph database (SPARQL)" option in Connect Source.
-- **While it is off:**
-  - The Sources API refuses to register or re-verify a graph source with a 400 that names the switch.
-  - An ontology import that binds a class to a graph source (`coa_import:dataSourceName`) is refused with a 422.
-  - An R2RML import first reads Neptune to check that no class it maps is bound to a graph source. If that read fails, the import fails (a 502 on a direct upload, a failed job for `ingest-from-s3`; logged as `ontology_backend_lookup_failed`) instead of risking a class with two backends; retry it.
-  - The console does not offer graph sources.
-  - The REST `/query` API rejects `strategy=nl_to_sparql` with a 400, as it did before graph sources existed; streaming and MCP requests run the default chain.
-  - None of the graph resources above are deployed.
-  - One security group with no ingress and only a disallow-all egress placeholder, and two stack exports, stay deployed so the switch can be turned on and off again in a single deploy. They allow no traffic and cost nothing.
-- **Pass it on every deploy.** A later deploy without it turns graph sources off again.
-- **Turning it off after it was on:**
-  - Existing graph sources stay listed and readable, and can be deleted, including one still waiting for its verify.
-  - Delete such a waiting graph source before you delete its namespace: namespace deletion refuses a namespace while one of its sources is waiting for a verify.
-  - The claim-release alarm is not deployed while the switch is off. If deleting a graph source then fails to release its cluster claim, the failure is only logged (`graph_cluster_claim_release_failed` in the Sources API and delete-worker logs), and the cluster stays claimed by that namespace.
-  - Questions are no longer answered from them.
-  - Classes bound to them stay out of every SQL answer.
-  - An R2RML import that maps a class still bound to a graph source is refused with a 422 (`r2rml_conflicts_graph_source`). Delete the graph-bound ontology first to hand the class to SQL.
-  - Turning the switch on again restores them. A graph source that was still waiting for its verify when the switch went off stays `REGISTERED`; once the switch is on again and the source has been unchanged for more than 15 minutes, it can be re-verified from the console, the API or a scheduled re-verify.
-- **Export `SCL_GRAPH_SOURCES`.** `scripts/deploy.sh` maps it to the CDK context parameter `graph_sources`. On a direct `cdk deploy`, pass `--context graph_sources=on` instead.
+A deployment that turned graph sources off gets every graph resource above at its next deploy; see the upgrade note under [Governed metrics API and metric interchange](#governed-metrics-api-and-metric-interchange).
+
+- **External Neptune graph sources.** `graph_source_neptune_clusters` grants the metric API and serve role `ReadDataViaQuery`, and the sources verify role `GetEngineStatus`, on a comma-separated list of cluster resource IDs (`cluster-...`) in the deployment's account and region. It grants no writes. Each entry may instead be `export:<CloudFormation-export-name>` when another stack exports its cluster resource ID. Cluster names, ARNs, wildcards and malformed export references are refused.
+- **The metric API graph route.** Each approved, verified source supplies its own Neptune endpoint. `graph_source_neptune_clusters` supplies the same cluster resource IDs to the API's runtime allowlist and its `ReadDataViaQuery` grant, so sources on several listed clusters can evaluate concurrently. The API resolves each source's namespace claim to a cluster and checks its host against Neptune's endpoints before constructing an executor. Its additional `rds:DescribeDBClusters` and `rds:DescribeDBClusterEndpoints` grants are read-only and scoped to cluster and cluster-endpoint ARNs in this account and region. Resolution is cached for at most one minute; namespace claims and the current allowlist are checked on every request. An unlisted cluster, spoofed host or lookup failure returns `graph_source_unusable` with zero query executions. Graph sources cannot read the platform catalog cluster.
+- **Existing graph endpoint settings.** `metric_api_graph_neptune_endpoint` remains an optional Neptune writer host (without scheme, port or path), or `export:<CloudFormation-export-name>`. It requires a non-empty `graph_source_neptune_clusters` grant list; synth refuses an endpoint without one. It preserves the `COA_GRAPH_NEPTUNE_ENDPOINT` environment setting and existing export imports. Newly deployed APIs select each registered source's endpoint instead; older APIs without the runtime cluster allowlist retain single-endpoint confinement. New deployments do not need this setting. Neither context key has an `SCL_*` pass-through: use CDK context or the context file for `infra/scripts/deploy-env.sh`.
+- **The affinity demo.** Its optional Neptune stack is a separate CDK app in `examples/affinity-graph`; the product app and `infra/contexts/example.json` do not provision it. The example preserves the existing stack name, resource logical IDs, both exports, deletion protection and retention policies. When moving an existing deployment, use the `export:` forms to preserve its existing CloudFormation imports. See the example's README for the context values and read-only synth/diff commands.
 
 Running AgentCore sessions keep the previous runtime version until they go idle (about 15 minutes), so test from a new session after deploying. Through MCP, a new session means a new MCP session: reconnect the MCP client.
 
-The API model always lists the `RDF_SPARQL` sub-type and the `nl_to_sparql` strategy. The switch decides whether a deployment accepts them.
-
 #### IPv4 preference in the service images
 
-The Python images that run in the VPC (Serve, MCP, ontology engine, database scan enrichment and document KG build) prefer IPv4 when an endpoint resolves to both IPv4 and IPv6 addresses. It is **on by default** because it changes nothing where IPv4 works, and it fixes dual-stack subnets without IPv6 egress to AWS, where each IPv6 connect stalls for minutes and signed OpenSearch Serverless requests expire with `403 Forbidden`. Turn it off only if your subnets route IPv6 to AWS and you want IPv6 tried first.
+The Python images that run in the VPC (Serve, MCP, ontology engine, database scan enrichment, document preprocessing and document KG build) prefer IPv4 when an endpoint resolves to both IPv4 and IPv6 addresses. It is **on by default** because it changes nothing where IPv4 works, and it fixes dual-stack subnets without IPv6 egress to AWS, where each IPv6 connect stalls for minutes and signed OpenSearch Serverless requests expire with `403 Forbidden`. Turn it off only if your subnets route IPv6 to AWS and you want IPv6 tried first.
 
 ```bash
 # Keep glibc's IPv6-first address order (default: prefer IPv4)
@@ -874,7 +1062,131 @@ SCL_PREFER_IPV4=false make deploy-dev
 
 The value must be `true` or `false`; CDK fails synth otherwise. `scripts/deploy.sh` maps it to the CDK context parameter `prefer_ipv4`, so on a direct `cdk deploy` pass `--context prefer_ipv4=false` instead. It is a Docker build argument, so changing it rebuilds the images that CDK builds.
 
-Images passed in pre-built through the `*_image_uri` context keys (`context_manager_image_uri`, `ontology_engine_image_uri`, `sources_db_enrichment_image_uri`, `sources_kg_build_image_uri`), as CI and `scripts/deploy-serve.sh` do, were built without this argument and keep the Dockerfile default, so they prefer IPv4. `prefer_ipv4=false` cannot change them: synth still checks the value and prints a warning naming each such image. To opt out there, build the image with `--build-arg PREFER_IPV4=false`.
+Images passed in pre-built through the `*_image_uri` context keys (`context_manager_image_uri`, `ontology_engine_image_uri`, `sources_db_enrichment_image_uri`, `sources_preprocessing_image_uri`, `sources_kg_build_image_uri`), as CI and `scripts/deploy-serve.sh` do, were built without this argument and keep the Dockerfile default, so they prefer IPv4. `prefer_ipv4=false` cannot change them: synth still checks the value and prints a warning naming each such image. To opt out there, build the image with `--build-arg PREFER_IPV4=false`.
+
+#### Governed metrics API and metric interchange
+
+Every deployment includes the governed-metrics API and metric interchange:
+
+| Surface | What COA deploys |
+|---|---|
+| Governed-metrics API | EvaluateMetrics (`POST .../evaluate-metrics`), its catalog (`GET .../evaluate-metrics/catalog`), CompileMetrics (`POST .../evaluate-metrics/compile`), the segment routes, and unified governed-document import, validation and export; and the metric API's Athena and Glue reads for EvaluateMetrics on SQL sources. The metric API's own metric routes read `fragment` bodies, answer every kind as `Metric` (`models`, or `?view=models` alone) and write governed records ([Metrics](metrics.md#fragment-metrics-and-expression)). The MCP server registers the metric tools that read or check, `get_metric`, `validate_metric`, `get_metric_catalog`, `compile_metrics`, `evaluate_metrics`, `validate_metric_model`, `list_segments` and `get_segment`, and, only with the opt-in `mcp_metric_write_tools` ([MCP metric write tools](#mcp-metric-write-tools)), the ones that write or delete: `create_metric`, `update_metric`, `import_metric_model`, `delete_metric` and `delete_segment`. The `list_metrics` tool asks `readMetric` instead of `viewNamespace` ([Agent access](agent-access.md#schema-visibility)), and the MCP runtime may read the namespaces table. Serve runs Tier 1's fragment path, its value index and the spaCy model ([Serve](serve.md#fragment-metrics)). The console uses these routes and `?view=models`. |
+| Metric interchange | The unified ImportMetrics/ExportMetrics encodings `ossie`, `coa-native`, `metric-records` and `osi`, and the console's file choices for them. The legacy OSI upload and job routes keep their behavior. |
+
+**Upgrading.** A deployment that turned the governed-metrics API, metric interchange or graph sources off gets them
+at its next deploy. Setting `SCL_EVALUATE_API`, `SCL_GRAPH_SOURCES` or `SCL_METRIC_INTERCHANGE` to an on value now
+only prints a warning; setting one to an off value (`off`, `false`, `0` or `no`) stops `scripts/deploy.sh` and
+`scripts/deploy-serve.sh` before they synthesize any stack (`deploy-serve.sh` may already have built and pushed
+its image by then), and setting the CDK context keys `evaluate_api`, `graph_sources`
+or `metric_interchange` to any value fails synth. Remove them from your deploy configuration, `infra/cdk.json` and
+any context file.
+
+What else changes for an existing deployment and its clients:
+
+- **IAM.** Besides the Athena and Glue reads, the 8182 egress and the Neptune grants, every metric API function
+  gains `lakeformation:GetDataAccess` on `*` (the action takes no resource; Serve already holds it).
+- **MCP roles.** The `list_metrics` tool asks `readMetric`. A custom role that has only `viewNamespace` must add
+  `readMetric`, or `list_metrics` answers `403`.
+- **MCP metric tools.** The MCP server gains the metric tools that read or check. The ones that write or delete are
+  not registered unless the deploy sets `mcp_metric_write_tools` ([MCP metric write tools](#mcp-metric-write-tools)),
+  so an upgraded deployment keeps v0.3.11's read-only MCP posture.
+- **UpdateMetric over a fragment metric.** A `PUT` with an `expression` and no `fragment` over a fragment metric is
+  refused `409` (`kind_mismatch`) and changes nothing; send `?view=models` to convert it to raw SQL on purpose
+  ([Metrics](metrics.md#fragment-metrics-and-expression)). A `PUT` with a `view` other than `metrics`, `models` or
+  `model` is now `400`; the route ignored the query string before.
+- **Error type header.** Metric error answers carry `X-Amzn-ErrorType` naming their Smithy error shape, so a
+  generated client raises `ConflictError` for a `409` `in_use`, not an error named `in_use`
+  ([Metrics](metrics.md#error-answers)).
+- **REST `POST /query`.** The handler now reads the known members inside an `options` object as well as at the top
+  level, and a top-level member wins. An `options` that is not an object is `400`, where it was ignored before.
+- **Listing metrics.** Without a view, one `nextToken` pages over every kind, so a page's `metrics` can hold fewer
+  than `maxResults` raw SQL metrics, or none, while `nextToken` is still present. A v0.3.11 client must follow
+  `nextToken` until it is absent, not stop at a short or empty page; one that cannot should send `?view=metrics`.
+- **Bulk delete.** A `deleteAll` (or filter) with no view deletes metrics of every kind, including the fragment,
+  aggregate and SPARQL metrics a v0.3.11 client cannot list. A "delete all, then re-import" job therefore also
+  deletes console-authored governed metrics on every run, and can stop with `409` (`in_use`) after earlier batches
+  were deleted. Send `?view=metrics` to delete raw SQL metrics only.
+- **Rolling back to v0.3.11.** v0.3.11 still has the graph-source switch, off by default: deploy it with
+  `-c graph_sources=on` (or `SCL_GRAPH_SOURCES=on`) when any namespace has a graph source, or those sources stop
+  answering. See also [Rolling back to an earlier release](#rolling-back-to-an-earlier-release).
+- **Terraform.** The `evaluate_api`, `metric_interchange` and `graph_sources` variables are gone from every root, so
+  passing one with `-var` is an error; on an existing sources root, import the Lambda-created log groups once
+  with `terraform import` before the first apply, as `terraform/README.md` describes.
+
+#### MCP metric write tools
+
+The MCP server's metric tools that write or delete, `create_metric`, `update_metric`, `import_metric_model`,
+`delete_metric` and `delete_segment`, are registered only when the deployment opts in. Off by default, the server
+lists the read tools only, as the v0.3.11 MCP server did, so an MCP client that auto-approves every COA tool (a
+Claude Code allowlist entry `mcp__coa__*`, a Kiro `autoApprove` list, "always allow" in Cursor or Claude Desktop) or
+an unattended agent cannot write or delete metrics after an upgrade.
+
+```bash
+SCL_MCP_METRIC_WRITE_TOOLS=true make deploy-dev
+```
+
+| Deploy path | Setting | Default |
+|---|---|---|
+| `scripts/deploy.sh` (a full deploy; `deploy-serve.sh` deploys only the serve stack, not the MCP runtime) | `SCL_MCP_METRIC_WRITE_TOOLS=true` | unset: off |
+| CDK | `-c mcp_metric_write_tools=true` (`true` or `false`; any other value fails synth) | `false` |
+| Terraform | `mcp_metric_write_tools = true` in the `mcp` root | `false` |
+
+On, the MCP runtime gets `MCP_METRIC_WRITE_TOOLS_ENABLED=true` and registers the five tools, which keep the
+REST API's permissions (`manageMetric`). Leave them out of every client's auto-approve list. The setting is not
+persisted: pass it on every deploy, or the next deploy turns the tools off again. The REST metric routes and the
+console are not affected. Reconnect MCP clients after the deploy so that they list the tools again.
+
+#### Graph Tier 1 and metric refresh
+
+These are CDK context keys with no `SCL_*` pass-through in `scripts/deploy.sh`
+or `scripts/deploy-serve.sh`. Set them with `cdk deploy -c key=value` from
+`infra/`, or persist them in the `context` object of `infra/cdk.json` so a later
+Serve-only deployment uses the same values.
+
+| Context key | Default | Values and effect |
+|---|---|---|
+| `serve_graph_tier1` | Off | Sets `SERVE_GRAPH_TIER1`. The runtime enables graph Tier 1 ahead of the SQL Tier-1 steps for `1`, `true`, `on` or `yes` (case-insensitive, with surrounding whitespace ignored). Other values keep it off. For example, `-c serve_graph_tier1=true`. |
+| `serve_evaluate_api_url` | Unset; no EvaluateMetrics route configured for Serve | Sets `COA_EVALUATE_API_URL` to an HTTPS API Gateway execute-api URL in the deployment's region, with exactly one stage path segment, such as `https://<api-id>.execute-api.<region>.amazonaws.com/<stage>/`. Ports, query strings and credentials are rejected. Structured requests and graph Tier 1 use the caller's own token. Without the route, `structuredRequest` is not read (the body is answered by the tiers as a question) and graph Tier 1 stays off (Serve logs `graph_tier1_unavailable`; SQL Tier 1 still runs). |
+| `serve_tier1_refresh_interval_s` | `3600` seconds (one hour) | Sets `SERVE_TIER1_REFRESH_INTERVAL_S`, the periodic metric refresh interval. CDK accepts whole seconds from `60` through `86400` and rejects other values. For example, `-c serve_tier1_refresh_interval_s=60`. |
+
+!!! note "Graph Tier 1 and metric-only grants"
+    Graph Tier 1 reads a graph metric's filter values from the segments of the metric's value class that the catalog lists for the caller. Under a strict grant, the catalog lists only the segments `allowedMetrics` names, so a caller whose grant names a graph metric but none of those segments can't filter that metric by a value: Graph Tier 1 declines and the question falls through to SQL Tier 1 and Tier 2. Granting one of the class's segments as well restores it. While the metric grant runs in report mode, the catalog lists every segment, so with Graph Tier 1 on, a segment the grant would hide can lend its values to a question about a permitted metric of the same value class. Report mode serves unrestricted answers by design.
+
+#### Metric grants (`allowedMetrics`)
+
+**Upgrading an existing deployment.** Before deploying the upgrade, pause new asynchronous OSI import submissions from all clients and leave the existing import worker running. Pause direct MCP metric calls and disconnect old MCP sessions. If `context_manager_image_uri` supplies the MCP image, use an image built from the upgraded code. Let queued, running and recoverable imports finish, including any outstanding retries. Keep admissions paused until both the API and metric-service stacks complete. The old writer flattened group membership into a comma-separated string. No worker can distinguish a comma inside a group name from a group separator in that record. If a historical job needs replay after cutover, the owner must resubmit it under a fresh authenticated request and check the results of any entries already applied.
+
+Deploy with the existing prefix and environment. The CDK stack dependencies put the API authorizer and, when enabled, the MCP runtime ahead of the data-layer and metric-service handlers. API Gateway invokes those two handlers through a role scoped to their named Lambda ARNs, which also supports new installations. On the first deployment of the new owner format, the metric-service stack checks every page of its jobs table for active imports before updating either the metric API or its worker. An active job stops this stack update; let it finish and retry the deployment. Keep import admissions paused through the entire update. For selective CDK deployments, include dependencies (omit `--exclusively`). After cutover, reconnect MCP clients with fresh AgentCore runtime session IDs, resume submissions and verify a multi-group user can submit and poll an import.
+
+A namespace grant restricts its principal's metric access with `allowedMetrics`, by name or existing metric ID. The restriction applies to the metric API, console, MCP, CompileMetrics, EvaluateMetrics, interchange imports and exports, structured Serve requests and all three Serve tiers. Existing IDs authorize their current metric names on both name and model routes. A segment can be granted by its own ID or declared name; a name resolved from a metric ID does not authorize a same-named segment. A declared empty list denies all metric reads and writes. Omitting the list leaves access unrestricted, subject to Cedar permissions. When several grants on the same namespace apply to a caller (for example a user grant and a group grant), the declared lists are combined: the caller may use any metric that any declaring grant lists, and grants that omit the list add no restriction and remove none. So an empty list on a user does not revoke metrics a group grant lists; to deny everything, every grant that applies must declare an empty list, or the other grants must be revoked.
+
+Hidden metrics answer as absent and are omitted from lists, exports, counts and diagnostics. Create, update, validate and import require permission for every target before looking up that target or a name conflict, including dry runs and idempotent retries. A forbidden existing or absent target returns the same generic 403. Pre-grant a new name before creating or importing it. An import supplying an explicit ID and name requires permission for both; an ID cannot authorize renaming an object to an ungranted name. Conflicts between permitted objects retain their normal errors. A delete or write blocked by a hidden dependent may return `in_use`, but its diagnostic contains no dependent names or counts.
+
+The grant cannot widen when its backend is unavailable: a request without a caller identity receives 403, and an unreadable grant receives retryable 503. Local MCP metric and schema tools refuse without authenticated caller context before contacting a backend. Deploy the updated metric-service stack with the code: the import worker needs `RRM_TABLE_NAME` and `dynamodb:Query` on the grant table's `PrincipalIndex`; Serve also needs its grant-table configuration. Current ID resolution failures likewise fail closed.
+
+Queued imports re-read their trusted owner's current grant before every applied target in new or restored plans and before each mutation-token cleanup. A Cedar policy change takes effect for jobs started after it; `allowedMetrics` changes also apply to jobs already running. Old jobs without an established owner refuse writes and must be submitted again under current authority. Restricted callers can poll jobs owned by their authenticated principal, queued under a strict nonempty metric grant, while that entire admission grant remains permitted. Revoking any admitted permission hides the job, even if that permission was unused. Status and progress counts remain readable; free-text errors and warnings are withheld because they lack per-metric provenance. Legacy jobs and jobs without this ownership and admission proof read as absent. Cached create/import responses cannot replay under changed authority. For a restricted current grant, prior assistant turns are withheld from session replay and resumed model context; user turns remain. New responses still apply the current grant.
+
+Tier 2's ontology strategy keeps only permitted metrics among the 50 most similar candidates; it does not backfill a permitted metric ranked below that window. Deep reasoning's ontology lookup never returns the governed-metrics graph. The ontology version detail, the deploy refusal, the proposal's held auto-deploy and the Ontology designer's Checks and Accept preview list the governed metrics a change would break; for a caller whose grant declares `allowedMetrics` they name none and give no count, and say only that some would break. Acknowledging a breaking metric needs its ID, so such a caller cannot deploy past them. Namespace deletion and private operator publication, indexing and logs remain controlled by their infrastructure permissions, rather than a viewer's metric grant.
+
+This is **strict by default**. To watch its effect first, set `metricGrantMode` in the SSM deploy config (`/{prefix}/config`):
+
+```json
+{
+  "metricGrantMode": "report"
+}
+```
+
+In `report` mode the metric API answers as it would for an unrestricted caller. It logs each request where strict mode would hide metrics (`metric_grant_would_hide`, with their count and a 12-character digest of each, never their names). Requests without a caller identity receive 403; unreadable grants or current ID resolution receive 503 in both modes. Remove the key, or set `"strict"`, to enforce. Any other value fails `cdk synth`. Changing it is a stack update.
+
+Report mode is a window with an end. `report` needs the CDK context `metric_grant_report_until` (`deploy.sh` sets it from `SCL_METRIC_GRANT_REPORT_UNTIL`): a date, `2026-11-30`, read as 00:00 UTC, or a time, `2026-11-30T12:00:00Z`. `cdk synth` refuses report mode without it, or in any other form. The stack passes it unchanged to the metric API as `METRIC_GRANT_REPORT_UNTIL`. From that time on, the API enforces the grant as in strict mode, and it does so too if the time is unset or can't be read, logging `metric_grant_report_mode_expired` or `metric_grant_report_mode_misconfigured` once per cold start. Queued imports resolve the owner's current grant and the deployment's current report window before each applied target and token cleanup; once that window ends, they enforce it strictly. While report mode is in effect, each request emits `MetricGrantReportMode` (1) and `MetricGrantWouldHide` (the hidden count) in the CloudWatch namespace `COA/MetricService`, both by `Surface` and with no dimensions, which is what the alarm watches. While report mode is on, two alarms fire: on any request it serves (`MetricGrantReportMode`) and on any metric it would have hidden (`MetricGrantWouldHide`).
+
+### VKG per-namespace task roles
+
+Each namespace's VKG task runs under its **own** IAM role, `<prefix>-<env>-vkg-task-<namespace>`, created by the reload Lambda at runtime (not by CloudFormation) and scoped so a task can read only its own `ontologies/<namespace>/latest/*` prefix. The shared task-definition role carries no ontology access.
+
+**Prerequisite — the reload Lambda must be allowed to create these roles.** On the first reload or provision of each namespace, the Lambda calls `iam:CreateRole`, `iam:TagRole` and `iam:PutRolePolicy`. Its `iam:CreateRole` grant requires exactly the `<prefix>-<env>-vkg-task-boundary` permissions boundary (an `iam:PermissionsBoundary` condition), and its `iam:TagRole` grant, a statement of its own because a tag request carries no boundary key, allows only the `component` and `namespace` tags. In accounts whose SCPs restrict runtime IAM role creation, allow `iam:CreateRole`/`iam:TagRole`/`iam:PutRolePolicy` on `arn:aws:iam::<account>:role/<prefix>-<env>-vkg-task-*`; otherwise every reload fails and VKG tasks never start. These roles are removed on namespace deletion, not by `make destroy-dev` (see [Tearing Down](#tearing-down)).
+
+**Upgrade behaviour.** Before this change every namespace's VKG task shared one role. On upgrade, each existing namespace is moved onto its own role the next time the reload Lambda touches it — the next ontology reload, image deploy, or the deploy-time sweep. That re-registers the task definition with the new role and restarts the namespace's VKG task **once**, even when the image has not changed (logged as `task_role_migrated`). No action is required; expect a single rolling restart per namespace as the fleet migrates.
 
 ### VKG Task Sizing
 
@@ -906,6 +1218,21 @@ changes.
   the existing task definition and its old settings in place. Its rollout restarts the service on
   that task definition unless every running task already has the image's digest.
 - An ontology reload with an unchanged image likewise restarts the existing task definition.
+
+**Auto-scaling.** Each namespace's VKG service scales between 1 and 3 tasks to hold average CPU
+near 70% (scale-out cooldown 60 s, scale-in 300 s). The reload Lambda configures this when it
+provisions a namespace, and adds it on a later reload or sweep where it is missing. The Lambda
+leaves an existing scalable target as it is, so it keeps a minimum or maximum that an operator
+changed. The one exception is a service at zero tasks: a reload registers its scaling again (see
+[Considerations](#a4-considerations)). If the target exists but its CPU policy is missing, the next
+reload or sweep creates the policy again. A namespace whose `latest/` has no ontology or mapping
+file is held at zero tasks with a minimum of zero, and the deploy that gives it files scales it
+back to one.
+
+The first registration in an account creates the
+`AWSServiceRoleForApplicationAutoScaling_ECSService` service-linked role, which stays in the
+account after a teardown. If scaling cannot be configured, the service stays at one task and the
+`<prefix>-<env>-vkg-autoscaling-failed` alarm fires.
 
 **When to override the defaults:** increase CPU/memory (and heap in step) when a
 namespace's VKG reports `DEGRADED` health, when large-ontology reformulation
@@ -959,8 +1286,11 @@ when tuning a large or pathological source.
 
 | Variable | Set By | Purpose |
 |----------|--------|---------|
+| `METRIC_PUBLISH_BUDGET_S` | `publication.py` default | Seconds (default `3`, accepted range 0.1–10) a metric write (create, update, delete, bulk delete or import) spends, once the metric is saved, sending its `coa.metric.published` events and then updating the search index, so a slow search index cannot turn a saved metric into a gateway timeout. The time is cut to the Lambda's remaining time less 3 seconds when that is shorter. The events go first, up to ten per call; the index update is batched embedding requests (up to 96 metrics each), one bulk write, then one search and one bulk delete for the documents it replaces, the new document written before the old one is deleted. Each call is tried once, and no step starts once the time is spent; an event call can take up to 3 seconds once started, and the first use of an index in a container (checking or creating it) allows each of its calls the whole budget. What is missed is logged, never failing the write: a metric whose index update failed (`opensearch_embed_failed`) is found by search once it is next saved, and an OSI import lists it with a *search indexing delayed* warning; events not sent are logged as `eventbridge_emit_failed`. Removing a deleted or replaced metric's embedding is best-effort (`opensearch_delete_failed`, `opensearch_retire_failed`): a document written moments before can be missed, because the search index is not read-your-writes, and it then stays in the index. Not set by the stack; a malformed or out-of-range value logs `publish_budget_ignored` once and falls back to the default. |
+| `RETRIEVAL_GUARDRAIL_ID`, `RETRIEVAL_GUARDRAIL_VERSION` | `ontology-stack.ts`, from the `/<prefix>/bedrock/retrieval-guardrail-id` and `/<prefix>/bedrock/retrieval-guardrail-version` parameters | The retrieval guardrail that the Ontology designer's assistant screens with (see [Guardrail Observability](#guardrail-observability)). The stack reads them when it deploys, as the document KG build's task does, so a guardrail replaced under a new id reaches the assistant once the ontology stack deploys again. Absent with `deny_bedrock=true`, which has no guardrail. |
 | `OOPS_ENDPOINT` | `ontology-stack.ts`, from the `oops_endpoint` context | REST endpoint of the OoPS! pitfall scanner used by Tier-3 ontology validation. **Unset by default**, which turns the scan off (no outbound request). When set, the serialised ontology is sent to it — see *Configuration Options*. |
 | `SCL_CM_SESSION_SCOPE` | MCP server `config.py` default | How MCP tool calls map onto Context Manager runtime sessions. `mcp_session` (default): one per (caller, MCP session). `caller`: one per (caller, namespace), shared across that caller's MCP sessions, for clients that open a new MCP session per tool call. Not set by `mcp-stack.ts`; to change it, add it to the MCP runtime's environment there. |
+| `MCP_METRIC_WRITE_TOOLS_ENABLED` | `mcp-stack.ts`, only with the `mcp_metric_write_tools` context (Terraform: the `mcp` root's variable of that name) | `"true"` registers the MCP metric tools that write or delete. Absent by default. See [MCP metric write tools](#mcp-metric-write-tools). |
 | `SCL_MCP_MODE` | `mcp-stack.ts` | Switches the container entrypoint between Context Manager (default) and MCP Server. When set to `"true"`, the container starts in MCP mode. |
 | `SERVE_TIER1_LOOKUP_TTL_S` | `metric_resolver.py` default | Seconds (default `300`, accepted range 1–3600) a query-serving instance uses a namespace's cached metrics before reading them again, so a created, updated or deleted metric reaches queries within this time of the instance's last read of that namespace. Besides the hourly full refresh, each instance reads a namespace on its own at most once per interval, including after a failed read (so a metric created during a failed read can take up to two intervals to appear); concurrent questions share one read, and a question waits at most 2 seconds for a namespace read. That limit doesn't cover the first full load on a newly started instance, which a question waits for in full. Each namespace read is scoped to that namespace's metric graph. Not set by the stack; a malformed or out-of-range value logs `tier1_setting_ignored` and falls back to the default. |
 | `SERVE_TIER1_MAX_CONCURRENT_READS` | `metric_resolver.py` default | Namespace metric reads a query-serving instance runs at once (default `2`, a whole number from 1 to 16); further reads wait for a slot, within the same 2-second limit per question, so while slow reads hold every slot a question on another stale namespace waits the full 2 seconds. Not set by the stack; a malformed or out-of-range value logs `tier1_setting_ignored` and falls back to the default. |
@@ -969,6 +1299,7 @@ when tuning a large or pathological source.
 | `REVIEW_QUEUE_URL` | `sources-stack.ts` | SQS review-queue URL the bulk-review worker re-enqueues page continuations to, wiring its own self-continuation. |
 | `DATAZONE_CLEANUP_BUDGET_S` | `sources_handler.py` default; `sources-stack.ts` on the delete worker | **Upper clamp** (not an absolute deadline) on DataZone asset cleanup during source delete, in seconds (default `240`; the `sources-delete-worker` sets `840`). The effective deadline is `min(this value, remaining Lambda time − 2s safety margin)`, so it can shorten the window but never extend past the real timeout. On expiry the source row is kept and the delete is retried (worker redrive, or a repeat `DELETE` on a `DELETE_FAILED` source) instead of being dropped with assets left behind. A malformed value falls back to `240`. |
 | `SOURCE_DELETE_QUEUE_URL` | `sources-stack.ts` | SQS queue the `sources-api` hands database-source deletes to. When set, `DELETE` of a database source returns `202` + `DELETING` and `sources-delete-worker` (15-min timeout) finishes the teardown; when unset, the delete runs inline and returns `200`. |
+| `COA_MAX_SEGMENTS` | `evaluate_metrics.py` default | Most segments one `EvaluateMetrics` call may carry on the metric API (default `8`; at least `1`). Above it the call is refused before anything runs. A value that is not a whole number keeps the default and logs `max_segments_unreadable`. |
 | `PROBE_MAX_ROWS` | `dialects.py` default | Maximum rows the column-cardinality probe reads per column (default `100000`), on every engine including the Glue/Athena sampler. Complements `PROBE_TIMEOUT_MS`: that bounds how long a probe runs, this bounds how much it reads. Past the cap, counts describe a prefix of the table in scan order, so a rare value beyond it is missed. Must be a positive integer; a malformed value falls back to the default. |
 | `PROBE_TIMEOUT_MS` | `dialects.py` default | Session-level `statement_timeout` (milliseconds, default `30000`) applied on Postgres/Redshift connections before the column-cardinality probe used for enum detection. Bounds the `COUNT(*) / COUNT(DISTINCT …)` probe and the sampling query that follows it, so one wide or high-cardinality column cannot consume the whole 15-minute `sources-db-connector` budget. Must be a positive integer; a malformed or non-positive value logs a warning and falls back to the default rather than removing the bound. Set it **lower** to fail faster on pathological columns, **higher** only if legitimately large tables are being skipped — too high defeats the protection, and a timed-out column is simply treated as "not an enum" (logged as `distinct_probe_timeout`). |
 | `RESOURCE_PREFIX` | `sources-stack.ts`, `namespace-stack.ts` | The deployment's full `{prefix}-{env}-` resource prefix, e.g. `coa-dev-`. **Mandatory, with no default.** Three customer-visible values are derived from it: each namespace's `sts:ExternalId`, the reserved `{prefix}-{env}-datasource-access-` role-name prefix a cross-account role must sit inside, and the per-source Athena data-catalog name a query resolves. A Lambda missing it now **raises**, so a source create returns `500` and `GET /namespaces/{namespaceId}` (which returns `datasourceExternalId` for the connect form) fails rather than answering with a value derived from an invented `coa-dev-` prefix. That default was the worse outcome: the source registered normally and the mismatch surfaced at the first query, after the customer had already written the wrong ExternalId into their trust policy. CDK sets it on every Lambda that needs it, so an unset value means a misdeployed component rather than a tuning choice. |
@@ -997,19 +1328,33 @@ are defined in `infra/lib/constants.ts`.
 |-------|---------|------------|
 | WAF per-IP rate limit | **2000 requests / 5 min per source IP** (block) | Every request, at the edge (CloudFront) and API (before auth) |
 | API Gateway stage-wide throttle | **50 rps / 100 burst** | All API methods |
-| API Gateway per-operation throttle | **5 rps / 10 burst** | Expensive, job-launching operations only |
+| API Gateway per-operation throttle | **5 rps / 10 burst** | Expensive operations only (listed below) |
 
 **Expensive operations** (the routes that receive the tighter 5 rps / 10 burst
-throttle, because each request launches a long-running job or a heavy graph
-write):
+throttle, because each request launches a long-running job, a heavy graph
+write, a whole-file import, the Ossie export, an assistant turn of model calls,
+a query on the graph or the source databases, or warehouse SQL within the
+request):
 
 - `POST /namespaces/{namespaceId}/induce` — ontology induction
 - `POST /namespaces/{namespaceId}/sources/{sourceId}/rescan` — source rescan
+- `POST /namespaces/{namespaceId}/sources/{sourceId}/stop` — document ingestion stop
 - `POST /namespaces/{namespaceId}/import-osi` — metric OSI import
+- `POST /namespaces/{namespaceId}/import-metrics` — one expensive tier for every file import and dry run
+- `GET /namespaces/{namespaceId}/export-metrics` — one expensive tier for every namespace export
 - `POST /namespaces/{namespaceId}/proposals/{proposalId}/infer-constraints`
 - `POST /namespaces/{namespaceId}/proposals/{proposalId}/validate`
 - `POST /namespaces/{namespaceId}/proposals/{proposalId}/compile-constraints`
 - `POST /namespaces/{namespaceId}/proposals/{proposalId}/accept`
+- `POST /namespaces/{namespaceId}/ontology/versions/{version}/deploy`: ontology version deploy or rollback
+- `POST /namespaces/{namespaceId}/proposals/{proposalId}/studio/messages`: Ontology designer assistant message, a turn of up to 25 model tool calls
+- `POST /namespaces/{namespaceId}/proposals/{proposalId}/studio/questions/{questionId}/check`: Ontology designer competency question check, an assistant turn like a message
+- `POST /namespaces/{namespaceId}/proposals/{proposalId}/studio/queries`: Ontology designer query, SPARQL on the draft and the documents' instances or Cypher on the lexical graph, up to 20 s of graph work
+- `POST /namespaces/{namespaceId}/sparql`: SPARQL over the VKG (the Ontology designer's query console), which runs SQL on the source databases
+- `POST /namespaces/{namespaceId}/evaluate-metrics` — metric evaluation (runs SQL on the source's engine)
+
+Each per-operation limit is one budget for the deployment, shared by every
+caller of that operation.
 
 **Overriding the limits.** The values are construct props with defaults in
 `infra/lib/constants.ts`, not environment variables.
@@ -1145,7 +1490,8 @@ before deploying (see [Authentication Setup](authentication-setup.md#step-5-depl
 Every Bedrock call routed through a guardrail — the kg-build content screener,
 the enrichment and ontology-shape inference tasks, and the serve NL→SPARQL and
 retrieval paths — emits a CloudWatch metric and a structured log line on **both**
-the allow and the block outcome. This lets operators watch the block rate and
+the allow and the block outcome, and so do the Ontology designer assistant's
+screens. This lets operators watch the block rate and
 the latency the guardrail adds without any content or PII leaving the request.
 
 ### CloudWatch Metrics
@@ -1154,12 +1500,29 @@ All three metrics live in the **`COA/Guardrails`** namespace:
 
 | Metric | Unit | Dimensions | Meaning |
 |--------|------|------------|---------|
-| `GuardrailInvocations` | Count | `Component`, `Decision` | One per guarded call. `Decision` is `ALLOW` or `BLOCK`. |
+| `GuardrailInvocations` | Count | `Component`, `Decision` | One per guarded call. `Decision` is the outcome, such as `ALLOW` or `BLOCK`; an Ontology designer screen that could not call the guardrail counts `ERROR`. |
 | `GuardrailBlocked` | Count | `Component` | Emitted (value `1`) only when the guardrail intervened with a block. |
 | `GuardrailLatency` | Milliseconds | `Component` | Wall-clock time the guarded Bedrock call took. |
 
 `Component` is one of `kg-build`, `enrichment`, `ontology-shapes`,
-`nl-to-sparql`, or `serve-retrieval`.
+`nl-to-sparql`, `serve-retrieval`, `designer-message` or `designer-tools`.
+
+`designer-message` and `designer-tools` are the two screens of the Ontology
+designer's assistant, both with the retrieval guardrail: `designer-message`
+screens what a steward sends, the message with the labels and IRIs of the
+selected terms (in a check, the competency question's id, text and expected
+answer), before the model reads it, and `designer-tools` screens the rest of
+what other people wrote that the assistant reads: the lines of the newest
+change sets that go with each message, what its lookups return (the draft's
+terms, the checks and query results), the lines and warnings of a change set it
+proposes, and the reason a tool refused a request. A text is screened in
+windows of 10,000 characters that overlap by 1,000, and each window is one
+decision. A text of more than 10 windows (over 91,000 characters) is withheld
+without a call and counts nothing. A blocked message ends the turn unanswered,
+and a blocked result is withheld from the assistant. When the guardrail cannot
+be called, the text goes to the assistant unscreened: the ontology engine logs
+a warning that names the component and the error code, never the text, and
+counts the window in `GuardrailInvocations` with `Decision` `ERROR`.
 
 The `enrichment` guardrail screens only source-derived content: table and
 column names, types, comments, existing metadata and external evidence. COA's
@@ -1176,8 +1539,8 @@ expression so there is a single source of truth:
 100 * (GuardrailBlocked / GuardrailInvocations)
 ```
 
-(Sum `GuardrailInvocations` across both `Decision` values, or drop the
-`Decision` dimension in the metric selector, before dividing.)
+(Sum `GuardrailInvocations` across its `Decision` values before dividing, but
+leave out `ERROR`: no guardrail decided on those texts.)
 
 ### Viewing the metrics
 
@@ -1239,6 +1602,27 @@ aws cloudwatch put-metric-alarm \
 A high `GuardrailLatency` p90/p99 (e.g. above a few hundred ms) is also worth an
 alarm — it surfaces guardrail evaluation slowing down the request path.
 
+The stacks set up no alarm on `Decision` `ERROR`. A count there means that the
+Ontology designer's assistant read text its content filter could not screen,
+for example because the task role may not call the guardrail
+(`AccessDeniedException`), or because the guardrail was replaced under a new id
+and the ontology stack has not been deployed since (`ResourceNotFoundException`);
+the warning in the ontology engine's log names the error code. To be told,
+alarm on each designer component:
+
+```bash
+for component in designer-message designer-tools; do
+  aws cloudwatch put-metric-alarm \
+    --alarm-name "coa-guardrail-errors-$component" \
+    --alarm-description "The Ontology designer's $component screen let text through unscreened" \
+    --namespace COA/Guardrails --metric-name GuardrailInvocations \
+    --dimensions Name=Component,Value="$component" Name=Decision,Value=ERROR \
+    --statistic Sum --period 300 --evaluation-periods 1 \
+    --comparison-operator GreaterThanOrEqualToThreshold --threshold 1 \
+    --treat-missing-data notBreaching
+done
+```
+
 ### Structured decision logs
 
 Alongside the metrics, each decision writes one JSON log line
@@ -1265,6 +1649,74 @@ fields @timestamp, component, filter_type, latency_ms
 > tasks resolve it from `BEDROCK_REGION`/`LLM_REGION`, not `AWS_REGION`). If a
 > dashboard is empty, confirm you are looking at the region the stack deployed
 > to, not `us-east-1`.
+
+## Document Visibility Metrics
+
+Serve returns document text only from the committed run of each document
+source. These metrics in the **`COA/Serve`** namespace show when that costs
+answers or speed:
+
+| Metric | Unit | Meaning | Log event |
+|--------|------|---------|-----------|
+| `SourceInventoryUnavailable` | Count | A request's document readers returned nothing because the namespace's list of document sources could not be read, or held items that contradict each other. | `source_inventory_unavailable`, and `run_visibility_unavailable` with the namespace ID and the reason |
+| `ChunkFilterFallback` | Count | A chunk search ran as an exact k-NN query because the index refused a filtered one (an index on the NMSLIB engine). Its cost grows with the number of matching chunks. Serve tries the filtered query on that index again every 15 minutes. | `knn_filter_refused_exact_search`, once per index and process, and again each time the retry is refused |
+| `ChunkFilterFallbackLatency` | Milliseconds | How long each exact k-NN query took, including one that failed or whose caller stopped waiting. | — |
+| `StatementSourceFilterFailed` | Count | A GraphRAG strategy could not narrow its final statement query to the committed runs, so other runs' copies of a file could take its source slots. Their text is still removed before the answer, which can then hold fewer documents. | `statement_source_filter_failed` |
+
+A sustained `SourceInventoryUnavailable` count means answers are leaving out
+documents; the reason in the log names the DynamoDB error or the items. The
+serve stack alarms on either count metric (`<prefix>-<env>-serve-source-inventory-unavailable`
+and `<prefix>-<env>-serve-statement-source-filter-failed`, 1 or more in 5 minutes).
+
+## Document Ingestion Stop Alarms
+
+The sources stack alarms on stopping a document ingestion
+([Stopping an Ingestion](sources.md#stopping-an-ingestion)). Each alarm is
+named `<prefix>-<env>-sources-<name>`. The metrics are in **`COA/Sources`** unless the
+table says otherwise. To stop a run again (**Retry stop** in the console), send
+`StopSourceIngestion` with the source's current `currentRunId` and
+`ingestionGeneration` and a new token. A stop that is still running is not
+started twice.
+
+| Alarm `<name>` | Fires when | What to do |
+|----------------|------------|------------|
+| `run-cleanup-failed`, `stop-failed` | 1 or more in 5 minutes. A source went to `STOP_FAILED`: the stopped run's data could not be removed. Answers keep using the committed run. | Read `errorMessage` on the source and the cleanup execution's history, then stop the run again, or delete the source. |
+| `run-cleanup-start-failed` | 1 or more in 5 minutes. A stop was accepted, but its cleanup workflow did not start. The source stays `STOPPING`. | Stop the run again. |
+| `stop-finalize-failed` | 1 or more in 5 minutes. A stop was recorded, but the ingestion workflow could not be stopped or the source could not be moved to `STOPPING`. Logged as `sfn_stop_failed` or `ddb_stop_finalize_failed` with the source ID. | Stop the run again. |
+| `run-cleanup-timed-out-or-aborted` | 1 or more in 5 minutes (the cleanup state machine's `ExecutionsTimedOut` and `ExecutionsAborted`). | If the source is still `STOPPING`, stop the run again. |
+| `run-cleanup-reaper-dlq` | A message is in `<prefix>-<env>-sources-doc-run-cleanup-reaper-dlq` (SQS). | See [A document source stays in `STOPPING`](#a-document-source-stays-in-stopping). |
+| `stop-to-quiescent-seconds` | The hourly p95 from an accepted stop to verified cleanup is over 30 minutes. A stop during preprocessing is no slower than any other: Step Functions stops the preprocessing task when it stops the execution, and the task has its 30-second ECS stop timeout to exit, well inside the cleanup's quiescence wait (`docRunCleanupQuiescenceSeconds`, 5 minutes by default). The staging step retries, for up to 31 minutes, only when a staging write lands after its delete. | Look for sources that stay `STOPPING`, and stop them again. |
+| `fenced-write-rejected` | More than 5 in an hour, summed over the `Writer` dimension (`StopApi`, `RunCleanup`, and `kg_build` through a filter on the KG build log group). A few are expected during a stop. | Search the logs for `fenced_write_rejected`, `stop_finalize_superseded` and `run_cleanup_finalize_superseded`. A steady count means writers keep acting on runs that were replaced. |
+
+## Query Routing Metrics
+
+Serve emits routing metrics as Embedded Metric Format lines on stdout, the same way as its guardrail
+metrics, so CloudWatch extracts them with no extra permission. They are in the **`COA/Serve`**
+namespace, and every dimension is low-cardinality: no namespace, question text or error message is
+ever a dimension.
+
+| Metric | Unit | Dimensions | Meaning |
+|--------|------|------------|---------|
+| `RoutedRequests` | Count | `PlanType`, `Outcome`, `Scope` | One per routed request, and one per compound part or task step. Also published with no dimensions. |
+| `RouteLatency` | Milliseconds | `PlanType`, `Scope` | Time spent choosing the plan (searches and the classifier). Recorded also when the plan raises. Also published with no dimensions. |
+| `RoutedRequestLatency` | Milliseconds | `PlanType`, `Scope` | Routing plus running the plan. Recorded also when the plan raises. Also published with no dimensions. |
+| `ClassifierLatency` | Milliseconds | `Scope` | One intent-classifier call, for the request or for a compound part or task step the parent's classification did not already settle. |
+| `ClassifierFailures` | Count | `Scope` | A classifier call that raised or returned an unusable reply; that request, part or step runs the tier cascade. |
+| `FastPathRequests` | Count | `Scope` | A request or part planned on one governed metric without the classifier. |
+| `PinnedRequests` | Count | none | A request that pinned a tier or deep reasoning, so the router was bypassed. |
+| `DeepReasoningEscalations` | Count | `Scope` | A single-tier plan whose answer was empty and that deep reasoning answered instead. |
+| `ExecutionErrorFallbacks` | Count | `Scope` | A plan whose tier raised, answered by the fallback tiers. |
+| `PlanSize` | Count | `PlanType` | Parts in a compound plan, or steps in a task plan. |
+
+`PlanType` is the plan the router chose (`single_tier`, `agentic`, `compound`, `task`, `hybrid`, `clarify`,
+`no_source`, or `none` after a router error). `Outcome` is how the plan ended, for example the tier that
+answered, `hybrid`, `confident-empty`, `empty-answer-fallback`, `execution-error-fallback`, `router-error`,
+`clarify`, `no_source`, or, when the plan did not finish, `client-error` (a client outcome such as
+an access denial, invalid input or no result: a serve error below 500), `exception` (any other error)
+or `cancelled` (a part cut off at the deadline, or a client that disconnected); any other value is
+reported as `other`. The error class is written to the `routing_select` log record as `error_kind`,
+never to the metric.
+`Scope` is `request` for a caller's request and `part` for a compound part or task step.
 
 ## Connector Parameter Integrity — CloudTrail Prerequisite
 
@@ -1443,6 +1895,351 @@ make deploy-dev
 
 CDK performs incremental updates — only changed stacks are redeployed.
 
+An execution that was already running when you deploy keeps the definition it started with. A document ingestion started before the release that moved document preprocessing to a Fargate task still calls the preprocessing Lambda that release removes, and fails. Rescan any document source that ends in `SCAN_FAILED` during the upgrade.
+
+### Upgrading to ontology versions
+
+From the release that adds [ontology versions](ontologies.md#ontology-versions),
+an accept publishes a version and a deploy serves it. The update migrates no
+data: a namespace that already serves an ontology records it as version 1 on
+its first accept (see below). Some namespaces need you to act, as the list below
+says, and scripts that accept proposals through the API or an SDK have to wait
+for the deployment that follows the accept (see
+[API behaviour changes](#api-behaviour-changes)). Note the following when you
+update a deployment from an earlier release:
+
+- **Do not accept, delete or deploy an ontology while the update rolls out.**
+  One that is running when the ontology service restarts stops part-way and
+  blocks the namespace's next accept, delete or deploy until it times out, up to
+  30 minutes later. A deployment that stopped after it switched what is served
+  reads failed and partial; deploy that version again.
+- **A namespace's first accept captures what it serves as v1.** A namespace that
+  already serves an accepted ontology has no versions after the update. Its
+  first accept, or the first time one of its proposals is opened in the
+  Ontology designer, records the ontology and mapping it serves as version 1,
+  without redeploying anything, and the accept publishes v2 on top of it. The
+  Versions tab lists v1, published by `system`, and the **Version source** on
+  its page reads **Existing ontology**; it stays the active version until a
+  newer one is deployed. Until that first accept, the Versions tab lists no
+  version: **Active** reads "The ontology accepted before versions (recorded as
+  v1 by the next accept)", and the table says "No versions yet. This namespace
+  serves an ontology accepted before versions. The next accept, or opening a
+  proposal in the Ontology designer, records it as v1." ListOntologyVersions
+  then answers `servesUnversionedOntology` `true`.
+- **A namespace from before v0.1.0 (2026-07-31) gets no Tier 2 answer until a
+  version is deployed.** Its classes carry no `coa:isMapped` marker, and serve no
+  longer treats every class of a namespace without markers as mapped. A deploy
+  writes the markers from the version's mapping, so the namespace's first accept
+  after the update, which publishes v2 on top of the v1 it captures and by default
+  deploys it, marks its mapped classes again. A fresh structured induction or a new
+  namespace does too (see
+  [Mapped classes and Tier-2 answerability](ontologies.md#mapped-classes-and-tier-2-answerability)).
+- **An ontology that does not match its mapping cannot be captured.** When the
+  served ontology and its mapping are inconsistent (for example, the mapping
+  names a class the ontology does not have), that first accept fails with an
+  error that names the inconsistency and says to delete the ontology and
+  re-induce it, and opening one of the namespace's proposals in the Ontology
+  designer fails too. Do that: delete the induced ontology, then induce again
+  and accept. The namespace's versions start with that accept.
+- **A mapping that reads a deleted source fails every accept.** Deleting a
+  database source does not remove its table mappings from the namespace's
+  ontology, in this release or before it, and v1 captures them. Each version
+  declares in `schema.sql` the tables of every source its mapping reads, and a
+  source that is deleted, or whose delete has started, has no tables to
+  declare, so every accept in such a namespace fails with an error that names
+  the source: "Data source(s) ... are deleted or being deleted from this
+  namespace, but the mapping still reads their tables." To find these
+  namespaces before you update, list the source ids a namespace's mapping reads
+  and compare them with the `sourceId`s that ListSources
+  (`GET /namespaces/{namespaceId}/sources`) returns for it, ignoring a `DS#` or
+  `SRC#` prefix. An id that ListSources does not return, or returns with the
+  `status` `DELETING` or `DELETE_FAILED`, is a deleted source.
+
+  ```bash
+  aws s3 cp s3://<prefix>-<env>-ontology-artifacts-<account>/ontologies/<namespaceId>/latest/mappings.r2rml - \
+    | grep -oE 'datasourceId>? "[^"]+"' | sort -u
+  ```
+
+  The error says what to do: open the proposal in the Ontology designer, delete
+  the classes mapped from that source's tables, and accept the draft. Deleting a
+  class drops all its mappings, so a class that also maps a table of a source
+  you keep loses that mapping too; induce that source again and accept to map
+  it back. Or delete the induced ontology, which drops all its mappings, then
+  induce again from the remaining sources and accept; that also works before
+  the update.
+- **An accept fails while a source its mapping reads is not approved.** The
+  source catalog that `schema.sql` is built from holds only sources that read
+  `APPROVED`, so while a source that the namespace's mapping reads is
+  re-scanned, waits for its review in `RESCAN_REVIEW` or ended its re-scan in
+  `SCAN_FAILED`, an accept in the namespace fails with an error that begins
+  "Mapped table(s) ... are not available in the source catalog". Automatic
+  re-scans, on a schedule or on Glue catalog changes, do this too (see
+  [Triggering Re-scans](sources.md#triggering-re-scans)). Wait for the re-scan
+  to finish. If it ends in `RESCAN_REVIEW`, approve or reject it, either of
+  which returns the source to `APPROVED`; if it ends in `SCAN_FAILED`, fix the
+  cause and re-scan again. Then accept again.
+  This is new: before this release, an accept that could not build
+  `schema.sql` logged the failure and kept the previous one.
+- **An accept fails while its mapping reads a column the approved catalog does
+  not have.** Each version's `schema.sql` declares the columns its mapping
+  reads, so a column that a re-scan removed (once that re-scan is approved), or
+  that a steward rejected in review, while the namespace's mapping still reads
+  it, fails every accept in the namespace with "Mapped column(s) ... are not in
+  the approved source catalog (removed by a re-scan, or not approved).
+  Re-induce the source and accept its proposal, or delete the attribute or class
+  that reads them in the Ontology designer, then accept again." The message
+  names up to 10 columns as `table.column`. When mapped tables are missing too,
+  the accept fails with the "Mapped table(s) ..." error alone. Columns are
+  compared without their SQL quotes and regardless of case. This is new: before
+  this release, an accept did not compare the columns a mapping reads with the
+  catalog.
+- **An ontology deleted before the update is still served by the VKG.** Before
+  this release, deleting an induced ontology left the files the VKG loads in
+  place, so the namespace's VKG went on answering SPARQL from the deleted
+  ontology, and the update does not remove them. Such a namespace has no
+  induced ontology, yet GetNamespace reports a running VKG for it (see
+  [VKG Health Monitoring](namespaces.md#vkg-health-monitoring)). Accepting and
+  deploying a new ontology there replaces what the VKG serves. To stop serving
+  without one, an operator deletes those files, `ontology.ttl`,
+  `mappings.r2rml` and `schema.sql` under `ontologies/<namespaceId>/latest/` in
+  the `<prefix>-<env>-ontology-artifacts-<account>` bucket; the weekly VKG
+  reconcile then scales the namespace's VKG to zero.
+
+#### API behaviour changes
+
+Calls that worked before this release, through the API or an SDK generated from
+it, now behave as follows:
+
+- **`accepted` means published, not served.** AcceptProposal still answers 202,
+  and the proposal still goes from `accepting` to `accepted`, but `accepted` now
+  says that the accept published the version in `publishedVersion`. Publishing
+  changes nothing that is served, so a query sent as soon as the proposal reads
+  `accepted` is answered from the previous ontology, without an error. The
+  accept then starts a deployment of that version, unless the request sets
+  `deploy` to `false`. It runs on its own, and when it is held it does not start
+  at all. A deployment replaces what is served step by step: the knowledge graph
+  first, then the search embeddings, the ontology list and the files the VKG
+  loads, and it asks the VKG to reload last. Wait for it to read `DEPLOYED`, as
+  below, before you read the new version.
+- **Wait for the deployment, not only for the accept.** Once the proposal reads
+  `accepted`:
+  1. Keep polling GetProposal until it also has `autoDeployId` or
+     `autoDeployHeld`: the accept records one of them once its deployment has
+     started or been refused. With `deploy` set to `false` it records neither,
+     and nothing is served until you deploy the version. Bound this wait, to a
+     few minutes for example, since an accept that stopped, or could not record
+     the outcome, after it published also records neither. If neither appears
+     in time, read ListOntologyVersions
+     (`GET /namespaces/{namespaceId}/ontology/versions`). When its
+     `latestDeployment` is absent or for a version older than the proposal's
+     `publishedVersion`, deploy the `publishedVersion` with
+     DeployOntologyVersion and poll GetOntologyDeployment with the
+     `deploymentId` it answers with, as in step 3. Otherwise poll it with the
+     `deploymentId` of `latestDeployment`. A proposal accepted before the
+     update never gets either field, nor a `publishedVersion`: the previous
+     release served it when it was accepted, so there is nothing to wait for.
+  2. If `autoDeployHeld` is set, no deployment started. Its `reason` says why
+     (table below). Deploy the version with DeployOntologyVersion
+     (`POST /namespaces/{namespaceId}/ontology/versions/{version}/deploy`) once
+     the cause is resolved.
+  3. Otherwise poll GetOntologyDeployment
+     (`GET /namespaces/{namespaceId}/ontology/deployments/{deploymentId}`) with
+     the proposal's `autoDeployId`, or poll GetProposal, whose
+     `autoDeployStatus` gives that deployment's status, until it reads
+     `DEPLOYED`. On `DEPLOY_FAILED`, GetOntologyDeployment's `error` says why,
+     and `partial` true means the deployment changed part of what is served:
+     deploy the version again.
+  4. `DEPLOYED` means the knowledge graph, the search embeddings and
+     ListOntologies have the version. Database queries use this version within
+     a few minutes: the VKG serves the previous mappings until it has loaded the
+     version's, and in that time RunSparqlQuery answers 503 with a message that
+     names both versions.
+
+  | `autoDeployHeld.reason` | Cause |
+  |---|---|
+  | `BREAKING_METRICS` | The version removes classes that governed metrics link to. `metrics` lists them, each with `metricId`, `name` and `missingClassIri`. |
+  | `DEPLOY_IN_PROGRESS` | Another deployment, or a delete of one of the namespace's ontologies, was running. |
+  | `DEPLOY_FAILED_TO_START` | Any other refusal, for example the ontology was being deleted or the knowledge graph could not be read. `error` gives the reason. |
+
+- **Removing a class that a governed metric links to needs an
+  acknowledgement.** Nothing of such a version is served until a caller deploys
+  it with DeployOntologyVersion and names the `metricId` of every affected
+  metric in the request's `acknowledgedBreakingMetrics`. GetOntologyVersion
+  lists those metrics in `breakingMetrics`, and a deploy that leaves one out
+  answers 409 with them in `detail.breakingMetrics`.
+- **Existing operations answer new 409s.** A `ConflictError` comes as
+  `{"detail": "<message>"}`, and a refusal for a proposal open in the Ontology
+  designer as a `StudioConflictError`, `{"detail": {"code", "message", ...}}`.
+
+  | Operation | Refused when | Error |
+  |---|---|---|
+  | DeleteOntology | A deployment or another delete is running in the namespace. A repeat of a delete that still runs answers 202. | `ConflictError`, for example "Deployment <deploymentId> is in progress in this namespace; retry once it finishes." |
+  | DeleteOntology | A version publish is running that snapshots this ontology, or that would land while the delete stops serving it. | `ConflictError` "A version publish is in progress; retry after it finishes." |
+  | AcceptProposal | The target ontology is being deleted. | `ConflictError` "Ontology '<ontologyId>' is being deleted; retry after the delete finishes." |
+  | AcceptProposal | The target is a foundational, uploaded or user-created ontology, or the governed metrics graph. | `ConflictError` that ends "accept into the namespace's induced ontology instead." |
+  | AcceptProposal | The target is not the ontology whose versions the namespace publishes. | `ConflictError` "Namespace '<namespaceId>' publishes versions of ontology '<ontologyId>'; accept into that ontology id instead of '<ontologyId>'." |
+  | AcceptProposal | The proposal is open in the Ontology designer, and a newer version was published after its draft was built. | `StudioConflictError` with `detail.code` `RebaseRequired`, `baseVersion` and `headVersion` |
+  | AcceptProposal | The proposal is open in the Ontology designer, and `expectedRevision` is not the draft's revision. | `StudioConflictError` with `detail.code` `DraftConflict` and `revision` |
+  | AcceptProposal | The proposal is open in the Ontology designer, and another accept, a reject or a cancel changed its status while this request ran, so this accept did not run. With `status` `accepting`, GetProposal shows the other accept's result once it ends. | `StudioConflictError` with `detail.code` `ProposalNotEditable` and `status` |
+  | UpdateProposal, GetProposalUploadUrls | The proposal is open in the Ontology designer. | `StudioConflictError` with `detail.code` `StudioDraftOpen` |
+  | RepairProposalDatatypes without `dryRun` | The proposal is open in the Ontology designer, and `expectedRevision` is not the draft's revision, or the proposal is in a status such as `accepting` or `cancelled`. | `StudioConflictError` with `detail.code` `DraftConflict` and `revision`, or `ProposalNotEditable` and `status` |
+  | UpdateProposal, GetProposalUploadUrls, RepairProposalDatatypes without `dryRun` | The proposal is not `pending`, `updated` or `accept_failed`, for example `accepting` or `cancelled`, or it has no status. Before this release only an `accepted` or `rejected` proposal was refused. A repair of a proposal open in the Ontology designer in such a status, other than `accepted` or `rejected`, is refused as in the row above instead. | `ConflictError`, for example "Cannot update an accepting proposal", "Cannot repair a cancelled proposal" or "Cannot update a proposal without a status" |
+
+  An accept, or a RepairProposalDatatypes without `dryRun`, of a proposal open
+  in the Ontology designer without `expectedRevision` answers 422
+  `ExpectedRevisionRequired`. When a newer version is published while such an
+  accept runs, the accept fails instead: the proposal reads `accept_failed`,
+  with `acceptProgress.code` `RebaseRequired`.
+
+#### Reverting this release
+
+Deploying the previous release's code over this one deletes no data: the
+versions stay in the `<prefix>-<env>-ontology-engine` table and their snapshots
+in the `<prefix>-<env>-ontology-artifacts-<account>` bucket, and the graphs and
+files each namespace serves stay as they are until its next accept or delete.
+As for the update, do not accept, delete or deploy an ontology while the revert
+rolls out: the previous code cannot deploy again a version whose deployment the
+rollout stopped part-way. Two things need you to act:
+
+- **After a revert to a release without the fix below, VKG services that this
+  release scaled to zero stay at zero.** This release
+  sets a namespace's VKG service to zero tasks, with an auto scaling minimum of
+  zero, while the namespace's `latest/` lacks the ontology file or the mapping
+  file the VKG loads: a documents-only namespace (the VKG sweep, which runs
+  weekly and after a deploy that may have changed the VKG image, scales those
+  down after the update), a namespace whose induced ontology was deleted, and
+  one whose deployed version has no table mappings. The reload Lambda of a
+  release without the fix sets one task, and a minimum of one, only when it
+  creates a service; for a service that exists it starts a new deployment at
+  the service's current count. So when an accept under the previous code gives
+  such a namespace files to load, its VKG stays at zero, GetNamespace reports
+  `vkgHealth` `UNAVAILABLE`, and Tier 2 gets no VKG answer there. Auto scaling
+  does not bring it back either: its CPU target cannot scale out from zero
+  tasks. A revert to a release that includes the fix, one whose
+  `infra/lambda/vkg-reload/index.py` logs `scaled_up_from_zero`, brings these
+  services back at the next sweep: its reload Lambda sets one task, and a
+  minimum of one, whenever a sweep or the reload after an accept finds a
+  service at zero, whatever its `latest/` holds. So a namespace without both
+  files, such as a documents-only one, gets a task too, which starts degraded
+  and answers no query, and that release's sweep scales it up again if you
+  scale it down. If that release's `infra/lib/stacks/services/vkg-stack.ts`
+  does not grant the reload function `cloudwatch:PutMetricAlarm`, its CPU
+  policy call fails, since a target tracking policy requires the caller to
+  manage the policy's CloudWatch alarms. Then for each service that release
+  brings back, its reload Lambda also logs `autoscaling_failed` and
+  `"min_capacity_restored": false` and emits `ReloadFailed`, and
+  `<prefix>-<env>-vkg-reload-failed` fires. The service is back all the same,
+  with MinCapacity 1, as
+  `aws application-autoscaling describe-scalable-targets --service-namespace ecs`
+  shows. So the steps below are only needed when you revert to an older
+  release. After the revert, and after each accept in a namespace whose service
+  is at zero, list the services at zero and the files in their namespace's
+  `latest/`. Each service is named `<prefix>-<env>-vkg-<namespaceId>`.
+
+  ```bash
+  cluster=<prefix>-<env>-vkg-cluster
+  for svc in $(aws ecs list-services --cluster "$cluster" --query 'serviceArns[]' --output text); do
+    aws ecs describe-services --cluster "$cluster" --services "$svc" \
+      --query 'services[?desiredCount==`0`].serviceName' --output text
+  done
+  aws s3 ls s3://<prefix>-<env>-ontology-artifacts-<account>/ontologies/<namespaceId>/latest/
+  ```
+
+  Scale a service to one task when its `latest/` holds an ontology file (`.ttl`
+  or `.owl`) and a mapping file (`.r2rml` or `.obda`). Restore the minimum of
+  one first, as the previous release sets it when it creates a service, then
+  the task count:
+
+  ```bash
+  aws application-autoscaling register-scalable-target --service-namespace ecs \
+    --scalable-dimension ecs:service:DesiredCount \
+    --resource-id service/<prefix>-<env>-vkg-cluster/<prefix>-<env>-vkg-<namespaceId> \
+    --min-capacity 1 --max-capacity 3
+  aws ecs update-service --cluster <prefix>-<env>-vkg-cluster \
+    --service <prefix>-<env>-vkg-<namespaceId> --desired-count 1
+  ```
+
+  Without both files its task starts degraded and answers no query, so leave a
+  documents-only namespace at zero.
+- **The first accept after the revert rebuilds the mapping from every accepted
+  proposal.** The previous code merges the proposal into the served graph, then
+  writes `latest/mappings.r2rml` from the R2RML stored on every proposal of the
+  ontology that reads `accepted`. Under this release a proposal reads
+  `accepted` once its version is published, deployed or not, and a proposal
+  accepted from the Ontology designer keeps its own R2RML: the draft's edits are
+  in the version, not on the proposal. So in a namespace with a version that
+  was published and never deployed, or rolled back from, or with an accept from
+  the designer, that first accept can write a mapping that does not match what
+  Neptune serves. It maps the terms of versions that are not served, and the
+  IRIs that a designer rename, merge or delete removed, and none of the IRIs a
+  rename introduced. Find these namespaces before the revert, since the
+  previous code has no ListOntologyVersions: the newest `PUBLISHED` version is
+  not the `activeVersion`, or GetProposal returns `studio` for one of the
+  accepted proposals. After the revert, delete the induced ontology of each and
+  induce again instead of accepting into it: the delete also deletes the
+  ontology's proposals, so the next accept writes a mapping from the new
+  proposals only. The previous code has no designer, so designer edits do not
+  survive the revert either way. Where the only cause is a newer version that
+  was not deployed, deploying the newest version before the revert also avoids
+  the mismatch, if you want that version served.
+
+**Upgrading again after a revert.** A namespace with a published version from
+before the revert captures no new v1 when you update to this release again: its
+next accept builds on the newest of those versions that was not retired, as if
+there had been no revert, or on none if its induced ontology was deleted before
+the revert. None of them holds what accepts under the previous code changed, so
+the deployment of the version that accept publishes (the accept starts one by
+default) drops those changes, and it serves again an ontology that the previous
+code deleted, if the version builds on that ontology's versions. Accepting again
+a proposal that the previous code accepted publishes nothing: the proposal reads
+`accepted`, and AcceptProposal answers `accepted` for it without publishing. So
+after the update, delete the induced ontology of each namespace that accepted or
+deleted an ontology under the previous code, then induce again and accept. This
+release's delete retires the namespace's versions (see [Ontology
+versions](ontologies.md#ontology-versions)), so that accept starts a new version
+history without a parent. Where the previous code deleted the induced ontology
+and nothing was accepted there since, there is no ontology to delete: deploy one
+of the namespace's versions from **Ontology › Induction › Versions** first,
+which serves that ontology again until you delete it.
+
+### Upgrading to a release with ingestion runs
+
+The release that adds ingestion runs ([Ingestion Runs](sources.md#ingestion-runs))
+cannot finish a document ingestion that an earlier release started. Upgrade to
+it with nothing in flight:
+
+- No document source reads `REGISTERED`, `SCANNING`,
+  `SCANNING_ENTITY_EXTRACTION`, `SCANNING_KG_BUILD` or `DELETING`.
+- `<prefix>-<env>-sources-doc-ingestion-queue` is empty, and no source create,
+  re-scan or delete runs until the deploy finishes.
+- No ingestion execution that started before the upgrade is redriven.
+
+One exception: a `REGISTERED` source whose only pending message is in
+`<prefix>-<env>-sources-doc-ingestion-dlq` may stay. You do not need to redrive
+that queue. The release consumes it itself: it sends each message back to the
+ingestion queue once, after 60 seconds, and the trigger adopts it as the
+source's first run. If the message is dead-lettered again, the source is set to
+`SCAN_FAILED` and you can re-scan it. Do not redrive the queue by hand, because
+a manual redrive races the automatic one.
+
+An upgrade with an ingestion in flight can leave a source in `DELETING`, or in
+`REGISTERED` with no message in either queue. Re-scan and delete both refuse
+those states. To recover, set the source item's `status` in the sources table to
+`SCAN_FAILED` (then re-scan it) or to `DELETE_FAILED` (then delete it again).
+
+### Rolling back to an earlier release
+
+An earlier release that has no graph sources or governed metrics cannot read some of the data this release writes. Check these before you redeploy one:
+
+- **v0.3.11 and its graph-source switch.** v0.3.11 knows graph sources but deploys them only with `-c graph_sources=on` (or `SCL_GRAPH_SOURCES=on`), off by default. Roll back to it with that setting when any namespace has a graph source; without it, questions are no longer answered from those sources.
+- **Graph sources (`RDF_SPARQL`).** An earlier release does not know this source type. In a namespace that has a graph source, `ListSources` fails, and so does `GetSource` on the graph source. Delete the namespace's graph sources before you roll back, or expect those calls to fail until you upgrade again.
+- **Vision PDF extraction.** An earlier release ignores a source's `pdfTextExtraction`, so a rescan of a `vision_llm` source there reads its PDFs from their text layer (or OCR) without saying so. Rescan those sources after you upgrade again.
+- **Graph sources read as SQL sources.** An earlier release treats every database source as a SQL source, so in a namespace whose only database source is a graph source it still runs its SQL tiers, which have no tables to query.
+- **Governed metrics.** Segments, entities and composed metrics are stored only in their governed form, which an earlier release does not read, so its API does not list or serve them. A SQL-statement metric is also stored in the earlier form, so it keeps being served. Writing governed objects cannot be undone: nothing converts them back into the earlier form.
+- **Ossie, COA-native and metric-record files.** An earlier release has no `ImportMetrics` with `documentFormat: "ossie"`, `ImportMetrics` with `documentFormat: "coa-native"` or `ImportMetrics` with `documentFormat: "metric-records"` route, so it imports none of these files. A release that imports Ossie files but not fragment metrics refuses the whole of a file exported with `fragmentMetrics=true` (`400`, `undeclared_field`), because the metrics' COA entry `fragmentMetric` is a field it does not declare. The default export leaves each fragment metric out as a `fragment_metric` loss, and such a release imports that file.
+- **Ingestion runs and stopped ingestions.** Roll the sources and serve stacks back together, with no document ingestion or stop in flight. An earlier release has no `STOPPING`, `SCAN_STOPPED` or `STOP_FAILED` status, so in a namespace with such a source `ListSources` fails, and so does `GetSource` on that source. Before you roll back, wait for `STOPPING` to end, then re-scan each `SCAN_STOPPED` source until it completes and delete each `STOP_FAILED` one (or stop it again first). Its knowledge graph build reads every file under `{namespaceId}/staging/{sourceId}/`, including each run's staging that this release keeps, so its next re-scan builds every kept copy again. Its serve has no run filter, so answers can hold more than one run's copy of a file. A sources stack rolled back without serve leaves serve answering from each source's last committed run, without what the earlier release builds afterwards.
+- **Graph metrics filtered by a segment.** A release that imports COA-native files but not graph metrics filtered by a segment refuses the whole of a COA-native file that holds one (`400`, `unreachable_dimension`); the same file without that metric imports. A filtered graph metric already stored answers `unknown_metric` there when evaluated, never a wrong value.
+
 ## Tearing Down
 
 ```bash
@@ -1457,10 +2254,24 @@ This runs `scripts/destroy.sh dev`, which orchestrates teardown of resources CFN
 4. **Deletes the Cloud Map services** the VKG reload Lambda registered in the private DNS namespace, which CloudFormation cannot delete while they exist.
 5. **Force-deletes the DataZone domain** via `delete-domain --skip-deletion-check`, which cascades through every project, asset, and asset type under it — CloudFormation's own delete can't do this (see [FAQ](#why-does-namespace-stack-fail-to-delete-with-domain-not-empty)).
 6. **Starts deleting the connector stacks** (`<PREFIX>-dev-*-coa-connector`), which are separate CDK apps; step 8 waits for them. Then **deletes the federated Glue connections of registered database sources**, with their federated catalogs and Lake Formation registrations, the way deleting a source through the API does: the sources service creates them at runtime, so no stack deletes them, and each keeps an ENI in the network stack's connector security group. Glue deletes no connection its federated catalog still uses, and only a Lake Formation data lake administrator can drop those catalogs: run the teardown as one, or delete your database sources through the API first. See [A database source's Glue connection keeps the network stack](#a-database-sources-glue-connection-keeps-the-network-stack).
-7. **Runs `cdk destroy` on every stack except network**, re-running it past the failures teardown is known to hit: a runtime security group AWS still holds and a runtime AgentCore is still deleting (the stack is deleted again with either kept out), and an access-log bucket that refilled after it was emptied.
+7. **Runs `cdk destroy` on every stack except network**, re-running it past the failures teardown is known to hit: a runtime security group AWS still holds and a runtime AgentCore is still deleting (the stack is deleted again with either kept out), and an access-log bucket that refilled after it was emptied. It empties a bucket, every version of it, only when the name is one of that stack's own access-log buckets in the approved account, and never in `prod`, which retains them.
 8. **Finishes the network stack**: waits for the connector stacks, deletes any federated Glue connection created meanwhile and waits up to 30 minutes for Glue to release those connections' ENIs, deletes detached Lambda ENIs and the kept runtime security groups once AWS has released their ENIs, then the stack. If GuardDuty Runtime Monitoring added its endpoint and security group to the VPC, it deletes them first, but only with `SCL_DESTROY_DELETE_GUARDDUTY_ENDPOINT=1`; without it the run fails (exit 1) and prints their IDs and how to remove them. See [GuardDuty Runtime Monitoring endpoint blocks the VPC](#guardduty-runtime-monitoring-endpoint-blocks-the-vpc).
 
+**Per-namespace VKG task roles are not removed by `make destroy-dev`.** The reload Lambda creates one global IAM role per namespace, `<prefix>-<env>-vkg-task-<namespace>`, outside CloudFormation (see [VKG per-namespace task roles](#vkg-per-namespace-task-roles)). Deleting a namespace removes that namespace's own role — its inline policy, then the role — but `destroy.sh` does not, so a role for any namespace that still existed at teardown survives `make destroy-dev`. A leftover role also blocks deletion of the `<prefix>-<env>-vkg-task-boundary` managed policy it carries as its permissions boundary. Delete the namespaces first (so the deletion pipeline removes their roles), or remove any leftovers by hand — inline policies first, then the role:
+
+```bash
+for role in $(aws iam list-roles \
+  --query "Roles[?starts_with(RoleName, '<prefix>-<env>-vkg-task-')].RoleName" --output text); do
+  for pol in $(aws iam list-role-policies --role-name "$role" --query PolicyNames --output text); do
+    aws iam delete-role-policy --role-name "$role" --policy-name "$pol"
+  done
+  aws iam delete-role --role-name "$role"
+done
+```
+
 One run deletes everything that runs continuously: Neptune, OpenSearch Serverless, the Fargate services, the NAT gateway and the interface endpoints. If AWS still holds the runtimes' ENIs, what remains until the next run is the VPC, its subnets and two security groups, which AWS does not charge for ([Amazon VPC pricing](https://docs.aws.amazon.com/vpc/latest/userguide/what-is-amazon-vpc.html#pricing)); with an imported VPC (`SCL_VPC_ID`), only the two security groups. The script then **exits 3** and prints what is left, when the runtimes were deleted, and the commands to delete the rest by hand. Run `make destroy-dev` again after that (AWS releases the ENIs up to 8 hours after the runtimes were deleted), or set `SCL_ENI_WAIT_MAX_SECONDS` to wait in one run. It defers only while AgentCore's own ENIs hold what is left: anything else that keeps the network stack or a runtime security group is a failure (exit 1), and the script lists it.
+
+**The example demo graph cluster outlives its stack.** In the separate `examples/affinity-graph` app, the `<prefix>-<env>-demo-graph` cluster and instance are retained, with deletion protection on, and their identifiers are fixed, so the same prefix and env cannot create them again while they exist. To remove them, turn deletion protection off on the cluster, then delete the instance and the cluster.
 
 To deploy again before that, use another `SCL_PREFIX`. With a VPC COA created, the same prefix cannot be deployed until the teardown has finished: its network stack is still being deleted or in `DELETE_FAILED`, which CloudFormation cannot deploy over, so `make deploy-dev` stops in preflight and says when AWS releases the ENIs.
 
@@ -1476,7 +2287,8 @@ Additional destroy-specific variables:
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `SCL_DESTROY_YES` | unset | Set to `1` to skip the interactive confirmation prompt (e.g. in CI). |
+| `SCL_DESTROY_YES` | unset | Set to `1`, together with `SCL_DESTROY_ACCOUNT`, to skip the interactive confirmation prompt (e.g. in CI). A run without a terminal needs both, or it stops before deleting anything. |
+| `SCL_DESTROY_ACCOUNT` | unset | The AWS account ID the teardown may delete in. Required with `SCL_DESTROY_YES=1` and without a terminal; when it is not the account of the credentials, the script stops before deleting anything. |
 | `SCL_DESTROY_DELETE_GUARDDUTY_ENDPOINT` | unset | Set to `1` to let step 8 delete the endpoint and security group GuardDuty Runtime Monitoring added to the VPC COA created. See [GuardDuty Runtime Monitoring endpoint blocks the VPC](#guardduty-runtime-monitoring-endpoint-blocks-the-vpc). |
 | `SCL_ENI_WAIT_MAX_SECONDS` | `0` | Step 8: how long to wait for AWS to release the runtimes' ENIs before exiting 3. The wait starts once the NAT gateway and endpoints are deleted; `32400` (9 h) finishes in one run. |
 | `SCL_DESTROY_CONCURRENCY` | `4` | Stacks `cdk destroy` deletes in parallel, dependencies permitting. |
@@ -1558,6 +2370,31 @@ aws sqs start-message-move-task --source-arn <sources-delete-dlq ARN>
 ```
 
 A source that reads `DELETE_FAILED` can instead be retried with another `DELETE`.
+
+### A document source stays in `STOPPING`
+
+**Cause:** the run cleanup for a stop ended without recording its outcome on the
+source. Either its execution timed out or was aborted, or the
+`sources-doc-run-cleanup` Lambda could not process the execution's status event,
+which then moved to `sources-doc-run-cleanup-reaper-dlq` and raised the
+`run-cleanup-reaper-dlq` alarm. Re-scan and delete return `409` while the source
+reads `STOPPING`.
+
+**Fix:** read the message to find the source. Its body is the Step Functions
+status event, and `detail.input` holds `namespace_id`, `doc_source_id` and
+`run_id`:
+
+```bash
+aws sqs receive-message --queue-url <sources-doc-run-cleanup-reaper-dlq URL> \
+  --attribute-names All --message-attribute-names All
+```
+
+Then stop the source's run again (`StopSourceIngestion` with its current
+`currentRunId` and `ingestionGeneration`, or **Retry stop** in the console). The
+stop sees the closed cleanup and starts the next attempt. There is nothing to
+redrive: the queue is the Lambda's asynchronous-invocation dead-letter queue,
+not an SQS source, so the message can only be read and deleted. Delete it once
+the source reads `SCAN_STOPPED` or `STOP_FAILED`.
 
 ### AgentCore ENIs outlive the runtimes
 
@@ -1724,11 +2561,11 @@ make destroy-dev
 
 **Cause:** same upstream `Custom::S3AutoDeleteObjects` race as above, just surfacing as leftover objects instead of a tag-check failure.
 
-**Fix:** force-delete every object version, then retry:
+**Fix:** force-delete every object version, then retry. `--expected-bucket-owner` makes both calls fail unless the bucket is in your account. If the script printed "NOT EMPTIED" for the bucket, it is not one of the stack's own access-log buckets: find out who owns it and what it holds before deleting anything.
 
 ```bash
-aws s3api delete-objects --bucket <bucket-name> --region <REGION> --delete "$(
-  aws s3api list-object-versions --bucket <bucket-name> --region <REGION> \
+aws s3api delete-objects --bucket <bucket-name> --region <REGION> --expected-bucket-owner <ACCOUNT_ID> --delete "$(
+  aws s3api list-object-versions --bucket <bucket-name> --region <REGION> --expected-bucket-owner <ACCOUNT_ID> \
     --output json --query '{Objects: Versions[].{Key:Key,VersionId:VersionId}}')"
 make destroy-dev
 ```
@@ -1768,7 +2605,7 @@ mapping if a stack has since been refactored.
 |---------|----------|-----------------|
 | **Amazon VPC** (EC2) | Private networking for all compute; Lambdas and tasks are VPC-bound | `network`, and every service stack |
 | **AWS Lambda** | API handlers, workers, custom resources, ontology reload | `api`, `data-layer`, `sources`, `ontology`, `vkg`, `namespace`, `metric-service`, `serve` |
-| **Amazon ECS on Fargate** | Long-running containers: enrichment, doc ingestion, Ontop VKG | `sources`, `ontology`, `vkg` |
+| **Amazon ECS on Fargate** | Long-running containers: enrichment, document preprocessing/KG build, Ontop VKG | `sources`, `ontology`, `vkg` |
 | **Amazon Neptune** | Knowledge-graph store (RDF/SPARQL) | `storage` |
 | **Amazon OpenSearch Serverless** | Vector search for retrieval and grounding | `storage` (collection); `sources`, `ontology`, `serve`, `metric-service` (access policies) |
 | **Amazon DynamoDB** | Job/proposal state, roles, grants, Cedar policies, sessions | `authnz`, `api`, `sources`, `ontology`, `namespace`, `metric-service`, `serve`, `mcp` |
@@ -1828,10 +2665,10 @@ own applied values with the commands that follow.
 | **VPC** | VPCs per Region (`L-F678F1CE`) | 5 | A first deploy creates one VPC unless `SCL_VPC_ID` is set; updates reuse it. Preflight-checked — see [Service Quotas](#service-quotas) |
 | **VPC** | Internet gateways per Region (`L-A4707A72`) | 5 | The new VPC gets one for its public subnets; same conditions as the VPC. Preflight-checked |
 | **EC2** | EC2-VPC Elastic IPs (`L-0263D0A3`) | 5 | The NAT gateway takes one. Shared region-wide with EC2 instances, other NAT gateways and internet-facing Network Load Balancers that use Elastic IPs (Application Load Balancers don't), so it can be full while VPCs are not. Preflight-checked |
-| **Lambda** | Concurrent executions (`L-B99A9384`) | 1,000 (10 on some new accounts) | Two functions reserve concurrency (default 5 each). Preflight-checked — see [Lambda reserved concurrency](#lambda-reserved-concurrency) |
-| **ECS / Fargate** | Fargate On-Demand vCPU resource count (`L-3032A538`) | **6** | **The tightest fit here.** Tasks are 2 vCPU / 8 GB and 4 vCPU / 16 GB, and VKG runs one service **per namespace** — so a single enrichment task plus two namespaces' VKG services can exhaust the default |
+| **Lambda** | Concurrent executions (`L-B99A9384`) | 1,000 (10 on some new accounts) | The VKG reload function reserves concurrency (default 5). Preflight-checked — see [Lambda reserved concurrency](#lambda-reserved-concurrency) |
+| **ECS / Fargate** | Fargate On-Demand vCPU resource count (`L-3032A538`) | **6** | **The tightest fit here.** Document preprocessing is 4 vCPU / 8 GB, KG build is 4 vCPU / 16 GB, and VKG runs one service **per namespace**, of up to 3 tasks under load — one ingestion can consume most or all of a reduced default quota. Up to `doc_ingestion_max_concurrency` (CDK context, default **2**) document ingestions run at once, so two 4 vCPU tasks can need 8 vCPU: on a 6 vCPU quota, set it to `1` or raise the quota |
 | **OpenSearch Serverless** | Indexing max OCU (`L-50FA809B`), search max OCU (`L-4E98D4EB`) | 10 each | Shared by every deployment in the account, and below the default `aoss_max_ocu` of 96, so they cap the collection group's ceiling — see [OpenSearch Serverless (OCU) capacity configuration](#opensearch-serverless-ocu-capacity-configuration) |
-| **Amazon Bedrock** | Per-model invocation TPM / RPM — one quota per model **per inference profile** (e.g. `L-CCA5DF70`, cross-region RPM for Claude Haiku 4.5) | Varies widely by model (hundreds of thousands to hundreds of millions of tokens/min) | Induction throughput is bounded by model tokens-per-minute far more often than by compute; a large scan can hit it. Look up the four models in [Bedrock model availability](#bedrock-model-availability) for the profile you actually invoke |
+| **Amazon Bedrock** | Per-model invocation TPM / RPM — one quota per model **per inference profile** (e.g. `L-CCA5DF70`, cross-region RPM for Claude Haiku 4.5) | Varies widely by model (hundreds of thousands to hundreds of millions of tokens/min) | Induction throughput is bounded by model tokens-per-minute far more often than by compute; a large scan can hit it. Look up the five models in [Bedrock model availability](#bedrock-model-availability) for the profile you actually invoke |
 | **Amazon Athena** | Active DML queries (`L-FC5F6546`) | 200 | Concurrent structured queries at serve time share this pool |
 | **Amazon Neptune** | DB instances (`L-368A3E00`) | 40 | Deploy creates one instance. The more likely constraint is not the count but whether the `db.r8g.large` Graviton class is offered in your region and AZ |
 | **Amazon Textract** | `DetectDocumentText` TPS (`L-75788A8B`) | 25 | Only relevant if ingesting scanned documents at volume |
@@ -1903,24 +2740,29 @@ teardown taking longer than deploy, and see [Tearing Down](#tearing-down).
 **Per-namespace resources scale with tenant count.** VKG runs one ECS service
 per namespace, created by the ontology-reload Lambda rather than CloudFormation.
 Fargate task count, ENIs, and Cloud Map registrations therefore grow as
-namespaces are added — relevant to the Fargate vCPU and ENI quotas in
+namespaces are added, by up to 3 VKG tasks per namespace under load (see
+[VKG Task Sizing](#vkg-task-sizing)). That is relevant to the Fargate vCPU and ENI quotas in
 [A.3](#a3-quotas-to-check-before-deploying), and the reason those quotas are
 worth checking against your expected namespace count rather than against a
 single-namespace evaluation.
 
 Each of those services also has its own task-definition family,
 `<prefix>-<env>-vkg-<namespaceId>`, registered by the reload Lambda. When it
-starts an update or a provision, the Lambda deregisters the family's older
-revisions, but keeps every revision a PRIMARY or ACTIVE deployment still uses
-(the ECS circuit breaker rolls back to the last completed one) and any newer
-revision a concurrent reload registered. So during a rollout a family can have
-more than one ACTIVE revision. When the invocation runs low on time, the
-Lambda stops the cleanup and leaves the rest for the next reload (log event
-`task_defs_deregister_deferred`). Deleting a namespace deletes its service, its
-revisions and its log groups. If the service delete fails, the revisions and log
-groups are kept: the namespace delete ends in `DELETE_FAILED` and deletes them
-when you retry it. `make destroy-dev` deregisters the revisions for the whole
-deployment.
+starts an update or a provision, or scales a service down to zero, the Lambda
+deregisters the family's older revisions, but keeps every revision a PRIMARY or
+ACTIVE deployment still uses (the ECS circuit breaker rolls back to the last
+completed one) and any newer revision a concurrent reload registered. So during
+a rollout a family can have more than one ACTIVE revision. When the invocation
+runs low on time, the Lambda stops the cleanup and leaves the rest for the next
+reload (log event `task_defs_deregister_deferred`). A scale-down skips a
+service that is already at zero, cleanup included, so the older revisions such
+a service still has are deregistered at its next scale-up or when the namespace
+is deleted: a cleanup deferred for lack of time is not resumed while the
+service stays at zero.
+Deleting a namespace deletes its service, its revisions and its log groups. If
+the service delete fails, the revisions and log groups are kept: the namespace
+delete ends in `DELETE_FAILED` and deletes them when you retry it.
+`make destroy-dev` deregisters the revisions for the whole deployment.
 
 **VKG log groups.** Each service logs to `/ecs/<prefix>-<env>-vkg-<namespaceId>`.
 The reload Lambda creates the group with 30-day retention before it registers a
@@ -1936,17 +2778,21 @@ and you delete legacy groups that never got retention by hand.
 
 A service at zero tasks stays there until something sets its desired count
 again: a forced deployment keeps the count, and the CPU target-tracking policy
-cannot scale out from zero. So when a reload or a sweep finds a service at zero,
-the Lambda registers the service's auto scaling again with the settings it gets
-at provision time (MinCapacity 1, MaxCapacity 3 and the CPU target-tracking
-policy), which replaces any change made to them by hand, and then sets the
-desired count to 1. That brings back a service someone scaled to zero by hand,
-and one that a newer release scaled down before it was rolled back. The
-`reload_triggered` log event then has `"scaled_up_from_zero": true` and
-`"min_capacity_restored"`. If registering the auto scaling fails, the service
-still gets its task, but MinCapacity stays 0, so the Lambda also emits
-`ReloadFailed` and the reload alarm fires; the `autoscaling_failed` log event has
-the error.
+cannot scale out from zero. So when a reload or a sweep finds a service at zero
+while the namespace's `latest/` holds the ontology file and the mapping file the
+VKG loads, the Lambda registers the service's auto scaling again with the
+settings it gets at provision time (MinCapacity 1, MaxCapacity 3 and the CPU
+target-tracking policy), which replaces any change made to them by hand, and
+then sets the desired count to 1. Without those files it leaves the service at
+zero. That brings back a service someone scaled to zero by hand, and one the
+Lambda scaled to zero while its namespace had nothing to load, once a deploy
+gives the namespace files again. The `reload_triggered` log event then has
+`"scaled_up_from_zero": true` and `"min_capacity_restored"`. If either auto
+scaling call fails (the scalable target or its CPU policy), the service still
+gets its task, `"min_capacity_restored"` is `false` and the Lambda also emits
+`ReloadFailed`, which fires the reload alarm; the `autoscaling_failed` log event
+has the error and, for an AWS API error, its error code. MinCapacity stays 0
+only when the scalable target call failed.
 
 **Runtime-only services expand the IAM and regional surface.** The services in
 [A.2](#a2-services-called-at-runtime-but-not-provisioned) — Athena, Glue, Lake

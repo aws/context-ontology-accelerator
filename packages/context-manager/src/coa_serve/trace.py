@@ -59,6 +59,9 @@ class TraceCollector:
         parallel_group: str | None = None,
         wall_ms: int | None = None,
         graph_seed_mode: str | None = None,
+        conformance_warnings: list[dict] | None = None,
+        flagged_rows: list[int] | None = None,
+        flagged_row_count: int | None = None,
     ) -> None:
         """Append a trace step and fire the on_record callback if configured.
 
@@ -72,6 +75,11 @@ class TraceCollector:
             wall_ms: Optional wall-clock elapsed time for a parallel group.
             graph_seed_mode: Optional label for how the graph_traverse step
                 obtained its seeds ('uri_hop' or 'keyword').
+            conformance_warnings: Optional per-row SHACL conformance warnings
+                attached to a ``shacl_validate`` step.
+            flagged_rows: Optional positions of every flagged result row (capped),
+                kept apart from the capped ``conformance_warnings``.
+            flagged_row_count: Optional total of distinct flagged rows.
         """
         ts = TraceStep(
             step=step,
@@ -82,6 +90,9 @@ class TraceCollector:
             parallel_group=parallel_group,
             wall_ms=wall_ms,
             graph_seed_mode=graph_seed_mode,
+            conformance_warnings=conformance_warnings,
+            flagged_rows=flagged_rows,
+            flagged_row_count=flagged_row_count,
         )
         self._steps.append(ts)
         self._fire_callback(ts)
@@ -102,7 +113,21 @@ class TraceCollector:
                 parallel_group=s.get("parallelGroup"),
                 wall_ms=s.get("wallMs"),
                 graph_seed_mode=s.get("graphSeedMode"),
+                conformance_warnings=s.get("conformanceWarnings"),
+                flagged_rows=s.get("flaggedRows"),
+                flagged_row_count=s.get("flaggedRowCount"),
             )
+            self._steps.append(ts)
+            self._fire_callback(ts)
+
+    def absorb(self, other: TraceCollector) -> None:
+        """Append ``other``'s steps, in order, as if they had been recorded here.
+
+        Each step fires this collector's ``on_record`` callback, so steps a
+        compound part or task step recorded into its own unstreamed collector
+        reach the client only when the caller absorbs them.
+        """
+        for ts in other.steps:
             self._steps.append(ts)
             self._fire_callback(ts)
 

@@ -38,6 +38,15 @@ class TestResolveNamespaceId:
         assert resolve_namespace_id("bird-benchmark", table) == _UUID
         table.get_item.assert_called_once_with(Key={"PK": "NS_NAME#bird-benchmark", "SK": "RESERVATION"})
 
+    def test_malformed_reservation_uuid_fails_before_cache_insertion(self):
+        table = MagicMock()
+        table.get_item.return_value = {"Item": {"namespaceId": "not-a-uuid"}}
+
+        with pytest.raises(ValueError, match="valid namespace ID"):
+            resolve_namespace_id("bird-benchmark", table)
+
+        assert "bird-benchmark" not in namespace_resolver._RESOLVE_CACHE
+
     def test_uuid_without_metadata_falls_back_to_uuid(self):
         table = MagicMock()
         # First lookup (NS#uuid METADATA) misses, name reservation also misses

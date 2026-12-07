@@ -49,6 +49,8 @@ Edit `public/runtime-config.json`:
   "region": "us-east-1",
   "authority": "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_XXXXX",
   "clientId": "your-oauth-client-id",
+  "groupClaim": "groups",
+  "scope": "openid email profile",
   "apiEndpoint": "https://your-api.execute-api.us-east-1.amazonaws.com/prod/",
   "wsEndpoint": "wss://your-api.execute-api.us-east-1.amazonaws.com/prod",
   "version": "0.1.0"
@@ -60,9 +62,12 @@ Edit `public/runtime-config.json`:
 | `region`      | Yes      | AWS region                                                                                                             |
 | `authority`   | Yes      | OIDC issuer URL (Cognito User Pool or generic OIDC)                                                                    |
 | `clientId`    | Yes      | OAuth client ID                                                                                                        |
+| `groupClaim`  | No       | ID-token claim the Profile page reads group memberships from, matching the authorizer's `GROUP_CLAIM_NAME`. When set, groups come from this claim alone; when unset, a list of well-known names (`cognito:groups`, `groups`, ...) is tried. Auto-populated at deploy time from the IdP config |
+| `scope`       | No       | OAuth scopes the app requests, space-delimited. Defaults to `openid email profile`. Auto-populated at deploy time with the standard scopes plus any `oidcSettings.extraScopes`, so an IdP that gates a claim behind a custom scope returns it |
 | `apiEndpoint` | No       | Backend API base URL (falls back to relative `/api`)                                                                   |
 | `wsEndpoint`  | No       | WebSocket endpoint for Playground chat (relative or absolute)                                                          |
 | `version`     | No       | Deployed monorepo version, auto-populated from the repo-root `VERSION` file at deploy time; shown as a badge in the UI |
+| `evaluatePanel` | No     | Show the namespace **Evaluate** page (structured EvaluateMetrics calls). The catalog route is deployed through the metric-service API. The panel is off by default; deploy with CDK context `-c evaluate_panel=true` to enable it |
 
 ### Run
 
@@ -93,7 +98,7 @@ npm run test
 End-to-end browser tests live under `tests/e2e/` and drive a real headless
 Chromium against a **deployed** environment (not the local build). They cover
 the core steward/analyst journeys: auth, namespaces, data-source onboarding,
-metrics, grants, and the Playground.
+metrics, grants, the Playground, and the Ontology designer.
 
 #### One-time setup
 
@@ -123,6 +128,30 @@ id, so it has no default — the same rule the credentials above follow:
 
 That spec is also gated behind `E2E_SLOW` (it runs a real scan and enrichment,
 several minutes), so it needs both `E2E_SLOW=1` and `E2E_GLUE_CATALOG_ID` to run.
+
+The Ontology designer specs (`--project=ontology-designer`) run on a draft that
+is already open, because inducing one takes minutes. Neither id has a default:
+the draft spec skips unless both are set, the Versions spec unless the
+namespace id is.
+
+| Variable                    | Required                              | Description                                                                                                                                                                                                                                                                                          |
+| --------------------------- | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `E2E_DESIGNER_NAMESPACE_ID` | Yes (for the ontology-designer specs) | Namespace with a deployed ontology version and a proposal open in the Ontology designer.                                                                                                                                                                                                             |
+| `E2E_DESIGNER_PROPOSAL_ID`  | Yes (for the draft spec)              | That proposal, with a label: the first test checks that the proposal page and the designer show the same title, and without a label they fall back to different ones. Its draft needs an editable class with a label of its own and a class with no table mapping (a class from documents has none). |
+
+The specs need a test user who may see the namespace's ontology: a data analyst
+may not, so for one the designer and the Ontology page show a no-access notice
+instead. The label change test also needs one who may change it: for a platform
+viewer, the Inspector is read only and has no Label box.
+
+They accept, deploy, roll back and delete nothing. The one write, a class label
+change, is undone by the test, and the fixture puts the label back through the
+API if the test fails first, so the draft keeps its content. Its history grows,
+though: each run adds two revisions and two History entries (the change, then
+its undo, both listed under **All entries** and neither under the default
+**Changes in effect**), and afterwards Redo holds the change, so pressing Redo
+renames the class to `e2e-designer-<epoch>-<worker>`. Like any change, the
+test's clears what Redo held before it.
 
 The metric display-label spec (`specs/metrics/display-label.spec.ts`) creates a
 metric, which needs an APPROVED database source, so it runs in an existing
@@ -248,10 +277,13 @@ main.tsx
 | `/namespaces/:id/ontology/proposals/:proposalId` | `ProposalDetailPage`        | Proposal detail (accept/reject/validate)                                       |
 | `/namespaces/:id/ontology/graph`                 | `GraphSearchPage`           | Explorer — Classes graph/list, ontology inventory, and inducted sources tabs   |
 | `/namespaces/:id/ontology/induced`               | `InducedOntologyDetailPage` | Induced-ontology detail — browse its classes, relationships, and axioms        |
-| `/namespaces/:id/metrics`                        | `MetricList`                | Metric list with OSI import/export                                             |
-| `/namespaces/:id/metrics/create`                 | `MetricForm`                | Create metric form (multi-dialect SQL editor)                                  |
+| `/namespaces/:id/metrics`                        | `MetricList`                | Metric list; import and export as OSI 1.0, Ossie 0.2 or COA-native             |
+| `/namespaces/:id/metrics/create`                 | `MetricForm`                | Create metric: SQL builder or raw SQL, a graph metric, or a pasted definition  |
 | `/namespaces/:id/metrics/:name`                  | `MetricDetail`              | Metric detail view                                                             |
 | `/namespaces/:id/metrics/:name/edit`             | `MetricForm`                | Edit metric (same form, pre-populated)                                         |
+| `/namespaces/:id/graph-metrics/:segmentId`       | `GraphMetricDetail`         | Graph (SPARQL) metric detail                                                   |
+| `/namespaces/:id/graph-metrics/:segmentId/edit`  | `MetricForm`                | Edit a graph metric (the graph form, pre-populated)                            |
+| `/namespaces/:id/evaluate`                       | `EvaluateMetrics`           | Evaluate page (structured EvaluateMetrics calls); only with `evaluatePanel` on |
 | `/identity`                                      | `IdentityPage`              | Platform-scoped grants (platform-admin/viewer) + platform roles                |
 | `/profile`                                       | `ProfilePage`               | Current user profile, token info, group memberships                            |
 | `/playground`                                    | `Playground`                | Interactive query playground (WebSocket chat)                                  |

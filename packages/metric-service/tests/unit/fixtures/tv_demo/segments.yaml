@@ -1,0 +1,20 @@
+version: 0.2.0.dev0
+name: tv_demo
+datasets:
+- name: households
+  source: SELECT DISTINCT ?member WHERE { GRAPH <https://example.test/tv/graph> {
+    ?member ?predicate ?object . FILTER (?predicate IN (<https://example.test/tv/schema/watched>))
+    } }
+custom_extensions:
+- vendor_name: COA
+  data: '{"profile": "coa.parameterized-metrics", "profileVersion": "0.1.0", "source":
+    {"id": "tv", "graph": "https://example.test/tv/graph", "allowedPredicates": ["http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "https://example.test/tv/schema/content",
+    "https://example.test/tv/schema/genre", "https://example.test/tv/schema/minutes",
+    "https://example.test/tv/schema/watched"]}, "metrics": [{"queryBackend": "SPARQL",
+    "dataSourceId": "tv", "memberKey": "?member", "name": "watched_genre", "body":
+    "?member <https://example.test/tv/schema/watched> ?event .\n?event <https://example.test/tv/schema/content>
+    ?show .\n?show <https://example.test/tv/schema/genre> ?genre .\n?event <https://example.test/tv/schema/minutes>
+    ?minutes .\nFILTER (?minutes >= ?minMinutes)", "parameters": {"genre": {"type":
+    "entity", "binding": {"kind": "iri"}}, "minMinutes": {"type": "number", "default":
+    30, "minimum": 0, "maximum": 600, "binding": {"kind": "literal", "datatype": "http://www.w3.org/2001/XMLSchema#decimal"}}},
+    "presets": {"heavy viewers": {"minMinutes": 120}}}]}'

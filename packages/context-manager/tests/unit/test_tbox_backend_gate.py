@@ -187,3 +187,79 @@ class TestEveryFetchIsBackendGated:
     async def test_the_entity_fetch_keeps_graph_classes_out_of_sql(self):
         builder = TBoxContextBuilder(_RdflibGraphClient(_dataset()), _TEMPLATE)
         _sql_only(*await builder._fetch_by_entities("order ticket case customer", _NS, backend=StructuredBackend.SQL))
+
+
+def _with_shared_marked_terms() -> Dataset:
+    """The mixed fixture plus an attribute and a relationship that SQL and graph classes share.
+
+    One upload maps Order and Customer by R2RML and binds Ticket and Case to a graph
+    source. No PredicateObjectMap maps ``status`` (of Order and of Ticket) or ``escalatedTo``
+    (from Order or Case, to Customer or Ticket), and one of their ends is mapped, so ingest
+    marks both ``coa:isMapped false``.
+    """
+    ds = _dataset()
+    g = ds.graph(_GRAPH)
+    g.add((EX.status, RDF.type, OWL.DatatypeProperty))
+    g.add((EX.status, RDFS.range, XSD.string))
+    g.add((EX.status, RDFS.label, Literal("status")))
+    g.add((EX.escalatedTo, RDF.type, OWL.ObjectProperty))
+    g.add((EX.escalatedTo, RDFS.label, Literal("escalated to")))
+    for domain in (EX.Order, EX.Ticket):
+        g.add((EX.status, RDFS.domain, domain))
+    for domain in (EX.Order, EX.Case):
+        g.add((EX.escalatedTo, RDFS.domain, domain))
+    for range_ in (EX.Customer, EX.Ticket):
+        g.add((EX.escalatedTo, RDFS.range, range_))
+    for term in (EX.status, EX.escalatedTo):
+        g.add((term, COA.isMapped, Literal(False)))
+    return ds
+
+
+async def _properties_by_fetch(fetch: str, backend: StructuredBackend) -> set[tuple[str, str]]:
+    """The (class, property) pairs one of the T-Box fetches offers for ``backend``."""
+    builder = TBoxContextBuilder(_RdflibGraphClient(_with_shared_marked_terms()), _TEMPLATE)
+    if fetch == "full namespace":
+        properties = (await builder.build([], _NS, query="tickets", backend=backend)).properties
+    elif fetch == "class hits":
+        hits = [_hit(EX.Order), _hit(EX.Ticket)]
+        _, properties = await builder._fetch_ontology_context(hits, _NS, backend=backend)
+    elif fetch == "property hit":
+        _, properties = await builder._fetch_ontology_context(
+            [_hit(EX.status, "ontology_property")], _NS, backend=backend
+        )
+    else:
+        _, properties = await builder._fetch_by_entities("order ticket", _NS, backend=backend)
+    return {(p["domain"], p["uri"]) for p in properties}
+
+
+class TestThePropertyMarkerGatesSqlOnly:
+    """Ingest derives ``coa:isMapped false`` from the R2RML, which maps no class of a graph source.
+
+    So the SQL build leaves such a property out, and the RDF_SPARQL build still offers it on
+    its graph classes, as it did before properties were marked.
+    """
+
+    _FETCHES = ["full namespace", "class hits", "property hit", "entities"]
+
+    @pytest.mark.parametrize("fetch", _FETCHES)
+    async def test_the_sql_build_leaves_out_an_attribute_with_no_column(self, fetch):
+        pairs = await _properties_by_fetch(fetch, StructuredBackend.SQL)
+        assert str(EX.status) not in {p for _, p in pairs}
+
+    @pytest.mark.parametrize("fetch", _FETCHES)
+    async def test_the_sparql_build_keeps_it_on_the_graph_class(self, fetch):
+        pairs = await _properties_by_fetch(fetch, StructuredBackend.RDF_SPARQL)
+        assert (str(EX.Ticket), str(EX.status)) in pairs
+        assert str(EX.Order) not in {c for c, _ in pairs}
+
+    async def test_the_sql_build_leaves_out_a_relationship_with_no_join(self):
+        ctx = await _build(_with_shared_marked_terms(), StructuredBackend.SQL)
+        assert _edges(ctx) == {str(EX.placedBy)}
+
+    async def test_the_sparql_build_keeps_it_between_the_graph_classes(self):
+        ctx = await _build(_with_shared_marked_terms(), StructuredBackend.RDF_SPARQL)
+        edges = {(op["uri"], op["domain"], op["range_class"]) for op in ctx.object_properties}
+        assert edges == {
+            (str(EX.about), str(EX.Case), str(EX.Ticket)),
+            (str(EX.escalatedTo), str(EX.Case), str(EX.Ticket)),
+        }

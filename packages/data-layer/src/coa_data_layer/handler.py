@@ -36,8 +36,8 @@ from coa_common.constants import (
     validate_namespace_id,
     validate_query_text,
 )
+from coa_common.principal_keys import authorizer_groups
 from coa_common.smithy_shapes import normalize_dimensions
-from coa_common.sparql_config import graph_sources_enabled
 
 from coa_data_layer import contract
 
@@ -73,7 +73,25 @@ _ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "")
 CORS_HEADERS = {
     "Content-Type": "application/json",
     "Access-Control-Allow-Origin": _ALLOWED_ORIGIN,
+    # Lets a browser client read X-Amzn-ErrorType on a cross-origin error response.
+    "Access-Control-Expose-Headers": "x-amzn-ErrorType",
 }
+
+# Error shapes the API contract models (``@error`` structures in serve.smithy and
+# common.smithy). Only these are named in ``X-Amzn-ErrorType``, the header a
+# generated restJson1 client reads to pick the error class; an error the contract
+# does not model (a 502 "cannot reach", a 504 deadline) stays untyped.
+_MODELED_ERROR_TYPES = frozenset(
+    {
+        "AccessDeniedError",
+        "DataSourceUnavailableError",
+        "NamespaceNotFoundError",
+        "NoResultError",
+        "QueryRejectedError",
+        "QueryTranslationError",
+        "ValidationError",
+    }
+)
 
 REST_TIMEOUT_MS = 29_000
 
@@ -88,6 +106,9 @@ _LAMBDA_EXIT_MARGIN_S = 1.0
 _READ_CHUNK_BYTES = 64 * 1024
 # Deadline (time.monotonic()) for the current request's Context Manager call.
 _cm_call_deadline: ContextVar[float | None] = ContextVar("_cm_call_deadline", default=None)
+# API Gateway's id for the current request, returned on a REST timeout so the request
+# can be found in the logs (serve's own requestId never comes back when the call is cut).
+_api_request_id: ContextVar[str | None] = ContextVar("_api_request_id", default=None)
 
 
 def _is_number(value: object) -> TypeGuard[int | float]:
@@ -222,13 +243,54 @@ def _invoke_context_manager(payload: dict, token: str) -> dict:
     return _parse_first_sse_event(raw)
 
 
-def _error_response(status_code: int, message: str, **extra) -> dict:
+def _error_response(status_code: int, message: str, *, error_type: str | None = None, **extra) -> dict:
+    """Build an error response; a contract-modeled ``error_type`` is sent in ``X-Amzn-ErrorType``.
+
+    The type is also kept in the body's ``error`` field, which existing callers read.
+    """
     body = {"message": message, **extra}
+    headers = dict(CORS_HEADERS)
+    if error_type:
+        body.setdefault("error", error_type)
+        if error_type in _MODELED_ERROR_TYPES:
+            headers["X-Amzn-ErrorType"] = error_type
     return {
         "statusCode": status_code,
-        "headers": CORS_HEADERS,
+        "headers": headers,
         "body": json.dumps(body),
     }
+
+
+def _validation_error(message: str) -> dict:
+    """A 400 for a request that does not match the contract's types and limits."""
+    return _error_response(400, message, error_type="ValidationError")
+
+
+# The contract's machine-readable rejection code for each error type that carries one (serve.smithy).
+_REJECTION_CODES: dict[str, frozenset[str]] = {
+    "QueryRejectedError": frozenset({"GIBBERISH"}),
+    "NamespaceNotFoundError": frozenset({"UNKNOWN_NAMESPACE"}),
+}
+
+
+def _rejection_code(error: object, body: dict) -> dict[str, str]:
+    """``{"rejectionCode": code}`` when ``body`` carries a code the contract allows for ``error``, else ``{}``."""
+    code = body.get("rejectionCode")
+    if isinstance(error, str) and isinstance(code, str) and code in _REJECTION_CODES.get(error, frozenset()):
+        return {"rejectionCode": code}
+    return {}
+
+
+def _upstream_error(result: dict) -> dict:
+    """Forward a Context Manager error result, keeping its type and rejection code when they are ones we emit."""
+    error = result.get("error")
+    known = error if error in _CONTEXT_MANAGER_ERROR_TYPES else None
+    return _error_response(
+        result.get("statusCode", 500),
+        result.get("message", "Internal error"),
+        error_type=known,
+        **(_rejection_code(known, result) if known else {}),
+    )
 
 
 def _success_response(status_code: int, body: dict) -> dict:
@@ -265,16 +327,21 @@ def _split_csv(value: str) -> list[str]:
     return [s.strip() for s in value.split(",") if s.strip()] if value else []
 
 
-def _get_caller_profile(event: dict) -> dict:
-    """Extract caller profile from authorizer context (set by JWT+Cedar authorizer).
+class _UnverifiableCallerGroups(ValueError):
+    pass
 
-    The authorizer writes groups/roles as comma-separated strings, not JSON.
-    """
+
+def _get_caller_profile(event: dict) -> dict:
+    """Preserve the identity and complete group names resolved by the authorizer."""
     context = event.get("requestContext", {}).get("authorizer", {})
+    try:
+        groups = authorizer_groups(context)
+    except ValueError as exc:
+        raise _UnverifiableCallerGroups from exc
     return {
         "userId": context.get("principalId", ""),
         "email": context.get("email", ""),
-        "groups": _split_csv(context.get("groups", "")),
+        "groups": groups,
         "globalRoles": _split_csv(context.get("globalRoles", "")),
     }
 
@@ -300,14 +367,20 @@ _QUERY_ENUM_MEMBERS: dict[str, frozenset[str]] = {
     "mode": contract.QUERY_MODES,
     "strategy": QUERY_STRATEGIES,
 }
-_QUERY_BOOL_MEMBERS: tuple[str, ...] = ("includeSupporting", "includeDebugInfo", "includeLlmUsage")
-
-
-def _enum_values(name: str, allowed: frozenset[str]) -> frozenset[str]:
-    """The values ``name`` accepts; ``nl_to_sparql`` is not a valid strategy when graph sources are disabled."""
-    if name == "strategy" and not graph_sources_enabled():
-        return allowed - {"nl_to_sparql"}
-    return allowed
+_QUERY_BOOL_MEMBERS: tuple[str, ...] = (
+    "includeSupporting",
+    "includeDebugInfo",
+    "includeLlmUsage",
+    # SHACL runtime-validation switches. CM reads both from ``options``
+    # in ``Orchestrator._resolve_blocking`` / ``_resolve_explain``; dropping them
+    # here left REST callers stuck on the server defaults. Validated as genuine
+    # JSON booleans: CM turns blocking on only for ``True`` (so a string
+    # ``"true"`` would be silently ignored), and coerces ``explainViolations``
+    # with ``bool()`` (so a string ``"false"`` would trigger a Bedrock call).
+    "shaclBlocking",
+    "explainViolations",
+    "allowClarification",
+)
 
 
 def _parse_query_options(body: dict) -> dict[str, Any]:
@@ -319,7 +392,15 @@ def _parse_query_options(body: dict) -> dict[str, Any]:
     ``strategy`` is validated because an unrecognised value would silently fall back to
     the default chain. ``timeoutMs`` is capped at this handler's REST ceiling.
     ``includeDebugInfo`` is forwarded as sent; the Context Manager decides who may see it.
+
+    Known members may also appear in ``options``.
+    Non-null top-level members take precedence. Unknown nested members never
+    become Context Manager options, identity or session metadata.
     """
+    nested = body.get("options")
+    if nested is not None and not isinstance(nested, dict):
+        raise contract.ContractViolation("options must be an object")
+    body = {**(nested or {}), **{key: value for key, value in body.items() if value is not None}}
     options: dict[str, Any] = {}
 
     execute = body.get("execute")
@@ -330,10 +411,15 @@ def _parse_query_options(body: dict) -> dict[str, Any]:
             options[name] = contract.require_int(value, name, lo, hi)
     for name, allowed in _QUERY_ENUM_MEMBERS.items():
         if (value := body.get(name)) is not None:
-            options[name] = contract.require_enum(value, name, _enum_values(name, allowed))
+            options[name] = contract.require_enum(value, name, allowed)
     for name in _QUERY_BOOL_MEMBERS:
         if (value := body.get(name)) is not None:
             options[name] = contract.require_bool(value, name)
+    if (value := body.get("nameCatalog")) is not None:
+        options["nameCatalog"] = contract.require_bool(value, "nameCatalog")
+    answers_clarification = body.get("answersClarification")
+    if answers_clarification is not None:
+        options["answersClarification"] = contract.require_clarification_answer(answers_clarification)
     dimensions = body.get("dimensions")
     if dimensions is not None:
         # Smithy DimensionFilterList arrives as ``[{name, value}, ...]``; CM's
@@ -448,7 +534,7 @@ def _handle_query(namespace: str, event: dict) -> dict:
     try:
         query = _parse_query(body)
     except ValueError as exc:
-        return _error_response(400, str(exc))
+        return _validation_error(str(exc))
 
     payload: dict[str, Any] = {
         "query": query,
@@ -460,13 +546,13 @@ def _handle_query(namespace: str, event: dict) -> dict:
     try:
         payload["options"].update(_parse_query_options(body))
     except contract.ContractViolation as exc:
-        return _error_response(400, str(exc))
+        return _validation_error(str(exc))
 
     result = _invoke_context_manager(payload, _get_bearer_token(event))
 
     status_code = result.get("statusCode", 200)
     if status_code >= 400:
-        return _error_response(status_code, result.get("message", "Internal error"))
+        return _upstream_error(result)
 
     return _success_response(
         200,
@@ -483,7 +569,7 @@ def _handle_translate(namespace: str, event: dict) -> dict:
     try:
         query = _parse_query(body)
     except ValueError as exc:
-        return _error_response(400, str(exc))
+        return _validation_error(str(exc))
 
     payload = {
         "action": "translate",
@@ -496,7 +582,7 @@ def _handle_translate(namespace: str, event: dict) -> dict:
 
     status_code = result.get("statusCode", 200)
     if status_code >= 400:
-        return _error_response(status_code, result.get("message", "Internal error"))
+        return _upstream_error(result)
 
     return _success_response(
         200,
@@ -509,12 +595,49 @@ def _handle_translate(namespace: str, event: dict) -> dict:
     )
 
 
+def _handle_sparql(namespace: str, event: dict) -> dict:
+    """Run the caller's own SPARQL over the namespace's VKG (the Ontology designer query console)."""
+    body = _parse_body(event) or {}
+    sparql = body.get("sparql")
+    if not isinstance(sparql, str) or not sparql.strip():
+        return _error_response(400, "Missing required field: sparql")
+    if len(sparql) > contract.RUN_SPARQL_QUERY_SPARQL_MAX_LENGTH:
+        return _error_response(400, f"A query is at most {contract.RUN_SPARQL_QUERY_SPARQL_MAX_LENGTH} characters")
+
+    payload = {
+        "action": "sparqlQuery",
+        "sparql": sparql,
+        "namespace": namespace,
+        "profile": _get_caller_profile(event),
+    }
+
+    result = _invoke_context_manager(payload, _get_bearer_token(event))
+
+    status_code = result.get("statusCode", 200)
+    if status_code >= 400:
+        error = result.get("error")
+        return _error_response(
+            status_code, result.get("message", "Internal error"), **({"error": error} if error else {})
+        )
+
+    return _success_response(
+        200,
+        {
+            "columns": result.get("columns", []),
+            "rows": result.get("rows", []),
+            "rowCount": result.get("rowCount", 0),
+            "truncated": result.get("truncated", False),
+            "executedSql": result.get("executedSql"),
+        },
+    )
+
+
 def _handle_kb_search(namespace: str, event: dict) -> dict:
     body = _parse_body(event) or {}
     try:
         query = _parse_query(body)
     except ValueError as exc:
-        return _error_response(400, str(exc))
+        return _validation_error(str(exc))
 
     payload = {
         "action": "kbSearch",
@@ -525,13 +648,13 @@ def _handle_kb_search(namespace: str, event: dict) -> dict:
     try:
         payload["options"] = _parse_kb_search_options(body)
     except contract.ContractViolation as exc:
-        return _error_response(400, str(exc))
+        return _validation_error(str(exc))
 
     result = _invoke_context_manager(payload, _get_bearer_token(event))
 
     status_code = result.get("statusCode", 200)
     if status_code >= 400:
-        return _error_response(status_code, result.get("message", "Internal error"))
+        return _upstream_error(result)
 
     return _success_response(
         200,
@@ -548,7 +671,7 @@ def _handle_graph_traverse(namespace: str, event: dict) -> dict:
     try:
         options = _parse_graph_traverse_options(body)
     except ValueError as exc:  # includes ContractViolation
-        return _error_response(400, str(exc))
+        return _validation_error(str(exc))
 
     payload = {
         "action": "graphTraverse",
@@ -561,7 +684,7 @@ def _handle_graph_traverse(namespace: str, event: dict) -> dict:
 
     status_code = result.get("statusCode", 200)
     if status_code >= 400:
-        return _error_response(status_code, result.get("message", "Internal error"))
+        return _upstream_error(result)
 
     return _success_response(
         200,
@@ -589,8 +712,17 @@ def _handle_describe_schema(namespace: str, event: dict) -> dict:
     try:
         forwarded_query = _parse_describe_schema_query(query)
     except contract.ContractViolation as exc:
-        return _error_response(400, str(exc))
+        return _validation_error(str(exc))
 
+    # Send the canonical Smithy path (``/namespaces/{namespaceId}/schema``); the
+    # ontology-api-proxy's alias table renames it to the FastAPI ``/graph/schema``
+    # route. Both this handler and MCP's ``discovery.describe_schema`` now use
+    # the same path, so the legacy ``/graph/schema`` alias in the api-proxy can
+    # be retired once no caller depends on it.
+    # The caller's authorizer context: the proxy reads the caller's metric grant from it, as for MCP's
+    # describe_schema. No apiId: this is a direct invoke, not an API Gateway event.
+    authorizer = (event.get("requestContext") or {}).get("authorizer")
+    request_context = {"stage": "data-layer", **({"authorizer": authorizer} if authorizer else {})}
     proxy_event = {
         "httpMethod": "GET",
         "resource": DESCRIBE_SCHEMA_RESOURCE,
@@ -600,7 +732,7 @@ def _handle_describe_schema(namespace: str, event: dict) -> dict:
         "headers": {"Authorization": f"Bearer {_get_bearer_token(event)}"},
         "body": None,
         "isBase64Encoded": False,
-        "requestContext": {"stage": "data-layer"},
+        "requestContext": request_context,
     }
 
     # Map invoke failures to a 502 naming the schema backend, not the Context Manager.
@@ -666,6 +798,7 @@ _CONTEXT_MANAGER_ERROR_TYPES = frozenset(
         "InternalError",
         "NamespaceNotFoundError",
         "NoResultError",
+        "QueryRejectedError",
         "QueryTranslationError",
         "TimeoutError",
         "ValidationError",
@@ -674,13 +807,15 @@ _CONTEXT_MANAGER_ERROR_TYPES = frozenset(
 _UPSTREAM_MESSAGE_MAX_CHARS = 500
 
 
-def _client_safe_upstream_error(resp_body: str, status_code: int) -> tuple[str, str | None]:
-    """Return ``(message, error_type)`` that may be shown to the caller for an upstream HTTP error.
+def _client_safe_upstream_error(resp_body: str, status_code: int) -> tuple[str, str | None, dict[str, str]]:
+    """Return ``(message, error_type, extra)`` that may be shown to the caller for an upstream HTTP error.
 
     Only a Context Manager structured error (a JSON object whose ``error`` is one
     of :data:`_CONTEXT_MANAGER_ERROR_TYPES` and whose ``message`` is a string) is
-    forwarded, and then only those two fields. Any other body — the runtime's own
-    error JSON, an HTML gateway page, plain text — is replaced by a fixed message.
+    forwarded, and then only those two fields plus, in ``extra``, a
+    ``rejectionCode`` the contract allows for that type. Any other body — the
+    runtime's own error JSON, an HTML gateway page, plain text — is replaced by a
+    fixed message.
     """
     try:
         detail = json.loads(resp_body)
@@ -690,13 +825,14 @@ def _client_safe_upstream_error(resp_body: str, status_code: int) -> tuple[str, 
         error = detail.get("error")
         message = detail.get("message")
         if error in _CONTEXT_MANAGER_ERROR_TYPES and isinstance(message, str) and message:
-            return message[:_UPSTREAM_MESSAGE_MAX_CHARS], error
-    return f"Context Manager request failed (HTTP {status_code})", None
+            return message[:_UPSTREAM_MESSAGE_MAX_CHARS], error, _rejection_code(error, detail)
+    return f"Context Manager request failed (HTTP {status_code})", None, {}
 
 
 _ROUTE_MAP = {
     ("POST", "/namespaces/{namespaceId}/query"): _handle_query,
     ("POST", "/namespaces/{namespaceId}/translate"): _handle_translate,
+    ("POST", "/namespaces/{namespaceId}/sparql"): _handle_sparql,
     ("POST", "/namespaces/{namespaceId}/kb/search"): _handle_kb_search,
     ("POST", "/namespaces/{namespaceId}/graph/traverse"): _handle_graph_traverse,
     ("GET", "/namespaces/{namespaceId}/schema"): _handle_describe_schema,
@@ -711,21 +847,24 @@ def handler(event: dict, context) -> dict:
     namespace = path_params.get("namespaceId", "")
 
     if not namespace:
-        return _error_response(400, "Missing namespace path parameter")
+        return _validation_error("Missing namespace path parameter")
     # namespaceId is a UUID v4 in the contract. Reject anything else here rather
     # than forwarding it, where a malformed id surfaced as a backend 500.
     try:
         validate_namespace_id(namespace)
     except ValueError as exc:
-        return _error_response(400, str(exc))
+        return _validation_error(str(exc))
 
     route_handler = _ROUTE_MAP.get((method, resource))
     if not route_handler:
         return _error_response(501, f"Not implemented: {method} {resource}")
     token = _cm_call_deadline.set(time.monotonic() + _cm_call_budget_s(event, context))
+    request_id = (event.get("requestContext") or {}).get("requestId")
+    id_token = _api_request_id.set(request_id if isinstance(request_id, str) and request_id else None)
     try:
         return _dispatch(route_handler, namespace, event)
     finally:
+        _api_request_id.reset(id_token)
         _cm_call_deadline.reset(token)
 
 
@@ -733,11 +872,13 @@ def _dispatch(route_handler: Callable[[str, dict], dict], namespace: str, event:
     """Run ``route_handler`` and map Context Manager transport errors to client-safe responses."""
     try:
         return route_handler(namespace, event)
+    except _UnverifiableCallerGroups:
+        return _error_response(403, "Cannot verify caller groups")
     except HTTPError as e:
         resp_body = e.read().decode("utf-8", errors="replace") if e.fp else ""
         logger.warning("context_manager_http_error status=%s body_preview=%s", e.code, resp_body[:500])
-        msg, error = _client_safe_upstream_error(resp_body, e.code)
-        return _error_response(e.code, msg, **({"error": error} if error else {}))
+        msg, error, extra = _client_safe_upstream_error(resp_body, e.code)
+        return _error_response(e.code, msg, error_type=error, **extra)
     except URLError as e:
         # A urlopen timeout means the REST budget was exceeded; it is not a connectivity failure.
         if isinstance(e.reason, TimeoutError):
@@ -766,4 +907,5 @@ def _rest_deadline_exceeded() -> dict:
         ),
         error="rest_deadline_exceeded",
         limitMs=REST_TIMEOUT_MS,
+        **({"requestId": request_id} if (request_id := _api_request_id.get()) else {}),
     )

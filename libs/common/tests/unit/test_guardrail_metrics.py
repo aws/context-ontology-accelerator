@@ -9,6 +9,7 @@ import json
 from unittest.mock import MagicMock, patch
 
 import pytest
+from coa_common import guardrail_metrics
 from coa_common.guardrail_metrics import (
     DECISION_ANONYMIZED,
     DECISION_UNKNOWN,
@@ -83,6 +84,14 @@ class TestFilterTypeFromAssessments:
 
     def test_content_wins_over_pii_when_both_fire(self):
         assert filter_type_from_assessments([_ANONYMIZE, _BLOCK]) == "CONTENT"
+
+
+def test_the_ontology_designer_screens_have_component_values_of_their_own():
+    """The designer's message and tool-result screens must not be counted as another site's decisions."""
+    components = {name: value for name, value in vars(guardrail_metrics).items() if name.startswith("COMPONENT_")}
+    assert components["COMPONENT_DESIGNER_MESSAGE"] == "designer-message"
+    assert components["COMPONENT_DESIGNER_TOOLS"] == "designer-tools"
+    assert len(set(components.values())) == len(components)
 
 
 def test_redacted_actions_skips_an_action_of_none_like_filter_type():

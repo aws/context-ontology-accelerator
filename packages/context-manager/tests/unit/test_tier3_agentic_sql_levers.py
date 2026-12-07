@@ -96,7 +96,8 @@ class TestWriterOptions:
         await gen.correct("How many?", "ddl", failed_sql="SELECT x", execution_error="boom", writer=writer)
         kw = llm.converse.call_args.kwargs
         prompt = llm.converse.call_args.args[0]
-        assert "Original question (for constraints): Older ones only?" in prompt
+        assert "Older ones only?" not in prompt
+        assert kw["guard_content"] == "How many?\n\nOriginal question (for constraints): Older ones only?"
         assert kw["max_tokens"] == 8000 and "TIME WINDOWS" in kw["system"]
 
     def test_same_question_not_repeated(self):
@@ -109,7 +110,15 @@ class _Tier:
 
     async def resolve(self, query, namespace, context, option=None):
         self.contexts.append(context)
-        return SimpleNamespace(rows=self.rows, sql="", sparql="", strategy_name="nl_to_sql", confidence=0.9)
+        return SimpleNamespace(
+            rows=self.rows,
+            sql="",
+            sparql="",
+            strategy_name="nl_to_sql",
+            confidence=0.9,
+            columns=["n"],
+            ontology_version="v1",
+        )
 
 
 def _tool(rows=({"n": 3},)):
@@ -212,7 +221,13 @@ class _SqlTier(_Tier):
     async def resolve(self, query, namespace, context, option=None):
         self.contexts.append(context)
         return SimpleNamespace(
-            rows=self.rows, sql="SELECT n FROM t", sparql="", strategy_name="nl_to_sql", confidence=0.9
+            rows=self.rows,
+            sql="SELECT n FROM t",
+            sparql="",
+            strategy_name="nl_to_sql",
+            confidence=0.9,
+            columns=["n"],
+            ontology_version="v1",
         )
 
 
@@ -324,9 +339,11 @@ class TestSqlInAnswer:
 
         synth = Synthesizer(object(), guardrail_id="gr-1")
         rows = [{"n": 3}]
-        prompt, nonce, marker = synth._build_prompt("q", [], [], structured_data=rows)
+        prompt, nonce, marker, _ = synth._build_prompt("q", [], [], structured_data=rows)
         assert "SQL queries that produced" not in prompt
-        prompt, nonce, marker = synth._build_prompt("q", [], [], structured_data=rows, structured_queries=["SELECT 3"])
+        prompt, nonce, marker, _ = synth._build_prompt(
+            "q", [], [], structured_data=rows, structured_queries=["SELECT 3"]
+        )
         assert "SQL queries that produced these rows" in prompt and "SELECT 3" in prompt
         assert "retrieved evidence" in synth._build_system_instruction(nonce, marker, sql_evidence=True)
         assert "retrieved evidence" not in synth._build_system_instruction(nonce, marker)
@@ -391,15 +408,21 @@ class TestSqlInAnswer:
         ctx = AccumulatedContext()
         ctx.rows.append({"n": 3})
         ctx.sql_log.append("SELECT 3")
-        await r._synthesize("q", ctx, ctx.chunks, catalog_summary=None, conversation_history=None, on_token=None)
+        await r._synthesize(
+            "q", ctx, ctx.chunks, working_answer="", catalog_summary=None, conversation_history=None, on_token=None
+        )
         ctx.sql_in_answer = True
-        await r._synthesize("q", ctx, ctx.chunks, catalog_summary=None, conversation_history=None, on_token=None)
+        await r._synthesize(
+            "q", ctx, ctx.chunks, working_answer="", catalog_summary=None, conversation_history=None, on_token=None
+        )
         assert "structured_queries" not in synth.kwargs[0]
         assert synth.kwargs[1]["structured_queries"] == ["SELECT 3"]
         # The schema stays hidden unless the orchestrator says the caller may see it.
         assert synth.kwargs[1]["schema_visible"] is False
         ctx.schema_visible = True
-        await r._synthesize("q", ctx, ctx.chunks, catalog_summary=None, conversation_history=None, on_token=None)
+        await r._synthesize(
+            "q", ctx, ctx.chunks, working_answer="", catalog_summary=None, conversation_history=None, on_token=None
+        )
         assert synth.kwargs[2]["schema_visible"] is True
 
     def test_option_validated(self):

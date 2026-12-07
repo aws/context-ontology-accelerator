@@ -1,0 +1,75 @@
+{
+  "_comment": "One stored graph metric (the affinity demo's appAffinityAtLeast segment) as the COA-native export lists it: the stored document the console's graph metric tests edit and show.",
+  "entry": {
+    "document": {
+      "absence": "no_row_or_edge",
+      "body": {
+        "sparql": {
+          "filters": [
+            {
+              "op": "GTE",
+              "value": {
+                "param": "minScore"
+              },
+              "var": "score"
+            }
+          ],
+          "languageVersion": "1.1",
+          "memberVariable": "member",
+          "pattern": [
+            {
+              "o": {
+                "var": "a"
+              },
+              "p": "https://example.test/affinity/schema/appAffinity",
+              "s": {
+                "var": "member"
+              }
+            },
+            {
+              "o": {
+                "param": "app"
+              },
+              "p": "https://example.test/affinity/schema/target",
+              "s": {
+                "var": "a"
+              }
+            },
+            {
+              "o": {
+                "var": "score"
+              },
+              "p": "https://example.test/affinity/schema/score",
+              "s": {
+                "var": "a"
+              }
+            }
+          ]
+        }
+      },
+      "name": "appAffinityAtLeast",
+      "parameters": [
+        {
+          "entityClass": "https://example.test/affinity/schema/App",
+          "name": "app",
+          "type": "entity"
+        },
+        {
+          "default": "0.5",
+          "maximum": "1",
+          "minimum": "0",
+          "name": "minScore",
+          "operator": ">=",
+          "operatorOverride": true,
+          "type": "number"
+        }
+      ],
+      "presets": {},
+      "scope": {
+        "entityId": "household"
+      }
+    },
+    "key": "appAffinityAtLeast",
+    "kind": "segment"
+  }
+}

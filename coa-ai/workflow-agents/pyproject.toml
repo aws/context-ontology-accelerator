@@ -1,6 +1,6 @@
 [project]
 name = "coa-workflow-agents"
-version = "0.3.11"
+version = "0.4.0"
 description = "Self-hosted MCP server whose agents drive COA workflows through the COA REST API with the caller's own token"
 requires-python = ">=3.12"
 
@@ -15,7 +15,7 @@ dependencies = [
     "starlette>=1.4.1",
     "requests>=2.34.2",
     "structlog>=24.0",
-    "pydantic>=2.13.4",
+    "pydantic>=2.14.2",
     "pydantic-settings>=2.15.0",
 ]
 

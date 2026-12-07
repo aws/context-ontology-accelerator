@@ -15,6 +15,14 @@ import structlog
 from coa_common import validate_namespace_name
 from coa_common.constants import MAX_QUERY_CODEPOINTS, VOCAB_URI, StructuredBackend
 
+# Shared with the SHACL graph source and re-exported for Serve's callers.
+from coa_common.sparql import _MAX_INLINED_GRAPHS as _MAX_INLINED_GRAPHS
+from coa_common.sparql import _SAFE_GRAPH_IRI_RE as _SAFE_GRAPH_IRI_RE
+from coa_common.sparql import SPARQL_PREFIXES as SPARQL_PREFIXES
+from coa_common.sparql import graph_scoped_body as graph_scoped_body
+from coa_common.sparql import named_graphs_sparql as named_graphs_sparql
+from coa_common.sparql import safe_graph_iris as safe_graph_iris
+
 logger = structlog.get_logger(__name__)
 
 # Filtered from NL queries before matching against ontology class labels — these common
@@ -514,120 +522,65 @@ def namespace_graph_prefix(template: str, namespace: str) -> str:
     return template.format(namespace=namespace).rstrip("/") + "/"
 
 
-# Prolog for the shared SPARQL builders below. Neptune resolves ``rdfs:``/``owl:``
-# without a prolog, but declaring them keeps the query portable to stores that do
-# not (and duplicate declarations are legal SPARQL, so callers may add their own).
-SPARQL_PREFIXES = "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\nPREFIX owl: <http://www.w3.org/2002/07/owl#>\n"
+# Neptune query hints: https://docs.aws.amazon.com/neptune/latest/userguide/sparql-query-hints-queryTimeout.html
+NEPTUNE_HINT_PREFIX = "PREFIX hint: <http://aws.amazon.com/neptune/vocab/v01/QueryHints#>"
 
 
-# Above this many resolved graphs we stop inlining and fall back to the prefix
-# filter, because the inlined form repeats ``body`` once per graph and a body may
-# already carry a 175-IRI ``VALUES ?domain`` anchor. Namespaces publish one graph
-# per ontology (1 on Spider 2.0, 2 on BIRD-Interact), so this is a guard against a
-# pathological layout, not a working limit.
-_MAX_INLINED_GRAPHS = 8
+def query_timeout_hint(timeout_s: float) -> str:
+    """Return Neptune's ``queryTimeout`` hint of ``timeout_s``, the pattern that opens a WHERE clause.
 
-# Graph IRIs are interpolated into ``GRAPH <...>``, so they are guarded at the
-# point of interpolation and not only where they are resolved: the resolvers apply
-# the same test, but ``graph_iris`` reaches here through plain dataclass fields and
-# an ``Any``-typed reuse parameter, neither of which re-validates.
-# ``\Z``, not ``$``: ``$`` matches before a trailing newline, so a stray ``\n`` in
-# an IRI would pass the guard and reach the interpolation.
-_SAFE_GRAPH_IRI_RE = regex.compile(r"^https?://[^\s<>\"{}|\\^`]+\Z")
-
-
-def graph_scoped_body(
-    body: str, graph_uri_prefix: str, graph_iris: list[str] | None = None, *, without_graph: str | None = None
-) -> str:
-    """Scope a triple-pattern body to one namespace's named graphs.
-
-    Scoping matters because the bare ``GRAPH ?g`` + ``STRSTARTS`` form matches in
-    EVERY graph on the cluster and filters afterwards, so its cost is set by the
-    whole store rather than by the namespace: with ~30 ingested namespaces the
-    FK-edge query stopped fitting in its timeout (pinning Neptune's CPU at 99%)
-    and, because a failed load is never cached, traversal then errored on every
-    call.
-
-    SCOPES WITH A CONSTANT ``GRAPH <iri>`` PER GRAPH, NOT ``VALUES ?g`` — do not
-    "simplify" it back. Both name the same graphs, but only the constant form is
-    pushed into the index scan; a multi-row ``VALUES ?g`` is a materialised solution
-    sequence joined against the patterns. That is invisible on a one-graph namespace
-    where the row folds to a constant, which is why the ``VALUES`` form measured as a
-    large win on Spider 2.0 (1 graph: 16.5s ReadTimeout to 10ms) and then, on the same
-    build and an idle cluster, regressed BIRD-Interact (2 graphs) from 1.05s to three
-    16.5s ReadTimeouts.
-
-    Falls back to the prefix filter when the caller could not resolve the graphs,
-    so an unexpected graph layout degrades to slow rather than to no traversal.
-
-    Args:
-        body: The triple patterns to place inside the ``GRAPH`` block. Repeated
-            once per graph when several resolve, so ``?g`` must not be projected
-            or referenced by the caller — no current caller does.
-        graph_uri_prefix: Prefix from :func:`namespace_graph_prefix`, used by the
-            fallback filter.
-        graph_iris: The namespace's resolved named-graph IRIs, if known. Anything
-            that is not a safe IRI ref is dropped here rather than interpolated —
-            callers resolve these from the store, so the guard belongs at the point
-            of interpolation as well as at the point of resolution.
-        without_graph: The last path segment of a graph to leave out, in both
-            forms (a resolved IRI ending ``/<segment>``, and a fallback filter).
-            None, the default, leaves the query text unchanged.
-
-    Returns:
-        The ``GRAPH``-wrapped body: one constant-graph block, a ``UNION`` of them,
-        or the ``STRSTARTS``-filtered ``GRAPH ?g`` fallback.
+    A read that waits ``timeout_s`` for its query sends this, so that Neptune stops the
+    query when the read gives up on it, instead of running it until the cluster's
+    ``neptune_query_timeout``. The query declares :data:`NEPTUNE_HINT_PREFIX`. Keep the
+    text as it is (``hint:Query hint:queryTimeout <ms> . ``): the tests' rdflib stand-in
+    for Neptune strips exactly that, since rdflib would read it as a pattern nothing matches.
     """
-    if graph_iris:
-        safe = [g for g in graph_iris if _SAFE_GRAPH_IRI_RE.match(g)]
-        if len(safe) != len(graph_iris):
-            logger.warning(
-                "graph_scope_unsafe_iri_dropped",
-                dropped=len(graph_iris) - len(safe),
-                detail="graph IRI is not safe for angle-bracket interpolation; excluded from the scoped query",
-            )
-        graph_iris = safe
-    if graph_iris and without_graph is not None:
-        graph_iris = [g for g in graph_iris if not g.endswith(f"/{without_graph}")]
-    if graph_iris and len(graph_iris) <= _MAX_INLINED_GRAPHS:
-        blocks = [f"          GRAPH <{g}> {{\n{body}\n          }}" for g in graph_iris]
-        if len(blocks) == 1:
-            return blocks[0]
-        # UNION operands must be group graph patterns, hence the extra braces.
-        return "\n          UNION\n".join(f"          {{\n{b}\n          }}" for b in blocks)
-    if graph_iris:
-        # Resolved graphs exceed the inline cap, so the cluster-wide scan runs.
-        logger.warning(
-            "graph_scope_not_inlined",
-            graphs=len(graph_iris),
-            max_inlined=_MAX_INLINED_GRAPHS,
-            detail="graph IRIs resolved but exceed the inlining cap; falling back to the cluster-wide prefix filter",
-        )
-    left_out = "" if without_graph is None else f'\n          FILTER(!STRENDS(STR(?g), "/{without_graph}"))'
-    prefixed = f'FILTER(STRSTARTS(STR(?g), "{graph_uri_prefix}"))'
-    return f"          GRAPH ?g {{\n{body}\n          }}\n          {prefixed}{left_out}"
+    return f"hint:Query hint:queryTimeout {max(1, int(timeout_s * 1000))} . "
 
 
-def named_graphs_sparql(graph_uri_prefix: str, *, limit: int) -> str:
-    """Build the query that resolves a namespace's named-graph IRIs.
+# The Tier-2 answerability marker. Deploy writes ``true`` on a mapped class and
+# ``false`` on a property that no PredicateObjectMap maps although one of its domains,
+# or for a relationship one of its ranges, is mapped (an attribute or relationship
+# added to a mapped class in the Ontology designer, or a relationship added into one,
+# with no column or join behind it).
+IS_MAPPED_IRI = f"{VOCAB_URI}isMapped"
+# The table a mapped class is read from, or the column of a mapped attribute, as deploy
+# derives them from the version's R2RML.
+PHYSICAL_NAME_IRI = f"{VOCAB_URI}physicalName"
+# Where the mapping puts a mapped property whose ``rdfs:domain`` (or ``rdfs:range``) says
+# otherwise, as after the designer moved one up to a parent of its mapped class: the
+# classes whose TriplesMaps map it (or that its joins reach). Deploy writes them only then.
+MAPPED_DOMAIN_IRI = f"{VOCAB_URI}mappedDomain"
+MAPPED_RANGE_IRI = f"{VOCAB_URI}mappedRange"
 
-    Anchored on ``owl:Ontology``, of which there is one subject per published
-    graph — a few hundred triples cluster-wide, so this scan is cheap even
-    un-bound, unlike the queries it lets :func:`graph_scoped_body` bind.
 
-    Args:
-        graph_uri_prefix: Prefix from :func:`namespace_graph_prefix`.
-        limit: SPARQL ``LIMIT``; a backstop, since a namespace holds one graph per
-            published ontology.
+def unmapped_property_filter(var: str) -> str:
+    """Return the FILTER that drops the property bound to ``var`` when deploy marked it unmapped.
 
-    Returns:
-        A SPARQL SELECT binding ``?g``.
+    Shared by every Tier-2 query that offers properties to a writer or accepts them
+    from one: the T-Box fetches, the FK join paths, the FK walk and the SPARQL
+    validator's existence check. Only the ``false`` marker is matched, so a namespace
+    deployed before properties were marked keeps every property. The marker comes from
+    the R2RML, so only the reads for a SQL backend apply it, not those for a graph
+    source's classes (``RDF_SPARQL``).
     """
-    return f"""{SPARQL_PREFIXES}
-        SELECT DISTINCT ?g WHERE {{
-          GRAPH ?g {{ ?ont a owl:Ontology }}
-          FILTER(STRSTARTS(STR(?g), "{graph_uri_prefix}"))
-        }} LIMIT {int(limit)}"""
+    return f"FILTER NOT EXISTS {{ {var} <{IS_MAPPED_IRI}> false }}"
+
+
+def placed_by_mapping(subject: str, axis: str, marker_iri: str, obj: str) -> str:
+    """Return the pattern binding ``obj`` to ``subject``'s ``rdfs:<axis>``, or to where its mapping puts it.
+
+    Deploy writes ``marker_iri`` (:data:`MAPPED_DOMAIN_IRI` / :data:`MAPPED_RANGE_IRI`) only
+    when the mapping puts the property on (or joins it to) other classes than its domain
+    (range) says, and then those classes replace the domain (range). A property without
+    the marker, as in a namespace deployed before it existed, is placed as it always was.
+    """
+    free = f"?placed{obj.lstrip('?').title()}"
+    return (
+        f"{subject} rdfs:{axis}|<{marker_iri}> {obj} .\n"
+        f"            FILTER(NOT EXISTS {{ {subject} <{marker_iri}> {free} }} "
+        f"|| EXISTS {{ {subject} <{marker_iri}> {obj} }})"
+    )
 
 
 QUERY_BACKEND_IRI = f"{VOCAB_URI}queryBackend"
@@ -652,6 +605,17 @@ def backend_gate(var: str, backend: StructuredBackend) -> str:
     return f"FILTER NOT EXISTS {{ {graph_marker} }}"
 
 
+def object_property_parts(with_comment: bool, domain_iris: list[str] | None) -> tuple[str, str, str]:
+    """Build optional comments and domain bindings. Validate IRIs before interpolating them into VALUES."""
+    comment_select = " ?comment" if with_comment else ""
+    comment_pattern = "\n            OPTIONAL { ?op rdfs:comment ?comment }" if with_comment else ""
+    safe_domains = [iri for iri in domain_iris or [] if _SAFE_GRAPH_IRI_RE.match(iri)]
+    domain_values = ""
+    if safe_domains:
+        domain_values = "VALUES ?domain { " + " ".join(f"<{iri}>" for iri in safe_domains) + " }\n            "
+    return comment_select, comment_pattern, domain_values
+
+
 def object_properties_sparql(
     graph_uri_prefix: str,
     *,
@@ -660,54 +624,21 @@ def object_properties_sparql(
     with_comment: bool = False,
     graph_iris: list[str] | None = None,
     domain_iris: list[str] | None = None,
+    physical: bool = False,
     query_backend: StructuredBackend | None = None,
 ) -> str:
-    """Build the namespace-scoped ``owl:ObjectProperty`` (FK join path) query.
+    """Select object-property edges and localized labels for both ends in the namespace.
 
-    ONE definition of "read the FK edges out of a namespace's ontology graph",
-    shared by every consumer so a fix to it (label handling, scoping, performance)
-    reaches all of them. Current consumers: the Tier-2 T-Box context builder
-    (``ontop/tbox_context._fetch_object_properties``) and the FK-traversal tool
-    (``tier2/tools/graph_tools.OntologyGraphTool._load_fk_edges``).
+    The optional mapped marker and query backend constrain both endpoint classes. `domain_iris` anchors only
+    the domain, so leave it unset to traverse all edges. Avoid redundant class type tests on the endpoints:
+    verifying every candidate defeats the bounded label lookup on large namespaces. `with_comment` includes
+    the edge's provenance. Native SPARQL scopes declarations and endpoints across modules separately.
 
-    Deliberately does NOT re-assert ``?domain a owl:Class`` / ``?range a owl:Class``:
-    an FK object property's domain/range are classes by construction, and those
-    redundant type checks combined with the unbound ``GRAPH ?g`` scan make Neptune
-    verify the type of every candidate — which pushed the query past its timeout on
-    a 400-table namespace.
-
-    Args:
-        graph_uri_prefix: Prefix from :func:`namespace_graph_prefix` (already
-            validated by the caller).
-        limit: SPARQL ``LIMIT`` on the returned edges.
-        mapped_gate_iri: When given, require the marker ``<iri> true`` on BOTH ends,
-            so only edges between answerable (mapped) classes are returned. ``None``
-            returns every edge.
-        with_comment: Also select ``?comment`` (the ingest pipeline's
-            ``"Foreign key: a.b references c.d"`` provenance string).
-        graph_iris: The namespace's named graphs, when the caller has resolved them
-            (see :func:`named_graphs_sparql`). Binding them keeps this query's cost
-            proportional to the namespace instead of to the whole cluster; omitting
-            them falls back to the prefix filter (see :func:`graph_scoped_body`).
-        domain_iris: When given, restrict ``?domain`` to these class IRIs. Graph
-            scoping alone is not enough on a 400-class namespace: with
-            ``?domain``/``?range`` unbound, ``?domain rdfs:label ?domainLabel`` scans
-            every label in the graph, and this query was the last one still hitting a
-            16.5s ReadTimeout. Anchoring ``?domain`` makes both label joins per-edge.
-            NARROWS THE RESULT SET, one-sided on purpose: an edge is kept only if its
-            DOMAIN is anchored, so an edge from an unanchored class into an anchored
-            one is dropped. Callers that need the whole FK graph (the traversal tool)
-            omit it.
-        query_backend: When given, keep only edges whose BOTH ends are classes of
-            that backend (:func:`backend_gate`). Without it a mixed namespace's SQL
-            prompt could name a graph class through an edge, and vice versa.
-
-    Returns:
-        A SPARQL SELECT binding ``?op ?opLabel ?domain ?domainLabel ?range
-        ?rangeLabel`` (plus ``?comment`` when requested), and each label's tag as
-        ``?opLabelLang`` / ``?domainLabelLang`` / ``?rangeLabelLang``. A resource
-        with several labels yields one row per label; consumers group by URI and
-        choose the label with the request's namespace-language preference.
+    An object property deploy marked unmapped is never returned, unless `query_backend` is ``RDF_SPARQL``: the
+    marker comes from the R2RML, which says nothing about a graph source. `physical` describes each edge as the
+    tables NL-to-SQL writes against hold it (the traversal tool): a relationship deploy placed by its mapping
+    (:data:`MAPPED_DOMAIN_IRI` / :data:`MAPPED_RANGE_IRI`) has those classes as its ends, and each end also binds
+    its table name (``?domainName`` / ``?rangeName``, from :data:`PHYSICAL_NAME_IRI`).
     """
     gate = ""
     if mapped_gate_iri:
@@ -715,28 +646,43 @@ def object_properties_sparql(
     if query_backend is not None:
         ends = [backend_gate("domain", query_backend), backend_gate("range", query_backend)]
         gate = "\n            ".join([gate, *ends] if gate else ends)
-    comment_select = " ?comment" if with_comment else ""
-    comment_pattern = "\n            OPTIONAL { ?op rdfs:comment ?comment }" if with_comment else ""
-    # Anchor first so the planner starts from the bound set rather than from
-    # ?op a owl:ObjectProperty (every edge in the graph).
-    domain_values = ""
-    if domain_iris:
-        # Guard at the point of interpolation, mirroring ``graph_scoped_body``:
-        # the sole caller pre-filters, but ``domain_iris`` reaches here as a plain
-        # list with no re-validation, so a future caller has no other backstop.
-        safe_domains = [iri for iri in domain_iris if _SAFE_GRAPH_IRI_RE.match(iri)]
-        if safe_domains:
-            domain_values = "VALUES ?domain { " + " ".join(f"<{iri}>" for iri in safe_domains) + " }\n            "
+    comment_select, comment_pattern, domain_values = object_property_parts(with_comment, domain_iris)
+    edge_ends = "?op rdfs:domain ?domain .\n            ?op rdfs:range ?range ."
+    physical_select = physical_pattern = ""
+    if physical:
+        edge_ends = (
+            placed_by_mapping("?op", "domain", MAPPED_DOMAIN_IRI, "?domain")
+            + "\n            "
+            + placed_by_mapping("?op", "range", MAPPED_RANGE_IRI, "?range")
+        )
+        physical_select = " ?domainName ?rangeName"
+        physical_pattern = "".join(
+            f"\n            OPTIONAL {{ ?{end} <{PHYSICAL_NAME_IRI}> ?{end}Name }}" for end in ("domain", "range")
+        )
+    # A relationship deploy marked unmapped has no join behind it, so it is never an
+    # edge, gated or not: not a join path offered to the writer, not a hop of the walk.
+    # That marker comes from the R2RML, which maps no class of a graph source, so a
+    # relationship it marks is still an edge between graph classes (``query_backend``
+    # RDF_SPARQL).
+    if query_backend != StructuredBackend.RDF_SPARQL:
+        unmapped = unmapped_property_filter("?op")
+        gate = "\n            ".join([gate, unmapped] if gate else [unmapped])
     body = f"""            {domain_values}?op a owl:ObjectProperty .
-            ?op rdfs:domain ?domain .
-            ?op rdfs:range ?range .
+            {edge_ends}
             {gate}
             ?domain rdfs:label ?domainLabel .
             ?range rdfs:label ?rangeLabel .
-            OPTIONAL {{ ?op rdfs:label ?opLabel }}{comment_pattern}"""
+            OPTIONAL {{ ?op rdfs:label ?opLabel }}{comment_pattern}{physical_pattern}"""
+    return object_property_select(
+        graph_scoped_body(body, graph_uri_prefix, graph_iris), comment_select + physical_select, limit
+    )
+
+
+def object_property_select(body: str, comment_select: str, limit: int, *, distinct: bool = False) -> str:
+    """Project object-property IRIs, labels and their languages from a scoped graph pattern."""
     return f"""{SPARQL_PREFIXES}
-        SELECT ?op ?opLabel (LANG(?opLabel) AS ?opLabelLang)
+        SELECT{" DISTINCT" if distinct else ""} ?op ?opLabel (LANG(?opLabel) AS ?opLabelLang)
                ?domain ?domainLabel (LANG(?domainLabel) AS ?domainLabelLang)
                ?range ?rangeLabel (LANG(?rangeLabel) AS ?rangeLabelLang){comment_select} WHERE {{
-{graph_scoped_body(body, graph_uri_prefix, graph_iris)}
+{body}
         }} LIMIT {int(limit)}"""

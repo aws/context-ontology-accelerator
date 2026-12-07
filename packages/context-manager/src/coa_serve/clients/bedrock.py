@@ -15,6 +15,7 @@ is exception-safe and returns a status dict.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import functools
 import os
 import threading
@@ -23,7 +24,6 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
-import boto3
 import structlog
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
@@ -40,6 +40,7 @@ from coa_common.guardrail_metrics import (
     emit_guardrail_decision,
     filter_type_from_assessments,
 )
+from coa_common.guardrail_screener import GuardrailScreener
 
 from ..llm_usage import (
     REASON_MISSING_USAGE,
@@ -70,10 +71,38 @@ from .base import (
     GuardrailOutcome,
     instrumented,
 )
+from .bedrock_role import bedrock_session
 
 logger = structlog.get_logger(__name__)
 
+
+def role_embedder(model_id: str, region: str, dimensions: int | None = None) -> BedrockEmbedder:
+    """Serve's one embedder construction: its client comes from the dedicated role's session, lazily."""
+    kwargs: dict[str, Any] = {"dimensions": dimensions} if dimensions is not None else {}
+    return BedrockEmbedder(model_id=model_id, region=region, session_factory=lambda: bedrock_session(region), **kwargs)
+
+
+def role_screener(region: str, **kwargs: Any) -> GuardrailScreener:
+    """Serve's retrieval chunk screener: its ApplyGuardrail client comes from the dedicated role's session, lazily."""
+    return GuardrailScreener(region=region, session_factory=lambda: bedrock_session(region), **kwargs)
+
+
 _EXECUTOR = ThreadPoolExecutor(max_workers=10, thread_name_prefix="bedrock")
+# Speculative work (a deep-reasoning run started alongside an answer that may be kept)
+# runs its Bedrock calls here, so an abandoned call, which keeps running after its task
+# is cancelled, never holds one of the main path's threads.
+_SPECULATIVE_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bedrock-speculative")
+_SPECULATIVE: contextvars.ContextVar[bool] = contextvars.ContextVar("coa_serve_bedrock_speculative", default=False)
+
+
+def mark_speculative() -> None:
+    """Route this context's Bedrock calls to the speculative executor (set inside the speculative task)."""
+    _SPECULATIVE.set(True)
+
+
+def _executor() -> ThreadPoolExecutor:
+    return _SPECULATIVE_EXECUTOR if _SPECULATIVE.get() else _EXECUTOR
+
 
 # Stop reasons that mean the guardrail acted. Says nothing about WHAT it did —
 # Bedrock uses the same value for masking and for blocking.
@@ -126,6 +155,15 @@ def _models_rejecting_temperature() -> tuple[str, ...]:
 def _rejects_temperature(model_id: str) -> bool:
     """Whether ``model_id`` (a model id, inference profile or ARN) rejects temperature."""
     return any(name in model_id for name in _models_rejecting_temperature())
+
+
+# Model ids observed to reject ``thinking`` in additionalModelRequestFields. Asking for no
+# thinking is a speed setting, never a reason for the call to fail: the first rejection is
+# learned and later calls to that model omit the field.
+_MODELS_REJECTING_THINKING: set[str] = set()
+# Model ids that rejected a prompt-cache point; converse() stops sending them.
+_MODELS_REJECTING_CACHE: set[str] = set()
+_CACHE_POINT = {"cachePoint": {"type": "default"}}
 
 
 def _assessment_has_action(assessment: dict, action: str) -> bool:
@@ -353,7 +391,7 @@ class BedrockLLMClient:
         self._region = region or os.environ.get("BEDROCK_REGION", resolve_region())
         # Query embeddings go through the shared embedder so serve uses the SAME
         # model (and Cohere search_query input_type) as ingestion.
-        self._embedder = BedrockEmbedder(model_id=self._embed_model_id, region=self._region)
+        self._embedder = role_embedder(self._embed_model_id, self._region)
         self._guardrail_version = guardrail_version or os.environ.get("BEDROCK_GUARDRAIL_VERSION", "DRAFT")
         self._client: BedrockRuntimeClient | None = None
         self._client_lock = threading.Lock()
@@ -373,11 +411,17 @@ class BedrockLLMClient:
         """Load the list of models that reject temperature. Blocking (about 1s on first call)."""
         _models_rejecting_temperature()
 
+    @property
+    def embed_model_id(self) -> str:
+        """Return the embedding model id for this client."""
+        return self._embed_model_id
+
     def _get_client(self) -> BedrockRuntimeClient:
         if self._client is None:
             with self._client_lock:
                 if self._client is None:
-                    self._client = boto3.client(
+                    # Only the dedicated role's session, never the runtime role's own credentials.
+                    self._client = bedrock_session(self._region).client(
                         "bedrock-runtime",
                         region_name=self._region,
                         config=BotoConfig(
@@ -406,6 +450,9 @@ class BedrockLLMClient:
         guard_content: str | None = None,
         model_id: str | None = None,
         effort: str | None = None,
+        thinking: bool | None = None,
+        cache_system: bool = False,
+        cache_prompt: bool = False,
     ) -> ConverseResult:
         """Send a single-turn prompt via the Bedrock Converse API.
 
@@ -424,6 +471,18 @@ class BedrockLLMClient:
             model_id: Per-call model override; defaults to the client's model.
             effort: Model effort level, sent as ``output_config.effort`` in
                 ``additionalModelRequestFields``; omitted when None.
+            thinking: ``False`` sends ``thinking: {type: disabled}`` in
+                ``additionalModelRequestFields`` so the model answers without
+                thinking first; a model that rejects the field is learned and the
+                call retried without it. None sends nothing.
+            cache_system: Mark the system instruction as a cacheable prefix
+                (Bedrock prompt caching), so a fixed instruction is not processed
+                again on every call.
+            cache_prompt: Also mark the prompt text (after the system instruction)
+                as cacheable, for a prompt that repeats across calls (a namespace's
+                schema context). The untrusted ``guard_content`` comes after the
+                cache point and is never cached. A model that rejects cache points
+                is learned and the call retried without them.
 
         Returns:
             A ConverseResult with the generated text and whether a guardrail blocked it.
@@ -440,8 +499,15 @@ class BedrockLLMClient:
             guard_content=guard_content,
             model_id=model_id,
         )
+        extra: dict[str, Any] = {}
         if effort and request["modelId"] not in _MODELS_REJECTING_EFFORT:
-            request["additionalModelRequestFields"] = {"output_config": {"effort": effort}}
+            extra["output_config"] = {"effort": effort}
+        if thinking is False and request["modelId"] not in _MODELS_REJECTING_THINKING:
+            extra["thinking"] = {"type": "disabled"}
+        if extra:
+            request["additionalModelRequestFields"] = extra
+        if (cache_system or cache_prompt) and request["modelId"] not in _MODELS_REJECTING_CACHE:
+            _add_cache_points(request, prompt=cache_prompt)
 
         client = self._get_client()
         loop = asyncio.get_running_loop()
@@ -463,7 +529,7 @@ class BedrockLLMClient:
             return response
 
         start = time.monotonic()
-        response = await loop.run_in_executor(_EXECUTOR, _call)
+        response = await loop.run_in_executor(_executor(), _call)
         latency_ms = (time.monotonic() - start) * 1000
 
         stop_reason = response.get("stopReason", "")
@@ -661,7 +727,7 @@ class BedrockLLMClient:
                 _fail_usage(REASON_PROVIDER_ERROR)
                 loop.call_soon_threadsafe(queue.put_nowait, e)
 
-        task = loop.run_in_executor(_EXECUTOR, _run_stream)
+        task = loop.run_in_executor(_executor(), _run_stream)
 
         guardrail_outcome = GuardrailOutcome.NONE
         pending_exception: Exception | None = None
@@ -719,18 +785,35 @@ class BedrockLLMClient:
         The rejection is remembered per model id in ``_MODELS_REJECTING_EFFORT``, so only the
         first call to such a model pays the failed request; converse() omits the effort after that.
         """
-        try:
-            return call_fn(**request)
-        except ClientError as e:
-            if e.response.get("Error", {}).get("Code") != "ValidationException":
-                raise
-            msg = str(e)
-            if "additionalModelRequestFields" not in request or not ("effort" in msg or "output_config" in msg):
-                raise
-            request.pop("additionalModelRequestFields")
-            _MODELS_REJECTING_EFFORT.add(request["modelId"])
-            logger.warning("retry_without_effort", model=request["modelId"])
-            return call_fn(**request)
+        # At most three learnings (cache points, effort, thinking), each stripping only its own field.
+        for _ in range(4):
+            try:
+                return call_fn(**request)
+            except ClientError as e:
+                if e.response.get("Error", {}).get("Code") != "ValidationException":
+                    raise
+                msg = str(e)
+                if _has_cache_points(request) and ("cache" in msg.lower()):
+                    _strip_cache_points(request)
+                    _MODELS_REJECTING_CACHE.add(request["modelId"])
+                    logger.warning("retry_without_prompt_cache", model=request["modelId"])
+                    continue
+                extra = request.get("additionalModelRequestFields") or {}
+                if "output_config" in extra and ("effort" in msg or "output_config" in msg):
+                    field, learned, event = "output_config", _MODELS_REJECTING_EFFORT, "retry_without_effort"
+                elif "thinking" in extra and "thinking" in msg:
+                    field, learned, event = "thinking", _MODELS_REJECTING_THINKING, "retry_without_thinking"
+                else:
+                    raise
+                # A new dict, not an in-place pop: the rejected request's fields stay as sent.
+                rest = {k: v for k, v in extra.items() if k != field}
+                if rest:
+                    request["additionalModelRequestFields"] = rest
+                else:
+                    request.pop("additionalModelRequestFields")
+                learned.add(request["modelId"])
+                logger.warning(event, model=request["modelId"])
+        return call_fn(**request)
 
     def _build_converse_request(
         self,
@@ -860,7 +943,7 @@ class BedrockLLMClient:
         # the shared embedder so vectors match the search_document embeddings
         # written at ingestion time.
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(_EXECUTOR, self._embedder.embed_query, text)
+        return await loop.run_in_executor(_executor(), self._embedder.embed_query, text)
 
     async def health_check(self) -> dict[str, Any]:
         """Probe Bedrock reachability via a test embedding call.
@@ -874,3 +957,31 @@ class BedrockLLMClient:
             return {"status": "ok", "model": self._model_id}
         except Exception:
             return {"status": "error", "detail": "Health check failed"}
+
+
+def _add_cache_points(request: dict, *, prompt: bool) -> None:
+    """A cache point after the system text and, with ``prompt``, after the prompt text block.
+
+    Never after ``guardContent``: the untrusted question is not cached.
+    """
+    if request.get("system"):
+        request["system"] = [*request["system"], _CACHE_POINT]
+    if not prompt:
+        return
+    for message in request.get("messages", []):
+        content = list(message.get("content", []))
+        if content and "text" in content[0]:
+            message["content"] = [content[0], _CACHE_POINT, *content[1:]]
+
+
+def _has_cache_points(request: dict) -> bool:
+    return any("cachePoint" in b for b in request.get("system", []) or []) or any(
+        "cachePoint" in b for m in request.get("messages", []) for b in m.get("content", [])
+    )
+
+
+def _strip_cache_points(request: dict) -> None:
+    if request.get("system"):
+        request["system"] = [b for b in request["system"] if "cachePoint" not in b]
+    for message in request.get("messages", []):
+        message["content"] = [b for b in message.get("content", []) if "cachePoint" not in b]

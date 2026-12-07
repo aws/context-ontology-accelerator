@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from ....run_scope import SOURCE_INVENTORY_UNAVAILABLE, SOURCE_INVENTORY_UNAVAILABLE_DETAIL
 from .base import ToolResult
 from .registry import ToolRegistry
 
@@ -126,6 +127,8 @@ def _degradation(result: BaselineResult) -> tuple[str, str] | None:
     must survive the Tool boundary so the controller marks the final response
     partial rather than treating the invocation as fully successful.
     """
+    if getattr(result, "source_inventory_unavailable", False):
+        return SOURCE_INVENTORY_UNAVAILABLE, SOURCE_INVENTORY_UNAVAILABLE_DETAIL
     for step in getattr(result, "trace_steps", ()) or ():
         if not isinstance(step, dict) or step.get("status") not in {"error", "degraded"}:
             continue

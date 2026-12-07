@@ -254,6 +254,16 @@ def test_check_metric_label_rejects_everything_the_model_pattern_and_length_reje
     assert contract.check_metric_label(value) is not None
 
 
+def test_governed_object_id_pattern_matches_model() -> None:
+    assert _pattern(_model(), "GovernedObjectId") == f"^{contract.GOVERNED_ID_PATTERN.pattern}$"
+
+
+# ── Enforcement ──────────────────────────────────────────────────────────────
+
+
+_LEGACY = {"view": "metrics"}  # main's store alone (v0.3.11), the one mocked here
+
+
 def _event(method: str, resource: str, **kwargs: Any) -> dict[str, Any]:
     event: dict[str, Any] = {
         "httpMethod": method,
@@ -305,7 +315,8 @@ def test_over_long_metric_name_label_rejected(neptune: Any, method: str, resourc
 
 def test_missing_metric_404_does_not_echo_name(neptune: Any) -> None:
     neptune.get_metric.return_value = None
-    resp = metric_api_handler(_event("GET", "/namespaces/{namespaceId}/metrics/{name}", path={"name": "a<b>"}), None)
+    event = _event("GET", "/namespaces/{namespaceId}/metrics/{name}", path={"name": "a<b>"}, query=_LEGACY)
+    resp = metric_api_handler(event, None)
     assert resp["statusCode"] == 404
     assert "a<b>" not in resp["body"]
 
@@ -330,7 +341,7 @@ def test_list_metrics_out_of_contract_query_rejected(neptune: Any, query: dict, 
 
 def test_list_metrics_page_size_above_cap_is_clamped(neptune: Any) -> None:
     neptune.list_metrics.return_value = []
-    query = {"maxResults": "1000", "nextToken": "200"}
+    query = {**_LEGACY, "maxResults": "1000", "nextToken": "200"}
     resp = metric_api_handler(_event("GET", "/namespaces/{namespaceId}/metrics", query=query), None)
     assert resp["statusCode"] == 200
     kwargs = neptune.list_metrics.call_args.kwargs
@@ -414,7 +425,8 @@ def test_bulk_delete_names_at_limit_accepted(neptune: Any) -> None:
     neptune.delete_metric.return_value = True
     body = {"names": ["m"] * contract.BULK_DELETE_NAMES_MAX_ITEMS}
     with patch("coa_metrics.api.bulk_delete_metrics._get_opensearch"):
-        resp = metric_api_handler(_event("POST", "/namespaces/{namespaceId}/bulk-delete-metrics", body=body), None)
+        event = _event("POST", "/namespaces/{namespaceId}/bulk-delete-metrics", body=body, query=_LEGACY)
+        resp = metric_api_handler(event, None)
     assert resp["statusCode"] == 200
 
 

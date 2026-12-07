@@ -24,6 +24,19 @@ _SERVE_SMITHY = Path(__file__).resolve().parents[4] / "models" / "src" / "main" 
 # the reason. Remove an entry when the tool gains the parameter.
 _OMITTED_FROM_MCP: dict[str, str] = {
     "includeLlmUsage": "observability only, never changes how the query runs; not exposed over MCP yet",
+    "shaclBlocking": (
+        "per-request override of the deployment's SHACL blocking default; MCP callers get the deployment default"
+    ),
+    "explainViolations": "opt-in extra LLM call that explains SHACL violations; not exposed over MCP yet",
+}
+
+
+# MCP ``query`` parameters with no Smithy ``Query`` input member, each with the reason.
+# The REST Query API keeps no conversation; the MCP tool can, so these reach serve at
+# the payload top level (where serve reads them) and the REST contract has no such field.
+_MCP_ONLY: dict[str, str] = {
+    "sessionId": "continues an MCP conversation: serve loads a session's last turns only for a request carrying it",
+    "startSession": "asks serve to start a session for an MCP conversation; the REST API keeps no conversation",
 }
 
 
@@ -78,8 +91,20 @@ class TestQueryInputParity:
     @pytest.mark.asyncio
     async def test_every_mcp_param_is_a_smithy_member(self):
         """The reverse direction: a renamed or misspelt MCP param would reach serve as a field it ignores."""
-        extra = await _mcp_query_params() - _smithy_query_input_members()
-        assert not extra, f"MCP query params with no Smithy Query input member: {sorted(extra)}"
+        extra = await _mcp_query_params() - _smithy_query_input_members() - set(_MCP_ONLY)
+        assert not extra, (
+            f"MCP query params with no Smithy Query input member: {sorted(extra)}. "
+            "Add them to serve.smithy, or to _MCP_ONLY with the reason."
+        )
+
+    @pytest.mark.asyncio
+    async def test_mcp_only_list_is_not_stale(self):
+        """Every MCP-only entry is still an MCP param and still has no Smithy member."""
+        members = _smithy_query_input_members()
+        params = await _mcp_query_params()
+        for name in _MCP_ONLY:
+            assert name in params, f"{name} is no longer an MCP query param; drop it from _MCP_ONLY"
+            assert name not in members, f"{name} is now a Smithy Query member; drop it from _MCP_ONLY"
 
     @pytest.mark.asyncio
     async def test_omitted_list_is_not_stale(self):

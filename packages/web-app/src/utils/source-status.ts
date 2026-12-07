@@ -14,12 +14,14 @@ export function sourceStatusType(
     case "DELETE_FAILED":
     case "APPROVAL_FAILED":
     case "REJECTION_FAILED":
+    case "STOP_FAILED":
       return "error";
     case "SCANNING":
     case "ENRICHING":
     case "DELETING":
     case "APPROVING":
     case "REJECTING":
+    case "STOPPING":
       return "in-progress";
     case "REGISTERED":
       return "pending";
@@ -31,6 +33,7 @@ export function sourceStatusType(
       return "warning";
     case "DELETED":
     case "REJECTED":
+    case "SCAN_STOPPED":
       return "stopped";
     default:
       return "info";
@@ -63,6 +66,12 @@ export function sourceStatusLabel(status: string | undefined): string {
       return "Rejection failed";
     case "SCAN_FAILED":
       return "Scan failed";
+    case "STOPPING":
+      return "Stopping";
+    case "SCAN_STOPPED":
+      return "Stopped";
+    case "STOP_FAILED":
+      return "Stop failed";
     case "DELETE_FAILED":
       return "Delete failed";
     case "DELETING":

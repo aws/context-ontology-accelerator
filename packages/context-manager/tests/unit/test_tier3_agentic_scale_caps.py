@@ -148,7 +148,15 @@ class _Synthesizer:
 
     async def synthesize(self, query, chunks, entities, **_kw):
         self.chunks = list(chunks)
-        return SynthesisResult(answer="ok", confidence=0.8, duration_ms=1)
+        # Echo what the real Synthesizer renders (after screening); the retriever
+        # cites exactly these, so supporting_content must come back from them.
+        return SynthesisResult(
+            answer="ok",
+            confidence=0.8,
+            duration_ms=1,
+            prompt_chunks=tuple(chunks),
+            graph_entities=tuple(entities),
+        )
 
 
 def _retriever(chunks, synthesizer):
@@ -187,6 +195,55 @@ class TestRetrieverContextBudget:
         capped = [s for s in trace.steps if s.step == "synthesis_context_capped"]
         assert len(capped) == 1 and capped[0].status == "capped"
         assert f"of {len(stmts) + 1} chunks" in capped[0].detail
+
+
+class _ScreenCapSynth(_Synthesizer):
+    """Fake synthesizer advertising the agentic build-time screened-chunk cap."""
+
+    def __init__(self, cap: int):
+        super().__init__()
+        self._max_screened_chunks = cap
+
+
+def _screening_retriever(chunks, synthesizer):
+    # A non-None chunk_screener stands in for a configured retrieval guardrail; the
+    # fake synthesizer does not actually screen, so any object will do.
+    return AgenticRetriever(
+        registry=object(),
+        controller=_Controller(chunks),
+        decomposer=_Decomposer(),
+        synthesizer=synthesizer,
+        budget=AgenticBudgetConfig(),
+        clock_source=_Clock(),
+        final_semantic_search=False,
+        chunk_screener=object(),
+    )
+
+
+@pytest.mark.unit
+class TestRetrieverScreenCap:
+    async def test_under_cap_not_traced(self):
+        chunks = [_chunk(f"c{i}") for i in range(3)]
+        trace = TraceCollector()
+        await _screening_retriever(chunks, _ScreenCapSynth(cap=5)).resolve("q", "ns", trace=trace)
+        assert not [s for s in trace.steps if s.step == "synthesis_screen_capped"]
+
+    async def test_over_cap_dropped_chunks_traced(self):
+        chunks = [_chunk(f"c{i}") for i in range(5)]
+        trace = TraceCollector()
+        await _screening_retriever(chunks, _ScreenCapSynth(cap=2)).resolve("q", "ns", trace=trace)
+        capped = [s for s in trace.steps if s.step == "synthesis_screen_capped"]
+        assert len(capped) == 1 and capped[0].status == "capped"
+        assert "first 2 of 5 chunks" in capped[0].detail
+        assert "3 dropped" in capped[0].detail
+
+    async def test_no_guardrail_cap_not_applied(self):
+        # With no retrieval guardrail configured (chunk_screener is None) the cap
+        # does not apply even when the synthesizer advertises one, so no drop is traced.
+        chunks = [_chunk(f"c{i}") for i in range(5)]
+        trace = TraceCollector()
+        await _retriever(chunks, _ScreenCapSynth(cap=2)).resolve("q", "ns", trace=trace)
+        assert not [s for s in trace.steps if s.step == "synthesis_screen_capped"]
 
 
 # ── sub-question fan-out ───────────────────────────────────────────

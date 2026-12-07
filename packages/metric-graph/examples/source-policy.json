@@ -1,0 +1,17 @@
+{
+  "sources": {
+    "local-demo": {
+      "dataset_path": "dataset.trig",
+      "graph": "https://example.test/graph/primary",
+      "allowed_predicates": [
+        "https://example.test/schema/gender",
+        "https://example.test/schema/affinity",
+        "https://example.test/schema/target",
+        "https://example.test/schema/strength",
+        "https://example.test/schema/category"
+      ],
+      "max_rows": 20,
+      "timeout_seconds": 10
+    }
+  }
+}

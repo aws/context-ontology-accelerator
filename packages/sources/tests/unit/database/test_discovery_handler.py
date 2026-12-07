@@ -71,6 +71,21 @@ def local_account(monkeypatch):
     monkeypatch.setattr(prov, "_account_id", _LOCAL_ACCOUNT)
 
 
+@pytest.fixture(autouse=True)
+def _connector_bound(env_vars, reset_singletons):
+    """Default the custom-connector namespace-binding re-check to "bound".
+
+    The real check calls lambda:ListTags, which the unit network guard refuses.
+    The CUSTOM_CONNECTOR discovery cases here are about catalog-name threading and
+    scan-job bookkeeping, not binding; the binding re-check itself is covered in
+    TestCustomConnectorBindingGate, which patches this to refuse. Depends on
+    ``env_vars``/``reset_singletons`` so the handler module is imported with its
+    required env present before this patch resolves it.
+    """
+    with patch(f"{MODULE}.require_connector_namespace_binding") as require:
+        yield require
+
+
 class TestDiscoveryHandler:
     @patch(f"{MODULE}.write_to_datazone")
     @patch(f"{MODULE}._get_ns_dao")
@@ -1169,6 +1184,108 @@ class TestGlueOwnershipGate:
         assert "lf_self_grant_allowed" not in config
 
 
+class TestCustomConnectorBindingGate:
+    """The scan-time re-check of a CUSTOM_CONNECTOR's namespace binding — the last
+    gate before the connector Lambda is invoked (``test_connection`` runs
+    SHOW/DESCRIBE through Athena against its catalog).
+
+    Reached from the STORED ARN, not the checked request, so it holds for a row
+    written before the rule or a connector whose tag was removed after onboarding.
+    """
+
+    _CONFIG = {
+        "databaseName": "widgets",
+        "connectorFunctionArn": "arn:aws:lambda:us-east-1:111122223333:function:acme",
+    }
+
+    def test_refusal_fails_before_the_connector_and_marks_not_queryable(self, _connector_bound):
+        import coa_sources.database.pipeline.discovery_handler as mod
+        from coa_sources.database.connector_binding import ConnectorBindingError
+
+        _connector_bound.side_effect = ConnectorBindingError("The connector Lambda is not bound to namespace 'ns'.")
+        connector = MagicMock()
+        dao = MagicMock()
+        with (
+            patch(f"{MODULE}._get_ds_dao", return_value=dao),
+            pytest.raises(ConnectorBindingError),
+        ):
+            mod._discover(
+                connector, self._CONFIG, "DS#ds-1", "ns-test", "DATABASE", {"sourceSubType": "CUSTOM_CONNECTOR"}
+            )
+
+        # Not one connector call: the refusal lands before the Lambda is invoked.
+        connector.test_connection.assert_not_called()
+        connector.discover_metadata.assert_not_called()
+        # queryable: false written before the raise — serve gates on that attribute.
+        marked = [c for c in dao.update.call_args_list if c.kwargs.get("update_fields", {}).get("queryable") is False]
+        assert len(marked) == 1
+        assert marked[0].kwargs["key"] == {"PK": "NS#ns-test", "SK": "SRC#ds-1"}
+
+    def test_refusal_is_raised_and_logged_even_when_the_disable_write_fails(self, _connector_bound, caplog):
+        """Dropping the suppress or moving the raise would change what the steward sees or
+        invoke an unbound connector. A failed queryable:false write must neither swallow the
+        ConnectorBindingError nor reach test_connection — and must be logged, tied to the source."""
+        import logging
+
+        import coa_sources.database.pipeline.discovery_handler as mod
+        from coa_sources.database.connector_binding import ConnectorBindingError
+
+        _connector_bound.side_effect = ConnectorBindingError("The connector Lambda is not bound to namespace 'ns'.")
+        connector = MagicMock()
+        dao = MagicMock()
+        dao.update.side_effect = ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+        with (
+            patch(f"{MODULE}._get_ds_dao", return_value=dao),
+            caplog.at_level(logging.WARNING, logger=MODULE),
+            pytest.raises(ConnectorBindingError),
+        ):
+            mod._discover(
+                connector, self._CONFIG, "DS#ds-1", "ns-test", "DATABASE", {"sourceSubType": "CUSTOM_CONNECTOR"}
+            )
+
+        # The connector is never invoked, even though the disable write failed.
+        connector.test_connection.assert_not_called()
+        # The failed write is logged, tied to the source, rather than dropped silently.
+        failed = [r for r in caplog.records if "custom_connector_disable_failed" in r.getMessage()]
+        assert len(failed) == 1
+
+    def test_a_bound_connector_passes_through_to_discovery(self, _connector_bound):
+        import coa_sources.database.pipeline.discovery_handler as mod
+
+        connector = MagicMock()
+        connector.test_connection.return_value = ConnectionTestResult(success=True, message="OK", checks=[])
+        connector.discover_metadata.return_value = DiscoveredMetadata(tables=[])
+        with patch(f"{MODULE}._get_ds_dao", return_value=MagicMock()):
+            mod._discover(
+                connector,
+                self._CONFIG,
+                "DS#ds-1",
+                "ns-test",
+                "DATABASE",
+                {"sourceSubType": "CUSTOM_CONNECTOR", "athenaDataCatalogName": "coadevds_abc"},
+            )
+        connector.test_connection.assert_called_once()
+        # Re-checked with the STORED ARN, this namespace, this datasource.
+        _connector_bound.assert_called_once_with(self._CONFIG["connectorFunctionArn"], "ns-test", "DS#ds-1")
+
+    def test_a_glue_source_does_not_run_the_connector_check(self, _connector_bound):
+        import coa_sources.database.pipeline.discovery_handler as mod
+
+        connector = MagicMock()
+        connector.test_connection.return_value = ConnectionTestResult(success=True, message="OK", checks=[])
+        connector.discover_metadata.return_value = DiscoveredMetadata(tables=[])
+        with patch(f"{MODULE}._get_ds_dao", return_value=MagicMock()):
+            mod._discover(
+                connector,
+                {"databaseName": "db", "catalogId": "123456789012", "region": "us-east-1"},
+                "DS#ds-1",
+                "ns-test",
+                "DATABASE",
+                {"sourceSubType": "GLUE_DATABASE"},
+            )
+        _connector_bound.assert_not_called()
+
+
 class TestConnectorRegistry:
     def test_get_connector_glue(self):
         from coa_sources.database.connectors.glue_catalog import GlueCatalogConnector
@@ -1788,6 +1905,59 @@ class TestScanTimeNamespaceBinding:
         mock_get_connector.assert_not_called()
         # The source is left SCAN_FAILED by the handler's own error path, so the
         # operator sees why rather than a source that silently never scanned.
+        statuses = [c.kwargs.get("update_fields", {}).get("status") for c in dao.update.call_args_list]
+        assert SourceStatus.SCAN_FAILED in statuses
+
+    @pytest.mark.parametrize(
+        ("reason", "retryable", "queryable_cleared"),
+        [("not-listed", False, True), ("account-unresolved", True, False)],
+        ids=["definite-refusal-clears", "retryable-leaves-flag"],
+    )
+    @patch(f"{MODULE}.require_secret_namespace_binding")
+    @patch(f"{MODULE}.get_connector")
+    @patch(f"{MODULE}._get_ns_dao")
+    @patch(f"{MODULE}._get_scan_dao")
+    @patch(f"{MODULE}._get_ds_dao")
+    def test_binding_refusal_clears_queryable_only_when_not_retryable(
+        self,
+        mock_get_ds,
+        mock_get_scan,
+        mock_get_ns,
+        mock_get_connector,
+        mock_require,
+        reason,
+        retryable,
+        queryable_cleared,
+    ):
+        """A DEFINITE refusal writes ``queryable: False`` into the SCAN_FAILED update
+        so serve stops routing at once; a RETRYABLE verdict leaves the flag alone for
+        the next scan. The original binding error propagates in both cases.
+
+        The existing refusal test raises a plain RuntimeError, so it never reaches the
+        isinstance branch this exercises.
+        """
+        # Take the classes from the module the handler imported them through: another
+        # test re-imports coa_common, and a fresh class would miss its isinstance check.
+        from coa_sources.database.pipeline.discovery_handler import handler
+        from coa_sources.database.secret_binding import BindingVerdict, SecretNamespaceBindingError
+
+        dao = self._dao(mock_get_ds, self._JDBC_CONFIG)
+        mock_require.side_effect = SecretNamespaceBindingError(
+            f"Credential secret is not bound to namespace ns-1 [{reason}]",
+            BindingVerdict(ok=False, reason=reason, retryable=retryable),
+        )
+
+        with pytest.raises(RuntimeError, match="not bound to namespace"):
+            handler(self._EVENT, None)
+
+        mock_get_connector.assert_not_called()
+        cleared = [c for c in dao.update.call_args_list if c.kwargs.get("update_fields", {}).get("queryable") is False]
+        if queryable_cleared:
+            assert cleared, "a definite refusal must write queryable=False"
+            # It rides on the SCAN_FAILED failure update, not a separate write.
+            assert cleared[0].kwargs["update_fields"].get("status") == SourceStatus.SCAN_FAILED
+        else:
+            assert not cleared, "a retryable verdict must not clear queryable"
         statuses = [c.kwargs.get("update_fields", {}).get("status") for c in dao.update.call_args_list]
         assert SourceStatus.SCAN_FAILED in statuses
 

@@ -9,7 +9,6 @@ import { Construct } from "constructs";
 
 import { SCLStack } from "../../constructs";
 import { resolveContext } from "../../context";
-import { graphSourcesEnabled } from "../../utils/graph-sources";
 import {
   JdbcConnectivity,
   type PeeringConfig,
@@ -36,6 +35,15 @@ import {
  *     `com.amazonaws.<region>.aoss-data` interface endpoint in that VPC. The
  *     OpenSearch Serverless network policy allows only this endpoint, and COA
  *     creates no endpoints in an imported VPC.
+ *   - `vpc_subnet_ids` - optional, with `vpc_id` (comma-separated); pins
+ *     every workload (Lambda, ECS, Neptune, AgentCore) to these private
+ *     subnets of the imported VPC. Use it when the VPC's primary subnets are
+ *     too small and the workloads belong in larger subnets from a secondary
+ *     CIDR block. Traffic between COA workloads is allowed by security-group
+ *     reference, so it follows the workloads into any of the VPC's CIDR
+ *     blocks. JDBC egress to customer databases stays CIDR-based: the primary
+ *     CIDR plus any ranges in `jdbc_peer_cidrs`, which also works without
+ *     peering to admit databases in a secondary block.
  *
  * Cross-network JDBC connectivity (created-VPC only; any combination):
  *   - VPC peering: `jdbc_peer_vpc_id`, `jdbc_peer_cidrs` (comma-separated),
@@ -81,10 +89,9 @@ export class NetworkStack extends SCLStack {
   /**
    * SPARQL egress for the graph-verify Lambda: reaches a registered RDF_SPARQL
    * source's endpoint, which may be any cluster in a reachable network. Attached
-   * only to that Lambda, alongside the shared Lambda SG. Undefined unless
-   * `graph_sources` is on.
+   * only to that Lambda, alongside the shared Lambda SG.
    */
-  public readonly sparqlSourceEgressSecurityGroup?: ec2.SecurityGroup;
+  public readonly sparqlSourceEgressSecurityGroup: ec2.SecurityGroup;
 
   /**
    * Security group meant for the AOSS VPC endpoint (port 443). It is NOT attached
@@ -129,9 +136,18 @@ export class NetworkStack extends SCLStack {
             "CDK_DEFAULT_ACCOUNT and CDK_DEFAULT_REGION.",
         );
       }
-      this.vpc = ec2.Vpc.fromLookup(this, "ImportedVpc", {
+      const lookedUpVpc = ec2.Vpc.fromLookup(this, "ImportedVpc", {
         vpcId: existingVpcId,
       });
+      const pinnedSubnetIds = this.ctxList("vpc_subnet_ids");
+      // On CDK's first synth pass the lookup is still a placeholder (vpc-12345,
+      // no real subnets); CDK resolves it and synthesizes again. Validate the
+      // pin only against the real VPC.
+      const lookupResolved = lookedUpVpc.vpcId === existingVpcId;
+      this.vpc =
+        pinnedSubnetIds.length > 0 && lookupResolved
+          ? this.restrictToSubnets(lookedUpVpc, pinnedSubnetIds)
+          : lookedUpVpc;
       const aossVpcEndpointId = this.ctxString("aoss_vpc_endpoint_id");
       if (!aossVpcEndpointId) {
         throw new Error(
@@ -436,10 +452,6 @@ export class NetworkStack extends SCLStack {
     // off the shared SG for the same reason as the OCSP egress: only the
     // graph-verify Lambda probes source endpoints. 8182 is Neptune's port and the
     // configuration default; a source on another port needs a rule here.
-    // The group and its export exist with the switch off too, with no rules: a
-    // consumer deployed with the switch on still imports the export, and this stack
-    // is updated before it, so dropping the export would fail the off deploy. It
-    // gets its rules, and is handed to consumers, only with `-c graph_sources=on`.
     const sparqlSg = new ec2.SecurityGroup(this, "SparqlSourceEgressSG", {
       vpc: this.vpc,
       securityGroupName: this.prefixed("sparql-source-egress-sg"),
@@ -447,28 +459,28 @@ export class NetworkStack extends SCLStack {
       allowAllOutbound: false,
     });
     this.exportValue(sparqlSg.securityGroupId);
-    if (graphSourcesEnabled(this.node)) {
-      // Only this VPC and the networks it reaches by peering or transit gateway. A
-      // registered endpoint must also be a Neptune cluster endpoint of this account on
-      // 8182 (coa_common.sparql_config, graph_verify), so the probe cannot be pointed at
-      // an outside host.
+    // Independent example apps retain this deployed import even when the product has no consumer.
+    this.exportValue(this.neptuneSecurityGroup.securityGroupId);
+    // Only this VPC and the networks it reaches by peering or transit gateway. A
+    // registered endpoint must also be a Neptune cluster endpoint of this account on
+    // 8182 (coa_common.sparql_config, graph_verify), so the probe cannot be pointed at
+    // an outside host.
+    sparqlSg.addEgressRule(
+      ec2.Peer.ipv4(this.vpc.vpcCidrBlock),
+      ec2.Port.tcp(8182),
+      "RDF_SPARQL source endpoint in the VPC (graph-verify reachability probe)",
+    );
+    for (const cidr of [
+      ...this.ctxList("jdbc_peer_cidrs"),
+      ...this.ctxList("jdbc_tgw_cidrs"),
+    ]) {
       sparqlSg.addEgressRule(
-        ec2.Peer.ipv4(this.vpc.vpcCidrBlock),
+        ec2.Peer.ipv4(cidr),
         ec2.Port.tcp(8182),
-        "RDF_SPARQL source endpoint in the VPC (graph-verify reachability probe)",
+        `RDF_SPARQL source endpoint in peer network ${cidr} (graph-verify reachability probe)`,
       );
-      for (const cidr of [
-        ...this.ctxList("jdbc_peer_cidrs"),
-        ...this.ctxList("jdbc_tgw_cidrs"),
-      ]) {
-        sparqlSg.addEgressRule(
-          ec2.Peer.ipv4(cidr),
-          ec2.Port.tcp(8182),
-          `RDF_SPARQL source endpoint in peer network ${cidr} (graph-verify reachability probe)`,
-        );
-      }
-      this.sparqlSourceEgressSecurityGroup = sparqlSg;
     }
+    this.sparqlSourceEgressSecurityGroup = sparqlSg;
 
     // Neptune ingress: scoped to the ECS + Lambda SGs (least privilege).
     this.neptuneSecurityGroup.addIngressRule(
@@ -689,6 +701,32 @@ export class NetworkStack extends SCLStack {
   private ctxString(key: string): string | undefined {
     const raw = this.node.tryGetContext(key) as string | undefined;
     return raw && String(raw).trim() ? String(raw).trim() : undefined;
+  }
+
+  /**
+   * Narrow an imported VPC to the given private subnets (`vpc_subnet_ids`), so
+   * every workload lands there. `vpcCidrBlock` stays the VPC's primary CIDR:
+   * traffic between COA workloads is allowed by security-group reference, so
+   * no rule depends on which CIDR block the pinned subnets come from.
+   */
+  private restrictToSubnets(vpc: ec2.IVpc, subnetIds: string[]): ec2.IVpc {
+    const subnets = vpc.privateSubnets.filter((s) =>
+      subnetIds.includes(s.subnetId),
+    );
+    if (subnets.length !== subnetIds.length) {
+      throw new Error(
+        `vpc_subnet_ids [${subnetIds.join(", ")}] matched ${subnets.length} private ` +
+          `subnet(s) in VPC ${vpc.vpcId}; each ID must name a distinct private subnet of that VPC.`,
+      );
+    }
+    return ec2.Vpc.fromVpcAttributes(this, "PinnedVpc", {
+      vpcId: vpc.vpcId,
+      vpcCidrBlock: vpc.vpcCidrBlock,
+      availabilityZones: subnets.map((s) => s.availabilityZone),
+      privateSubnetIds: subnets.map((s) => s.subnetId),
+      privateSubnetRouteTableIds: subnets.map((s) => s.routeTable.routeTableId),
+      privateSubnetIpv4CidrBlocks: subnets.map((s) => s.ipv4CidrBlock),
+    });
   }
 
   /** Read a comma-separated context value into a trimmed, non-empty list. */

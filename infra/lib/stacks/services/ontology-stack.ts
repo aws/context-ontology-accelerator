@@ -27,10 +27,6 @@ import {
   resolvePreferIpv4BuildArgs,
 } from "../../context";
 import { bundlePython } from "../../utils/python-bundling";
-import {
-  GRAPH_SOURCES_ENV,
-  graphSourcesEnabled,
-} from "../../utils/graph-sources";
 import { grantIdempotencyTable } from "../../utils/idempotency";
 import { grantGuardDutyAgentPull } from "../../utils/guardduty-agent";
 import { NetworkStack } from "../foundation/network-stack";
@@ -38,6 +34,7 @@ import {
   DEFAULT_BEDROCK_MODEL_ID,
   DEFAULT_BEDROCK_CHAT_MODEL_ID,
   DEFAULT_BEDROCK_INDUCTION_MODEL_ID,
+  DEFAULT_BEDROCK_RULE_MODEL_ID,
 } from "../../constants";
 
 /** Name (without the `{prefix}-{env}-` prefix) of the ontology API proxy Lambda. */
@@ -60,6 +57,12 @@ export interface OntologyStackProps extends cdk.StackProps {
    * Production deployments require an explicit origin (e.g. https://app.example.com).
    */
   readonly allowedOrigin: string;
+  /**
+   * ResourceRoleMappings: the API proxy reads the caller's `allowedMetrics`
+   * grant, so a restricted caller's namespace-wide graph reads leave the
+   * governed metrics out. Required: without it those reads would answer 503.
+   */
+  readonly resourceRoleMappingsTable: dynamodb.ITable;
 
   readonly cpu?: number;
   readonly memoryLimitMiB?: number;
@@ -78,7 +81,11 @@ export interface OntologyStackProps extends cdk.StackProps {
   readonly bedrockInductionLlmModelId?: string;
   readonly bedrockChatModelId?: string;
   readonly bedrockGroundingLlmModelId?: string;
+  readonly bedrockRuleModelId?: string;
   readonly alarmAction?: IAlarmActionStrategy;
+
+  /** Whether the guardrail stack is deployed (default true); false reads no guardrail parameter (deny_bedrock). */
+  readonly bedrockGuardrails?: boolean;
 }
 
 /**
@@ -103,6 +110,7 @@ export class OntologyStack extends SCLStack {
 
   constructor(scope: Construct, id: string, props: OntologyStackProps) {
     super(scope, id, props);
+    const guardrails = props.bedrockGuardrails ?? true;
     this.addComponentTag("ontology-engine");
 
     if (!props.smusDomainId) {
@@ -125,6 +133,11 @@ export class OntologyStack extends SCLStack {
     // Grounding rerank defaults to the chat (Haiku-class) model — a cheap
     // reranker — matching the ontology-engine GROUNDING_LLM_MODEL_ID default.
     const groundingModelId = props.bedrockGroundingLlmModelId ?? chatModelId;
+    // NL -> rule drafting (translate_rule / draft-rule route). Defaults to
+    // Opus 5.5; override via bedrockRuleModelId for a non-US deploy (the
+    // default `us.` profile is US-only).
+    const ruleModelId =
+      props.bedrockRuleModelId ?? DEFAULT_BEDROCK_RULE_MODEL_ID;
 
     const opensearchEndpoint = ssm.StringParameter.valueForStringParameter(
       this,
@@ -284,16 +297,40 @@ export class OntologyStack extends SCLStack {
         // Description generation reads its own variable (main.py) — set it from
         // the same resolved value so it cannot silently stay on a `us.` profile.
         DESCRIPTION_LLM_MODEL_ID: inductionModelId,
-        // Shared BedrockClient default (constraint inference / nl_generator).
+        // Shared BedrockClient default (source enrichment / ontology->rule
+        // constraint inference). NL->rule drafting reads BEDROCK_RULE_MODEL_ID
+        // (below) instead.
         BEDROCK_CHAT_MODEL_ID: chatModelId,
         // Grounding reranker model (ontology-engine). Defaults to the chat
         // (Haiku-class) model; override via bedrockGroundingLlmModelId for a
         // region-valid profile on a non-US deploy.
         GROUNDING_LLM_MODEL_ID: groundingModelId,
+        // NL -> governance-rule drafting (translate_rule / draft-rule route).
+        // Opus 5.5 by default; override via bedrockRuleModelId for a non-US
+        // deploy. Absent the var the engine falls back to the same Opus 5.5
+        // literal (coa_common.bedrock.FALLBACK_RULE_MODEL_ID).
+        BEDROCK_RULE_MODEL_ID: ruleModelId,
         LLM_REGION: cdk.Aws.REGION,
         // SSM path to the Bedrock guardrail id — the app resolves it at runtime
         // and applies content filtering to LLM calls (constraint inference).
-        GUARDRAIL_SSM_PARAM: `${ssmPrefix}/bedrock/guardrail-id`,
+        ...(guardrails && {
+          GUARDRAIL_SSM_PARAM: `${ssmPrefix}/bedrock/guardrail-id`,
+          // The Ontology designer assistant screens what other people wrote
+          // (the steward's message, its reading tools' results) with the
+          // retrieval guardrail before the model reads it. Read at deploy time,
+          // as the KG build task reads it, so the task role needs no
+          // ssm:GetParameter on them; app.ts orders this stack after the
+          // guardrail stack.
+          RETRIEVAL_GUARDRAIL_ID: ssm.StringParameter.valueForStringParameter(
+            this,
+            `${ssmPrefix}/bedrock/retrieval-guardrail-id`,
+          ),
+          RETRIEVAL_GUARDRAIL_VERSION:
+            ssm.StringParameter.valueForStringParameter(
+              this,
+              `${ssmPrefix}/bedrock/retrieval-guardrail-version`,
+            ),
+        }),
         CATALOG_SOURCE: "smus",
         SMUS_DOMAIN_ID: props.smusDomainId,
         NAMESPACES_TABLE: namespacesTableName,
@@ -307,9 +344,6 @@ export class OntologyStack extends SCLStack {
         // serialised ontology to this endpoint, so it is opt-in: absent context
         // leaves the variable unset and the validator makes no request.
         ...(oopsEndpoint && { OOPS_ENDPOINT: oopsEndpoint }),
-        // Ontology import binds classes to RDF_SPARQL graph sources only with
-        // `-c graph_sources=on`; absent means off.
-        ...(graphSourcesEnabled(this.node) && { [GRAPH_SOURCES_ENV]: "true" }),
       },
       portMappings: [
         {
@@ -351,6 +385,23 @@ export class OntologyStack extends SCLStack {
         // neptuneClusterArn already includes the ``/*`` suffix from
         // storage-stack.ts:formatArn (cluster-id/*). Do NOT append another.
         resources: [props.neptuneClusterArn],
+      }),
+    );
+    // The designer's query console runs user- and assistant-written openCypher on the lexical graph
+    // every namespace shares. The engine only reads openCypher, so Neptune refuses an openCypher
+    // write from this role whatever gets past the console's guard; SPARQL writes are unaffected.
+    taskDef.taskRole.addToPrincipalPolicy(
+      new iam.PolicyStatement({
+        sid: "NoOpenCypherWrites",
+        effect: iam.Effect.DENY,
+        actions: [
+          "neptune-db:WriteDataViaQuery",
+          "neptune-db:DeleteDataViaQuery",
+        ],
+        resources: [props.neptuneClusterArn],
+        conditions: {
+          StringEquals: { "neptune-db:QueryLanguage": "OpenCypher" },
+        },
       }),
     );
 
@@ -431,13 +482,17 @@ export class OntologyStack extends SCLStack {
           "bedrock:InvokeModel",
           "bedrock:InvokeModelWithResponseStream",
           "bedrock:Converse",
-          "bedrock:ApplyGuardrail",
+          ...(guardrails ? ["bedrock:ApplyGuardrail"] : []),
         ],
         resources: [
           `arn:aws:bedrock:*::foundation-model/*`,
           `arn:aws:bedrock:*:${account}:inference-profile/*`,
-          `arn:aws:bedrock:${region}:${account}:guardrail/*`,
-          ...guardrailProfileResources(this),
+          ...(guardrails
+            ? [
+                `arn:aws:bedrock:${region}:${account}:guardrail/*`,
+                ...guardrailProfileResources(this),
+              ]
+            : []),
         ],
       }),
     );
@@ -460,14 +515,16 @@ export class OntologyStack extends SCLStack {
 
     // SSM — read the Bedrock guardrail id at runtime (content filtering on LLM
     // calls). Resolved lazily by the app; grant read on just that parameter.
-    taskDef.taskRole.addToPrincipalPolicy(
-      new iam.PolicyStatement({
-        actions: ["ssm:GetParameter"],
-        resources: [
-          `arn:aws:ssm:${region}:${account}:parameter${ssmPrefix}/bedrock/guardrail-id`,
-        ],
-      }),
-    );
+    if (guardrails) {
+      taskDef.taskRole.addToPrincipalPolicy(
+        new iam.PolicyStatement({
+          actions: ["ssm:GetParameter"],
+          resources: [
+            `arn:aws:ssm:${region}:${account}:parameter${ssmPrefix}/bedrock/guardrail-id`,
+          ],
+        }),
+      );
+    }
 
     // DataZone/SMUS — read catalog metadata. Two layers required:
     // 1. IAM permissions on the domain (below).
@@ -500,7 +557,7 @@ export class OntologyStack extends SCLStack {
       }),
     );
 
-    // EventBridge — emit ontology.published events for VKG reload
+    // EventBridge: emit ontology.deployed events for VKG reload
     taskDef.taskRole.addToPrincipalPolicy(
       new iam.PolicyStatement({
         actions: ["events:PutEvents"],
@@ -1103,7 +1160,55 @@ export class OntologyStack extends SCLStack {
         NEPTUNE_ENDPOINT: props.neptuneClusterEndpoint,
         OPENSEARCH_ENDPOINT: opensearchEndpoint,
         ALLOWED_ORIGIN: props.allowedOrigin,
+        RRM_TABLE_NAME: props.resourceRoleMappingsTable.tableName,
       },
+    });
+    // The caller's allowedMetrics grant, read through the PrincipalIndex GSI
+    // only, exactly as the metric API reads it.
+    apiProxyFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["dynamodb:Query"],
+        resources: [
+          `${props.resourceRoleMappingsTable.tableArn}/index/PrincipalIndex`,
+        ],
+      }),
+    );
+    // A failed grant read answers 503; the proxy's 5xx metrics say nothing about
+    // why, so it is counted from the log, as the metric API's is.
+    const grantReadFailures = new logs.MetricFilter(
+      this,
+      "ProxyGrantReadFailedFilter",
+      {
+        logGroup: apiProxyFn.logGroup,
+        filterPattern: logs.FilterPattern.stringValue(
+          "$.event",
+          "=",
+          "metric_grant_read_failed",
+        ),
+        metricNamespace: "COA/OntologyProxy",
+        metricName: "MetricGrantReadFailed",
+        metricValue: "1",
+      },
+    ).metric({ statistic: "Sum", period: cdk.Duration.minutes(5) });
+    const grantReadFailedAlarm = new cloudwatch.Alarm(
+      this,
+      "ProxyGrantReadFailedAlarm",
+      {
+        alarmName: this.prefixed("ontology-proxy-grant-read-failed"),
+        alarmDescription:
+          "The ontology API proxy could not read a caller's allowedMetrics grant (ResourceRoleMappings) " +
+          "and answered 503. Search the ApiProxyFn log for metric_grant_read_failed.",
+        metric: grantReadFailures,
+        threshold: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        evaluationPeriods: 1,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+      },
+    );
+    props.alarmAction?.addAlarmActions({
+      alarm: grantReadFailedAlarm,
+      action: props.alarmAction,
     });
     // StartInduction is retry-safe with a clientToken; the proxy (not the ECS
     // service) enforces it because only it sees the caller identity.

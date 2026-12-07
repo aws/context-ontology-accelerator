@@ -1,0 +1,32 @@
+/* Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+   SPDX-License-Identifier: Apache-2.0 */
+
+/* The version lifecycle in the Versions help (VersionLifecycle): its states
+   one under the other, each in a box, with the action that leads to the next
+   between them, then the side paths. The borders take the text colour, so
+   they follow light and dark mode with no colour of their own. */
+.coa-version-lifecycle {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-block: 12px;
+}
+
+.coa-version-lifecycle-path,
+.coa-version-lifecycle-side {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.coa-version-lifecycle-state {
+  border: 1px solid currentColor;
+  border-radius: 8px;
+  padding: 2px 8px;
+  font-weight: 700;
+}
+
+.coa-version-lifecycle-step {
+  padding-inline-start: 12px;
+}

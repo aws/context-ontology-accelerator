@@ -24,6 +24,7 @@ export { useGetSource } from "./use-get-source";
 export { useGetSourceTable } from "./use-get-source-table";
 export { useDeleteSource } from "./use-delete-source";
 export { useRescanSource } from "./use-rescan-source";
+export { useStopIngestion } from "./use-stop-ingestion";
 export { useListSourceTables } from "./use-list-source-tables";
 export { useGetSourceScanJob } from "./use-get-source-scan-job";
 export { useListSourceScanJobs } from "./use-list-source-scan-jobs";

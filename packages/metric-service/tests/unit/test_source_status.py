@@ -14,6 +14,7 @@ from coa_metrics.source_status import (
     PERMISSIVE_ENV,
     SourceValidationUnavailableError,
     build_validation_lookup,
+    check_registered_source_approved,
     check_source_approved,
     check_source_table_exists,
     permissive_lookup_enabled,
@@ -29,6 +30,17 @@ def _dao_returning(item: dict | None) -> MagicMock:
 
 
 class TestCheckSourceApproved:
+    @pytest.mark.parametrize("status", ["APPROVED", "COMPLETED", "PENDING_REVIEW"])
+    def test_sql_metric_rejects_a_graph_source(self, monkeypatch: pytest.MonkeyPatch, status: str) -> None:
+        monkeypatch.setenv("DATA_SOURCES_TABLE", "sources")
+        monkeypatch.delenv(PERMISSIVE_ENV, raising=False)
+        with patch("coa_metrics.source_status.DynamoDBDAO") as dao_cls:
+            dao_cls.return_value = _dao_returning({"status": status, "sourceSubType": "RDF_SPARQL"})
+            error = check_source_approved("ns-1", "graph-1")
+        assert error is not None and "SQL expression or fragment" in error
+        assert "POST /namespaces/ns-1/import-metrics" in error
+        assert "/governed-model/" not in error
+
     def test_approved_source_passes(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("DATA_SOURCES_TABLE", "sources")
         monkeypatch.delenv(PERMISSIVE_ENV, raising=False)
@@ -497,3 +509,16 @@ class TestPermissiveLookupEnabled:
     def test_env_values(self, monkeypatch: pytest.MonkeyPatch, value: str, expected: bool) -> None:
         monkeypatch.setenv(PERMISSIVE_ENV, value)
         assert permissive_lookup_enabled() is expected
+
+
+class TestCheckRegisteredSourceApproved:
+    APPROVED_GRAPH = {"sourceId": "g1", "sourceSubType": "RDF_SPARQL", "status": "APPROVED"}
+    APPROVED_SQL = {"sourceId": "s1", "sourceSubType": "DATABASE", "status": "APPROVED"}
+
+    def test_an_approved_graph_source_is_approved(self) -> None:
+        assert check_registered_source_approved("N1", "g1", self.APPROVED_GRAPH) is None
+
+    def test_a_sql_source_is_checked_by_its_status(self) -> None:
+        assert check_registered_source_approved("N1", "s1", self.APPROVED_SQL) is None
+        refusal = check_registered_source_approved("N1", "s1", {**self.APPROVED_SQL, "status": "PENDING"})
+        assert refusal is not None and "PENDING" in refusal

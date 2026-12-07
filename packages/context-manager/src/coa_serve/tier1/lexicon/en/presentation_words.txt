@@ -1,0 +1,11 @@
+# Presentation words ("a breakdown by plan", "show ...") — scaffolding, not values.
+# The verbs are listed because the small model mis-tags a sentence-initial imperative.
+breakdown
+breakout
+list
+show
+give
+pull
+display
+fetch
+look

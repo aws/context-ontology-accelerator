@@ -20,6 +20,7 @@ from typing import Any
 import boto3
 import structlog
 from coa_common import resolve_region
+from coa_common.constants import source_staging_prefix
 from coa_common.logging import setup_logging
 
 setup_logging(os.environ.get("LOG_LEVEL", "INFO"))
@@ -38,12 +39,19 @@ def _get_s3():
 
 
 def _delete_s3_prefix(bucket: str, prefix: str) -> int:
-    """Delete all objects under a given S3 prefix. Returns count of deleted objects."""
+    """Delete every object version (and delete marker) under a prefix.
+
+    The sources-data bucket is versioned; a plain delete only adds a delete marker
+    and leaves prior versions in place. Returns the count of versions removed.
+    """
     s3 = _get_s3()
     deleted = 0
-    paginator = s3.get_paginator("list_objects_v2")
+    paginator = s3.get_paginator("list_object_versions")
     for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
-        objects = [{"Key": obj["Key"]} for obj in page.get("Contents", [])]
+        objects = [
+            {"Key": entry["Key"], "VersionId": entry["VersionId"]}
+            for entry in (*page.get("Versions", []), *page.get("DeleteMarkers", []))
+        ]
         if objects:
             response = s3.delete_objects(Bucket=bucket, Delete={"Objects": objects})
             errors = response.get("Errors", [])
@@ -66,11 +74,14 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     bucket_name: str = event["bucket_name"]
     source_type: str = event.get("source_type", "upload")
     s3_prefixes: list[str] = event.get("s3_prefixes", [])
+    # Logged only: the workflow's own DynamoDB writes carry the deletion fence.
+    deletion_run_id: str | None = event.get("deletion_run_id")
 
     logger.info(
         "s3_cleanup_started",
         namespace_id=namespace_id,
         doc_source_id=doc_source_id,
+        deletion_run_id=deletion_run_id,
         source_type=source_type,
     )
 
@@ -88,8 +99,11 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
                 )
             raw_deleted += _delete_s3_prefix(bucket_name, prefix)
 
-    # Staging files are always in our bucket: {namespaceId}/staging/{docSourceId}/
-    staging_prefix = f"{namespace_id}/staging/{doc_source_id}/"
+    # Staging files are always in our bucket under {namespaceId}/staging/{docSourceId}/:
+    # one {runId}/ sub-prefix per ingestion run plus, for a source
+    # last ingested before run identity, the flat pre-run keys. Deleting the
+    # source-level prefix removes every run's staging and the legacy keys alike.
+    staging_prefix = source_staging_prefix(namespace_id, doc_source_id)
     staging_deleted = _delete_s3_prefix(bucket_name, staging_prefix)
 
     # Scan-result diagnostics reports written by preprocessing:
@@ -108,6 +122,7 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         "s3_cleanup_complete",
         namespace_id=namespace_id,
         doc_source_id=doc_source_id,
+        deletion_run_id=deletion_run_id,
         raw_deleted=raw_deleted,
         staging_deleted=staging_deleted,
         scan_results_deleted=scan_results_deleted,

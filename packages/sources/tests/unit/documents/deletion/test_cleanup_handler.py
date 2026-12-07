@@ -27,12 +27,16 @@ _BASE_EVENT = {
 }
 
 
-def _make_page(*keys: str) -> dict:
-    return {"Contents": [{"Key": k} for k in keys]}
+def _make_page(*keys: str, delete_markers: tuple[str, ...] = ()) -> dict:
+    """A ListObjectVersions page: one version per key, plus any delete markers."""
+    return {
+        "Versions": [{"Key": k, "VersionId": "v1"} for k in keys],
+        "DeleteMarkers": [{"Key": k, "VersionId": "dm1"} for k in delete_markers],
+    }
 
 
 def _mock_s3(pages_by_prefix: dict[str, list[dict]]):
-    """Build a mock S3 client where list_objects_v2 returns given pages per prefix."""
+    """Build a mock S3 client where list_object_versions returns given pages per prefix."""
     s3 = MagicMock()
     paginator = MagicMock()
 
@@ -46,7 +50,7 @@ def _mock_s3(pages_by_prefix: dict[str, list[dict]]):
 
 
 class TestDeleteS3Prefix:
-    def test_deletes_all_objects_in_prefix(self):
+    def test_deletes_all_object_versions_in_prefix(self):
         from coa_sources.documents.deletion import cleanup_handler
 
         s3 = MagicMock()
@@ -54,7 +58,7 @@ class TestDeleteS3Prefix:
         paginator.paginate.return_value = [_make_page("a/1.txt", "a/2.txt")]
         s3.get_paginator.return_value = paginator
         s3.delete_objects.return_value = {
-            "Deleted": [{"Key": "a/1.txt"}, {"Key": "a/2.txt"}],
+            "Deleted": [{"Key": "a/1.txt", "VersionId": "v1"}, {"Key": "a/2.txt", "VersionId": "v1"}],
             "Errors": [],
         }
 
@@ -62,9 +66,32 @@ class TestDeleteS3Prefix:
             count = cleanup_handler._delete_s3_prefix(_BUCKET, "a/")
 
         assert count == 2
+        s3.get_paginator.assert_called_once_with("list_object_versions")
         s3.delete_objects.assert_called_once_with(
             Bucket=_BUCKET,
-            Delete={"Objects": [{"Key": "a/1.txt"}, {"Key": "a/2.txt"}]},
+            Delete={"Objects": [{"Key": "a/1.txt", "VersionId": "v1"}, {"Key": "a/2.txt", "VersionId": "v1"}]},
+        )
+
+    def test_deletes_delete_markers_too(self):
+        """A prefix left with only a delete marker still has it removed."""
+        from coa_sources.documents.deletion import cleanup_handler
+
+        s3 = MagicMock()
+        paginator = MagicMock()
+        paginator.paginate.return_value = [_make_page(delete_markers=("a/1.txt",))]
+        s3.get_paginator.return_value = paginator
+        s3.delete_objects.return_value = {
+            "Deleted": [{"Key": "a/1.txt", "VersionId": "dm1"}],
+            "Errors": [],
+        }
+
+        with patch.object(cleanup_handler, "_s3", s3):
+            count = cleanup_handler._delete_s3_prefix(_BUCKET, "a/")
+
+        assert count == 1
+        s3.delete_objects.assert_called_once_with(
+            Bucket=_BUCKET,
+            Delete={"Objects": [{"Key": "a/1.txt", "VersionId": "dm1"}]},
         )
 
     def test_empty_prefix_returns_zero(self):
@@ -72,7 +99,7 @@ class TestDeleteS3Prefix:
 
         s3 = MagicMock()
         paginator = MagicMock()
-        paginator.paginate.return_value = [{}]  # no Contents key
+        paginator.paginate.return_value = [{}]  # no Versions/DeleteMarkers keys
         s3.get_paginator.return_value = paginator
 
         with patch.object(cleanup_handler, "_s3", s3):
@@ -92,8 +119,8 @@ class TestDeleteS3Prefix:
         ]
         s3.get_paginator.return_value = paginator
         s3.delete_objects.side_effect = [
-            {"Deleted": [{"Key": "a/1.txt"}, {"Key": "a/2.txt"}], "Errors": []},
-            {"Deleted": [{"Key": "a/3.txt"}], "Errors": []},
+            {"Deleted": [{"Key": "a/1.txt", "VersionId": "v1"}, {"Key": "a/2.txt", "VersionId": "v1"}], "Errors": []},
+            {"Deleted": [{"Key": "a/3.txt", "VersionId": "v1"}], "Errors": []},
         ]
 
         with patch.object(cleanup_handler, "_s3", s3):
@@ -133,8 +160,8 @@ class TestHandlerUploadType:
             }
         )
         s3.delete_objects.side_effect = [
-            {"Deleted": [{"Key": f"{raw_prefix}doc.pdf"}], "Errors": []},
-            {"Deleted": [{"Key": f"{staging_prefix}doc.md"}], "Errors": []},
+            {"Deleted": [{"Key": f"{raw_prefix}doc.pdf", "VersionId": "v1"}], "Errors": []},
+            {"Deleted": [{"Key": f"{staging_prefix}doc.md", "VersionId": "v1"}], "Errors": []},
         ]
 
         with patch.object(cleanup_handler, "_s3", s3):
@@ -152,7 +179,7 @@ class TestHandlerUploadType:
         staging_prefix = f"{_NAMESPACE_ID}/staging/{_DOC_SOURCE_ID}/"
         s3 = _mock_s3({staging_prefix: [_make_page(f"{staging_prefix}doc.md")]})
         s3.delete_objects.return_value = {
-            "Deleted": [{"Key": f"{staging_prefix}doc.md"}],
+            "Deleted": [{"Key": f"{staging_prefix}doc.md", "VersionId": "v1"}],
             "Errors": [],
         }
 
@@ -161,6 +188,35 @@ class TestHandlerUploadType:
 
         assert result["raw_objects_deleted"] == 0
         assert result["staging_objects_deleted"] == 1
+
+    def test_source_delete_removes_every_run_staging_and_legacy_keys(self):
+        """Per-run staging sits under the source prefix the delete removes.
+
+        Two runs' prefixes and a flat key written before run identity are all
+        listed under ``<ns>/staging/<ds>/``; the listing is never scoped to one run.
+        """
+        from coa_sources.documents.deletion import cleanup_handler
+
+        staging_prefix = f"{_NAMESPACE_ID}/staging/{_DOC_SOURCE_ID}/"
+        keys = [
+            f"{staging_prefix}4a7c45c7-a837-4d4d-85c9-e2edc4c52f03/reports/a.txt",
+            f"{staging_prefix}9d1e0c2a-6b1f-4c1e-9a55-2f7d3c0b8e41/reports/a.txt",
+            f"{staging_prefix}reports/a.txt",
+        ]
+        s3 = _mock_s3({staging_prefix: [_make_page(*keys)]})
+        s3.delete_objects.return_value = {"Deleted": [{"Key": k} for k in keys], "Errors": []}
+
+        with patch.object(cleanup_handler, "_s3", s3):
+            result = cleanup_handler.handler(
+                {**_BASE_EVENT, "s3_prefixes": [], "deletion_run_id": "1b4e28ba-2fa1-4d3b-a3f5-ef19b5a7633b"},
+                None,
+            )
+
+        listed = [c.kwargs["Prefix"] for c in s3.get_paginator.return_value.paginate.call_args_list]
+        assert staging_prefix in listed
+        deleted = s3.delete_objects.call_args_list[0].kwargs["Delete"]["Objects"]
+        assert sorted(o["Key"] for o in deleted) == sorted(keys)
+        assert result["staging_objects_deleted"] == 3
 
     def test_upload_prefix_wrong_namespace_raises(self):
         """Prefix not scoped to namespace_id → ValueError."""
@@ -197,7 +253,7 @@ class TestHandlerS3Type:
         staging_prefix = f"{_NAMESPACE_ID}/staging/{_DOC_SOURCE_ID}/"
         s3 = _mock_s3({staging_prefix: [_make_page(f"{staging_prefix}doc.md")]})
         s3.delete_objects.return_value = {
-            "Deleted": [{"Key": f"{staging_prefix}doc.md"}],
+            "Deleted": [{"Key": f"{staging_prefix}doc.md", "VersionId": "v1"}],
             "Errors": [],
         }
 
@@ -271,8 +327,8 @@ class TestScanResultsCleanup:
             }
         )
         s3.delete_objects.side_effect = [
-            {"Deleted": [{"Key": f"{staging_prefix}doc.md"}], "Errors": []},
-            {"Deleted": [{"Key": f"{scan_results_prefix}1-issues.json"}], "Errors": []},
+            {"Deleted": [{"Key": f"{staging_prefix}doc.md", "VersionId": "v1"}], "Errors": []},
+            {"Deleted": [{"Key": f"{scan_results_prefix}1-issues.json", "VersionId": "v1"}], "Errors": []},
         ]
 
         with patch.object(cleanup_handler, "_s3", s3):
@@ -296,8 +352,8 @@ class TestBatchInferenceCleanup:
         )
         s3.delete_objects.return_value = {
             "Deleted": [
-                {"Key": f"{batch_prefix}input/records.jsonl"},
-                {"Key": f"{batch_prefix}output/out.jsonl.out"},
+                {"Key": f"{batch_prefix}input/records.jsonl", "VersionId": "v1"},
+                {"Key": f"{batch_prefix}output/out.jsonl.out", "VersionId": "v1"},
             ],
             "Errors": [],
         }

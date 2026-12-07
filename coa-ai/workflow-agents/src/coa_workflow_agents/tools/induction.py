@@ -178,8 +178,9 @@ def build_induction_tools(client: CoaApiClient, namespace_id: str) -> list[Agent
         ACCEPTED table ontology to document classes accepted into the same ontology, and
         proposes document-derived definitions. Pass no ``datasource_ids``. It bridges the
         accepted ontology named by ``ontology_uri_prefix`` (COA registers an induced ontology
-        under its URI prefix, so the default is the one the usual flow produced; COA answers
-        404 when there is none). It writes nothing itself: the job's ``bridgeReport`` names a
+        under its URI prefix when its first version is deployed, so the default is the one the
+        usual flow produced; COA answers 404 when there is none, or while that version is not
+        deployed yet). It writes nothing itself: the job's ``bridgeReport`` names a
         proposal (``bridgeProposalId``) to review like any other. ``bridge_dry_run=True``
         reports the plan without a proposal but still makes the LLM calls.
 
@@ -278,8 +279,10 @@ def build_induction_tools(client: CoaApiClient, namespace_id: str) -> list[Agent
                 raise RuntimeError(_explain_induction_conflict(exc)) from exc
             if exc.status_code == 404 and is_bridge:
                 raise RuntimeError(
-                    f"COA has no accepted ontology {prefix!r} in this namespace to bridge; pass the "
-                    "ontologyId of an accepted induced ontology as ontology_uri_prefix"
+                    f"COA has no deployed ontology {prefix!r} in this namespace to bridge. If its proposal "
+                    "was just accepted, wait for the version's deployment to finish (an accept with "
+                    "deploy=false only publishes it); otherwise pass the ontologyId of an accepted induced "
+                    "ontology as ontology_uri_prefix"
                 ) from exc
             raise
         # The response says job_id, though the model says jobId; read_job_id takes either.

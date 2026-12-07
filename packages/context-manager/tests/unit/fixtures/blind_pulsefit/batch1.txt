@@ -1,0 +1,30 @@
+1. How many elite members do we have in the US?
+2. members on basic plan who signed up in 2020, how many?
+3. Show me all plus members in the UK and Germany
+4. how many women on elite in canada
+5. members aged 18-25 who follow alex
+6. Which members do yoga in london?
+7. count of members who've logged a boxing workout
+8. elite members in australia who follow morgan or riley
+9. how many members signed up in 2024 vs 2023?
+10. male members over 40 on the basic plan
+11. members who work out in nyc and follow jordan
+12. show france members who do cycling, and how many of them are on elite
+13. members under 30 in india
+14. how many members have logged both running and strength?
+15. us members on plus plan aged 25 to 35 who follow sam
+16. women in germany who do pilates
+17. count elite members per country
+18. members signed up 2021 who follow casey
+19. how many basic plan members in the UK are over 50
+20. members who do hiit in la or sydney
+21. all members who follow riley, broken down by plan
+22. french members doing yoga in paris who signed up before 2022
+23. how many men vs women on each plan?
+24. elite members aged 30+ who do swimming and follow alex
+25. members in toronto studios who are on basic
+26. how many canadian members follow a coach at all
+27. plus members who do boxing, how many signed up in 2024?
+28. members over 60 anywhere
+29. germany members who work out in berlin and follow morgan, count
+30. show me 2022 signups on elite in the US aged 20-30 who do strength training.

@@ -1,0 +1,69 @@
+[build-system]
+requires = ["setuptools==80.9.0", "wheel==0.45.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "coa-metric-graph"
+version = "0.4.0"
+description = "Local, finite parameterized SPARQL metric prototype"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+dependencies = [
+  "pydantic==2.14.2",
+  "PyYAML==6.0.3",
+  "jsonschema==4.26.0",
+  "rdflib==7.6.0",
+  "pyparsing==3.3.2",  # imported directly by the SPARQL guards
+  "botocore>=1.34",  # SigV4 for the Neptune executor; the Lambda runtime provides it
+  "coa-common",  # segment options, read one way on every layer
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=9.0", "ruff>=0.15", "mypy==1.20.1", "types-PyYAML", "types-jsonschema", "build==1.3.0", "botocore-stubs"]
+
+[tool.setuptools.package-data]
+coa_metric_graph = ["schemas/*.json", "py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["benchmarks"]
+markers = ["local_store: In-process SPARQL store integration tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "D", "C901"]
+# Same zero-violation additions as the root ruff.toml (this table does not inherit it).
+extend-select = [
+  "PGH004", "PIE790", "PIE794", "PIE796", "PIE804", "PLR0133", "PLW0120", "PLW0127", "PLW0128", "PLW0129",
+  "PT010", "PT014", "PT015", "PT024", "PT025", "PT026", "PT027", "RUF018",
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["E402", "D"]
+
+[tool.uv.sources]
+coa-common = { workspace = true }
+
+[tool.mypy]
+strict = true
+warn_unreachable = true
+enable_error_code = [
+  "deprecated", "exhaustive-match", "ignore-without-code", "possibly-undefined", "redundant-expr", "redundant-self",
+  "truthy-bool", "unused-awaitable",
+]
+plugins = ["pydantic.mypy"]
+files = ["src"]
+mypy_path = "../../libs/common/src"  # coa_common.segment_options is type-checked from the checkout
+
+[[tool.mypy.overrides]]
+module = ["coa_common", "coa_common.*"]
+follow_imports = "silent"

@@ -6,7 +6,7 @@ Document ingestion pipeline for the Context Ontology Accelerator. Lives in the `
 
 ```text
 packages/sources/documents/       ← deployment unit artifacts (Dockerfiles, requirements)
-├── preprocessing/                 # Dockerfile + requirements for preprocessing Lambda
+├── preprocessing/                 # Dockerfile + requirements for preprocessing ECS task
 ├── kg-build/                      # Dockerfile + requirements for KG Build ECS task
 ├── deletion/                      # requirements for deletion Lambda
 └── trigger/                       # requirements for trigger Lambda
@@ -23,14 +23,7 @@ packages/sources/src/
 
 ### Running the preprocessing image locally
 
-The preprocessing image does not ship the Lambda Runtime Interface Emulator. The Dockerfile deletes `/usr/local/bin/aws-lambda-rie` from the base image to drop its CVEs; in Lambda, `/lambda-entrypoint.sh` never runs it. To invoke the image with `docker run`, download `aws-lambda-rie` from the [aws-lambda-runtime-interface-emulator releases](https://github.com/aws/aws-lambda-runtime-interface-emulator/releases) and mount it at that path:
-
-```bash
-docker run -p 9000:8080 \
-  -v ~/.aws-lambda-rie/aws-lambda-rie:/usr/local/bin/aws-lambda-rie \
-  <image>
-curl -s http://localhost:9000/2015-03-31/functions/function/invocations -d '{}'
-```
+The preprocessing image runs as a Fargate task on `amazonlinux:2023-minimal`, not on the Lambda base image, so there is no Lambda Runtime Interface Emulator to mount. Its command, `python -m coa_sources.documents.preprocessing.handler`, processes one document source and takes everything from environment variables: the task definition in `infra/lib/stacks/services/sources-stack.ts` sets the deployment's (`BUCKET_NAME`, `DOC_SOURCES_TABLE` and the rest), and the state machine adds the source's (`DOC_SOURCE_ID`, `NAMESPACE_ID`, `S3_PREFIXES`, …) as container overrides. To run it with `docker run`, pass both sets plus `AWS_REGION`; `main()` and the module-level settings in `src/coa_sources/documents/preprocessing/handler.py` list what each one does.
 
 ### Running preprocessing outside the image
 

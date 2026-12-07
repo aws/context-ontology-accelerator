@@ -33,6 +33,12 @@ vi.mock("@api-hooks", () => ({
   }),
   useDeleteSource: () => ({ mutate: vi.fn(), isPending: false, error: null }),
   useRescanSource: () => ({ mutate: vi.fn(), isPending: false, error: null }),
+  useStopIngestion: () => ({
+    mutate: vi.fn(),
+    isPending: false,
+    error: null,
+    reset: vi.fn(),
+  }),
   useListSourceTables: () => ({
     data: { items: [], skippedAssets: 0 },
     isLoading: false,
@@ -59,6 +65,9 @@ vi.mock("@coa/control-plane-client", () => ({
     SCANNING: "SCANNING",
     ENRICHING: "ENRICHING",
     SCAN_FAILED: "SCAN_FAILED",
+    STOPPING: "STOPPING",
+    SCAN_STOPPED: "SCAN_STOPPED",
+    STOP_FAILED: "STOP_FAILED",
     APPROVAL_FAILED: "APPROVAL_FAILED",
     REJECTION_FAILED: "REJECTION_FAILED",
   },

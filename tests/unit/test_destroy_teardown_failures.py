@@ -45,6 +45,9 @@ _RUNTIME = "AWS::BedrockAgentCore::Runtime"
 _BUCKET = "AWS::S3::Bucket"
 _MCP = "coa_dev_mcp_server-EXAMPLE001"
 _DELETED = {"deleted_runtimes": f"coa_dev_context_manager-EXAMPLE002 {_MCP}"}
+_ACCOUNT = "123456789012"
+_SOURCES_LOGS = f"coa-dev-sources-logs-{_ACCOUNT}"
+_SOURCES = {"log_buckets": frozenset({_SOURCES_LOGS})}
 
 
 def _resource(logical: str, rtype: str, reason: str, physical: str = "", status: str = "DELETE_FAILED") -> dict:
@@ -57,13 +60,16 @@ def _resource(logical: str, rtype: str, reason: str, physical: str = "", status:
     }
 
 
-def _run(resources: list[dict], runtime_sgs: str = "", deleted_runtimes: str = "") -> list[list[str]]:
+def _run(
+    resources: list[dict], runtime_sgs: str = "", deleted_runtimes: str = "", log_buckets: frozenset[str] = frozenset()
+) -> list[list[str]]:
     out = io.StringIO()
     teardown_failures.run(
         io.StringIO(json.dumps({"StackResourceSummaries": resources})),
         out,
         set(runtime_sgs.split()),
         frozenset(deleted_runtimes.split()),
+        log_buckets,
     )
     return [line.split("\t") for line in out.getvalue().splitlines()]
 
@@ -79,7 +85,34 @@ _CASES = [
     ("ocsp sg", "DiscoveryOcspSG4E002852", _SG, SG_PINNED, "", {}, "eni-pinned"),
     ("subnet", "VpcPrivateSubnet1Subnet536B997A", "AWS::EC2::Subnet", SUBNET_PINNED, "", {}, "eni-pinned"),
     ("vpc", "Vpc8378EB38", "AWS::EC2::VPC", VPC_PINNED, "", {}, "eni-pinned"),
-    ("access-log bucket", "SourcesAccessLogsBucket1E4BB12D", _BUCKET, BUCKET_REFILLED, "", {}, "empty-bucket"),
+    (
+        "access-log bucket",
+        "SourcesAccessLogsBucket1E4BB12D",
+        _BUCKET,
+        BUCKET_REFILLED,
+        _SOURCES_LOGS,
+        _SOURCES,
+        "empty-bucket",
+    ),
+    # Emptying deletes every old version for good: a name the stack does not own is never emptied.
+    (
+        "unexpected name",
+        "SourcesAccessLogsBucket1E4BB12D",
+        _BUCKET,
+        BUCKET_REFILLED,
+        "coa-dev-sources-logs",
+        _SOURCES,
+        "foreign-bucket",
+    ),
+    (
+        "no names given",
+        "SourcesAccessLogsBucket1E4BB12D",
+        _BUCKET,
+        BUCKET_REFILLED,
+        _SOURCES_LOGS,
+        {},
+        "foreign-bucket",
+    ),
     # Only access-log buckets refill on their own; another may hold data nobody meant to delete.
     ("other bucket", "OntologyArtifactsBucket12345678", _BUCKET, BUCKET_REFILLED, "", {}, "unknown"),
     ("runtime sg, other reason", "AgentCoreSGC3461D0C", _SG, "Access Denied", "", {}, "unknown"),
@@ -166,3 +199,53 @@ def test_assembly_stacks_lists_every_stack_with_its_region() -> None:
         ("coa-dev-edge-waf", "coa-dev-edge-waf", "us-east-1"),
         ("coa-dev-network", "coa-dev-network", "eu-west-1"),
     ]
+
+
+@pytest.mark.parametrize(
+    ("stack", "expected"),
+    [
+        ("coa-dev-storage", {f"coa-dev-storage-logs-{_ACCOUNT}"}),
+        ("coa-dev-sources", {_SOURCES_LOGS}),
+        ("coa-dev-metric-service", {f"coa-dev-metric-logs-{_ACCOUNT}"}),
+        ("coa-dev-web", {f"coa-dev-ui-logs-{_ACCOUNT}", f"coa-dev-cf-logs-{_ACCOUNT}"}),
+        ("coa-dev-mcp", set()),  # no access-log bucket
+        ("coa-dev-1-storage", set()),  # a sibling deployment's stack
+        ("other-dev-storage", set()),
+    ],
+)
+def test_expected_log_buckets_are_the_stacks_own(stack: str, expected: set[str]) -> None:
+    assert teardown_failures.expected_log_buckets(stack, "coa-dev", _ACCOUNT, "dev") == expected
+
+
+@pytest.mark.parametrize(
+    ("stack_prefix", "account", "env"),
+    [
+        pytest.param("coa-prod", _ACCOUNT, "prod", id="prod retains its buckets"),
+        pytest.param("coa-dev", "", "dev", id="no account"),
+        pytest.param("coa-dev", "12345678901", "dev", id="not an account id"),
+        pytest.param("", _ACCOUNT, "dev", id="no stack prefix"),
+    ],
+)
+def test_no_bucket_may_be_emptied(stack_prefix: str, account: str, env: str) -> None:
+    assert teardown_failures.expected_log_buckets(f"{stack_prefix}-storage", stack_prefix, account, env) == set()
+
+
+def test_classify_command_matches_the_stacks_own_bucket(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    resources = [
+        _resource("StorageAccessLogsBucketCD784A59", _BUCKET, BUCKET_REFILLED, f"coa-dev-storage-logs-{_ACCOUNT}"),
+        _resource("OtherAccessLogsBucket12345678", _BUCKET, BUCKET_REFILLED, _SOURCES_LOGS),
+    ]
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"StackResourceSummaries": resources})))
+    argv = [
+        "classify",
+        "--stack",
+        "coa-dev-storage",
+        "--stack-prefix",
+        "coa-dev",
+        "--account",
+        _ACCOUNT,
+        "--env",
+        "dev",
+    ]
+    assert teardown_failures.main(argv) == 0
+    assert [line.split("\t")[0] for line in capsys.readouterr().out.splitlines()] == ["empty-bucket", "foreign-bucket"]

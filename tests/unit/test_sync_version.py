@@ -100,6 +100,14 @@ def test_valid_version_file_is_stripped(tmp_path, monkeypatch, raw):
 # --- repo-wide coverage ------------------------------------------------------
 
 
+def test_example_package_is_discovered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    example = tmp_path / "examples" / "affinity-graph"
+    example.mkdir(parents=True)
+    manifest = _write(example, "package.json", '{\n  "name": "example",\n  "version": "0.0.1"\n}\n')
+    monkeypatch.setattr(sync_version, "REPO_ROOT", tmp_path)
+    assert manifest in sync_version.discover_manifests()
+
+
 def test_every_manifest_kind_is_discovered():
     """Guards the real failure mode: a pattern silently matching nothing."""
     assert sync_version.missing_kinds(sync_version.discover_manifests()) == []

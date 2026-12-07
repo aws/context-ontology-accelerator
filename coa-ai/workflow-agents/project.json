@@ -18,7 +18,7 @@
         "^default",
         "smithyModels"
       ],
-      "command": "COVERAGE_FILE=coa-ai/workflow-agents/.coverage uv run pytest coa-ai/workflow-agents/tests/unit -m unit -v --tb=short --cov=coa-ai/workflow-agents/src --cov-report=term-missing --cov-report=xml:coa-ai/workflow-agents/coverage.xml --cov-fail-under=80 --junitxml=coa-ai/workflow-agents/junit.xml"
+      "command": "COVERAGE_FILE=coa-ai/workflow-agents/.coverage uv run pytest coa-ai/workflow-agents/tests/unit -m unit --tb=short --cov=coa-ai/workflow-agents/src --cov-report=term-missing --cov-report=xml:coa-ai/workflow-agents/coverage.xml --cov-fail-under=80 --junitxml=coa-ai/workflow-agents/junit.xml -n 4"
     },
     "format": {
       "command": "uv run ruff format coa-ai/workflow-agents"

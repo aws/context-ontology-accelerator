@@ -96,6 +96,13 @@ class TestMergeExtractionConfigDict:
         with pytest.raises(ValueError, match="Invalid extractionMode"):
             merge_extraction_config({"extraction_mode": "invalid-mode"})
 
+    def test_dict_invalid_pdf_text_extraction_raises(self):
+        """A typo must not quietly mean the text layer."""
+        from coa_sources.utils import merge_extraction_config
+
+        with pytest.raises(ValueError, match="Invalid pdfTextExtraction"):
+            merge_extraction_config({"pdf_text_extraction": "vision"})
+
     def test_dict_preserves_unrelated_defaults(self):
         from coa_sources.utils import merge_extraction_config
 

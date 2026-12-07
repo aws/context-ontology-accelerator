@@ -12,6 +12,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { describe, it, expect } from "vitest";
+import { DESIGNER_PATH } from "./shell-layout";
 
 const APP = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "App.tsx"),
@@ -28,6 +29,10 @@ function routes(src: string): Map<string, string> {
 
 const ALL = routes(APP);
 
+/** The designer's earlier address: it only redirects to DESIGNER_PATH, which is gated. */
+const OLD_DESIGNER_PATH =
+  "/namespaces/:namespaceId/ontology/proposals/:proposalId/studio";
+
 function gateKind(path: string): string | null {
   const element = ALL.get(path);
   if (element === undefined) throw new Error(`route not found: ${path}`);
@@ -41,15 +46,37 @@ describe("App schema-access route gating", () => {
     expect(ALL.size).toBeGreaterThan(10);
   });
 
+  it("declares the designer route that the shell's layout rules match", () => {
+    // useShellLayout closes the side navigation and allows full screen there.
+    expect(ALL.has(DESIGNER_PATH)).toBe(true);
+    expect(DESIGNER_PATH.endsWith("/designer")).toBe(true);
+  });
+
+  it("redirects the designer's earlier address, without a gate of its own", () => {
+    expect(ALL.get(OLD_DESIGNER_PATH)?.trim()).toBe("<DesignerRedirect />");
+  });
+
   it("gates the ontology class detail route", () => {
     expect(gateKind("/namespaces/:namespaceId/ontology/induced/class")).toBe(
       "ontology",
     );
   });
 
+  it("gates the proposal page and the Ontology designer on ontology visibility", () => {
+    // The designer holds both query consoles and the competency questions; the
+    // Versions tab sits on the gated ontology page.
+    expect(
+      gateKind("/namespaces/:namespaceId/ontology/proposals/:proposalId"),
+    ).toBe("ontology");
+    expect(gateKind(DESIGNER_PATH)).toBe("ontology");
+    expect(gateKind("/namespaces/:namespaceId/ontology")).toBe("ontology");
+  });
+
   it("gates every ontology route on ontology visibility", () => {
-    const ontology = [...ALL.keys()].filter((p) =>
-      p.startsWith("/namespaces/:namespaceId/ontology"),
+    const ontology = [...ALL.keys()].filter(
+      (p) =>
+        p.startsWith("/namespaces/:namespaceId/ontology") &&
+        p !== OLD_DESIGNER_PATH,
     );
     expect(ontology.length).toBeGreaterThanOrEqual(5);
     for (const p of ontology) expect(gateKind(p), p).toBe("ontology");

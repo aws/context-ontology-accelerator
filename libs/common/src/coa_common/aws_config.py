@@ -38,7 +38,11 @@ def sync_boto_config(
     max_attempts: int = 2,
     **overrides: Any,
 ) -> Config:
-    """Build a botocore ``Config`` for synchronous customer-path clients (fail-fast, <=1 retry)."""
+    """Build a botocore ``Config`` for synchronous customer-path clients (fail-fast, few retries).
+
+    ``max_attempts`` is botocore's client-config count of retries after the first try (botocore adds one for
+    the total): the default 2 allows three attempts, and 1 allows two.
+    """
     return Config(
         connect_timeout=connect_timeout,
         read_timeout=read_timeout,

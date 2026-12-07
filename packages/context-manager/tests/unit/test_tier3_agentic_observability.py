@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
@@ -49,6 +50,8 @@ class _Chunk:
         self.label = "L"
         self.relevance_score = 0.9
         self.uri = ""
+        # ChunkResult.display_name, which the synthesizer reads for the document header.
+        self.display_name = self.label
 
 
 class FakeTool:
@@ -152,7 +155,9 @@ class FakeSynthesizer:
         working_answer=None,
     ):
         self.calls += 1
-        return self._result
+        # Echo what the real Synthesizer renders (after screening) so the retriever
+        # cites it; with no screener here every input chunk/entity is kept.
+        return replace(self._result, prompt_chunks=tuple(chunks), graph_entities=tuple(entities))
 
 
 def make_retriever(

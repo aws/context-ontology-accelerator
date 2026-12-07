@@ -67,5 +67,22 @@ export default defineConfig({
     featureProject("playground"),
     featureProject("system-health"),
     featureProject("settings"),
+    featureProject("ontology-designer"),
+    // Rules UAT: the steward specs share one namespace's rule state and run in
+    // file order, one at a time.
+    {
+      ...featureProject("rules"),
+      testIgnore: /analyst\.spec\.ts/,
+      fullyParallel: false,
+    },
+    // The analyst spec types the analyst's password into the Cognito form, so
+    // trace/video are off here (same reason as the auth project).
+    {
+      name: "rules-analyst",
+      testDir: "tests/e2e/specs/rules",
+      testMatch: /analyst\.spec\.ts/,
+      use: { ...devices["Desktop Chrome"], trace: "off", video: "off" },
+      dependencies: ["setup"],
+    },
   ],
 });

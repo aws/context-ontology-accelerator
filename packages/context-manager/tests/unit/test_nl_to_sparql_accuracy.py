@@ -49,7 +49,7 @@ class TestAiContextGlossary:
         terms = await builder._fetch_ai_context([_hit("https://ex.org/o#A")], "ns")
         assert terms == []
 
-    def test_metric_hit_enriched_from_resolver(self):
+    async def test_metric_hit_enriched_from_resolver(self):
         """a metric vector hit is enriched with the full resolver definition."""
         from coa_serve.tier1.metric_resolver import MetricResolver
 
@@ -68,19 +68,18 @@ class TestAiContextGlossary:
         builder = TBoxContextBuilder(AsyncMock(), graph_uri_template="https://t/{namespace}", metric_resolver=resolver)
         # Hit carries only a sparse name; resolver supplies the full definition.
         hit = VectorHit(type="metric", score=0.95, entity_id="m-rev", uri="", metadata={"name": "total_revenue"})
-        metrics = builder._build_metric_context([hit], "finance")
+        metrics = await builder._permitted_metrics([hit], None, "finance")
         assert len(metrics) == 1
         assert metrics[0].description == "Sum of net revenue"
         assert metrics[0].dimensions == ["region", "quarter"]
         assert metrics[0].formula == "SELECT SUM(amount) FROM rev"
 
-    def test_metric_hit_falls_back_to_metadata_without_resolver(self):
+    async def test_metric_hit_without_an_authoritative_resolver_is_omitted(self):
         builder = TBoxContextBuilder(AsyncMock(), graph_uri_template="https://t/{namespace}")
         hit = VectorHit(
             type="metric", score=0.9, entity_id="x", uri="", metadata={"name": "m", "description": "from-meta"}
         )
-        metrics = builder._build_metric_context([hit], "ns")
-        assert metrics[0].description == "from-meta"
+        assert await builder._permitted_metrics([hit], None, "ns") == []
 
     def test_glossary_rendered_in_prompt(self):
         client = AsyncMock()

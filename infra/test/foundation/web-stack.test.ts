@@ -11,6 +11,7 @@ import { IdpAuthenticationStack, WebStack } from "../../lib/stacks/foundation";
 import {
   readRepoVersion,
   buildRuntimeConfig,
+  evaluatePanelEnabled,
 } from "../../lib/stacks/foundation/web-stack";
 import { DEFAULT_RESOURCE_PREFIX } from "../../lib/constants";
 import { IdpType, IdpAuthenticationStackProps } from "../../lib/types";
@@ -46,6 +47,27 @@ describe("WebStack (Cognito ExplicitAuthFlows parity)", () => {
     const parts = call["Fn::Join"]?.[1] ?? [];
     return parts.filter((p): p is string => typeof p === "string").join("");
   }
+
+  test("the API CORS patch lets a browser read x-amzn-ErrorType on DEFAULT_4XX and DEFAULT_5XX", () => {
+    const app = new cdk.App({
+      context: { resource_prefix: DEFAULT_RESOURCE_PREFIX, env: "dev" },
+    });
+    const template = Template.fromStack(
+      new WebStack(app, "TestWebCors", {
+        ...BASE_PROPS,
+        apiRestApiId: "abc123",
+        apiStageName: "prod",
+      }),
+    );
+    const patches = Object.values(template.findResources("Custom::AWS"))
+      .map(joinedCallLiterals)
+      .filter((call) => call.includes("putGatewayResponse"));
+    expect(patches).toHaveLength(2);
+    for (const call of patches)
+      expect(call).toContain(
+        '"gatewayresponse.header.Access-Control-Expose-Headers":"\'x-amzn-ErrorType\'"',
+      );
+  });
 
   test("dev: UpdateCognitoCallbacks includes ALLOW_USER_PASSWORD_AUTH", () => {
     const app = new cdk.App({
@@ -322,6 +344,32 @@ describe("buildRuntimeConfig (version include/omit)", () => {
     expect(cfg).not.toHaveProperty("serveRuntimeArn");
   });
 
+  test("includes groupClaim when provided", () => {
+    expect(
+      buildRuntimeConfig({ ...base, groupClaim: "okta_groups" }),
+    ).toMatchObject({ groupClaim: "okta_groups" });
+  });
+
+  test("omits the groupClaim key when not provided or empty", () => {
+    expect(buildRuntimeConfig(base)).not.toHaveProperty("groupClaim");
+    expect(buildRuntimeConfig({ ...base, groupClaim: "" })).not.toHaveProperty(
+      "groupClaim",
+    );
+  });
+
+  test("includes scope when provided", () => {
+    expect(
+      buildRuntimeConfig({ ...base, scope: "openid email profile groups" }),
+    ).toMatchObject({ scope: "openid email profile groups" });
+  });
+
+  test("omits the scope key when not provided or empty", () => {
+    expect(buildRuntimeConfig(base)).not.toHaveProperty("scope");
+    expect(buildRuntimeConfig({ ...base, scope: "" })).not.toHaveProperty(
+      "scope",
+    );
+  });
+
   test("includes mcpRuntimeArn when provided", () => {
     expect(
       buildRuntimeConfig({ ...base, mcpRuntimeArn: "arn:aws:x:runtime/mcp" }),
@@ -337,21 +385,6 @@ describe("buildRuntimeConfig (version include/omit)", () => {
       buildRuntimeConfig({ ...base, mcpRuntimeArn: "" }),
     ).not.toHaveProperty("mcpRuntimeArn");
   });
-
-  test("includes graphSourcesEnabled: true when graph sources are on", () => {
-    expect(
-      buildRuntimeConfig({ ...base, graphSourcesEnabled: true }),
-    ).toMatchObject({ graphSourcesEnabled: true });
-  });
-
-  test.each([undefined, false])(
-    "omits the graphSourcesEnabled key when %p",
-    (graphSourcesEnabled) => {
-      expect(
-        buildRuntimeConfig({ ...base, graphSourcesEnabled }),
-      ).not.toHaveProperty("graphSourcesEnabled");
-    },
-  );
 });
 
 describe("WebStack runtime-config.json artifact (end-to-end)", () => {
@@ -392,40 +425,44 @@ describe("WebStack runtime-config.json artifact (end-to-end)", () => {
     );
   });
 
-  test.each([
-    [{}, false],
-    [{ graph_sources: "on" }, true],
-  ])(
-    "writes graphSourcesEnabled only when graph sources are on (%p)",
-    (extra, on) => {
-      const outdir = fs.mkdtempSync(path.join(os.tmpdir(), "synth-"));
-      const app = new cdk.App({
-        outdir,
-        context: {
-          resource_prefix: DEFAULT_RESOURCE_PREFIX,
-          env: "dev",
-          ...extra,
-        },
-      });
-      new WebStack(app, "TestWebGraphSources", { isCognitoMode: true });
-      app.synth();
-      const configs: string[] = [];
-      const walk = (d: string) => {
-        for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-          const p = path.join(d, e.name);
-          if (e.isDirectory()) walk(p);
-          else if (e.name === "runtime-config.json")
-            configs.push(fs.readFileSync(p, "utf-8"));
-        }
-      };
-      walk(outdir);
-      expect(configs.length).toBeGreaterThan(0);
-      for (const c of configs) {
-        if (on) expect(c).toContain(`"graphSourcesEnabled":true`);
-        else expect(c).not.toContain("graphSourcesEnabled");
-      }
-    },
-  );
+  test("reads the IdP group-claim name from the auth stack's parameter", () => {
+    // groupClaim arrives via valueForStringParameter, which renders as a CFN
+    // template Parameter whose Default is the SSM path — the resolved value is
+    // a token at synth, so the wiring is asserted here. A rename on either side
+    // fails here rather than silently dropping groups on the Profile page.
+    const app = new cdk.App({
+      context: { resource_prefix: DEFAULT_RESOURCE_PREFIX, env: "dev" },
+    });
+    const template = Template.fromStack(
+      new WebStack(app, "TestWebGroupClaimParam", { isCognitoMode: true }),
+    );
+    const defaults = Object.values(template.toJSON().Parameters ?? {}).map(
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (p: any) => p.Default,
+    );
+    expect(defaults).toContain(
+      `/${DEFAULT_RESOURCE_PREFIX}/authentication-group-token-name`,
+    );
+  });
+
+  test("reads the OAuth scope string from the auth stack's parameter", () => {
+    // scope arrives via valueForStringParameter, rendered as a CFN template
+    // Parameter whose Default is the SSM path. A rename on either side fails
+    // here rather than silently requesting the wrong scopes at sign-in.
+    const app = new cdk.App({
+      context: { resource_prefix: DEFAULT_RESOURCE_PREFIX, env: "dev" },
+    });
+    const template = Template.fromStack(
+      new WebStack(app, "TestWebScopeParam", { isCognitoMode: true }),
+    );
+    const defaults = Object.values(template.toJSON().Parameters ?? {}).map(
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (p: any) => p.Default,
+    );
+    expect(defaults).toContain(
+      `/${DEFAULT_RESOURCE_PREFIX}/authentication-scopes`,
+    );
+  });
 });
 
 describe("WebStack (CSP hosted-UI origin)", () => {
@@ -528,5 +565,80 @@ describe("WebStack (CSP hosted-UI origin)", () => {
     );
 
     expect(cspOf(template)).toBe(custom);
+  });
+});
+
+/** The Evaluate tab is gone from coa-dev in this update. */
+describe("the committed example context", () => {
+  test("writes no evaluatePanel into the web runtime-config", () => {
+    const context = JSON.parse(
+      fs.readFileSync(
+        path.join(__dirname, "..", "..", "contexts", "example.json"),
+        "utf8",
+      ),
+    );
+    const app = new cdk.App({ context });
+    expect(
+      buildRuntimeConfig({
+        region: "us-west-2",
+        stage: "dev",
+        authority: "https://issuer",
+        clientId: "abc",
+        evaluatePanel: evaluatePanelEnabled(app),
+      }),
+    ).not.toHaveProperty("evaluatePanel");
+  });
+});
+
+describe("buildRuntimeConfig (evaluatePanel include/omit)", () => {
+  const base = {
+    region: "us-east-1",
+    stage: "dev",
+    authority: "https://issuer",
+    clientId: "abc",
+  };
+  type Args = Parameters<typeof buildRuntimeConfig>[0];
+
+  test("writes evaluatePanel true when enabled", () => {
+    expect(
+      buildRuntimeConfig({ ...base, evaluatePanel: true } as Args),
+    ).toMatchObject({ evaluatePanel: true });
+  });
+
+  test("omits the evaluatePanel key when not enabled", () => {
+    expect(buildRuntimeConfig(base)).not.toHaveProperty("evaluatePanel");
+    expect(
+      buildRuntimeConfig({ ...base, evaluatePanel: false } as Args),
+    ).not.toHaveProperty("evaluatePanel");
+  });
+});
+
+// coa-dev runs without the MCP stack (playground off), so /mcp/runtime-arn never
+// exists there. The web stack must not reference it then, or its deploy fails on the
+// missing SSM parameter; with MCP (the default) it still reads it, as main reads it.
+describe("WebStack and the MCP runtime ARN parameter", () => {
+  const mcpParameterDefaults = (template: Template): string[] =>
+    Object.values(template.toJSON().Parameters ?? {})
+      .map((p) => String((p as { Default?: unknown }).Default ?? ""))
+      .filter((d) => d.endsWith("/mcp/runtime-arn"));
+  const synth = (id: string, mcpEnabled?: boolean): Template => {
+    const app = new cdk.App({
+      context: { resource_prefix: DEFAULT_RESOURCE_PREFIX, env: "dev" },
+    });
+    const props: ConstructorParameters<typeof WebStack>[2] & {
+      mcpEnabled?: boolean;
+    } = {
+      isCognitoMode: true,
+      ...(mcpEnabled !== undefined && { mcpEnabled }),
+    };
+    return Template.fromStack(new WebStack(app, id, props));
+  };
+
+  test("reads /mcp/runtime-arn by default (the MCP stack exists)", () => {
+    expect(mcpParameterDefaults(synth("TestWebMcpDefault"))).toHaveLength(1);
+  });
+
+  test("reads no /mcp/runtime-arn parameter when the MCP stack is off", () => {
+    expect(mcpParameterDefaults(synth("TestWebMcpOff", false))).toEqual([]);
   });
 });

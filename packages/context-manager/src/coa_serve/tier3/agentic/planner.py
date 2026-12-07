@@ -29,8 +29,10 @@ from typing import TYPE_CHECKING, Any
 import structlog
 from coa_common.language_tags import describe_language
 
+from ..synthesizer import _catalog_text
 from .controller import TOOL_PREFERENCE_INSTRUCTION
 from .models import NAMED_TERM_KINDS, PlannerDecision, ReplySignals, StopSignalConfig
+from .response import parse_response_object
 from .tools.document_tool import (
     ANCHOR_CENTER_RE,
     DOCUMENT_CHUNK_PREFIX,
@@ -39,8 +41,10 @@ from .tools.document_tool import (
     document_id,
     document_ref,
     document_topic,
+    match_already_read,
 )
 from .tools.document_tool import TOOL_NAME as READ_DOCUMENT_TOOL
+from .tools.search_documents_tool import TOOL_NAME as SEARCH_DOCUMENTS_TOOL
 from .tools.structured_tool import NL_TO_SQL_TOOL, SQL_EVIDENCE_MARKER
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, no runtime/graphrag import
@@ -260,6 +264,21 @@ _SQL_WITH_EVIDENCE_INSTRUCTION = (
 # snippet: enough to choose what to read, small next to the rest of the prompt.
 _MAX_DOCUMENT_MATCHES_IN_SUMMARY = 5
 _MATCH_SNIPPET_WIDTH = 200
+
+# Exhaustive-search guidance, appended ONLY when search_documents is offered
+# (options.exhaustiveSearch). Teaches the planner to gather one passage from EVERY
+# matching document for a set-aggregation question, and to enumerate every item.
+_SEARCH_DOCUMENTS_INSTRUCTION = (
+    "\n\nEXHAUSTIVE QUESTIONS — SEARCH EVERY DOCUMENT, LIST EVERY ITEM. When the question "
+    "asks for a SET aggregated across many documents ('which X have had Y', 'list every/all "
+    "...', 'how many ... mention/involve ...'), call search_documents with the condition as "
+    "'query'. It returns one passage from EACH matching document across MANY documents, not "
+    "just the top few, so a plain chunk/topic search is NOT enough for these questions. If a "
+    "prior structured (SQL) step returned the candidate ids/keys, pass them as "
+    "'candidate_keys' so exactly those documents are searched for the text condition. Then "
+    "base your answer on EVERY document returned and LIST EVERY matching item you saw — do "
+    "not stop at the first few, and do not report only the most prominent ones."
+)
 
 # System instruction for the combined Sufficiency_Check + grounded best-guess
 # answer. The planner both decides whether the
@@ -506,6 +525,8 @@ class BedrockStepPlanner:
         routing = "find_documents" in offered
         if routing:
             system += _FIND_DOCUMENTS_INSTRUCTION
+        if SEARCH_DOCUMENTS_TOOL in offered:
+            system += _SEARCH_DOCUMENTS_INSTRUCTION
         if any(
             isinstance(spec, dict)
             and spec.get("name") == NL_TO_SQL_TOOL
@@ -574,7 +595,7 @@ class BedrockStepPlanner:
             return None
         decisions = self._parse_candidates(result.text)
         # A non-empty list whose entries are all unusable is a failed reply, not a stop.
-        payload = self._extract_json_object(result.text) or {}
+        payload = parse_response_object(result.text) or {}
         if not decisions and payload.get("candidates"):
             return None
         if elicit:
@@ -589,7 +610,7 @@ class BedrockStepPlanner:
 
     def _unparseable(self, text: str) -> bool:
         """Whether a propose reply has no JSON object with a ``candidates`` list."""
-        payload = self._extract_json_object(text or "")
+        payload = parse_response_object(text or "")
         return payload is None or not isinstance(payload.get("candidates"), list)
 
     async def assess(self, *, sub_question: SubQuestion, context: AccumulatedContext) -> tuple[bool, str]:
@@ -622,7 +643,7 @@ class BedrockStepPlanner:
             return False, ""
 
         sufficient, working = self._parse_assessment(result.text)
-        payload = self._extract_json_object(result.text) if elicit else None
+        payload = parse_response_object(result.text) if elicit else None
         if payload is not None:
             context.last_stop_signals = ReplySignals(
                 confidence=parse_confidence(payload.get("confidence")),
@@ -657,7 +678,7 @@ class BedrockStepPlanner:
             return ""
         if getattr(result, "guardrail_blocked", False):
             return ""
-        verdict = self._extract_json_object(result.text or "")
+        verdict = parse_response_object(result.text or "")
         if verdict is None or verdict.get("ok") is not False:
             return ""
         return str(verdict.get("problem") or "").strip()[:500]
@@ -757,7 +778,7 @@ class BedrockStepPlanner:
             for entity in entities[:_MAX_ENTITIES_IN_SUMMARY]:
                 label = getattr(entity, "label", "") or getattr(entity, "uri", "") or ""
                 if label:
-                    labels.append(label)
+                    labels.append(_catalog_text(label))
             if labels:
                 parts.append("Graph entities gathered: " + "; ".join(labels))
 
@@ -834,7 +855,7 @@ class BedrockStepPlanner:
                     continue
                 label = getattr(entity, "label", "") or ""
                 etype = getattr(entity, "type", "") or ""
-                listed.append(f"{uri} ({label}; {etype})")
+                listed.append(_catalog_text(f"{uri} ({label}; {etype})"))
             if listed:
                 summary += (
                     "\nGraph entities anchored so far — pass their ids as "
@@ -905,17 +926,16 @@ class BedrockStepPlanner:
         matches = list(getattr(context, "document_matches", []) or [])[:_MAX_DOCUMENT_MATCHES_IN_SUMMARY]
         if not matches:
             return ""
-        read = {
-            getattr(c, "source_doc", "")
-            for c in getattr(context, "chunks", []) or []
-            if (getattr(c, "chunk_id", "") or "").startswith(DOCUMENT_CHUNK_PREFIX)
-        }
+        chunks = getattr(context, "chunks", []) or []
         lines = []
         for i, m in enumerate(matches, 1):
             key = m.get("source_key", "")
+            source_id = m.get("source_id", "")
+            ident = f"source_key={key}" + (f" doc_id={source_id}" if source_id else "")
+            read = "ALREADY READ" if match_already_read(m, chunks) else "not read yet"
             line = (
-                f"  {i}. source_key={key} [matched terms: {', '.join(m.get('matched_terms', []))}; "
-                f"{m.get('mentions', 0)} mention(s); {'ALREADY READ' if key in read else 'not read yet'}]"
+                f"  {i}. {ident} [matched terms: {', '.join(m.get('matched_terms', []))}; "
+                f"{m.get('mentions', 0)} mention(s); {read}]"
             )
             for snip in m.get("snippets", [])[:2]:
                 snippet = snip.get("snippet", "")[:_MATCH_SNIPPET_WIDTH]
@@ -943,6 +963,7 @@ class BedrockStepPlanner:
         topics: dict[str, str] = {}
         reads: dict[str, list[str]] = {}
         chunk_ids: dict[str, list[str]] = {}
+        doc_ids: dict[str, str] = {}
         for chunk in getattr(context, "chunks", []) or []:
             ref = document_ref(chunk)
             if ref:
@@ -960,6 +981,13 @@ class BedrockStepPlanner:
                 reads.setdefault(key, []).append(header.strip("[]").split(": ", 1)[-1])
                 continue
             counts[key] += 1
+            # A document surfaced by retrieval carries both its key and a toolkit
+            # doc_id; list the doc_id too, so a key two sources share can still be
+            # read by the doc_id the ambiguity refusal asks for.
+            if ref and key not in doc_ids:
+                identifier = document_id(chunk)
+                if identifier:
+                    doc_ids[key] = identifier
             if chunk_id and len(chunk_ids.setdefault(key, [])) < _MAX_CHUNK_IDS_PER_DOCUMENT:
                 chunk_ids[key].append(chunk_id)
             if key not in topics:
@@ -972,6 +1000,8 @@ class BedrockStepPlanner:
         lines = []
         for key in ranked:
             line = f"  - {key}"
+            if doc_ids.get(key):
+                line += f" doc_id={doc_ids[key]}"
             if topics.get(key):
                 line += f" (topic: {topics[key]})"
             line += f" [{counts[key]} chunk(s)]"
@@ -992,7 +1022,7 @@ class BedrockStepPlanner:
         ``{ … }`` JSON object. Returns an empty list when no usable
         ``candidates`` list can be recovered or when every entry is unusable.
         """
-        payload = self._extract_json_object(text)
+        payload = parse_response_object(text)
         if payload is None:
             logger.warning("planner_propose_unparseable")
             return []
@@ -1036,36 +1066,10 @@ class BedrockStepPlanner:
         defaults to ``False`` so the loop keeps retrieving on an unparseable
         response.
         """
-        payload = self._extract_json_object(text)
+        payload = parse_response_object(text)
         if payload is None:
             return False, ""
         sufficient = payload.get("sufficient") is True
         working = payload.get("working_answer")
         working = working.strip() if isinstance(working, str) else ""
         return sufficient, working
-
-    @staticmethod
-    def _extract_json_object(text: str) -> dict[str, Any] | None:
-        """Extract and parse the first JSON object from ``text``.
-
-        Handles a bare JSON object, one wrapped in fences, or one embedded in
-        surrounding prose by slicing from the first ``{`` to the last ``}``.
-        Returns ``None`` on any parse failure.
-        """
-        if not text:
-            return None
-        candidate = text.strip()
-        try:
-            parsed = json.loads(candidate)
-            return parsed if isinstance(parsed, dict) else None
-        except (ValueError, TypeError):
-            pass
-        first = candidate.find("{")
-        last = candidate.rfind("}")
-        if first == -1 or last == -1 or last <= first:
-            return None
-        try:
-            parsed = json.loads(candidate[first : last + 1])
-        except (ValueError, TypeError):
-            return None
-        return parsed if isinstance(parsed, dict) else None

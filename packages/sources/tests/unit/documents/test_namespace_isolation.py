@@ -122,10 +122,10 @@ class TestDeletionCleanupNamespaceIsolation:
 
         s3 = MagicMock()
         paginator = MagicMock()
-        paginator.paginate.return_value = [{"Contents": [{"Key": f"{staging_prefix}doc.md"}]}]
+        paginator.paginate.return_value = [{"Versions": [{"Key": f"{staging_prefix}doc.md", "VersionId": "v1"}]}]
         s3.get_paginator.return_value = paginator
         s3.delete_objects.return_value = {
-            "Deleted": [{"Key": f"{staging_prefix}doc.md"}],
+            "Deleted": [{"Key": f"{staging_prefix}doc.md", "VersionId": "v1"}],
             "Errors": [],
         }
 

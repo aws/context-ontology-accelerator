@@ -45,6 +45,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import structlog
+from coa_common.run_visibility import cypher_predicate
 
 from ...vector_retriever import ChunkResult
 from ..templates import (
@@ -56,8 +57,10 @@ from ..templates import (
     MAX_CHUNK_WINDOW_LIMIT,
     MIN_CHUNK_IDS,
     bounded_limit,
+    chunk_window_source_filter,
 )
 from .base import ToolResult
+from .run_view import committed_run_view
 
 logger = structlog.get_logger(__name__)
 
@@ -206,6 +209,16 @@ class ChunkExpansionTool:
             )
         hops = max(1, min(int(hops), MAX_CHUNK_WINDOW_HOPS))
 
+        view = await committed_run_view(self.name, namespace)
+        if isinstance(view, ToolResult):
+            return view
+        visible_source = ""
+        params: dict[str, Any] = {"chunk_ids": ids}
+        if view is not None:
+            predicate, predicate_params = cypher_predicate(view, variable="source")
+            visible_source = chunk_window_source_filter(predicate)
+            params.update(predicate_params)
+
         try:
             # Off-loop first-use toolkit import, before _format_label needs the toolkit.
             await self._ensure_store()
@@ -214,8 +227,9 @@ class ChunkExpansionTool:
                 source_label=self._source_label(namespace),
                 hops=hops,
                 limit=bounded_limit(limit, default=DEFAULT_CHUNK_WINDOW_LIMIT, ceiling=MAX_CHUNK_WINDOW_LIMIT),
+                visible_source=visible_source,
             )
-            rows = await self._run_cypher(cypher, {"chunk_ids": ids})
+            rows = await self._run_cypher(cypher, params)
         except TimeoutError:
             logger.warning("chunk_tool_timeout", tool=self.name)
             return ToolResult(detail=f"{self.name} timeout")

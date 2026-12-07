@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from ...clients.factory import _graph_store_uri, build_lexical_retriever
+from ...served_version import ServedVersionReader
 from ..vector_retriever import VectorRetriever
 from .budget import AgenticBudgetConfig
 from .models import StopSignalConfig
@@ -49,8 +50,10 @@ from .tools.document_tool import build_document_tool
 from .tools.find_documents_tool import build_find_documents_tool
 from .tools.graph_tool import TOOL_NAME as GRAPH_TOOL
 from .tools.graph_tool import build_graph_tool
+from .tools.metric_tool import build_metric_tool
 from .tools.ontology_tool import build_ontology_tool
 from .tools.registry import ToolRegistry
+from .tools.search_documents_tool import build_search_documents_tool
 from .tools.strategy_tool import build_strategy_tools
 from .tools.vector_tool import build_vector_tool
 
@@ -121,8 +124,11 @@ def build_tool_registry(
     vector_retriever: VectorRetriever | None = None,
     ontology_source: OntologySource | None = None,
     structured_query_tier: Any | None = None,
+    served_versions: ServedVersionReader | None = None,
     sources_registry: Any | None = None,
     chunk_screener: Any | None = None,
+    metric_resolver: Any | None = None,
+    firewall: Any | None = None,
 ) -> ToolRegistry:
     """Build the internal :class:`ToolRegistry` with endpoint-gated tools.
 
@@ -144,12 +150,19 @@ def build_tool_registry(
         structured_query_tier: Optional Tier-2 structured-query tier; when supplied
             the ``nl_to_sql`` / ``nl_to_sparql`` structured tools are registered so
             the planner can query databases (omitted when ``None``).
+        served_versions: Optional reader of the ontology version Neptune serves, the
+            one serve shares with Tier 2. The ``graph`` ontology source keys its
+            cache on it; ``None`` gives that source a reader of its own.
         sources_registry: Optional serve-layer ``SourcesRegistry``; when supplied
             and available the ``read_document`` tool is registered (the retriever
             still withholds it from the planner unless the request opts in).
         chunk_screener: Optional retrieval-guardrail screener (``None`` when no
             retrieval guardrail is configured); the SQL tools screen the document
             evidence they hand the SQL writer with it.
+        metric_resolver: Optional Tier 1 metric resolver; with ``firewall`` and the
+            client set's query executor it enables ``metric_lookup``, which runs a
+            governed metric with Tier 1's checks.
+        firewall: The SQL firewall Tier 1 uses.
 
     Returns:
         The populated :class:`ToolRegistry`, never exposed outside the Serve_Layer.
@@ -204,6 +217,10 @@ def build_tool_registry(
     if has_opensearch and embed_client is not None:
         vr = vector_retriever if vector_retriever is not None else VectorRetriever(clients.vector)
         build_vector_tool(registry, vr, embed_client)
+        # Breadth-first, dedup-by-document search for exhaustive-aggregation questions.
+        # Same gating and backend as vector_search (the namespace chunk index + embed
+        # client); offered to the planner only per request (options.exhaustiveSearch).
+        build_search_documents_tool(registry, vr, embed_client)
     else:
         missing = [] if has_opensearch else ["opensearch_endpoint"]
         if embed_client is None:
@@ -238,12 +255,13 @@ def build_tool_registry(
     # it to the planner only on requests that set ``options.readDocument``.
     if sources_registry is not None and getattr(sources_registry, "available", False):
         # The graph tool's __Source__ lookup resolves a chunk's opaque document id
-        # to its key for chunks whose text carries no source header.
+        # to its key (and the ingest source id that disambiguates a shared key) for
+        # chunks whose text carries no source header.
         graph_tool = registry.get(GRAPH_TOOL)
         build_document_tool(
             registry,
             sources_registry,
-            source_key_resolver=getattr(graph_tool, "resolve_source_key", None),
+            source_key_resolver=getattr(graph_tool, "resolve_source", None),
         )
         # Names -> source documents (offered per request via options.entityRouting):
         # graph entity mentions plus an exact-phrase search of the raw chunk text.
@@ -263,9 +281,38 @@ def build_tool_registry(
             reason="no sources registry supplied (document sources cannot be scoped)",
         )
 
-    # ── Ontology_Lookup_Tool — ALWAYS ───────────────────────
+    # ── metric_lookup — the Tier 1 resolver, firewall and executor ─────
+    # Offered per request only when the caller's grant leaves a governed metric
+    # to name and the namespace has a database source (see the retriever).
+    query_executor = getattr(clients, "query_executor", None)
+    if metric_resolver is not None and firewall is not None and query_executor is not None:
+        build_metric_tool(
+            registry,
+            metric_resolver,
+            firewall=firewall,
+            executor=query_executor,
+            timeout_seconds=min(config.tier1_metric_timeout_s, config.deep_reasoning_per_tool_timeout_s),
+        )
+    else:
+        missing = [
+            name
+            for name, part in (
+                ("metric resolver", metric_resolver),
+                ("firewall", firewall),
+                ("query executor", query_executor),
+            )
+            if part is None
+        ]
+        logger.info("agentic_tool_omitted", tool="metric_lookup", reason="missing: " + ", ".join(missing))
+
+    # ── Ontology_Lookup_Tool — ALWAYS (Req 12.4) ───────────────────────
     source = ontology_source if ontology_source is not None else build_ontology_source(config, clients)
-    build_ontology_tool(registry, source, source_name=type(source).__name__)
+    # The graph source reads the deployed ontology, so its cache follows the version
+    # Neptune serves; a file does not change with a deploy.
+    lookup_versions = None
+    if isinstance(source, OntologyGraphSource):
+        lookup_versions = served_versions if served_versions is not None else ServedVersionReader(clients.graph)
+    build_ontology_tool(registry, source, source_name=type(source).__name__, served_versions=lookup_versions)
 
     logger.info(
         "agentic_tool_registry_built",
@@ -286,8 +333,11 @@ def build_agentic_retriever(
     embed_client: LLMClient | None = None,
     structured_query_tier: Any | None = None,
     guardrail_id_provider: Callable[[], str] | None = None,
+    served_versions: ServedVersionReader | None = None,
     sources_registry: Any | None = None,
     chunk_screener: Any | None = None,
+    metric_resolver: Any | None = None,
+    firewall: Any | None = None,
 ) -> AgenticRetriever:
     """Compose the :class:`AgenticRetriever` from the registry and its collaborators.
 
@@ -298,11 +348,49 @@ def build_agentic_retriever(
     :class:`AgenticRetriever` (per-request state lives on the clock/context created
     inside ``resolve``).
 
-    ``guardrail_id_provider`` returns the guardrail id LIVE on each call; it is
-    forwarded to the :class:`Synthesizer` and :class:`DecompositionPlanner` so an
-    operator's SSM guardrail change reaches the warm agentic path without a redeploy.
+    The composition pieces (controller, decomposer, retriever, synthesizer) are
+    imported LAZILY here so importing this module never pulls them — keeping the
+    Req 12.3 lazy-import invariant trivially satisfied at module load.
+
+    Args:
+        config: The loaded service configuration (budgets, guardrail id, endpoints,
+            ontology source).
+        clients: The shared client set (its ``llm`` is used for the planner-side
+            decomposition Converse call, synthesis, and embedding).
+        step_planner: The :class:`StepPlanner` the reasoning controller consults for
+            next-step selection and the Sufficiency_Check (the concrete Bedrock
+            planner is supplied by startup wiring — task 18).
+        registry: Optional pre-built registry; defaults to
+            :func:`build_tool_registry`.
+        vector_retriever: Optional pre-built :class:`VectorRetriever` forwarded to
+            :func:`build_tool_registry`.
+        embed_client: Optional embed client held by the retriever; defaults to
+            ``clients.llm``.
+        structured_query_tier: Optional Tier-2 structured-query tier forwarded to
+            :func:`build_tool_registry` to enable the structured (SQL/SPARQL) tools.
+        guardrail_id_provider: Optional callable returning the guardrail id LIVE on
+            each call; forwarded to the :class:`Synthesizer` and
+            :class:`DecompositionPlanner` so an operator's SSM guardrail change
+            reaches the warm agentic path without a redeploy.
+        served_versions: Optional reader of the ontology version Neptune serves,
+            forwarded to :func:`build_tool_registry` (the ``graph`` ontology source
+            keys its cache on it).
+        sources_registry: Optional serve-layer ``SourcesRegistry`` forwarded to
+            :func:`build_tool_registry` to enable the ``read_document`` tool.
+        chunk_screener: Optional retrieval-guardrail screener forwarded to
+            :func:`build_tool_registry` (for the SQL tools' document evidence), the
+            :class:`Synthesizer` (so deep-reasoning synthesis screens its retrieved
+            chunks and graph statements as the standard path does), and the
+            :class:`AgenticRetriever` itself (to screen the planner's working answer
+            before it reaches synthesis or the timeout fallback).
+        metric_resolver: Optional Tier 1 metric resolver forwarded to
+            :func:`build_tool_registry` for ``metric_lookup``.
+        firewall: The SQL firewall Tier 1 uses, forwarded with ``metric_resolver``.
+
+    Returns:
+        The composed :class:`AgenticRetriever`.
     """
-    from ..synthesizer import Synthesizer
+    from ..synthesizer import Synthesizer, agentic_max_screened_chunks
     from .controller import ReasoningController
     from .decompose import DecompositionPlanner
     from .retriever import AgenticRetriever
@@ -316,18 +404,28 @@ def build_agentic_retriever(
             clients,
             vector_retriever=vector_retriever,
             structured_query_tier=structured_query_tier,
+            served_versions=served_versions,
             sources_registry=sources_registry,
             chunk_screener=chunk_screener,
+            metric_resolver=metric_resolver,
+            firewall=firewall,
         )
     )
     # The agentic path synthesizes over EVERY chunk its multi-step session gathered
     # (no MAX_PROMPT_CHUNKS truncation), so the synthesizer sees the full context —
     # graph traversals + the final semantic search — not just the first few chunks.
+    # With a retrieval guardrail configured, the SCREENED window is capped (top-N by
+    # rank): screening is one guardrail call per chunk through a small shared pool,
+    # so an unbounded window queues calls past the per-chunk timeout and drops
+    # evidence fail-closed. The cap is ignored when no guardrail is configured.
     synthesizer = Synthesizer(
         clients.llm,
         config.guardrail_id,
         guardrail_id_provider=guardrail_id_provider,
+        # None (no retrieval guardrail configured) leaves screening off, as on the standard path.
+        chunk_screener=chunk_screener,
         max_prompt_chunks=None,
+        max_screened_chunks=agentic_max_screened_chunks(),
     )
     decomposer = DecompositionPlanner(
         clients.llm,
@@ -368,6 +466,10 @@ def build_agentic_retriever(
         synthesizer,
         budget,
         embed_client=embed,
+        # Also held by the retriever so it screens the planner's working answer —
+        # written from unscreened documents — before synthesis or the timeout
+        # fallback uses it.
+        chunk_screener=chunk_screener,
     )
 
 

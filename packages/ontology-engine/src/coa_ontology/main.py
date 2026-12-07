@@ -14,18 +14,20 @@ Run:
 
 import logging
 import os
+from collections.abc import Awaitable, Callable
 
 import defusedxml
 
 # ── Workbench-specific ──────────────────────────────────────────────────
 from coa_common import DEFAULT_EMBED_MODEL_ID
 from coa_common.bedrock import FALLBACK_CHAT_MODEL_ID
+from coa_common.shacl import warm_sparql_parser
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from starlette.requests import Request as StarletteRequest
 
-from coa_ontology import induce_catalog
+from coa_ontology import governed_visibility, induce_catalog
 from coa_ontology.bedrock_embeddings import BedrockEmbeddingClient
 
 # ── Catalog ─────────────────────────────────────────────────────────────
@@ -42,14 +44,22 @@ from coa_ontology.inducer.routers import induce, induce_unstructured
 from coa_ontology.inducer.services.data_catalog import CatalogTable
 from coa_ontology.inducer.services.llm import LLMClient
 from coa_ontology.proposals import router as proposals_router
+from coa_ontology.rules import router as rules_router
+from coa_ontology.rules_store import RuleConcurrencyError
 
 # ── Pluggable backends (vector + graph abstractions) ────────────────────
 from coa_ontology.stores import build_stores
 from coa_ontology.stores.adapters import StoreOntologyCatalogAdapter
 from coa_ontology.stores.neptune_db_graph import NeptuneMemoryLimitError
 
+# ── Ontology designer ───────────────────────────────────────────────────
+from coa_ontology.studio import router as studio_router
+
 # ── Validation ──────────────────────────────────────────────────────────
 from coa_ontology.validation.routers import validate
+
+# ── Versions ────────────────────────────────────────────────────────────
+from coa_ontology.versions.router import router as versions_router
 
 # ── Security: XXE protection ────────────────────────────────────────────
 # Patch Python's XML parsers (xml.sax, xml.etree, xml.dom, xml.minidom)
@@ -73,7 +83,30 @@ logging.basicConfig(
     force=True,  # override any handler uvicorn/root already installed
 )
 
+
+class _NoQueryString(logging.Filter):
+    """Drop the query string from uvicorn's access log lines.
+
+    A query value can hold data the namespace's grants protect and its log group does not:
+    the designer's term search sends the text a user typed as ``q``.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Cut the path at its ``?``; uvicorn logs (client, method, path, HTTP version, status)."""
+        args = record.args
+        if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
+            record.args = (*args[:2], args[2].split("?", 1)[0], *args[3:])
+        return True
+
+
+# uvicorn configures its loggers before it imports this module, so the filter stays.
+logging.getLogger("uvicorn.access").addFilter(_NoQueryString())
+
 logger = logging.getLogger(__name__)
+
+# rdflib's first SPARQL parse is not thread-safe, and rule saves, Publish and the
+# dry-run parse SPARQL on worker threads. Make that first parse now, at startup.
+warm_sparql_parser()
 
 app = FastAPI(
     title="Ontology Workbench",
@@ -145,6 +178,29 @@ async def _neptune_memory_limit_handler(_request: StarletteRequest, _exc: Neptun
     return JSONResponse(
         status_code=503,
         content={"detail": "Graph database is temporarily out of query memory; retry the request."},
+    )
+
+
+@app.middleware("http")
+async def _governed_metrics_visibility(
+    request: StarletteRequest, call_next: Callable[[StarletteRequest], Awaitable[Response]]
+) -> Response:
+    with governed_visibility.marked(request.headers.get(governed_visibility.HEADER)):
+        return await call_next(request)
+
+
+@app.exception_handler(RuleConcurrencyError)
+async def _check_concurrency_handler(_request: StarletteRequest, _exc: RuleConcurrencyError) -> JSONResponse:
+    """Surface a Rules read-modify-write that lost the CAS race as a retryable 409.
+
+    config.json is published with a conditional put and re-applied on a 412; if
+    concurrent reviewers keep colliding past the retry budget the store raises
+    RuleConcurrencyError rather than clobbering a concurrent write. 409 tells the
+    client the edit conflicted and a retry (re-fetch + re-apply) is the fix.
+    """
+    return JSONResponse(
+        status_code=409,
+        content={"detail": "The Rules store was modified concurrently; please retry your edit."},
     )
 
 
@@ -244,12 +300,16 @@ app.include_router(
     tags=["induction-unstructured"],
 )
 app.include_router(proposals_router, prefix="/ontology/proposals", tags=["proposals"])
+app.include_router(studio_router.router, prefix="/ontology/proposals/{proposal_id}/studio", tags=["studio"])
+app.include_router(studio_router.questions_router, prefix="/ontology/studio/questions", tags=["studio"])
+app.include_router(versions_router, prefix="/ontology", tags=["versions"])
+app.include_router(rules_router, prefix="/ontology/rules", tags=["rules"])
 app.include_router(validate.router, prefix="/validate", tags=["validation"])
 
 
 # ── Health ──────────────────────────────────────────────────────────────
 @app.get("/health", tags=["health"])
-def health():
+async def health():
     """Cheap liveness probe.
 
     Returns 200 as long as the FastAPI process is up and serving HTTP. This
@@ -257,6 +317,13 @@ def health():
     I/O, because container healthchecks have a tight per-call timeout (10s)
     and run continuously for the lifetime of the task. Any flakiness here
     will trigger the ECS deployment circuit breaker.
+
+    It is ``async`` so that it runs on the event loop. The other routes are
+    sync and share anyio's thread pool (40 threads), where a console query
+    holds a thread for its 20 s query budget, plus the draft load on the first
+    query of a revision. A sync probe would wait for a free thread,
+    so a pool kept full fails probe after probe and ECS replaces the task.
+    Being async, it must not block either.
 
     Use ``/readiness`` for full subsystem checks (Neptune, OpenSearch,
     Bedrock).

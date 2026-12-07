@@ -10,6 +10,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MetricForm } from "./MetricForm";
 
 const mockUpdate = vi.fn();
@@ -40,6 +41,9 @@ vi.mock("../api-hooks/use-list-source-tables", () => ({
     error: null,
   }),
 }));
+vi.mock("../api-hooks/use-get-source-table", () => ({
+  useGetSourceTable: () => ({ data: undefined }),
+}));
 vi.mock("@components/ApiClientProvider", () => ({
   useApiClient: () => ({ get: vi.fn() }),
 }));
@@ -49,14 +53,16 @@ vi.mock("../services/ontology-engine", () => ({
 
 function renderEditForm() {
   return render(
-    <MemoryRouter initialEntries={["/namespaces/ns/metrics/revenue"]}>
-      <Routes>
-        <Route
-          path="/namespaces/:namespaceId/metrics/:metricName"
-          element={<MetricForm />}
-        />
-      </Routes>
-    </MemoryRouter>,
+    <QueryClientProvider client={new QueryClient()}>
+      <MemoryRouter initialEntries={["/namespaces/ns/metrics/revenue"]}>
+        <Routes>
+          <Route
+            path="/namespaces/:namespaceId/metrics/:metricName"
+            element={<MetricForm />}
+          />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
   );
 }
 
@@ -94,6 +100,43 @@ describe("MetricForm withheld definition", () => {
         },
         dataSourceId: "ds-1",
         sourceTable: "orders",
+      },
+    };
+    renderEditForm();
+    expect(screen.queryByTestId("metric-definition-withheld")).toBeNull();
+  });
+
+  it("blocks saving a fragment metric whose body the server withheld", () => {
+    // A fragment names source tables and columns, so the server drops it for
+    // the same callers it blanks the SQL and source table for.
+    mockData = {
+      metric: {
+        name: "paid_with",
+        description: "Customers who paid with a payment type",
+        expression: { dialects: [] },
+        dataSourceId: "ds-1",
+        sourceTable: "",
+      },
+    };
+    renderEditForm();
+    expect(screen.getByTestId("metric-definition-withheld")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    expect(mockUpdate).not.toHaveBeenCalled();
+  });
+
+  it("allows editing a fragment metric the caller may see", () => {
+    mockData = {
+      metric: {
+        name: "paid_with",
+        description: "Customers who paid with a payment type",
+        dataSourceId: "ds-1",
+        sourceTable: "customers",
+        fragment: {
+          memberKey: "c.customer_unique_id",
+          joins: [],
+          filters: [],
+          parameters: [],
+        },
       },
     };
     renderEditForm();

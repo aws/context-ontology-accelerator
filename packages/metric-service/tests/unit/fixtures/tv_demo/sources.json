@@ -1,0 +1,62 @@
+{
+ "sources": {
+  "tv": {
+   "dataset_path": "graph.trig",
+   "graph": "https://example.test/tv/graph",
+   "allowed_predicates": [
+    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+    "https://example.test/tv/schema/ageBand",
+    "https://example.test/tv/schema/content",
+    "https://example.test/tv/schema/dma",
+    "https://example.test/tv/schema/genre",
+    "https://example.test/tv/schema/hasViewer",
+    "https://example.test/tv/schema/minutes",
+    "https://example.test/tv/schema/startedAt",
+    "https://example.test/tv/schema/watched"
+   ],
+   "max_rows": 100,
+   "timeout_seconds": 30,
+   "predicate_policy": {
+    "https://example.test/tv/schema/watched": {
+     "inverseFunctional": true
+    },
+    "https://example.test/tv/schema/minutes": {
+     "functional": true,
+     "datatypes": [
+      "http://www.w3.org/2001/XMLSchema#decimal"
+     ]
+    },
+    "https://example.test/tv/schema/startedAt": {
+     "functional": true,
+     "datatypes": [
+      "http://www.w3.org/2001/XMLSchema#dateTime"
+     ]
+    },
+    "https://example.test/tv/schema/dma": {
+     "functional": true,
+     "datatypes": [
+      "http://www.w3.org/2001/XMLSchema#string"
+     ]
+    },
+    "https://example.test/tv/schema/content": {
+     "functional": true,
+     "iriValued": true
+    },
+    "https://example.test/tv/schema/genre": {
+     "functional": true,
+     "iriValued": true
+    },
+    "https://example.test/tv/schema/hasViewer": {
+     "inverseFunctional": true
+    },
+    "https://example.test/tv/schema/ageBand": {
+     "functional": true,
+     "datatypes": [
+      "http://www.w3.org/2001/XMLSchema#string"
+     ]
+    }
+   },
+   "max_groups": 100
+  }
+ }
+}

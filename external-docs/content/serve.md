@@ -27,20 +27,34 @@ The Playground streams responses in real-time via SSE (Server-Sent Events), show
 ### REST API
 
 `POST /namespaces/{namespaceId}/query` with a natural-language `query` and
-optional members alongside it in the same JSON body (top-level fields, not
-nested under an `options` object) — see **Query** in the
-[API Reference](#/api-reference) for the full request/response schema. A member
-with the wrong type or outside its documented range is rejected with `400`
-rather than clamped or ignored.
+optional members alongside it in the same JSON body (top-level fields) — see
+**Query** in the [API Reference](#/api-reference) for the full request/response
+schema. A member with the wrong type or outside its documented range is
+rejected with `400` rather than clamped or ignored.
+
+The body may also carry
+an `options` object holding any of the members below. They are merged with the
+top-level members, and a top-level member that is set and not `null` wins over
+the same member inside `options`. An `options` value that is not an object is
+rejected with `400`, and other members inside `options` are ignored.
 
 Options:
-- `execute` — accepted but not yet honoured: with `execute: false` the query
-  still runs. To get the generated SQL, use `includeDebugInfo`
+- `execute` — set `false` for a preview of a structured metric call or a question
+  pinned to Tier 1. A structured call uses CompileMetrics with the caller’s token.
+  Previews return no rows and set `metadata.preview` to `"first-generated"`.
+  With `includeDebugInfo`, `viewSource` permits the SQL artifact and `viewOntology`
+  permits the SPARQL artifact. Other tiers keep their existing execution behavior.
 - `tierOverride` — force a specific resolution tier (integer 1–3)
-- `mode` — choose the execution policy: the Standard tier cascade or Deep
-  Reasoning (see below)
+- `mode` — an omitted mode or `standard` lets serve route the request
+  automatically; `deep-reasoning` pins the Deep Reasoning loop and bypasses the
+  router. Only an explicit mode is a pin: an omitted mode is routed on every
+  deployment, also one that sets `TIER3_STRATEGY=deep-reasoning` (see
+  [Automatic routing and `mode`](#automatic-routing-and-mode))
 - `strategy` — choose which Tier-2 engine answers a structured query (see below)
 - `maxResults` — limit result rows (1–10000)
+- Sessions are not part of the REST API: `sessionId` and `startSession` are read
+  only by the streaming endpoint and the MCP `query` tool, so a REST response's
+  `sessionId` is always `null`
 - `includeSupporting` — include supporting context in the response
 - `includeDebugInfo` — request the generated `queryUsed` (SQL) and
   `sparqlGenerated` fields in the response. ⚠️ Security: these fields expose
@@ -65,6 +79,16 @@ Options:
   the failure. In either response, `complete: false` means at least one known
   LLM call was not fully accounted, so the reported totals may be partial.
   **Off by default.**
+- `nameCatalog` — a boolean that turns on broader checks of the names a
+  question uses against the labels stored in the graph source, for NL→SPARQL
+  (`strategy: "nl_to_sparql"`, below). Without it, a name is checked only for
+  an exact stored match. With it, NL→SPARQL also reads the class's stored
+  labels, so it can correct a misspelling, an abbreviation or a partial name.
+  These checks help write the query; they do not change which rows a valid
+  query returns.
+  **Off by default.** An explicit `false` turns the checks off even where the
+  deployment turns them on by default. The MCP `query` tool takes the same
+  `nameCatalog` parameter.
 - `dimensions` — dimension filters, a list of up to 100 `{name, value}`
   objects (`name` 1–256 characters and unique case-insensitively, `value` up
   to 4000 characters, `operator` only `=`)
@@ -73,6 +97,22 @@ Options:
   answer must also arrive within the REST deadline (about 28 s from when API
   Gateway passes the authorized request on, see below), so a larger value gives no extra
   time. A value outside that range is rejected with `400`.
+- `allowClarification` — whether the response may be a follow-up question
+  instead of an answer when the question has more than one meaning (see
+  [Follow-up questions](#follow-up-questions)). A boolean, default `true`.
+- `answersClarification` — marks the request as a reply to a follow-up:
+  `{id}` or `{id, text}` (see [Follow-up questions](#follow-up-questions)).
+
+Structured requests are off by default and not yet supported. A deployment that configures serve's EvaluateMetrics
+route (`serve_evaluate_api_url`; see
+[Deploying](deploying.md#graph-tier-1-and-metric-refresh)) reads `structuredRequest` in a request body: an
+EvaluateMetrics call (`entity`, `segments`, `metrics`, `groupBy`, `filters`; see
+[Metrics → Evaluating Metrics Directly](metrics.md#evaluating-metrics-directly)) for the request's namespace. Serve
+then answers no question: it sends the call unchanged to the deployed EvaluateMetrics route with the caller's own
+token and returns the route's answer, or its typed refusal, as a Tier 1 result. A value that is not an object is a
+`400` `ValidationError` on `structuredRequest`, and a call with no caller token a `401`. Without the route
+configured, the member is not read: the body is answered by the tiers as one without it. The Playground's structured
+sample prompts use it.
 
 > **⚠️ REST has a hard 29-second timeout.** The REST endpoint runs behind API
 > Gateway, whose integration timeout is a fixed **29 s** (`timeoutInMillis: 29000`)
@@ -84,9 +124,12 @@ Options:
 > responds with `504`:
 >
 > ```json
-> { "error": "rest_deadline_exceeded", "limitMs": 29000,
+> { "error": "rest_deadline_exceeded", "limitMs": 29000, "requestId": "<API Gateway request id>",
 >   "message": "Query exceeded the 29s REST timeout ... use the streaming query endpoint ..." }
 > ```
+>
+> `requestId` is API Gateway's id for the request, which the API access logs and the
+> data-layer logs carry; serve's own request id doesn't come back when the call is cut.
 >
 > This is expected for long-running work — most commonly **Tier 3** knowledge
 > synthesis, which routinely takes 20–90 s. The work may still be completing
@@ -95,6 +138,55 @@ Options:
 > queries, use the **streaming endpoint** (below), which has a much larger budget.
 > Fast structured lookups (Tier 1 / Tier 2 single-shot) usually finish well inside
 > the REST deadline and are well suited to REST.
+
+#### Follow-up questions
+
+When a question has more than one meaning (for example "revenue" when the
+namespace has both `gross_revenue` and `net_revenue`), the response asks which
+one was meant instead of guessing. `result.clarification` holds the follow-up,
+and `result.synthesizedAnswer` carries the same question and options as plain
+text, so a client that ignores the field still shows it:
+
+```json
+{
+  "tier": 0,
+  "synthesizedAnswer": "Which revenue did you mean?\n\n1. Net revenue\n2. Gross revenue",
+  "clarification": {
+    "clarificationId": "clr_Xb2…",
+    "question": "Which revenue did you mean?",
+    "options": [
+      { "id": "1", "label": "Net revenue", "query": "What was net revenue in Q3?" },
+      { "id": "2", "label": "Gross revenue", "query": "What was gross revenue in Q3?" }
+    ]
+  }
+}
+```
+
+A follow-up has two to five options; each `query` is the original question
+reworded to that meaning. The question, labels and queries are written by a
+model, so show them as plain text, not as Markdown or HTML (the prose in
+`synthesizedAnswer` is already escaped for Markdown). To reply, send a new request with
+`answersClarification`:
+
+- **A chosen option:** `query` is the option's `query`, and
+  `answersClarification` is `{ "id": "<clarificationId>" }`.
+- **The user's own answer:** `query` is the original question, and
+  `answersClarification` is `{ "id": "<clarificationId>", "text": "<answer>" }`
+  (`text` 1–4000 characters; `id` 1–128 characters).
+
+A reply is answered and never gets another follow-up. A typed answer is read
+with the question: the question is reworded to the meaning the answer gives
+(or, when it cannot be reworded, the answer is added to the question), that is
+the question answered, and the answer says how it was read ("Answered as: …").
+A chosen option that is still ambiguous is answered on its most likely
+meaning, and the answer says which meaning it used. Serve keeps no state
+between the two requests; the id only lets the client match a reply to its
+question.
+
+Callers with no person to answer a follow-up, such as benchmark runs,
+scheduled jobs and autonomous agents, send `allowClarification: false`. An
+ambiguous question is then answered on its most likely meaning, and the answer
+says which meaning it used.
 
 ### Streaming (recommended for interactive query)
 
@@ -115,9 +207,12 @@ A caller without `viewSource` or `viewOntology` on the namespace — the built-i
 schema. On REST, streaming and MCP:
 
 - **Debug and context fields are empty.** `queryUsed`, `sparqlGenerated`,
-  `metadata.retrieved_tables` / `expanded_tables`, `graphContext` entities and
-  trace step details are withheld for whichever right is missing. Trace steps keep
-  their names and timings.
+  `sqlSources[].query`, `metadata.retrieved_tables` / `expanded_tables`,
+  `graphContext` entities and trace step details are withheld for whichever right
+  is missing. Trace steps keep their names and timings. On a compound or task
+  answer each `sqlSources[].query` is blanked under the same `viewSource` gate as
+  `queryUsed`, but the source's `id`, `kind` and (when present) `dataSourceId` are kept so the
+  answer's `citations` still resolve to it.
 - **The answer is not streamed token by token.** The redacted final answer arrives
   in the `done` event.
 - **Identifiers are redacted from text.** Database-qualified table names from the
@@ -135,6 +230,9 @@ schema. On REST, streaming and MCP:
   so it is refused. Ask a data question instead.
 - **Errors are generic.** An ambiguous-table or firewall refusal says the query was
   refused without naming tables or schemas.
+- **Without `viewOntology`, no query console.** **RunSparqlQuery** (the Ontology
+  designer's query console) is refused with `403`: it names the ontology's
+  classes and properties.
 - **Column names still appear** as result-row keys and in `metadata.columns`,
   because they label the data returned. Use a grant's `columnDenylist` to hide a
   column entirely.
@@ -163,7 +261,7 @@ source, NL→SPARQL needs an `RDF_SPARQL` graph source. A pinned value always ru
 | `ontop_first` | Ontop first, then the others |
 | `ontop` | Ontop only — no fallback |
 | `nl_to_sql` | NL→SQL only — no fallback |
-| `nl_to_sparql` | NL→SPARQL only — no fallback. Needs graph sources turned on at deploy time (`SCL_GRAPH_SOURCES=on`); otherwise the REST `/query` API returns 400 and streaming and MCP requests run the default chain |
+| `nl_to_sparql` | NL→SPARQL only — no fallback |
 | `best` | Run every engine that fits in parallel, return the highest-confidence answer |
 | `deep-reasoning` | The bounded tool-use agent only; never reached as a fallback. Does not use `RDF_SPARQL` sources yet |
 
@@ -178,46 +276,139 @@ Notes:
   metric or Tier-3 retrieval is unaffected.
 - **An explicit value is never overridden** by automatic tier gating or per-query
   Tier-2 pruning — pinning an engine is treated as intent.
-- **Orthogonal to `mode`.** `mode` decides whether the whole Tier 1→2→3 cascade is
-  replaced by the Tier-3 reasoning loop; `strategy` decides which engine answers
-  *within* Tier 2. Both were called "agentic" before the rebrand, so they are easy to
-  confuse. `deep-reasoning` appears in both because it is the same engine reached two
-  ways: `mode="deep-reasoning"` replaces the cascade and returns a prose answer, while
-  `strategy="deep-reasoning"` keeps Tier-1 metric routing and returns the agent's
-  answer in Tier-2 row shape.
+- **Orthogonal to `mode`.** `mode` decides whether serve routes the request
+  automatically or the caller pins the Deep Reasoning loop; `strategy` decides
+  which engine answers *within* Tier 2 whenever a structured query runs. Both
+  were called "agentic" before the rebrand, so they are easy to confuse.
+  `deep-reasoning` appears in both because it is the same engine reached two
+  ways: `mode="deep-reasoning"` pins the whole request to the loop and returns a
+  prose answer, while `strategy="deep-reasoning"` keeps metric routing and
+  returns the agent's answer in Tier-2 row shape.
 - An unrecognised value returns **400** listing the valid ones, rather than silently
   falling back to the default.
-- `ontop` requires the namespace to have an accepted ontology with published R2RML
-  mappings; without them the pinned engine fails rather than falling back.
+- `ontop` requires the namespace to have a deployed ontology version with table
+  mappings that the VKG has loaded; without one the pinned engine fails rather
+  than falling back.
 - `nl_to_sparql` requires a verified graph source and an uploaded ontology whose
   classes name it. See [Tier 2 — NL-to-SPARQL](#tier-2-structured-query-nl-to-sparql).
+- **A result that answers nothing does not end Tier 2 while something can run after
+  it.** Ontop answers SPARQL that matches no mapping with a placeholder row
+  (`SELECT 1 AS uselessVariable`), and a low-confidence query can return no rows.
+  Either way the next engine in the chain runs, then Tier 3. A pinned engine has no
+  next one, so the question goes on to Tier 3. With `tierOverride: 2` nothing runs
+  after Tier 2. When no engine after Ontop answered, the placeholder row is then the
+  answer (its one column is `uselessVariable`), except with `best`, which never
+  returns it. The placeholder is the query that reads no table
+  (`FROM (SELECT 1) AS tdummy`); serve does not run it, so this holds for a
+  schema-blind caller too. An `ASK` (yes or no) question about a mapped class
+  also selects `uselessVariable`, but from that class's table, and it is an answer:
+  a row means yes, no row means no. When NL→SPARQL is in the chain (a namespace
+  with a graph source, or `nl_to_sparql` pinned), an answer that has rows but a
+  confidence below 0.3 does not end the chain either. The best such answer is kept,
+  and with `tierOverride: 2` it is the answer when no later engine answers, ahead of
+  the placeholder row; the trace step `t2.sql.failed`, `t2.vkg.failed` or
+  `t2.sparql.failed` gives the reason `low_confidence`. A question left with no answer
+  gets no result (404).
+- **A question about a term no table holds is declined, not answered with a stand-in.**
+  Both engines are told the namespace's terms that no table maps and that hang off its
+  mapped classes: the attributes and relationships of mapped classes that no column or
+  join maps (such as one added in the Ontology designer), and the classes of its
+  induced ontologies that no table maps and that are below a mapped class or at either
+  end of such a relationship (such as a class added in the designer). A class found in
+  documents is listed only when it has such a link, for example when grounding placed
+  it below a mapped class, which an induction that grounds against the namespace's own
+  ontology can do; a class with no such link is not listed. Neither is a parent of a
+  mapped class, or a class named like one or like one of its columns (a class `Order`
+  beside the table `orders`, or `Status` beside the column `orders.status`). A class
+  of a graph source has no table, so a name like its own, or like one of its
+  attributes, keeps no class off the list. Asked
+  about one of them, or about anything else the tables do not hold (an attribute
+  deleted in the designer, say), the engine replies that the schema cannot answer it
+  instead of writing a query that stands in for it, such as a threshold on another
+  column for "premium customers" or the first order date for a sign-up date. A listed
+  term is declined even where the question would otherwise get a refusal (see
+  "Tier 2" under Resolution Tiers below); anything else that gets one, a measure no
+  column holds or a period outside the data, still gets it. That
+  engine then gives no result: the next engine runs, then Tier 3, which reads your
+  documents, and the trace step `t2.sql.failed` or `t2.vkg.failed` gives the reason
+  `cannot_answer`. With `tierOverride: 2` such a question gets no result (404). At most
+  50 terms are listed, and a deploy is seen within a minute. A namespace with no such
+  term (for example one without designer edits in which grounding placed no class found
+  in documents below a mapped class) is answered as before; one from before deploys
+  marked mapped classes (`coa:isMapped`) gets no Tier 2 answer at all (see
+  [Mapped classes and Tier-2 answerability](ontologies.md#mapped-classes-and-tier-2-answerability)).
+  The `deep-reasoning` engine is not told these terms and answers as before.
+  Neither is the `nl_to_sparql` engine, which sees only classes bound to a graph source.
+- **Ontop does not answer from a VKG that serves another ontology version.** After a
+  deploy, until the namespace's VKG has loaded the deployed version (for good, if its
+  reload failed), and for up to 30 s after it has, the Ontop engine gives no result
+  as above, and its `t2.vkg.compile` trace step names both versions, for example
+  "The VKG still serves v1; the ontology is v2." The Playground's execution plan
+  shows the same sentence for that step.
 
-#### Standard vs Deep Reasoning — `mode`
+#### Automatic routing and `mode`
 
-`mode` selects the **execution policy** for the whole request. It answers a
-different question than `tierOverride` (which tier runs) and `strategy` (which
-Tier-2 engine runs): whether the request is resolved by the tier **cascade** at
-all, or handed to the Deep Reasoning loop.
+Serve routes every request automatically: it reads the question and the
+namespace's sources and picks the one path that can answer it — a governed
+metric, a structured query, document retrieval, a combined Deep Reasoning
+answer, a follow-up question, or, for a question with unrelated parts or
+dependent steps, several of these joined into one answer. On a namespace with
+both database and document sources, a question the database can filter that
+also narrows by a condition found only in report text ("fatal helicopter
+accidents *where the report cites spatial disorientation*") gets a **hybrid**
+plan: see [Hybrid answers](#hybrid-answers). On the default
+deployment you do not pick a tier or a mode.
+
+`mode` is kept for callers that want to override that choice:
+
+- **No `mode`** — routed, on every deployment. `TIER3_STRATEGY=deep-reasoning`
+  doesn't pin the loop for a request that sends no mode; it decides only what the
+  cascade does on a pinned or router-error path (below). To run the loop for every
+  request, send `mode: "deep-reasoning"`.
+- **`standard`** — routed, the same as no `mode`.
+- **`deep-reasoning`** — pins the Deep Reasoning loop for the whole request and
+  bypasses the router, for benchmarks, tests and agents that want the loop every
+  time. (The pre-rename spelling `agentic` is still accepted.)
+
+`tierOverride` and `startTier` likewise pin the tier cascade and bypass the
+router; `strategy` picks the Tier-2 engine whenever a structured query runs and
+the router never overrides it. If the router cannot classify a request — its
+model call fails, times out, or returns nothing usable — serve answers that one
+request through the tier cascade instead.
 
 !!! warning "Graph sources are not supported yet"
-    Deep Reasoning does not query `RDF_SPARQL` graph sources. Use `standard` mode
-    for questions about graph data.
+    Deep Reasoning does not query `RDF_SPARQL` graph sources. A question about
+    graph data is routed to the tiers, which do support them.
 
-| | `standard` (default) | `deep-reasoning` |
+`executionMode` on the response reports the path that ran: `deep-reasoning` for
+any request the Deep Reasoning loop answered — whether the router chose it, the
+caller pinned it, or a tier returned an empty answer that escalated to it — and
+`standard` for every other plan. A document answer that says the documents don't
+address the question at all (an out-of-domain question), or that hedges because
+its context doesn't settle the asked-for fact, also gets one Deep Reasoning
+attempt; if that can't answer either, the reply says so at low confidence. A
+partial answer ("the filings give only the nine-month figure") is an answer and
+is returned as is. By default that Deep Reasoning attempt starts in parallel with
+the standard document answer and is cancelled when the standard answer is kept,
+so a routed document question can incur Deep Reasoning model calls even when the
+standard answer is returned; set `SPECULATIVE_DEEP_REASONING=off` to start it only
+after a hedged answer (see [Routing settings](#routing-settings)). Parts of a
+compound answer and steps of a task never escalate.
+
+When the Deep Reasoning loop runs, it differs from a single-tier answer like
+this:
+
+| | Single-tier answer | Deep Reasoning |
 |---|---|---|
-| **Routing** | Tier 1 → 2 → 3 cascade; the first confident tier answers and later tiers never run | One planning session owns the request; no cascade. **Tier-1 governed metrics are bypassed** — the loop starts without the metric fast path |
-| **Available evidence** | The tier that answers sees only its own sources — a Tier-1/2 answer never consults documents | The planner can call NL→SQL and NL→SPARQL structured-query tools (composition-gated), graph traversal, and document retrieval in the same session and synthesize across them |
-| **Answer shape** | Rows/tables for Tier 1/2, prose for Tier 3 | Prose synthesis with supporting document content. The structured leg's SQL and data sources are **not** returned as provenance fields today |
-| **Latency / cost** | Lowest for structured questions — a Tier-1 hit is a single SQL execution | An iterative reason-act loop with multiple model calls; comparable to Tier-3 synthesis (tens of seconds — use the streaming endpoint) |
-| **Guarantees** | Deterministic routing: the same question takes the same path | **Planner-driven**: the loop chooses its tools per sub-question. It is *able* to combine structured and document evidence, but does **not** guarantee both are consulted for every request |
+| **Evidence** | The tier that answers sees only its own sources — a metric or structured answer never consults documents | The planner can call `metric_lookup` (governed metrics, by name), the NL→SQL and NL→SPARQL structured-query tools (composition-gated), graph traversal, and document retrieval in the same session and synthesize across them |
+| **Answer shape** | Rows/tables for a metric or structured answer, prose for a document answer | Prose synthesis with supporting document content. The structured leg's SQL and data sources are **not** returned as provenance fields today |
+| **Latency / cost** | Lowest for structured questions — a governed-metric hit is a single SQL execution | An iterative reason-act loop with multiple model calls; comparable to document synthesis (tens of seconds — use the streaming endpoint) |
+| **Guarantees** | Deterministic for the question | **Planner-driven**: the loop chooses its tools per sub-question. It is *able* to combine structured and document evidence, but does **not** guarantee both are consulted for every request |
 
-Use `standard` when you want cascade behaviour — deterministic, cheapest-first
-routing for questions one layer can answer, including governed Tier-1 metrics.
-Use `deep-reasoning` when the answer should *combine* structured data with
-document knowledge. The Standard cascade returns one kind of answer per request
-(rows from Tier 1/2, or prose from Tier 3), so a question that needs a table
-figure *and* a document passage should be sent with `mode: "deep-reasoning"`,
-e.g.:
+A question that needs both a table figure *and* a document passage reaches the
+Deep Reasoning loop on its own now — the router sends it there. Pinning
+`mode: "deep-reasoning"` forces the loop even when the router would have chosen a
+cheaper path, e.g.:
 
 > *"Was last quarter's total revenue consistent with our revenue-recognition
 > policy?"* — the planner can run the revenue query through its structured
@@ -226,22 +417,30 @@ e.g.:
 > figures are woven into the prose (their SQL is not itemized in the
 > response).
 
-Selecting it on each surface:
+Pinning the loop on each surface:
 
-- **REST / streaming** — `{ "query": "…", "options": { "mode": "deep-reasoning" } }`
+- **REST** — `{ "query": "…", "mode": "deep-reasoning" }`: REST takes its options as
+  top-level body members, or inside an `options` object (see [REST API](#rest-api)).
+  When both carry a member, the top-level one wins, so
+  `{ "query": "…", "mode": "standard", "options": { "mode": "deep-reasoning" } }`
+  runs standard. An `options` that is not an object is `400`.
+- **Streaming** — `{ "query": "…", "options": { "mode": "deep-reasoning" } }`
 - **MCP** — the `query` tool takes the same `mode` value (`standard` or
-  `deep-reasoning`). The tool's JSON schema types it as a plain string — the
+  `deep-reasoning`), and the same `allowClarification` and
+  `answersClarification` options as REST (see
+  [Follow-up questions](#follow-up-questions)). The tool's JSON schema types it as a plain string — the
   valid values are documented in the parameter description, not enforced as a
   schema enum the way `strategy` is.
-- **Playground** — the mode toggle above the input box; it sends `options.mode`
-  with each query and defaults to Standard.
+- **Playground** — no mode, tier or strategy setting; it sends the question and
+  lets serve route it.
 
 Behaviour notes:
 
-- **Precedence.** An explicit request value wins over the execution policy
-  derived from `TIER3_STRATEGY`. `mode: "standard"` is an explicit opt-out even
-  when the deployment default is `deep-reasoning`. An explicit `tierOverride`
-  wins over `mode` — it is a direct instruction about which tier to run.
+- **Precedence.** An explicit `mode: "deep-reasoning"` pins the loop; a
+  `tierOverride` or non-default `startTier` pins the cascade and wins over
+  `mode`. An omitted `mode` is routed, under any `TIER3_STRATEGY`. On any pinned or
+  router-error path the deployment's `TIER3_STRATEGY` still selects whether the
+  cascade hands Tier 3 to the loop.
 - **Validation.** The only accepted values are `standard` and `deep-reasoning`
   (plus the pre-rename spelling `agentic`, kept for compatibility). Any other
   value is rejected with **400** naming the valid ones, rather than silently
@@ -256,6 +455,145 @@ Behaviour notes:
 - Deterministic *always-run-both* joint retrieval (structured + document in one
   guaranteed pass, rather than at the planner's discretion) is roadmap work,
   tracked as issue #417.
+
+#### Routed-plan response fields
+
+A routed answer can be a single tier's result, or — for a question with
+unrelated parts (a **compound** answer) or dependent steps (a **task** answer) —
+several results joined into one. Each step of a task runs on the one tier its
+plan names: a relevant document does not send a step to Deep Reasoning, which
+would outlast the task's 45-second budget for all its steps. The join carries extra fields on `result` so a
+client can read the combined answer and trace each figure to its source. All are
+optional; a client that only reads `synthesizedAnswer` still gets prose for every
+plan.
+
+| Field | What it is | Set by |
+|---|---|---|
+| `outcomeCode` | A machine-readable terminal outcome: `NO_ANSWERING_SOURCE` (no source in the namespace can answer) or `TASK_TIMEOUT` (a task plan ran out of time before every step finished). Absent on a normal answer | no-source plan; task plan |
+| `structuredRows` | Every row the answer's figures come from, each `{ values, sqlSourceId }`. `sqlSourceId` points at a `sqlSources[].id` | compound, task |
+| `sqlSources` | The source queries behind `structuredRows`, each `{ id, kind, query?, dataSourceId? }`. `kind` is `metric`, `nl_to_sql` or `ontop`. `query` carries the SQL/SPARQL and is gated exactly like `queryUsed` (blanked without `viewSource`); `id` and `kind` are always present so citations resolve. `dataSourceId` is present when the query ran against exactly one known source (a governed metric, or a graph-source SPARQL query), and absent for SQL composed across the namespace's sources | compound, task |
+| `citations` | One flat list for the whole answer, each `{ sourceType, sourceId }`. `sourceType` is `sql` (`sourceId` is a `sqlSources[].id`), `doc` (the nth `supportingContent` passage, `doc:n`) or `sub` (a `subAnswers[].id`) | compound, task |
+| `taskPlan` | The plan a multi-step question was split into: `{ taskId, subQuestions: [{ id, text, dependsOn? }] }` | task |
+| `subAnswers` | Each part's or sub-question's answer, `{ id, question, answer?, tier?, executionMode?, citations?, partial? }`. A compound answer's `[^doc:n]`/`[^sql:n]` tags and a task answer's `[^sub:n]` tags are renumbered into the one id space the top-level fields use | compound, task |
+| `degradedSources` | A flat string list of the sources that failed or came back empty, present when `partial` is `true` | compound, task |
+
+Reading a compound or task answer:
+
+- **Citations resolve against the top-level lists.** A `[^sql:2]` tag in the
+  text, and a `citations` entry `{ "sourceType": "sql", "sourceId": "sql:2" }`,
+  both name `sqlSources` where `id == "sql:2"`; a `doc:n` names the nth
+  `supportingContent` passage; a `sub:n` names the `subAnswers` entry whose
+  `id` is `sqn` (`[^sub:1]` is step `sq1`), as do `citations` entries of type `sub`. Each part numbers its own sources from 1, so the join renumbers them into
+  one space — read the ids from these fields, not from the original parts.
+- **`partial` and `degradedSources`.** `partial` is `true` when any part, step or
+  source was missing, timed out, or returned nothing; `degradedSources` then lists
+  them as strings (a failed part is `part:<id>`). This is the flat form of the
+  per-source `metadata.degradedSources` dicts a single Tier-3 answer records —
+  the same information, reduced to source names.
+
+Example — a compound answer to *"What was Q3 revenue, and what does our
+revenue-recognition policy say?"*:
+
+```json
+{
+  "tier": 0,
+  "executionMode": "standard",
+  "synthesizedAnswer": "### What was Q3 revenue?\n\n| revenue | Source |\n| --- | --- |\n| 4200000 | [^sql:1] |\n\n### What does our revenue-recognition policy say?\n\nRevenue is recognized when control transfers.[^doc:1]",
+  "structuredRows": [
+    { "values": { "revenue": 4200000 }, "sqlSourceId": "sql:1" }
+  ],
+  "sqlSources": [
+    { "id": "sql:1", "kind": "metric", "query": "SELECT SUM(amount) …", "dataSourceId": "warehouse" }
+  ],
+  "supportingContent": [
+    { "chunkId": "c1", "text": "Revenue is recognized when control transfers." }
+  ],
+  "citations": [
+    { "sourceType": "sql", "sourceId": "sql:1" },
+    { "sourceType": "doc", "sourceId": "doc:1" }
+  ],
+  "subAnswers": [
+    { "id": "sq1", "question": "What was Q3 revenue?", "tier": 1, "citations": [{ "sourceType": "sql", "sourceId": "sql:1" }] },
+    { "id": "sq2", "question": "What does our revenue-recognition policy say?", "tier": 3, "citations": [{ "sourceType": "doc", "sourceId": "doc:1" }] }
+  ],
+  "partial": false
+}
+```
+
+A task answer has the same shape plus `taskPlan`, and its `subAnswers` carry the
+answer to each sub-question in plan order. A `no-source` plan returns
+`outcomeCode: "NO_ANSWERING_SOURCE"` with a one-line `synthesizedAnswer` and no
+model call.
+
+#### Hybrid answers
+
+A hybrid plan answers a count, a list or a "more than N" grouping over records
+that a database filter finds and a report condition narrows. The router picks it
+only for a plain count or lookup over the tables and documents; a question about
+a governed metric, or one that combines two separate results, goes to Deep
+Reasoning instead:
+
+1. One guarded model call splits the question into a column-only SQL question
+   and the report condition.
+2. The SQL question runs through Tier 2 with the request's own principal (the
+   single-shot writer, then the Deep Reasoning SQL agent once if it finds no
+   rows; a pinned `strategy` runs as is). Each returned record is a candidate.
+3. Each candidate's report is read by its exact record id, screened by the
+   retrieval guardrail, and checked against the condition by one bounded model
+   call. A report that can't be read, screened or checked counts as unchecked,
+   never as a match. So does a "no" on a report that was only partly read (one
+   longer than the check reads, or one assembled from indexed passages): the
+   unread part may hold the match. Up to 300 candidates are checked, 16 at a time.
+4. The answer is computed in code over the confirmed records and screened by the
+   output guardrail.
+
+The response differs from the other plans:
+
+| Field | Hybrid answer |
+|---|---|
+| `executionMode` | `standard` |
+| `synthesizedAnswer` | The computed count or list |
+| `partial` | `true` when the answer is a lower bound: some candidates were unchecked, or there were more than 300; the text then ends "(at least; some candidates could not be verified)" |
+| `citations`, `sqlSources`, `structuredRows`, `supportingContent` | Not returned |
+| Trace | A `hybrid.verify` step: `candidates`, `matched` and `lowerBound` on success; on a fallback, `reason` is `no_split`, `no_rows`, `sql_no_result`, `no_report_link`, `report_lookup_error`, `no_answer_column` or `no_time` (too little of the request left to try the plan) |
+
+When the question can't be split, the SQL question returns no candidates, or no
+column links the rows to reports, the request falls back to Deep Reasoning. The
+split and the SQL question may use only the part of the request's time that
+Deep Reasoning doesn't need (its time budget plus 5 s), so a filter that finds
+nothing still leaves time for the fallback. An
+access denial on the SQL step is returned as an error, never as a fallback.
+
+#### Routing settings
+
+These serve environment variables tune routed requests. They are read and
+validated when serve starts and are not CDK context keys. A value that is not
+one of the listed choices, or is out of range, is logged as a warning and the
+default is used; serve still starts.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `ROUTED_SQL_MODE` | `writer_first` | `writer_first`: a routed structured question runs the single-shot SQL writer, and the Deep Reasoning SQL agent only when the writer's answer is weak (no rows, a single row whose values are all zero or NULL, or confidence below `ROUTED_SQL_AGENT_BELOW`). The writer's "cannot answer" refusal (see [Tier 2](#tier-2-structured-query-nl-to-sql)) is final and gets no agent run; when the agent fails or returns no rows, the writer's rows are kept. `agent`: the agent runs straight away |
+| `ROUTED_SQL_AGENT_BELOW` | `0.6` | The writer confidence, 0 to 1, below which `writer_first` also runs the agent |
+| `SPECULATIVE_DEEP_REASONING` | `on` | Start a document answer's Deep Reasoning attempt in parallel with the standard answer. `off`: start it only after the standard answer hedges |
+| `EXHAUSTIVE_SINGLE_TIER` | `on` | Keep an enumeration question over documents ("list every X") on the single document tier, with a wider retrieval. `off`: send it to Deep Reasoning |
+| `TIER3_EXHAUSTIVE_TOP_K` | `50` | Passages, 1 to 200, the document tier retrieves for an enumeration question |
+| `ROUTED_EXHAUSTIVE_DEEP` | `off` | Pass the router's enumeration flag to a routed Deep Reasoning plan, which turns on its breadth document search |
+| `SERVE_DEEP_REASONING_GRAPH_TRAVERSAL` | `on` | Offer the Deep Reasoning SQL agent its foreign-key graph tool (`explore_graph`). A falsy value turns it off for the deployment; `options.deepReasoningGraphTraversal: true` turns it on for one request, and `excludeTools: ["explore_graph"]` turns it off for one request |
+
+#### Errors
+
+A routed request can be rejected before any model call:
+
+- **`400 QueryRejectedError`** — a well-formed but unanswerable question (today,
+  gibberish) is rejected with a machine-readable `rejectionCode: "GIBBERISH"`
+  and no model call is made.
+- **`400 ValidationError`** — an empty query, or an out-of-range
+  `tierOverride` / `startTier` / `mode`, is a `ValidationError`, never a wire
+  `rejectionCode`. (`GIBBERISH` is the only `QueryRejectedError` code.)
+- **`404 NamespaceNotFoundError`** — the namespace does not exist or the caller
+  cannot see it. It carries `rejectionCode: "UNKNOWN_NAMESPACE"` on Query,
+  TranslateSPARQL, KBSearch, GraphTraverse and DescribeSchema.
 
 #### Deep Reasoning request options
 
@@ -281,7 +619,8 @@ no DOCUMENTS source.
 | `readDocument` | bool | Offers the planner a `read_document` tool that reads a source document's original text in windows, not only its retrieved chunks. `readDocumentMaxChars` (integer, 500–32,000) sets the window size: 32,000 in the recommended set, 12,000 when `readDocument` is on and the size is left unset with the defaults switched off | Answers that sit in the body of a long document (policy, contract, thread) | Each read is a loop step; larger windows make prompts longer |
 | `readDocumentAnchor` | bool (with `readDocument`) | Centres each window on a passage the loop already retrieved, or on a phrase the planner names, instead of paging from the start | Long documents where the relevant passage is far from the start | Negligible |
 | `entityRouting` | bool | The decomposition call also lists the question's named terms (identifiers, people, subjects, systems). Before the loop they are matched to the documents that mention them (graph entity mentions and an exact-phrase search), and the planner is offered `find_documents` for later names. | Questions that name a specific record, person, product or document | One lookup before the loop; no extra model call |
-| `prefetchMode` | `"assess"` or `"off"` | Before the loop, runs the SQL writer on the whole question and reads the top two documents in parallel, then checks sufficiency once and skips the loop when that evidence already answers the question | Mixed questions whose obvious evidence is what the planner would fetch first | Faster when the check passes; the up-front SQL call and reads are spent even when the loop then runs |
+| `exhaustiveSearch` | bool | Offers the planner a `search_documents` tool that pages the document search deduped by source document and returns one passage from EACH matching document (not just the top few), so an exhaustive "which X have had Y" / "list every Z" answer can enumerate every matching item. Optionally restricted to candidate document keys a prior structured step returned. Needs a DOCUMENTS source | Exhaustive-aggregation questions whose answer is a set gathered across many documents | One or two extra k-NN pages when used; passages are screened at synthesis like any other chunk |
+| `prefetchMode` | `"assess"` or `"off"` | Before the loop, runs the SQL writer on the whole question, fetches the governed metric when Tier 1 would answer the whole question with one (not when the request filters with `dimensions`), and reads the top two documents, in parallel, then checks sufficiency once and skips the loop when that evidence already answers the question | Mixed questions whose obvious evidence is what the planner would fetch first | Faster when the check passes; the up-front SQL call and reads are spent even when the loop then runs |
 | `tokenCaps` | object of integers: `planner`, `synthesizer`, `nl2sql` (1,024–16,000) | Output-token cap for this request's planner calls, answer writing and SQL writing (`nl2sql`, generation and correction). An unset role gets the recommended cap (planner 4,000, answer writing 12,000, SQL writing 8,000); with the defaults switched off it keeps the deployment default (planner 1,024, answer writing `TIER3_SYNTH_MAX_TOKENS`, 4,096, SQL writing `SERVE_NL2SQL_MAX_TOKENS`, 4,096). A value outside the range is clamped to it | Planner replies, answers or SQL cut off in the trace | Higher caps allow longer, costlier calls |
 | `plannerParseRetry` | bool | One repair turn when a planner reply cannot be parsed, instead of losing the step | Planner parse failures in the trace | One extra model call, only on a failure |
 | `loopFixes` | bool | Drops unknown fields in a planner tool call instead of rejecting it, makes no planner call and starts no tool once no time is left for a tool to start (the loop stops on the time budget), gives back the step of a document read that added nothing new (at most twice), and drops privacy-mask placeholders from routed names | Any Deep Reasoning request | None |
@@ -289,7 +628,7 @@ no DOCUMENTS source.
 | `singleCallSteps` | bool | The planner's next-step call also decides when to stop: it is shown the content gathered so far, and an empty proposal ends the loop (still subject to `sufficiencyGuards`). No separate sufficiency call runs after each step | Any Deep Reasoning request | Faster answers: one model call per loop step instead of two |
 | `fastPathSpeculation` | bool (with `prefetchMode`; blocking requests only) | After the prefetch, the answer is written in parallel with the sufficiency check and kept only if the check passes; otherwise it is discarded and the loop runs. When `sufficiencyGuards` already holds the check back, the check is skipped and the loop starts at once. Streamed requests are unchanged | Any request that uses `prefetchMode` | Faster answers when the check passes; one discarded answer-writing call when it fails |
 | `keepSlowSql` | bool (with `prefetchMode`) | A prefetch SQL call that outlives its timeout keeps running instead of being cancelled. The loop adds its result when it finishes, a planner `nl_to_sql` request waits for it instead of writing a new query, and with `sufficiencyGuards` a positive check is held back while it runs. It is cancelled before the answer is written | Namespaces with slow SQL queries | Recovers answers whose SQL is slow, without added latency (the call runs within the request's existing time budget) |
-| `sqlWithEvidence` | bool | The planner's `nl_to_sql` tool also hands the SQL writer the document evidence gathered so far (windows read with `read_document`, name-matched mention chunks, and the most relevant retrieved chunks), and the planner is told to read the documents that define what to compute before querying. `sqlEvidenceMaxChars` (integer, default 14,000, 2,000–20,000) caps that text. When the deployment has a retrieval guardrail, each piece is screened with it first (as Standard mode screens retrieved chunks before its answer step): a flagged piece, or one whose check runs past the guardrail timeout (2 s), is left out, and a guardrail error lets the piece through. Only this SQL-writer evidence is screened; the planner and the answer step read documents unscreened, as before | Questions whose filter or formula is defined in a document (a status meaning, a business rule, which date field counts) | Longer SQL-writer prompts, up to the cap |
+| `sqlWithEvidence` | bool | The planner's `nl_to_sql` tool also hands the SQL writer the document evidence gathered so far (windows read with `read_document`, name-matched mention chunks, and the most relevant retrieved chunks), and the planner is told to read the documents that define what to compute before querying. `sqlEvidenceMaxChars` (integer, default 14,000, 2,000–20,000) caps that text. When the deployment has a retrieval guardrail, each piece is screened with it first (as Standard mode screens retrieved chunks before its answer step): a flagged piece, or one whose check runs past the guardrail timeout (2 s), is left out, and a guardrail error lets the piece through. The answer step screens its own retrieved context (document chunks and graph statements) and the planner's working answer the same way — see the retrieval-guardrail screening of supporting content below | Questions whose filter or formula is defined in a document (a status meaning, a business rule, which date field counts) | Longer SQL-writer prompts, up to the cap |
 | `sqlOriginalQuestion` | bool | When the planner sends `nl_to_sql` a sub-question, the SQL writer also sees the user's original question, for constraints the sub-question dropped | Decomposed questions whose SQL loses a filter or period from the original wording | Negligible |
 | `sqlTimeRules` | bool | Adds SQL-writer rules to compare timestamps directly (not through whole-unit differences, which round small gaps to zero) and to bound months and periods half-open | Questions with time windows, "within N hours" or "before" conditions, or monthly periods | Negligible |
 | `sqlComputeMetric` | bool | Lets the planner's `nl_to_sql` tool compute a requested share, rate, ratio, average or difference in SQL, and also select the inputs it is built from. Deep Reasoning only: the extra input columns change a result's shape, which the answer step reads without trouble but a direct Tier-2 answer would not, so a Tier-2 request ignores it | Questions asking for a derived figure rather than raw counts | Negligible |
@@ -315,6 +654,7 @@ are applied as one set to any Deep Reasoning request that leaves them unset:
   "readDocumentAnchor": true,
   "readDocumentMaxChars": 32000,
   "entityRouting": true,
+  "exhaustiveSearch": true,
   "prefetchMode": "assess",
   "loopFixes": true,
   "plannerParseRetry": true,
@@ -346,7 +686,13 @@ registered DOCUMENTS sources (the same plain prefix match ingestion uses), read
 only plain-text originals, and fail closed when the source inventory cannot be
 read in full. Documents of an upload source are read from the platform's
 sources-data bucket, only under that namespace's own upload folder
-(`<namespaceId>/raw/<uploadId>/`).
+(`<namespaceId>/raw/<uploadId>/`). When two DOCUMENTS sources in a namespace hold
+the same key on different buckets, each document is read from the source that
+ingested it: a bare key that matches both is refused, and the planner re-reads it
+by its document id (which binds to its own source) or as `s3://<bucket>/<key>`
+naming the intended bucket. `find_documents` lists such documents as separate
+entries, each with its own document id and no `s3://` URI on its mention evidence
+(the URI can name one bucket only when a single source owns the key).
 
 **Size limits for large namespaces.** These apply to every Deep Reasoning
 request, with or without the options above, so that a namespace with many
@@ -360,6 +706,15 @@ silently:
   kept before graph statements, in gathered order, and the response's
   `supportingContent` lists only what the answer was given. The trace step
   `synthesis_context_capped` says how many chunks were left out;
+- when a retrieval guardrail is configured, the agentic path screens only the
+  first 20 gathered chunks before the answer step
+  (`TIER3_AGENTIC_MAX_SCREENED_CHUNKS`, minimum 1; read once at startup, so a
+  change needs a serve restart). Screening is one guardrail call per chunk through
+  a small shared pool, so an unbounded window would queue calls past their timeout
+  and drop evidence fail-closed; chunks past the cap are left unscreened and
+  unrendered. With no guardrail configured nothing is screened and the cap does
+  not apply. The trace step `synthesis_screen_capped` says how many chunks were
+  dropped;
 - a planner-supplied chunk-window `limit` is clamped to 100 (a graph traversal
   bounds its own limit and its supporting statements);
 - a question is split into at most 6 sub-questions (the `decompose` step names
@@ -471,17 +826,21 @@ loop.
 #### Which Tier-3 path consults the published ontology?
 
 `mode` is a **request execution policy** (`standard` or `deep-reasoning`).
-`TIER3_STRATEGY` supplies the **deployment default** when `mode` is omitted:
-`lexical-baseline` and `hand-rolled` keep the Standard cascade and select its
-Tier-3 fallback, while `deep-reasoning` makes the reasoning loop own the request
-before the cascade. These are separate controls: `standard` is not a valid
-`TIER3_STRATEGY` value.
+`TIER3_STRATEGY` selects **how a document (Tier 3) answer is produced** — both on
+the tier-cascade path (a pin, or a router-error fallback) and for a routed
+knowledge answer: `lexical-baseline` and `hand-rolled` pick the Tier-3 retriever,
+while `deep-reasoning` makes the cascade hand Tier 3 to the reasoning loop. When
+`mode` is omitted, `TIER3_STRATEGY` also decides whether the request is routed:
+under the default `lexical-baseline` the router picks the path, but under
+`deep-reasoning` an omitted `mode` is pinned to the loop and bypasses the router
+(send `mode: "standard"` to be routed). These are separate controls: `standard`
+is not a valid `TIER3_STRATEGY` value.
 
 | `TIER3_STRATEGY` / path | Routing and evidence | Published RDF/OWL ontology use | Cost / latency shape | How it is selected |
 |---|---|---|---|---|
-| `lexical-baseline` (**default**) | The Standard cascade runs. If it reaches Tier 3, graphrag reads the document lexical graph in Neptune and its OpenSearch indexes; `LEXICAL_RETRIEVER_STRATEGY` defaults to `topic_beam` | **No formal ontology.** It does not read OWL classes, domain/range, or the namespace's published ontology graph. It does read concept-like nodes in the lexical KG itself — `topic_beam` navigates Source → Chunk → Topic → Statement → Fact → Entity — but those Topic/Entity nodes are extracted from documents at ingestion, not the accepted, formally-typed ontology | One configured lexical retrieval followed by answer synthesis | CDK context `-c tier3_strategy=lexical-baseline` (the default). Under Standard execution, request `retrieverStrategy` selects the graphrag strategy; otherwise `-c lexical_retriever_strategy=...` supplies its deployment default |
-| `hand-rolled` | The Standard cascade runs. At Tier 3, OpenSearch document-vector retrieval runs in parallel with `GraphTraverser` over the namespace-scoped published RDF graphs | **Yes.** Traversal is seeded from matched ontology concept URIs when available, then follows the published graph; otherwise it falls back to a label search in that graph | Parallel vector + graph retrieval followed by answer synthesis | CDK context `-c tier3_strategy=hand-rolled`, with no request `retrieverStrategy` |
-| `deep-reasoning` | Without `tierOverride`, a bounded planner/tool loop owns the request before the Standard cascade and can call structured-query, document, graph-traversal, and ontology-lookup tools | **Available and normally resolved first.** The planner is instructed to call ontology lookup before entity traversal, but the request trace remains the authority for whether lookup succeeded | Multiple model/tool calls; highest and most variable latency/cost | CDK context `-c tier3_strategy=deep-reasoning`, or request `mode: "deep-reasoning"` |
+| `lexical-baseline` (**default**) | A document (Tier 3) answer reads the document lexical graph in Neptune and its OpenSearch indexes through graphrag; `LEXICAL_RETRIEVER_STRATEGY` defaults to `topic_beam` | **No formal ontology.** It does not read OWL classes, domain/range, or the namespace's published ontology graph. It does read concept-like nodes in the lexical KG itself — `topic_beam` navigates Source → Chunk → Topic → Statement → Fact → Entity — but those Topic/Entity nodes are extracted from documents at ingestion, not the accepted, formally-typed ontology | One configured lexical retrieval followed by answer synthesis | CDK context `-c tier3_strategy=lexical-baseline` (the default). Under Standard execution, request `retrieverStrategy` selects the graphrag strategy; otherwise `-c lexical_retriever_strategy=...` supplies its deployment default |
+| `hand-rolled` | A document (Tier 3) answer runs OpenSearch document-vector retrieval in parallel with `GraphTraverser` over the namespace-scoped published RDF graphs | **Yes.** Traversal is seeded from matched ontology concept URIs when available, then follows the published graph; otherwise it falls back to a label search in that graph | Parallel vector + graph retrieval followed by answer synthesis | CDK context `-c tier3_strategy=hand-rolled`, with no request `retrieverStrategy` |
+| `deep-reasoning` | On the cascade path (a pin, or a router-error fallback) a bounded planner/tool loop owns the request instead of the tier cascade and can call structured-query, document, graph-traversal, and ontology-lookup tools; a routed request reaches the loop when the router selects it or a tier's empty answer escalates | **Available and normally resolved first.** The planner is instructed to call ontology lookup before entity traversal, but the request trace remains the authority for whether lookup succeeded | Multiple model/tool calls; highest and most variable latency/cost | CDK context `-c tier3_strategy=deep-reasoning`, or request `mode: "deep-reasoning"` |
 
 
 ### MCP (Model Context Protocol)
@@ -502,6 +861,14 @@ rejected by schema validation before the tool runs. This is what lets an agent
 deliberately select the Ontop/VKG semantic path rather than reaching it only as a
 fallback.
 
+The `query` tool also takes the same `allowClarification` and
+`answersClarification` options as REST. On a routed request (the default), an
+ambiguous question may return `result.clarification` instead of an answer (a
+pinned request, or a deployment with `ROUTER_ENABLED=false`, never returns one); an
+agent replies by calling `query` again with `answersClarification` and the
+chosen option's `query`, or opts out up front with `allowClarification: false`
+when no person can answer. See [Follow-up questions](#follow-up-questions).
+
 See the [Agent Access Guide](agent-access.md) for authentication setup and the MCP server's README (`packages/mcp-server/README.md` in the repository) for MCP client configuration.
 
 ## Resolution Tiers
@@ -512,7 +879,7 @@ Context Ontology Accelerator uses a tiered resolution strategy, trying the most 
 sequenceDiagram
     participant User
     participant Orch as Orchestrator
-    participant T1 as Tier 1<br/>Metric Resolver
+    participant T1 as Tier 1<br/>Metric Resolution
     participant T2 as Tier 2<br/>VKG / NL-to-SQL / NL-to-SPARQL
     participant T3 as Tier 3<br/>Knowledge Retriever
     participant FW as SQL Firewall
@@ -521,12 +888,12 @@ sequenceDiagram
 
     User->>Orch: query (natural language)
     Orch->>T1: match(query, namespace)
-    alt exactly one metric matches, whole question consumed
+    alt Tier 1 reads the question and confirms its reading
         T1->>T1: substitute caller-supplied<br/>dimensions into SQL template
         T1->>FW: evaluate(sql, profile)
         FW->>DB: execute (if allowed)
         DB-->>User: result
-    else no match, >1 metric matches (ambiguous),<br/>or unhandled qualifier left over
+    else no match, >1 metric matches (ambiguous),<br/>or Tier 1 cannot confirm its reading
         Orch->>T2: resolve(query, embedding)
         alt VKG: NL→SPARQL→SQL via ontology
             T2->>KG: translate + validate
@@ -547,33 +914,86 @@ sequenceDiagram
     end
 ```
 
+The diagram shows Tier 1's SQL steps. Graph Tier 1 runs before them and answers
+through the EvaluateMetrics route instead (see [Graph Tier 1](#graph-tier-1)).
+
 `tierOverride` (1, 2, or 3) in the request `options` skips straight to a
 specific tier instead of falling through — useful for testing or when you
 already know which tier should answer a question. Source-composition gating
-also skips tiers automatically: a document-only namespace has no relational
-data, so Tier 1 and Tier 2 are skipped; a database-only namespace has no
+also skips tiers automatically: a document-only namespace has no structured
+source (neither a database nor an `RDF_SPARQL` graph source), so Tier 1 and Tier 2
+are skipped; a graph-only namespace keeps Tier 1 for graph Tier 1 (below) and
+Tier 2, and skips only Tier 1's SQL steps; a database-only namespace has no
 document index, so Tier 3's vector-search step self-skips (graph traversal
 and synthesis still run over the ontology graph).
 
 ### Tier 1 — Metric Resolution
 
-**When**: The question matches exactly one defined metric by name or synonym **and the metric's name or synonym accounts for the whole question**. If more than one metric matches, the question is ambiguous for Tier 1 and resolution falls through to Tier 2/3 instead of guessing.
+**When**: The question is answered by the namespace's governed metrics, and Tier 1 can confirm that its reading covers the question. A fragment metric's question is read into a call (see [Fragment metrics](#fragment-metrics) below); a raw-SQL metric must match on its own. If more than one raw-SQL metric matches, the question is ambiguous for Tier 1 and resolution falls through to Tier 2/3 instead of guessing.
 
-The system:
+#### Graph Tier 1
+
+On a namespace with an `RDF_SPARQL` graph source, and with graph Tier 1 turned on
+(`serve_graph_tier1`, see [Deploying](deploying.md#graph-tier-1-and-metric-refresh)),
+Tier 1 first tries to read the question as one EvaluateMetrics call over the
+graph's governed segments and metrics. It reads the namespace's evaluate catalog
+with the caller's own token, so the caller's grant applies, reads the segments'
+values from the graph source, and binds the question deterministically: no model
+reads it. A bound call is answered by the
+EvaluateMetrics route, and that answer, or the route's typed refusal, is the
+response. A question it can't bind declines and falls through to the SQL steps
+below (on a namespace that also has a database) and then to Tier 2, which gets the
+recognised segments as context. Without a configured EvaluateMetrics route, graph
+Tier 1 stays off.
+
+Graph Tier 1 reads English labels only. It is skipped, with the reason in its
+`t1.graph_match` trace step, when the request carries no caller token, the
+namespace's preferred label language is not English, or the evaluate catalog can't be read.
+
+Every word of the question must be one of the following, or the question declines:
+
+| Shape | Words | Example |
+|---|---|---|
+| A value | a value one of your segments selects, read from the graph's labels; the words of the entity, class, segment, parameter and metric names | "YouTube app affinity" |
+| A threshold | `above`, `over`, `more than`, `greater than`, `higher than`, `at least`, `below`, `under`, `less than`, `lower than`, `at most`, and a number. It binds only to a segment whose number parameter declares that comparison, inside its bounds. A count or list question without `or` may leave the threshold out, and then takes the segment's default | "above 0.8" |
+| Combining | `and`, `but`, `or`, a comma; `not`, `but not`, `and not`, `without`, `excluding`, `except`. Conditions combine in one AND or one OR; an exclusion only narrows an AND. One level of brackets groups conditions, and "A or B but not C" reads as (A or B) and not C | "A or B but not C" |
+| A count or a list | `how many`, `number of`, `count`; `which`, `list` (at most 100 members) | "Which households ..." |
+| Member examples | `give me N examples of` a cohort, with a single positive integer. Returns up to `N` qualifying member identities, subject to `maxResults`. `partial` is true when more members match. | “Give me 5 examples of YouTube app fans” |
+| An aggregate | `average`, `mean`, `highest`, `maximum`, `top`, `lowest`, `minimum`, for a saved metric of that aggregate and one value, with no threshold, exclusion or grouping. The scope may be `of any`, `of all`, `across (all)`, `among (all)`, `over all`, or a trailing `have`/`has` | "What is the average YouTube app affinity score?" |
+| A grouping | `by`, `per`, `for each`, and a dimension the entity declares (not on a list) | "... by *dimension*" |
+| Filler | `a`, `an`, `the`, `have`, `has`, `with`, `whose`, `who`, `that`, `is`, `are`, `of`, `what`, `having`, `fan`, `fans` | |
+
+SQL fragment examples have a page ceiling of 999. Graph examples use the existing
+100-member complete-set limit. Tier 1 declines ambiguous or invalid quantities
+such as “five or six” and “0”. Examples have no score-based ranking.
+
+A question that declines goes on as described above.
+
+For a raw-SQL metric, the system:
 1. Looks for each metric's name and synonyms in the question (exact, case-insensitive)
 2. If none appears, falls back to a fuzzy string match (similarity of at least 0.88) that catches
    typos and plurals. No embedding is used: a paraphrase without the name or a synonym falls
    through to Tier 2
-3. Checks that nothing in the question was left unaccounted for (see below)
+3. Declines when it cannot confirm that the metric covers the whole question (see below); a decline falls through to Tier 2, then Tier 3
 4. Retrieves its SQL expression
 5. Executes the SQL against the source database
 
 **Example**: *"What is total revenue?"* → matches `total_revenue` metric → `SUM(orders.total_amount)`
 
+!!! note "A newly saved metric can take a few minutes to be found by name"
+    Each query-serving instance keeps a cached copy of a namespace's metrics and reads them again at most once every
+    `SERVE_TIER1_LOOKUP_TTL_S` seconds (default `300`). Until then, a question that names a metric created or renamed
+    since that read may not be matched by Tier 1 and is answered by Tier 2 or Tier 3 instead; often it appears sooner,
+    because a question Tier 1 cannot match also rereads a namespace not read within the interval. To shorten the wait,
+    set `SERVE_TIER1_LOOKUP_TTL_S` (a number of seconds from 1 to 3600) in the query-serving runtime's
+    environment; a shorter interval means more metric reads against the graph database. See
+    [When a metric change reaches queries](metrics.md#when-a-metric-change-reaches-queries) and *Internal Environment
+    Variables* in [Deploying](deploying.md).
+
 #### Questions carrying a qualifier fall through to Tier 2
 
-A metric's SQL is pre-compiled and executed verbatim — Tier 1 does not read a filter,
-a grouping, or a time window out of your wording. So a question that names a metric
+A raw-SQL metric's statement is executed verbatim — Tier 1 does not read a filter,
+a grouping, or a time window out of your wording for it. So a question that names a metric
 *and* narrows it is only a partial match, and answering it from Tier 1 would return
 the **unfiltered** total as though it were the answer to the narrower question.
 
@@ -636,6 +1056,49 @@ Two ways to still get the deterministic Tier-1 answer:
 - **Pin the tier** — `options.tierOverride: 1` is an explicit instruction to answer
   from the metric path, and is honored as-is. Only the automatic path re-routes.
 
+#### Fragment metrics
+
+!!! note "Governed-metrics API"
+    Fragment metrics are part of the governed-metrics API (see
+    [Deploying](deploying.md#governed-metrics-api-and-metric-interchange)).
+
+For a fragment metric, Tier 1 reads the question into a call: the values it names, the
+conditions on them (*"use the mobile app but not the website"*), numbers and ranges
+(*"aged between 18 and 34"*), and a count or a grouping (*"how many … per state"*). A
+deterministic matcher reads it, with a closed list of words for each role ("by" groups,
+"without" excludes, "at least" bounds a number). The SQL is composed from the metrics'
+definitions; no model writes it.
+
+Ask about a fragment metric here, in a question. EvaluateMetrics does not evaluate fragment metrics: a call that
+names one is refused `unknown_metric` (see
+[Metrics → Evaluating Metrics Directly](metrics.md#evaluating-metrics-directly)).
+
+The matcher fails closed. A word it can't read declines the question, which falls
+through to Tier 2, then Tier 3. It doesn't skip the word as filler. These all decline:
+
+- an adverb, auxiliary, adposition, interjection or indefinite pronoun that no list names
+  (*"hardly"*, *"might"*, *"about"*, *"nobody"*);
+- a verb before a metric's trigger that no list names (*"stopped being interested in
+  jazz"*, *"members who signed off in 2020"*), and a trigger that heads another verb
+  through "to" (*"households that used to use Netflix"*);
+- a noun read as a time adverbial that is neither a listed word nor a value (*"every
+  year"*, *"every week"*), and *"each year"* where the catalog has a year dimension;
+- a stored value that is a negating word (*"households where none use Netflix"*).
+
+The LLM matcher (off by default; see
+[Deploying → Tier-1 LLM matcher](deploying.md#tier-1-llm-matcher)) would read a question
+the deterministic matcher declines. The check that confirms its reading isn't part of
+this release, so with the switch on, Tier 1 still declines those questions without calling
+the model.
+
+A request with `options.dimensions` skips the fragment path where the namespace has fragment metrics; the raw-SQL
+path and Tier 2 bind the dimensions.
+
+The fragment path reads questions in English only. In a namespace whose preferred
+label language is another one, it is skipped, with the value index it reads, and
+the question goes on to the single-metric match (serve logs
+`tier1_fragment_language_unsupported`).
+
 ### Tier 2 — Structured Query (NL-to-SQL)
 
 **When**: No metric matches, but the question can be answered from source tables
@@ -645,16 +1108,89 @@ Two sub-strategies:
 - **VKG (Virtual Knowledge Graph)**: Translates NL → SPARQL via the ontology, then SPARQL → SQL via Ontop mappings
 - **NL-to-SQL**: Direct natural language to SQL translation using the catalog schema
 
+The metric definitions Tier 2 is given as context, and metric search, cover the metrics created with CreateMetric or
+UpdateMetric, the OSI import or the metric-record import. A metric that exists only in the governed model (written by
+ImportMetrics) is answered through EvaluateMetrics and Tier 1, not through Tier 2's metric context.
+
 The SQL Firewall validates all generated SQL before execution (only SELECT allowed, table/column access controls enforced).
 
 The primary guardrail anonymizes personal data in the question before the SQL writer sees it: names, email addresses, phone numbers, US Social Security numbers and card numbers become `{NAME}`, `{EMAIL}`, `{PHONE}`, `{US_SOCIAL_SECURITY_NUMBER}` and `{CREDIT_DEBIT_CARD_NUMBER}`. A value the guardrail reads as a person's name, such as a film title, a customer or a product, is masked too, so a question like "What were the total royalties for Saltmarsh Requiem under LA-450?" reaches the writer as "... for {NAME} under LA-450?". NL-to-SQL never runs SQL whose string literal contains one of these placeholders (a placeholder assembled from pieces, for example by concatenation, is not caught): the attempt counts as a failed generation (trace step `t2.sql.failed`, reason `guardrail_masked_literal`) and the question moves on to the next strategy or tier, which may still not be able to answer it. If an earlier attempt for the same question already returned a clean empty result, that result is the answer. The VKG (Ontop) strategy and Deep Reasoning do not apply this check yet. Rephrasing the question with an identifier the guardrail does not mask (for example the agreement code alone) avoids it. See [PII masking in questions](deploying.md#pii-masking-in-questions) for the trade-off.
+
+Two kinds of strategy result are never used as the Tier 2 answer while another strategy or Tier 3 can
+still run, on every Tier 2 path: the default `nl_to_sql_first`, `ontop_first`, a pinned strategy, the
+parallel `best` mode and Deep Reasoning's structured tool.
+
+- **No mapping (`degenerate_no_mapping`).** When the SPARQL matches no R2RML mapping, Ontop compiles a
+  placeholder query (`SELECT 1 AS uselessVariable ...`) that carries no data. Tier 2 rejects it (trace
+  step `t2.vkg.failed`, reason `degenerate_no_mapping`) and tries the next strategy, or Tier 3 when none
+  is left. A pinned `strategy: "ontop"` whose query matches no mapping now falls through the same way
+  instead of returning the placeholder row as an answer. The reasoning panel explains the rejection.
+  With `tierOverride: 2` nothing runs after Tier 2, so there the placeholder row is the answer when no
+  other strategy answered, except with `best` (see the `strategy` notes above).
+- **Empty with low confidence (`empty_low_confidence`).** A query that returns no rows with confidence
+  below 0.3 is more likely wrong than truly empty, so it is rejected the same way (trace step
+  `t2.sql.failed`, `t2.sparql.failed` or `t2.vkg.failed`). An empty result at or above 0.3 is kept as a real "no data" answer.
+
+Neither strategy answers a question about a term that no table maps, such as a class or
+attribute added in the Ontology designer: it declines, and the question goes on to
+Tier 3 (see the `strategy` notes above).
+
+A question the tables cannot answer for another reason gets a refusal instead of a
+number read from another entity's column or from the nearest period: a field refusal
+(`NOT_ANSWERABLE_FIELD`) when no column of the entity asked about holds the measure, such
+as a cost, or a range refusal (`NOT_ANSWERABLE_RANGE`) when the question names a period
+outside the data range or snapshot date that a table's description states, which a
+steward writes. A range refusal is the answer. A field refusal is the answer only
+when the namespace has no document source (one whose sources cannot be read counts as
+having one); otherwise the question goes on to Tier 3, where a document may hold the
+measure. With `best`, another strategy's real answer beats a refusal, and with
+`tierOverride: 2` a refusal is the answer. With the
+`nl_to_sparql` engine in the chain, a refusal below 0.3 confidence is kept like any
+other low-confidence answer, and a later engine's answer beats it. A term with no table
+mapping is declined as above even when it is a measure or the question names a period
+outside the data.
+
+Two more NL-to-SQL behaviours are worth knowing:
+
+- **A count of zero from a guessed category gets one correction.** A `COUNT` that comes back `0` (or an
+  aggregate row that is all `NULL`) is treated as the aggregate form of "no rows". When a `WHERE` value
+  was the model's own guess rather than one of the user's words — a category label the data stores
+  differently, such as `'Helicopter'` where the column holds `HELI` — Tier 2 reads that column's stored
+  values (through the same firewall and access checks as the question) and runs ONE corrected query with
+  those values in the prompt, so the right code is used. A zero whose filters are all the user's own
+  words is the correct "no such thing" answer and is returned as-is. A `SUM`/`AVG`/`MIN`/`MAX` of `0` is
+  a real figure, not emptiness, and never triggers this.
+- **"Cannot answer" is a plain-text refusal.** When a refusal above is the answer, Tier 2 returns a
+  Tier-2 result whose answer is a short plain-text explanation, with confidence `0` and no result row —
+  not an error and not an empty table.
+
+#### Periods outside the data range a table states
+
+The writer reads a table's data range or snapshot date from the class description in the accepted
+ontology. Induction copies it there from the table's catalog comment or your
+[steward edit](sources.md#editing-metadata-as-a-steward), so an edit takes effect only after you
+re-induce and accept the ontology. Nothing checks that range against the rows, so the description is
+the only guide:
+
+- **A period wholly outside the range is refused.** Asked for March 2031 when the description says
+  the table covers 2026-01 to 2029-12, Tier 2 does not use the nearest month or answer `0`. It returns
+  the plain-text refusal above, for example *"March 2031 is outside the data; plan covers 2026-01 to
+  2029-12"*. This refusal is final: it does not fall through to Tier 3, whatever the confidence and
+  whether or not the namespace has documents.
+- **A period partly inside the range is answered for the covered part by NL-to-SQL.** Asked for
+  2026-05 to 2026-08 when the table covers 2026-06 to 2026-12, NL-to-SQL totals 2026-06 to 2026-08 and
+  adds a last column, `note`, such as *"2026-05 is outside the data; sales covers 2026-06 to
+  2026-12"*. The uncovered part is not counted as `0`. No note is added when the question names no
+  period. Ontop still refuses a period that is not wholly inside the range.
+
+If a description states a range that is too narrow or out of date, questions about the missing
+periods are still refused. Fix it by editing the table description, then re-induce and accept the
+ontology so the class description matches.
 
 ### Tier 2 — Structured Query (NL-to-SPARQL)
 
 **When**: No metric matches, and the namespace has a verified `RDF_SPARQL` graph
 source (see the [Sources Guide](sources.md#registering-an-rdfsparql-graph-source)).
-Graph sources are off by default; turn them on with `SCL_GRAPH_SOURCES=on`
-(see [Deploying](deploying.md#graph-sources)).
 
 How it works:
 
@@ -662,12 +1198,32 @@ How it works:
    question. Only classes from an uploaded ontology that names a graph source
    (`coa_import:dataSourceName`) are used.
 2. **Write SPARQL.** The LLM writes a SPARQL query from those classes and their
-   properties.
+   properties. The prompt also lists the ontology's declared sub-properties and
+   subclasses, and says the store does not infer (see step 5).
 3. **Pick the source.** The query runs on one graph source: the one you pin with
    `options.dataSourceId`, or the source of the best-matching class, or the only
    graph source in the namespace.
-4. **Check and run.** The SPARQL Firewall checks the query, then it runs directly on
-   the source's endpoint. There is no SQL, no Athena and no VKG on this path.
+4. **Check.** The SPARQL Firewall checks the query.
+5. **Check that its terms hold data.** A graph store does no RDFS/OWL inference: a
+   triple stored with a sub-property is not also stored with its parent. So a query
+   that names a parent the data doesn't hold would return no rows, and a count of 0
+   that reads as a valid answer. Before the query runs, each property or class it
+   names that has declared children is checked with an `ASK` on the source, through
+   the firewall. Answers are cached per source and term for 10 minutes.
+   - A term with no data whose children hold data gets the query rewritten once,
+     naming those children. If the rewrite still names such a term, the strategy
+     declines (`sparql_unstored_term`, in the `t2.sparql.validate` step) instead of
+     answering 0.
+   - A term with no data whose children hold none either is left alone: 0 may be the
+     true answer.
+   - Predicates your grant denies are left out of the hierarchy, so they are never
+     checked, hinted or named in the trace.
+   - A schema predicate (`rdfs:` or `owl:`, except labels, comments, `rdfs:seeAlso` and
+     `owl:sameAs`) matches nothing, because the ontology is not in the queried graph: it
+     gets the same rewrite and decline.
+   - If a term can't be checked, the query runs as written.
+6. **Run.** The query runs directly on the source's endpoint. There is no SQL, no
+   Athena and no VKG on this path.
 
 The SPARQL Firewall allows only read queries (`SELECT`, `ASK`, `CONSTRUCT`).
 `DESCRIBE` is refused, because a row `LIMIT` bounds the resources it describes, not
@@ -720,7 +1276,10 @@ this is automatic and requires no configuration:
   (PostgreSQL, Redshift, MySQL, SQL Server) executes straight over the engine's native
   async driver. This is the low-latency path (~20–50 ms typical). The Trino SQL is
   transpiled to the engine's own dialect first (e.g. `LIMIT`→`TOP` for SQL Server), and
-  a root-level row cap is applied.
+  a root-level row cap is applied. A bare (schema-less) table on this path is qualified
+  to the source's single onboarded schema, or refused when it can't be placed (several
+  or no onboarded schemas); MySQL is scoped by its connection database. See the
+  [Sources Guide](sources.md#direct-sql-vs-athena-federated).
 - **Athena federation** — **cross-source** queries, and any source without a direct
   path (Glue-catalog sources, and the Oracle/Snowflake JDBC engines, which have no
   direct-SQL driver), execute through the Athena federated catalog
@@ -791,12 +1350,15 @@ covered as well as those that do:
    denylists, then applies the Cedar namespace policy again as a final gate.
    The same table allowlist filters the table names listed in the query trace
    and response metadata, so a caller never sees tables outside their grant.
-3. **Metric allowlist** — restricts which metrics a user can resolve (if configured).
+3. **Metric allowlist** — restricts which metrics a user can resolve (if configured). A metric
+   outside the grant answers as one that does not exist, in matching, traces and Tier 3 alike; see
+   [Deploying → Metric grants](deploying.md#metric-grants-allowedmetrics) for the exceptions.
 
 The admission gate is what protects the paths that produce no SQL — Tier 3 document
 retrieval, graph traversal and synthesis, plus the isolated retrieval operations. It
-fails closed: if the caller's grants cannot be read, the request is rejected
-(`502`, retryable) rather than served, and in production a caller with no resolved
+fails closed: if the caller's grant exists but cannot be read, the request is
+rejected with `503` (`GrantUnreadableError`, retryable), and if the grant lookup
+itself fails, with `502` (retryable), rather than served, and in production a caller with no resolved
 roles is denied.
 
 In the web console's Playground, an error is shown by its error type in the
@@ -824,10 +1386,16 @@ The Playground maintains conversation sessions:
 
 In addition to full query resolution:
 
-- `POST /namespaces/{namespaceId}/translate` — translate NL to SPARQL without executing (**TranslateSPARQL**)
+- `POST /namespaces/{namespaceId}/translate` — translate NL to SPARQL without executing (**TranslateSPARQL**). A well-formed question the translator cannot turn into SPARQL (for example, when the namespace maps no ontology class the question can reach) returns `200` with an empty `sparqlQuery` and a confidence score of 0; this is a successful result. `QueryTranslationError` is returned only when translation itself fails (timeout or exception).
+- `POST /namespaces/{namespaceId}/sparql`: run your own SPARQL `SELECT` or `ASK` over the VKG with your table grants, at most 1,000 rows in 20 seconds (**RunSparqlQuery**; the Ontology designer's query console uses it). A query whose answers need an IRI that is not a class or property of the deployed ontology, a class no table maps, or an attribute or relationship added to a mapped class in the Ontology designer gets 400 `ValidationError` naming each one; any other query that no table mapping matches gets 400 `ValidationError` "No table mapping matches this query, so the VKG cannot answer it." A query that reads a column the source no longer has, because a re-scan removed it while the deployed ontology version still maps it, gets 400 `ValidationError` too: "Column customer.home_state is not in the source, so the query cannot run. The deployed ontology version still maps it: re-scan the source and deploy a version that does not map it." The message names the table and column only to a caller who also holds `viewSource`, and the column alone when serve cannot tell its table from the SQL; any other caller gets "A column this query reads is not in the source, so the query cannot run." with the same remedy. A query that fails at the source for another reason gets 502. It needs `viewOntology` on the namespace, as well as `query`: a caller without it, such as a `data-analyst`, gets 403. The executed SQL comes back only to a caller who also holds `viewSource`, without `includeDebugInfo`; when the rights cannot be evaluated, the query is refused. While the VKG still serves another ontology version than the deployed one (right after a deploy, or after a failed reload), it answers 503 with a message that names both versions
 - `POST /namespaces/{namespaceId}/kb/search` — semantic search across the knowledge base (**KBSearch**)
 - `POST /namespaces/{namespaceId}/graph/traverse` — traverse the knowledge graph (**GraphTraverse**)
 - `GET /namespaces/{namespaceId}/schema` — discover the queryable schema (**DescribeSchema**)
+
+`TranslateSPARQL` answers a question about a term no table maps with 400
+`QueryTranslationError` "Could not generate SPARQL for this query": its SPARQL writer
+declines such a question, as the `strategy` notes above describe, instead of writing a
+query that stands in for the term.
 
 `KBSearch` identifies a document in two different ways. `sourceDocumentId` is
 the opaque, unique source identity; use it to correlate chunks from the same
@@ -839,16 +1407,45 @@ with the same name while returning different `sourceDocumentId` values.
 and `entityFilter` are not supported yet: a non-empty value is rejected with
 `400` rather than returning unfiltered chunks.
 
+`KBSearch` and the vector search of Tier 3 answers return chunks only from the
+committed run of each document source, the run of its last completed ingestion.
+An ingestion that is still running, was stopped or failed, or was replaced by a
+later completed one is not searched, and neither is a source that is being
+deleted. If the namespace's list of document sources cannot be read, or holds
+items that contradict each other, `KBSearch` returns `502` instead of unfiltered
+chunks. A Tier 3 answer is then returned without those chunks, with `partial`
+set to `true` and a `metadata.degradedSources` entry with reason
+`source_inventory_unavailable`.
+
+The GraphRAG strategies of Tier 3 follow the same rule for the passages and
+statements they return, and report an unusable source list the same way. So do
+the Deep Reasoning tools. `read_document` reads the text the committed run was
+built from, not the file as it is in S3 now: a file edited after the run shows
+its committed text, and a file added after it is not read. It reads `.txt` and
+`.md` files, the types ingestion keeps as text; other documents are read
+through their chunks. When `read_document` cannot locate or read the committed
+text of a document, it does not read it, and the answer carries a
+`metadata.degradedSources` entry with reason `committed_text_unavailable` and
+`partial` set to `true`.
+
+Entity names and relationships are not filtered yet: they are shared between
+runs, so an answer can still name an entity or a relationship that only a
+hidden ingestion extracted.
+
 `GraphTraverse` requires `startUri`, an absolute `http(s)` IRI or a `urn:` name
 of at most 2048 characters. Traversal follows edges up to `maxDepth` hops from
 `startUri` (1–5, default 2) and returns at most `maxResults` entities (1–1000,
 default 100), the same results for the same request. Every hop follows
 `direction` (`outgoing`, `incoming`, or `both`, default `both`) and, when
 `relationshipFilter` is non-empty, only the listed predicates; otherwise every
-predicate except `rdf:type` and `rdfs:label` is followed. A `relationshipFilter`
-value that is not an absolute `http(s)` IRI or a `urn:` name matches no
-predicate. XSD, RDF, RDFS and OWL terms such as `xsd:string` or `owl:Thing` are
-never visited, so a shared datatype does not link unrelated classes.
+predicate except `rdf:type`, `rdfs:label` and
+`https://ontology-workbench.local/vocab#definedBy` is followed. A
+`relationshipFilter` value that is not an absolute `http(s)` IRI or a `urn:`
+name matches no predicate. XSD, RDF, RDFS and OWL terms such as `xsd:string` or
+`owl:Thing` are never visited, so a shared datatype does not link unrelated
+classes. The default skips `definedBy`, the link from every class and property
+to its ontology node, so a traversal that starts at the ontology node finds
+nothing unless `relationshipFilter` names `definedBy`.
 
 The response lists the discovered entities, not `startUri` itself. Each entity's
 `label` is its `rdfs:label` in the namespace language, or `""` when it has none.
@@ -972,6 +1569,15 @@ chunk it blocks is dropped, not replaced, so a response can carry fewer than fiv
 entries even when more were retrieved. `graphContext` likewise never carries a
 supporting statement the retrieval guardrail blocked or did not screen.
 
+Deep Reasoning screens its answer step's retrieved document chunks and graph
+statements with the same retrieval guardrail: a blocked piece is left out of the
+answer, of `supportingContent`, and of `graphContext`. Its planner reads documents
+unscreened to decide what to do next, but the grounded working answer it writes
+from them is itself screened with the same guardrail before the answer step uses
+it in the prompt or falls back to it on a synthesis timeout; if screening blocks
+it or fails, it is dropped. A result whose synthesis timed out or errored carries
+no `supportingContent` or `graphContext`, because no screened set was produced.
+
 `DescribeSchema` returns the classes and properties currently loaded into the namespace's ontologies, so a caller can find the entities available before writing a query. Optional query params: `includeProperties` (default `true`) to include class properties, and `maxResults` (1–1000) to cap the class count. Classes that are mapped to tables (queryable through SQL) are listed first, then the rest by label, so foundational ontologies loaded alongside do not crowd them out of the page. The MCP tool's `classFilter` matches an exact class IRI or an IRI namespace ending in `#` or `/`, and is applied before `maxResults`. The same schema is what the MCP `describe_schema` tool exposes — REST and MCP read from one source.
 
 See these operations in the [API Reference](#/api-reference) for their full request/response schemas.
@@ -983,5 +1589,12 @@ See these operations in the [API Reference](#/api-reference) for their full requ
 | 403 Access Denied | No role grant for this namespace | Grant the user a role via Permissions |
 | Empty results | No metrics/ontology defined | Connect sources, define metrics, or induce ontology first |
 | SQL Firewall denied | User's grant restricts access to referenced tables | Update the user's table allowlist |
+| `Function '<name>' writes an argument back as SQL when the statement is rendered for an engine` | The query passes a name, a time unit, a digest size or an interval step as text where the engine's renderer writes that text back as SQL — for example `STRUCT_EXTRACT(c, 'col')`, `DATE_TRUNC('<not-a-unit>', ts)`, `SHA2(x, '<not-a-size>')` or `GENERATE_SERIES(1, 1, '<not-an-interval>')`. A name hidden in such a string would reach the database as an identifier. | Write the column, unit, size or interval directly rather than as a string. The unit, digest-size and interval-step checks honour a log-only trial with `SQL_FUNCTION_POLICY=log`; the identifier-building functions (`DYNAMIC_IDENTIFIER`, `XMLELEMENT`, `JSON_TABLE`, `STRUCT_EXTRACT`, `GAP_FILL`) are always refused. |
+| `Function not allowed: <name>` | The query calls a function outside the per-dialect allowlist (an unknown/user-defined function, or a schema-qualified or quoted-identifier call) — or a function on the always-on dangerous-function denylist | Rewrite the query to use a recognised built-in. To find such calls before enforcing, run a log-only trial with `SQL_FUNCTION_POLICY=log` (allowlist only; the denylist still rejects dangerous functions). |
+| `… is not a column of '<table>' and reads as a whole-row reference …` / `Qualified name '…' is not a column of its source` | A qualified name (`alias.name`) is not a real column of the relation its qualifier names; PostgreSQL/Redshift would run it as a function call on the row. | Use a real column name. For a CTE, derived table, `LATERAL`, `VALUES` or row generator (`UNNEST`/`generate_series`), declare the columns, e.g. `UNNEST(arr) AS t(a, b)`. |
+| `the columns of '<table>' are not available …` / `… could not be read …` | Under a column denylist the firewall could not read the table's columns (never scanned, the catalog asset is missing, or the engine catalog lookup failed), so it fails closed. | Rescan the source so the table's columns are recorded; a column added since the last scan is queryable after the scan plus the cache TTL (`SCL_TABLE_COLUMNS_TTL_S`, default 120 s). If this denies legitimate traffic across a tenant during an incident, `SCL_SQL_FIREWALL_STORED_NAME_RULE=off` turns the stored-name rule off — an emergency switch only: it restores the behaviour in which `c.row_to_json` on PostgreSQL and Redshift can read denied columns. |
+| `Qualified name '<name>' is a blocked function on this engine` | A qualified name on a stored table spells a function on the always-on dangerous-function denylist (`c.pg_read_file`, `c.query_to_xml`). It is refused without reading the table's columns, so a table whose column is genuinely named that is refused too. | Rename the column, or project it through a view under a different name. |
+| `The statement sent to the engine reads references the checked statement did not: …` | The grant, namespace-scope and catalog decisions were taken on the query as written; the text the executor finally sends (dialect transpile, schema/catalog qualification, row limit) reads a table or column the checked text did not — typically because a string argument was written back as SQL. | Not caller-fixable in general: rewrite the query without the function whose string argument is re-rendered (the message names the added reference), or report it. Nothing was sent to the engine. |
+| `The statement sent to the engine reads a relation the checked statement did not` | The same check, for a relation the firewall cannot attribute to a stored table (a table function or pass-through query introduced by the render). | Read from named source tables instead. |
 | 504 Timeout / `rest_deadline_exceeded` | Query did not finish within the REST deadline (about 28 s, just under the hard 29 s API Gateway ceiling) — common for Tier 3 synthesis (20–90 s) | Use the [streaming endpoint](#streaming-recommended-for-interactive-query) (170 s budget), lower scope via `tierOverride`, or simplify the question. Not a connectivity failure — the query may still be completing server-side. |
 | "No tier produced results" | Question doesn't match any resolution strategy | Rephrase, or ensure relevant data is modeled |

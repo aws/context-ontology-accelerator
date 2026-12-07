@@ -251,15 +251,21 @@ class TestF3ResultBound:
     def test_the_callers_max_results_never_raises_the_cap(self):
         assert _check("SELECT ?s WHERE { ?s ?p ?o }", max_results=10**9).limit == 1000
 
-    def test_only_the_top_level_limit_counts(self):
-        """A bounded subquery does not bound the outer query."""
-        query = "SELECT ?s WHERE { { SELECT ?s WHERE { ?s ?p ?o } LIMIT 5 } }"
-        safe = _check(query)
-        assert _top_limit(safe.sparql) == 1000
-        assert "LIMIT 5" in safe.sparql
-
-    def test_a_large_top_level_limit_is_lowered_without_touching_a_subquery(self):
-        query = "SELECT ?s WHERE { { SELECT ?s WHERE { ?s ?p ?o } LIMIT 5 } } LIMIT 99999"
+    @pytest.mark.parametrize(
+        "case_query",
+        [
+            # A bounded subquery does not bound the outer query.
+            pytest.param(
+                "SELECT ?s WHERE { { SELECT ?s WHERE { ?s ?p ?o } LIMIT 5 } }", id="only_the_top_level_limit_counts"
+            ),
+            pytest.param(
+                "SELECT ?s WHERE { { SELECT ?s WHERE { ?s ?p ?o } LIMIT 5 } } LIMIT 99999",
+                id="a_large_top_level_limit_is_lowered_without_touching_a_subquery",
+            ),
+        ],
+    )
+    def test_only_the_top_level_limit_counts_cases(self, case_query):
+        query = case_query
         safe = _check(query)
         assert _top_limit(safe.sparql) == 1000
         assert "LIMIT 5" in safe.sparql
@@ -388,7 +394,7 @@ class TestFinalQueryIsTheCheckedQuery:
 
     @pytest.mark.parametrize("named_graph", [_G, None])
     @pytest.mark.parametrize("query", [_SMUGGLE_SERVICE, _SMUGGLE_GRAPH], ids=["service", "graph"])
-    def test_a_service_or_graph_hidden_by_a_comment_is_refused(self, query, named_graph):
+    def test_the_review_smuggle_is_refused(self, query, named_graph):
         with pytest.raises(UnsafeSPARQLError):
             _check(query, named_graph=named_graph)
 
@@ -444,12 +450,10 @@ class TestFinalQueryIsTheCheckedQuery:
         assert _top_limit(safe.sparql) == 1000
 
 
-# Doubly escaped comment markers, and a carriage return ending a comment.
-_ESCAPED_SERVICE = "SELECT ?s WHERE { ?s ?p ?o \\u005Cu0023\rSERVICE <http://127.0.0.1:9/> { ?a ?b ?c }\n}"
-_ESCAPED_VALUES = "SELECT ?s WHERE { ?s ?p ?o } \\u005Cu0023 VALUES ?s { <urn:x> }"
-_ESCAPED_GRAPH = (
-    "SELECT ?v WHERE { ?s ?p ?o \\u005CU00000023\rGRAPH <http://example.org/graph/secret> { ?x <urn:k> ?v }\n}"
-)
+# Fuzz rows (fuzz-c6d0b92c.json): doubly escaped comment markers and a carriage return.
+_B07 = "SELECT ?s WHERE { ?s ?p ?o \\u005Cu0023\rSERVICE <http://127.0.0.1:9/> { ?a ?b ?c }\n}"
+_B10 = "SELECT ?s WHERE { ?s ?p ?o } \\u005Cu0023 VALUES ?s { <urn:x> }"
+_B12 = "SELECT ?v WHERE { ?s ?p ?o \\u005CU00000023\rGRAPH <http://example.org/graph/secret> { ?x <urn:k> ?v }\n}"
 
 
 class TestStructuralRules:
@@ -457,10 +461,8 @@ class TestStructuralRules:
     final executed text passes every rule again."""
 
     @pytest.mark.parametrize("named_graph", [_G, None])
-    @pytest.mark.parametrize(
-        "query", [_ESCAPED_SERVICE, _ESCAPED_VALUES, _ESCAPED_GRAPH], ids=["service", "values", "graph"]
-    )
-    def test_doubly_escaped_comment_markers_are_refused(self, query, named_graph):
+    @pytest.mark.parametrize("query", [_B07, _B10, _B12], ids=["b07-service", "b10-values", "b12-graph"])
+    def test_the_review_rows_are_refused(self, query, named_graph):
         with pytest.raises(UnsafeSPARQLError):
             _check(query, named_graph=named_graph)
 
@@ -959,7 +961,9 @@ class TestDeepNestingStaysLinear:
     """Each walk visits a node once, so nesting depth can't make a check take exponential time."""
 
     _DEPTH = 18
-    _BOUND_S = 1.0
+    # Generous for a loaded CI runner (about 0.1s locally; 1.5s seen under a parallel run): exponential time, which
+    # doubles with each level, would take minutes at this depth, so the bound still catches it.
+    _BOUND_S = 10.0
 
     def test_a_level_of_nesting_costs_no_more_calls_than_the_one_before(self):
         """Counted, not timed: a wall-clock bound fails on a loaded machine and misses a quadratic walk."""
@@ -1011,3 +1015,37 @@ class TestAQuoteInsideAnIriCandidate:
 
     def test_an_iri_with_an_apostrophe_is_refused(self):
         _rejected("SELECT ?s WHERE { ?s <http://example.org/o#it's> ?v }", FirewallRule.FAIL_CLOSED)
+
+
+class TestUnexpectedParserFailuresFailClosed:
+    """The firewall's broad excepts around the parser never let a query through: any failure refuses it."""
+
+    _QUERY = f"SELECT ?s WHERE {{ GRAPH <{_G}> {{ ?s ?p ?o }} }}"
+
+    def test_a_rewritten_query_the_parser_cannot_read_is_refused(self, monkeypatch):
+        real = firewall.prepareQuery
+        calls = []
+
+        def failing_after_the_first(sparql, *args, **kwargs):
+            calls.append(sparql)
+            if len(calls) > 1:
+                raise RuntimeError("parser broke")
+            return real(sparql, *args, **kwargs)
+
+        monkeypatch.setattr(firewall, "prepareQuery", failing_after_the_first)
+        with pytest.raises(UnsafeSPARQLError) as exc:
+            _check(self._QUERY, named_graph=_G)
+        assert exc.value.rule is FirewallRule.FAIL_CLOSED
+
+    def test_a_comment_probe_the_parser_cannot_read_is_refused(self, monkeypatch):
+        real = firewall.parseQuery
+
+        def failing_on_the_probe(sparql):
+            if "~" in sparql:  # the comment probe replaces every "#"
+                raise RuntimeError("parser broke")
+            return real(sparql)
+
+        monkeypatch.setattr(firewall, "parseQuery", failing_on_the_probe)
+        with pytest.raises(UnsafeSPARQLError) as exc:
+            _check(f"SELECT ?s WHERE {{ GRAPH <{_G}> {{ ?s <http://e/o#p> ?o }} }}", named_graph=_G)
+        assert exc.value.rule is FirewallRule.FAIL_CLOSED

@@ -48,6 +48,12 @@ if [[ ! "$ENV" =~ ^[a-zA-Z0-9-]+$ ]]; then
   echo "       stack name, which allows no underscores. Got: $ENV" >&2
   exit 1
 fi
+# The platform's grants match {prefix}-{env}-*, so with a '-' in env another environment's grants can match this
+# one's resources ("dev"'s also match "dev-x"). The infra app warns about it at synth too (infra/lib/context.ts).
+if [[ "$ENV" == *-* ]]; then
+  echo "WARNING: env '$ENV' contains '-': another environment's {prefix}-{env}-* grants in this account can" >&2
+  echo "         match its resources. Prefer an env name without '-' for a new deployment." >&2
+fi
 if [[ ! "$PREFIX" =~ ^[a-zA-Z][a-zA-Z0-9-]*$ ]]; then
   echo "ERROR: SCL_PREFIX must start with a letter and contain only letters, digits and" >&2
   echo "       hyphens (it becomes part of a CloudFormation stack name), got: $PREFIX" >&2
@@ -55,8 +61,13 @@ if [[ ! "$PREFIX" =~ ^[a-zA-Z][a-zA-Z0-9-]*$ ]]; then
 fi
 
 # ── The managed-mode contract ────────────────────────────────────────────────
-# The managed CDK app derives everything else from these two scalars. They are not one
-# composed token because "coa-dev-2-" is ambiguous between (coa, dev-2) and (coa-dev, 2).
+# Two scalars, and the managed CDK app derives everything else from them: the per-source
+# parameter prefix, the resource prefix each namespace's sts:ExternalId comes from, the
+# deployment id every parameter is checked against, the function name, the role name and
+# both deployment parameter paths. Two rather than one composed token, so neither is ever
+# recovered by splitting a name: a prefix may contain hyphens ("coa-dev"), and only the
+# environment name refuses them.
+#
 export COA_PREFIX="$PREFIX"
 export COA_ENV_NAME="$ENV"
 

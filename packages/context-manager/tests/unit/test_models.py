@@ -18,6 +18,16 @@ from pydantic import ValidationError
 
 @pytest.mark.unit
 class TestInvokeRequest:
+    @pytest.mark.parametrize("value", ["false", 0, 1, None, [], {}])
+    def test_name_catalog_requires_an_explicit_boolean(self, value):
+        with pytest.raises(ValidationError, match="nameCatalog"):
+            InvokeRequest(query="test", namespace="demo", options={"nameCatalog": value})
+
+    @pytest.mark.parametrize("value", [False, True])
+    def test_name_catalog_preserves_an_explicit_boolean(self, value):
+        request = InvokeRequest(query="test", namespace="demo", options={"nameCatalog": value})
+        assert request.options["nameCatalog"] is value
+
     def test_valid_request(self):
         req = InvokeRequest(query="What is revenue?", namespace="demo")
         assert req.query == "What is revenue?"
@@ -561,3 +571,52 @@ def test_dimension_integer_beyond_float_range_is_accepted_not_overflow():
     """An int too large for a float is still a finite number; it must not raise OverflowError (a 500)."""
     req = InvokeRequest(query="q", namespace="ns", options={"dimensions": [{"name": "year", "value": 10**400}]})
     assert req.options["dimensions"] == {"year": 10**400}
+
+
+@pytest.mark.unit
+class TestRoutedResponseModels:
+    def test_clarification_options_need_unique_ids(self):
+        from coa_serve.models import ClarificationModel
+
+        opt = {"id": "o1", "label": "Net", "query": "net revenue?"}
+        with pytest.raises(ValueError, match="unique"):
+            ClarificationModel(clarification_id="c1", question="Which?", options=[opt, dict(opt, label="Gross")])
+
+    @pytest.mark.parametrize(
+        ("model", "field", "value"),
+        [("SqlSourceModel", "kind", "nl2sql"), ("CitationModel", "source_type", "document")],
+    )
+    def test_off_contract_enum_values_are_rejected(self, model, field, value):
+        import coa_serve.models as m
+
+        kwargs = (
+            {"id": "sql:1", "kind": "metric"}
+            if model == "SqlSourceModel"
+            else {"source_type": "sql", "source_id": "sql:1"}
+        )
+        kwargs[field] = value
+        with pytest.raises(ValueError):
+            getattr(m, model)(**kwargs)
+
+    @pytest.mark.parametrize(
+        "subs",
+        [
+            [{"id": "sq1", "text": "a"}, {"id": "sq1", "text": "b"}],
+            [{"id": "sq1", "text": "a", "dependsOn": ["sq1"]}],
+            [{"id": "sq1", "text": "a", "dependsOn": ["sq9"]}],
+            [{"id": "sq1", "text": "a", "dependsOn": ["sq2"]}, {"id": "sq2", "text": "b"}],
+        ],
+    )
+    def test_a_task_plan_depends_only_on_earlier_steps(self, subs):
+        from coa_serve.models import TaskPlanModel
+
+        with pytest.raises(ValueError):
+            TaskPlanModel(task_id="t1", sub_questions=subs)
+
+    def test_a_valid_task_plan_is_accepted(self):
+        from coa_serve.models import TaskPlanModel
+
+        plan = TaskPlanModel(
+            task_id="t1", sub_questions=[{"id": "sq1", "text": "a"}, {"id": "sq2", "text": "b", "dependsOn": ["sq1"]}]
+        )
+        assert [s.id for s in plan.sub_questions] == ["sq1", "sq2"]

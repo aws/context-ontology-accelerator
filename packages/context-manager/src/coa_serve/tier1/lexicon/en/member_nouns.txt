@@ -1,0 +1,9 @@
+# Domain-free words that always mean "the members". Domain nouns (customers, subscribers)
+# come from the member space itself: its table name and declared subject.
+members
+member
+people
+ppl
+person
+everyone
+anyone

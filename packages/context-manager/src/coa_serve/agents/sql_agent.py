@@ -40,12 +40,14 @@ from typing import Any
 
 import structlog
 
+from ..clients.bedrock_role import BedrockRoleUnavailable, bedrock_session
 from ..config import env_with_legacy_name
 from ..deadline import Deadline
 from ..exceptions import AccessDeniedError
 from ..llm_usage import REASON_AGENT_ABNORMAL_EXIT, CallHandle, LlmUsageTracker, current_tracker, record_usage
 from ..schema_visibility import note_prompt_schema
 from ..sql_execution import SqlExecutionService, SqlExecutionStatus
+from ..tier2.ontop.tbox_context import _one_line
 from ..tier2.tools import (
     DEFAULT_NODE_LIMIT,
     OntologyGraphTool,
@@ -100,6 +102,8 @@ _DEFAULT_REGION = "us-east-1"
 _DEFAULT_PREFETCH_SCHEMAS = 3
 _PREFETCH_SEARCH_K = 7
 _PREFETCH_PREVIEW_CHARS = 160
+# A prefetched schema longer than this is cut; get_table_schema still returns it whole.
+_PREFETCH_SCHEMA_CHARS = 20_000
 
 
 def _resolve_prefetch_schemas() -> int:
@@ -366,9 +370,10 @@ class SqlAgent:
                 logger.warning("agentic_prefetch_schema_failed", table=candidate.table, error=type(e).__name__)
                 continue
             if schema:
-                schemas.append(f"### {candidate.table}\n{schema}")
+                cut = " ... (cut; call get_table_schema for the rest)" if len(schema) > _PREFETCH_SCHEMA_CHARS else ""
+                schemas.append(f"### {candidate.table}\n{_one_line(schema[:_PREFETCH_SCHEMA_CHARS])}{cut}")
 
-        listing = "\n".join(f"- {c.table} — {c.preview[:_PREFETCH_PREVIEW_CHARS]}" for c in candidates)
+        listing = "\n".join(f"- {c.table} — {_one_line(c.preview[:_PREFETCH_PREVIEW_CHARS])}" for c in candidates)
         block = f"\n\nCandidate tables for this question:\n{listing}"
         if schemas:
             block += "\n\nSchemas already retrieved for you (do NOT re-request these):\n\n" + "\n\n".join(schemas)
@@ -379,6 +384,17 @@ class SqlAgent:
             tables=[c.table for c in candidates],
         )
         return block
+
+    def _role_model(self, model_cls: Any) -> Any:
+        """The agent's model on the dedicated role's session for the serve region.
+
+        strands refuses region_name together with boto_session, so the session carries the region.
+        Raises BedrockRoleUnavailable when serve has no dedicated role.
+        """
+        model_kwargs: dict[str, Any] = {"boto_session": bedrock_session(self._region), "max_tokens": _AGENT_MAX_TOKENS}
+        if self._model_id:
+            model_kwargs["model_id"] = self._model_id
+        return model_cls(**model_kwargs)
 
     async def run(
         self,
@@ -416,8 +432,12 @@ class SqlAgent:
         try:
             from strands import Agent, tool
             from strands.models import BedrockModel
-        except ImportError as e:  # pragma: no cover - dependency always present in the runtime image
-            logger.warning("agentic_strands_unavailable", error=str(e))
+
+            model = self._role_model(BedrockModel)
+        except (ImportError, BedrockRoleUnavailable) as e:
+            # ImportError: no strands (never in the runtime image). No dedicated role: no model at all.
+            event = "agentic_strands_unavailable" if isinstance(e, ImportError) else "agentic_bedrock_role_unavailable"
+            logger.warning(event, error=str(e))
             return SqlAgentOutcome(unavailable=True, duration_ms=int((time.perf_counter() - t_start) * 1000))
 
         # Stamp request_id explicitly: Strands may run a tool in a thread executor,
@@ -670,17 +690,13 @@ class SqlAgent:
                 {"row_count": result.row_count, "columns": result.columns, "preview": preview}, default=str
             )
 
-        # BedrockModel uses the same region as the serve LLM client + the request's model.
-        model_kwargs: dict[str, Any] = {"region_name": self._region, "max_tokens": _AGENT_MAX_TOKENS}
-        if self._model_id:
-            model_kwargs["model_id"] = self._model_id
         # The graph tool is offered ONLY when one is wired: with no graph client the
         # agent sees the same four tools and the same prompt text as baseline.
         tools = [search_tables, get_table_schema, generate_sql, execute_sql]
         if self._graph is not None:
             tools.insert(2, explore_graph)
         agent = Agent(
-            model=BedrockModel(**model_kwargs),
+            model=model,
             tools=tools,
             system_prompt=build_system_prompt(self._intent_review),
         )

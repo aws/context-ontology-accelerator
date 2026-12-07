@@ -6,12 +6,13 @@
 from __future__ import annotations
 
 import math
+from typing import Literal
 
 from coa_common.constants import MAX_QUERY_CODEPOINTS, validate_query_text
-from pydantic import BaseModel, Field, PrivateAttr, field_serializer, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_serializer, field_validator, model_validator
 
 from .llm_usage import LlmUsageSnapshot
-from .mode import LEGACY_MODE_ALIASES
+from .mode import ACCEPTED_REQUEST_MODES
 from .request_caps import SQL_WRITER_EFFORT_LEVELS
 
 _MAX_DETAIL_LENGTH = 500
@@ -29,6 +30,13 @@ _MAX_ERROR_VALUE_REPR = 80
 # but both are carried through the request into traces and logs.
 _MAX_DIMENSION_NAME_LENGTH = 128  # Matches the namespace cap
 _MAX_DIMENSION_VALUE_LENGTH = 4000  # Matches the query cap
+
+
+# Smithy ``ClarificationAnswer.id`` is ``@length(min: 1, max: 128)``.
+CLARIFICATION_ID_MAX_LENGTH = 128
+# Smithy ``ClarificationOptionList`` is ``@length(min: 2, max: 5)``.
+CLARIFICATION_MIN_OPTIONS = 2
+CLARIFICATION_MAX_OPTIONS = 5
 
 
 def _clip(value: object) -> str:
@@ -63,6 +71,23 @@ class TraceStep(BaseModel):
         alias="graphSeedMode",
         description="How the graph_traverse step got its seeds: 'uri_hop' (ontology URIs) or 'keyword' (ASCII labels)",
     )
+    conformance_warnings: list[dict] | None = Field(
+        None,
+        alias="conformanceWarnings",
+        description="SHACL runtime validation warnings; per-row {row, shape, message}. "
+        "Non-blocking/informational — present only on the shacl_validate step.",
+    )
+    flagged_rows: list[int] | None = Field(
+        None,
+        alias="flaggedRows",
+        description="Result-row positions (0-based) any rule flagged, apart from the capped conformanceWarnings. "
+        "Positions only, never values; capped, see flaggedRowCount. Present only on the shacl_validate step.",
+    )
+    flagged_row_count: int | None = Field(
+        None,
+        alias="flaggedRowCount",
+        description="How many distinct result rows were flagged; more than len(flaggedRows) when that list is capped.",
+    )
 
     model_config = {"populate_by_name": True}
 
@@ -77,6 +102,32 @@ class TraceStep(BaseModel):
                 for k, v in value.items()
             }
         return value
+
+    @field_serializer("conformance_warnings")
+    def _scrub_warning_iris(self, value: list[dict] | None) -> list[dict] | None:
+        """Reduce internal namespace IRIs in conformanceWarnings to local names.
+
+        The schema-visibility scrub stripped ``detail`` but
+        conformanceWarnings survived carrying the full constrained-property IRI
+        (``shape``) and the Tier-3 instance IRI (``focusNode``), leaking the
+        internal ontology namespace to the caller. ``message``/``component`` are
+        already value-free local names and ``row``/``derived`` carry no IRI, so
+        only the IRI-bearing keys are reduced. Applied in the field serializer so
+        EVERY serialization path is covered (the top-level ``steps_serializable``
+        trace AND the response-assembler's embedded ``QueryResult.trace``).
+        """
+        if not value:
+            return value
+        scrubbed: list[dict] = []
+        for w in value:
+            c = dict(w)
+            for key in ("shape", "focusNode"):
+                iri = c.get(key)
+                if isinstance(iri, str):
+                    cut = max(iri.rfind("#"), iri.rfind("/"))
+                    c[key] = iri[cut + 1 :] if 0 <= cut < len(iri) - 1 else iri
+            scrubbed.append(c)
+        return scrubbed
 
 
 class InvokeRequest(BaseModel):
@@ -93,6 +144,14 @@ class InvokeRequest(BaseModel):
     namespace: str = Field(..., min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]*$")
     profile: dict = Field(default_factory=dict)
     options: dict = Field(default_factory=dict)
+
+    @field_validator("options", mode="after")
+    @classmethod
+    def _validate_name_catalog(cls, options: dict) -> dict:
+        """Broader native graph label checks require an explicit boolean opt-in."""
+        if "nameCatalog" in options and not isinstance(options["nameCatalog"], bool):
+            raise ValueError(f"Invalid nameCatalog {_clip(options['nameCatalog'])}; must be a boolean")
+        return options
 
     @field_validator("options", mode="after")
     @classmethod
@@ -156,6 +215,10 @@ class InvokeRequest(BaseModel):
         * ``entityRouting`` (bool) — offer ``find_documents`` (names in the question
           -> the source documents mentioning them) and route the question's named
           terms once before the loop.
+        * ``exhaustiveSearch`` (bool) — offer ``search_documents``, a breadth-first,
+          dedup-by-document search that returns one passage from each matching
+          document for an exhaustive "which X have had Y" / "list every Z" question,
+          so the answer can enumerate every matching item.
         * ``prefetchMode`` (``"assess"`` | ``"off"``) — before the loop, run the SQL writer on
           the whole question and read the top documents in parallel, then check
           sufficiency once and skip the loop when the evidence is enough.
@@ -220,6 +283,7 @@ class InvokeRequest(BaseModel):
             "readDocument",
             "readDocumentAnchor",
             "entityRouting",
+            "exhaustiveSearch",
             "sqlWithEvidence",
             "sqlOriginalQuestion",
             "sqlTimeRules",
@@ -269,8 +333,44 @@ class InvokeRequest(BaseModel):
         """
         if "mode" in options:
             value = options["mode"]
-            if value not in ("deep-reasoning", "standard", *LEGACY_MODE_ALIASES):
+            if value not in ACCEPTED_REQUEST_MODES:
                 raise ValueError(f"Invalid mode {value!r}; must be 'deep-reasoning' or 'standard'")
+        return options
+
+    @field_validator("options", mode="after")
+    @classmethod
+    def _validate_clarification_options(cls, options: dict) -> dict:
+        """Validate ``options.allowClarification`` and ``options.answersClarification``.
+
+        Checked here as well as in the Data Layer because the MCP server calls serve
+        directly. ``allowClarification`` must be a real boolean, so a string
+        ``"false"`` cannot opt a caller out by accident. ``answersClarification`` is
+        ``{id}`` or ``{id, text}`` with the Smithy ``ClarificationAnswer`` bounds; any
+        other key is rejected rather than ignored. ``null`` for either option, or for
+        ``text``, means absent.
+        """
+        # ``null`` is treated as absent, as the Data Layer does.
+        for key in ("allowClarification", "answersClarification"):
+            if key in options and options[key] is None:
+                del options[key]
+        if "allowClarification" in options and not isinstance(options["allowClarification"], bool):
+            raise ValueError(f"Invalid allowClarification {_clip(options['allowClarification'])}; must be a boolean")
+        if "answersClarification" not in options:
+            return options
+        answer = options["answersClarification"]
+        if not isinstance(answer, dict) or not set(answer) <= {"id", "text"}:
+            raise ValueError("Invalid answersClarification; must be an object with id and an optional text")
+        clarification_id = answer.get("id")
+        if not isinstance(clarification_id, str) or not 1 <= len(clarification_id) <= CLARIFICATION_ID_MAX_LENGTH:
+            raise ValueError(
+                f"Invalid answersClarification.id; must be a string of 1 to {CLARIFICATION_ID_MAX_LENGTH} characters"
+            )
+        text = answer.get("text")
+        if text is not None and (not isinstance(text, str) or not text.strip() or len(text) > MAX_QUERY_CODEPOINTS):
+            raise ValueError(
+                f"Invalid answersClarification.text; must be a non-empty string of at most "
+                f"{MAX_QUERY_CODEPOINTS} characters"
+            )
         return options
 
     @field_validator("options", mode="after")
@@ -438,6 +538,113 @@ class LlmUsageMetrics(BaseModel):
         )
 
 
+class ClarificationOptionModel(BaseModel):
+    """One meaning of an ambiguous question (Smithy ``ClarificationOption``)."""
+
+    # Non-empty: a client cannot offer an option with no label or no question to send.
+    id: str = Field(..., min_length=1)
+    label: str = Field(..., min_length=1)
+    query: str = Field(..., min_length=1)
+
+
+class ClarificationModel(BaseModel):
+    """A follow-up returned instead of an answer (Smithy ``Clarification``)."""
+
+    clarification_id: str = Field(..., alias="clarificationId", min_length=1, max_length=CLARIFICATION_ID_MAX_LENGTH)
+    question: str = Field(..., min_length=1)
+    options: list[ClarificationOptionModel] = Field(
+        ..., min_length=CLARIFICATION_MIN_OPTIONS, max_length=CLARIFICATION_MAX_OPTIONS
+    )
+    model_config = {"populate_by_name": True}
+
+    @field_validator("options")
+    @classmethod
+    def _unique_option_ids(cls, options: list[ClarificationOptionModel]) -> list[ClarificationOptionModel]:
+        # The client sends the chosen option's id back, so two options sharing one
+        # would make the user's choice ambiguous.
+        ids = [o.id for o in options]
+        if len(set(ids)) != len(ids):
+            raise ValueError("clarification option ids must be unique")
+        return options
+
+
+class StructuredRowModel(BaseModel):
+    """A result row tagged with the source query that produced it (Smithy ``StructuredRow``)."""
+
+    values: dict
+    sql_source_id: str = Field(..., alias="sqlSourceId")
+    model_config = {"populate_by_name": True}
+
+
+class SqlSourceModel(BaseModel):
+    """A source query behind some of the answer's rows (Smithy ``SqlSource``).
+
+    ``query`` carries the SQL/SPARQL text and is returned only when the caller is
+    cleared to see the generated query (the same ``includeDebugInfo`` + schema-right
+    gate as ``queryUsed``); the schema-visibility scrub blanks it otherwise.
+    """
+
+    id: str = Field(..., min_length=1)
+    # Mirrors the Smithy enum ``SqlSourceKind``, so an off-contract value fails here.
+    kind: Literal["metric", "nl_to_sql", "ontop"]
+    query: str | None = None
+    data_source_id: str | None = Field(None, alias="dataSourceId")
+    model_config = {"populate_by_name": True}
+
+
+class CitationModel(BaseModel):
+    """One citation in the answer (Smithy ``Citation``)."""
+
+    # Mirrors the Smithy enum ``CitationSourceType``.
+    source_type: Literal["sql", "doc", "sub"] = Field(..., alias="sourceType")
+    source_id: str = Field(..., alias="sourceId", min_length=1)
+    model_config = {"populate_by_name": True}
+
+
+class SubQuestionModel(BaseModel):
+    """One sub-question of a task plan (Smithy ``SubQuestion``)."""
+
+    id: str = Field(..., min_length=1)
+    text: str
+    depends_on: list[str] | None = Field(None, alias="dependsOn")
+    model_config = {"populate_by_name": True}
+
+
+class TaskPlanModel(BaseModel):
+    """The sub-questions a multi-step question was split into (Smithy ``TaskPlan``)."""
+
+    task_id: str = Field(..., alias="taskId", min_length=1)
+    sub_questions: list[SubQuestionModel] = Field(..., alias="subQuestions", max_length=5)
+    model_config = {"populate_by_name": True}
+
+    @model_validator(mode="after")
+    def _dependencies_name_earlier_steps(self) -> TaskPlanModel:
+        # Sub-questions are in dependency order: ids are unique, and each step depends
+        # only on steps listed before it (never itself or a missing id).
+        seen: set[str] = set()
+        for sq in self.sub_questions:
+            if sq.id in seen:
+                raise ValueError(f"duplicate sub-question id {sq.id!r}")
+            for dep in sq.depends_on or ():
+                if dep not in seen:
+                    raise ValueError(f"sub-question {sq.id!r} depends on {dep!r}, which is not an earlier step")
+            seen.add(sq.id)
+        return self
+
+
+class SubAnswerModel(BaseModel):
+    """One sub-question's or part's answer (Smithy ``SubAnswer``)."""
+
+    id: str = Field(..., min_length=1)
+    question: str
+    answer: str | None = None
+    tier: int | None = None
+    execution_mode: str | None = Field(None, alias="executionMode")
+    citations: list[CitationModel] | None = None
+    partial: bool | None = None
+    model_config = {"populate_by_name": True}
+
+
 class QueryResult(BaseModel):
     """Resolution result: answer tier, confidence, payloads, and processing trace."""
 
@@ -461,6 +668,29 @@ class QueryResult(BaseModel):
     # Opt-in (options.includeLlmUsage): absent unless requested, so the default
     # response shape is unchanged.
     llm_usage: LlmUsageMetrics | None = Field(None, alias="llmUsage")
+    # Set when the router asks a follow-up instead of answering; synthesized_answer
+    # carries the same question and options as prose.
+    clarification: ClarificationModel | None = None
+    # ── Routed-plan fields (all optional) ────────────────────────────────────
+    # Set by the plans the router runs; a caller that does not read them still
+    # gets prose for every plan. ``outcome_code`` is ``NO_ANSWERING_SOURCE`` for a
+    # no-source plan or ``TASK_TIMEOUT`` for a task that ran out of time.
+    outcome_code: str | None = Field(None, alias="outcomeCode")
+    # Every row the answer's figures come from, tagged with its source query.
+    structured_rows: list[StructuredRowModel] | None = Field(None, alias="structuredRows")
+    # The source queries behind ``structured_rows``; ``query`` is gated like ``query_used``.
+    sql_sources: list[SqlSourceModel] | None = Field(None, alias="sqlSources")
+    # One list of the answer's citations (``sql`` / ``doc`` / ``sub``).
+    citations: list[CitationModel] | None = None
+    # The plan a multi-step question was split into.
+    task_plan: TaskPlanModel | None = Field(None, alias="taskPlan")
+    # Each sub-question's or part's answer, for task plans and compound questions.
+    sub_answers: list[SubAnswerModel] | None = Field(None, alias="subAnswers")
+    # Sources that failed or came back empty when ``partial`` is true, as a string list.
+    degraded_sources: list[str] | None = Field(None, alias="degradedSources")
+    # OUT OF SCOPE (flag, do not implement here): no `conformanceWarnings`
+    # field. SHACL conformance warnings are P1 and are intentionally absent
+    # from this model; do NOT add a conformanceWarnings field here.
     model_config = {"populate_by_name": True}
 
     # The compiled SQL / generated SPARQL as produced, BEFORE the include gates
@@ -469,12 +699,45 @@ class QueryResult(BaseModel):
     # needs the withheld identifiers to redact them from the answer and rows.
     _raw_query_used: str | None = PrivateAttr(default=None)
     _raw_sparql: str | None = PrivateAttr(default=None)
+    # Tier-3-internal signal (never serialized): the synthesizer reported it could not
+    # answer from the retrieved context. Carried from Tier3Result so the orchestrator's
+    # single-tier knowledge path can give the question one deep-reasoning attempt.
+    # Not a wire field — the marker it derives from is stripped from the
+    # answer and never shown to the user.
+    _could_not_answer: bool = PrivateAttr(default=False)
+    # Tier-3-internal signal (never serialized): the synthesizer answered but marked the
+    # retrieved context insufficient to settle the question ([INSUFFICIENT_CONTEXT]).
+    # Carried from Tier3Result so the single-tier knowledge path gives the question one
+    # deep-reasoning attempt, the same escalation ``_could_not_answer`` gets.
+    # Distinct from it in that passages WERE relevant but lacked the asked-for fact. Not a
+    # wire field — the marker it derives from is stripped from the answer.
+    _insufficient_context: bool = PrivateAttr(default=False)
 
     def with_raw_artifacts(self, *, query_used: str | None, sparql: str | None = None) -> QueryResult:
         """Record the ungated SQL/SPARQL for identifier collection; returns ``self``."""
         self._raw_query_used = query_used or None
         self._raw_sparql = sparql or None
         return self
+
+    def mark_could_not_answer(self, value: bool) -> QueryResult:
+        """Record the Tier-3 "could not answer from the context" signal; returns ``self``."""
+        self._could_not_answer = bool(value)
+        return self
+
+    def mark_insufficient_context(self, value: bool) -> QueryResult:
+        """Record the Tier-3 "context insufficient to settle the question" signal; returns ``self``."""
+        self._insufficient_context = bool(value)
+        return self
+
+    @property
+    def could_not_answer(self) -> bool:
+        """Whether Tier 3 reported it could not answer from the context; never serialized."""
+        return self._could_not_answer
+
+    @property
+    def insufficient_context(self) -> bool:
+        """Whether Tier 3 answered but marked the retrieved context insufficient; never serialized."""
+        return self._insufficient_context
 
     @property
     def raw_query_used(self) -> str | None:

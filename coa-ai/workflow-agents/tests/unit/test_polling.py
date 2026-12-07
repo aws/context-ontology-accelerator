@@ -121,6 +121,29 @@ def test_failure_check_wins_over_terminal_check_when_both_true():
         )
 
 
+@pytest.mark.parametrize(
+    ("progress", "expected"),
+    [(None, "job j1: RUNNING"), (lambda s: f"step {s['step']}", "job j1: step 2")],
+)
+def test_progress_reports_the_status_or_what_progress_names(monkeypatch, progress, expected):
+    reported: list[str] = []
+    monkeypatch.setattr(polling_module, "report_progress", reported.append)
+    states = iter([{"status": "RUNNING", "step": 2}, {"status": "DONE"}])
+
+    poll_to_terminal(
+        "job j1",
+        lambda: next(states),
+        operation="test_op",
+        is_terminal=lambda s: s["status"] == "DONE",
+        is_failure=lambda s: False,
+        timeout_s=5.0,
+        progress=progress,
+        _sleep=lambda _: None,
+    )
+
+    assert reported == [expected]
+
+
 # ── Resilience: transient fetch failures vs. real terminal states ──────
 
 

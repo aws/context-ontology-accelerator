@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 import structlog
 
 from .base import ClientSet
+from .bedrock_role import ROLE_ENV
 
 if TYPE_CHECKING:
     from ..config import ServiceConfig
@@ -123,9 +124,24 @@ def build_lexical_retriever(
     ``LEXICAL_RETRIEVER_TIMEOUT_S`` env var, default 45s: the retriever's own 15s
     default is too low for graph-traversal strategies.
 
-    Returns None only when the required store endpoints are unset.
+    When ``timeout_s`` is None (the STANDARD-mode request path, which does NOT
+    pass a per-tool budget), the timeout falls back to the ``LEXICAL_RETRIEVER_TIMEOUT_S``
+    env var (default 45s). The 15s retriever default is likewise too low for the
+    slower single-shot traversal strategies here: ``topic_beam``'s graph
+    beam-traversal exceeds 15s and would time out to an empty result in standard
+    mode (observed live on the NTSB corpus), even though the AgentCore request
+    ceiling (~180s) leaves ample room. The env var lets a deployment tune this
+    without a code change; the per-deployment production default (15s) stays the
+    code default on the retriever itself.
+
+    Returns None when the required store endpoints are unset (nothing for graphrag
+    to address), or when serve has no dedicated Bedrock role: lexical is
+    then reported unavailable instead of running on the runtime role's credentials.
     """
     if not config.neptune_endpoint or not config.opensearch_endpoint:
+        return None
+    if not os.environ.get(ROLE_ENV, "").strip():
+        logger.warning("lexical_retriever_unavailable", reason="no dedicated Bedrock role", env=ROLE_ENV)
         return None
 
     if timeout_s is None:

@@ -13,20 +13,53 @@ Used by the invoke() entrypoint to populate the profile before orchestration.
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
 from typing import Any
 
 import structlog
 from coa_common import build_principal_keys, resolve_region, sync_boto_config
-from coa_common.dao import DynamoDBDAO, QueryParams
+from coa_common.dao import DynamoDBDAO
+from coa_common.data_restrictions import (
+    UnreadableGrantError,
+    namespace_restrictions,
+    read_principal_grants,
+    require_readable,
+)
+from coa_common.metric_grant_read import grant_table
 
-__all__ = ["ResolvedProfile", "resolve_profile"]
+from .exceptions import GrantUnreadableError
+
+# Re-export for callers that historically imported this from coa_serve. The
+# canonical location is ``coa_common.principal_keys``; keeping the alias here
+# avoids churn in packages that already ``from coa_serve.role_resolver import
+# build_principal_keys``.
+__all__ = ["ResolvedProfile", "build_principal_keys", "metric_allowed", "resolve_profile"]
 
 logger = structlog.get_logger(__name__)
 
-_RRM_TABLE = os.environ.get("RRM_TABLE_NAME", "")
 _AWS_REGION = resolve_region()
+
+
+def metric_allowed(profile: dict, metric_id: str, metric_name: str) -> bool:
+    """Apply the resolved caller's metric grant to execution and prompt context.
+
+    An absent constraint is unrestricted. An empty or unreadable declared list
+    permits nothing; a readable list permits an exact metric id or name.
+    """
+    allowed = profile.get("allowedMetrics")
+    if allowed is None:
+        return True
+    if not isinstance(allowed, list) or not all(isinstance(name, str) for name in allowed):
+        return False
+    if not allowed:
+        return False
+    aliases = profile.get("_coa_metric_names")
+    return (
+        any(isinstance(value, str) and bool(value) and value in allowed for value in (metric_id, metric_name))
+        or isinstance(aliases, list)
+        and all(isinstance(name, str) for name in aliases)
+        and metric_name in aliases
+    )
 
 
 @dataclass
@@ -40,6 +73,7 @@ class ResolvedProfile:
     table_allowlist: list[str] | None = None
     column_denylist: dict[str, list[str]] | None = None
     allowed_metrics: list[str] | None = None
+    metric_name_aliases: list[str] | None = None
     # JWT ``email`` claim, empty when the token has none. Carried for DISPLAY
     # only (the rationale panel's Principal row) — ``user_id`` stays the key for
     # grant lookup, Cedar, and session tracking, since it is the one claim every
@@ -49,6 +83,9 @@ class ResolvedProfile:
 
     def inject_into(self, profile: dict[str, Any]) -> None:
         """Inject resolved fields into a mutable profile dict."""
+        profile.pop("_coa_metric_names", None)
+        if self.metric_name_aliases:
+            profile["_coa_metric_names"] = self.metric_name_aliases
         profile["userId"] = self.user_id
         if self.email:
             profile["email"] = self.email
@@ -83,7 +120,7 @@ def resolve_profile(
     (see :func:`_restrictive_merge`).
 
     If no namespace is provided, only roles are resolved (no table/column merge).
-    If RRM_TABLE_NAME is not configured, returns a minimal profile with just userId/groups.
+    If RRM_TABLE_NAME is not configured, fails closed: no table cannot establish an unrestricted metric grant.
 
     Raises:
         Exception: Propagates a grant-lookup failure. Resolution must not fall
@@ -93,41 +130,21 @@ def resolve_profile(
     """
     result = ResolvedProfile(user_id=user_id, groups=groups, email=email)
 
-    if not _RRM_TABLE:
-        return result
+    table = grant_table()
+    if not table:
+        raise GrantUnreadableError("Unable to read the caller's grant on this namespace")
 
     # Authorization is on the synchronous serve invoke() request path. Opt into
     # the fail-fast profile instead of inheriting the DAO's background
-    # 30-second/three-attempt default (matches the Cedar policy loader).
-    dao = DynamoDBDAO(_RRM_TABLE, region=_AWS_REGION, config=sync_boto_config())
+    # 30-second/three-attempt default (matches the Cedar policy loader's #1092 fix).
+    dao = DynamoDBDAO(table, region=_AWS_REGION, config=sync_boto_config())
 
     principal_keys = build_principal_keys(user_id=user_id, email=email, groups=groups)
 
-    # Collect all grant items for this principal.
-    #
-    # query_all, not query: one query returns a single 1 MB page, and the grants
-    # on later pages carry tableAllowlist / columnDenylist. Dropping a restricted
-    # grant while an unrestricted one survives makes _merge_data_restrictions see
-    # no restrictions at all, so the SQL firewall stops enforcing them — a PII
-    # denylist silently disabled by a pagination boundary.
-    #
-    # A failure here must not degrade to a partial read (see Raises above).
-    all_items: list[dict[str, Any]] = []
-    for pk in principal_keys:
-        try:
-            all_items.extend(
-                dao.query_all(
-                    QueryParams(
-                        key_condition="#pk = :pk",
-                        expression_values={":pk": pk},
-                        expression_names={"#pk": "principalKey"},
-                        index_name="PrincipalIndex",
-                    )
-                )
-            )
-        except Exception:
-            logger.exception("role_resolve_query_failed", principal_key=pk)
-            raise
+    # Collect all grant items for this principal: every page, and a failure fails the resolution rather than
+    # degrading to a partial read (coa_common.data_restrictions.read_principal_grants), matching the control-plane
+    # authorizer's fail-closed posture.
+    all_items = read_principal_grants(dao, principal_keys)
 
     # Resolve roles from all items
     for item in all_items:
@@ -145,82 +162,23 @@ def resolve_profile(
     return result
 
 
-@dataclass
-class _Restrictions:
-    """Effective data restrictions for one principal in one namespace."""
-
-    table_allowlist: list[str] | None = None
-    column_denylist: dict[str, list[str]] | None = None
-    allowed_metrics: list[str] | None = None
-
-
 def _merge_data_restrictions(
     result: ResolvedProfile,
     items: list[dict[str, Any]],
     namespace: str,
 ) -> None:
-    """Compute the effective data restrictions for ``namespace`` onto ``result``.
+    """Compute the effective data restrictions for ``namespace`` onto ``result`` (coa_common.data_restrictions).
 
-    Scoped to grants on THIS namespace. A ``GLOBAL``-scoped grant (the shape
-    platform-admin / platform-viewer are written with) does NOT participate:
-    platform privileges flow through ``result.global_roles``, which is resolved
-    separately and drives the Cedar action-level layer. Only the data-level merge
-    is namespace-scoped, and no role bypasses it.
-
-    Restrictions ACCUMULATE and never dissolve — see :func:`_restrictive_merge`.
+    Scoped to grants on THIS namespace; GLOBAL-scoped grants do not participate, and restrictions accumulate across
+    grants (deny wins). metric-service reads ``allowedMetrics`` with the same functions.
     """
-    namespace_grants = [item for item in items if item.get("resourceId") == namespace]
-    if not namespace_grants:
+    try:
+        require_readable(items, namespace)
+    except UnreadableGrantError as exc:
+        raise GrantUnreadableError("Unable to read the caller's grant on this namespace") from exc
+    effective = namespace_restrictions(items, namespace)
+    if effective is None:
         return
-
-    effective = _restrictive_merge(namespace_grants)
     result.table_allowlist = effective.table_allowlist
     result.column_denylist = effective.column_denylist
     result.allowed_metrics = effective.allowed_metrics
-
-
-def _restrictive_merge(grants: list[dict[str, Any]]) -> _Restrictions:
-    """Deny-wins merge: restrictions accumulate across the namespace's grants.
-
-    - ``columnDenylist`` — UNION. A column is denied if ANY grant denies it.
-    - ``tableAllowlist`` / ``allowedMetrics`` — UNION of the grants that DECLARE
-      one; a grant that declares none contributes no constraint rather than
-      removing every constraint. Access is unrestricted only when NO grant
-      declares a list.
-
-    Restrictions are constraints, so they compose restrictively (unlike Cedar
-    permissions): one unrestricted grant must not erase a PII denylist attached
-    to another.
-
-    Union (not intersection) for the allowlists is deliberate: intersecting a grant
-    allowing ``[a]`` with one allowing ``[b]`` would deny both, when the principal
-    was plainly granted each. An explicitly EMPTY declared allowlist is honoured as
-    "no tables permitted" — that is an explicit administrative choice, unlike
-    absence.
-    """
-    denied: dict[str, set[str]] = {}
-    for grant in grants:
-        denylist = grant.get("columnDenylist")
-        if not isinstance(denylist, dict):
-            continue
-        for table, cols in denylist.items():
-            if isinstance(cols, list):
-                denied.setdefault(table, set()).update(cols)
-
-    return _Restrictions(
-        table_allowlist=_union_of_declared(grants, "tableAllowlist"),
-        column_denylist={t: sorted(c) for t, c in sorted(denied.items()) if c} or None,
-        allowed_metrics=_union_of_declared(grants, "allowedMetrics"),
-    )
-
-
-def _union_of_declared(grants: list[dict[str, Any]], field_name: str) -> list[str] | None:
-    """Union of ``field_name`` across grants that declare it; ``None`` if none do."""
-    declared = False
-    merged: set[str] = set()
-    for grant in grants:
-        value = grant.get(field_name)
-        if isinstance(value, list):
-            declared = True
-            merged.update(value)
-    return sorted(merged) if declared else None

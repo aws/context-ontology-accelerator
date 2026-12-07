@@ -24,6 +24,7 @@ RECOMMENDED_OPTIONS: dict[str, Any] = {
     "readDocumentAnchor": True,
     "readDocumentMaxChars": 32000,
     "entityRouting": True,
+    "exhaustiveSearch": True,
     "prefetchMode": "assess",
     "loopFixes": True,
     "plannerParseRetry": True,

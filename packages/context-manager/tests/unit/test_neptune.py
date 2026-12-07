@@ -8,6 +8,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from structlog.testing import capture_logs
 
 
 @pytest.mark.unit
@@ -121,6 +122,8 @@ class TestNeptuneGraphClient:
 
         client = NeptuneGraphClient(endpoint="test.neptune.amazonaws.com")
         mock_response = MagicMock()
+        mock_response.is_success = False
+        mock_response.text = "private query"
         mock_response.status_code = 500
         mock_response.raise_for_status.side_effect = httpx.HTTPStatusError(
             "Internal Server Error",
@@ -132,8 +135,10 @@ class TestNeptuneGraphClient:
         mock_http.post.return_value = mock_response
         client._http = mock_http
 
-        with pytest.raises(httpx.HTTPStatusError):
+        with capture_logs() as logs, pytest.raises(httpx.HTTPStatusError):
             await client.query("SELECT ?x WHERE { ?x a owl:Class }")
+        assert any(e["event"] == "neptune_sparql_error" and e["status"] == 500 for e in logs)
+        assert "private query" not in str(logs)
 
     async def test_close_cleans_up_http_client(self):
         from coa_serve.clients.neptune import NeptuneGraphClient

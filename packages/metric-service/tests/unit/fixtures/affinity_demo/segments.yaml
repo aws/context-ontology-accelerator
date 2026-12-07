@@ -1,0 +1,35 @@
+version: 0.2.0.dev0
+name: affinity_demo
+datasets:
+- name: households
+  source: SELECT DISTINCT ?member WHERE { GRAPH <https://example.test/affinity/graph> { ?member ?predicate ?object . FILTER
+    (?predicate IN (<https://example.test/affinity/schema/appAffinity>, <https://example.test/affinity/schema/brandAffinity>,
+    <https://example.test/affinity/schema/genreAffinity>, <https://example.test/affinity/schema/networkAffinity>)) } }
+custom_extensions:
+- vendor_name: COA
+  data: '{"profile": "coa.parameterized-metrics", "profileVersion": "0.1.0", "source": {"id": "affinity", "graph": "https://example.test/affinity/graph",
+    "allowedPredicates": ["http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "https://example.test/affinity/schema/appAffinity",
+    "https://example.test/affinity/schema/brandAffinity", "https://example.test/affinity/schema/dma", "https://example.test/affinity/schema/genreAffinity",
+    "https://example.test/affinity/schema/networkAffinity", "https://example.test/affinity/schema/score", "https://example.test/affinity/schema/target"]},
+    "metrics": [{"queryBackend": "SPARQL", "dataSourceId": "affinity", "memberKey": "?member", "name": "appAffinity", "body":
+    "?member <https://example.test/affinity/schema/appAffinity> ?a .\n?a <https://example.test/affinity/schema/target> ?app
+    .\n?a <https://example.test/affinity/schema/score> ?score .\nFILTER (?score > ?minScore)", "parameters": {"app": {"type":
+    "entity", "binding": {"kind": "iri"}}, "minScore": {"type": "number", "default": 0.5, "minimum": 0, "maximum": 1, "binding":
+    {"kind": "literal", "datatype": "http://www.w3.org/2001/XMLSchema#decimal"}}}}, {"queryBackend": "SPARQL", "dataSourceId":
+    "affinity", "memberKey": "?member", "name": "brandAffinity", "body": "?member <https://example.test/affinity/schema/brandAffinity>
+    ?a .\n?a <https://example.test/affinity/schema/target> ?brand .\n?a <https://example.test/affinity/schema/score> ?score
+    .\nFILTER (?score > ?minScore)", "parameters": {"brand": {"type": "entity", "binding": {"kind": "iri"}}, "minScore": {"type":
+    "number", "default": 0.5, "minimum": 0, "maximum": 1, "binding": {"kind": "literal", "datatype": "http://www.w3.org/2001/XMLSchema#decimal"}}}},
+    {"queryBackend": "SPARQL", "dataSourceId": "affinity", "memberKey": "?member", "name": "genreAffinity", "body": "?member
+    <https://example.test/affinity/schema/genreAffinity> ?a .\n?a <https://example.test/affinity/schema/target> ?genre .\n?a
+    <https://example.test/affinity/schema/score> ?score .\nFILTER (?score > ?minScore)", "parameters": {"genre": {"type":
+    "entity", "binding": {"kind": "iri"}}, "minScore": {"type": "number", "default": 0.5, "minimum": 0, "maximum": 1, "binding":
+    {"kind": "literal", "datatype": "http://www.w3.org/2001/XMLSchema#decimal"}}}}, {"queryBackend": "SPARQL", "dataSourceId":
+    "affinity", "memberKey": "?member", "name": "networkAffinity", "body": "?member <https://example.test/affinity/schema/networkAffinity>
+    ?a .\n?a <https://example.test/affinity/schema/target> ?network .\n?a <https://example.test/affinity/schema/score> ?score
+    .\nFILTER (?score > ?minScore)", "parameters": {"network": {"type": "entity", "binding": {"kind": "iri"}}, "minScore":
+    {"type": "number", "default": 0.5, "minimum": 0, "maximum": 1, "binding": {"kind": "literal", "datatype": "http://www.w3.org/2001/XMLSchema#decimal"}}}},
+    {"queryBackend": "SPARQL", "dataSourceId": "affinity", "memberKey": "?member", "name": "appAffinityAtLeast", "body": "?member
+    <https://example.test/affinity/schema/appAffinity> ?a .\n?a <https://example.test/affinity/schema/target> ?app .\n?a <https://example.test/affinity/schema/score>
+    ?score .\nFILTER (?score >= ?minScore)", "parameters": {"app": {"type": "entity", "binding": {"kind": "iri"}}, "minScore":
+    {"type": "number", "default": 0.5, "minimum": 0, "maximum": 1, "binding": {"kind": "literal", "datatype": "http://www.w3.org/2001/XMLSchema#decimal"}}}}]}'

@@ -3,12 +3,28 @@
 
 """MCP Server configuration."""
 
+from __future__ import annotations
+
+import ipaddress
 import os
 from typing import Literal
 
 from coa_common.config import resolve_region
+from coa_common.flags import flag_on
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings
+
+# Set to "true" on the MCP runtime only with CDK context or Terraform variable ``mcp_metric_write_tools=true``.
+METRIC_WRITE_TOOLS_ENV = "MCP_METRIC_WRITE_TOOLS_ENABLED"
+
+
+def metric_write_tools_on() -> bool:
+    """Whether the deployment registers the metric tools that write or delete (``MCP_METRIC_WRITE_TOOLS_ENABLED``).
+
+    Off by default: a deployment serves the read tools only, as the v0.3.11 MCP server did, so an MCP client that
+    auto-approves every COA tool cannot write or delete a metric until the operator opts in.
+    """
+    return flag_on(METRIC_WRITE_TOOLS_ENV, default=False)
 
 
 class MCPConfig(BaseSettings):
@@ -32,8 +48,9 @@ class MCPConfig(BaseSettings):
     # env lookup precedence intact while making the fallback region-aware.
     aws_region: str = Field(default_factory=resolve_region)
 
-    # MCP Server
-    mcp_host: str = "0.0.0.0"
+    # MCP Server. Loopback unless SCL_MCP_HOST says otherwise; the deployed container sets 0.0.0.0 behind
+    # AgentCore's ingress and authorizer (infra/lib/stacks/services/mcp-stack.ts).
+    mcp_host: str = "127.0.0.1"
     mcp_port: int = 8000
 
     # How tool calls map onto Context Manager runtime sessions (microVMs):
@@ -45,7 +62,7 @@ class MCPConfig(BaseSettings):
     auth_enabled: bool = True
 
     @model_validator(mode="after")
-    def _refuse_auth_disabled_in_container(self) -> "MCPConfig":
+    def _refuse_auth_disabled_in_container(self) -> MCPConfig:
         # SCL_MCP_MODE=true is what makes the shared container image start the MCP
         # server (packages/context-manager/Dockerfile), so it marks every deployed run.
         if not self.auth_enabled and os.environ.get("SCL_MCP_MODE") == "true":
@@ -53,4 +70,18 @@ class MCPConfig(BaseSettings):
                 "SCL_AUTH_ENABLED=false is for local development only and cannot be used "
                 "with SCL_MCP_MODE=true (the deployed MCP runtime)."
             )
+        if not self.auth_enabled and not _is_loopback(self.mcp_host):
+            raise ValueError(
+                f"SCL_AUTH_ENABLED=false runs tools without authentication, so SCL_MCP_HOST must be a "
+                f"loopback address (for example 127.0.0.1), not {self.mcp_host!r}."
+            )
         return self
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False

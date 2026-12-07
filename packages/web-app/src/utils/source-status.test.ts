@@ -24,6 +24,14 @@ describe("sourceStatusLabel", () => {
     expect(sourceStatusLabel("SOMETHING_NEW")).toBe("SOMETHING_NEW");
     expect(sourceStatusLabel(undefined)).toBe("—");
   });
+
+  it.each([
+    ["STOPPING", "Stopping"],
+    ["SCAN_STOPPED", "Stopped"],
+    ["STOP_FAILED", "Stop failed"],
+  ])("renders the stop status %s as %s", (status, label) => {
+    expect(sourceStatusLabel(status)).toBe(label);
+  });
 });
 
 describe("sourceStatusType", () => {
@@ -46,5 +54,16 @@ describe("sourceStatusType", () => {
 
   it("falls back to info for an unknown status", () => {
     expect(sourceStatusType("SOMETHING_NEW")).toBe("info");
+  });
+
+  it.each([
+    // Cleanup is still running, like any other active ingestion.
+    ["STOPPING", "in-progress"],
+    // Stopped and cleaned: idle, neither a success nor a failure.
+    ["SCAN_STOPPED", "stopped"],
+    // Cleanup failed and needs a retry or a delete.
+    ["STOP_FAILED", "error"],
+  ])("maps the stop status %s to %s", (status, type) => {
+    expect(sourceStatusType(status)).toBe(type);
   });
 });

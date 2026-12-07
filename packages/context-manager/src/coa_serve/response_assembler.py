@@ -5,10 +5,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import structlog
+from pyparsing import ParseException
+from rdflib.plugins.sparql import prepareQuery
 
 from .graph_context import (
     LEGACY_SUPPORTING_STATEMENTS_KEY,
@@ -19,6 +22,7 @@ from .graph_context import (
 )
 from .models import ConfidenceScore, QueryResult
 from .step_ids import StepId
+from .tier1.matcher import DETERMINISTIC_MATCHERS
 from .trace import TraceCollector
 
 logger = structlog.get_logger(__name__)
@@ -34,6 +38,98 @@ MAX_GRAPH_CONTEXT_RELATIONSHIPS = 500
 # Empty-result penalty factor for Tier-2 calibration: a conservative, untuned
 # default.
 _TIER2_EMPTY_RESULT_PENALTY = 0.5
+
+ENGINE_LABEL = "COA EvaluateMetrics"
+# EvaluateMetricsOutput members that qualify what the numbers mean; passed through unchanged.
+_ENGINE_QUALIFIERS = ("overlap", "grain", "resolvedRange", "remoteCancellation")
+
+
+def query_language(query: str) -> str:
+    """``SPARQL`` when the compiled query parses as SPARQL 1.1, ``SQL`` when it does not parse, else ``unknown``.
+
+    rdflib raises a plain ``Exception`` for SPARQL it parses but cannot prepare (an undeclared prefix); that is not
+    evidence either way, and it must not fail the answer.
+    """
+    try:
+        prepareQuery(query)
+    except ParseException:
+        return "SQL"
+    except Exception:  # noqa: BLE001  rdflib's own error for a query it parsed but cannot prepare
+        return "unknown"
+    return "SPARQL"
+
+
+def _metric_name(call: Mapping[str, Any]) -> str:
+    metrics = call.get("metrics")
+    return str(metrics[0]) if isinstance(metrics, list) and len(metrics) == 1 else "value"
+
+
+def _group_field(call: Mapping[str, Any]) -> str:
+    """The grouped dimension's name: the reply carries none for groups, so it is the call's one groupBy field."""
+    group_by = call.get("groupBy")
+    first = group_by[0] if isinstance(group_by, list) and group_by else None
+    return str(first.get("field")) if isinstance(first, dict) and first.get("field") else "group"
+
+
+def _cells(metric: str, value: Any) -> dict[str, Any]:
+    """A value's cells: one for a number, one per part for an average's ``{avg, sum, count}``."""
+    if isinstance(value, dict):
+        return {f"{metric}.{part}": v for part, v in value.items()}
+    return {metric: value}
+
+
+def _split_averages(row: dict[str, Any], averages: set[str]) -> dict[str, Any]:
+    """Each average-typed cell split into its parts as ``_cells`` does, unless a part would replace another column."""
+    out: dict[str, Any] = {}
+    for name, value in row.items():
+        parts = _cells(name, value) if name in averages and isinstance(value, dict) else {name: value}
+        out |= parts if not (set(parts) - {name}) & set(row) else {name: value}
+    return out
+
+
+def evaluated_rows(
+    call: Mapping[str, Any], answer: Mapping[str, Any], *, graph_aggregate: bool = False
+) -> list[dict[str, Any]] | None:
+    """The answer as rows: the route's own columns and rows when it sends them, else its groups, value or members.
+
+    For a graph Tier 1 aggregate, a column the route types ``average`` splits into ``.avg``, ``.sum``, ``.count``.
+    """
+    columns, rows = answer.get("columns"), answer.get("rows")
+    if isinstance(columns, list) and isinstance(rows, list):
+        names = [str(c.get("name")) for c in columns if isinstance(c, dict)]
+        table = [dict(zip(names, row, strict=False)) for row in rows if isinstance(row, list)]
+        if not graph_aggregate:
+            return table
+        averages = {str(c.get("name")) for c in columns if isinstance(c, dict) and c.get("datatype") == "average"}
+        return [_split_averages(row, averages) for row in table]
+    metric = _metric_name(call)
+    if isinstance(answer.get("groups"), list):
+        field = _group_field(call)
+        groups = [g for g in answer["groups"] if isinstance(g, dict)]
+        return [{field: g.get("key"), **_cells(metric, g.get("value"))} for g in groups]
+    if "value" in answer:
+        return [_cells(metric, answer["value"])]
+    if isinstance(answer.get("members"), list):
+        return [{"member": m} for m in answer["members"]]
+    return None
+
+
+def _evaluated_summary(
+    call: Mapping[str, Any], answer: Mapping[str, Any], rows: list[dict[str, Any]] | None, graph_aggregate: bool
+) -> str:
+    executions = answer.get("answerExecutions")
+    if answer.get("status") != "ok":
+        return f"{ENGINE_LABEL} refused this request: `{answer.get('code')}` ({executions} executions)."
+    metric = _metric_name(call)
+    if isinstance(answer.get("groups"), list):
+        overlap = " Groups overlap: their counts may not add up to the total." if answer.get("overlap") else ""
+        return f"{metric} by {_group_field(call)}: {len(answer['groups'])} groups.{overlap}"
+    value = answer.get("value")
+    if graph_aggregate and isinstance(value, dict) and value.get("avg") is not None:
+        return f"{metric}: {value['avg']}"  # a graph Tier 1 average
+    if "value" in answer and not isinstance(value, dict):
+        return f"{metric}: {value}"
+    return f"{len(rows or [])} rows."
 
 
 def _first_non_empty_string(*values: object) -> str | None:
@@ -221,7 +317,7 @@ class ResponseAssembler:
         """
         self._model_id = model_id
 
-    def _base_metadata(self, namespace: str, principal: str | None = None, model_id: str | None = None) -> dict:
+    def base_metadata(self, namespace: str, principal: str | None = None, model_id: str | None = None) -> dict:
         """Common metadata fields shared across all tiers."""
         meta: dict = {
             "namespace": namespace,
@@ -271,7 +367,7 @@ class ResponseAssembler:
         Returns:
             A QueryResult tagged as Tier 2.
         """
-        metadata = self._base_metadata(namespace, principal, model_id=model_id)
+        metadata = self.base_metadata(namespace, principal, model_id=model_id)
         metadata["columns"] = columns
         metadata["retrieved_tables"] = retrieved_tables
         metadata["expanded_tables"] = expanded_tables
@@ -287,10 +383,60 @@ class ResponseAssembler:
             metadata=metadata,
         ).with_raw_artifacts(query_used=sql_used)
 
+    def assemble_tier2_not_answerable(
+        self,
+        *,
+        reason: str,
+        trace: TraceCollector,
+        namespace: str,
+        kind: str | None = None,
+        principal: str | None = None,
+        strategy: str | None = None,
+        model_id: str | None = None,
+        ontology_version: str | None = None,
+    ) -> QueryResult:
+        """Build a Tier-2 QueryResult for a refusal: the structured data cannot answer.
+
+        A structured strategy reported, through a ``NOT_ANSWERABLE_<kind>`` sentinel row,
+        that no table can answer the question (a period the tables do not cover, or a
+        measure no column holds). That is a refusal, not data, so it is returned as a
+        plain synthesized answer carrying only ``reason`` (the writer's explanation, with
+        the sentinel prefix already stripped), with no result rows and zero confidence —
+        never as a one-row table showing the raw sentinel at the writer's own confidence.
+
+        Args:
+            reason: The plain-text explanation, sentinel prefix removed.
+            kind: The refusal kind (``range`` or ``field``), which picks the sentence
+                the reason is put in.
+            trace: Processing-trace collector for this request.
+            namespace: Namespace the query ran against.
+            principal: Optional authenticated caller identity.
+            strategy: Optional Tier-2 strategy label recorded in metadata.
+            model_id: Optional per-call model id override.
+            ontology_version: Ontology version, when the caller can name one.
+
+        Returns:
+            A QueryResult tagged as Tier 2 with a prose refusal and zero confidence.
+        """
+        metadata = self.base_metadata(namespace, principal, model_id=model_id)
+        if strategy:
+            metadata["strategy"] = strategy
+        # Marks the answer as a final Tier 2 refusal, so no later attempt replaces it.
+        metadata["tier2Refusal"] = True
+        return QueryResult(
+            tier=2,
+            confidence=ConfidenceScore(score=0.0, rationale="Structured data cannot answer this question"),
+            synthesized_answer=refusal_sentence(reason, kind),
+            trace=trace.steps,
+            ontology_version=ontology_version,
+            metadata=metadata,
+        )
+
     def assemble_tier1(
         self,
         *,
         rows: list[dict],
+        partial: bool = False,
         columns: list[str],
         metric_name: str,
         sql_used: str,
@@ -299,6 +445,8 @@ class ResponseAssembler:
         principal: str | None = None,
         match_confidence: float = 1.0,
         match_source: str = "name",
+        matched_by: str | None = None,
+        stage: str | None = None,
         model_id: str | None = None,
         ontology_version: str | None = None,
         include_sql: bool = False,
@@ -307,6 +455,7 @@ class ResponseAssembler:
 
         Args:
             rows: Result rows from the metric's SQL.
+            partial: Whether additional matching members exist beyond the requested page.
             columns: Column names of the result set.
             metric_name: Name of the resolved metric.
             sql_used: The SQL statement that was executed.
@@ -314,7 +463,11 @@ class ResponseAssembler:
             namespace: Namespace the metric ran against.
             principal: Optional authenticated caller identity.
             match_confidence: Matcher similarity ratio (used for fuzzy matches).
-            match_source: How the metric was matched (``name`` or ``fuzzy``).
+            match_source: How the metric was matched (``name``, ``fuzzy`` or ``fragment``).
+            matched_by: The fragment matcher mode that matched it (``spacy``, ``llm``), kept in the
+                metadata as ``matchedBy``.
+            stage: A model-read match's stage as a reader sees it ("LLM matcher"); it opens the
+                rationale.
             model_id: Optional per-call model id override.
             ontology_version: Version of the ontology the query ran against,
                 when the caller can name one.
@@ -332,15 +485,25 @@ class ResponseAssembler:
         if match_source == "fuzzy":
             rationale = f"Fuzzy metric near-match: {metric_name} (similarity {match_confidence:.2f})"
             score = min(1.0, max(0.0, match_confidence))
+        elif match_source == "fragment" and matched_by is not None and matched_by not in DETERMINISTIC_MATCHERS:
+            # A model-read fragment match passed the deterministic grounding and validation, but a model
+            # read the question: it is never labelled deterministic.
+            # The score stays the matcher line's (it scores a fragment answer 1.0); the label is the honesty.
+            label = stage or matched_by
+            rationale = f"{label}, grounded and validated: {metric_name}"
+            score = min(1.0, max(0.0, match_confidence))
         else:
             rationale = f"Deterministic metric: {metric_name}"
             score = 1.0
-        metadata = self._base_metadata(namespace, principal, model_id=model_id)
+        metadata = self.base_metadata(namespace, principal, model_id=model_id)
         metadata["columns"] = columns
+        if matched_by:
+            metadata["matchedBy"] = matched_by
         return QueryResult(
             tier=1,
             confidence=ConfidenceScore(score=score, rationale=rationale),
             result_rows=rows,
+            partial=partial,
             query_used=sql_used if include_sql else None,
             trace=trace.steps,
             ontology_version=ontology_version,
@@ -348,8 +511,13 @@ class ResponseAssembler:
         ).with_raw_artifacts(query_used=sql_used)
 
     @staticmethod
-    def _calibrate_tier2(base_confidence: float, row_count: int | None, truncated: bool) -> ConfidenceScore:
-        """Multi-factor Tier-2 confidence from in-hand signals.
+    def _calibrate_tier2(
+        base_confidence: float,
+        row_count: int | None,
+        truncated: bool,
+        withheld_count: int = 0,
+    ) -> ConfidenceScore:
+        """multi-factor Tier-2 confidence from in-hand signals.
 
         Starts from the LLM self-rating (base_confidence) and applies, using
         ONLY signals the orchestrator already holds at assembly time:
@@ -361,13 +529,23 @@ class ResponseAssembler:
         ``0`` is the caller's assertion of a CONFIRMED empty result (penalty).
         The production caller passes the executor QueryResult's required
         ``row_count``, where 0 is always a real executed-and-empty result.
+
+        withheld_count: rows removed AFTER execution by strict-mode SHACL
+        blocking. When it is >0 a zero ``row_count`` is a POLICY SUPPRESSION,
+        not an executed-empty result, so the empty-result penalty must NOT
+        apply (the query DID find rows; policy withheld them) — otherwise a
+        suppression is mislabeled as "the query found nothing".
         """
         factors: list[str] = ["NL-to-SPARQL translation"]
         score = base_confidence
 
         # Empty-result penalty: zero rows is weak evidence the translation
-        # actually answered the question, so lower confidence.
-        if row_count == 0:
+        # actually answered the question, so lower confidence. But rows removed
+        # by strict-mode blocking (withheld_count>0) are NOT an executed-empty
+        # result — the query found rows; rules suppressed them.
+        if row_count == 0 and withheld_count > 0:
+            factors.append(f"{withheld_count} row(s) withheld by rules")
+        elif row_count == 0:
             score *= _TIER2_EMPTY_RESULT_PENALTY
             factors.append("empty result (0 rows) penalty")
 
@@ -398,6 +576,7 @@ class ResponseAssembler:
         model_id: str | None = None,
         include_sql: bool = False,
         include_sparql: bool = False,
+        withheld_count: int = 0,
     ) -> QueryResult:
         """Build a Tier-2 QueryResult from a VKG (NL-to-SPARQL) resolution.
 
@@ -425,11 +604,14 @@ class ResponseAssembler:
             include_sparql: When False (default), the generated SPARQL is withheld
                 from ``sparql_generated`` — it exposes ontology class/property
                 names. Gated on caller opt-in AND ``viewOntology``.
+            withheld_count: Rows removed after execution by strict-mode SHACL
+                blocking; when >0 a zero ``row_count`` is a policy suppression,
+                not an executed-empty result (no empty-result penalty).
 
         Returns:
             A QueryResult tagged as Tier 2 with calibrated confidence.
         """
-        metadata = self._base_metadata(namespace, principal, model_id=model_id)
+        metadata = self.base_metadata(namespace, principal, model_id=model_id)
         if columns:
             metadata["columns"] = columns
         if strategy:
@@ -443,7 +625,7 @@ class ResponseAssembler:
 
         return QueryResult(
             tier=2,
-            confidence=self._calibrate_tier2(confidence, row_count, truncated),
+            confidence=self._calibrate_tier2(confidence, row_count, truncated, withheld_count),
             result_rows=rows,
             query_used=sql_used if include_sql else None,
             sparql_generated=sparql if include_sparql else None,
@@ -515,7 +697,7 @@ class ResponseAssembler:
         # only lower the score).
         if guardrail_blocked:
             confidence = 0.0
-        metadata = self._base_metadata(namespace, principal, model_id=model_id)
+        metadata = self.base_metadata(namespace, principal, model_id=model_id)
 
         # ``None`` is the opt-out (see Args). Graph statement text is retrieved
         # text too, so it goes with the opt-out rather than moving to ``graphContext``.
@@ -567,3 +749,84 @@ class ResponseAssembler:
             ontology_version=ontology_version,
             metadata=metadata,
         ).with_raw_artifacts(query_used=query_used, sparql=sparql_generated)
+
+    def assemble_evaluated(
+        self,
+        *,
+        namespace: str,
+        call: Mapping[str, Any],
+        answer: Mapping[str, Any],
+        trace: TraceCollector,
+        include_sql: bool = False,
+        include_sparql: bool = False,
+        route: str | None = None,
+        graph_aggregate: bool = False,
+        principal: str | None = None,
+    ) -> QueryResult:
+        """Build a Tier-1 QueryResult from an EvaluateMetrics reply (a structured request).
+
+        Values, refusal codes and the qualifiers (overlap, grain, resolvedRange, remoteCancellation) are the
+        engine's, passed through unchanged. The compiled query is withheld by its language: SQL unless
+        ``include_sql`` (viewSource), SPARQL unless ``include_sparql`` (viewOntology).
+
+        Args:
+            namespace: Namespace the call ran against.
+            call: The EvaluateMetrics call as sent.
+            answer: The route's reply body.
+            trace: Processing-trace collector for this request.
+            include_sql: Opt-in AND viewSource: whether a compiled SQL query is shown.
+            include_sparql: Opt-in AND viewOntology: whether a compiled SPARQL query is shown.
+            route: The route that answered, recorded in metadata.
+            graph_aggregate: Graph Tier 1 asked for an aggregate: its average answers with its avg.
+            principal: Who the call ran as (the caller's own token), recorded in metadata.
+
+        Returns:
+            A QueryResult tagged as Tier 1.
+        """
+        ok = answer.get("status") == "ok"
+        rows = evaluated_rows(call, answer, graph_aggregate=graph_aggregate) if ok else None
+        query = answer.get("query") if ok and isinstance(answer.get("query"), str) else None
+        language = query_language(query) if query else None
+        metadata = self.base_metadata(namespace, principal, model_id="none")
+        metadata |= {
+            "engine": ENGINE_LABEL,
+            "engineStatus": answer.get("status"),
+            "answerExecutions": answer.get("answerExecutions"),
+            "structuredRequest": "sample prompt",
+        }
+        metadata |= {k: answer[k] for k in _ENGINE_QUALIFIERS if k in answer}
+        if route:
+            metadata["route"] = route
+        if language:
+            metadata["queryLanguage"] = language
+        if not ok:
+            metadata["refusal"] = answer.get("code")
+        rationale = f"Deterministic: {ENGINE_LABEL}" if ok else f"Refused by {ENGINE_LABEL}: {answer.get('code')}"
+        return QueryResult(
+            tier=1,
+            confidence=ConfidenceScore(score=1.0 if ok else 0.0, rationale=rationale),
+            result_rows=rows,
+            synthesized_answer=_evaluated_summary(call, answer, rows, graph_aggregate),
+            query_used=query if include_sql and language in ("SQL", "unknown") else None,
+            sparql_generated=query if include_sparql and language == "SPARQL" else None,
+            trace=trace.steps,
+            metadata=metadata,
+        ).with_raw_artifacts(
+            query_used=query if language in ("SQL", "unknown") else None,
+            sparql=query if language == "SPARQL" else None,
+        )
+
+
+def refusal_sentence(reason: str, kind: str | None) -> str:
+    """The answer a Tier 2 refusal shows.
+
+    A RANGE reason is already a sentence ("March 2031 is outside the data; …") and is
+    shown as it is. A FIELD reason is a fragment ("no travel reimbursement policy field
+    for expense") that reads as internal output on its own, so it follows a sentence
+    saying the data has no such information.
+    """
+    reason = " ".join(reason.split())
+    if kind == "range" and reason:
+        return reason
+    lead = "The data in this namespace has no information that answers this question."
+    return f"{lead} ({reason.rstrip('.')})" if reason else lead

@@ -2,13 +2,24 @@
 # After editing it, run scripts/relock-python-requirements.sh.
 httpx>=0.28.1
 structlog>=24.4.0
-pydantic>=2.13.5
+pydantic>=2.14.2
 pydantic-settings>=2.15.0
 opensearch-py>=2.8.0
 requests-aws4auth>=1.3.2
 requests>=2.34.2
-sqlglot>=25.34.1
+sqlglot==30.26.0
 pyyaml>=6.0.3
+# Imported by coa_serve on the EvaluateMetrics path (versions as packages/context-manager)
+regex==2026.5.9
+cedarpy==4.8.3
+sqlalchemy[asyncio]==2.0.50
+# greenlet: 3.2.5 is the newest with cp312 manylinux2014 wheels, the platform the bundle lock targets
+# (scripts/relock-python-requirements.sh); context-manager uses 3.5.1 (manylinux_2_28 wheels only).
+greenlet==3.2.5
+# The graph route: neptune's coa_metric_graph (executor_contract.bundle); the versions uv.lock resolves
+rdflib==7.6.0
+pyparsing==3.3.2
+jsonschema==4.26.0
 # 2026.10.19 is the first certifi bundle without the roots behind the compromised
 # emSign intermediates. botocore also uses certifi's bundle over its own when installed.
 certifi>=2026.10.19

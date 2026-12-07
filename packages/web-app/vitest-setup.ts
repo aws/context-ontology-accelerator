@@ -21,6 +21,20 @@ vi.mock("@api-hooks/use-namespace", () => ({
   }),
 }));
 
+// Page tests run as a role that can change the ontology. Read-only page tests
+// mock this to false; use-can-manage-ontology.test.ts unmocks it.
+vi.mock("@api-hooks/use-can-manage-ontology", () => ({
+  useCanManageOntology: () => true,
+}));
+
+// Page tests act as a caller who may author; access tests supply their own mock.
+vi.mock("@api-hooks/use-authoring-access", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("./src/api-hooks/use-authoring-access")
+  >()),
+  useMayAuthor: () => true,
+}));
+
 // Unmount any component rendered by a test after it finishes. Without this,
 // happy-dom accumulates every test's DOM in one document, so a test that
 // asserts the ABSENCE of text (e.g. `queryByText(...).toBeNull()`) can match a

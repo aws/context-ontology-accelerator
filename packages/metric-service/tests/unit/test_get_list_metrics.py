@@ -1,7 +1,11 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for Get and List Metric handlers."""
+"""Unit tests for Get and List Metric handlers.
+
+These mock main's metric store, so they read through ``view=metrics``, the v0.3.11 path that reads it alone. The
+default view, which reads every kind, runs on the local SPARQL engine in ``test_metric_view_model``.
+"""
 
 from __future__ import annotations
 
@@ -20,6 +24,7 @@ def _make_get_event(namespace: str = "test-ns", name: str = "revenue") -> dict:
     return {
         "httpMethod": "GET",
         "pathParameters": {"namespaceId": namespace, "name": name},
+        "queryStringParameters": {"view": "metrics"},
         "requestContext": {"authorizer": {"claims": {"email": "user@example.com"}}},
     }
 
@@ -31,7 +36,7 @@ def _make_list_event(
     return {
         "httpMethod": "GET",
         "pathParameters": {"namespaceId": namespace},
-        "queryStringParameters": query_params,
+        "queryStringParameters": {"view": "metrics", **(query_params or {})},
         "requestContext": {"authorizer": {"claims": {"email": "user@example.com"}}},
     }
 

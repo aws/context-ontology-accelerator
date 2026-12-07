@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 import structlog
 
+from ....run_scope import SOURCE_INVENTORY_UNAVAILABLE, SOURCE_INVENTORY_UNAVAILABLE_DETAIL
 from ...vector_retriever import DEFAULT_TOP_K, ChunkResult, VectorRetriever
 from .base import ToolResult
 
@@ -163,6 +164,11 @@ class VectorSearchTool:
                 degraded_reason="error",
             )
 
+        if getattr(search_results, "source_inventory_unavailable", False):
+            return ToolResult(
+                detail=f"{self.name}: {SOURCE_INVENTORY_UNAVAILABLE_DETAIL}",
+                degraded_reason=SOURCE_INVENTORY_UNAVAILABLE,
+            )
         dropped_anonymous_chunks = int(getattr(search_results, "dropped_anonymous_chunks", 0) or 0)
         chunks = tuple(search_results)
         items = tuple(_chunk_item(c) for c in chunks)

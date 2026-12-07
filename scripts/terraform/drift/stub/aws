@@ -1,0 +1,9 @@
+#!/bin/sh
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+# The drift check's mock applies run local-exec provisioners; this stands in for the AWS CLI and never reaches AWS.
+# A successful Lambda invoke queried for FunctionError prints None, which cdk-tf's custom-resource call checks.
+for arg in "$@"; do
+  [ "$arg" = "--query=FunctionError" ] && echo None
+done
+exit 0

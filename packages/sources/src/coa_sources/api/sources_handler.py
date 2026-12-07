@@ -12,6 +12,7 @@ Routes:
   GET    /namespaces/{namespaceId}/sources/{sourceId}                  — get detail
   DELETE /namespaces/{namespaceId}/sources/{sourceId}                  — delete
   POST   /namespaces/{namespaceId}/sources/{sourceId}/rescan           — rescan
+  POST   /namespaces/{namespaceId}/sources/{sourceId}/stop             — stop a document ingestion
   POST   /namespaces/{namespaceId}/sources/upload-urls                 — pre-signed S3 URLs
   GET    /namespaces/{namespaceId}/sources/{sourceId}/tables           — list tables (DataZone)
   GET    /namespaces/{namespaceId}/sources/{sourceId}/tables/{tableId} — get table (DataZone)
@@ -24,22 +25,29 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import json
 import os
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import unquote
 
 import boto3
 import structlog
-from boto3.dynamodb.conditions import Attr
 from botocore.exceptions import BotoCoreError, ClientError
 from coa_common import resolve_region
 from coa_common.constants import (
+    CANCELLATION_STATE_NONE,
+    CANCELLATION_STATE_REQUESTED,
     PIPELINE_RUN_FIELDS,
+    RUN_FENCE_CONDITION,
+    RUN_FENCE_NAMES,
     SOURCE_ACTIVE_STATUSES,
+    run_fence_values,
+    stop_cleanup_execution_name,
     to_graphrag_tenant_id,
     validate_namespace_id,
     validate_source_id,
@@ -49,15 +57,15 @@ from coa_common.dao.base import QueryParams
 from coa_common.idempotency import idempotent_create
 from coa_common.language_tags import LanguageTagError
 from coa_common.logging import setup_logging
+from coa_common.metrics import emit_metric
 from coa_common.neptune_endpoints import (
     GRAPH_CLUSTER_CLAIM_ATTR,
     GRAPH_CLUSTER_CLAIM_SK,
     graph_cluster_claim_release,
     is_graph_cluster_claim_pk,
 )
-from coa_common.response import api_response, iso_to_epoch
+from coa_common.response import api_response, iso_to_epoch, modeled_error_headers
 from coa_common.s3 import regional_s3_client
-from coa_common.sparql_config import GRAPH_SOURCES_DISABLED_MESSAGE, graph_sources_enabled
 from coa_control_plane_server.models.create_source_input import CreateSourceInput
 from coa_control_plane_server.models.extraction_config import ExtractionConfig
 from coa_control_plane_server.models.get_source_output import GetSourceOutput
@@ -118,6 +126,9 @@ _INGESTION_QUEUE_URL: str = os.environ.get("INGESTION_QUEUE_URL", "")
 _REVIEW_QUEUE_URL: str = os.environ.get("REVIEW_QUEUE_URL", "")
 _BUCKET_NAME: str = os.environ.get("BUCKET_NAME", "")
 _DELETION_STATE_MACHINE_ARN: str = os.environ.get("DELETION_STATE_MACHINE_ARN", "")
+# Run cleanup workflow a document stop starts.
+_RUN_CLEANUP_STATE_MACHINE_ARN: str = os.environ.get("RUN_CLEANUP_STATE_MACHINE_ARN", "")
+_METRIC_NAMESPACE = "COA/Sources"
 
 # Queue feeding the database-source deletion worker. Empty means "not wired" and
 # the delete finishes inline instead — see the fallback in ``_handle_delete``.
@@ -274,6 +285,10 @@ def _cleanup_deadline(context: Any, margin_s: float = 2.0) -> float:
     return env_deadline
 
 
+def _is_condition_failure(exc: ClientError) -> bool:
+    return exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
+
+
 def _now_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -342,7 +357,9 @@ def _item_to_summary(item: dict[str, Any]) -> dict[str, Any]:
         data["updatedAt"] = iso_to_epoch(item["updatedAt"])
     if "tablesDiscovered" in item and item["tablesDiscovered"] is not None:
         data["tablesDiscovered"] = int(item["tablesDiscovered"])
-    return SourceSummary.from_dict(data).to_dict()
+    summary = SourceSummary.from_dict(data)
+    assert summary is not None
+    return summary.to_dict()
 
 
 def _build_database_detail(item: dict[str, Any]) -> dict[str, Any] | None:
@@ -416,12 +433,19 @@ def _build_document_detail(item: dict[str, Any], metrics: dict[str, Any] | None 
         "sourceBucketArn",
         "roleArn",
         "extractionConfig",
+        "currentRunId",
         "filesTotal",
         "filesSkipped",
         "filesErrored",
     ):
         if field in item and item[field] is not None:
             doc[field] = item[field]
+
+    # DynamoDB returns Numbers as Decimal; the run identity a client echoes back
+    # to address one run must serialize as the Smithy Long, not "3.0".
+    generation = item.get("ingestionGeneration")
+    if generation is not None:
+        doc["ingestionGeneration"] = int(generation)
 
     # extractionConfig is stored in DDB, which marshals Integer fields as Number;
     # boto3 reads them back as Decimal -> they serialize to "0.0" in JSON, breaking
@@ -572,10 +596,13 @@ def _item_to_detail(item: dict[str, Any], metrics: dict[str, Any] | None = None)
         if doc_detail:
             data["documentDetails"] = doc_detail
 
-    return GetSourceOutput.from_dict(data).to_dict()
+    detail = GetSourceOutput.from_dict(data)
+    assert detail is not None
+    return detail.to_dict()
 
 
 from .database_routes import (  # noqa: E402
+    _DYING_STATUSES,
     _create_database_source,
     _delete_rescan_schedule,
     _disable_event_rule,
@@ -594,6 +621,7 @@ from .database_routes import (  # noqa: E402
     _handle_update_metadata,
     _handle_update_table_keys,
     _handle_update_table_metadata,
+    _remember_secret_binding,
 )
 from .document_routes import _create_document_source, _handle_upload_urls  # noqa: E402
 
@@ -928,6 +956,17 @@ _TO_DELETING_GUARD: dict[str, Any] = {
     "condition_values": {":deleting": SourceStatus.DELETING},
 }
 
+# A document source's flip to DELETING also refuses every active status in the
+# same write, not only in the read before it: a stop can move STOP_FAILED back
+# to STOPPING between the two, and two graph deletions of one source must not run
+# at once. DELETING is among them, as the shared guard requires.
+_DOC_ACTIVE_VALUES: dict[str, str] = {f":active_{i}": status for i, status in enumerate(sorted(SOURCE_ACTIVE_STATUSES))}
+_DOC_TO_DELETING_GUARD: dict[str, Any] = {
+    "condition": f"attribute_exists(PK) AND NOT (#st IN ({', '.join(_DOC_ACTIVE_VALUES)}))",
+    "condition_names": {"#st": "status"},
+    "condition_values": _DOC_ACTIVE_VALUES,
+}
+
 
 def _verify_catalog_belongs_to_source(source_id: str, catalog_name: str) -> dict[str, Any] | None:
     """Refuse a catalog delete when the catalog names a different source.
@@ -1149,6 +1188,11 @@ def _handle_delete(namespace_id: str, source_id: str, context: Any = None) -> di
     if not item:
         return api_response(404, {"error": f"Source '{source_id}' not found"})
 
+    # The secret stays bound to this source's server after the source is gone.
+    error = _remember_secret_binding(item, namespace_id)
+    if error:
+        return error
+
     source_type = item.get("sourceType", "")
     current_status = item.get("status", "")
 
@@ -1167,14 +1211,47 @@ def _handle_delete(namespace_id: str, source_id: str, context: Any = None) -> di
                 },
             )
         now = _now_iso()
+        # Each deletion attempt owns a fresh deletionRunId. The workflow's
+        # DELETE_FAILED write and its record delete both
+        # require it, so a late failure of an earlier attempt cannot mark a retried
+        # deletion failed or delete a row that a newer attempt owns. Removing
+        # currentRunId closes every ingestion write fence on the way out.
+        deletion_run_id = str(uuid.uuid4())
+        source_key = {"PK": f"NS#{namespace_id}", "SK": f"SRC#{source_id}"}
         try:
             _get_dao().update(
-                {"PK": f"NS#{namespace_id}", "SK": f"SRC#{source_id}"},
-                {"status": SourceStatus.DELETING, "updatedAt": now},
-                **_TO_DELETING_GUARD,
+                source_key,
+                {"status": SourceStatus.DELETING, "updatedAt": now, "deletionRunId": deletion_run_id},
+                remove_fields=["currentRunId"],
+                **_DOC_TO_DELETING_GUARD,
             )
         except ClientError as exc:
             if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                latest = _get_dao().get(source_key, consistent_read=True)
+                latest_status = (latest or {}).get("status", "")
+                if latest and latest_status != SourceStatus.DELETING and latest_status in SOURCE_ACTIVE_STATUSES:
+                    return api_response(
+                        409,
+                        {
+                            "error": (
+                                f"Source '{source_id}' has active ingestion (status: '{latest_status}'). "
+                                "Wait before deleting."
+                            ),
+                            "sourceId": source_id,
+                            "status": latest_status,
+                        },
+                    )
+                if latest and latest_status != SourceStatus.DELETING:
+                    # The status changed between the read and the write (for
+                    # example a stop's removal finished); nothing was deleted.
+                    return api_response(
+                        409,
+                        {
+                            "error": f"Source '{source_id}' changed while the delete was accepted; retry.",
+                            "sourceId": source_id,
+                            "status": latest_status,
+                        },
+                    )
                 return api_response(202, {"sourceId": source_id, "status": SourceStatus.DELETING})
             logger.exception("ddb_update_failed", source_id=source_id)
             return api_response(500, {"error": "Internal server error"})
@@ -1184,6 +1261,7 @@ def _handle_delete(namespace_id: str, source_id: str, context: Any = None) -> di
                 {
                     "namespace_id": namespace_id,
                     "doc_source_id": source_id,
+                    "deletion_run_id": deletion_run_id,
                     "tenant_id": item.get("tenantId", to_graphrag_tenant_id(namespace_id)),
                     "bucket_name": _BUCKET_NAME,
                     "source_type": item.get("docSourceType", "upload"),
@@ -1197,17 +1275,35 @@ def _handle_delete(namespace_id: str, source_id: str, context: Any = None) -> di
                     input=sfn_input,
                 )
             except ClientError:
-                logger.exception("sfn_start_failed", source_id=source_id)
+                logger.exception("sfn_start_failed", source_id=source_id, deletion_run_id=deletion_run_id)
                 try:
                     _get_dao().update(
-                        {"PK": f"NS#{namespace_id}", "SK": f"SRC#{source_id}"},
+                        source_key,
                         {
                             "status": SourceStatus.DELETE_FAILED,
                             "errorMessage": "Failed to start deletion pipeline",
                         },
+                        # Same fence as the workflow's DELETE_FAILED write. The
+                        # deletionRunId stays, as it does there; the next DELETE
+                        # replaces it with its own.
+                        condition="#status = :deleting AND #delete_run = :delete_run",
+                        condition_values={":deleting": SourceStatus.DELETING, ":delete_run": deletion_run_id},
+                        condition_names={"#status": "status", "#delete_run": "deletionRunId"},
                     )
-                except ClientError:
-                    logger.exception("ddb_update_delete_failed_status_failed", source_id=source_id)
+                except ClientError as exc:
+                    if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                        # The source is no longer DELETING under this attempt:
+                        # another deletion run owns it, or its record is gone.
+                        # Nothing to record; the caller's delete still failed.
+                        logger.warning(
+                            "delete_failed_write_superseded", source_id=source_id, deletion_run_id=deletion_run_id
+                        )
+                    else:
+                        logger.exception(
+                            "ddb_update_delete_failed_status_failed",
+                            source_id=source_id,
+                            deletion_run_id=deletion_run_id,
+                        )
                 return api_response(500, {"error": "Internal server error"})
 
         # Decrement the namespace sourceCount as soon as the source
@@ -1223,13 +1319,7 @@ def _handle_delete(namespace_id: str, source_id: str, context: Any = None) -> di
 
     else:  # DATABASE
         sub_type = item.get("sourceSubType", "")
-        # With graph sources off no verify will ever move a REGISTERED graph source on, so it is not active.
-        stranded_graph_source = (
-            sub_type in GRAPH_BACKED_SUB_TYPES
-            and current_status == SourceStatus.REGISTERED
-            and not graph_sources_enabled()
-        )
-        if current_status in SOURCE_ACTIVE_STATUSES and not stranded_graph_source:
+        if current_status in SOURCE_ACTIVE_STATUSES:
             return api_response(
                 409,
                 {
@@ -1376,8 +1466,8 @@ def _handle_delete(namespace_id: str, source_id: str, context: Any = None) -> di
         if sub_type == SourceSubType.GLUE_DATABASE.value:
             _revoke_native_lf_grant(item=item, namespace_id=namespace_id, source_id=source_id)
 
-        # Before the handoff, not in the worker: the source sits DELETING for as
-        # long as teardown takes, and a trigger firing then rescans a dying source.
+        # Before the handoff: the source sits DELETING for as long as teardown
+        # takes, and a trigger firing then rescans a dying source.
         _delete_rescan_schedule(source_id)
         _disable_event_rule(source_id)
 
@@ -1423,9 +1513,13 @@ def _handle_delete(namespace_id: str, source_id: str, context: Any = None) -> di
                             "status": SourceStatus.DELETE_FAILED,
                             "errorMessage": "Failed to start deletion cleanup",
                         },
+                        condition="attribute_exists(PK)",
                     )
-                except ClientError:
-                    logger.exception("ddb_update_delete_failed_status_failed", source_id=source_id)
+                except ClientError as exc:
+                    if _is_condition_failure(exc):
+                        logger.warning("delete_failed_write_source_gone", source_id=source_id)
+                    else:
+                        logger.exception("ddb_update_delete_failed_status_failed", source_id=source_id)
                 return api_response(500, {"error": "Internal server error"})
 
             if current_status not in _ALREADY_DECREMENTED_STATUSES:
@@ -1456,6 +1550,22 @@ def finish_database_source_deletion(
     a DataZone cleanup that reports itself INCOMPLETE keeps the row and returns
     ``False`` so the caller retries. A DDB row-delete failure also fails the call.
     """
+    # First, so every attempt removes the triggers, including one that ends
+    # DELETE_FAILED. A PUT that read the source live before it went DELETING can
+    # have re-armed one after the handler's teardown. A failed teardown does not
+    # keep the row: the next tick or event finds the source gone or dying
+    # (DELETING, DELETE_FAILED) and reaps the trigger.
+    schedule_removed = _delete_rescan_schedule(source_id)
+    rule_removed = _disable_event_rule(source_id)
+    if not (schedule_removed and rule_removed):
+        logger.error(
+            "source_delete_trigger_teardown_incomplete",
+            source_id=source_id,
+            namespace_id=namespace_id,
+            schedule_removed=schedule_removed,
+            rule_removed=rule_removed,
+        )
+
     assets_complete = True
     try:
         removed, assets_complete = _delete_source_datazone_assets(namespace_id, source_id, context)
@@ -1576,6 +1686,522 @@ def _other_source_holds_claim(dao: DynamoDBDAO, namespace_id: str, source_id: st
             return False
 
 
+# ---------------------------------------------------------------------------
+# STOP (document ingestion)
+# ---------------------------------------------------------------------------
+
+# A document run can be stopped while it is queued or running. STOPPING and
+# DELETING are active too, but neither has an ingestion left to stop.
+_STOPPABLE_INGESTION_STATUSES: tuple[str, ...] = (
+    SourceStatus.REGISTERED,
+    SourceStatus.SCANNING,
+    SourceStatus.SCANNING_ENTITY_EXTRACTION,
+    SourceStatus.SCANNING_KG_BUILD,
+)
+# Statuses in which a stop of the same run restarts the cleanup.
+_STOP_CLEANUP_STATUSES: tuple[str, ...] = (SourceStatus.STOPPING, SourceStatus.STOP_FAILED)
+# Written by a stop; a rescan, which starts a new run, removes them.
+_STOP_FIELDS: tuple[str, ...] = (
+    "stopClientRequestToken",
+    "stopRequestDigest",
+    "stopResponse",
+    "stopRequestedAt",
+    "stopCleanupAttempt",
+)
+_STOP_TOKEN_NAMES: dict[str, str] = {**RUN_FENCE_NAMES, "#status": "status", "#stop_token": "stopClientRequestToken"}
+
+
+def _stop_request_digest(expected_run_id: str, expected_generation: int) -> str:
+    """SHA-256 of the canonical request, so a reused token with a different run is caught."""
+    canonical = json.dumps(
+        {"expectedGeneration": expected_generation, "expectedRunId": expected_run_id},
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _stop_response(source_id: str, run_id: str, generation: int) -> dict[str, Any]:
+    return {"sourceId": source_id, "status": SourceStatus.STOPPING, "runId": run_id, "generation": generation}
+
+
+def _stop_exact_execution(execution_arn: str, source_id: str, run_id: str, generation: int) -> bool:
+    """Stop the run's own workflow execution. An execution that already ended counts as stopped."""
+    try:
+        _get_sfn().stop_execution(
+            executionArn=execution_arn,
+            error="StoppedByUser",
+            cause=f"Ingestion run {run_id} generation {generation} stopped via API",
+        )
+    except ClientError as exc:
+        error = exc.response.get("Error", {})
+        code = error.get("Code")
+        message = str(error.get("Message", "")).lower()
+        if code == "ExecutionDoesNotExist" or (
+            code == "ValidationException" and ("not running" in message or "not in a running state" in message)
+        ):
+            return True
+        logger.exception("sfn_stop_failed", source_id=source_id, run_id=run_id, generation=generation)
+        return False
+    return True
+
+
+def _finalize_stop_status(
+    dao: DynamoDBDAO,
+    source_key: dict[str, str],
+    source_id: str,
+    run_id: str,
+    generation: int,
+    request_token: str,
+) -> dict[str, Any] | None:
+    """Move an accepted stop to ``STOPPING`` and retire its run.
+
+    Returns the source item as stored afterwards, or ``None`` when the source no
+    longer belongs to this stop. A retry after an earlier call already moved it
+    on finds it in ``STOPPING``, ``SCAN_STOPPED`` or ``STOP_FAILED`` and returns it.
+    """
+    stoppable_values = {f":stoppable_{i}": status for i, status in enumerate(_STOPPABLE_INGESTION_STATUSES)}
+    try:
+        dao.update(
+            source_key,
+            {"status": SourceStatus.STOPPING, "stopCleanupAttempt": 1},
+            add_to_sets={"retiredRunIds": {run_id}},
+            condition=(
+                "#run = :run AND #generation = :generation AND #cancel = :requested "
+                f"AND #stop_token = :stop_token AND #status IN ({', '.join(stoppable_values)})"
+            ),
+            condition_values={
+                ":run": run_id,
+                ":generation": generation,
+                ":requested": CANCELLATION_STATE_REQUESTED,
+                ":stop_token": request_token,
+                **stoppable_values,
+            },
+            condition_names=_STOP_TOKEN_NAMES,
+        )
+    except ClientError as exc:
+        if not _is_condition_failure(exc):
+            logger.exception("ddb_stop_finalize_failed", source_id=source_id, run_id=run_id, generation=generation)
+            return None
+    latest = dao.get(source_key, consistent_read=True)
+    if (
+        latest
+        and latest.get("status") in (SourceStatus.STOPPING, SourceStatus.SCAN_STOPPED, SourceStatus.STOP_FAILED)
+        and latest.get("currentRunId") == run_id
+        and int(latest.get("ingestionGeneration") or 0) == generation
+        and latest.get("stopClientRequestToken") == request_token
+    ):
+        return latest
+    logger.warning("stop_finalize_superseded", source_id=source_id, run_id=run_id, generation=generation)
+    emit_metric(_METRIC_NAMESPACE, "FencedWriteRejected", 1, "Count", Writer="StopApi")
+    return None
+
+
+def _cleanup_execution_arn(name: str) -> str:
+    """ARN of the run cleanup execution called ``name``."""
+    return f"{_RUN_CLEANUP_STATE_MACHINE_ARN.replace(':stateMachine:', ':execution:', 1)}:{name}"
+
+
+def _advance_stop_cleanup_attempt(
+    dao: DynamoDBDAO, source_key: dict[str, str], source_id: str, run_id: str, generation: int, attempt: int
+) -> dict[str, Any] | None:
+    """Move a ``STOPPING`` source whose cleanup attempt closed to the next attempt.
+
+    Fenced on the source still being ``STOPPING`` this run under ``attempt``, so
+    a concurrent caller advances it once. Returns the source as stored after.
+    """
+    try:
+        dao.update(
+            source_key,
+            {"stopCleanupAttempt": attempt + 1},
+            condition=(
+                "#run = :run AND #generation = :generation AND #cancel = :requested "
+                "AND #status = :stopping AND #attempt = :attempt"
+            ),
+            condition_values={
+                ":run": run_id,
+                ":generation": generation,
+                ":requested": CANCELLATION_STATE_REQUESTED,
+                ":stopping": SourceStatus.STOPPING,
+                ":attempt": attempt,
+            },
+            condition_names={**RUN_FENCE_NAMES, "#status": "status", "#attempt": "stopCleanupAttempt"},
+        )
+    except ClientError as exc:
+        if not _is_condition_failure(exc):
+            logger.exception("ddb_stop_advance_attempt_failed", source_id=source_id, run_id=run_id, attempt=attempt)
+            return None
+    return dao.get(source_key, consistent_read=True)
+
+
+def _start_stop_cleanup(namespace_id: str, source_id: str, item: dict[str, Any], dao: DynamoDBDAO) -> bool:
+    """Start (or re-attach to) the run cleanup execution of a STOPPING source.
+
+    The name is derived from run, generation and cleanup attempt and the input
+    only from stored values, so a second start while the attempt is running
+    returns that execution. ``ExecutionAlreadyExists`` means the attempt's
+    execution already closed. If it closed and the source is still STOPPING
+    under that attempt, its outcome never reached the source (a status event
+    is delivered best effort, and the reaper can fail), so the source moves to
+    the next attempt and that one is started: STOPPING always ends.
+    """
+    started = _try_start_stop_cleanup(namespace_id, source_id, item, dao)
+    if not started:
+        # The source stays STOPPING with no cleanup running until the run is
+        # stopped again; the alarm on this metric is what notices.
+        emit_metric(_METRIC_NAMESPACE, "RunCleanupStartFailed", 1, "Count")
+    return started
+
+
+def _try_start_stop_cleanup(namespace_id: str, source_id: str, item: dict[str, Any], dao: DynamoDBDAO) -> bool:
+    if not _RUN_CLEANUP_STATE_MACHINE_ARN:
+        logger.error("run_cleanup_state_machine_not_configured", source_id=source_id)
+        return False
+    for _ in range(2):
+        run_id = str(item["currentRunId"])
+        generation = int(item["ingestionGeneration"])
+        attempt = int(item.get("stopCleanupAttempt") or 1)
+        name = stop_cleanup_execution_name(run_id, generation, attempt)
+        sfn_input = {
+            "namespace_id": namespace_id,
+            "doc_source_id": source_id,
+            "tenant_id": item.get("tenantId") or to_graphrag_tenant_id(namespace_id),
+            "run_id": run_id,
+            "ingestion_generation": generation,
+            "cleanup_attempt": attempt,
+            "bucket_name": _BUCKET_NAME,
+            "stop_requested_at": item.get("stopRequestedAt", ""),
+        }
+        try:
+            _get_sfn().start_execution(
+                stateMachineArn=_RUN_CLEANUP_STATE_MACHINE_ARN,
+                name=name,
+                input=json.dumps(sfn_input, sort_keys=True),
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "ExecutionAlreadyExists":
+                logger.exception("run_cleanup_start_failed", source_id=source_id, run_id=run_id, attempt=attempt)
+                return False
+        else:
+            logger.info(
+                "run_cleanup_started", source_id=source_id, run_id=run_id, generation=generation, attempt=attempt
+            )
+            return True
+        try:
+            closed = _get_sfn().describe_execution(executionArn=_cleanup_execution_arn(name))["status"] != "RUNNING"
+        except ClientError:
+            logger.exception("run_cleanup_describe_failed", source_id=source_id, run_id=run_id, attempt=attempt)
+            return False
+        if not closed:
+            logger.info("run_cleanup_already_running", source_id=source_id, run_id=run_id, attempt=attempt)
+            return True
+        logger.warning("run_cleanup_attempt_closed_unrecorded", source_id=source_id, run_id=run_id, attempt=attempt)
+        source_key = {"PK": f"NS#{namespace_id}", "SK": f"SRC#{source_id}"}
+        latest = _advance_stop_cleanup_attempt(dao, source_key, source_id, run_id, generation, attempt)
+        if latest is None:
+            return False
+        if (
+            latest.get("status") != SourceStatus.STOPPING
+            or latest.get("currentRunId") != run_id
+            or int(latest.get("ingestionGeneration") or 0) != generation
+        ):
+            # The outcome landed meanwhile (SCAN_STOPPED or STOP_FAILED), or the
+            # source moved on; there is nothing left to start.
+            return True
+        item = latest
+    logger.error("run_cleanup_restart_exhausted", source_id=source_id)
+    return False
+
+
+def _restart_stop_cleanup(
+    dao: DynamoDBDAO, source_key: dict[str, str], item: dict[str, Any], namespace_id: str, source_id: str
+) -> dict[str, Any]:
+    """A stop on ``STOPPING`` or ``STOP_FAILED`` with the same run (re)starts the cleanup.
+
+    From ``STOP_FAILED`` the source returns to ``STOPPING`` under the next cleanup
+    attempt, which fences out any late write of the failed one. From ``STOPPING``
+    the current attempt is started again, which is a no-op while it runs and
+    recovers a cleanup whose start failed.
+    """
+    run_id = str(item["currentRunId"])
+    generation = int(item["ingestionGeneration"])
+    if item.get("status") == SourceStatus.STOP_FAILED:
+        attempt = int(item.get("stopCleanupAttempt") or 1)
+        try:
+            dao.update(
+                source_key,
+                {"status": SourceStatus.STOPPING, "stopCleanupAttempt": attempt + 1},
+                remove_fields=["errorMessage"],
+                condition=(
+                    "#run = :run AND #generation = :generation AND #cancel = :requested "
+                    "AND #status = :stop_failed AND #attempt = :attempt"
+                ),
+                condition_values={
+                    ":run": run_id,
+                    ":generation": generation,
+                    ":requested": CANCELLATION_STATE_REQUESTED,
+                    ":stop_failed": SourceStatus.STOP_FAILED,
+                    ":attempt": attempt,
+                },
+                condition_names={**RUN_FENCE_NAMES, "#status": "status", "#attempt": "stopCleanupAttempt"},
+            )
+        except ClientError as exc:
+            if not _is_condition_failure(exc):
+                logger.exception("ddb_stop_restart_failed", source_id=source_id, run_id=run_id)
+                return api_response(500, {"error": "Internal server error"})
+        item = dao.get(source_key, consistent_read=True) or {}
+        if (
+            item.get("status") not in _STOP_CLEANUP_STATUSES
+            or item.get("currentRunId") != run_id
+            or int(item.get("ingestionGeneration") or 0) != generation
+        ):
+            return api_response(
+                409,
+                {
+                    "code": "RUN_CHANGED",
+                    "error": "The source changed while the stop request was being accepted.",
+                    "sourceId": source_id,
+                },
+                modeled_error_headers(409),
+            )
+        if item.get("status") == SourceStatus.STOP_FAILED:
+            # A concurrent restart lost to another that already failed again.
+            return api_response(500, {"error": "Internal server error"})
+    if not _start_stop_cleanup(namespace_id, source_id, item, dao):
+        return api_response(500, {"error": "Internal server error"})
+    return api_response(202, _stop_response(source_id, run_id, generation))
+
+
+def _handle_stop_ingestion(event: dict[str, Any], namespace_id: str, source_id: str) -> dict[str, Any]:
+    """Stop the exact document ingestion run the caller observed.
+
+    In order: read the source strongly; replay a request token already used;
+    require the observed run, an active ingestion and a registered execution;
+    record ``cancellationState = REQUESTED`` durably, which fences every later
+    write of the run; stop the exact execution; move the source to ``STOPPING``
+    with its run retired; start the run cleanup workflow; answer ``202``. The
+    cleanup ends the source in ``SCAN_STOPPED`` or ``STOP_FAILED``.
+    """
+    from coa_control_plane_server.models.stop_source_ingestion_request_content import (
+        StopSourceIngestionRequestContent,
+    )
+
+    try:
+        raw: dict[str, Any] = json.loads(event.get("body") or "{}")
+    except (json.JSONDecodeError, TypeError):
+        return api_response(400, {"error": "Invalid JSON body"})
+    if not isinstance(raw, dict):
+        return api_response(400, {"error": "Request body must be a JSON object"})
+    try:
+        req = StopSourceIngestionRequestContent.model_validate(raw)
+    except ValidationError as exc:
+        return api_response(400, {"error": _validation_message(exc)})
+    generation_value = req.expected_generation
+    if isinstance(generation_value, float) and not generation_value.is_integer():
+        return api_response(400, {"error": "expectedGeneration must be a positive integer"})
+    generation = int(generation_value)
+    run_id = req.expected_run_id
+    request_token = req.client_request_token
+    request_digest = _stop_request_digest(run_id, generation)
+    source_key = {"PK": f"NS#{namespace_id}", "SK": f"SRC#{source_id}"}
+    dao = _get_dao()
+
+    try:
+        item = dao.get(source_key, consistent_read=True)
+    except ClientError:
+        logger.exception("ddb_get_failed", source_id=source_id)
+        return api_response(500, {"error": "Internal server error"})
+    if not item:
+        return api_response(404, {"error": f"Source '{source_id}' not found"})
+    if item.get("sourceType") != SourceType.DOCUMENTS:
+        return api_response(409, {"error": "Only document source ingestions can be stopped.", "sourceId": source_id})
+
+    prior_token = item.get("stopClientRequestToken")
+    if prior_token == request_token and item.get("stopRequestDigest") != request_digest:
+        return api_response(
+            409,
+            {
+                "code": "IDEMPOTENCY_TOKEN_REUSED",
+                "error": "clientRequestToken was already used for a different stop request.",
+                "sourceId": source_id,
+            },
+            modeled_error_headers(409),
+        )
+
+    current_status = item.get("status", "")
+    if current_status in (SourceStatus.DELETING, SourceStatus.DELETE_FAILED, SourceStatus.DELETED):
+        # Checked before the run: a delete removes currentRunId, so the run
+        # comparison would answer RUN_CHANGED for a source that is going away.
+        return api_response(
+            409,
+            {
+                "error": f"Source '{source_id}' is being deleted; deletion cannot be stopped.",
+                "sourceId": source_id,
+                "status": current_status,
+            },
+        )
+
+    current_run_id = item.get("currentRunId")
+    current_generation = int(item.get("ingestionGeneration") or 0)
+    if current_run_id != run_id or current_generation != generation:
+        return api_response(
+            409,
+            {
+                "code": "RUN_CHANGED",
+                "error": "The source is no longer running the ingestion the request names.",
+                "sourceId": source_id,
+                "currentRunId": current_run_id,
+                "currentGeneration": current_generation or None,
+            },
+            modeled_error_headers(409),
+        )
+
+    if current_status in _STOP_CLEANUP_STATUSES:
+        return _restart_stop_cleanup(dao, source_key, item, namespace_id, source_id)
+    if current_status == SourceStatus.SCAN_STOPPED and item.get("cancellationState") == CANCELLATION_STATE_REQUESTED:
+        # The run the request names is the one that was stopped, and its stop has
+        # finished. Answer as a replay, whatever the token: a retry of a restart
+        # sent with its own token must not turn into a 409. The response is
+        # rebuilt rather than echoed, because DynamoDB returns the stored
+        # generation as a Decimal and the contract types it as a Long.
+        return api_response(202, _stop_response(source_id, run_id, generation))
+    if current_status not in _STOPPABLE_INGESTION_STATUSES:
+        return api_response(
+            409,
+            {
+                "error": f"Source '{source_id}' has no ingestion to stop (status: '{current_status}').",
+                "sourceId": source_id,
+                "status": current_status,
+            },
+        )
+
+    execution_arn = item.get("currentExecutionArn")
+    # The token the stop is recorded under. A stop already accepted for this run
+    # (REQUESTED) keeps its own token whichever token completes it. The request
+    # that recorded it may have failed after the durable write, and the console
+    # sends a new token per click, so refusing other tokens would leave the
+    # source active for good, with every later write of the run fenced off.
+    stop_token = prior_token if prior_token else request_token
+    if not prior_token:
+        if not execution_arn:
+            return api_response(
+                409,
+                {
+                    "code": "EXECUTION_NOT_READY",
+                    "error": "The ingestion has not registered its workflow yet; retry this request.",
+                    "sourceId": source_id,
+                },
+                modeled_error_headers(409),
+            )
+        stoppable_values = {f":stoppable_{i}": status for i, status in enumerate(_STOPPABLE_INGESTION_STATUSES)}
+        try:
+            dao.update(
+                source_key,
+                {
+                    "cancellationState": CANCELLATION_STATE_REQUESTED,
+                    "stopClientRequestToken": request_token,
+                    "stopRequestDigest": request_digest,
+                    "stopResponse": _stop_response(source_id, run_id, generation),
+                    "stopRequestedAt": _now_iso(),
+                },
+                condition=(
+                    f"{RUN_FENCE_CONDITION} AND #status IN ({', '.join(stoppable_values)}) "
+                    "AND attribute_not_exists(#stop_token)"
+                ),
+                condition_values={**run_fence_values(run_id, generation), **stoppable_values},
+                condition_names=_STOP_TOKEN_NAMES,
+            )
+        except ClientError as exc:
+            if not _is_condition_failure(exc):
+                logger.exception("ddb_stop_request_failed", source_id=source_id)
+                return api_response(500, {"error": "Internal server error"})
+            latest = dao.get(source_key, consistent_read=True) or {}
+            same_run = (
+                latest.get("currentRunId") == run_id and int(latest.get("ingestionGeneration") or 0) == generation
+            )
+            accepted_meanwhile = (
+                same_run
+                and latest.get("cancellationState") == CANCELLATION_STATE_REQUESTED
+                and latest.get("stopClientRequestToken")
+            )
+            latest_status = latest.get("status")
+            if same_run and not accepted_meanwhile and latest_status not in _STOPPABLE_INGESTION_STATUSES:
+                # The run ended (for example, it committed) before the stop was recorded.
+                return api_response(
+                    409,
+                    {
+                        "error": f"Source '{source_id}' has no ingestion to stop (status: '{latest_status}').",
+                        "sourceId": source_id,
+                        "status": latest_status,
+                    },
+                )
+            if not accepted_meanwhile:
+                emit_metric(_METRIC_NAMESPACE, "FencedWriteRejected", 1, "Count", Writer="StopApi")
+                return api_response(
+                    409,
+                    {
+                        "code": "RUN_CHANGED",
+                        "error": "The source changed while the stop request was being accepted.",
+                        "sourceId": source_id,
+                    },
+                    modeled_error_headers(409),
+                )
+            # Another request accepted a stop of the same run first; complete it.
+            stop_token = str(latest["stopClientRequestToken"])
+            execution_arn = latest.get("currentExecutionArn", execution_arn)
+
+    # From here the stop is durable: every later write of the run fails its fence.
+    # The steps below are each safe to repeat, so a 500 is retried with the token.
+    # Until a stop of this run gets past them, nothing moves the source on and
+    # rescan and delete stay refused, so these two failures are alarmed.
+    if not execution_arn:
+        logger.error("stop_execution_arn_missing", source_id=source_id, run_id=run_id, generation=generation)
+    if not execution_arn or not _stop_exact_execution(execution_arn, source_id, run_id, generation):
+        emit_metric(_METRIC_NAMESPACE, "StopFinalizeFailed", 1, "Count")
+        return api_response(500, {"error": "Internal server error"})
+    stopped = _finalize_stop_status(dao, source_key, source_id, run_id, generation, stop_token)
+    if stopped is None:
+        emit_metric(_METRIC_NAMESPACE, "StopFinalizeFailed", 1, "Count")
+        return api_response(500, {"error": "Internal server error"})
+    if stopped.get("status") == SourceStatus.STOPPING and not _start_stop_cleanup(
+        namespace_id, source_id, stopped, dao
+    ):
+        # The source stays STOPPING; any stop of this run restarts the cleanup.
+        return api_response(500, {"error": "Internal server error"})
+
+    logger.info(
+        "ingestion_stop_accepted", source_id=source_id, namespace_id=namespace_id, run_id=run_id, generation=generation
+    )
+    return api_response(202, _stop_response(source_id, run_id, generation))
+
+
+def _restore_document_rescan_failure(
+    dao: DynamoDBDAO,
+    source_key: dict[str, str],
+    source_id: str,
+    run_id: str,
+    generation: int,
+) -> None:
+    """Return a claimed document run that was never queued to ``SCAN_FAILED``.
+
+    Fenced on the run it claimed, so it cannot overwrite a later run's status, and
+    it removes ``currentRunId`` so that a message SQS accepted despite the error
+    cannot start work: the trigger's fenced execution registration then fails and
+    stops the execution it started. Best effort: the caller already answers 500.
+    """
+    try:
+        dao.update(
+            source_key,
+            {"status": SourceStatus.SCAN_FAILED, "errorMessage": "Failed to start ingestion job"},
+            remove_fields=["currentRunId", "currentExecutionArn"],
+            condition=f"#status = :registered AND {RUN_FENCE_CONDITION}",
+            condition_values={":registered": SourceStatus.REGISTERED, **run_fence_values(run_id, generation)},
+            condition_names={"#status": "status", **RUN_FENCE_NAMES},
+        )
+    except ClientError:
+        logger.exception("ddb_restore_rescan_failure_failed", source_id=source_id, run_id=run_id)
+
+
 def _handle_rescan(
     event: dict[str, Any],
     namespace_id: str,
@@ -1631,7 +2257,7 @@ def _handle_rescan(
     )
     stale_verify = _waits_for_a_lost_verify(item)
     if source_type == SourceType.DATABASE and current_status not in _DB_RESCAN_ALLOWED and not stale_verify:
-        return _rescan_status_refusal(item, source_id, current_status, _DB_RESCAN_ALLOWED)
+        return _rescan_status_refusal(source_id, current_status, _DB_RESCAN_ALLOWED)
     # Re-scanning a source with an OPEN re-scan review needs explicit
     # acknowledgement: discovery overwrites the backup blob, dropping every review
     # decision made in the open window. Checked before any write below.
@@ -1682,13 +2308,58 @@ def _handle_rescan(
                     "status": current_status,
                 },
             )
-        updated_item = {**item, "status": SourceStatus.REGISTERED, "updatedAt": now}
-        for stale_field in PIPELINE_RUN_FIELDS:
-            updated_item.pop(stale_field, None)
+        if current_status == SourceStatus.STOP_FAILED:
+            return api_response(
+                409,
+                {
+                    "error": (
+                        f"Source '{source_id}' could not remove the data of its stopped ingestion. "
+                        "Stop the ingestion again to retry the removal, or delete the source."
+                    ),
+                    "sourceId": source_id,
+                    "status": current_status,
+                },
+            )
+        # Allocate the next run with one conditional
+        # update in place: a new UUID, generation + 1, cancellation NONE, and the
+        # previous run's execution ARN and pipeline fields removed. Writing the
+        # item snapshot back instead would drop any field another writer changed
+        # after the read above.
+        run_id = str(uuid.uuid4())
+        previous_generation = item.get("ingestionGeneration")
+        generation = int(previous_generation or 0) + 1
+        # The condition also pins the generation this request read, so the
+        # generation stays monotonic per run: a rescan that read generation N
+        # cannot claim N + 1 after a concurrent rescan already ran generation
+        # N + 1 to COMPLETED. A source created before run identity has no
+        # generation yet and starts at 1.
+        if previous_generation is None:
+            generation_condition = "attribute_not_exists(#generation)"
+            generation_values: dict[str, Any] = {}
+        else:
+            generation_condition = "#generation = :previous_generation"
+            generation_values = {":previous_generation": previous_generation}
+        source_key = {"PK": f"NS#{namespace_id}", "SK": f"SRC#{source_id}"}
+        dao = _get_dao()
         try:
-            _get_dao().put(
-                updated_item,
-                condition=Attr("status").is_in([SourceStatus.COMPLETED, SourceStatus.SCAN_FAILED]),
+            dao.update(
+                source_key,
+                {
+                    "status": SourceStatus.REGISTERED,
+                    "currentRunId": run_id,
+                    "ingestionGeneration": generation,
+                    "cancellationState": CANCELLATION_STATE_NONE,
+                    "updatedAt": now,
+                },
+                remove_fields=[*PIPELINE_RUN_FIELDS, "currentExecutionArn", *_STOP_FIELDS],
+                condition=f"#status IN (:completed, :scan_failed, :scan_stopped) AND {generation_condition}",
+                condition_values={
+                    ":completed": SourceStatus.COMPLETED,
+                    ":scan_failed": SourceStatus.SCAN_FAILED,
+                    ":scan_stopped": SourceStatus.SCAN_STOPPED,
+                    **generation_values,
+                },
+                condition_names={"#status": "status", "#generation": "ingestionGeneration"},
             )
         except ClientError as exc:
             if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
@@ -1699,45 +2370,70 @@ def _handle_rescan(
                         "sourceId": source_id,
                     },
                 )
-            logger.exception("ddb_put_failed", source_id=source_id)
+            logger.exception("ddb_update_failed", source_id=source_id)
             return api_response(500, {"error": "Internal server error"})
 
-        tenant_id = item.get("tenantId")
-        if not tenant_id:
-            return api_response(500, {"error": "Internal server error"})
-
-        stored_config = item.get("extractionConfig", {})
         try:
+            # A strong read after the claim, so the queued run carries every
+            # configuration change committed before it, and only this run's.
+            updated_item = dao.get(source_key, consistent_read=True)
+            if (
+                not updated_item
+                or updated_item.get("status") != SourceStatus.REGISTERED
+                or updated_item.get("currentRunId") != run_id
+                or int(updated_item.get("ingestionGeneration") or 0) != generation
+            ):
+                raise RuntimeError("claimed document source could not be reloaded")
+
+            tenant_id = updated_item.get("tenantId")
+            if not tenant_id:
+                raise RuntimeError("claimed document source has no tenantId")
+
+            stored_config = updated_item.get("extractionConfig", {})
             extraction_config = merge_extraction_config(
                 ExtractionConfig.model_validate(stored_config) if stored_config else None
             )
-        except (ValidationError, ValueError):
-            logger.exception("invalid_stored_extraction_config", source_id=source_id)
-            return api_response(500, {"error": "Internal server error"})
 
-        sqs_body: dict[str, Any] = {
-            "namespace_id": namespace_id,
-            "doc_source_id": source_id,
-            "tenant_id": tenant_id,
-            "source_type": item.get("docSourceType", "s3"),
-            "s3_prefixes": item.get("s3Prefixes", []),
-            "extraction_config": extraction_config,
-            "namespace_language": namespace_language,
-        }
-        if item.get("sourceBucketArn"):
-            sqs_body["source_bucket_arn"] = item["sourceBucketArn"]
-        if item.get("roleArn"):
-            sqs_body["role_arn"] = item["roleArn"]
-        try:
+            sqs_body: dict[str, Any] = {
+                "namespace_id": namespace_id,
+                "doc_source_id": source_id,
+                "tenant_id": tenant_id,
+                "run_id": run_id,
+                "ingestion_generation": generation,
+                "source_type": updated_item.get("docSourceType", "s3"),
+                "s3_prefixes": updated_item.get("s3Prefixes", []),
+                "extraction_config": extraction_config,
+                "namespace_language": namespace_language,
+            }
+            if updated_item.get("sourceBucketArn"):
+                sqs_body["source_bucket_arn"] = updated_item["sourceBucketArn"]
+            if updated_item.get("roleArn"):
+                sqs_body["role_arn"] = updated_item["roleArn"]
+
+            # Shape the response before enqueueing: once SQS accepts the message
+            # the run is live and must not be rolled back by a later failure.
+            response_item = _item_to_detail(updated_item)
             _get_sqs().send_message(
                 QueueUrl=_INGESTION_QUEUE_URL,
                 MessageBody=json.dumps(sqs_body, default=str),
             )
-        except ClientError:
-            logger.exception("sqs_send_failed", source_id=source_id)
+        except Exception:
+            # Any failure after the claim (read, config, serialization, enqueue)
+            # must release it, or the source stays REGISTERED with no run behind it.
+            logger.exception(
+                "document_rescan_enqueue_failed", source_id=source_id, run_id=run_id, generation=generation
+            )
+            _restore_document_rescan_failure(dao, source_key, source_id, run_id, generation)
             return api_response(500, {"error": "Internal server error"})
 
-        return api_response(200, _item_to_detail(updated_item))
+        logger.info(
+            "document_rescan_started",
+            source_id=source_id,
+            namespace_id=namespace_id,
+            run_id=run_id,
+            generation=generation,
+        )
+        return api_response(200, response_item)
 
     else:  # DATABASE
         if current_status in SOURCE_ACTIVE_STATUSES and not stale_verify:
@@ -1776,11 +2472,13 @@ def _handle_rescan(
         # Microseconds, not seconds: two triggers in the same second would
         # otherwise write the same row.
         scan_job_sk = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        run_id = str(uuid.uuid4())
         try:
             _get_dao().update(
                 {"PK": f"NS#{namespace_id}", "SK": f"SRC#{source_id}"},
                 {
                     "status": SourceStatus.SCANNING,
+                    "currentRunId": run_id,
                     "updatedAt": now,
                     _PRE_SCAN_STATUS_FIELD: scan_origin,
                     CURRENT_SCAN_JOB_FIELD: scan_job_sk,
@@ -1856,6 +2554,7 @@ def _handle_rescan(
                         # execution input, where the state machine's SCAN_FAILED step
                         # and the reaper key the sources row on it.
                         "datasourceId": f"DS#{source_id}",
+                        "runId": run_id,
                         "scanJobId": f"SCAN#{uuid.uuid4()}",
                         "scanJobPK": f"SRC#{source_id}",
                         "scanJobSK": scan_job_sk,
@@ -1892,16 +2591,11 @@ _GRAPH_VERIFY_STALE_AFTER = timedelta(minutes=15)
 
 
 def _waits_for_a_lost_verify(item: dict[str, Any]) -> bool:
-    """A graph source still REGISTERED long after any verify could have finished.
+    """A graph source still REGISTERED long after any verify could have finished: its verify was lost.
 
-    Turning graph sources off drops the verify queue with its messages, so a source that
-    was waiting stays REGISTERED once they are on again. It can then be re-verified.
+    It can then be re-verified.
     """
-    if (
-        item.get("sourceSubType") not in GRAPH_BACKED_SUB_TYPES
-        or item.get("status") != SourceStatus.REGISTERED
-        or not graph_sources_enabled()
-    ):
+    if item.get("sourceSubType") not in GRAPH_BACKED_SUB_TYPES or item.get("status") != SourceStatus.REGISTERED:
         return False
     raw = str(item.get("updatedAt", ""))
     try:
@@ -1914,16 +2608,8 @@ def _waits_for_a_lost_verify(item: dict[str, Any]) -> bool:
     return datetime.now(UTC) - updated > _GRAPH_VERIFY_STALE_AFTER
 
 
-def _rescan_status_refusal(
-    item: dict[str, Any], source_id: str, current_status: str, allowed: tuple[str, ...]
-) -> dict[str, Any]:
-    """The 409 for a database re-scan from a status it is not allowed from.
-
-    A graph source with graph sources off gets the switch's 400 instead: no verify is
-    coming for it, so waiting on its status would not help.
-    """
-    if item.get("sourceSubType") in GRAPH_BACKED_SUB_TYPES and not graph_sources_enabled():
-        return api_response(400, {"error": GRAPH_SOURCES_DISABLED_MESSAGE})
+def _rescan_status_refusal(source_id: str, current_status: str, allowed: tuple[str, ...]) -> dict[str, Any]:
+    """The 409 for a database re-scan from a status it is not allowed from."""
     return api_response(
         409,
         {
@@ -1936,6 +2622,14 @@ def _rescan_status_refusal(
     )
 
 
+@dataclass(frozen=True)
+class GraphPolicyUpdate:
+    """An already validated policy edit and the source snapshot it replaces."""
+
+    previous: dict[str, Any]
+    fields: dict[str, Any]
+
+
 def _reverify_graph_source(
     namespace_id: str,
     source_id: str,
@@ -1943,6 +2637,8 @@ def _reverify_graph_source(
     trigger: str,
     now: str,
     stale_since: str | None = None,
+    *,
+    policy_update: GraphPolicyUpdate | None = None,
 ) -> dict[str, Any]:
     """Re-run the reachability verify of an RDF_SPARQL source.
 
@@ -1951,15 +2647,29 @@ def _reverify_graph_source(
     A source left ``REGISTERED`` (``stale_since``, its ``updatedAt``) is already in that
     status, so the lock also requires the ``updatedAt`` just read; releasing it restores
     that value, so a failed enqueue doesn't restart the 15-minute wait.
-    ``queryable`` is left as it is: a source that was serving keeps serving while it
-    is re-verified, and the verify's result is what moves it. With graph sources off it
-    is refused before the lock is taken.
+    An unchanged configuration keeps serving during re-verification. A policy edit
+    writes its metadata atomically with the lock and pauses queries until approved;
+    failed enqueueing restores the previous snapshot only while that lock is still ours.
     """
-    if not graph_sources_enabled():
-        return api_response(400, {"error": GRAPH_SOURCES_DISABLED_MESSAGE})
+    if policy_update is not None and not _GRAPH_VERIFY_QUEUE_URL:
+        logger.error("graph_verify_queue_not_configured", source_id=source_id)
+        return api_response(500, {"error": "Internal server error"})
     condition = "#st = :prev"
     condition_names = {"#st": "status"}
     condition_values = {":prev": current_status}
+    fields: dict[str, Any] = {"status": SourceStatus.REGISTERED, "updatedAt": now}
+    if policy_update is not None:
+        fields.update(policy_update.fields)
+        fields["queryable"] = False
+        condition += " AND #cfg = :previousConfig"
+        condition_names["#cfg"] = "configuration"
+        condition_values[":previousConfig"] = policy_update.previous["configuration"]
+        condition_names["#ua"] = "updatedAt"
+        if "updatedAt" in policy_update.previous:
+            condition += " AND #ua = :previousUpdatedAt"
+            condition_values[":previousUpdatedAt"] = policy_update.previous["updatedAt"]
+        else:
+            condition += " AND attribute_not_exists(#ua)"
     if stale_since is not None:
         condition += " AND #ua = :prevUpdatedAt"
         condition_names["#ua"] = "updatedAt"
@@ -1967,7 +2677,7 @@ def _reverify_graph_source(
     try:
         _get_dao().update(
             {"PK": f"NS#{namespace_id}", "SK": f"SRC#{source_id}"},
-            {"status": SourceStatus.REGISTERED, "updatedAt": now},
+            fields,
             condition=condition,
             condition_names=condition_names,
             condition_values=condition_values,
@@ -1987,6 +2697,22 @@ def _reverify_graph_source(
         return api_response(500, {"error": "Internal server error"})
 
     def _release_lock() -> None:
+        if policy_update is not None:
+            # Do not roll back a completed verification, deletion or intervening edit.
+            names = {f"#locked{i}": field for i, field in enumerate(fields)}
+            values = {f":locked{i}": value for i, value in enumerate(fields.values())}
+            restore = {field: policy_update.previous[field] for field in fields if field in policy_update.previous}
+            _get_dao().update(
+                {"PK": f"NS#{namespace_id}", "SK": f"SRC#{source_id}"},
+                restore,
+                remove_fields=[field for field in fields if field not in policy_update.previous],
+                condition=" AND ".join(f"#locked{i} = :locked{i}" for i in range(len(fields))),
+                condition_names=names,
+                condition_values=values,
+                auto_timestamp=False,
+                raise_on_error=False,
+            )
+            return
         _get_dao().update(
             {"PK": f"NS#{namespace_id}", "SK": f"SRC#{source_id}"},
             {"status": current_status, "updatedAt": stale_since or _now_iso()},
@@ -2060,6 +2786,9 @@ _AUTOMATED_RESCAN_SWITCH: dict[str, str] = {
     ScanTrigger.SCHEDULED: "rescanSchedule",
     ScanTrigger.EVENT: "eventRescan",
 }
+# Skip reasons whose trigger outlived its source: the delete has run, or is
+# running, its trigger teardown, so the caller removes the trigger it came from.
+_TRIGGER_OUTLIVED_SOURCE = frozenset({"source_not_found", "source_being_deleted"})
 
 
 def _automated_rescan_skip_reason(namespace_id: str, source_id: str, trigger: str) -> str | None:
@@ -2072,15 +2801,22 @@ def _automated_rescan_skip_reason(namespace_id: str, source_id: str, trigger: st
     ``_handle_rescan`` so a manual re-scan works with automation off.
 
     Raises:
-        ClientError: when the source row cannot be read; the caller decides
+        ClientError: when the source row cannot be read, including a missing
+            table, which must not read as a deleted source; the caller decides
             whether that is retried.
     """
     switch = _AUTOMATED_RESCAN_SWITCH.get(trigger)
     if switch is None:
         return "not_an_automated_trigger"
-    item = _get_dao().get({"PK": f"NS#{namespace_id}", "SK": f"SRC#{source_id}"})
+    # Consistent: a source written a moment ago must not read as missing, or the
+    # caller would delete its trigger.
+    item = _get_dao().get(
+        {"PK": f"NS#{namespace_id}", "SK": f"SRC#{source_id}"}, consistent_read=True, raise_on_missing_table=True
+    )
     if not item:
         return "source_not_found"
+    if item.get("status") in _DYING_STATUSES:
+        return "source_being_deleted"
     if item.get("sourceType") != SourceType.DATABASE:
         return "not_a_database_source"
     config = item.get(switch)
@@ -2116,6 +2852,9 @@ def _handle_scheduled_rescan(event: dict[str, Any]) -> dict[str, Any]:
     except ClientError:
         logger.exception("ddb_get_failed", source_id=source_id)
         return {"ok": False, "statusCode": 500}
+    if skip_reason in _TRIGGER_OUTLIVED_SOURCE and not _delete_rescan_schedule(source_id):
+        # The schedule outlived its source and ticks until something removes it.
+        logger.error("rescan_trigger_reap_failed", namespace_id=namespace_id, source_id=source_id, trigger="schedule")
     if skip_reason:
         # Returned, not raised: a schedule that outlived its OFF switch would
         # otherwise run Scheduler's full retry policy on every tick. The warning
@@ -2237,6 +2976,12 @@ def _route(event: dict[str, Any], context: Any = None) -> dict[str, Any]:
             operation="RescanSource",
             error_field="error",
         )
+
+    if resource == "/namespaces/{namespaceId}/sources/{sourceId}/stop" and http_method == "POST":
+        source_id = path_params.get("sourceId", "")
+        if not source_id:
+            return api_response(400, {"error": "sourceId is required"})
+        return _handle_stop_ingestion(event, namespace_id, source_id)
 
     if resource == "/namespaces/{namespaceId}/sources/{sourceId}/approve" and http_method == "POST":
         source_id = path_params.get("sourceId", "")

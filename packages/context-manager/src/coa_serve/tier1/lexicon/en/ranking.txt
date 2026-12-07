@@ -1,0 +1,11 @@
+# Ranking / comparison words that need more than one flat SELECT -> decline to Tier 2.
+# Superlatives are also caught by the model (Degree=Sup morphology); list only the rest.
+top
+than
+versus
+vs
+nor
+only
+solely
+exclusively
+nothing

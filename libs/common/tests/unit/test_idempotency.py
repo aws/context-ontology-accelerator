@@ -130,6 +130,27 @@ def test_idempotent_create_replay_returns_identical_response(table: Any) -> None
     assert second["headers"]["Access-Control-Allow-Origin"] == "https://app.example.com"
 
 
+def test_a_replay_context_change_never_returns_an_old_response(table: Any) -> None:
+    """A grant-sensitive caller can bind cached answers to its admission authority."""
+    create = _Create(body={"private": "previous authority"})
+    event = _event({"clientToken": "policy-token"})
+    first = idempotent_create(event, create, operation="Metric", replay_context=["revenue", "cost"])
+    same = idempotent_create(event, create, operation="Metric", replay_context=["revenue", "cost"])
+    narrowed = idempotent_create(event, create, operation="Metric", replay_context=["revenue"])
+    assert first["statusCode"] == same["statusCode"] == 201
+    assert same["body"] == first["body"]
+    assert narrowed["statusCode"] == 409
+    assert "previous authority" not in narrowed["body"]
+    assert len(create.calls) == 1
+
+
+def test_no_replay_context_preserves_the_existing_fingerprint() -> None:
+    body, path = {"name": "revenue"}, {"namespaceId": "ns"}
+    assert idempotency.request_fingerprint(body, path, replay_context=None) == idempotency.request_fingerprint(
+        body, path
+    )
+
+
 def test_idempotent_create_body_key_order_does_not_change_fingerprint(table: Any) -> None:
     create = _Create()
     idempotent_create(_event({"a": 1, "b": 2, "clientToken": "t"}), create, operation="Op")

@@ -39,9 +39,12 @@ import structlog
 
 logger = structlog.get_logger(__name__)
 
-# Bedrock reports prompt-cache tokens separately and bills them at their own rates,
-# which the price catalogue does not carry. Serve does not enable prompt caching,
-# so seeing either field means accounting would be wrong: report it incomplete.
+# Bedrock reports prompt-cache tokens separately from ``inputTokens``. The SQL writer
+# and the synthesizer cache their system prompts, so these appear on ordinary calls.
+# They are counted as input tokens: every token the model read is in the total, and
+# a request's usage stays complete. The price catalogue has no cache rates, so the
+# cost estimate prices them at the input rate (a cache read bills lower, a cache
+# write higher).
 _CACHE_TOKEN_FIELDS = ("cacheReadInputTokens", "cacheWriteInputTokens")
 
 # Incomplete reasons (stable codes, logged on the incomplete snapshot).
@@ -50,8 +53,8 @@ REASON_PROVIDER_ERROR = "provider_error"
 REASON_MISSING_USAGE = "missing_usage"
 REASON_MALFORMED_USAGE = "malformed_usage"
 REASON_MISSING_MODEL_ID = "missing_model_id"
-REASON_CACHE_TOKENS = "unpriced_cache_tokens"
 REASON_STREAM_ABANDONED = "stream_abandoned"
+REASON_CHILD_INCOMPLETE = "child_run_incomplete"  # a kept speculative run's own usage was incomplete
 REASON_AGENT_ABNORMAL_EXIT = "agent_abnormal_exit"
 REASON_UNATTRIBUTED_CALL = "unattributed_llm_call"
 REASON_UNSUPPORTED_CALL = "unsupported_llm_call"
@@ -159,6 +162,21 @@ class LlmUsageTracker:
         with self._lock:
             self._close(handle)
 
+    def absorb(self, other: LlmUsageSnapshot) -> None:
+        """Add a finished child tracker's usage (a speculative run whose answer was kept)."""
+        with self._lock:
+            if self._finalized:
+                return
+            self._input_tokens += other.input_tokens
+            self._output_tokens += other.output_tokens
+            for model in other.per_model:
+                totals = self._per_model.setdefault(model.model_id, [0, 0, 0])
+                totals[0] += model.input_tokens
+                totals[1] += model.output_tokens
+                totals[2] = max(totals[2], model.max_input_tokens_per_call)
+            if not other.complete:
+                self._reasons.add(REASON_CHILD_INCOMPLETE)
+
     def mark_incomplete(self, reason: str) -> None:
         """Mark the request incomplete for spend that cannot be attributed to a call."""
         with self._lock:
@@ -204,13 +222,17 @@ def record_usage(tracker: LlmUsageTracker, handle: CallHandle, usage: object) ->
     if not isinstance(usage, dict):
         tracker.fail_call(handle, REASON_MISSING_USAGE)
         return
-    if any(usage.get(name) for name in _CACHE_TOKEN_FIELDS):
-        tracker.fail_call(handle, REASON_CACHE_TOKENS)
-        return
     if "inputTokens" not in usage or "outputTokens" not in usage:
         tracker.fail_call(handle, REASON_MISSING_USAGE)
         return
-    tracker.complete_call(handle, usage["inputTokens"], usage["outputTokens"])
+    input_tokens = usage["inputTokens"]
+    cache_tokens = [usage.get(name, 0) for name in _CACHE_TOKEN_FIELDS]
+    if any(isinstance(n, bool) or not isinstance(n, int) or n < 0 for n in cache_tokens):
+        tracker.fail_call(handle, REASON_MALFORMED_USAGE)
+        return
+    if isinstance(input_tokens, int) and not isinstance(input_tokens, bool):
+        input_tokens += sum(cache_tokens)
+    tracker.complete_call(handle, input_tokens, usage["outputTokens"])
 
 
 _ACTIVE: contextvars.ContextVar[LlmUsageTracker | None] = contextvars.ContextVar(

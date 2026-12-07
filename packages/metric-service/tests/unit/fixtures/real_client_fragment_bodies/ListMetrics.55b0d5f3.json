@@ -1,0 +1,322 @@
+{
+  "operationId": "ListMetrics",
+  "pathTemplate": "/namespaces/{namespaceId}/metrics",
+  "method": "GET",
+  "path": "/namespaces/55b0d5f3-72aa-4c02-850f-901ccb2140b0/metrics",
+  "query": {
+    "maxResults": "50"
+  },
+  "status": 200,
+  "contentType": "application/json",
+  "body": {
+    "metrics": [
+      {
+        "name": "appAffinity",
+        "description": "Households with an app affinity to the chosen app whose score is strictly greater than minScore (default 0.5). Same meaning as appAffinity in segments.yaml, over the app_scores table.",
+        "dataSourceId": "db80f0f1-61a6-45a6-89d5-1b6071b55449",
+        "sourceTable": "households",
+        "fragment": {
+          "memberKey": "h.household_id",
+          "joins": [
+            {
+              "table": "app_scores",
+              "alias": "s",
+              "on": [
+                {
+                  "left": "s.household_id",
+                  "right": "h.household_id"
+                }
+              ],
+              "relationship": "ONE_TO_MANY"
+            }
+          ],
+          "filters": [
+            {
+              "column": "s.target",
+              "op": "EQ",
+              "param": "app"
+            },
+            {
+              "column": "s.score",
+              "op": "GT",
+              "param": "minScore"
+            }
+          ],
+          "parameters": [
+            {
+              "name": "app",
+              "type": "ENUM",
+              "allowedValues": [
+                "https://example.test/affinity/id/app/shortclips",
+                "https://example.test/affinity/id/app/streamflix",
+                "https://example.test/affinity/id/app/youtube",
+                "https://example.test/affinity/id/app/youtube_tv"
+              ]
+            },
+            {
+              "name": "minScore",
+              "type": "NUMBER",
+              "defaultValue": "0.5",
+              "minimum": 0,
+              "maximum": 1
+            }
+          ],
+          "dimensions": {
+            "dma": "h.dma"
+          },
+          "subject": ["households"]
+        },
+        "returnType": "integer",
+        "definedBy": "import-worker",
+        "effectiveFrom": "2026-10-21"
+      },
+      {
+        "name": "brandAffinity",
+        "description": "Households with a brand affinity to the chosen brand whose score is strictly greater than minScore (default 0.5). Same meaning as brandAffinity in segments.yaml, over the brand_scores table.",
+        "dataSourceId": "db80f0f1-61a6-45a6-89d5-1b6071b55449",
+        "sourceTable": "households",
+        "fragment": {
+          "memberKey": "h.household_id",
+          "joins": [
+            {
+              "table": "brand_scores",
+              "alias": "s",
+              "on": [
+                {
+                  "left": "s.household_id",
+                  "right": "h.household_id"
+                }
+              ],
+              "relationship": "ONE_TO_MANY"
+            }
+          ],
+          "filters": [
+            {
+              "column": "s.target",
+              "op": "EQ",
+              "param": "brand"
+            },
+            {
+              "column": "s.score",
+              "op": "GT",
+              "param": "minScore"
+            }
+          ],
+          "parameters": [
+            {
+              "name": "brand",
+              "type": "ENUM",
+              "allowedValues": [
+                "https://example.test/affinity/id/brand/chatgpt_ad",
+                "https://example.test/affinity/id/brand/citycars",
+                "https://example.test/affinity/id/brand/runfast_shoes"
+              ]
+            },
+            {
+              "name": "minScore",
+              "type": "NUMBER",
+              "defaultValue": "0.5",
+              "minimum": 0,
+              "maximum": 1
+            }
+          ],
+          "dimensions": {
+            "dma": "h.dma"
+          },
+          "subject": ["households"]
+        },
+        "returnType": "integer",
+        "definedBy": "import-worker",
+        "effectiveFrom": "2026-10-21"
+      },
+      {
+        "name": "demo_households_0936",
+        "description": "Distinct households in the affinity demo",
+        "dataSourceId": "db80f0f1-61a6-45a6-89d5-1b6071b55449",
+        "sourceTable": "households",
+        "expression": {
+          "dialects": [
+            {
+              "dialect": "TRINO",
+              "expression": "SELECT COUNT(DISTINCT household_id) AS households FROM households"
+            }
+          ]
+        },
+        "definedBy": "coa-demo@example.com",
+        "effectiveFrom": "2026-10-23"
+      },
+      {
+        "name": "genreAffinity",
+        "description": "Households with a genre affinity to the chosen genre whose score is strictly greater than minScore (default 0.5). Same meaning as genreAffinity in segments.yaml, over the genre_scores table.",
+        "dataSourceId": "db80f0f1-61a6-45a6-89d5-1b6071b55449",
+        "sourceTable": "households",
+        "fragment": {
+          "memberKey": "h.household_id",
+          "joins": [
+            {
+              "table": "genre_scores",
+              "alias": "s",
+              "on": [
+                {
+                  "left": "s.household_id",
+                  "right": "h.household_id"
+                }
+              ],
+              "relationship": "ONE_TO_MANY"
+            }
+          ],
+          "filters": [
+            {
+              "column": "s.target",
+              "op": "EQ",
+              "param": "genre"
+            },
+            {
+              "column": "s.score",
+              "op": "GT",
+              "param": "minScore"
+            }
+          ],
+          "parameters": [
+            {
+              "name": "genre",
+              "type": "ENUM",
+              "allowedValues": [
+                "https://example.test/affinity/id/genre/comedy",
+                "https://example.test/affinity/id/genre/drama",
+                "https://example.test/affinity/id/genre/news",
+                "https://example.test/affinity/id/genre/sports"
+              ]
+            },
+            {
+              "name": "minScore",
+              "type": "NUMBER",
+              "defaultValue": "0.5",
+              "minimum": 0,
+              "maximum": 1
+            }
+          ],
+          "dimensions": {
+            "dma": "h.dma"
+          },
+          "subject": ["households"]
+        },
+        "returnType": "integer",
+        "definedBy": "import-worker",
+        "effectiveFrom": "2026-10-21"
+      },
+      {
+        "name": "networkAffinity",
+        "description": "Households with a network affinity to the chosen network whose score is strictly greater than minScore (default 0.5). Same meaning as networkAffinity in segments.yaml, over the network_scores table.",
+        "dataSourceId": "db80f0f1-61a6-45a6-89d5-1b6071b55449",
+        "sourceTable": "households",
+        "fragment": {
+          "memberKey": "h.household_id",
+          "joins": [
+            {
+              "table": "network_scores",
+              "alias": "s",
+              "on": [
+                {
+                  "left": "s.household_id",
+                  "right": "h.household_id"
+                }
+              ],
+              "relationship": "ONE_TO_MANY"
+            }
+          ],
+          "filters": [
+            {
+              "column": "s.target",
+              "op": "EQ",
+              "param": "network"
+            },
+            {
+              "column": "s.score",
+              "op": "GT",
+              "param": "minScore"
+            }
+          ],
+          "parameters": [
+            {
+              "name": "network",
+              "type": "ENUM",
+              "allowedValues": [
+                "https://example.test/affinity/id/network/dramahouse",
+                "https://example.test/affinity/id/network/newsone",
+                "https://example.test/affinity/id/network/sportsnet"
+              ]
+            },
+            {
+              "name": "minScore",
+              "type": "NUMBER",
+              "defaultValue": "0.5",
+              "minimum": 0,
+              "maximum": 1
+            }
+          ],
+          "dimensions": {
+            "dma": "h.dma"
+          },
+          "subject": ["households"]
+        },
+        "returnType": "integer",
+        "definedBy": "import-worker",
+        "effectiveFrom": "2026-10-21"
+      },
+      {
+        "name": "demo_avg_youtube_beta",
+        "description": "complex example",
+        "dataSourceId": "db80f0f1-61a6-45a6-89d5-1b6071b55449",
+        "sourceTable": "households",
+        "expression": {
+          "dialects": [
+            {
+              "dialect": "TRINO",
+              "expression": "SELECT h.dma, COUNT(DISTINCT h.household_id) AS households\nFROM households h\nWHERE EXISTS (SELECT 1 FROM app_scores a WHERE a.household_id = h.household_id\n              AND a.target = 'https://example.test/affinity/id/app/youtube' AND a.score > 0.5)\n  AND EXISTS (SELECT 1 FROM genre_scores g WHERE g.household_id = h.household_id\n              AND g.target = 'https://example.test/affinity/id/genre/sports' AND g.score > 0.5)\nGROUP BY h.dma"
+            }
+          ]
+        },
+        "definedBy": "coa-demo@example.com",
+        "effectiveFrom": "2026-10-23"
+      },
+      {
+        "name": "demo_avg_youtube_comedy_not_news_gamma",
+        "description": "Average YouTube score by DMA for households that like comedy but not news",
+        "dataSourceId": "db80f0f1-61a6-45a6-89d5-1b6071b55449",
+        "sourceTable": "app_scores",
+        "expression": {
+          "dialects": [
+            {
+              "dialect": "TRINO",
+              "expression": "SELECT h.dma, AVG(a.score) AS avg_youtube_score\nFROM app_scores a\nJOIN households h ON h.household_id = a.household_id\nWHERE a.target = 'https://example.test/affinity/id/app/youtube'\n  AND EXISTS (SELECT 1 FROM genre_scores g\n              WHERE g.household_id = h.household_id\n                AND g.target = 'https://example.test/affinity/id/genre/comedy'\n                AND g.score > DECIMAL '0.5')\n  AND NOT EXISTS (SELECT 1 FROM genre_scores n\n                  WHERE n.household_id = h.household_id\n                    AND n.target = 'https://example.test/affinity/id/genre/news'\n                    AND n.score > DECIMAL '0.5')\nGROUP BY h.dma"
+            }
+          ]
+        },
+        "definedBy": "coa-demo@example.com",
+        "effectiveFrom": "2026-10-23"
+      },
+      {
+        "name": "demo_households_alpha",
+        "description": "Number of distinct households in the affinity demo.",
+        "dataSourceId": "db80f0f1-61a6-45a6-89d5-1b6071b55449",
+        "sourceTable": "households",
+        "expression": {
+          "dialects": [
+            {
+              "dialect": "TRINO",
+              "expression": "SELECT COUNT(DISTINCT household_id) AS households FROM households"
+            }
+          ]
+        },
+        "definedBy": "coa-demo@example.com",
+        "effectiveFrom": "2026-10-23"
+      }
+    ]
+  },
+  "provenance": {
+    "source": "coa-dev, read-only GET as the demo user",
+    "deployedHead": "c493211f1",
+    "recordedAt": "20261025T051854Z"
+  }
+}

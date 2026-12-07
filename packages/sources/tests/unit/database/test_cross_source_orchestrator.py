@@ -8,9 +8,12 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import boto3
 import pytest
+from coa_common.dao import DynamoDBDAO
 from coa_common.domain_models import Column, Table
 from coa_sources.database.enrichment import cross_source_orchestrator as orch
+from moto import mock_aws
 
 
 def _table(name: str, ds: str, columns: list[str]) -> Table:
@@ -163,6 +166,29 @@ class TestNamespaceLock:
         dao = MagicMock()
         dao.update.side_effect = RuntimeError("ddb down")
         orch._release_namespace_lock(dao, "ns1")  # must not raise
+
+    def test_release_after_namespace_deletion_does_not_recreate_the_lock(self, monkeypatch):
+        monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+        key = {"PK": "NS#ns1", "SK": orch._LOCK_SK}
+        with mock_aws():
+            boto3.resource("dynamodb", region_name="us-east-1").create_table(
+                TableName="sources",
+                KeySchema=[{"AttributeName": "PK", "KeyType": "HASH"}, {"AttributeName": "SK", "KeyType": "RANGE"}],
+                AttributeDefinitions=[
+                    {"AttributeName": "PK", "AttributeType": "S"},
+                    {"AttributeName": "SK", "AttributeType": "S"},
+                ],
+                BillingMode="PAY_PER_REQUEST",
+            )
+            dao = DynamoDBDAO("sources", region="us-east-1")
+            assert orch._acquire_namespace_lock(dao, "ns1") is True
+
+            orch._release_namespace_lock(dao, "ns1")
+            assert dao.get(key)["lockedAt"] == 0, "a live lock is released in place"
+
+            dao.delete(key)
+            orch._release_namespace_lock(dao, "ns1")
+            assert dao.get(key) is None, "a late release must not recreate the deleted row"
 
     def test_run_for_namespace_skips_when_lock_held(self, monkeypatch):
         # A pass that cannot win the lock must skip WITHOUT enumerating or reading

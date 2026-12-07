@@ -21,6 +21,7 @@ import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
 import Link from "@cloudscape-design/components/link";
 import Modal from "@cloudscape-design/components/modal";
 import Popover from "@cloudscape-design/components/popover";
+import Alert from "@cloudscape-design/components/alert";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import Spinner from "@cloudscape-design/components/spinner";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
@@ -30,9 +31,12 @@ import Textarea from "@cloudscape-design/components/textarea";
 import type { TableProps } from "@cloudscape-design/components/table";
 import { useGetNamespace } from "@api-hooks/use-get-namespace";
 import { useUpdateNamespace } from "@api-hooks/use-update-namespace";
+import { useSourceNames } from "@api-hooks/use-source-name-by-id";
 import { useListSources } from "@api-hooks/use-list-sources";
 import { useListMetrics } from "@api-hooks/use-metrics";
-import type { MetricDefinition } from "@api-hooks/use-metrics";
+import { useMayAuthor } from "@api-hooks/use-authoring-access";
+import { useEvaluateCatalog } from "@api-hooks/use-evaluate-metrics";
+import { isSqlMetric, isSparqlMetric } from "@utils/metric-kind";
 import type { SourceSummary } from "@coa/control-plane-client";
 import {
   NamespaceStatus,
@@ -93,6 +97,7 @@ export const GetNamespace: React.FC = () => {
   const { namespaceId } = useParams<{ namespaceId: string }>();
   const { data, isLoading, error } = useGetNamespace(namespaceId ?? "");
   const [editVisible, setEditVisible] = useState(false);
+  const mayEdit = useMayAuthor(namespaceId ?? "", "manageNamespace");
 
   const nsName =
     data?.namespace?.displayName ?? data?.namespace?.name ?? namespaceId ?? "";
@@ -138,7 +143,9 @@ export const GetNamespace: React.FC = () => {
         variant="h1"
         actions={
           <SpaceBetween direction="horizontal" size="xs">
-            <Button onClick={() => setEditVisible(true)}>{t("Edit")}</Button>
+            {mayEdit && (
+              <Button onClick={() => setEditVisible(true)}>{t("Edit")}</Button>
+            )}
             <Button
               iconName="lock-private"
               onClick={() => navigate(`/namespaces/${namespaceId}/permissions`)}
@@ -495,18 +502,92 @@ const OntologiesTab: React.FC<{ namespaceId: string }> = ({ namespaceId }) => {
   );
 };
 
+// ── Metrics tab ──────────────────────────────────────────────────────
+
+/** One row of the Metrics tab: a metric of any of the three kinds the metrics page shows. */
+interface MetricRow {
+  key: string;
+  name: string;
+  label?: string;
+  kind: "sql" | "graph" | "governed" | "query";
+  description?: string;
+  dataSourceId?: string;
+  sourceTable?: string;
+  href: string;
+}
+
 const MetricsTab: React.FC<{ namespaceId: string }> = ({ namespaceId }) => {
   const navigate = useNavigate();
   const { t } = useAppI18n();
   const { data, isLoading, error, refetch, isFetching } =
     useListMetrics(namespaceId);
-
-  const metrics: MetricDefinition[] = useMemo(
-    () => data?.pages.flatMap((p) => p.metrics ?? []) ?? [],
-    [data],
+  const {
+    data: catalogData,
+    isLoading: catalogLoading,
+    error: catalogError,
+    refetch: refetchCatalog,
+    isFetching: catalogFetching,
+  } = useEvaluateCatalog(namespaceId, { staleTime: 60_000 });
+  const catalog = catalogError ? undefined : catalogData;
+  const { data: sources } = useListSources(namespaceId);
+  const sourceNameById = useSourceNames(sources);
+  // As the metrics page decides: governed metrics are shown in a namespace with a graph source.
+  const graphWorkspace = (sources?.pages ?? []).some((p) =>
+    (p.items ?? []).some(
+      (s) => (s.sourceSubType as string | undefined) === "RDF_SPARQL",
+    ),
   );
+  const base = `/namespaces/${namespaceId}`;
 
-  const columns: TableProps.ColumnDefinition<MetricDefinition>[] = [
+  const rows: MetricRow[] = useMemo(() => {
+    const metrics = data?.pages.flatMap((p) => p.metrics ?? []) ?? [];
+    const sqlNames = new Set(metrics.map((metric) => metric.name));
+    return [
+      ...metrics.map((m) => ({
+        key: `sql:${m.name}`,
+        name: m.name ?? "",
+        label: m.label,
+        kind: "sql" as const,
+        description: m.description,
+        dataSourceId: m.dataSourceId,
+        sourceTable: m.sourceTable,
+        href: `${base}/metrics/${encodeURIComponent(m.name ?? "")}`,
+      })),
+      ...(catalog?.segments ?? [])
+        .filter((g) => g.body?.sparql || g.bodyKind === "sparql")
+        .map((g) => ({
+          key: `graph:${g.segmentId}`,
+          name: g.name,
+          kind: "graph" as const,
+          description: g.description,
+          href: `${base}/graph-metrics/${encodeURIComponent(g.segmentId)}`,
+        })),
+      // The SQL list can have more pages than the namespace tab has loaded.
+      ...(graphWorkspace ? (catalog?.metrics ?? []) : [])
+        .filter((metric) => !isSqlMetric(metric) || !sqlNames.has(metric.name))
+        .map<MetricRow>((m) => ({
+          key: `governed:${m.metricId}`,
+          name: m.name,
+          kind: isSqlMetric(m)
+            ? "sql"
+            : isSparqlMetric(m)
+              ? "query"
+              : "governed",
+          description: m.description,
+          href: isSqlMetric(m)
+            ? `${base}/metrics/${encodeURIComponent(m.name)}`
+            : `${base}/metrics`,
+        })),
+    ];
+  }, [data, catalog, graphWorkspace, base]);
+  const KIND = {
+    sql: t("SQL metric"),
+    graph: t("Graph metric"),
+    governed: t("Aggregate metric"),
+    query: t("SPARQL query"),
+  };
+
+  const columns: TableProps.ColumnDefinition<MetricRow>[] = [
     {
       id: "name",
       header: t("Metric"),
@@ -516,12 +597,10 @@ const MetricsTab: React.FC<{ namespaceId: string }> = ({ namespaceId }) => {
       cell: (m) => (
         <>
           <Link
-            href={`/namespaces/${namespaceId}/metrics/${encodeURIComponent(m.name ?? "")}`}
+            href={m.href}
             onFollow={(e) => {
               e.preventDefault();
-              navigate(
-                `/namespaces/${namespaceId}/metrics/${encodeURIComponent(m.name ?? "")}`,
-              );
+              navigate(m.href);
             }}
           >
             {m.label || m.name}
@@ -535,6 +614,11 @@ const MetricsTab: React.FC<{ namespaceId: string }> = ({ namespaceId }) => {
       ),
     },
     {
+      id: "kind",
+      header: t("Kind"),
+      cell: (m) => KIND[m.kind],
+    },
+    {
       id: "description",
       header: t("Description"),
       cell: (m) => m.description || "—",
@@ -542,50 +626,70 @@ const MetricsTab: React.FC<{ namespaceId: string }> = ({ namespaceId }) => {
     {
       id: "dataSourceId",
       header: t("Data source"),
-      cell: (m) => m.dataSourceId,
+      cell: (m) =>
+        m.dataSourceId
+          ? (sourceNameById.get(m.dataSourceId) ?? m.dataSourceId)
+          : "—",
     },
-    { id: "sourceTable", header: t("Table"), cell: (m) => m.sourceTable },
+    {
+      id: "sourceTable",
+      header: t("Table"),
+      cell: (m) => m.sourceTable ?? "—",
+    },
   ];
 
   return (
-    <Table<MetricDefinition>
-      variant="container"
-      items={metrics}
-      trackBy="name"
-      loading={isLoading}
-      loadingText={t("Loading metrics…")}
-      columnDefinitions={columns}
-      header={
-        <Header
-          variant="h2"
-          counter={`(${metrics.length})`}
-          actions={
-            <Button
-              iconName="refresh"
-              loading={isFetching}
-              onClick={() => refetch()}
-            >
-              {t("Refresh")}
-            </Button>
-          }
-        >
-          {t("Metrics")}
-        </Header>
-      }
-      empty={
-        error ? (
-          <StatusIndicator type="error">
-            {t("Failed to load metrics: {message}", {
-              message: error.message,
-            })}
-          </StatusIndicator>
-        ) : (
-          <Box textAlign="center" color="text-body-secondary">
-            {t("No metrics in this namespace yet.")}
-          </Box>
-        )
-      }
-    />
+    <SpaceBetween size="s">
+      {graphWorkspace && catalogError && (
+        <Alert type="warning">
+          {t(
+            "The graph metrics could not be read: {message}. Only the SQL metrics are listed.",
+            { message: catalogError.message },
+          )}
+        </Alert>
+      )}
+      <Table<MetricRow>
+        variant="container"
+        items={rows}
+        trackBy="key"
+        loading={isLoading || catalogLoading}
+        loadingText={t("Loading metrics…")}
+        columnDefinitions={columns}
+        header={
+          <Header
+            variant="h2"
+            counter={`(${rows.length})`}
+            actions={
+              <Button
+                iconName="refresh"
+                loading={isFetching || catalogFetching}
+                onClick={() => {
+                  void refetch();
+                  void refetchCatalog();
+                }}
+              >
+                {t("Refresh")}
+              </Button>
+            }
+          >
+            {t("Metrics")}
+          </Header>
+        }
+        empty={
+          error ? (
+            <StatusIndicator type="error">
+              {t("Failed to load metrics: {message}", {
+                message: error.message,
+              })}
+            </StatusIndicator>
+          ) : (
+            <Box textAlign="center" color="text-body-secondary">
+              {t("No metrics in this namespace yet.")}
+            </Box>
+          )
+        }
+      />
+    </SpaceBetween>
   );
 };
 

@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import ast
 import functools
-import importlib.util
 from pathlib import Path
 
 import pytest
@@ -27,12 +26,31 @@ if not _INTEG_MODULE_PATH.exists():
 
 
 @functools.cache
-def _integ_module():
-    spec = importlib.util.spec_from_file_location("mcp_integ_runtime", _INTEG_MODULE_PATH)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+def _rejection_markers() -> tuple[str, ...]:
+    """The integration suite's ``_REJECTION_MARKERS``, read from its source without running the module.
+
+    Running it would also run its imports, which need the integration package (its conftest) and a deployment. A
+    ``*NAME`` element is another literal tuple of the same module.
+    """
+    tuples = {
+        target.id: node.value
+        for node in ast.parse(_INTEG_MODULE_PATH.read_text()).body
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Tuple)
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+
+    def strings(name: str) -> tuple[str, ...]:
+        out: list[str] = []
+        for element in tuples[name].elts:
+            if isinstance(element, ast.Starred) and isinstance(element.value, ast.Name):
+                out.extend(strings(element.value.id))
+            else:
+                out.append(ast.literal_eval(element))
+        return tuple(out)
+
+    assert "_REJECTION_MARKERS" in tuples, "tests/integ/test_mcp_runtime.py defines no _REJECTION_MARKERS"
+    return strings("_REJECTION_MARKERS")
 
 
 def _constant_text(node: ast.expr) -> str:
@@ -69,7 +87,7 @@ def test_auth_rejections_are_found():
 @pytest.mark.unit
 @pytest.mark.parametrize(("where", "message"), MESSAGES, ids=[w for w, _ in MESSAGES])
 def test_every_auth_rejection_matches_a_marker(where: str, message: str):
-    markers = _integ_module()._REJECTION_MARKERS
+    markers = _rejection_markers()
     assert message, f"{where}: rejection message has no constant text to match"
     assert any(m in message.lower() for m in markers), f"{where}: {message!r} matches no _REJECTION_MARKERS entry"
 
@@ -89,7 +107,7 @@ def _server_bearer_rejections() -> list[tuple[str, str]]:
 def test_server_bearer_rejections_match_a_marker():
     rejections = _server_bearer_rejections()
     assert len(rejections) >= 2
-    markers = _integ_module()._REJECTION_MARKERS
+    markers = _rejection_markers()
     for where, message in rejections:
         assert any(m in message.lower() for m in markers), f"{where}: {message!r} matches no marker"
 
@@ -109,8 +127,13 @@ def test_server_bearer_rejections_match_a_marker():
         "HTTP error invoking Context Manager: connection reset",
         "Lambda invoke failed: throttled",
         "Lambda function error: Unhandled",
+        # The metric-service Lambda failed (5xx) or could not be invoked (server.py _metric_tool).
+        "metric-service 500: internal error",
+        "metric-service 502: internal error",
+        "metric-service 503: internal error",
+        "metric-service unavailable",
     ],
 )
 def test_backend_failure_formats_match_a_marker(message: str):
-    markers = _integ_module()._REJECTION_MARKERS
+    markers = _rejection_markers()
     assert any(m in message.lower() for m in markers), f"{message!r} matches no marker"

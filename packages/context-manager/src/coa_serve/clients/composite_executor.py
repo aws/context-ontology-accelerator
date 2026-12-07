@@ -23,17 +23,38 @@ orchestrator / Tier-2 VKGTranslator) before dispatch.
 
 from __future__ import annotations
 
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, cast
 
 import sqlglot
 import sqlglot.errors
 import structlog
+from coa_common.constants import is_source_leaving
 
-from ..tier2.sql_firewall import AWS_DATA_CATALOG, NamespaceSQLScopeError, SQLFirewall
+from ..tier2.sql_firewall import AWS_DATA_CATALOG, NamespaceSQLScopeError, SQLFirewall, UnsafeSQLError
+from ..tier2.table_qualifier import QualificationError, qualifier_tables, real_tables
+from .athena import AthenaQueryExecutor
 from .base import QueryExecutor, QueryResult
 from .db_adapters import get_adapter, is_direct_query_engine
+from .redshift_data import RedshiftDataAPIExecutor
+from .source_db import SourceDBQueryExecutor
 
 logger = structlog.get_logger(__name__)
+
+
+class SourceRouteError(RuntimeError):
+    """The admitted source route could not be re-proven before dispatch."""
+
+
+@dataclass(frozen=True)
+class PreparedQueryPlan:
+    """One immutable route-specific statement ready for final authorization."""
+
+    sql: str
+    dialect: str
+    route: str
+    data_source_id: str
+    source_fingerprint: tuple[object, ...] | None = None
 
 
 class CompositeQueryExecutor:
@@ -66,6 +87,360 @@ class CompositeQueryExecutor:
         # Optional registry used only for the has_jdbc_endpoint gate.
         self._sources = sources_registry
         self._redshift = redshift_executor
+
+    async def prepare_metric_query(
+        self,
+        sql: str,
+        *,
+        namespace: str,
+        data_source_id: str = "",
+        max_rows: int = 1000,
+        athena_sql: str | None = None,
+    ) -> PreparedQueryPlan:
+        """Seal the route-specific SQL bytes for a final policy decision.
+
+        Tier-2 metric continuation supplies Athena SQL with every physical table
+        pinned. Federated and table-free statements use Athena directly.
+        """
+        if athena_sql is not None and (not data_source_id or not SQLFirewall.referenced_tables(sql)):
+            return self._prepare_athena_metric_query(athena_sql, data_source_id=data_source_id, max_rows=max_rows)
+        resolved_source_id, jdbc_source = await self._resolve_jdbc_metric_route(
+            sql,
+            namespace=namespace,
+            data_source_id=data_source_id,
+        )
+        if jdbc_source is not None and self._engine_has_direct_route(jdbc_source):
+            return await self._prepare_jdbc_metric_query(
+                sql,
+                namespace=namespace,
+                data_source_id=resolved_source_id,
+                source=jdbc_source,
+                max_rows=max_rows,
+                athena_sql=athena_sql,
+            )
+
+        redshift_plan = await self._prepare_redshift_metric_query(
+            sql,
+            namespace=namespace,
+            data_source_id=data_source_id,
+            max_rows=max_rows,
+        )
+        if redshift_plan is not None:
+            return redshift_plan
+        return self._prepare_athena_metric_query(athena_sql or sql, data_source_id=data_source_id, max_rows=max_rows)
+
+    async def _resolve_jdbc_metric_route(
+        self,
+        sql: str,
+        *,
+        namespace: str,
+        data_source_id: str,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Resolve the exact JDBC source record selected for a metric statement."""
+        if self._source_db is None:
+            return data_source_id, None
+        if self._select_jdbc_candidate(sql, data_source_id):
+            return data_source_id, await self._fetch_jdbc_source(namespace, data_source_id)
+        if self._sources is None or (data_source_id and data_source_id != "default"):
+            return data_source_id, None
+        catalogs, has_bare_table = self._catalog_analysis(sql)
+        if not has_bare_table or catalogs:
+            return data_source_id, None
+        source_id, source = await self._resolve_sole_jdbc_source(namespace)
+        return source_id or data_source_id, source
+
+    async def _prepare_redshift_metric_query(
+        self,
+        sql: str,
+        *,
+        namespace: str,
+        data_source_id: str,
+        max_rows: int,
+    ) -> PreparedQueryPlan | None:
+        """Return a sealed Redshift plan when the existing route selects it."""
+        catalogs, has_bare_table = self._catalog_analysis(sql)
+        redshift_addressable = (
+            len(catalogs) < 2
+            and not (has_bare_table and catalogs)
+            and all(catalog.strip('"').lower() == AWS_DATA_CATALOG for catalog in catalogs)
+        )
+        if self._redshift is None or not redshift_addressable:
+            return None
+        redshift_source_id = await self._resolve_redshift_source(namespace, data_source_id)
+        if not redshift_source_id:
+            return None
+        if self._sources is None:
+            raise SourceRouteError("source route is unavailable")
+        source = await self._sources.admission_source(namespace, redshift_source_id)
+        if not source:
+            raise SourceRouteError("source route is unavailable")
+        database = self._redshift_database(source)
+        if not database:
+            raise SourceRouteError("Redshift source database is unavailable")
+        prepared = RedshiftDataAPIExecutor.prepare_sql(sql, database, max_rows)
+        if self._reference_signature(sql, "trino") != self._reference_signature(prepared, "redshift"):
+            raise SourceRouteError("route preparation changed governed SQL references")
+        return PreparedQueryPlan(
+            sql=prepared,
+            dialect="redshift",
+            route="redshift",
+            data_source_id=redshift_source_id,
+            source_fingerprint=self._source_fingerprint(source, route="redshift"),
+        )
+
+    async def execute_metric_plan(
+        self,
+        plan: PreparedQueryPlan,
+        *,
+        namespace: str,
+        params: dict[str, Any] | None = None,
+        max_rows: int = 1000,
+        timeout_seconds: int = 10,
+    ) -> QueryResult:
+        """Freshly re-prove and submit the exact previously authorized plan."""
+        if plan.route == "jdbc":
+            if self._source_db is None:
+                raise SourceRouteError("sealed source route is unavailable")
+            source = await self._fetch_jdbc_source(namespace, plan.data_source_id)
+            if source is None or self._source_fingerprint(source, route="jdbc") != plan.source_fingerprint:
+                raise SourceRouteError("sealed source route changed before submission")
+            logger.info(
+                "composite_dispatch",
+                route="jdbc_direct",
+                data_source_id=plan.data_source_id,
+                target_dialect=plan.dialect,
+            )
+            if isinstance(self._source_db, SourceDBQueryExecutor):
+                return await self._source_db._execute_admitted(
+                    plan.sql,
+                    namespace=namespace,
+                    data_source_id=plan.data_source_id,
+                    admitted_source=source,
+                    source_fingerprint=plan.source_fingerprint,
+                    params=params,
+                    max_rows=max_rows,
+                    timeout_seconds=timeout_seconds,
+                )
+            return await self._source_db.execute(
+                plan.sql,
+                namespace=namespace,
+                data_source_id=plan.data_source_id,
+                params=params,
+                max_rows=max_rows,
+                timeout_seconds=timeout_seconds,
+            )
+        if plan.route == "redshift":
+            if self._redshift is None or self._sources is None:
+                raise SourceRouteError("sealed source route is unavailable")
+            source = await self._sources.admission_source(namespace, plan.data_source_id)
+            if not source or self._source_fingerprint(source, route="redshift") != plan.source_fingerprint:
+                raise SourceRouteError("sealed source route changed before submission")
+            logger.info("composite_dispatch", route="redshift_serverless", data_source_id=plan.data_source_id)
+            if isinstance(self._redshift, RedshiftDataAPIExecutor):
+                # Submit the authorized plan text unchanged, as the Athena and JDBC
+                # sealed routes do. ``execute`` would prepare it again, so the bytes
+                # submitted would not be the bytes the plan's final ``evaluate`` read
+                # (the review's sent-text requirement). ``execute_prepared`` re-runs the grant
+                # and system-catalog checks on those exact bytes.
+                workgroup, glue_database = self._redshift_execution_identity(source)
+                return await self._redshift.execute_prepared(
+                    plan.sql,
+                    namespace=namespace,
+                    data_source_id=plan.data_source_id,
+                    workgroup=workgroup,
+                    glue_database=glue_database,
+                    params=params,
+                    max_rows=max_rows,
+                    timeout_seconds=timeout_seconds,
+                )
+            return await self._redshift.execute(
+                plan.sql,
+                namespace=namespace,
+                data_source_id=plan.data_source_id,
+                params=params,
+                max_rows=max_rows,
+                timeout_seconds=timeout_seconds,
+            )
+        if plan.route != "athena":
+            raise SourceRouteError("sealed query route is unavailable")
+        logger.info("composite_dispatch", route="athena_federation", data_source_id=plan.data_source_id)
+        if isinstance(self._athena, AthenaQueryExecutor):
+            # Submit the authorized plan text unchanged. ``execute`` would prepare it
+            # again, and a second preparation can return a different text, so the bytes
+            # submitted would not be the bytes the plan's final ``evaluate`` read
+            # (the review's sent-text requirement). The JDBC and Redshift sealed routes already
+            # submit their plan text unchanged; this makes Athena match them.
+            return await self._athena.execute_prepared(
+                plan.sql,
+                namespace=namespace,
+                data_source_id=plan.data_source_id,
+                max_rows=max_rows,
+                timeout_seconds=timeout_seconds,
+            )
+        return await self._athena.execute(
+            plan.sql,
+            namespace=namespace,
+            data_source_id=plan.data_source_id,
+            max_rows=max_rows,
+            timeout_seconds=timeout_seconds,
+        )
+
+    async def _prepare_jdbc_metric_query(
+        self,
+        sql: str,
+        *,
+        namespace: str,
+        data_source_id: str,
+        source: dict[str, Any],
+        max_rows: int,
+        athena_sql: str | None,
+    ) -> PreparedQueryPlan:
+        """Transpile, scope, qualify, and cap a direct-engine statement."""
+        target_dialect = self._target_dialect_for_source(source)
+        try:
+            transpiled_sql = sqlglot.transpile(sql, read="trino", write=target_dialect, identify=False)[0]
+        except sqlglot.errors.SqlglotError as exc:
+            logger.warning(
+                "jdbc_trino_transpile_failed_fallback_athena",
+                target_dialect=target_dialect,
+                sql_len=len(sql),
+                error_type=type(exc).__name__,
+            )
+            return self._prepare_athena_metric_query(
+                athena_sql or sql, data_source_id=data_source_id, max_rows=max_rows
+            )
+
+        discovered = source.get("discoveredSchemas")
+        discovered_list = discovered if isinstance(discovered, list) else []
+        selected_schemas = frozenset(str(schema).lower() for schema in discovered_list if isinstance(schema, str))
+        onboarded_schemas = tuple(
+            {str(schema).lower(): str(schema) for schema in discovered_list if isinstance(schema, str)}.values()
+        )
+        self._firewall.reject_engine_system_references(sql, dialect=target_dialect)
+        await self._authorize_qualified_references(sql, namespace, selected_schemas)
+        executable_sql = self._qualify_bare_jdbc_tables(
+            transpiled_sql,
+            namespace=namespace,
+            onboarded_schemas=onboarded_schemas,
+            dialect=target_dialect,
+        )
+        adapter = get_adapter(self._source_engine(source))
+        executable_sql = adapter.inject_limit(executable_sql, max_rows + 1)
+        if self._reference_signature(sql, "trino") != self._reference_signature(executable_sql, target_dialect):
+            raise SourceRouteError("route preparation changed governed SQL references")
+        # The bare-name signature above cannot see a relation moved to ANOTHER schema
+        # with the same table and column names, which is what the review's run of these
+        # plan functions got through. Decide the namespace scope on the plan text, in
+        # the engine dialect, so a qualifier the render introduced must belong to this
+        # namespace's sources (the review's sealed-plan requirement).
+        await self._authorize_qualified_references(executable_sql, namespace, selected_schemas, dialect=target_dialect)
+        self._check_rendered_jdbc_sql(
+            sql,
+            executable_sql,
+            dialect=target_dialect,
+            namespace=namespace,
+            data_source_id=data_source_id,
+        )
+        return PreparedQueryPlan(
+            sql=executable_sql,
+            dialect=target_dialect,
+            route="jdbc",
+            data_source_id=data_source_id,
+            source_fingerprint=self._source_fingerprint(source, route="jdbc"),
+        )
+
+    @staticmethod
+    def _prepare_athena_metric_query(
+        sql: str,
+        *,
+        data_source_id: str,
+        max_rows: int,
+    ) -> PreparedQueryPlan:
+        prepared = AthenaQueryExecutor.prepare_sql(sql, max_rows)
+        if CompositeQueryExecutor._reference_signature(sql, "trino") != CompositeQueryExecutor._reference_signature(
+            prepared, "trino"
+        ):
+            raise SourceRouteError("route preparation changed governed SQL references")
+        return PreparedQueryPlan(
+            sql=prepared,
+            dialect="trino",
+            route="athena",
+            data_source_id=data_source_id,
+        )
+
+    def _source_engine(self, source: dict[str, Any]) -> str:
+        if self._sources is None:
+            return "POSTGRESQL"
+        config = self._sources.parse_configuration(source)
+        return str(config.get("engine", "")).upper() or "POSTGRESQL"
+
+    def _redshift_database(self, source: dict[str, Any]) -> str:
+        database = str(source.get("athenaDatabase") or source.get("glueDatabaseName") or "")
+        if database or self._sources is None:
+            return database
+        config = self._sources.parse_configuration(source)
+        return str(config.get("databaseName") or "")
+
+    def _source_fingerprint(self, source: dict[str, Any], *, route: str) -> tuple[object, ...]:
+        """Return the admitted route identity that must remain stable until dispatch."""
+        discovered = source.get("discoveredSchemas")
+        schemas = tuple(str(schema) for schema in discovered) if isinstance(discovered, list) else ()
+        common_identity = (
+            str(source.get("sourceId") or str(source.get("SK") or "").removeprefix("SRC#")),
+            str(source.get("namespace") or source.get("namespaceName") or ""),
+            str(source.get("queryEngine") or "").upper(),
+            source.get("queryable") is True,
+            str(source.get("status") or ""),
+            str(source.get("athenaDataCatalogName") or ""),
+            schemas,
+            self._source_engine(source),
+        )
+        if route == "jdbc":
+            return common_identity + self._jdbc_execution_identity(source)
+        if route == "redshift":
+            return common_identity + self._redshift_execution_identity(source)
+        raise SourceRouteError("sealed query route is unavailable")
+
+    def _jdbc_execution_identity(self, source: dict[str, Any]) -> tuple[object, ...]:
+        """Canonicalize every source field consumed to select a JDBC connection."""
+        config = self._sources.parse_configuration(source) if self._sources is not None else {}
+        engine = self._source_engine(source)
+        port = config.get("port") or get_adapter(engine).default_port
+        try:
+            canonical_port: object = int(port)
+        except (TypeError, ValueError):
+            canonical_port = str(port or "")
+        discovered = source.get("discoveredSchemas")
+        if engine not in {"POSTGRESQL", "REDSHIFT"}:
+            search_path: object = ""
+        elif isinstance(discovered, list) and discovered:
+            search_path = tuple(str(schema) for schema in discovered)
+        else:
+            search_path = str(config.get("schemaFilter") or config.get("schemaName") or "public")
+        return (
+            str(config.get("host") or ""),
+            canonical_port,
+            str(config.get("databaseName") or ""),
+            str(config.get("credentialSecretArn") or ""),
+            search_path,
+        )
+
+    def _redshift_execution_identity(self, source: dict[str, Any]) -> tuple[str, str]:
+        """Canonicalize the workgroup and Glue database consumed by Redshift."""
+        return (
+            str(source.get("redshiftWorkgroup") or ""),
+            self._redshift_database(source),
+        )
+
+    @staticmethod
+    def _reference_signature(sql: str, dialect: str) -> tuple[frozenset[str], frozenset[str]] | None:
+        try:
+            parsed = cast(sqlglot.exp.Expression, sqlglot.parse_one(sql, read=dialect))
+            tables = frozenset(table.name.lower() for table in real_tables(parsed))
+            columns = frozenset(column.name.lower() for column in parsed.find_all(sqlglot.exp.Column) if column.name)
+        except (sqlglot.errors.SqlglotError, RecursionError):
+            return None
+        return tables, columns
 
     async def execute(
         self,
@@ -114,8 +489,8 @@ class CompositeQueryExecutor:
             and self._sources
             and (not data_source_id or data_source_id == "default")
         ):
-            catalogs_check, _ = self._catalog_analysis(sql)
-            if not catalogs_check:
+            catalogs_check, has_bare_table = self._catalog_analysis(sql)
+            if has_bare_table and not catalogs_check:
                 sole_source, sole_source_record = await self._resolve_sole_jdbc_source(namespace)
                 if sole_source:
                     resolved_source_id = sole_source
@@ -175,14 +550,60 @@ class CompositeQueryExecutor:
             # authorized scope and execute unauthorized on the source credential.
             # Checked on the pre-transpile Trino SQL, which carries the qualifiers.
             discovered_schemas = jdbc_source.get("discoveredSchemas")
+            discovered_list = discovered_schemas if isinstance(discovered_schemas, list) else []
             selected_source_schemas = frozenset(
-                str(schema).lower()
-                for schema in (discovered_schemas if isinstance(discovered_schemas, list) else [])
-                if isinstance(schema, str)
+                str(schema).lower() for schema in discovered_list if isinstance(schema, str)
             )
+            # Original-case onboarded schemas (deduped case-insensitively), for the
+            # rewrite below: PostgreSQL/Redshift compare a quoted identifier
+            # case-sensitively, so a lowercased schema would miss a mixed-case
+            # onboarded schema ("Sales").
+            onboarded_schemas = tuple(
+                {str(schema).lower(): str(schema) for schema in discovered_list if isinstance(schema, str)}.values()
+            )
+            # Refuse references to the source engine's system catalog on the
+            # direct-JDBC route (see SQLFirewall.reject_engine_system_references).
+            # Log the denial like the namespace-scope sibling below, without the SQL
+            # (it can carry PII), so an operator can see a catalog-probe attempt.
+            try:
+                self._firewall.reject_engine_system_references(sql, dialect=target_dialect)
+            except NamespaceSQLScopeError as exc:
+                logger.warning(
+                    "namespace_scope_denied",
+                    route="jdbc_direct",
+                    check="engine_system_catalog",
+                    namespace=namespace,
+                    data_source_id=resolved_source_id,
+                    target_dialect=target_dialect,
+                    reason=str(exc),
+                )
+                raise
             await self._authorize_qualified_references(sql, namespace, selected_source_schemas)
-            return await self._source_db.execute(  # type: ignore[union-attr]
+            # requires_namespace_scope_check skips the check above for all-bare SQL;
+            # qualify bare tables on the transpiled statement that actually runs.
+            executable_sql = self._qualify_bare_jdbc_tables(
                 transpiled_sql,
+                namespace=namespace,
+                onboarded_schemas=onboarded_schemas,
+                dialect=target_dialect,
+            )
+            # The scope check above read the statement as written; the qualification
+            # step rewrites qualifiers, so decide it again on the text that runs, read
+            # in the engine dialect. A rewritten qualifier is checked for being IN the
+            # namespace rather than for being unchanged, which is what lets a
+            # legitimate re-qualification through (the review's sealed-plan requirement).
+            await self._authorize_qualified_references(
+                executable_sql, namespace, selected_source_schemas, dialect=target_dialect
+            )
+            self._check_rendered_jdbc_sql(
+                sql,
+                executable_sql,
+                dialect=target_dialect,
+                namespace=namespace,
+                data_source_id=resolved_source_id,
+            )
+            return await self._source_db.execute(  # type: ignore[union-attr]
+                executable_sql,
                 namespace=namespace,
                 data_source_id=resolved_source_id,
                 params=params,
@@ -231,11 +652,46 @@ class CompositeQueryExecutor:
             timeout_seconds=timeout_seconds,
         )
 
+    def _check_rendered_jdbc_sql(
+        self,
+        checked_sql: str,
+        executable_sql: str,
+        *,
+        dialect: str,
+        namespace: str,
+        data_source_id: str,
+    ) -> None:
+        """Re-prove the grant, scope and catalog decisions on the text sent to the engine.
+
+        The caller's grant, the namespace scope and the system-catalog check were
+        decided on ``checked_sql`` (Trino, as written). The transpile and the
+        bare-table step render it again, and a render can write a string argument
+        back as SQL. Refuse the statement unless the text that runs reads nothing
+        the checked text did not, and run the catalog check again on that text in
+        the engine's own dialect.
+        """
+        try:
+            self._firewall.require_render_within_checked_references(
+                checked_sql, executable_sql, rendered_dialect=dialect
+            )
+            self._firewall.reject_engine_system_references(executable_sql, dialect=dialect, read=dialect)
+        except (UnsafeSQLError, NamespaceSQLScopeError) as exc:
+            logger.warning(
+                "rendered_sql_denied",
+                route="jdbc_direct",
+                namespace=namespace,
+                data_source_id=data_source_id,
+                target_dialect=dialect,
+                reason=str(exc),
+            )
+            raise
+
     async def _authorize_qualified_references(
         self,
         sql: str,
         namespace: str,
         selected_source_schemas: frozenset[str],
+        dialect: str = "trino",
     ) -> None:
         """Deny qualified references outside ``namespace`` before the JDBC route runs.
 
@@ -267,17 +723,144 @@ class CompositeQueryExecutor:
                 # An explicit 3-part name is still checked catalog-strict.
                 schema_only=True,
                 selected_source_schemas=selected_source_schemas,
+                dialect=dialect,
             )
         except NamespaceSQLScopeError as exc:
             logger.warning(
                 "namespace_scope_denied",
                 route="jdbc_direct",
                 namespace=namespace,
+                read_dialect=dialect,
                 reason=str(exc),
                 native_databases=sorted(scope.native_databases),
                 federated_catalog_schemas=sorted(f"{c}.{d}" for c, d in scope.federated_catalog_schemas),
             )
             raise
+
+    def _qualify_bare_jdbc_tables(
+        self,
+        sql: str,
+        *,
+        namespace: str,
+        onboarded_schemas: tuple[str, ...],
+        dialect: str,
+    ) -> str:
+        """Qualify bare table names to the source's onboarded schema, or refuse.
+
+        On the direct-JDBC route an unqualified, non-CTE table name reaches the
+        source engine with no schema, so the engine's ``search_path``
+        (PostgreSQL/Redshift) or default-schema fallback (SQL Server) decides what
+        it reads — which can be a relation OUTSIDE the onboarded schemas, including
+        the engine's system catalog. This rewrites each bare non-CTE table to the
+        source's onboarded schema when that is unambiguous (exactly one onboarded
+        schema) and raises ``NamespaceSQLScopeError`` when it cannot be placed
+        (zero or several onboarded schemas, with no per-table schema to choose
+        one). It then re-parses and refuses if any bare non-CTE table remains, so
+        the statement handed to the executor carries no unqualified relation.
+
+        The bare tables come from ``qualifier_tables`` rather than ``real_tables``:
+        a reference whose CTE binding differs between engines — ``WITH Orders
+        AS (...) SELECT * FROM ORDERS`` (Postgres folds ``ORDERS`` onto the CTE,
+        the strict rule reads it as a stored table), or a forward reference under
+        ``WITH RECURSIVE`` — is refused rather than silently rewritten to the
+        stored table. Already-qualified onboarded tables keep running.
+
+        The onboarded schema is written in its ORIGINAL case and quoted, because
+        PostgreSQL/Redshift compare a quoted identifier case-sensitively, so a
+        mixed-case schema ("Sales") must be emitted exactly, not lowercased.
+
+        MySQL pins the active database on the connection (``databaseName``), so a
+        bare name there cannot leave the onboarded database; such sources are left
+        unchanged (``dialect == "mysql"``) and scoped by the connection instead.
+        """
+        if dialect == "mysql":
+            return sql
+        try:
+            parsed = sqlglot.parse_one(sql, read=dialect)
+        except (sqlglot.errors.SqlglotError, RecursionError) as exc:
+            logger.warning(
+                "jdbc_bare_table_scope_parse_failed",
+                namespace=namespace,
+                route="jdbc_direct",
+                sql_len=len(sql),
+                error_type=type(exc).__name__,
+            )
+            raise NamespaceSQLScopeError("Unable to verify SQL references for the requested namespace") from exc
+        if parsed is None:
+            logger.warning("jdbc_bare_table_parse_empty", namespace=namespace, route="jdbc_direct")
+            raise NamespaceSQLScopeError("Unable to verify SQL references for the requested namespace")
+
+        try:
+            scoped_tables = qualifier_tables(parsed)
+        except QualificationError as exc:
+            logger.warning("jdbc_bare_table_cte_ambiguous", namespace=namespace, route="jdbc_direct")
+            raise NamespaceSQLScopeError(
+                "SQL reference is not available in the requested namespace: a bare table name differs "
+                "from a common table expression of the same name only in case or quoting (or names a "
+                "later WITH RECURSIVE sibling); spell it exactly as the WITH clause does"
+            ) from exc
+        bare_tables = [t for t in scoped_tables if not t.catalog and not t.db]
+        if not bare_tables:
+            return sql
+
+        bare_names = sorted({t.name for t in bare_tables})
+        if len(onboarded_schemas) != 1:
+            # Zero onboarded schemas, or several with no per-table schema to pick
+            # one: the bare name cannot be placed, so refuse rather than let the
+            # engine resolve it. Name the tables so the caller (and the NL->SQL
+            # loop) knows which references to qualify.
+            logger.warning(
+                "jdbc_bare_table_unplaceable",
+                namespace=namespace,
+                route="jdbc_direct",
+                onboarded_schema_count=len(onboarded_schemas),
+                tables=bare_names,
+            )
+            refs = ", ".join(f'"{name}" (unqualified)' for name in bare_names)
+            raise NamespaceSQLScopeError(
+                f"SQL reference is not available in the requested namespace: {refs}; the selected source "
+                f"has {len(onboarded_schemas)} onboarded schemas, so an unqualified table cannot be placed "
+                "in one — qualify each table with the schema it belongs to"
+            )
+        (schema,) = onboarded_schemas
+        for table in bare_tables:
+            table.set("db", sqlglot.exp.to_identifier(schema, quoted=True))
+        return self._render_qualified_jdbc_tables(parsed, dialect=dialect, namespace=namespace)
+
+    @staticmethod
+    def _render_qualified_jdbc_tables(
+        parsed: sqlglot.exp.Expression,
+        *,
+        dialect: str,
+        namespace: str,
+    ) -> str:
+        """Render and re-prove that every stored table remains qualified."""
+        try:
+            rewritten = parsed.sql(dialect=dialect)
+        except (sqlglot.errors.SqlglotError, RecursionError) as exc:
+            logger.warning(
+                "jdbc_bare_table_rewrite_failed",
+                namespace=namespace,
+                route="jdbc_direct",
+                error_type=type(exc).__name__,
+            )
+            raise NamespaceSQLScopeError("Unable to verify SQL references for the requested namespace") from exc
+
+        # Re-check: the statement that runs must carry no unqualified non-CTE table.
+        try:
+            reparsed = sqlglot.parse_one(rewritten, read=dialect)
+        except (sqlglot.errors.SqlglotError, RecursionError) as exc:
+            logger.warning(
+                "jdbc_bare_table_reparse_failed",
+                namespace=namespace,
+                route="jdbc_direct",
+                error_type=type(exc).__name__,
+            )
+            raise NamespaceSQLScopeError("Unable to verify SQL references for the requested namespace") from exc
+        if reparsed is None or any(not t.catalog and not t.db for t in real_tables(reparsed)):
+            logger.warning("jdbc_bare_table_still_unqualified", namespace=namespace, route="jdbc_direct")
+            raise NamespaceSQLScopeError("SQL reference is not available in the requested namespace")
+        return rewritten
 
     def _select_jdbc_candidate(self, sql: str, data_source_id: str) -> bool:
         """Return True if ``sql`` is a single-source candidate for the JDBC path.
@@ -304,6 +887,15 @@ class CompositeQueryExecutor:
         """
         if not data_source_id or data_source_id == "default":
             return False
+        try:
+            parsed = sqlglot.parse_one(sql, read="trino")
+        except (sqlglot.errors.SqlglotError, RecursionError):
+            return False
+        if parsed is None or not list(real_tables(parsed)):
+            # A table-free statement has no source identity to justify the
+            # executor's JDBC transpile/schema/limit rewrites. Keep it on
+            # Athena, whose preparation is sealed before final authorization.
+            return False
         catalogs, has_bare_table = self._catalog_analysis(sql)
         # ≥2 distinct catalogs is genuinely cross-catalog → Athena.
         if len(catalogs) >= 2:
@@ -325,22 +917,20 @@ class CompositeQueryExecutor:
         signal is ``queryEngine`` (set by the control plane's _resolve_query_engine:
         ``JDBC`` only when a direct dialect exists — PostgreSQL, Redshift, MySQL,
         and SQL Server today (``jdbc.py:DIRECT_QUERY_ENGINES``) —
-        else ``ATHENA``). We additionally require ``queryable is True`` (a JDBC
-        source is only queryable after federation provisioning). A Glue/S3 source,
-        an Athena-engine source, or a not-yet-queryable source → None (Athena).
+        else ``ATHENA``). We additionally require ``queryable is True`` and a
+        non-leaving lifecycle. A Glue/S3 or Athena-engine source returns None so
+        Athena can serve it; a missing, unavailable, not-yet-queryable, or leaving
+        explicit source is refused rather than rerouted.
 
         Returns the fetched source dict so the caller can reuse it (e.g. to resolve
-        the transpile dialect) WITHOUT a second DDB ``get_source`` round-trip on the
-        JDBC fast path. With no registry wired, or any lookup error, we FAIL SAFE to
-        None (never route an unconfirmed source to direct JDBC).
+        the transpile dialect) WITHOUT a second DDB point read on the JDBC fast
+        path. With no registry wired, no direct route is selected.
         """
         if self._sources is None:
             return None
         try:
-            source = await self._sources.get_source(namespace, data_source_id)
+            source = await self._sources.admission_source(namespace, data_source_id)
         except Exception as exc:
-            # Fail-safe to Athena, but keep transient registry errors (throttling,
-            # network) distinguishable from a genuinely missing source in the logs.
             logger.warning(
                 "jdbc_endpoint_check_failed",
                 namespace=namespace,
@@ -348,12 +938,23 @@ class CompositeQueryExecutor:
                 error=type(exc).__name__,
                 error_msg=str(exc),
             )
-            return None
+            raise SourceRouteError("source route is unavailable") from exc
         if not source:
-            return None
+            raise SourceRouteError("source route is unavailable")
+        # A source being deleted must not answer, even while its row lingers with
+        # queryable still set (the worker clears the row last). Refuse before the
+        # queryable/queryEngine checks.
+        if source.get("queryable") is not True or is_source_leaving(source):
+            logger.info(
+                "jdbc_source_not_queryable",
+                namespace=namespace,
+                data_source_id=data_source_id,
+                status=source.get("status"),
+            )
+            raise SourceRouteError("source route is not queryable")
         # queryEngine is a str-enum serialized as "JDBC"/"ATHENA"; compare uppercased.
         query_engine = str(source.get("queryEngine", "")).upper()
-        if query_engine == "JDBC" and source.get("queryable") is True:
+        if query_engine == "JDBC":
             return source
         return None
 
@@ -422,14 +1023,16 @@ class CompositeQueryExecutor:
         Returns the source id when the target Glue source is confirmed
         ``queryEngine=REDSHIFT`` AND ``queryable is True`` — either the explicit
         ``data_source_id``, or the namespace's sole DATABASE source when no id was
-        supplied. Returns "" (→ Athena fallback) for any other case, a missing
-        registry, or a lookup error (fail-safe to Athena, never mis-route).
+        supplied. An explicit source that is missing, unavailable, not queryable,
+        or leaving is refused. A non-Redshift source, missing registry, or
+        unresolved implicit sole-source lookup returns "" for Athena.
         """
         if self._sources is None:
             return ""
+        explicit_source = bool(data_source_id and data_source_id != "default")
         try:
-            if data_source_id and data_source_id != "default":
-                source = await self._sources.get_source(namespace, data_source_id)
+            if explicit_source:
+                source = await self._sources.admission_source(namespace, data_source_id)
             else:
                 source = await self._sources.find_sole_database_source(namespace)
         except Exception as exc:
@@ -440,9 +1043,19 @@ class CompositeQueryExecutor:
                 error=type(exc).__name__,
                 error_msg=str(exc),
             )
+            if explicit_source:
+                raise SourceRouteError("source route is unavailable") from exc
             return ""
         # The Redshift-routing gate (opted-in + queryable). Anything else → "" → Athena.
-        if not source or not self._is_redshift_routed(source):
+        if not source:
+            if explicit_source:
+                raise SourceRouteError("source route is unavailable")
+            return ""
+        if source.get("queryable") is not True or is_source_leaving(source):
+            if explicit_source:
+                raise SourceRouteError("source route is not queryable")
+            return ""
+        if not self._is_redshift_routed(source):
             return ""
         # Return the resolved sourceId; never echo back a "default"/empty caller
         # value (that would re-trigger the executor's weaker sole-source lookup).
@@ -485,8 +1098,7 @@ class CompositeQueryExecutor:
     def _catalog_analysis(self, sql: str) -> tuple[set[str], bool]:
         """Return (distinct catalog prefixes, any-bare-table-present) for ``sql``.
 
-        Reuses the firewall's AST table extraction (qualified ``catalog.db.table``
-        / ``db.table`` / bare ``table`` names) — never re-parses.
+        Uses the same CTE-aware stored-table oracle as final route admission.
 
         Only a THREE-part ``catalog.schema.table`` name carries a catalog: its
         first segment is the Athena catalog and is counted. A TWO-part
@@ -501,13 +1113,18 @@ class CompositeQueryExecutor:
         """
         catalogs: set[str] = set()
         has_bare_table = False
-        for qualified in self._firewall.extract_tables(sql):
-            parts = qualified.split(".")
-            if len(parts) >= 3:
-                catalogs.add(parts[0])
-            elif len(parts) == 1:
+        try:
+            parsed = sqlglot.parse_one(sql, read="trino")
+        except (sqlglot.errors.SqlglotError, RecursionError):
+            return catalogs, has_bare_table
+        if parsed is None:
+            return catalogs, has_bare_table
+        for table in real_tables(parsed):
+            if table.catalog:
+                catalogs.add(table.catalog)
+            elif not table.db:
                 has_bare_table = True
-            # len(parts) == 2 → schema.table, single implicit catalog: neither.
+            # schema.table has one implicit catalog: neither.
         return catalogs, has_bare_table
 
     async def resolve_target_dialect(self, namespace: str, data_source_id: str = "") -> str:

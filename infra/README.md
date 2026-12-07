@@ -204,9 +204,14 @@ these:
    waits for them before step 8.
 3. **Delete VKG's per-namespace ECS services** and wait for them to
    reach `INACTIVE`. These are created outside CFN by the VKG reload
-   Lambda reacting to `ontology.published` events, so ECS's
-   `DeleteCluster` fails with `ClusterContainsServicesException` while
-   any are active.
+   Lambda reacting to `ontology.deployed` events (a version deployed, or
+   the domain ontology deleted with `version: null`). The Lambda decides
+   from the VKG files in the namespace's `latest/`: it reloads the
+   service when they are loadable and scales it to zero (desired count
+   and autoscaling MinCapacity 0) when they are gone. A service scaled to
+   zero still exists, so ECS's `DeleteCluster` fails with
+   `ClusterContainsServicesException` while any are active. See
+   `packages/vkg/README.md` ("Image Reloads and the Scheduled Sweep").
 4. **Delete the Cloud Map services** inside the private DNS namespace. CFN
    owns the namespace (network stack) but not the services the VKG reload
    Lambda registers in it, and `DeleteNamespace` fails while any remain.
@@ -253,7 +258,9 @@ these:
    AgentCore's ENIs still hold (retained: `RemovalPolicy.RETAIN` in
    `lib/utils/agentcore-teardown.ts`, or `--retain-resources` for a deployment
    created before that), a Runtime AgentCore is still deleting (retained), and
-   an access-log bucket that refilled after its auto-delete (emptied). Getting
+   an access-log bucket that refilled after its auto-delete (emptied, every
+   version, and only when the stack is in the approved account and the bucket
+   is one of that stack's own access-log buckets by full name; never in prod). Getting
    serve deleted matters beyond serve: it imports exports from storage, authnz
    and network, and CFN deletes none of those while serve exists.
 
@@ -292,10 +299,13 @@ these:
    (exit 1, never 3) and prints their IDs and the commands. An imported VPC is
    left alone. See [GuardDuty Runtime Monitoring endpoint blocks the VPC](../external-docs/content/deploying.md#guardduty-runtime-monitoring-endpoint-blocks-the-vpc).
 
-Prompts for confirmation before starting (skip with `SCL_DESTROY_YES=1`,
-e.g. in CI). Every step is idempotent: re-running the script picks up from an
-already-deleted or in-progress state. The variables are listed in the same
-section of the deployment guide.
+Prompts for confirmation before starting, naming the account. To skip the
+prompt (e.g. in CI), and in any run without a terminal, set both
+`SCL_DESTROY_YES=1` and `SCL_DESTROY_ACCOUNT=<account id>`; the script stops
+before deleting anything when that is not the credentials' account. Every step
+is idempotent: re-running the script picks up from an already-deleted or
+in-progress state. The variables are listed in the same section of the
+deployment guide.
 
 CDK destroys stacks in reverse of the dependency graph: the `addDependency()`
 calls in `bin/app.ts` plus the dependencies cross-stack references create

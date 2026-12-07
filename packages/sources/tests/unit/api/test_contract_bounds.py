@@ -49,7 +49,7 @@ _SH = "coa_sources.api.sources_handler"
 
 # Operations whose handler validates the whole body with the generated model,
 # so every bound (and type) is already enforced there.
-_FULLY_VALIDATED = {"CreateSource", "RescanSource"}
+_FULLY_VALIDATED = {"CreateSource", "RescanSource", "StopSourceIngestion"}
 
 
 def _text(name: str) -> str:

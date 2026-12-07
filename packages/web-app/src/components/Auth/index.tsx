@@ -119,7 +119,10 @@ export const Auth: React.FC<AuthProps> = ({ children, applicationName }) => {
   }
 
   return (
-    <UserProvider oidcConfig={runtimeContext.oidcConfig}>
+    <UserProvider
+      oidcConfig={runtimeContext.oidcConfig}
+      groupClaim={runtimeContext.groupClaim}
+    >
       {children}
     </UserProvider>
   );

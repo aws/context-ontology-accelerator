@@ -7,7 +7,7 @@ import { expect, type Page } from "@playwright/test";
  * Page Object for the Metrics feature.
  * Routes: /namespaces/:id/metrics, /metrics/create, /metrics/:name, /edit
  *
- * The list has Import OSI / Export OSI / Create metric actions and a multi-
+ * The list has Import / Export / Create metric actions (U2) and a multi-
  * select table with a bulk-delete modal. The create form needs a name,
  * description, data source, source table, and one dialect expression — so it
  * requires an APPROVED database source to exist.
@@ -26,9 +26,17 @@ export class MetricsPage {
     return this.page.getByRole("row").filter({ hasText: name });
   }
 
-  /** The Export OSI button (disabled when the namespace has no metrics). */
+  /** The one Export button; it opens the format choice. */
   get exportButton() {
-    return this.page.getByRole("button", { name: "Export OSI" });
+    return this.page.getByRole("button", { name: "Export", exact: true });
+  }
+
+  /** Open Export; returns the dialog, whose OSI 1.0 format is unavailable when the namespace has no metrics. */
+  async openExport() {
+    await this.exportButton.click();
+    const dialog = this.page.getByRole("dialog", { name: "Export metrics" });
+    await expect(dialog).toBeVisible();
+    return dialog;
   }
 
   /**
@@ -59,7 +67,7 @@ export class MetricsPage {
     await this.page.getByRole("option").first().click();
 
     await this.page
-      .getByPlaceholder("SUM(orders.total_amount)")
+      .getByPlaceholder("SELECT SUM(total_amount) FROM orders")
       .fill(opts.expression);
 
     await this.page
@@ -124,5 +132,26 @@ export class MetricsPage {
     // The modal closes once the delete returns, which takes longer than the
     // default 5 s on a deployed stack.
     await expect(modal).toBeHidden({ timeout: 30_000 });
+  }
+
+  /** Export every metric as OSI 1.0; returns the download's suggested name. */
+  async exportOsi(): Promise<string> {
+    const dialog = await this.openExport();
+    await dialog.getByRole("radio", { name: /^OSI 1\.0 \(YAML\)/ }).check();
+    const downloadPromise = this.page.waitForEvent("download");
+    await dialog.getByRole("button", { name: "Export", exact: true }).click();
+    const download = await downloadPromise;
+    return download.suggestedFilename();
+  }
+
+  /** Open the one Import and upload a file; its format is read from the file. */
+  async importOsi(filePath: string): Promise<void> {
+    await this.page
+      .getByRole("button", { name: "Import", exact: true })
+      .click();
+    const modal = this.page.getByRole("dialog", { name: "Import metrics" });
+    await expect(modal).toBeVisible();
+    await modal.locator('input[type="file"]').setInputFiles(filePath);
+    await modal.getByRole("button", { name: "Import", exact: true }).click();
   }
 }

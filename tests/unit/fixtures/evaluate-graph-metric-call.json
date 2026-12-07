@@ -1,0 +1,25 @@
+{
+  "_comment": "The Evaluate panel's real call for a governed graph metric and the answer it must get. documents: what makes the affinity demo's graph metrics (import over the demo catalog, source affinity_graph). catalog: the slice of GetEvaluateCatalog the panel builds the call from (metric ids differ from names: the panel sends ids). calls: panel choices, the exact body buildRequest sends, and the answer, computed by hand from packages/metric-graph/tests/fixtures/affinity/data.json (households with a youtube score > 0.8 are H01 H02 H03 H04 H05 H08 H30 H32 H34; their 27 app affinity scores sum to 20.85; 20.85/27 = 0.7722 at scale 4; no youtube score is > 1). Pinned by packages/web-app/src/pages/EvaluatePanel.graph-metric.test.ts and packages/metric-service/tests/unit/test_graph_route_metrics.py.",
+  "documents": [
+    {"kind": "dataset", "key": "app_affinities", "document": {"name": "app_affinities", "source": {"dataSourceId": "affinity_graph", "graphClass": "https://example.test/affinity/schema/AppAffinity"}, "primaryKey": ["affinity"], "fields": [{"name": "affinity", "datatype": "iri"}, {"name": "score", "datatype": "decimal", "expr": {"predicate": "https://example.test/affinity/schema/score"}, "scale": 2}]}},
+    {"kind": "relationship", "key": "affinity_of", "document": {"name": "affinity_of", "from": "app_affinities", "to": "households", "cardinality": "MANY_TO_ONE", "graph": {"predicate": "https://example.test/affinity/schema/appAffinity", "direction": "OBJECT_TO_SUBJECT"}}},
+    {"kind": "metric", "key": "01JGRAPHMETRICTOTAL0000000", "document": {"name": "app_affinity_total", "dataset": "app_affinities", "measure": {"agg": "SUM", "field": "app_affinities.score"}}},
+    {"kind": "metric", "key": "01JGRAPHMETRICMEAN00000000", "document": {"name": "app_affinity_mean", "dataset": "app_affinities", "measure": {"agg": "AVG", "field": "app_affinities.score"}, "scale": 4}}
+  ],
+  "catalog": {
+    "entities": [{"entityId": "household", "name": "household"}],
+    "segments": [
+      {"segmentId": "appAffinity", "name": "appAffinity", "scope": {"entityId": "household"}, "parameters": [{"name": "app", "type": "entity"}, {"name": "minScore", "type": "number"}]}
+    ],
+    "metrics": [
+      {"metricId": "01JGRAPHMETRICTOTAL0000000", "name": "app_affinity_total"},
+      {"metricId": "01JGRAPHMETRICMEAN00000000", "name": "app_affinity_mean"}
+    ]
+  },
+  "calls": [
+    {"name": "sum", "choices": {"conditions": [{"segmentId": "appAffinity", "preset": "", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": "0.8"}}], "logic": "AND", "metric": "01JGRAPHMETRICTOTAL0000000", "groupBy": "", "grain": "", "start": "", "end": ""}, "body": {"entity": "household", "segments": [{"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": 0.8}}], "metrics": ["01JGRAPHMETRICTOTAL0000000"]}, "answer": {"status": "ok", "value": "20.85"}, "summary": "20.85"},
+    {"name": "avg", "choices": {"conditions": [{"segmentId": "appAffinity", "preset": "", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": "0.8"}}], "logic": "AND", "metric": "01JGRAPHMETRICMEAN00000000", "groupBy": "", "grain": "", "start": "", "end": ""}, "body": {"entity": "household", "segments": [{"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": 0.8}}], "metrics": ["01JGRAPHMETRICMEAN00000000"]}, "answer": {"status": "ok", "value": {"avg": "0.7722", "sum": "20.85", "count": 27}}, "summary": "0.7722 (sum 20.85 over 27)"},
+    {"name": "sum-empty", "choices": {"conditions": [{"segmentId": "appAffinity", "preset": "", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": "1"}}], "logic": "AND", "metric": "01JGRAPHMETRICTOTAL0000000", "groupBy": "", "grain": "", "start": "", "end": ""}, "body": {"entity": "household", "segments": [{"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": 1}}], "metrics": ["01JGRAPHMETRICTOTAL0000000"]}, "answer": {"status": "ok", "value": null}, "summary": "No value"},
+    {"name": "avg-empty", "choices": {"conditions": [{"segmentId": "appAffinity", "preset": "", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": "1"}}], "logic": "AND", "metric": "01JGRAPHMETRICMEAN00000000", "groupBy": "", "grain": "", "start": "", "end": ""}, "body": {"entity": "household", "segments": [{"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": 1}}], "metrics": ["01JGRAPHMETRICMEAN00000000"]}, "answer": {"status": "ok", "value": {"avg": null, "sum": null, "count": 0}}, "summary": "No value"}
+  ]
+}

@@ -8,11 +8,20 @@ import {
   useMutation,
   useQueryClient,
 } from "@tanstack/react-query";
+import { uploadMetricFile } from "./metric-upload";
 import { useApiClient } from "@components/ApiClientProvider";
 import type {
   MetricDefinition as _MetricDefinition,
   MetricDialect as _MetricDialect,
   MetricAiContext as _MetricAiContext,
+  FragmentSpec as _FragmentSpec,
+  Metric as _Metric,
+  MetricSqlBody as _MetricSqlBody,
+  MetricSparqlBody as _MetricSparqlBody,
+  MetricFragmentBody as _MetricFragmentBody,
+  MetricAggregateBody as _MetricAggregateBody,
+  MetricAggregateMeasure as _MetricAggregateMeasure,
+  AggregateFilter as _AggregateFilter,
   CreateMetricInput as _CreateMetricInput,
 } from "@coa/control-plane-client";
 
@@ -21,6 +30,7 @@ import type {
 
 export type MetricDialect = Required<_MetricDialect>;
 export type MetricAiContext = _MetricAiContext;
+export type FragmentSpec = _FragmentSpec;
 
 export interface MetricDefinition extends Required<
   Pick<
@@ -39,16 +49,97 @@ export interface MetricDefinition extends Required<
   effectiveFrom?: string;
 }
 
+/** `T` with the members `K` present: the generator types every member as possibly `undefined`. */
+type Present<T, K extends keyof T> = Omit<T, K> & {
+  [P in K]-?: NonNullable<T[P]>;
+};
+
+interface MetricSqlBody extends Omit<
+  Present<_MetricSqlBody, "dataSourceId">,
+  "expression"
+> {
+  expression?: { dialects: MetricDialect[] };
+}
+interface MetricAggregateBody extends Omit<
+  _MetricAggregateBody,
+  "measure" | "filters"
+> {
+  measure: Present<_MetricAggregateMeasure, "agg">;
+  filters?: Present<_AggregateFilter, "segment">[];
+}
+
+/** A metric of any kind as `?view=models` reads it: the Smithy `Metric`. Exactly one body member is set; schema the
+ *  caller may not see is withheld inside it. */
+export interface Metric extends Omit<
+  Present<_Metric, "metricId" | "name" | "kind" | "revision">,
+  "sql" | "sparql" | "fragment" | "aggregate"
+> {
+  sql?: MetricSqlBody;
+  sparql?: Present<_MetricSparqlBody, "dataSourceId">;
+  fragment?: Present<_MetricFragmentBody, "dataSourceId">;
+  aggregate?: MetricAggregateBody;
+}
+
+/** A metric as the metric pages show it: main's members, plus the body of a fragment metric. */
+export interface MetricRecord extends MetricDefinition {
+  /** Present on fragment (parameterized) metrics, which carry no SQL of their own. */
+  fragment?: FragmentSpec;
+}
+
+/** The metric pages' record of a raw SQL or fragment metric; null for the governed kinds, listed with the governed
+ *  model. A withheld body reads as main's withheld shape: no dialects and an empty source table. */
+export function metricRecord(model: Metric): MetricRecord | null {
+  const body = model.sql ?? model.fragment;
+  if (!body) return null;
+  return {
+    name: model.name,
+    label: model.label,
+    description: model.description ?? "",
+    expression: model.sql?.expression ?? { dialects: [] },
+    dataSourceId: body.dataSourceId,
+    sourceTable: body.sourceTable ?? "",
+    defaultTimeGrain: model.defaultTimeGrain,
+    unit: model.unit,
+    returnType: model.returnType,
+    aiContext: model.aiContext,
+    ontologyConcepts: model.ontologyConcepts,
+    definedBy: model.definedBy,
+    effectiveFrom: model.effectiveFrom,
+    fragment: model.fragment?.spec,
+  };
+}
+
 /** Input for create/update — excludes namespaceId (passed via URL). */
 export type CreateMetricInput = Omit<_CreateMetricInput, "namespaceId">;
 
 export interface CreateMetricOutput {
-  metric: MetricDefinition;
+  metric: MetricRecord;
   warnings?: Array<{ field: string; message: string; severity: string }>;
 }
 
+/** What CreateMetric and UpdateMetric answer: a raw SQL metric in main's shape (`metric`), another kind (a fragment
+ *  metric) as `view=models` reads it (`model`). */
+interface WriteMetricAnswer {
+  metric?: MetricRecord;
+  model?: Metric;
+  warnings?: CreateMetricOutput["warnings"];
+}
+
+/** A write's answer as the metric pages read it: a `model` answer becomes the metric's record. */
+function written(answer: WriteMetricAnswer): CreateMetricOutput {
+  if (!answer.model) {
+    const metric = answer.metric;
+    if (!metric) throw new Error("Metric write answer carried no metric");
+    return answer.warnings ? { metric, warnings: answer.warnings } : { metric };
+  }
+  const metric = metricRecord(answer.model);
+  if (!metric)
+    throw new Error(`Metric ${answer.model.name} is a governed metric`);
+  return answer.warnings ? { metric, warnings: answer.warnings } : { metric };
+}
+
 export interface ListMetricsOutput {
-  metrics: MetricDefinition[];
+  metrics: MetricRecord[];
   nextToken?: string;
 }
 
@@ -76,18 +167,44 @@ export interface ExportOsiOutput {
   content: string;
 }
 
+/** A 400 for a nextToken: one the other metric API version issued, across an upgrade or a rollback. */
+function isRefusedToken(error: unknown): boolean {
+  return (error as { status?: unknown } | null)?.status === 400;
+}
+
 export function useListMetrics(namespaceId: string, maxResults = 50) {
   const client = useApiClient();
+  const queryClient = useQueryClient();
 
   return useInfiniteQuery<ListMetricsOutput, Error>({
     queryKey: ["metrics", namespaceId],
     queryFn: async ({ pageParam }) => {
       const params = new URLSearchParams();
       params.set("maxResults", String(maxResults));
+      params.set("view", "models");
       if (pageParam) params.set("nextToken", pageParam as string);
-      return client.get<ListMetricsOutput>(
-        `/namespaces/${namespaceId}/metrics?${params.toString()}`,
-      );
+      let page: {
+        models?: Metric[];
+        metrics?: MetricRecord[];
+        nextToken?: string;
+      };
+      try {
+        page = await client.get(
+          `/namespaces/${namespaceId}/metrics?${params.toString()}`,
+        );
+      } catch (error) {
+        if (!pageParam || !isRefusedToken(error)) throw error;
+        // The API changed version between two pages, so its token is refused: list again from the first page.
+        void queryClient.resetQueries({ queryKey: ["metrics", namespaceId] });
+        return { metrics: [] };
+      }
+      // A v0.3.11 metric API (mid-upgrade or after a rollback) ignores `view` and answers `metrics` alone.
+      const metrics = page.models
+        ? page.models.flatMap((m) => metricRecord(m) ?? [])
+        : (page.metrics ?? []);
+      return page.nextToken
+        ? { metrics, nextToken: page.nextToken }
+        : { metrics };
     },
     getNextPageParam: (lastPage) => lastPage.nextToken,
     initialPageParam: undefined as string | undefined,
@@ -98,12 +215,18 @@ export function useListMetrics(namespaceId: string, maxResults = 50) {
 export function useGetMetric(namespaceId: string, name: string) {
   const client = useApiClient();
 
-  return useQuery<{ metric: MetricDefinition }, Error>({
+  return useQuery<{ metric: MetricRecord }, Error>({
     queryKey: ["metrics", namespaceId, name],
-    queryFn: () =>
-      client.get<{ metric: MetricDefinition }>(
-        `/namespaces/${namespaceId}/metrics/${name}`,
-      ),
+    queryFn: async () => {
+      const answer = await client.get<{
+        model?: Metric;
+        metric?: MetricRecord;
+      }>(`/namespaces/${namespaceId}/metrics/${name}?view=models`);
+      // A v0.3.11 metric API ignores `view` and answers `metric` alone.
+      const metric = answer.model ? metricRecord(answer.model) : answer.metric;
+      if (!metric) throw new Error(`Metric ${name} is a governed metric`);
+      return { metric };
+    },
     enabled: !!namespaceId && !!name,
   });
 }
@@ -113,10 +236,12 @@ export function useCreateMetric(namespaceId: string) {
   const queryClient = useQueryClient();
 
   return useMutation<CreateMetricOutput, Error, CreateMetricInput>({
-    mutationFn: (input) =>
-      client.post<CreateMetricOutput>(
-        `/namespaces/${namespaceId}/metrics`,
-        input,
+    mutationFn: async (input) =>
+      written(
+        await client.post<WriteMetricAnswer>(
+          `/namespaces/${namespaceId}/metrics`,
+          input,
+        ),
       ),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["metrics", namespaceId] });
@@ -129,16 +254,20 @@ export function useUpdateMetric(namespaceId: string, name: string) {
   const queryClient = useQueryClient();
 
   return useMutation<CreateMetricOutput, Error, CreateMetricInput>({
-    mutationFn: (input) =>
-      client.put<CreateMetricOutput>(
-        `/namespaces/${namespaceId}/metrics/${name}`,
-        input,
+    mutationFn: async (input) =>
+      written(
+        await client.put<WriteMetricAnswer>(
+          `/namespaces/${namespaceId}/metrics/${name}`,
+          input,
+        ),
       ),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["metrics", namespaceId] });
       queryClient.invalidateQueries({
         queryKey: ["metrics", namespaceId, name],
       });
+      // The metric page's Definition (JSON/YAML) text is the export route's, read again after a save.
+      queryClient.invalidateQueries({ queryKey: ["definition-text"] });
     },
   });
 }
@@ -148,8 +277,11 @@ export function useDeleteMetric(namespaceId: string) {
   const queryClient = useQueryClient();
 
   return useMutation<void, Error, string>({
+    // view=models: the metric pages read every kind through it (no view deletes every kind too; view=metrics only raw SQL).
     mutationFn: (metricName: string) =>
-      client.del<void>(`/namespaces/${namespaceId}/metrics/${metricName}`),
+      client.del<void>(
+        `/namespaces/${namespaceId}/metrics/${metricName}?view=models`,
+      ),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["metrics", namespaceId] });
     },
@@ -220,13 +352,32 @@ export function useBulkDeleteMetrics(namespaceId: string) {
     mutationFn: (input) =>
       bulkDeleteInBatches(input, (body) =>
         client.post<BulkDeleteOutput>(
-          `/namespaces/${namespaceId}/bulk-delete-metrics`,
+          `/namespaces/${namespaceId}/bulk-delete-metrics?view=models`,
           body,
         ),
       ),
     // Settled, not success: a batched delete that fails part-way has still
     // removed the metrics in its earlier batches.
     onSettled: () => {
+      queryClient.invalidateQueries({ queryKey: ["metrics", namespaceId] });
+    },
+  });
+}
+
+export function useImportOsi(namespaceId: string) {
+  const client = useApiClient();
+  const queryClient = useQueryClient();
+
+  return useMutation<ImportOsiOutput, Error, string>({
+    mutationFn: async (content: string) => {
+      if (new Blob([content]).size > 5 * 1024 * 1024)
+        throw new Error("Inline OSI content exceeds the 5 MiB limit.");
+      return client.post<ImportOsiOutput>(
+        `/namespaces/${namespaceId}/import-osi`,
+        { content },
+      );
+    },
+    onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["metrics", namespaceId] });
     },
   });
@@ -244,20 +395,7 @@ export function useImportOsiFile(namespaceId: string) {
 
   return useMutation<ImportOsiOutput, Error, File>({
     mutationFn: async (file: File) => {
-      const { uploadUrl, s3Key } = await client.post<{
-        uploadUrl: string;
-        s3Key: string;
-      }>(`/namespaces/${namespaceId}/import-osi/upload-url`, {
-        filename: file.name,
-      });
-      const uploadResponse = await fetch(uploadUrl, {
-        method: "PUT",
-        body: file,
-        headers: { "Content-Type": "application/x-yaml" },
-      });
-      if (!uploadResponse.ok) {
-        throw new Error(`S3 upload failed: ${uploadResponse.status}`);
-      }
+      const s3Key = await uploadMetricFile(client, namespaceId, file);
       return client.post<ImportOsiOutput>(
         `/namespaces/${namespaceId}/import-osi`,
         { s3Key },
@@ -270,6 +408,8 @@ export function useImportOsiFile(namespaceId: string) {
     },
   });
 }
+
+export { useImportOsiFile as useImportOsiViaS3 };
 
 /** Poll an import job until it completes. */
 export function useGetImportJob(namespaceId: string, jobId: string | null) {

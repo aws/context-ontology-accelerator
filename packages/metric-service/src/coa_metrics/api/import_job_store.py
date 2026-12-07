@@ -20,6 +20,8 @@ import boto3
 import structlog
 from botocore.exceptions import BotoCoreError, ClientError
 
+from coa_metrics.api.import_s3_key import is_immutable_version
+
 logger = structlog.get_logger(__name__)
 
 _TABLE_NAME = os.environ.get("IMPORT_JOBS_TABLE", "coa-dev-metric-import-jobs")
@@ -370,6 +372,44 @@ def _is_conditional_failure(exc: ClientError) -> bool:
     return exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
 
 
+# Written on every job this release creates. A job carrying neither this nor ``metricGrant`` was written by the
+# previous release (``metric_grant.for_job``).
+JOB_SCHEMA = 2
+
+JOB_WARNINGS_STORED = 100
+"""The warnings a job keeps: the file's own first, then each chunk's share. ``warningsTotal`` counts them all. A
+chunk's errors are kept to the same share and counted in ``errorsTotal``."""
+JOB_WARNING_BYTES = 500
+"""The longest warning or error a job keeps, in UTF-8 bytes; a longer one is cut there. With ``JOB_WARNINGS_STORED``
+warnings and as many errors the item stays far under DynamoDB's 400 KB."""
+_ELLIPSIS = "…"
+
+
+def _cut(text: str) -> str:
+    """``text`` within ``JOB_WARNING_BYTES`` UTF-8 bytes, ending in an ellipsis when cut (never mid-character)."""
+    data = text.encode("utf-8")
+    if len(data) <= JOB_WARNING_BYTES:
+        return text
+    room = JOB_WARNING_BYTES - len(_ELLIPSIS.encode("utf-8"))
+    return data[:room].decode("utf-8", errors="ignore") + _ELLIPSIS
+
+
+def stored_warnings(warnings: list[str], budget: int) -> list[str]:
+    """The first ``budget`` warnings (or errors), each cut to ``JOB_WARNING_BYTES``."""
+    return [_cut(w) for w in warnings[: max(budget, 0)]]
+
+
+def chunk_warnings_budget(metrics_total: int, chunk_size: int, offset: int) -> int:
+    """The share of the warnings (and errors) a job keeps for its chunk at ``offset``.
+
+    All the chunks together keep exactly one job's worth: each gets ``JOB_WARNINGS_STORED // chunks`` and the first
+    ``JOB_WARNINGS_STORED % chunks`` one more, so a job of more than 100 chunks keeps one from each of its first 100.
+    """
+    size = max(chunk_size, 1)
+    chunks = max(1, -(-metrics_total // size))
+    return JOB_WARNINGS_STORED // chunks + (1 if offset // size < JOB_WARNINGS_STORED % chunks else 0)
+
+
 def create_job(
     namespace_id: str,
     s3_key: str,
@@ -377,12 +417,23 @@ def create_job(
     *,
     source_version_id: str | None = None,
     chunk_size: int = 50,
+    metric_grant: dict[str, Any],
+    caller_context: dict[str, Any],
+    warnings: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Create a new import job record. Returns the job dict."""
+    """Create a new import job record. Returns the job dict.
+
+    ``warnings`` are the file's own (its parse warnings), first on the job; each chunk appends its metrics' warnings.
+    The job keeps the first ``JOB_WARNINGS_STORED`` of them and counts all in ``warningsTotal``.
+
+    ``metric_grant`` retains the admission snapshot. ``caller_context`` carries trusted authorizer identity for the
+    worker's current-grant check; it excludes bearer tokens and client-supplied roles. Jobs without an established
+    owner cannot mutate metrics after upgrade.
+    """
     metrics_total = _parse_dynamodb_integer(metrics_total, "metrics_total", positive=True)
     chunk_size = _parse_dynamodb_integer(chunk_size, "chunk_size", positive=True)
-    if source_version_id is not None and (not isinstance(source_version_id, str) or not source_version_id.strip()):
-        raise ValueError("source_version_id must be a non-empty string when provided")
+    if source_version_id is not None and not is_immutable_version(source_version_id):
+        raise ValueError("source_version_id must identify an immutable version when provided")
     job_id = str(uuid.uuid4())
     now = datetime.now(UTC).isoformat()
     item = {
@@ -399,9 +450,21 @@ def create_job(
         "metricsUpdated": 0,
         "processedOffsets": [],
         "errors": [],
-        "warnings": [],
+        "warnings": stored_warnings(list(warnings or []), JOB_WARNINGS_STORED),
+        "warningsTotal": len(warnings or []),
         "createdAt": now,
         "updatedAt": now,
+        "jobSchema": JOB_SCHEMA,
+        "metricGrant": metric_grant,
+        "grantCaller": {
+            key: value
+            for key, value in caller_context.items()
+            if key in {"sub", "userId", "principalId", "email", "groups", "groupsJson"}
+            and (
+                isinstance(value, str)
+                or (key == "groups" and isinstance(value, list) and all(isinstance(v, str) for v in value))
+            )
+        },
     }
     if source_version_id is not None:
         item["s3VersionId"] = source_version_id
@@ -787,9 +850,14 @@ def finalize_job_offset(
     metrics_updated: int,
     errors: list[str] | None = None,
     warnings: list[str] | None = None,
+    warnings_stored: int = JOB_WARNINGS_STORED,
     mark_job_completed: bool = False,
 ) -> bool:
-    """Atomically account for a planned chunk, optionally complete its job, and release its fenced lease."""
+    """Atomically account for a planned chunk, optionally complete its job, and release its fenced lease.
+
+    Of ``warnings``, and of ``errors``, the job keeps the first ``warnings_stored`` (the chunk's share,
+    ``chunk_warnings_budget``) and counts them all.
+    """
     offset = _parse_dynamodb_integer(offset, "offset")
     metrics_processed = _parse_dynamodb_integer(metrics_processed, "metrics_processed", positive=True)
     metrics_created = _parse_dynamodb_integer(metrics_created, "metrics_created")
@@ -825,14 +893,23 @@ def finalize_job_offset(
         "#claim_token": "claimToken",
         "#claim_expires": "claimLeaseExpiresAt",
     }
+    add_parts = ["metricsProcessed :mp", "metricsCreated :mc", "metricsUpdated :mu"]
     if errors:
-        set_parts.append("#errors = list_append(if_not_exists(#errors, :empty), :errors)")
-        names["#errors"] = "errors"
-        values[":errors"] = errors
+        kept_errors = stored_warnings(errors, warnings_stored)
+        if kept_errors:
+            set_parts.append("#errors = list_append(if_not_exists(#errors, :empty), :errors)")
+            names["#errors"] = "errors"
+            values[":errors"] = kept_errors
+        add_parts.append("errorsTotal :errors_total")
+        values[":errors_total"] = len(errors)
     if warnings:
-        set_parts.append("#warnings = list_append(if_not_exists(#warnings, :empty), :warnings)")
-        names["#warnings"] = "warnings"
-        values[":warnings"] = warnings
+        kept = stored_warnings(warnings, warnings_stored)
+        if kept:
+            set_parts.append("#warnings = list_append(if_not_exists(#warnings, :empty), :warnings)")
+            names["#warnings"] = "warnings"
+            values[":warnings"] = kept
+        add_parts.append("warningsTotal :warnings_total")
+        values[":warnings_total"] = len(warnings)
     if mark_job_completed:
         set_parts.append("#s = :completed")
         values[":completed"] = "COMPLETED"
@@ -841,7 +918,8 @@ def finalize_job_offset(
         "SET "
         + ", ".join(set_parts)
         + " REMOVE #plan, #claim_offset, #claim_token, #claim_expires"
-        + " ADD metricsProcessed :mp, metricsCreated :mc, metricsUpdated :mu"
+        + " ADD "
+        + ", ".join(add_parts)
     )
     completion_condition = ":next = #total" if mark_job_completed else ":next < #total"
     try:

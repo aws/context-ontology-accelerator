@@ -41,10 +41,7 @@ from coa_control_plane_server.models.source_sub_type import SourceSubType
 #     both to ``CustomConnector``;
 #   * the federation step has nothing to provision and only flips ``queryable``;
 #   * teardown is a plain ``athena:DeleteDataCatalog``, NOT the Lake-Formation-admin
-#     path in ``cleanup_federated_resources``;
-#   * serve's crawled-name rewrite must NOT apply. It strips a ``{schema}_`` prefix a
-#     Glue crawler added, so applying it here turns ``sales_orders`` in schema ``sales``
-#     into ``orders`` — a table the connector has never heard of.
+#     path in ``cleanup_federated_resources``.
 #
 # ``GRAPH_BACKED_SUB_TYPES`` (also from ``coa_common.constants``) is the third and last
 # teardown arm: an RDF graph source has no Athena catalog, Glue connection or claimed

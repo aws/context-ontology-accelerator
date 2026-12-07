@@ -11,9 +11,8 @@ import { Construct } from "constructs";
 import { PublicUIConstruct } from "../../constructs/public-ui-construct";
 import { RuntimeConfig } from "@coa/shared";
 import { SCLStack } from "../../constructs/scl-stack";
-import { resolveContext } from "../../context";
+import { contextFlag, resolveContext } from "../../context";
 import { fromRoot } from "../../paths";
-import { graphSourcesEnabled } from "../../utils/graph-sources";
 import { CustomDomainConfig } from "../../types";
 
 /**
@@ -33,6 +32,11 @@ export function readRepoVersion(
   }
 }
 
+/** Whether `-c evaluate_panel=true` turns the Evaluate panel on (it writes `"evaluatePanel": true` to runtime-config). */
+export function evaluatePanelEnabled(scope: Construct): boolean {
+  return contextFlag(scope.node, "evaluate_panel", false);
+}
+
 /**
  * Assemble the {@link RuntimeConfig} written to `runtime-config.json`. Optional
  * fields are omitted (not emitted as `undefined`) so a missing apiEndpoint,
@@ -45,34 +49,39 @@ export function buildRuntimeConfig(args: {
   stage: string;
   authority: string;
   clientId: string;
+  groupClaim?: string;
+  scope?: string;
   apiEndpoint?: string;
   serveRuntimeArn?: string;
   mcpRuntimeArn?: string;
   version?: string;
-  graphSourcesEnabled?: boolean;
+  evaluatePanel?: boolean;
 }): RuntimeConfig {
   const {
     region,
     stage,
     authority,
     clientId,
+    groupClaim,
+    scope,
     apiEndpoint,
     serveRuntimeArn,
     mcpRuntimeArn,
     version,
-    graphSourcesEnabled,
+    evaluatePanel,
   } = args;
   return {
     region,
     stage,
     authority,
     clientId,
+    ...(groupClaim && { groupClaim }),
+    ...(scope && { scope }),
     ...(apiEndpoint && { apiEndpoint }),
     ...(serveRuntimeArn && { serveRuntimeArn }),
     ...(mcpRuntimeArn && { mcpRuntimeArn }),
     ...(version && { version }),
-    // Written only when on, so an off deployment's runtime-config is unchanged.
-    ...(graphSourcesEnabled === true && { graphSourcesEnabled }),
+    ...(evaluatePanel === true && { evaluatePanel }),
   };
 }
 
@@ -123,6 +132,13 @@ export interface WebStackProps extends cdk.StackProps {
    * `bin/app.ts`.
    */
   readonly contentSecurityPolicy?: string;
+  /** Writes `"evaluatePanel": true` to runtime-config.json (context `evaluate_panel=true`). */
+  readonly evaluatePanel?: boolean;
+  /**
+   * Whether the MCP stack exists (default true). Without it (coa-dev: playground off)
+   * there is no `/mcp/runtime-arn` parameter, so the stack must not read it.
+   */
+  readonly mcpEnabled?: boolean;
 }
 
 /**
@@ -164,6 +180,25 @@ export class WebStack extends SCLStack {
       this,
       `${ssmPrefix}/userpool-client-id`,
     );
+    // The configured IdP group claim name (idp-authentication-stack.ts writes
+    // oidc.groupClaim ?? DEFAULT_GROUP_CLAIM on both the OIDC and Cognito
+    // paths, so the parameter always exists). Surfaced to the frontend so the
+    // Profile page reads groups from the same claim the backend authorizers
+    // use, rather than a fixed list of well-known claim names.
+    const groupClaim = ssm.StringParameter.valueForStringParameter(
+      this,
+      `${ssmPrefix}/authentication-group-token-name`,
+    );
+    // The OAuth scope string the browser requests (idp-authentication-stack.ts
+    // writes the standard scopes plus any oidcSettings.extraScopes on both
+    // paths, so the parameter always exists). Surfaced so a deployment whose
+    // IdP gates a claim behind a custom scope can request that scope. Named
+    // authScope, not scope, to avoid shadowing the constructor's own `scope:
+    // Construct` parameter in the same function scope.
+    const authScope = ssm.StringParameter.valueForStringParameter(
+      this,
+      `${ssmPrefix}/authentication-scopes`,
+    );
     // Only populated on the Cognito/SAML path (idp-authentication-stack.ts's
     // OIDC branch never writes this parameter) — gated by isCognitoMode so a
     // direct-OIDC deployment never attempts to resolve a nonexistent param.
@@ -190,11 +225,14 @@ export class WebStack extends SCLStack {
     // in bin/app.ts, but an explicit web.addDependency(mcp) there orders the
     // deploy so this parameter exists when runtime-config.json is written.
     // Surfaced to the frontend so the MCP console page can show the endpoint
-    // and a copy-paste client config for this deployment.
-    const mcpRuntimeArn = ssm.StringParameter.valueForStringParameter(
-      this,
-      `${ssmPrefix}/mcp/runtime-arn`,
-    );
+    // and a copy-paste client config for this deployment (#1166).
+    const mcpRuntimeArn =
+      props.mcpEnabled === false
+        ? undefined
+        : ssm.StringParameter.valueForStringParameter(
+            this,
+            `${ssmPrefix}/mcp/runtime-arn`,
+          );
 
     const uiDomainName = props.customDomain?.uiDomainName;
     const uiCertificateArn = props.customDomain?.uiCertificateArn;
@@ -211,11 +249,13 @@ export class WebStack extends SCLStack {
       stage: this.envName,
       authority,
       clientId,
+      groupClaim,
+      scope: authScope,
       apiEndpoint,
       serveRuntimeArn: props.serveRuntimeArn,
       mcpRuntimeArn,
       version: readRepoVersion(),
-      graphSourcesEnabled: graphSourcesEnabled(this.node),
+      evaluatePanel: props.evaluatePanel,
     });
 
     if (props.enablePrivateEndpoints) {
@@ -374,6 +414,8 @@ export class WebStack extends SCLStack {
     if (props.apiRestApiId && props.apiStageName) {
       const corsHeaders = {
         "gatewayresponse.header.Access-Control-Allow-Origin": `'${siteUrl}'`,
+        "gatewayresponse.header.Access-Control-Expose-Headers":
+          "'x-amzn-ErrorType'",
         "gatewayresponse.header.Strict-Transport-Security":
           "'max-age=63072000; includeSubDomains; preload'",
         "gatewayresponse.header.X-Content-Type-Options": "'nosniff'",

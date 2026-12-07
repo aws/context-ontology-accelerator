@@ -12,6 +12,7 @@ import * as events from "aws-cdk-lib/aws-events";
 import * as targets from "aws-cdk-lib/aws-events-targets";
 import * as iam from "aws-cdk-lib/aws-iam";
 import * as lambda from "aws-cdk-lib/aws-lambda";
+import * as lambdaDestinations from "aws-cdk-lib/aws-lambda-destinations";
 import * as lambdaEventSources from "aws-cdk-lib/aws-lambda-event-sources";
 import * as logs from "aws-cdk-lib/aws-logs";
 import * as s3 from "aws-cdk-lib/aws-s3";
@@ -23,6 +24,7 @@ import * as ssm from "aws-cdk-lib/aws-ssm";
 import * as opensearchserverless from "aws-cdk-lib/aws-opensearchserverless";
 import * as cloudwatch from "aws-cdk-lib/aws-cloudwatch";
 import { Construct } from "constructs";
+import { graphSourceNeptuneClusterArns } from "../../utils/graph-source-clusters";
 
 import { RESERVED_DATASOURCE_ROLE_SEGMENT } from "../../aspects/reserved-role-prefix";
 import { SCLStack } from "../../constructs/scl-stack";
@@ -33,18 +35,16 @@ import { SclMonitoring } from "../../constructs";
 import {
   namespaceTagKey,
   resolveContext,
-  resolveLambdaReservedConcurrency,
   guardrailProfileResources,
   resolvePreferIpv4BuildArgs,
 } from "../../context";
 import { Paths, fromRoot } from "../../paths";
 import { bundlePython } from "../../utils/python-bundling";
-import {
-  GRAPH_SOURCES_ENV,
-  graphSourcesEnabled,
-} from "../../utils/graph-sources";
 import { grantIdempotencyTable } from "../../utils/idempotency";
-import { bedrockModelArn } from "../../utils/bedrock-utils";
+import {
+  bedrockInvokeModelResources,
+  bedrockModelArn,
+} from "../../utils/bedrock-utils";
 import { grantGuardDutyAgentPull } from "../../utils/guardduty-agent";
 import { NetworkStack } from "../foundation/network-stack";
 import { StorageStack } from "../foundation/storage-stack";
@@ -56,8 +56,14 @@ import {
   DEFAULT_MAX_FILE_SIZE_MB,
   DEFAULT_BEDROCK_CHAT_MODEL_ID,
   DEFAULT_BEDROCK_MODEL_ID,
+  DEFAULT_VISION_MODEL_ID,
 } from "../../constants";
 import type { IAlarmActionStrategy } from "cdk-monitoring-constructs/lib/common/alarm/action";
+
+// Partition key of the document-ingestion admission semaphore item. Must equal
+// DOC_INGESTION_SEMAPHORE_PK in libs/common/src/coa_common/constants.py; the
+// stack test reads that file and fails if they differ.
+const DOC_INGESTION_SEMAPHORE_PK = "SYSTEM#DOC_INGESTION";
 
 export interface SourcesStackProps extends cdk.StackProps {
   readonly network: NetworkStack;
@@ -74,6 +80,17 @@ export interface SourcesStackProps extends cdk.StackProps {
   readonly bedrockEmbedDimensions?: number;
   /** Optional OE alarm action strategy. */
   readonly alarmAction?: IAlarmActionStrategy;
+
+  /**
+   * Whether the guardrail stack is deployed (default true). False (deny_bedrock) reads no guardrail SSM
+   * parameter and grants no guardrail path; every Bedrock call is then denied by the DenyBedrock aspect.
+   */
+  readonly bedrockGuardrails?: boolean;
+  /**
+   * Vision model for `pdfTextExtraction: VISION_LLM`, set per deployment so a
+   * source cannot pick its own model. Defaults to {@link DEFAULT_VISION_MODEL_ID}.
+   */
+  readonly visionModelId?: string;
 }
 
 /** Service stack: unified source registry for database and document sources. */
@@ -86,6 +103,7 @@ export class SourcesStack extends SCLStack {
 
   constructor(scope: Construct, id: string, props: SourcesStackProps) {
     super(scope, id, props);
+    const guardrails = props.bedrockGuardrails ?? true;
     this.addComponentTag("sources");
 
     const { ssmPrefix, envName } = resolveContext(this.node);
@@ -103,7 +121,8 @@ export class SourcesStack extends SCLStack {
     const databricksSsmRoot = `${ssmPrefix}/${envName}/connectors/databricks`;
     const databricksSourcesConfigPrefix = `${databricksSsmRoot}/sources`;
     const databricksConnectorArnParamName = `${databricksSsmRoot}/deployment/function-arn`;
-    // Serve's runtime role ARN, written by the serve stack. Env-scoped for the reason
+    // The consumer query role's ARN (serve's runtime role with the Playground, the metric
+    // Lambda's otherwise), written by the metric-service stack. Env-scoped for the reason
     // given at the writer: its value becomes a resource policy in a connector stack
     // deployed from a separate CDK app, so a sibling environment overwriting it grants
     // that environment's serve role a read on this one's spilled query results.
@@ -126,6 +145,7 @@ export class SourcesStack extends SCLStack {
       props.bedrockChatModelId ?? DEFAULT_BEDROCK_CHAT_MODEL_ID;
     const embedModelId = props.bedrockEmbedModelId ?? DEFAULT_BEDROCK_MODEL_ID;
     const embedDimensions = String(props.bedrockEmbedDimensions ?? 1024);
+    const visionModelId = props.visionModelId ?? DEFAULT_VISION_MODEL_ID;
 
     const vpc = props.network.vpc;
     const lambdaSecurityGroup = props.network.lambdaSecurityGroup;
@@ -525,6 +545,8 @@ export class SourcesStack extends SCLStack {
           enforceWorkGroupConfiguration: false,
           resultConfiguration: {
             outputLocation: `s3://${props.storage.athenaSpillBucket.bucketName}/discovery/`,
+            // The fallback encrypts with SSE-S3, the spill bucket's own default.
+            encryptionConfiguration: { encryptionOption: "SSE_S3" },
           },
         },
       },
@@ -746,6 +768,22 @@ export class SourcesStack extends SCLStack {
         },
       }),
     );
+    // Read the custom connector's `<prefix>:namespace` binding tag at scan time.
+    // Discovery re-checks that the connector Lambda is tagged for the source's
+    // namespace before invoking it (see
+    // coa_sources.database.connector_binding). The account MUST stay a wildcard —
+    // the connector lives in the customer's — so this is scoped exactly like the
+    // invoke grant above; a cross-account connector's owner also allows
+    // lambda:ListTags to this role in the function's resource policy. ListTags is
+    // read-only and carries no `aws:CalledVia` condition: this role reads the tag
+    // directly, not through Athena.
+    dbConnectorFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: "CustomConnectorBindingTagRead",
+        actions: ["lambda:ListTags"],
+        resources: [`arn:aws:lambda:${this.region}:*:function:*`],
+      }),
+    );
     // Lake Formation data access for governed Glue tables (ignored in
     // IAM_ALLOWED_PRINCIPALS accounts).
     dbConnectorFn.addToRolePolicy(
@@ -830,6 +868,20 @@ export class SourcesStack extends SCLStack {
       }),
     );
 
+    // Read the custom connector's `<prefix>:namespace` binding tag. The
+    // federation step re-checks it before marking a CUSTOM_CONNECTOR source
+    // queryable (see coa_sources.database.connector_binding), so this role needs
+    // the same read as discovery and the sources API. Account-wildcard and
+    // region-pinned, like the discovery invoke/ListTags grants; a cross-account
+    // connector's owner allows lambda:ListTags to this role in the function's
+    // resource policy.
+    fedFnRole.addToPrincipalPolicy(
+      new iam.PolicyStatement({
+        sid: "CustomConnectorBindingTagRead",
+        actions: ["lambda:ListTags"],
+        resources: [`arn:aws:lambda:${this.region}:*:function:*`],
+      }),
+    );
     // Glue Connections — created per source (named {prefix}ds_*).
     fedFnRole.addToPrincipalPolicy(
       new iam.PolicyStatement({
@@ -1207,10 +1259,13 @@ export class SourcesStack extends SCLStack {
         BEDROCK_REGION: cdk.Aws.REGION,
         // Without this the enrichment task's Bedrock calls run UNGUARDED —
         // table_enricher._resolve_guardrail_id() reads this param name to look
-        // up the guardrail id. Same param the ontology task reads.
-        GUARDRAIL_SSM_PARAM: `${ssmPrefix}/bedrock/retrieval-guardrail-id`,
-        // Model for table enrichment; without it the shared BedrockClient
-        // default (a `us.` profile) wins and enrichment fails outside the US.
+        // up the guardrail id. Same param the ontology task reads (#111 AC5).
+        ...(guardrails && {
+          GUARDRAIL_SSM_PARAM: `${ssmPrefix}/bedrock/retrieval-guardrail-id`,
+        }),
+        // Model for table enrichment. The container previously set NO model id,
+        // so the shared BedrockClient default (a `us.` profile) always won and
+        // enrichment was unreachable from a non-US deploy (#94).
         BEDROCK_CHAT_MODEL_ID: chatModelId,
       },
       logging: ecs.LogDrivers.awsLogs({
@@ -1234,26 +1289,28 @@ export class SourcesStack extends SCLStack {
       }),
     );
     // Guardrail enforcement on enrichment prompts, plus the SSM read that
-    // resolves the guardrail id from GUARDRAIL_SSM_PARAM above.
-    dbEnrichmentTaskDef.taskRole.addToPrincipalPolicy(
-      new iam.PolicyStatement({
-        actions: ["bedrock:ApplyGuardrail"],
-        resources: [
-          `arn:aws:bedrock:${this.region}:${this.account}:guardrail/*`,
-          ...guardrailProfileResources(this),
-        ],
-      }),
-    );
-    dbEnrichmentTaskDef.taskRole.addToPrincipalPolicy(
-      new iam.PolicyStatement({
-        actions: ["ssm:GetParameter"],
-        resources: [
-          `arn:aws:ssm:${this.region}:${this.account}:parameter${ssmPrefix}/bedrock/retrieval-guardrail-id`,
-        ],
-      }),
-    );
-    // Guardrail decision metrics go out via PutMetricData, matching how this task
-    // publishes its other custom metrics, so it needs the grant.
+    // resolves the guardrail id from GUARDRAIL_SSM_PARAM above (#111 AC6).
+    if (guardrails) {
+      dbEnrichmentTaskDef.taskRole.addToPrincipalPolicy(
+        new iam.PolicyStatement({
+          actions: ["bedrock:ApplyGuardrail"],
+          resources: [
+            `arn:aws:bedrock:${this.region}:${this.account}:guardrail/*`,
+            ...guardrailProfileResources(this),
+          ],
+        }),
+      );
+      dbEnrichmentTaskDef.taskRole.addToPrincipalPolicy(
+        new iam.PolicyStatement({
+          actions: ["ssm:GetParameter"],
+          resources: [
+            `arn:aws:ssm:${this.region}:${this.account}:parameter${ssmPrefix}/bedrock/retrieval-guardrail-id`,
+          ],
+        }),
+      );
+    }
+    // Guardrail decision metrics (#111 AC10) go out via PutMetricData, matching
+    // how this task publishes its other custom metrics, so it needs the grant.
     dbEnrichmentTaskDef.taskRole.addToPrincipalPolicy(
       new iam.PolicyStatement({
         actions: ["cloudwatch:PutMetricData"],
@@ -1620,6 +1677,27 @@ export class SourcesStack extends SCLStack {
     });
     this.sourcesTable.grantReadWriteData(dbScanReaperFn);
 
+    // A reaper event that is lost leaves a source stuck in an active status
+    // and, for a document ingestion, leaks its admission slot. EventBridge
+    // invokes the reaper asynchronously, so an event can be lost in two places,
+    // and both end in this queue:
+    // - Once Lambda accepts the event, an error the reaper raises is retried by
+    //   Lambda and then sent to the function's on-failure destination.
+    // - A failure to invoke the reaper at all is retried by EventBridge (up to
+    //   24 hours by default) and then sent to the rule target's dead-letter
+    //   queue.
+    const reaperFailureQueue = new sqs.Queue(this, "ReaperFailureQueue", {
+      queueName: this.prefixed("sources-reaper-failures"),
+      retentionPeriod: cdk.Duration.days(14),
+      encryption: sqs.QueueEncryption.SQS_MANAGED,
+      enforceSSL: true,
+    });
+    dbScanReaperFn.configureAsyncInvoke({
+      onFailure: new lambdaDestinations.SqsDestination(reaperFailureQueue),
+      retryAttempts: 2,
+      maxEventAge: cdk.Duration.hours(6),
+    });
+
     new events.Rule(this, "DbScanReaperRule", {
       eventPattern: {
         source: ["aws.states"],
@@ -1629,7 +1707,11 @@ export class SourcesStack extends SCLStack {
           status: ["TIMED_OUT", "ABORTED", "FAILED"],
         },
       },
-      targets: [new targets.LambdaFunction(dbScanReaperFn)],
+      targets: [
+        new targets.LambdaFunction(dbScanReaperFn, {
+          deadLetterQueue: reaperFailureQueue,
+        }),
+      ],
     });
 
     // ── Database Scan Queue + Trigger Lambda ─────────────────────────
@@ -1675,110 +1757,103 @@ export class SourcesStack extends SCLStack {
     // neptunedata GetEngineStatus over SigV4), then flips the source to
     // APPROVED/queryable or SCAN_FAILED. One queue and one Lambda serve every
     // SPARQL engine — a new engine is a new probe in the handler.
-    //
-    // Built only with `-c graph_sources=on`; nothing graph-related is synthesized otherwise.
-    let graphVerify:
-      | { fn: lambda.Function; queue: sqs.Queue; dlq: sqs.Queue }
-      | undefined;
-    if (graphSourcesEnabled(this.node)) {
-      const sparqlSourceEgressSecurityGroup =
-        props.network.sparqlSourceEgressSecurityGroup;
-      if (!sparqlSourceEgressSecurityGroup) {
-        throw new Error(
-          "graph_sources is on but the NetworkStack has no SPARQL source egress security group",
-        );
-      }
-      const graphVerifyDlq = new sqs.Queue(this, "GraphVerifyDLQ", {
-        queueName: this.prefixed("sources-graph-verify-dlq"),
-        retentionPeriod: cdk.Duration.days(14),
-        encryption: sqs.QueueEncryption.SQS_MANAGED,
-        enforceSSL: true,
-      });
-      // Verify records its last attempt rather than raising, so a source is never left REGISTERED by the DLQ.
-      const graphVerifyMaxReceives = 3;
-      const graphVerifyQueue = new sqs.Queue(this, "GraphVerifyQueue", {
-        queueName: this.prefixed("sources-graph-verify-queue"),
-        // Above the Lambda timeout, so a message stays invisible until the verify
-        // has either recorded its result or failed.
-        visibilityTimeout: cdk.Duration.seconds(90),
-        encryption: sqs.QueueEncryption.SQS_MANAGED,
-        enforceSSL: true,
-        deadLetterQueue: {
-          maxReceiveCount: graphVerifyMaxReceives,
-          queue: graphVerifyDlq,
-        },
-      });
-      const graphVerifyFn = new lambda.Function(this, "GraphVerifyFn", {
-        functionName: this.prefixed("sources-graph-verify"),
-        runtime: lambda.Runtime.PYTHON_3_12,
-        architecture: lambda.Architecture.ARM_64,
-        handler: "coa_sources.database.graph_verify.handler.handler",
-        code: bundlePython({
-          srcDirs: [fromRoot("packages/sources/src"), Paths.commonLib],
-          requirementsFile: fromRoot("packages/sources/requirements.lock.txt"),
-          architecture: "arm64",
-        }),
-        // The probe itself is capped at GRAPH_VERIFY_TIMEOUT_S (8s default).
-        timeout: cdk.Duration.seconds(30),
-        memorySize: 256,
-        vpc,
-        vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
-        securityGroups: [lambdaSecurityGroup, sparqlSourceEgressSecurityGroup],
-        environment: {
-          SOURCES_TABLE: this.sourcesTable.tableName,
-          SOURCE_SCAN_JOBS_TABLE: this.sourceScanJobsTable.tableName,
-          // The platform catalog cluster: it holds every namespace's ontology, so
-          // verify refuses its endpoints (and approves nothing without it).
-          // The storage stack's fixed `dbClusterIdentifier`: a name, not an import, so
-          // turning the switch off never has to drop an export this stack uses.
-          PLATFORM_NEPTUNE_CLUSTER_ID: this.prefixed("neptune"),
-          GRAPH_VERIFY_MAX_RECEIVES: String(graphVerifyMaxReceives),
-          [GRAPH_SOURCES_ENV]: "true",
-        },
-      });
-      // Reads the source record; writes its status/queryable/errorMessage.
-      this.sourcesTable.grantReadWriteData(graphVerifyFn);
-      // Closes the Scan History row the API opened.
-      this.sourceScanJobsTable.grantReadWriteData(graphVerifyFn);
-      // GetEngineStatus is the whole probe: no data read, write or delete. The
-      // cluster is customer-chosen and its resource id is known only at run time,
-      // so the grant is every cluster in THIS account and region: the verify
-      // refuses a source that signs for another region before it sends anything.
-      // Cross-account Neptune is out of scope.
+    const sparqlSourceEgressSecurityGroup =
+      props.network.sparqlSourceEgressSecurityGroup;
+    const graphVerifyDlq = new sqs.Queue(this, "GraphVerifyDLQ", {
+      queueName: this.prefixed("sources-graph-verify-dlq"),
+      retentionPeriod: cdk.Duration.days(14),
+      encryption: sqs.QueueEncryption.SQS_MANAGED,
+      enforceSSL: true,
+    });
+    // Verify records its last attempt rather than raising, so a source is never left REGISTERED by the DLQ.
+    const graphVerifyMaxReceives = 3;
+    const graphVerifyQueue = new sqs.Queue(this, "GraphVerifyQueue", {
+      queueName: this.prefixed("sources-graph-verify-queue"),
+      // Above the Lambda timeout, so a message stays invisible until the verify
+      // has either recorded its result or failed.
+      visibilityTimeout: cdk.Duration.seconds(90),
+      encryption: sqs.QueueEncryption.SQS_MANAGED,
+      enforceSSL: true,
+      deadLetterQueue: {
+        maxReceiveCount: graphVerifyMaxReceives,
+        queue: graphVerifyDlq,
+      },
+    });
+    const graphVerifyFn = new lambda.Function(this, "GraphVerifyFn", {
+      functionName: this.prefixed("sources-graph-verify"),
+      runtime: lambda.Runtime.PYTHON_3_12,
+      architecture: lambda.Architecture.ARM_64,
+      handler: "coa_sources.database.graph_verify.handler.handler",
+      code: bundlePython({
+        srcDirs: [fromRoot("packages/sources/src"), Paths.commonLib],
+        requirementsFile: fromRoot("packages/sources/requirements.lock.txt"),
+        architecture: "arm64",
+      }),
+      // The probe itself is capped at GRAPH_VERIFY_TIMEOUT_S (8s default).
+      timeout: cdk.Duration.seconds(30),
+      memorySize: 256,
+      vpc,
+      vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+      securityGroups: [lambdaSecurityGroup, sparqlSourceEgressSecurityGroup],
+      environment: {
+        SOURCES_TABLE: this.sourcesTable.tableName,
+        SOURCE_SCAN_JOBS_TABLE: this.sourceScanJobsTable.tableName,
+        // The platform catalog cluster: it holds every namespace's ontology, so
+        // verify refuses its endpoints (and approves nothing without it).
+        // The storage stack's fixed `dbClusterIdentifier`: a name, not an import.
+        PLATFORM_NEPTUNE_CLUSTER_ID: this.prefixed("neptune"),
+        GRAPH_VERIFY_MAX_RECEIVES: String(graphVerifyMaxReceives),
+      },
+    });
+    // Reads the source record; writes its status/queryable/errorMessage.
+    this.sourcesTable.grantReadWriteData(graphVerifyFn);
+    // Closes the Scan History row the API opened.
+    this.sourceScanJobsTable.grantReadWriteData(graphVerifyFn);
+    // GetEngineStatus is the whole probe: no data read, write or delete. It reaches
+    // each cluster graph_source_neptune_clusters names, in this
+    // account and region: the verify refuses a source that signs for another region
+    // before it sends anything. Not the platform cluster, whose endpoints the verify
+    // always refuses before probing. Cross-account Neptune is out of scope.
+    const probedClusterArns = [
+      ...graphSourceNeptuneClusterArns(
+        this,
+        cdk.Aws.REGION,
+        cdk.Aws.ACCOUNT_ID,
+      ),
+    ];
+    if (probedClusterArns.length > 0) {
       graphVerifyFn.addToRolePolicy(
         new iam.PolicyStatement({
           sid: "GraphVerifyNeptuneEngineStatus",
           actions: ["neptune-db:GetEngineStatus"],
-          resources: [
-            `arn:${cdk.Aws.PARTITION}:neptune-db:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:*/*`,
-          ],
+          resources: probedClusterArns,
         }),
       );
-      // Before it probes, the verify lists this account's Neptune clusters in its
-      // region and probes only one of their endpoints. Custom endpoints are listed
-      // only by DescribeDBClusterEndpoints.
-      graphVerifyFn.addToRolePolicy(
-        new iam.PolicyStatement({
-          sid: "GraphVerifyListAccountNeptuneClusters",
-          actions: ["rds:DescribeDBClusterEndpoints", "rds:DescribeDBClusters"],
-          resources: [
-            `arn:${cdk.Aws.PARTITION}:rds:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:cluster:*`,
-            `arn:${cdk.Aws.PARTITION}:rds:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:cluster-endpoint:*`,
-          ],
-        }),
-      );
-      graphVerifyFn.addEventSource(
-        new lambdaEventSources.SqsEventSource(graphVerifyQueue, {
-          batchSize: 1,
-          maxConcurrency: 5,
-        }),
-      );
-      graphVerify = {
-        fn: graphVerifyFn,
-        queue: graphVerifyQueue,
-        dlq: graphVerifyDlq,
-      };
     }
+    // Before it probes, the verify lists this account's Neptune clusters in its
+    // region and probes only one of their endpoints. Custom endpoints are listed
+    // only by DescribeDBClusterEndpoints.
+    graphVerifyFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: "GraphVerifyListAccountNeptuneClusters",
+        actions: ["rds:DescribeDBClusterEndpoints", "rds:DescribeDBClusters"],
+        resources: [
+          `arn:${cdk.Aws.PARTITION}:rds:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:cluster:*`,
+          `arn:${cdk.Aws.PARTITION}:rds:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:cluster-endpoint:*`,
+        ],
+      }),
+    );
+    graphVerifyFn.addEventSource(
+      new lambdaEventSources.SqsEventSource(graphVerifyQueue, {
+        batchSize: 1,
+        maxConcurrency: 5,
+      }),
+    );
+    const graphVerify = {
+      fn: graphVerifyFn,
+      queue: graphVerifyQueue,
+      dlq: graphVerifyDlq,
+    };
 
     // ── Bulk Review Queue + Worker Lambda ────────────────────────────
     //
@@ -1972,56 +2047,148 @@ export class SourcesStack extends SCLStack {
     this.sourceScanJobsTable.grantReadWriteData(sourceDeleteWorkerFn);
     projectAccessRole.grantAssumeRole(sourceDeleteWorkerFn.role!);
 
-    // Documents Pipeline — Preprocessing Lambda + KgBuild ECS + SFN
+    // Documents Pipeline — Preprocessing ECS + KgBuild ECS + SFN
 
-    // ── Pre-Processing Lambda ────────────────────────────────────────
+    // ── Pre-Processing ECS Task ──────────────────────────────────────
+    const preprocessingCluster = new ecs.Cluster(
+      this,
+      "SourcesPreProcessingCluster",
+      {
+        clusterName: this.prefixed("sources-doc-preprocessing-cluster"),
+        vpc,
+        // Task metrics are what tell an OOM kill from a hung model call.
+        containerInsightsV2: ecs.ContainerInsights.ENABLED,
+      },
+    );
+    // `maximum` mirrors the bound the preprocessing task enforces when it
+    // imports; a value past it would fail every run before any error is recorded.
+    const positiveIntegerContext = (
+      key: string,
+      defaultValue?: number,
+      maximum?: number,
+    ): string | undefined => {
+      const raw: unknown = this.node.tryGetContext(key);
+      if (raw === undefined || raw === null || raw === "") {
+        return defaultValue === undefined ? undefined : String(defaultValue);
+      }
+      const value = Number(raw);
+      if (!Number.isInteger(value) || value <= 0) {
+        throw new Error(
+          `${key} must be a positive integer, got: ${String(raw)}`,
+        );
+      }
+      if (maximum !== undefined && value > maximum) {
+        throw new Error(`${key} must be at most ${maximum}, got: ${value}`);
+      }
+      return String(value);
+    };
+    const visionConcurrency = positiveIntegerContext(
+      "vision_concurrency",
+      25,
+      256,
+    )!;
+    const visionMaxTokens = positiveIntegerContext(
+      "vision_max_tokens",
+      undefined,
+      128000,
+    );
+    const visionPageLimit = positiveIntegerContext("vision_page_limit");
+    const visionMaxOutputMb = positiveIntegerContext(
+      "vision_max_output_mb_per_pdf",
+      128,
+    )!;
+    const extractionThreadsPerWorker = positiveIntegerContext(
+      "extraction_num_threads_per_worker",
+      16,
+    )!;
+    const docIngestionMaxConcurrency = positiveIntegerContext(
+      "doc_ingestion_max_concurrency",
+      2,
+    )!;
+    const preprocessingLogGroup = new logs.LogGroup(
+      this,
+      "SourcesPreProcessingLogGroup",
+      {
+        logGroupName: `/ecs/${this.prefixed("sources-doc-preprocessing")}`,
+        retention: logs.RetentionDays.ONE_MONTH,
+        // Retained in prod: the only per-page record of what the vision model read.
+        removalPolicy:
+          this.envName === "prod"
+            ? cdk.RemovalPolicy.RETAIN
+            : cdk.RemovalPolicy.DESTROY,
+      },
+    );
+    const preprocessingTaskDef = new ecs.FargateTaskDefinition(
+      this,
+      "SourcesPreProcessingTaskDef",
+      {
+        family: this.prefixed("sources-doc-preprocessing"),
+        cpu: 4096,
+        memoryLimitMiB: 8192,
+      },
+    );
+    grantGuardDutyAgentPull(preprocessingTaskDef);
     const preprocessingImageUri = this.node.tryGetContext(
       "sources_preprocessing_image_uri",
     ) as string | undefined;
-    const preprocessingCode =
-      preprocessingImageUri && ecrRepo
-        ? lambda.DockerImageCode.fromEcr(ecrRepo, {
-            tagOrDigest: preprocessingImageUri.split(":").pop() || "latest",
-          })
-        : lambda.DockerImageCode.fromImageAsset(Paths.root, {
-            file: "packages/sources/documents/preprocessing/Dockerfile",
-          });
-
-    const preprocessingFn = new lambda.DockerImageFunction(
+    const preprocessingBuildArgs = resolvePreferIpv4BuildArgs(
       this,
-      "SourcesPreProcessingFn",
-      {
-        functionName: this.prefixed("sources-doc-preprocessing"),
-        code: preprocessingCode,
-        timeout: cdk.Duration.minutes(15),
-        memorySize: 3008,
-        // Reserved concurrency caps document-preprocessing fan-out (bounds
-        // parallel heavy invocations); it is not a correctness requirement.
-        // Configurable via `lambda_reserved_concurrency`; `0`/undefined omits
-        // the reservation so the stack deploys on reduced-quota accounts.
-        reservedConcurrentExecutions: resolveLambdaReservedConcurrency(
-          this.node,
-        ),
-        environment: {
-          BUCKET_NAME: sourcesBucket.bucketName,
-          DOC_SOURCES_TABLE: this.sourcesTable.tableName,
-          MAX_FILE_SIZE_MB: DEFAULT_MAX_FILE_SIZE_MB.toString(),
-          CROSS_ACCOUNT_ROLE_PREFIX: resolveContext(this.node).prefix,
-          // BARE prefix — feeds `bucket_namespace_tag_key()`, the tag a bucket
-          // owner sets to authorize namespaces to read it. Without it the handler
-          // falls back to the bare `coa` default and looks for a tag no customer
-          // was told to set. Same variable the secret-binding check uses; a second
-          // one for the same value could drift from it.
-          RESOURCE_TAG_PREFIX: resolveContext(this.node).prefix,
-        },
-        vpc,
-        vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
-        securityGroups: [lambdaSecurityGroup],
-      },
+      preprocessingImageUri && ecrRepo
+        ? "sources_preprocessing_image_uri"
+        : undefined,
     );
-    sourcesBucket.grantReadWrite(preprocessingFn);
-    this.sourcesTable.grantReadWriteData(preprocessingFn);
-    preprocessingFn.addToRolePolicy(
+    const preprocessingImage =
+      preprocessingImageUri && ecrRepo
+        ? ecs.ContainerImage.fromEcrRepository(
+            ecrRepo,
+            preprocessingImageUri.split(":").pop() || "latest",
+          )
+        : ecs.ContainerImage.fromAsset(Paths.root, {
+            file: "packages/sources/documents/preprocessing/Dockerfile",
+            // The task is x86_64; an arm64 build host would otherwise build arm64.
+            platform: Platform.LINUX_AMD64,
+            buildArgs: preprocessingBuildArgs,
+          });
+    preprocessingTaskDef.addContainer("SourcesPreProcessingContainer", {
+      containerName: "preprocessing",
+      image: preprocessingImage,
+      environment: {
+        BUCKET_NAME: sourcesBucket.bucketName,
+        DOC_SOURCES_TABLE: this.sourcesTable.tableName,
+        MAX_FILE_SIZE_MB: DEFAULT_MAX_FILE_SIZE_MB.toString(),
+        // ECS injects no region; without this the clients target us-east-1.
+        AWS_DEFAULT_REGION: cdk.Aws.REGION,
+        BEDROCK_REGION: cdk.Aws.REGION,
+        CROSS_ACCOUNT_ROLE_PREFIX: resolveContext(this.node).prefix,
+        // BARE prefix — feeds `bucket_namespace_tag_key()`, the tag a bucket
+        // owner sets to authorize namespaces to read it. Without it the handler
+        // falls back to the bare `coa` default and looks for a tag no customer
+        // was told to set. Same variable the secret-binding check uses; a second
+        // one for the same value could drift from it.
+        RESOURCE_TAG_PREFIX: resolveContext(this.node).prefix,
+        // Never from the execution input: a caller must not choose the model.
+        VISION_MODEL_ID: visionModelId,
+        // The Bedrock client sizes its connection pool from this same variable.
+        // Raise it only together with the model's tokens-per-minute quota; see
+        // "Document preprocessing" in deploying.md.
+        VISION_CONCURRENCY: visionConcurrency,
+        // Unset, the task uses its own ceiling (_VISION_MAX_TOKENS). Set it only
+        // lower, for a model with a smaller output limit: Bedrock rejects a
+        // maxTokens above the model's limit.
+        ...(visionMaxTokens ? { VISION_MAX_TOKENS: visionMaxTokens } : {}),
+        ...(visionPageLimit ? { VISION_PAGE_LIMIT: visionPageLimit } : {}),
+        VISION_MAX_OUTPUT_BYTES_PER_PDF: String(
+          Number(visionMaxOutputMb) * 1024 * 1024,
+        ),
+      },
+      logging: ecs.LogDrivers.awsLogs({
+        streamPrefix: "preprocessing",
+        logGroup: preprocessingLogGroup,
+      }),
+    });
+    sourcesBucket.grantReadWrite(preprocessingTaskDef.taskRole);
+    this.sourcesTable.grantReadWriteData(preprocessingTaskDef.taskRole);
+    preprocessingTaskDef.taskRole.addToPrincipalPolicy(
       new iam.PolicyStatement({
         sid: "ReadCustomerSourceBuckets",
         actions: [
@@ -2053,7 +2220,7 @@ export class SourcesStack extends SCLStack {
     // bucket carries generated artifacts. The sources data bucket is deliberately
     // absent — uploads and staging depend on the grantReadWrite above, which a
     // Deny would override.
-    preprocessingFn.addToRolePolicy(
+    preprocessingTaskDef.taskRole.addToPrincipalPolicy(
       new iam.PolicyStatement({
         sid: "DenyPlatformOwnedBuckets",
         effect: iam.Effect.DENY,
@@ -2078,7 +2245,7 @@ export class SourcesStack extends SCLStack {
         ],
       }),
     );
-    preprocessingFn.addToRolePolicy(
+    preprocessingTaskDef.taskRole.addToPrincipalPolicy(
       new iam.PolicyStatement({
         actions: ["sts:AssumeRole"],
         // Scoped to roles following the platform prefix naming convention.
@@ -2087,7 +2254,7 @@ export class SourcesStack extends SCLStack {
         ],
       }),
     );
-    preprocessingFn.addToRolePolicy(
+    preprocessingTaskDef.taskRole.addToPrincipalPolicy(
       new iam.PolicyStatement({
         // DetectDocumentText: scanned-PDF OCR path (is_scanned_pdf -> process_pdf_textract).
         // AnalyzeDocument: table-extraction path (enable_table_extraction ->
@@ -2095,6 +2262,28 @@ export class SourcesStack extends SCLStack {
         //   Without this action the tables path fails at runtime with AccessDeniedException.
         actions: ["textract:DetectDocumentText", "textract:AnalyzeDocument"],
         resources: ["*"],
+      }),
+    );
+    // Vision page reading (extractionConfig.pdfTextExtraction = vision_llm).
+    preprocessingTaskDef.taskRole.addToPrincipalPolicy(
+      new iam.PolicyStatement({
+        actions: ["bedrock:InvokeModel"],
+        resources: bedrockInvokeModelResources(
+          visionModelId,
+          this.region,
+          this.account,
+        ),
+      }),
+    );
+    // Per-source vision token and invocation counts. PutMetricData has no
+    // resource-level permission, so the namespace condition is the scope.
+    preprocessingTaskDef.taskRole.addToPrincipalPolicy(
+      new iam.PolicyStatement({
+        actions: ["cloudwatch:PutMetricData"],
+        resources: ["*"],
+        conditions: {
+          StringEquals: { "cloudwatch:namespace": sourcesNamespace },
+        },
       }),
     );
 
@@ -2193,27 +2382,29 @@ export class SourcesStack extends SCLStack {
         BEDROCK_EMBED_DIMENSIONS: embedDimensions,
         BEDROCK_CHAT_MODEL_ID: chatModelId,
         // Content screening: retrieval guardrail for ingestion-time ApplyGuardrail
-        // Empty string disables screening gracefully.
-        RETRIEVAL_GUARDRAIL_ID: ssm.StringParameter.valueForStringParameter(
-          this,
-          `${ssmPrefix}/bedrock/retrieval-guardrail-id`,
-        ),
-        RETRIEVAL_GUARDRAIL_VERSION:
-          ssm.StringParameter.valueForStringParameter(
+        // (SDO-188). Empty string disables screening gracefully.
+        ...(guardrails && {
+          RETRIEVAL_GUARDRAIL_ID: ssm.StringParameter.valueForStringParameter(
             this,
-            `${ssmPrefix}/bedrock/retrieval-guardrail-version`,
+            `${ssmPrefix}/bedrock/retrieval-guardrail-id`,
           ),
+          RETRIEVAL_GUARDRAIL_VERSION:
+            ssm.StringParameter.valueForStringParameter(
+              this,
+              `${ssmPrefix}/bedrock/retrieval-guardrail-version`,
+            ),
+        }),
         // Smaller bulk embedding writes so each AOSS _bulk request reserves less
         // JVM heap — avoids tripping the NEXTGEN parent circuit breaker
         // (429 circuit_breaking_exception) on large doc corpora at low OCU.
         // graphrag default is 25; read via os.environ["BUILD_BATCH_WRITE_SIZE"].
         BUILD_BATCH_WRITE_SIZE: "5",
         // GraphRAG toolkit parallelism tuning (read by GraphRAGConfig from env).
-        // Task is 4 vCPU / 16 GB; the toolkit caps num_workers at cpu_count(),
-        // so 4 workers fully uses the box. Extraction is LLM-I/O-bound, so
-        // threads-per-worker matters most there (gated by Bedrock quota) — CPU
-        // is not the bottleneck, which is why the box stays at 4 vCPU.
+        // Extraction concurrency is workers x threads-per-worker. Raise threads
+        // before workers (workers are processes and cost CPU), and watch for AOSS
+        // 429 circuit_breaking_exception on the writes when raising either.
         EXTRACTION_NUM_WORKERS: "4",
+        EXTRACTION_NUM_THREADS_PER_WORKER: extractionThreadsPerWorker,
         BUILD_NUM_WORKERS: "4",
         // graphrag-toolkit logs via stdlib logging. INFO surfaces the per-batch
         // "Running build pipeline [num_workers, job_sizes, batch_write_size]"
@@ -2257,18 +2448,20 @@ export class SourcesStack extends SCLStack {
         ],
       }),
     );
-    // ApplyGuardrail for ingestion-time content screening.
-    kgBuildTaskDef.taskRole.addToPrincipalPolicy(
-      new iam.PolicyStatement({
-        actions: ["bedrock:ApplyGuardrail"],
-        resources: [
-          `arn:aws:bedrock:${this.region}:${this.account}:guardrail/*`,
-          ...guardrailProfileResources(this),
-        ],
-      }),
-    );
-    // Guardrail decision metrics go out via PutMetricData, matching how this task
-    // publishes its other custom metrics, so it needs the grant.
+    // ApplyGuardrail for ingestion-time content screening (SDO-188).
+    if (guardrails) {
+      kgBuildTaskDef.taskRole.addToPrincipalPolicy(
+        new iam.PolicyStatement({
+          actions: ["bedrock:ApplyGuardrail"],
+          resources: [
+            `arn:aws:bedrock:${this.region}:${this.account}:guardrail/*`,
+            ...guardrailProfileResources(this),
+          ],
+        }),
+      );
+    }
+    // Guardrail decision metrics (#111 AC10) go out via PutMetricData, matching
+    // how this task publishes its other custom metrics, so it needs the grant.
     kgBuildTaskDef.taskRole.addToPrincipalPolicy(
       new iam.PolicyStatement({
         actions: ["cloudwatch:PutMetricData"],
@@ -2349,20 +2542,48 @@ export class SourcesStack extends SCLStack {
     );
 
     // ── Documents Ingestion Step Functions ───────────────────────────
+    // Run fence: every write
+    // the ingestion workflow makes to the source item is conditional on the
+    // source still owning the execution's run, uncancelled. A superseded,
+    // cancelled or deleted run's write fails its condition and changes nothing.
+    const runFenceNames: Record<string, string> = {
+      "#r": "currentRunId",
+      "#g": "ingestionGeneration",
+      "#c": "cancellationState",
+    };
+    const runFenceValues = (): Record<string, tasks.DynamoAttributeValue> => ({
+      ":r": tasks.DynamoAttributeValue.fromString(
+        sfn.JsonPath.stringAt("$.run_id"),
+      ),
+      ":g": tasks.DynamoAttributeValue.numberFromString(
+        // The generation is a JSON number; DynamoDB's N wants a string.
+        sfn.JsonPath.stringAt("States.Format('{}', $.ingestion_generation)"),
+      ),
+      ":none": tasks.DynamoAttributeValue.fromString("NONE"),
+    });
+    const runFenceCondition = "#r = :r AND #g = :g AND #c = :none";
+
     const makeDocStatusUpdate = (
       id: string,
       status: string,
-      opts?: { includeError?: boolean; conditionExpression?: string },
+      opts?: {
+        includeError?: boolean;
+        expectedStatus?: string;
+        excludeCommittedRun?: boolean;
+        conditionExpression?: string;
+      },
     ): tasks.DynamoUpdateItem => {
       const exprNames: Record<string, string> = {
         "#s": "status",
         "#u": "updatedAt",
+        ...runFenceNames,
       };
       const exprValues: Record<string, tasks.DynamoAttributeValue> = {
         ":s": tasks.DynamoAttributeValue.fromString(status),
         ":u": tasks.DynamoAttributeValue.fromString(
           sfn.JsonPath.stringAt("$$.State.EnteredTime"),
         ),
+        ...runFenceValues(),
       };
       let updateExpr = "SET #s = :s, #u = :u";
       if (opts?.includeError) {
@@ -2371,6 +2592,21 @@ export class SourcesStack extends SCLStack {
           sfn.JsonPath.stringAt("$.error.Cause"),
         );
         updateExpr += ", #e = :e";
+      }
+      let condition = runFenceCondition;
+      if (opts?.expectedStatus) {
+        exprValues[":expected"] = tasks.DynamoAttributeValue.fromString(
+          opts.expectedStatus,
+        );
+        condition += " AND #s = :expected";
+      }
+      if (opts?.excludeCommittedRun) {
+        exprNames["#committed"] = "committedRunId";
+        condition +=
+          " AND (attribute_not_exists(#committed) OR #committed <> :r)";
+      }
+      if (opts?.conditionExpression) {
+        condition += ` AND (${opts.conditionExpression})`;
       }
       return new tasks.DynamoUpdateItem(this, id, {
         table: this.sourcesTable,
@@ -2389,7 +2625,7 @@ export class SourcesStack extends SCLStack {
           ),
         },
         updateExpression: updateExpr,
-        conditionExpression: opts?.conditionExpression,
+        conditionExpression: condition,
         expressionAttributeNames: exprNames,
         expressionAttributeValues: exprValues,
         resultPath: sfn.JsonPath.DISCARD,
@@ -2399,11 +2635,15 @@ export class SourcesStack extends SCLStack {
     const docUpdateIngesting = makeDocStatusUpdate(
       "DocUpdateStatusIngesting",
       SourceStatus.SCANNING,
+      // Only a run that has not started yet may enter SCANNING.
+      { expectedStatus: SourceStatus.REGISTERED },
     );
-    const docUpdateCompleted = makeDocStatusUpdate(
-      "DocUpdateStatusCompleted",
-      SourceStatus.COMPLETED,
-    );
+    // There is no COMPLETED write here. The KG build task commits the run
+    // itself: one update, under the run fence, sets
+    // COMPLETED together with committedRunId / committedGeneration, which
+    // this workflow cannot do because it cannot read the previous committed
+    // run. The task's exit ends the workflow.
+    //
     // The KG-build task records its own reason before it exits non-zero: it
     // writes SCAN_FAILED with an errorMessage such as "All documents
     // quarantined" or a SCAN_FAILED_LOAD / SCAN_FAILED_CONFIG message. This
@@ -2418,6 +2658,7 @@ export class SourcesStack extends SCLStack {
       SourceStatus.SCAN_FAILED,
       {
         includeError: true,
+        excludeCommittedRun: true,
         conditionExpression: "attribute_exists(PK) AND #s <> :s",
       },
     );
@@ -2445,35 +2686,85 @@ export class SourcesStack extends SCLStack {
     });
     const docErrorChain = docUpdateFailed.next(docFailState);
 
-    const preprocessTask = new tasks.LambdaInvoke(
-      this,
-      "SourcesPreProcessing",
-      {
-        lambdaFunction: preprocessingFn,
-        resultPath: "$.preprocessResult",
-        // Trim Lambda output to avoid States.DataLimitExceeded (256KB limit).
-        // Only pass the summary fields needed by downstream states. The full
-        // per-file issues list is bounded IN THE LAMBDA — the raw
-        // Lambda payload is size-checked before this selector runs, so the
-        // handler returns a capped preview + an S3 pointer, not the whole array.
-        resultSelector: {
-          "status.$": "$.Payload.status",
-          "files_total.$": "$.Payload.files_total",
-          "files_preprocessed.$": "$.Payload.files_preprocessed",
-          "files_skipped.$": "$.Payload.files_skipped",
-          "files_errored.$": "$.Payload.files_errored",
-          "staging_prefix.$": "$.Payload.staging_prefix",
-          "issues_preview.$": "$.Payload.issues_preview",
-          "issues_truncated.$": "$.Payload.issues_truncated",
-          "issues_s3_key.$": "$.Payload.issues_s3_key",
+    // The task writes its own summary (status, file counts, issues) to DynamoDB
+    // and returns nothing to the state.
+    const preprocessTask = new tasks.EcsRunTask(this, "SourcesPreProcessing", {
+      integrationPattern: sfn.IntegrationPattern.RUN_JOB,
+      cluster: preprocessingCluster,
+      taskDefinition: preprocessingTaskDef,
+      launchTarget: new tasks.EcsFargateLaunchTarget({
+        platformVersion: ecs.FargatePlatformVersion.LATEST,
+      }),
+      subnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+      securityGroups: [ecsSecurityGroup],
+      containerOverrides: [
+        {
+          containerDefinition: preprocessingTaskDef.defaultContainer!,
+          environment: [
+            {
+              name: "DOC_SOURCE_ID",
+              value: sfn.JsonPath.stringAt("$.doc_source_id"),
+            },
+            {
+              name: "NAMESPACE_ID",
+              value: sfn.JsonPath.stringAt("$.namespace_id"),
+            },
+            // Joined by the trigger: container env values must be strings. Empty
+            // is valid only for a named customer bucket, never the shared one.
+            {
+              name: "S3_PREFIXES",
+              value: sfn.JsonPath.stringAt("$.s3_prefixes_csv"),
+            },
+            {
+              name: "PDF_TEXT_EXTRACTION",
+              value: sfn.JsonPath.stringAt(
+                "$.extraction_config.pdf_text_extraction",
+              ),
+            },
+            // The trigger always sets it, as "true" or "false".
+            {
+              name: "ENABLE_TABLE_EXTRACTION",
+              value: sfn.JsonPath.stringAt(
+                "$.extraction_config.enable_table_extraction",
+              ),
+            },
+            // MUST be passed: without them the task lists the whole platform
+            // bucket, every namespace's staging output, as the customer's
+            // documents. The trigger always sets both (empty for same-account).
+            {
+              name: "SOURCE_BUCKET_ARN",
+              value: sfn.JsonPath.stringAt("$.source_bucket_arn_str"),
+            },
+            {
+              name: "ROLE_ARN",
+              value: sfn.JsonPath.stringAt("$.role_arn_str"),
+            },
+            // Run identity: the task stages under the run's prefix, tags every
+            // sidecar with the run, and writes its summary only while the
+            // source still owns this run.
+            { name: "RUN_ID", value: sfn.JsonPath.stringAt("$.run_id") },
+            {
+              name: "INGESTION_GENERATION",
+              value: sfn.JsonPath.stringAt(
+                "States.Format('{}', $.ingestion_generation)",
+              ),
+            },
+          ],
         },
-        retryOnServiceExceptions: false,
-      },
-    );
+      ],
+      // On the Task state, where States.Timeout is catchable.
+      taskTimeout: sfn.Timeout.duration(cdk.Duration.hours(8)),
+      // The task's own summary is authoritative; discard the ECS API response so
+      // it cannot overwrite state the later states read.
+      resultPath: sfn.JsonPath.DISCARD,
+    });
     preprocessTask.addRetry({
+      // Launch and monitoring failures only: retrying an application failure
+      // would bill every vision page again.
+      errors: ["ECS.ServiceException", "ECS.AmazonECSException"],
       maxAttempts: 3,
       backoffRate: 2,
-      interval: cdk.Duration.seconds(2),
+      interval: cdk.Duration.seconds(30),
     });
     preprocessTask.addCatch(docErrorChain, { resultPath: "$.error" });
 
@@ -2505,6 +2796,15 @@ export class SourcesStack extends SCLStack {
               value: sfn.JsonPath.stringAt("$.namespace_language"),
             },
             { name: "TENANT_ID", value: sfn.JsonPath.stringAt("$.tenant_id") },
+            // Run identity: the task writes the source only while it owns
+            // this run, and exits at start-up if it no longer does.
+            { name: "RUN_ID", value: sfn.JsonPath.stringAt("$.run_id") },
+            {
+              name: "INGESTION_GENERATION",
+              value: sfn.JsonPath.stringAt(
+                "States.Format('{}', $.ingestion_generation)",
+              ),
+            },
             {
               name: "STAGING_PREFIX",
               value: sfn.JsonPath.stringAt("$.preprocessResult.staging_prefix"),
@@ -2604,6 +2904,25 @@ export class SourcesStack extends SCLStack {
                 "$.extraction_config.delete_prev_versions",
               ),
             },
+            // Ontology-guided extraction. The trigger Lambda flattens the nested
+            // ontologyGuide into these two always-present scalar keys (empty
+            // ONTOLOGY_S3_URI = no ontology), so the JsonPath never resolves a
+            // missing path and breaks the task launch. The .ttl is a key within
+            // the caller's own namespace in the sources bucket (validated by
+            // validate_namespace_scoped_key — a full s3:// URI is rejected);
+            // kg-build reads the sources bucket already (grantReadWrite below).
+            {
+              name: "ONTOLOGY_S3_URI",
+              value: sfn.JsonPath.stringAt(
+                "$.extraction_config.ontology_s3_uri",
+              ),
+            },
+            {
+              name: "ONTOLOGY_AUTHORITY",
+              value: sfn.JsonPath.stringAt(
+                "$.extraction_config.ontology_authority",
+              ),
+            },
           ],
         },
       ],
@@ -2617,102 +2936,21 @@ export class SourcesStack extends SCLStack {
     });
     kgBuildTask.addCatch(docErrorChain, { resultPath: "$.error" });
 
-    const savePreprocessingResults = new tasks.DynamoUpdateItem(
-      this,
-      "SourcesSavePreprocessingResults",
-      {
-        table: this.sourcesTable,
-        key: {
-          PK: tasks.DynamoAttributeValue.fromString(
-            sfn.JsonPath.format(
-              "NS#{}",
-              sfn.JsonPath.stringAt("$.namespace_id"),
-            ),
-          ),
-          SK: tasks.DynamoAttributeValue.fromString(
-            sfn.JsonPath.format(
-              "SRC#{}",
-              sfn.JsonPath.stringAt("$.doc_source_id"),
-            ),
-          ),
-        },
-        updateExpression:
-          "SET #s = :s, #ft = :ft, #fp = :fp, #fs = :fs, #fe = :fe, #pi = :pi, #pik = :pik, #pit = :pit, #u = :u",
-        expressionAttributeNames: {
-          "#s": "status",
-          "#ft": "filesTotal",
-          "#fp": "filesPreprocessed",
-          "#fs": "filesSkipped",
-          "#fe": "filesErrored",
-          "#pi": "preprocessingIssues",
-          "#pik": "preprocessingIssuesS3Key",
-          "#pit": "preprocessingIssuesTruncated",
-          "#u": "updatedAt",
-        },
-        expressionAttributeValues: {
-          ":s": tasks.DynamoAttributeValue.fromString(
-            sfn.JsonPath.stringAt("$.preprocessResult.status"),
-          ),
-          ":ft": tasks.DynamoAttributeValue.numberFromString(
-            sfn.JsonPath.stringAt(
-              "States.Format('{}', $.preprocessResult.files_total)",
-            ),
-          ),
-          ":fp": tasks.DynamoAttributeValue.numberFromString(
-            sfn.JsonPath.stringAt(
-              "States.Format('{}', $.preprocessResult.files_preprocessed)",
-            ),
-          ),
-          ":fs": tasks.DynamoAttributeValue.numberFromString(
-            sfn.JsonPath.stringAt(
-              "States.Format('{}', $.preprocessResult.files_skipped)",
-            ),
-          ),
-          ":fe": tasks.DynamoAttributeValue.numberFromString(
-            sfn.JsonPath.stringAt(
-              "States.Format('{}', $.preprocessResult.files_errored)",
-            ),
-          ),
-          ":pi": tasks.DynamoAttributeValue.fromString(
-            sfn.JsonPath.stringAt(
-              "States.JsonToString($.preprocessResult.issues_preview)",
-            ),
-          ),
-          ":pik": tasks.DynamoAttributeValue.fromString(
-            sfn.JsonPath.stringAt("$.preprocessResult.issues_s3_key"),
-          ),
-          ":pit": tasks.DynamoAttributeValue.booleanFromJsonPath(
-            // stringAt() is REQUIRED: given a raw "$.x" string this helper emits
-            // {"BOOL": "$.x"} with no ".$", so the path is never substituted and
-            // CreateStateMachine rejects the literal string as a boolean
-            // (aws-cdk-lib 2.260.0). A token value makes the renderer emit
-            // "BOOL.$", substituting the path. Pinned by the synth test below.
-            sfn.JsonPath.stringAt("$.preprocessResult.issues_truncated"),
-          ),
-          ":u": tasks.DynamoAttributeValue.fromString(
-            sfn.JsonPath.stringAt("$$.State.EnteredTime"),
-          ),
-        },
-        resultPath: sfn.JsonPath.DISCARD,
-      },
-    );
-    savePreprocessingResults.addCatch(docErrorChain, { resultPath: "$.error" });
-
-    const checkPreprocessResult = new sfn.Choice(
-      this,
-      "SourcesPreprocessingSucceeded?",
-    )
-      .when(
-        sfn.Condition.stringEquals(
-          "$.preprocessResult.status",
-          SourceStatus.SCAN_FAILED,
+    // Must equal the prefix the preprocessing task builds from the same ids. A
+    // run where every file failed exits non-zero and takes the catch above.
+    const buildStagingPrefix = new sfn.Pass(this, "SourcesStagingPrefix", {
+      parameters: {
+        // No ".$" suffix on the key: JsonPath.format already emits an intrinsic,
+        // and adding the suffix as well produces the invalid "staging_prefix.$.$".
+        staging_prefix: sfn.JsonPath.format(
+          "{}/staging/{}/{}/",
+          sfn.JsonPath.stringAt("$.namespace_id"),
+          sfn.JsonPath.stringAt("$.doc_source_id"),
+          sfn.JsonPath.stringAt("$.run_id"),
         ),
-        new sfn.Fail(this, "SourcesPreprocessingAllFailed", {
-          cause: "All files failed preprocessing",
-          error: "PreprocessingError",
-        }),
-      )
-      .otherwise(kgBuildTask.next(docUpdateCompleted));
+      },
+      resultPath: "$.preprocessResult",
+    });
 
     const docIngestionStateMachine = new sfn.StateMachine(
       this,
@@ -2722,12 +2960,66 @@ export class SourcesStack extends SCLStack {
         definitionBody: sfn.DefinitionBody.fromChainable(
           docUpdateIngesting
             .next(preprocessTask)
-            .next(savePreprocessingResults)
-            .next(checkPreprocessResult),
+            .next(buildStagingPrefix)
+            .next(kgBuildTask),
         ),
         timeout: cdk.Duration.hours(24),
       },
     );
+    dbScanReaperFn.addEnvironment(
+      "DOC_INGESTION_STATE_MACHINE_ARN",
+      docIngestionStateMachine.stateMachineArn,
+    );
+
+    // Every terminal status releases the workflow admission slot. Failure
+    // statuses also mark a source still in SCANNING as failed.
+    new events.Rule(this, "DocIngestionReaperRule", {
+      eventPattern: {
+        source: ["aws.states"],
+        detailType: ["Step Functions Execution Status Change"],
+        detail: {
+          stateMachineArn: [docIngestionStateMachine.stateMachineArn],
+          status: ["SUCCEEDED", "TIMED_OUT", "ABORTED", "FAILED"],
+        },
+      },
+      targets: [
+        new targets.LambdaFunction(dbScanReaperFn, {
+          deadLetterQueue: reaperFailureQueue,
+        }),
+      ],
+    });
+    const reaperFailureAlarm = new cloudwatch.Alarm(
+      this,
+      "ReaperFailureAlarm",
+      {
+        alarmName: this.prefixed("sources-reaper-failures"),
+        alarmDescription:
+          "A scan or ingestion terminal event was not handled by the reaper: the " +
+          "reaper failed after Lambda's retries, or EventBridge could not invoke it. " +
+          "The source may still read SCANNING or ENRICHING, and a document " +
+          "ingestion's admission slot may still be held. A message from Lambda " +
+          "carries the original event in requestPayload; a message from EventBridge " +
+          "is the event itself, with ERROR_CODE and ERROR_MESSAGE as message " +
+          "attributes. Invoke the reaper with the event, or check the source and the " +
+          "semaphore item (PK SYSTEM#DOC_INGESTION) by hand. Delete each message once " +
+          "handled: the alarm stays in ALARM while any message remains.",
+        metric: reaperFailureQueue.metricApproximateNumberOfMessagesVisible({
+          period: cdk.Duration.minutes(5),
+          statistic: "Maximum",
+        }),
+        threshold: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        evaluationPeriods: 1,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+      },
+    );
+    if (props.alarmAction) {
+      props.alarmAction.addAlarmActions({
+        alarm: reaperFailureAlarm,
+        action: props.alarmAction,
+      });
+    }
 
     // ── Documents Deletion Pipeline ──────────────────────────────────
     const docCleanupFn = new lambda.Function(
@@ -2805,10 +3097,60 @@ export class SourcesStack extends SCLStack {
       interval: cdk.Duration.seconds(30),
     });
 
-    const docUpdateDeleteFailed = makeDocStatusUpdate(
+    // Deletion writes carry their own fence: the API's DELETING
+    // transition sets a fresh deletionRunId and removes currentRunId, and both
+    // writes below require DELETING with that same deletionRunId, so a late
+    // failure of an earlier attempt cannot overwrite or remove a retried one.
+    const deletionFenceNames: Record<string, string> = {
+      "#s": "status",
+      "#dr": "deletionRunId",
+    };
+    const deletionFenceValues = (): Record<
+      string,
+      tasks.DynamoAttributeValue
+    > => ({
+      ":deleting": tasks.DynamoAttributeValue.fromString(SourceStatus.DELETING),
+      ":delete_run": tasks.DynamoAttributeValue.fromString(
+        sfn.JsonPath.stringAt("$.deletion_run_id"),
+      ),
+    });
+    const deletionFenceCondition = "#s = :deleting AND #dr = :delete_run";
+    const docSourceKey = {
+      PK: tasks.DynamoAttributeValue.fromString(
+        sfn.JsonPath.format("NS#{}", sfn.JsonPath.stringAt("$.namespace_id")),
+      ),
+      SK: tasks.DynamoAttributeValue.fromString(
+        sfn.JsonPath.format("SRC#{}", sfn.JsonPath.stringAt("$.doc_source_id")),
+      ),
+    };
+
+    const docUpdateDeleteFailed = new tasks.DynamoUpdateItem(
+      this,
       "DocUpdateStatusDeleteFailed",
-      SourceStatus.DELETE_FAILED,
-      { includeError: true },
+      {
+        table: this.sourcesTable,
+        key: docSourceKey,
+        updateExpression: "SET #s = :failed, #u = :u, #e = :e",
+        conditionExpression: deletionFenceCondition,
+        expressionAttributeNames: {
+          ...deletionFenceNames,
+          "#u": "updatedAt",
+          "#e": "errorMessage",
+        },
+        expressionAttributeValues: {
+          ...deletionFenceValues(),
+          ":failed": tasks.DynamoAttributeValue.fromString(
+            SourceStatus.DELETE_FAILED,
+          ),
+          ":u": tasks.DynamoAttributeValue.fromString(
+            sfn.JsonPath.stringAt("$$.State.EnteredTime"),
+          ),
+          ":e": tasks.DynamoAttributeValue.fromString(
+            sfn.JsonPath.stringAt("$.error.Cause"),
+          ),
+        },
+        resultPath: sfn.JsonPath.DISCARD,
+      },
     );
     const docDeletionFailState = new sfn.Fail(this, "DocDeletionFailed", {
       cause: "Deletion pipeline failed",
@@ -2841,20 +3183,10 @@ export class SourcesStack extends SCLStack {
       "SourcesDocDeleteDdbRecord",
       {
         table: this.sourcesTable,
-        key: {
-          PK: tasks.DynamoAttributeValue.fromString(
-            sfn.JsonPath.format(
-              "NS#{}",
-              sfn.JsonPath.stringAt("$.namespace_id"),
-            ),
-          ),
-          SK: tasks.DynamoAttributeValue.fromString(
-            sfn.JsonPath.format(
-              "SRC#{}",
-              sfn.JsonPath.stringAt("$.doc_source_id"),
-            ),
-          ),
-        },
+        key: docSourceKey,
+        conditionExpression: deletionFenceCondition,
+        expressionAttributeNames: deletionFenceNames,
+        expressionAttributeValues: deletionFenceValues(),
         resultPath: sfn.JsonPath.DISCARD,
       },
     );
@@ -2874,6 +3206,353 @@ export class SourcesStack extends SCLStack {
       },
     );
 
+    // ── Documents Run Cleanup Workflow ──
+    // Removes one stopped run: wait out the stopped KG task, delete the run's
+    // graph rows and verify none remain (the graph-cleanup task in run scope),
+    // delete the run's staging prefix, then SCAN_STOPPED. Any failure records
+    // STOP_FAILED; the reaper below does the same for TIMED_OUT and ABORTED,
+    // which never reach a catch. Every source write is fenced on the source still
+    // STOPPING this run under this cleanup attempt (run_cleanup/handler.py).
+    const runCleanupQuiescenceRaw: unknown = this.node.tryGetContext(
+      "docRunCleanupQuiescenceSeconds",
+    );
+    const runCleanupQuiescenceSeconds = Number(runCleanupQuiescenceRaw ?? 300);
+    // The wait must outlast the KG task's 60 s heartbeat self-fence plus the ECS
+    // stop timeout (30 s), so the stopped task has exited before rows are read.
+    if (
+      !Number.isInteger(runCleanupQuiescenceSeconds) ||
+      runCleanupQuiescenceSeconds <= 90
+    ) {
+      throw new Error(
+        `docRunCleanupQuiescenceSeconds must be an integer above 90 (the 60 s KG heartbeat plus the 30 s ECS stop timeout), got: ${String(runCleanupQuiescenceRaw)}`,
+      );
+    }
+
+    // Every run-cleanup state's timeout and retries, so the state machine's own
+    // timeout below can be derived from them.
+    const runCleanupFnTimeout = cdk.Duration.minutes(5);
+    const runGraphCleanupTaskTimeout = cdk.Duration.minutes(90);
+    const runCleanupCatchAllRetry: sfn.RetryProps = {
+      maxAttempts: 3,
+      backoffRate: 2,
+      interval: cdk.Duration.seconds(2),
+    };
+    // What LambdaInvoke adds for the invoke's own service errors
+    // (retryOnServiceExceptions).
+    const lambdaServiceRetry: sfn.RetryProps = {
+      maxAttempts: 6,
+      backoffRate: 2,
+      interval: cdk.Duration.seconds(2),
+    };
+    const ecsStartRetry: sfn.RetryProps = {
+      errors: ["ECS.ServiceException", "ECS.AmazonECSException"],
+      maxAttempts: 3,
+      backoffRate: 2,
+      interval: cdk.Duration.seconds(30),
+    };
+    // The task already verifies with its own retries; one more run of it covers a
+    // transient Neptune or AOSS failure before the stop is reported failed.
+    const graphTaskFailedRetry: sfn.RetryProps = {
+      errors: ["States.TaskFailed"],
+      maxAttempts: 1,
+      interval: cdk.Duration.seconds(60),
+    };
+    // A run stopped during preprocessing can keep writing staging until its
+    // preprocessing task exits (Step Functions stops the ECS task when the
+    // execution is stopped, within the task's stop timeout). The step deletes
+    // the prefix and lists it once; it fails when a write landed in between,
+    // and these retries (1 + 2 + 4 + 8 + 16 minutes) repeat that while the
+    // task keeps writing. A write that lands only after the step passed is not
+    // caught and stays until the source is deleted.
+    const stagingNotEmptyRetry: sfn.RetryProps = {
+      errors: ["StagingNotEmptyError"],
+      interval: cdk.Duration.minutes(1),
+      backoffRate: 2,
+      maxAttempts: 5,
+    };
+    /**
+     * The longest a state can run: every attempt at its timeout plus every
+     * retry's wait. A retrier for the service errors of the call that starts
+     * the work (`startOnly`) adds only its waits.
+     */
+    const worstCaseSeconds = (
+      attempt: cdk.Duration,
+      retries: sfn.RetryProps[],
+      startOnly: sfn.RetryProps[],
+    ): number => {
+      const total = (r: sfn.RetryProps, perAttempt: number): number => {
+        let wait = r.interval?.toSeconds() ?? 1;
+        let sum = 0;
+        for (let i = 0; i < (r.maxAttempts ?? 3); i++) {
+          sum += wait + perAttempt;
+          wait *= r.backoffRate ?? 2;
+        }
+        return sum;
+      };
+      return (
+        attempt.toSeconds() +
+        retries.reduce((sum, r) => sum + total(r, attempt.toSeconds()), 0) +
+        startOnly.reduce((sum, r) => sum + total(r, 0), 0)
+      );
+    };
+
+    // Reaper events the Lambda could not take or process. A message here is a
+    // cleanup whose failure never reached its source, which stays STOPPING until
+    // the next stop of the run notices the closed attempt and starts another.
+    const runCleanupReaperDlq = new sqs.Queue(
+      this,
+      "SourcesDocRunCleanupReaperDLQ",
+      {
+        queueName: this.prefixed("sources-doc-run-cleanup-reaper-dlq"),
+        retentionPeriod: cdk.Duration.days(14),
+        encryption: sqs.QueueEncryption.SQS_MANAGED,
+        enforceSSL: true,
+      },
+    );
+    const runCleanupFn = new lambda.Function(this, "SourcesDocRunCleanupFn", {
+      functionName: this.prefixed("sources-doc-run-cleanup"),
+      runtime: lambda.Runtime.PYTHON_3_12,
+      architecture: lambda.Architecture.ARM_64,
+      handler: "coa_sources.documents.run_cleanup.handler.handler",
+      code: bundlePython({
+        // The handler reuses the deletion package's prefix delete, so it needs
+        // the package tree; its imports need only the deletion requirements.
+        srcDirs: [fromRoot("packages/sources/src"), Paths.commonLib],
+        requirementsFile: fromRoot(
+          "packages/sources/documents/deletion/requirements.lock.txt",
+        ),
+        architecture: "arm64",
+      }),
+      environment: { SOURCES_TABLE: this.sourcesTable.tableName },
+      timeout: runCleanupFnTimeout,
+      memorySize: 256,
+      vpc,
+      vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+      securityGroups: [lambdaSecurityGroup],
+      // Applies to the asynchronous (EventBridge) invocations only; the
+      // workflow's synchronous calls fail into its own catch.
+      deadLetterQueue: runCleanupReaperDlq,
+    });
+    // The source item only (no indexes), and staging objects only.
+    runCleanupFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["dynamodb:GetItem", "dynamodb:UpdateItem"],
+        resources: [this.sourcesTable.tableArn],
+      }),
+    );
+    // Listing is needed to delete a prefix and to check it is empty; it is
+    // limited to staging prefixes, and no object read is granted. Staging keys
+    // are <namespace UUID>/staging/..., so the first segment is pinned to that
+    // shape rather than matching any key with a "staging" segment.
+    // ListBucketVersions as well as ListBucket: the sources-data bucket is
+    // versioned and the cleanup enumerates object versions and delete markers
+    // (list_object_versions) to remove them, which is a ListBucketVersions call.
+    const runStagingKeys = "????????-????-????-????-????????????/staging/*";
+    runCleanupFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:ListBucket", "s3:ListBucketVersions"],
+        resources: [sourcesBucket.bucketArn],
+        conditions: { StringLike: { "s3:prefix": [runStagingKeys] } },
+      }),
+    );
+    // Deletes every object version and delete marker under a run-shaped segment
+    // (<namespace>/staging/<source>/<run UUID>/...). The bucket is versioned, so
+    // the cleanup deletes specific versions by id; that is DeleteObjectVersion,
+    // and DeleteObject covers deleting a current version with no id given.
+    //
+    // Scope note (accepted): in IAM resource ARNs "*" matches across "/", so
+    // this pattern also covers any key with a UUID-shaped segment at any depth
+    // under any namespace's staging/ -- it is NOT limited in IAM to a single
+    // run. The run is pinned in code instead: the Lambda's _parse_target
+    // validates namespace_id and matches run_id against a strict UUID regex, and
+    // the prefix ends in <run>/. We accept the wider IAM boundary because staging
+    // objects are regenerable derived data (preprocessing rebuilds them from the
+    // raw uploads), so the worst case of a bug or misused invocation is extra
+    // regeneration, not unrecoverable loss. DeleteObjectVersion does make such a
+    // delete permanent rather than a recoverable delete marker; tighten here
+    // (e.g. a session/tag condition) if defense-in-depth against that matters.
+    const uuidSegment = "????????-????-????-????-????????????";
+    runCleanupFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:DeleteObject", "s3:DeleteObjectVersion"],
+        resources: [
+          sourcesBucket.arnForObjects(
+            `${uuidSegment}/staging/*/${uuidSegment}/*`,
+          ),
+        ],
+      }),
+    );
+
+    const runCleanupField = (path: string) => sfn.JsonPath.stringAt(path);
+    const runCleanupTarget = {
+      namespace_id: runCleanupField("$.namespace_id"),
+      doc_source_id: runCleanupField("$.doc_source_id"),
+      run_id: runCleanupField("$.run_id"),
+      ingestion_generation: sfn.JsonPath.numberAt("$.ingestion_generation"),
+      cleanup_attempt: sfn.JsonPath.numberAt("$.cleanup_attempt"),
+    };
+    const runCleanupStep = (
+      id: string,
+      payload: Record<string, unknown>,
+      retries: sfn.RetryProps[] = [],
+    ): tasks.LambdaInvoke => {
+      const step = new tasks.LambdaInvoke(this, id, {
+        lambdaFunction: runCleanupFn,
+        payload: sfn.TaskInput.fromObject({ ...runCleanupTarget, ...payload }),
+        resultPath: sfn.JsonPath.DISCARD,
+      });
+      // Specific retriers first: Step Functions uses the first that matches,
+      // and the catch-all below must be the last one.
+      for (const retry of retries) {
+        step.addRetry(retry);
+      }
+      step.addRetry(runCleanupCatchAllRetry);
+      return step;
+    };
+
+    const runCleanupWait = new sfn.Wait(this, "DocRunCleanupQuiescence", {
+      time: sfn.WaitTime.duration(
+        cdk.Duration.seconds(runCleanupQuiescenceSeconds),
+      ),
+    });
+    const runGraphCleanupTask = new tasks.EcsRunTask(
+      this,
+      "SourcesDocRunGraphCleanup",
+      {
+        integrationPattern: sfn.IntegrationPattern.RUN_JOB,
+        cluster: kgBuildCluster,
+        taskDefinition: kgBuildTaskDef,
+        launchTarget: new tasks.EcsFargateLaunchTarget({
+          platformVersion: ecs.FargatePlatformVersion.LATEST,
+        }),
+        subnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+        securityGroups: [ecsSecurityGroup],
+        containerOverrides: [
+          {
+            containerDefinition: kgBuildTaskDef.defaultContainer!,
+            // Its own module, so a KG-build image older than run cleanup fails
+            // here instead of running the source-wide deletion for a stop.
+            command: [
+              "python",
+              "-m",
+              "coa_sources.documents.kg_build.run_graph_cleanup",
+            ],
+            environment: [
+              {
+                name: "DOC_SOURCE_ID",
+                value: runCleanupField("$.doc_source_id"),
+              },
+              {
+                name: "NAMESPACE_ID",
+                value: runCleanupField("$.namespace_id"),
+              },
+              { name: "TENANT_ID", value: runCleanupField("$.tenant_id") },
+              { name: "CLEANUP_RUN_ID", value: runCleanupField("$.run_id") },
+              { name: "NEPTUNE_ENDPOINT", value: neptuneEndpoint },
+              { name: "OPENSEARCH_ENDPOINT", value: opensearchEndpoint },
+            ],
+          },
+        ],
+        resultPath: sfn.JsonPath.DISCARD,
+        // A hung task fails this state (Step Functions stops the task) and the
+        // catch records STOP_FAILED; the state machine's timeout is derived to
+        // come later, so the execution never times out with the task still
+        // deleting while a restarted attempt starts a second one.
+        taskTimeout: sfn.Timeout.duration(runGraphCleanupTaskTimeout),
+      },
+    );
+    runGraphCleanupTask.addRetry(ecsStartRetry);
+    runGraphCleanupTask.addRetry(graphTaskFailedRetry);
+    const runDeleteStaging = runCleanupStep(
+      "SourcesDocRunDeleteStaging",
+      {
+        action: "delete_staging",
+        bucket_name: runCleanupField("$.bucket_name"),
+      },
+      [stagingNotEmptyRetry],
+    );
+    const runFinalizeStop = runCleanupStep("SourcesDocRunFinalizeStop", {
+      action: "finalize_stop",
+      stop_requested_at: runCleanupField("$.stop_requested_at"),
+    });
+    const runRecordStopFailed = runCleanupStep(
+      "SourcesDocRunRecordStopFailed",
+      {
+        action: "fail_stop",
+        error: sfn.JsonPath.objectAt("$.error"),
+      },
+    );
+    const runCleanupFailState = new sfn.Fail(this, "DocRunCleanupFailed", {
+      error: "RunCleanupFailed",
+      cause:
+        "The stopped run's data could not be removed; the source is STOP_FAILED",
+    });
+    const runCleanupErrorChain = runRecordStopFailed.next(runCleanupFailState);
+    for (const step of [
+      runGraphCleanupTask,
+      runDeleteStaging,
+      runFinalizeStop,
+    ]) {
+      step.addCatch(runCleanupErrorChain, { resultPath: "$.error" });
+    }
+
+    const docRunCleanupStateMachine = new sfn.StateMachine(
+      this,
+      "SourcesDocRunCleanupStateMachine",
+      {
+        stateMachineName: this.prefixed("sources-doc-run-cleanup"),
+        definitionBody: sfn.DefinitionBody.fromChainable(
+          runCleanupWait
+            .next(runGraphCleanupTask)
+            .next(runDeleteStaging)
+            .next(runFinalizeStop),
+        ),
+        // Longer than the states' combined worst case, so a state always
+        // times out first: the quiescence wait, the graph task, the staging
+        // delete, then finalize or, on the error path, fail_stop, plus margin.
+        timeout: cdk.Duration.seconds(
+          runCleanupQuiescenceSeconds +
+            worstCaseSeconds(
+              runGraphCleanupTaskTimeout,
+              [graphTaskFailedRetry],
+              [ecsStartRetry],
+            ) +
+            worstCaseSeconds(
+              runCleanupFnTimeout,
+              [stagingNotEmptyRetry, runCleanupCatchAllRetry],
+              [lambdaServiceRetry],
+            ) +
+            2 *
+              worstCaseSeconds(
+                runCleanupFnTimeout,
+                [runCleanupCatchAllRetry],
+                [lambdaServiceRetry],
+              ) +
+            cdk.Duration.minutes(10).toSeconds(),
+        ),
+      },
+    );
+
+    // Reaper: every cleanup that closes without SUCCEEDED ends the
+    // source STOP_FAILED, so STOPPING always ends.
+    new events.Rule(this, "DocRunCleanupReaperRule", {
+      eventPattern: {
+        source: ["aws.states"],
+        detailType: ["Step Functions Execution Status Change"],
+        detail: {
+          stateMachineArn: [docRunCleanupStateMachine.stateMachineArn],
+          status: ["TIMED_OUT", "ABORTED", "FAILED"],
+        },
+      },
+      targets: [
+        new targets.LambdaFunction(runCleanupFn, {
+          deadLetterQueue: runCleanupReaperDlq,
+          retryAttempts: 4,
+          maxEventAge: cdk.Duration.hours(2),
+        }),
+      ],
+    });
+
     // ── Documents Ingestion Queue + Trigger Lambda ───────────────────
     const docIngestionDlq = new sqs.Queue(this, "SourcesDocIngestionDLQ", {
       queueName: this.prefixed("sources-doc-ingestion-dlq"),
@@ -2881,12 +3560,18 @@ export class SourcesStack extends SCLStack {
       encryption: sqs.QueueEncryption.SQS_MANAGED,
       enforceSSL: true,
     });
+    // Every receive counts toward maxReceiveCount, including one the Lambda
+    // poller takes and never hands to the trigger, and each such miss hides the
+    // message for the whole visibility timeout. So the timeout is 6x the
+    // trigger's 30s rather than 15 minutes, and the budget absorbs several
+    // misses: a redelivery is harmless, because the execution is named after
+    // the run and cannot start twice.
     const docIngestionQueue = new sqs.Queue(this, "SourcesDocIngestionQueue", {
       queueName: this.prefixed("sources-doc-ingestion-queue"),
-      visibilityTimeout: cdk.Duration.seconds(900),
+      visibilityTimeout: cdk.Duration.seconds(180),
       encryption: sqs.QueueEncryption.SQS_MANAGED,
       enforceSSL: true,
-      deadLetterQueue: { maxReceiveCount: 3, queue: docIngestionDlq },
+      deadLetterQueue: { maxReceiveCount: 10, queue: docIngestionDlq },
     });
 
     const docTriggerFn = new lambda.Function(
@@ -2906,6 +3591,14 @@ export class SourcesStack extends SCLStack {
         }),
         environment: {
           STATE_MACHINE_ARN: docIngestionStateMachine.stateMachineArn,
+          // The trigger registers each run's exact execution ARN on the source
+          // item, under the run fence.
+          SOURCES_TABLE: this.sourcesTable.tableName,
+          INGESTION_QUEUE_URL: docIngestionQueue.queueUrl,
+          MAX_ACTIVE_EXECUTIONS: docIngestionMaxConcurrency,
+          // A deferred message is re-sent fresh, so a deferral does not count
+          // toward the queue's maxReceiveCount (a poller miss still does).
+          ADMISSION_RETRY_DELAY_SECONDS: "60",
           // Built from the resolved chat model ID — an inlined `us.`
           // profile assembled an ARN that does not exist outside the US, and the
           // trigger hands this string to the KG-build container via Step
@@ -2939,12 +3632,144 @@ export class SourcesStack extends SCLStack {
         resources: [namespacesTable.tableArn],
       }),
     );
+    // Least privilege for the run fence: the
+    // trigger only updates the source item (execution ARN, legacy-message run
+    // adoption), so the grant names the table and not its indexes, which
+    // table.grant() would add. It only stops executions of this state machine,
+    // which it does when a run was superseded before its ARN was registered.
+    // Scoped to the namespace partitions the source items live in, so the
+    // admission semaphore below stays the only system item it can touch.
+    docTriggerFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: "IngestionRunSourceItems",
+        actions: ["dynamodb:UpdateItem"],
+        resources: [this.sourcesTable.tableArn],
+        conditions: {
+          "ForAllValues:StringLike": {
+            "dynamodb:LeadingKeys": ["NS#*"],
+          },
+        },
+      }),
+    );
+    docIngestionStateMachine.grantExecution(
+      docTriggerFn,
+      "states:StopExecution",
+    );
+    docIngestionStateMachine.grantExecution(
+      docTriggerFn,
+      "states:DescribeExecution",
+    );
+    // Only the admission semaphore item, never every tenant's source rows.
+    docTriggerFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: "DocIngestionAdmissionSemaphore",
+        actions: ["dynamodb:GetItem", "dynamodb:UpdateItem"],
+        resources: [this.sourcesTable.tableArn],
+        conditions: {
+          "ForAllValues:StringEquals": {
+            "dynamodb:LeadingKeys": [DOC_INGESTION_SEMAPHORE_PK],
+          },
+        },
+      }),
+    );
+    docIngestionQueue.grantSendMessages(docTriggerFn);
     docTriggerFn.addEventSource(
       new lambdaEventSources.SqsEventSource(docIngestionQueue, {
         batchSize: 1,
         maxConcurrency: 5,
       }),
     );
+
+    // A dead-lettered message is a source left REGISTERED with no execution,
+    // which the API can neither stop nor delete. This redrives it once, then
+    // fails the source. Outside the VPC: it only reaches SQS and DynamoDB, and
+    // must not share the trigger's ENI cold-start failure mode. The 25s timeout
+    // stays under the DLQ's default 30s visibility timeout.
+    const docIngestionDlqRecoveryFn = new lambda.Function(
+      this,
+      "DocIngestionDlqRecoveryFn",
+      {
+        functionName: this.prefixed("sources-doc-ingestion-dlq-recovery"),
+        runtime: lambda.Runtime.PYTHON_3_12,
+        architecture: lambda.Architecture.ARM_64,
+        handler: "index.handler",
+        code: bundlePython({
+          srcDirs: [Paths.sourcesDocumentsIngestionDlq, Paths.commonLib],
+          requirementsFile: fromRoot(
+            "packages/sources/documents/trigger/requirements.lock.txt",
+          ),
+          architecture: "arm64",
+        }),
+        environment: {
+          DOC_INGESTION_QUEUE_URL: docIngestionQueue.queueUrl,
+          SOURCES_TABLE: this.sourcesTable.tableName,
+        },
+        timeout: cdk.Duration.seconds(25),
+        memorySize: 128,
+      },
+    );
+    docIngestionDlqRecoveryFn.addEventSource(
+      new lambdaEventSources.SqsEventSource(docIngestionDlq, { batchSize: 1 }),
+    );
+    docIngestionQueue.grantSendMessages(docIngestionDlqRecoveryFn);
+    docIngestionDlqRecoveryFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: "FailNotAdmittedSourceItems",
+        actions: ["dynamodb:UpdateItem"],
+        resources: [this.sourcesTable.tableArn],
+        conditions: {
+          "ForAllValues:StringLike": {
+            "dynamodb:LeadingKeys": ["NS#*"],
+          },
+        },
+      }),
+    );
+
+    // A deferral re-sends a fresh message, so queue age and the DLQ never show
+    // ingestion stalled behind slots the trigger cannot check. A waiting message
+    // retries every minute, so 15 minutes of failures is not a passing blip.
+    new logs.MetricFilter(this, "DocIngestionSlotReconciliationFailedFilter", {
+      logGroup: docTriggerFn.logGroup,
+      filterPattern: logs.FilterPattern.stringValue(
+        "$.event",
+        "=",
+        "ingestion_slot_reconciliation_failed",
+      ),
+      metricNamespace: sourcesNamespace,
+      metricName: "DocIngestionSlotReconciliationFailed",
+      metricValue: "1",
+    });
+    const slotReconciliationAlarm = new cloudwatch.Alarm(
+      this,
+      "DocIngestionSlotReconciliationFailedAlarm",
+      {
+        alarmName: this.prefixed("doc-ingestion-slot-reconciliation-failed"),
+        alarmDescription:
+          "The document-ingestion trigger could not check whether the executions holding " +
+          "its admission slots are still running (DescribeExecution failed), so waiting " +
+          "ingestions may never start. Search the sources-doc-ingestion-trigger logs for " +
+          "ingestion_slot_reconciliation_failed for the error code, and check the " +
+          "semaphore item (PK SYSTEM#DOC_INGESTION) against the running executions.",
+        metric: new cloudwatch.Metric({
+          namespace: sourcesNamespace,
+          metricName: "DocIngestionSlotReconciliationFailed",
+          statistic: "Sum",
+          period: cdk.Duration.minutes(5),
+        }),
+        threshold: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        evaluationPeriods: 3,
+        datapointsToAlarm: 3,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+      },
+    );
+    if (props.alarmAction) {
+      props.alarmAction.addAlarmActions({
+        alarm: slotReconciliationAlarm,
+        action: props.alarmAction,
+      });
+    }
 
     // Sources API Lambda — unified CRUD for all source types
     const sourcesApiFn = new lambda.Function(this, "SourcesApiFn", {
@@ -2972,10 +3797,7 @@ export class SourcesStack extends SCLStack {
         SOURCE_SCAN_JOBS_TABLE: this.sourceScanJobsTable.tableName,
         NAMESPACES_TABLE: namespacesTableName,
         SCAN_QUEUE_URL: dbScanQueue.queueUrl,
-        ...(graphVerify && {
-          GRAPH_VERIFY_QUEUE_URL: graphVerify.queue.queueUrl,
-          [GRAPH_SOURCES_ENV]: "true",
-        }),
+        GRAPH_VERIFY_QUEUE_URL: graphVerify.queue.queueUrl,
         INGESTION_QUEUE_URL: docIngestionQueue.queueUrl,
         REVIEW_QUEUE_URL: bulkReviewQueue.queueUrl,
         // Database-source deletes hand their unbounded DataZone teardown here.
@@ -2983,6 +3805,8 @@ export class SourcesStack extends SCLStack {
         SOURCE_DELETE_QUEUE_URL: sourceDeleteQueue.queueUrl,
         BUCKET_NAME: sourcesBucket.bucketName,
         DELETION_STATE_MACHINE_ARN: docDeletionStateMachine.stateMachineArn,
+        RUN_CLEANUP_STATE_MACHINE_ARN:
+          docRunCleanupStateMachine.stateMachineArn,
         ALLOWED_ORIGIN: allowedOrigin,
         SMUS_DOMAIN_ID: domainId,
         PROJECT_ACCESS_ROLE_ARN: projectAccessRoleArn,
@@ -3059,11 +3883,25 @@ export class SourcesStack extends SCLStack {
     this.sourceScanJobsTable.grantReadWriteData(sourcesApiFn);
     namespacesTable.grantReadWriteData(sourcesApiFn);
     dbScanQueue.grantSendMessages(sourcesApiFn);
-    graphVerify?.queue.grantSendMessages(sourcesApiFn);
+    graphVerify.queue.grantSendMessages(sourcesApiFn);
     docIngestionQueue.grantSendMessages(sourcesApiFn);
     bulkReviewQueue.grantSendMessages(sourcesApiFn);
     sourceDeleteQueue.grantSendMessages(sourcesApiFn);
     docDeletionStateMachine.grantStartExecution(sourcesApiFn);
+    // StopSourceIngestion: stop the run's own ingestion execution, whose
+    // ARN the trigger stored, and start the run cleanup. Neither ListExecutions
+    // nor a cleanup stop is granted.
+    docIngestionStateMachine.grantExecution(
+      sourcesApiFn,
+      "states:StopExecution",
+    );
+    docRunCleanupStateMachine.grantStartExecution(sourcesApiFn);
+    // A restart that finds its attempt's name taken reads whether that execution
+    // is still running before it moves the source to the next attempt.
+    docRunCleanupStateMachine.grantExecution(
+      sourcesApiFn,
+      "states:DescribeExecution",
+    );
     projectAccessRole.grantAssumeRole(sourcesApiFn.role!);
 
     // DataZone Search/Get/Delete for tables tab and source deletion
@@ -3159,6 +3997,21 @@ export class SourcesStack extends SCLStack {
         resources: [
           `arn:aws:athena:${this.region}:${this.account}:datacatalog/${fedResourcePrefix}*`,
         ],
+      }),
+    );
+
+    // Read the custom connector's `<prefix>:namespace` binding tag at
+    // source-create. Create refuses a connector whose function is not tagged for
+    // the caller's namespace before storing the source row or registering the
+    // Athena data catalog (see coa_sources.database.connector_binding). The
+    // account stays a wildcard because the connector lives in the customer's
+    // account; a cross-account connector's owner also allows lambda:ListTags to
+    // this role in the function's resource policy. Read-only, no `aws:CalledVia`.
+    sourcesApiFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: "CustomConnectorBindingTagRead",
+        actions: ["lambda:ListTags"],
+        resources: [`arn:aws:lambda:${this.region}:*:function:*`],
       }),
     );
 
@@ -3385,56 +4238,54 @@ export class SourcesStack extends SCLStack {
         action: props.alarmAction,
       });
     }
-    if (graphVerify) {
-      // A cluster claim whose release failed locks the cluster for every other namespace and nothing reaps it,
-      // so verify's and the delete path's release failures are counted from their logs, as one metric.
-      for (const [id, fn] of [
-        ["GraphVerify", graphVerify.fn],
-        ["SourcesApi", sourcesApiFn],
-        ["SourceDeleteWorker", sourceDeleteWorkerFn],
-      ] as const) {
-        new logs.MetricFilter(this, `${id}ClaimReleaseFailedFilter`, {
-          logGroup: fn.logGroup,
-          filterPattern: logs.FilterPattern.stringValue(
-            "$.event",
-            "=",
-            "graph_cluster_claim_release_failed",
-          ),
-          metricNamespace: sourcesNamespace,
-          metricName: "GraphClusterClaimReleaseFailed",
-          metricValue: "1",
-        });
-      }
-      const claimReleaseFailures = new cloudwatch.Metric({
-        namespace: sourcesNamespace,
+    // A cluster claim whose release failed locks the cluster for every other namespace and nothing reaps it,
+    // so verify's and the delete path's release failures are counted from their logs, as one metric.
+    for (const [id, fn] of [
+      ["GraphVerify", graphVerify.fn],
+      ["SourcesApi", sourcesApiFn],
+      ["SourceDeleteWorker", sourceDeleteWorkerFn],
+    ] as const) {
+      new logs.MetricFilter(this, `${id}ClaimReleaseFailedFilter`, {
+        logGroup: fn.logGroup,
+        filterPattern: logs.FilterPattern.stringValue(
+          "$.event",
+          "=",
+          "graph_cluster_claim_release_failed",
+        ),
+        metricNamespace: sourcesNamespace,
         metricName: "GraphClusterClaimReleaseFailed",
-        statistic: "Sum",
-        period: cdk.Duration.minutes(5),
+        metricValue: "1",
       });
-      const claimReleaseAlarm = new cloudwatch.Alarm(
-        this,
-        "GraphClusterClaimReleaseFailedAlarm",
-        {
-          alarmName: this.prefixed("graph-cluster-claim-release-failed"),
-          alarmDescription:
-            "A Neptune cluster claim could not be released after a failed verify or a source delete, so the " +
-            "cluster stays registered to that namespace. Search the graph-verify, sources-api and " +
-            "sources-delete-worker logs for " +
-            "graph_cluster_claim_release_failed and delete the GRAPHCLUSTER# claim row if no source uses it.",
-          metric: claimReleaseFailures,
-          threshold: 1,
-          comparisonOperator:
-            cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
-          evaluationPeriods: 1,
-          treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-        },
-      );
-      if (props.alarmAction) {
-        props.alarmAction.addAlarmActions({
-          alarm: claimReleaseAlarm,
-          action: props.alarmAction,
-        });
-      }
+    }
+    const claimReleaseFailures = new cloudwatch.Metric({
+      namespace: sourcesNamespace,
+      metricName: "GraphClusterClaimReleaseFailed",
+      statistic: "Sum",
+      period: cdk.Duration.minutes(5),
+    });
+    const claimReleaseAlarm = new cloudwatch.Alarm(
+      this,
+      "GraphClusterClaimReleaseFailedAlarm",
+      {
+        alarmName: this.prefixed("graph-cluster-claim-release-failed"),
+        alarmDescription:
+          "A Neptune cluster claim could not be released after a failed verify or a source delete, so the " +
+          "cluster stays registered to that namespace. Search the graph-verify, sources-api and " +
+          "sources-delete-worker logs for " +
+          "graph_cluster_claim_release_failed and delete the GRAPHCLUSTER# claim row if no source uses it.",
+        metric: claimReleaseFailures,
+        threshold: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        evaluationPeriods: 1,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+      },
+    );
+    if (props.alarmAction) {
+      props.alarmAction.addAlarmActions({
+        alarm: claimReleaseAlarm,
+        action: props.alarmAction,
+      });
     }
     // Explicit TransactWriteItems grant (grantReadWriteData covers it but be explicit for audit)
     sourcesApiFn.addToRolePolicy(
@@ -3505,6 +4356,12 @@ export class SourcesStack extends SCLStack {
     // function). A scoped execution role lets the scheduler invoke the Lambda;
     // the API Lambda itself manages the per-source schedules at runtime.
     const rescanScheduleGroupName = this.prefixed("sources-rescan");
+    const rescanScheduleArnPattern = this.formatArn({
+      service: "scheduler",
+      resource: "schedule",
+      resourceName: `${rescanScheduleGroupName}/*`,
+      arnFormat: cdk.ArnFormat.SLASH_RESOURCE_NAME,
+    });
     new scheduler.CfnScheduleGroup(this, "RescanScheduleGroup", {
       name: rescanScheduleGroupName,
     });
@@ -3529,14 +4386,7 @@ export class SourcesStack extends SCLStack {
           "scheduler:DeleteSchedule",
           "scheduler:GetSchedule",
         ],
-        resources: [
-          this.formatArn({
-            service: "scheduler",
-            resource: "schedule",
-            resourceName: `${rescanScheduleGroupName}/*`,
-            arnFormat: cdk.ArnFormat.SLASH_RESOURCE_NAME,
-          }),
-        ],
+        resources: [rescanScheduleArnPattern],
       }),
     );
     sourcesApiFn.addToRolePolicy(
@@ -3698,6 +4548,217 @@ export class SourcesStack extends SCLStack {
     );
     sourcesApiFn.addEnvironment("GLUE_EVENT_RULE_PREFIX", glueEventRulePrefix);
 
+    // A trigger that outlives its source is removed by whichever Lambda finds
+    // it: the consumer on a Glue event, the delete worker before the row goes.
+    const removeGlueEventRules = new iam.PolicyStatement({
+      sid: "RemoveGlueEventRules",
+      actions: ["events:DeleteRule", "events:RemoveTargets"],
+      resources: [glueEventRuleArnPattern],
+    });
+    for (const fn of [glueEventRescanFn, sourceDeleteWorkerFn]) {
+      fn.addToRolePolicy(removeGlueEventRules);
+      fn.addEnvironment("GLUE_EVENT_RULE_PREFIX", glueEventRulePrefix);
+    }
+    sourceDeleteWorkerFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: "DeleteRescanSchedules",
+        actions: ["scheduler:DeleteSchedule"],
+        resources: [rescanScheduleArnPattern],
+      }),
+    );
+    sourceDeleteWorkerFn.addEnvironment(
+      "RESCAN_SCHEDULE_GROUP",
+      rescanScheduleGroupName,
+    );
+
+    // ── Stop and run cleanup alarms ──
+    // The metrics are EMF from the sources API and run cleanup Lambdas. Each is a
+    // discrete event, so missing data is the normal state.
+    // FencedWriteRejected carries a Writer dimension, and
+    // an alarm on the bare name would match none of it, so it sums the writers:
+    // the sources API and run cleanup Lambdas (EMF), and the KG build task,
+    // whose awslogs output is not EMF-extracted, through a filter on its
+    // `fenced_write_rejected` log line (it carries writer="kg_build").
+    new logs.MetricFilter(this, "DocKgBuildFencedWriteRejectedFilter", {
+      logGroup: kgBuildLogGroup,
+      metricNamespace: sourcesNamespace,
+      metricName: "FencedWriteRejected",
+      filterPattern: logs.FilterPattern.stringValue(
+        "$.event",
+        "=",
+        "fenced_write_rejected",
+      ),
+      metricValue: "1",
+      dimensions: { Writer: "$.writer" },
+    });
+    const fencedWriteRejected = (writer: string): cloudwatch.Metric =>
+      new cloudwatch.Metric({
+        namespace: sourcesNamespace,
+        metricName: "FencedWriteRejected",
+        dimensionsMap: { Writer: writer },
+        statistic: "Sum",
+        period: cdk.Duration.hours(1),
+      });
+    const stopAlarmSpecs: {
+      id: string;
+      metricName: string;
+      metric: cloudwatch.IMetric;
+      threshold: number;
+      description: string;
+      title: string;
+    }[] = [
+      {
+        id: "DocRunCleanupFailedAlarm",
+        metricName: "RunCleanupFailed",
+        metric: new cloudwatch.Metric({
+          namespace: sourcesNamespace,
+          metricName: "RunCleanupFailed",
+          statistic: "Sum",
+          period: cdk.Duration.minutes(5),
+        }),
+        threshold: 1,
+        description:
+          "A run cleanup failed. The source is STOP_FAILED, and the rows the stopped run wrote stay in the graph until a stop is retried or the source is deleted. Answers keep coming from the last committed run and do not use the stopped run's passages.",
+        title: "Run cleanups failed",
+      },
+      {
+        id: "DocStopFailedAlarm",
+        metricName: "StopFailed",
+        metric: new cloudwatch.Metric({
+          namespace: sourcesNamespace,
+          metricName: "StopFailed",
+          statistic: "Sum",
+          period: cdk.Duration.minutes(5),
+        }),
+        threshold: 1,
+        description:
+          "A document source entered STOP_FAILED: its stopped run's data could not be removed.",
+        title: "Sources entering STOP_FAILED",
+      },
+      {
+        id: "DocStopToQuiescentAlarm",
+        metricName: "StopToQuiescentSeconds",
+        metric: new cloudwatch.Metric({
+          namespace: sourcesNamespace,
+          metricName: "StopToQuiescentSeconds",
+          statistic: "p95",
+          period: cdk.Duration.hours(1),
+        }),
+        threshold: 1800,
+        description:
+          "p95 time from an accepted stop to verified cleanup is above 30 minutes. A stopped preprocessing task exits within its 30 s ECS stop timeout, inside the cleanup's quiescence wait; the staging step retries, for up to 31 minutes, only when a staging write lands after its delete.",
+        title: "Stop to verified cleanup (p95 seconds)",
+      },
+      {
+        id: "DocFencedWriteRejectedAlarm",
+        metricName: "FencedWriteRejected",
+        metric: new cloudwatch.MathExpression({
+          expression: "FILL(api, 0) + FILL(cleanup, 0) + FILL(kg, 0)",
+          usingMetrics: {
+            api: fencedWriteRejected("StopApi"),
+            cleanup: fencedWriteRejected("RunCleanup"),
+            kg: fencedWriteRejected("kg_build"),
+          },
+          period: cdk.Duration.hours(1),
+          label: "FencedWriteRejected",
+        }),
+        threshold: 5,
+        description:
+          "Run-fenced writes from the sources API, run cleanup or KG build task were rejected more than 5 times in an hour. A few are expected during a stop. The trigger and the workflow's own DynamoDB writes are not counted.",
+        title: "Fenced writes rejected (API, run cleanup, KG build)",
+      },
+    ];
+    stopAlarmSpecs.push(
+      {
+        id: "DocRunCleanupStartFailedAlarm",
+        metricName: "RunCleanupStartFailed",
+        metric: new cloudwatch.Metric({
+          namespace: sourcesNamespace,
+          metricName: "RunCleanupStartFailed",
+          statistic: "Sum",
+          period: cdk.Duration.minutes(5),
+        }),
+        threshold: 1,
+        description:
+          "A stop was accepted but its run cleanup could not be started. The source stays STOPPING, blocking rescan and delete, until the run is stopped again (Retry stop).",
+        title: "Run cleanups that could not start",
+      },
+      {
+        id: "DocStopFinalizeFailedAlarm",
+        metricName: "StopFinalizeFailed",
+        metric: new cloudwatch.Metric({
+          namespace: sourcesNamespace,
+          metricName: "StopFinalizeFailed",
+          statistic: "Sum",
+          period: cdk.Duration.minutes(5),
+        }),
+        threshold: 1,
+        description:
+          "A stop was recorded but its workflow could not be stopped or the source could not be moved to STOPPING. The source stays in its scanning status, blocking rescan and delete, until the run is stopped again.",
+        title: "Stops that could not be completed",
+      },
+      {
+        // Executions that end this way never reach the workflow's own catch,
+        // and their status event is delivered best effort.
+        id: "DocRunCleanupTimedOutOrAbortedAlarm",
+        metricName: "RunCleanupTimedOutOrAborted",
+        metric: new cloudwatch.MathExpression({
+          expression: "FILL(timedOut, 0) + FILL(aborted, 0)",
+          usingMetrics: {
+            timedOut: docRunCleanupStateMachine.metricTimedOut({
+              period: cdk.Duration.minutes(5),
+            }),
+            aborted: docRunCleanupStateMachine.metricAborted({
+              period: cdk.Duration.minutes(5),
+            }),
+          },
+          period: cdk.Duration.minutes(5),
+          label: "RunCleanupTimedOutOrAborted",
+        }),
+        threshold: 1,
+        description:
+          "A run cleanup execution timed out or was aborted. If its source is still STOPPING, stop the run again (Retry stop).",
+        title: "Run cleanups timed out or aborted",
+      },
+    );
+    stopAlarmSpecs.push({
+      id: "DocRunCleanupReaperDlqAlarm",
+      metricName: "RunCleanupReaperDlq",
+      metric: runCleanupReaperDlq.metricApproximateNumberOfMessagesVisible({
+        statistic: "Maximum",
+        period: cdk.Duration.minutes(5),
+      }),
+      threshold: 1,
+      description:
+        "A run cleanup failure event could not be recorded on its source, which stays STOPPING until the run is stopped again. Inspect the message, then stop the source's run again.",
+      title: "Run cleanup reaper events not processed",
+    });
+    const stopAlarms: [cloudwatch.Alarm, string][] = stopAlarmSpecs.map(
+      (spec) => {
+        const alarm = new cloudwatch.Alarm(this, spec.id, {
+          alarmName: this.prefixed(
+            `sources-${spec.metricName.replace(/([a-z])([A-Z])/g, "$1-$2").toLowerCase()}`,
+          ),
+          alarmDescription: spec.description,
+          metric: spec.metric,
+          threshold: spec.threshold,
+          comparisonOperator:
+            spec.threshold === 1
+              ? cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD
+              : cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+          evaluationPeriods: 1,
+          treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        });
+        if (props.alarmAction) {
+          props.alarmAction.addAlarmActions({
+            alarm,
+            action: props.alarmAction,
+          });
+        }
+        return [alarm, spec.title];
+      },
+    );
+
     // OE monitoring (cdk-monitoring-constructs)
     const monitoring = new SclMonitoring(this, "Monitoring", {
       alarmNamePrefix: this.prefixed("sources"),
@@ -3707,24 +4768,24 @@ export class SourcesStack extends SCLStack {
       .monitorLambda(sourcesApiFn)
       .monitorLambda(dbConnectorFn)
       .monitorLambda(bulkReviewWorkerFn)
-      .monitorLambda(preprocessingFn)
       .monitorLambda(dbTriggerFn)
       .monitorLambda(docCleanupFn)
+      .monitorLambda(runCleanupFn)
       .monitorLambda(docTriggerFn)
       .monitorLambda(federationProvisionerFn)
       .monitorLambda(sourceDeleteWorkerFn)
       .monitorStateMachine(dbScanStateMachine)
       .monitorStateMachine(docIngestionStateMachine)
       .monitorStateMachine(docDeletionStateMachine)
+      .monitorStateMachine(docRunCleanupStateMachine)
       .monitorLambda(glueEventRescanFn);
-    // Graph verify is monitored in its usual place in the order, when it exists.
-    if (graphVerify) monitoring.monitorLambda(graphVerify.fn);
+    monitoring.monitorLambda(graphVerify.fn);
+    // Last, so the dashboard rows of the functions above keep their places.
+    monitoring.monitorLambda(docIngestionDlqRecoveryFn);
     monitoring.monitorQueueWithDlq(dbScanQueue, dbScanDlq);
     // A DLQ'd verify is a graph source stuck REGISTERED (delete and re-scan
     // both refuse an active status) — page on it.
-    if (graphVerify) {
-      monitoring.monitorQueueWithDlq(graphVerify.queue, graphVerify.dlq);
-    }
+    monitoring.monitorQueueWithDlq(graphVerify.queue, graphVerify.dlq);
     monitoring
       .monitorQueueWithDlq(bulkReviewQueue, bulkReviewDlq)
       .monitorQueueWithDlq(docIngestionQueue, docIngestionDlq)
@@ -3738,7 +4799,15 @@ export class SourcesStack extends SCLStack {
       .showAlarm(
         unexpectedWriteAlarm,
         "Databricks per-source config writes outside the allowlist (needs a CloudTrail trail)",
+      )
+      // Built by hand like the one above, so it is on no dashboard otherwise.
+      .showAlarm(
+        reaperFailureAlarm,
+        "Scan and ingestion terminal events the reaper did not handle",
       );
+    for (const [alarm, title] of stopAlarms) {
+      monitoring.showAlarm(alarm, title);
+    }
 
     // CloudWatch Dashboard — Structured Scan & Enrichment Pipeline
     // Custom metrics come from the sources Lambdas via EMF-stdout (see
@@ -3980,6 +5049,118 @@ export class SourcesStack extends SCLStack {
       }),
     );
 
+    // On-demand list prices in USD per 1K tokens, from the AWS Price List API
+    // (AmazonBedrockFoundationModels, "Standard, Global" input and output
+    // tokens, effective 2026-10-01). CloudWatch math cannot look prices up, so
+    // update these by hand when Bedrock pricing changes. A model with no entry
+    // gets no cost estimate.
+    const visionPricesPer1K: Readonly<
+      Partial<
+        Record<string, { readonly input: number; readonly output: number }>
+      >
+    > = {
+      "global.anthropic.claude-sonnet-5-5": { input: 0.002, output: 0.01 },
+    };
+    const visionPrice = visionPricesPer1K[visionModelId];
+    const perMillion = (per1K: number): string => (per1K * 1000).toFixed(2);
+
+    /** One vision metric the preprocessing task publishes, summed over sources. */
+    const visionSourcesSum = (
+      metricName: string,
+      label: string,
+    ): cloudwatch.MathExpression =>
+      new cloudwatch.MathExpression({
+        expression: `SUM(SEARCH('{${sourcesNamespace},NamespaceId,SourceId} MetricName="${metricName}"', 'Sum', ${sourcesPeriod.toSeconds()}))`,
+        label,
+        usingMetrics: {},
+        period: sourcesPeriod,
+        searchRegion: sourcesRegion,
+      });
+
+    scanDashboard.addWidgets(
+      new cloudwatch.TextWidget({
+        markdown: [
+          "## Vision model (PDF page reading)",
+          "",
+          `\`AWS/Bedrock\` series for \`${visionModelId}\` are account-wide: they include any other workload that invokes this model.`,
+          `The \`${sourcesNamespace}\` vision series come from the preprocessing task alone and are summed over \`NamespaceId\` and \`SourceId\`.`,
+          visionPrice
+            ? `The cost estimate uses on-demand list prices of $${perMillion(visionPrice.input)} per 1M input and $${perMillion(visionPrice.output)} per 1M output tokens.`
+            : `No list price is recorded for \`${visionModelId}\`, so this dashboard estimates no vision cost.`,
+        ].join("\n"),
+        width: 24,
+        height: 3,
+      }),
+    );
+
+    scanDashboard.addWidgets(
+      new cloudwatch.GraphWidget({
+        title: "Vision model invocations + errors (account-wide)",
+        left: [bedrockMetric("Invocations", visionModelId)],
+        right: [
+          bedrockMetric("InvocationThrottles", visionModelId),
+          bedrockMetric("InvocationClientErrors", visionModelId),
+          bedrockMetric("InvocationServerErrors", visionModelId),
+        ],
+        leftYAxis: { label: "invocations", showUnits: false },
+        rightYAxis: { label: "errors", showUnits: false },
+        width: 12,
+        height: 6,
+      }),
+      new cloudwatch.GraphWidget({
+        title: "Vision model tokens (account-wide)",
+        left: [
+          bedrockMetric("InputTokenCount", visionModelId),
+          bedrockMetric("OutputTokenCount", visionModelId),
+        ],
+        leftYAxis: { label: "tokens", showUnits: false },
+        width: 12,
+        height: 6,
+      }),
+    );
+
+    scanDashboard.addWidgets(
+      new cloudwatch.GraphWidget({
+        title: "Vision page reads by the preprocessing task (Sum, all sources)",
+        left: [
+          visionSourcesSum("VisionInputTokens", "Input tokens"),
+          visionSourcesSum("VisionOutputTokens", "Output tokens"),
+        ],
+        right: [visionSourcesSum("VisionInvocations", "Invocations")],
+        leftYAxis: { label: "tokens", showUnits: false },
+        rightYAxis: { label: "invocations", showUnits: false },
+        width: 12,
+        height: 6,
+      }),
+      visionPrice
+        ? new cloudwatch.SingleValueWidget({
+            title: "Estimated vision model cost from AWS/Bedrock tokens (USD)",
+            metrics: [
+              new cloudwatch.MathExpression({
+                expression: `vi*${visionPrice.input}/1000 + vo*${visionPrice.output}/1000`,
+                label: "Est. cost (USD)",
+                usingMetrics: {
+                  vi: bedrockMetric("InputTokenCount", visionModelId),
+                  vo: bedrockMetric("OutputTokenCount", visionModelId),
+                },
+                period: sourcesPeriod,
+              }),
+            ],
+            setPeriodToTimeRange: true,
+            width: 12,
+            height: 6,
+          })
+        : new cloudwatch.TextWidget({
+            markdown: [
+              "### Estimated vision model cost",
+              "",
+              `No list price is recorded for \`${visionModelId}\` in the Sources stack, so no cost is estimated.`,
+            ].join("\n"),
+            width: 12,
+            height: 6,
+          }),
+    );
+
     scanDashboard.addWidgets(
       new cloudwatch.GraphWidget({
         title: "Scan state machine — execution outcomes (Sum)",
@@ -4123,6 +5304,11 @@ export class SourcesStack extends SCLStack {
       parameterName: `${ssmPrefix}/sources/db-enrichment-role-arn`,
       stringValue: dbEnrichmentTaskDef.taskRole.roleArn,
       description: "Sources database enrichment ECS task role ARN",
+    });
+    new ssm.StringParameter(this, "SsmSourcesDocPreprocessingRoleArn", {
+      parameterName: `${ssmPrefix}/sources/doc-preprocessing-role-arn`,
+      stringValue: preprocessingTaskDef.taskRole.roleArn,
+      description: "Sources document preprocessing ECS task role ARN",
     });
 
     // CfnOutputs

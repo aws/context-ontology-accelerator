@@ -22,20 +22,26 @@ the MCP tools. Two mechanisms apply:
   from the compiled SQL and table lists; class/predicate IRIs from the graph
   context and the generated SPARQL) are redacted inside free text and values
   the caller still receives: the synthesized answer, string result-row values,
-  supporting-content text and labels, and replayed session turns. Without
-  ``viewOntology`` every fragment IRI is also redacted from those values.
+  supporting-content text and labels, replayed session turns, and the structured
+  rows, sub-answers and task-plan sub-question text of a compound or task answer.
+  Without ``viewOntology`` every fragment IRI is also redacted from those values.
   Identifiers are collected from the UNGATED artifacts (see
   ``QueryResult.raw_query_used`` / ``raw_sparql``), because the gated fields are
   already blank for exactly the callers this protects.
 * **Constant-derived values.** Result columns built from text in the query
   itself have the bare schema names the model was shown redacted, and any found
   there are redacted from the answer too (see ``redact_constant_values``).
+
+One surface applies the same decision where it is built instead of through a
+scrub: the Ontology designer's query console (the ``sparqlQuery`` action) is
+refused without ``viewOntology`` and returns the SQL it ran only with
+``viewSource`` (``main._handle_sparql_query``).
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -178,17 +184,47 @@ def resolve_schema_visibility(firewall: SQLFirewall, namespace: str, profile: di
 
 
 def scrub_trace_step(step: TraceStep | dict, vis: SchemaVisibility) -> TraceStep | dict:
-    """Drop a trace step's ``detail`` unless the caller may see all schema.
+    """Drop a trace step's ``detail`` (and ontology-schema warnings) by visibility.
 
     Step details carry table names (``t2.sql.generate``, ``t2.vkg.compile``),
     ontology edge names and LLM reasoning text (Tier 3), so a caller missing
     either right keeps the step name, status and timings but not the detail.
+
+    ``conformance_warnings`` (SHACL validation results) carry the violated shape
+    IRI, the constraint-component IRI and — for Tier-3 document validation — the
+    offending entity's focus-node IRI. Those are ontology schema, so a caller
+    lacking ``viewOntology`` must not receive them even though they live in a
+    field separate from ``detail`` (the aggregate SHACL metrics/skip reason stay
+    on the step's own detail, which is already gated above). The warning
+    ``message`` is already PII-sanitized, but the IRIs it is attached to are not,
+    so the whole list is withheld — mirroring how ``detail`` is dropped whole.
+    The flagged row positions (``flagged_rows`` / ``flagged_row_count``) carry no
+    schema, but say which rows the rules flagged, so they are withheld with the
+    warnings they summarise.
     """
     if vis.full:
         return step
     if isinstance(step, dict):
-        return {k: v for k, v in step.items() if k != "detail"}
-    return step.model_copy(update={"detail": None})
+        drop = {"detail"}
+        if not vis.ontology:
+            # Dict steps may use the Smithy/JSON name (``conformanceWarnings``) or
+            # the Python field name (``conformance_warnings``) depending on origin;
+            # drop both spellings so neither leaks shape/component/focus IRIs.
+            drop |= {
+                "conformanceWarnings",
+                "conformance_warnings",
+                "flaggedRows",
+                "flagged_rows",
+                "flaggedRowCount",
+                "flagged_row_count",
+            }
+        return {k: v for k, v in step.items() if k not in drop}
+    update: dict[str, Any] = {"detail": None}
+    if not vis.ontology:
+        update["conformance_warnings"] = None
+        update["flagged_rows"] = None
+        update["flagged_row_count"] = None
+    return step.model_copy(update=update)
 
 
 def scrub_trace(steps: list | None, vis: SchemaVisibility) -> list | None:
@@ -221,6 +257,14 @@ def scrub_query_result(result: QueryResult, vis: SchemaVisibility) -> QueryResul
         if result.query_used:
             result.query_used = None
             withheld.append("queryUsed")
+        if result.sql_sources:
+            # The per-source query text (compound/task sqlSources) exposes the same
+            # source schema as queryUsed, so it is withheld under the same right; the
+            # id/kind/dataSourceId stay so the citations still resolve.
+            for source in result.sql_sources:
+                if source.query:
+                    source.query = None
+                    withheld.append("sqlSources.query")
         if result.metadata:
             for key in _SOURCE_METADATA_KEYS:
                 if result.metadata.get(key):
@@ -243,6 +287,27 @@ def scrub_query_result(result: QueryResult, vis: SchemaVisibility) -> QueryResul
         if rows != result.result_rows:
             result.result_rows = rows
             withheld.append("resultRows")
+    # Compound/task structured rows carry the same source schema as result_rows —
+    # each row came from a leg's query — so the withheld identifiers are redacted
+    # from them too. The constant-smuggling defence is applied per leg before the
+    # join (the composite has no single SQL to map here), so this adds only the
+    # identifier/fragment-IRI redaction; a schema-blind caller still gets scrubbed
+    # rows if the per-leg scrub were ever bypassed.
+    if result.structured_rows:
+        if redactor.overflow:
+            result.structured_rows = []
+            withheld.append("structuredRows")
+        else:
+            redacted_values = redactor.rows([dict(row.values) for row in result.structured_rows])
+            redacted_values, found = redact_constant_values(redacted_values, result.raw_query_used, constant_names)
+            smuggled |= found
+            changed = False
+            for row, values in zip(result.structured_rows, redacted_values, strict=True):
+                if values != row.values:
+                    row.values = values
+                    changed = True
+            if changed:
+                withheld.append("structuredRows")
     smuggled_pattern = _name_pattern(smuggled)
     if result.synthesized_answer:
         redacted = redactor.answer(result.synthesized_answer)
@@ -251,6 +316,38 @@ def scrub_query_result(result: QueryResult, vis: SchemaVisibility) -> QueryResul
         if redacted != result.synthesized_answer:
             result.synthesized_answer = redacted
             withheld.append("synthesizedAnswer")
+    # A sub-answer is a leg's prose, and a task plan's sub-question text echoes the
+    # question, so both can carry the identifiers the main answer would — redact
+    # them with the same rules.
+    if result.sub_answers:
+        changed = False
+        for sub in result.sub_answers:
+            if sub.question:
+                question = _redact_text(redactor.text(sub.question), smuggled_pattern)
+                if question != sub.question:
+                    sub.question = question
+                    changed = True
+            if not sub.answer:
+                continue
+            redacted = _redact_text(redactor.answer(sub.answer), smuggled_pattern)
+            if redacted != sub.answer:
+                sub.answer = redacted
+                changed = True
+        if changed:
+            withheld.append("subAnswers")
+    if result.task_plan and result.task_plan.sub_questions:
+        changed = False
+        for sub_question in result.task_plan.sub_questions:
+            if not sub_question.text:
+                continue
+            redacted = redactor.text(sub_question.text)
+            if smuggled_pattern is not None:
+                redacted = smuggled_pattern.sub(_REDACTED, redacted)
+            if redacted != sub_question.text:
+                sub_question.text = redacted
+                changed = True
+        if changed:
+            withheld.append("taskPlan.subQuestions")
     if result.supporting_content:
         supporting = redactor.supporting(result.supporting_content)
         if smuggled_pattern is not None:
@@ -288,6 +385,8 @@ def _identifier_view(result: QueryResult) -> dict[str, Any]:
         "sparqlGenerated": result.raw_sparql,
         "graphContext": result.graph_context,
         "metadata": result.metadata,
+        # A compound or task answer carries each leg's SQL here instead of queryUsed.
+        "sqlSources": [{"query": src.query} for src in result.sql_sources or [] if src.query],
     }
 
 
@@ -372,9 +471,12 @@ def _collect(result: Mapping[str, Any], vis: SchemaVisibility) -> tuple[set[str]
         for text in _graph_schema_terms(result.get("graphContext")) + _strings(result.get("sparqlGenerated")):
             ontology |= _iri_identifiers(text)
     if not vis.source:
-        sql = result.get("queryUsed")
-        if isinstance(sql, str):
-            source |= {m for m in _QUALIFIED_NAME_RE.findall(sql) if not m.replace(".", "").isdigit()}
+        statements = [result.get("queryUsed")] + [
+            src.get("query") for src in result.get("sqlSources") or [] if isinstance(src, Mapping)
+        ]
+        for sql in statements:
+            if isinstance(sql, str):
+                source |= {m for m in _QUALIFIED_NAME_RE.findall(sql) if not m.replace(".", "").isdigit()}
         metadata = result.get("metadata")
         if isinstance(metadata, Mapping):
             for key in _SOURCE_METADATA_KEYS:
@@ -598,6 +700,26 @@ def _name_pattern(names: set[str] | frozenset[str]) -> re.Pattern[str] | None:
     return re.compile(rf"(?i)(?<![\w$])({alternation})(?![\w$])")
 
 
+def redact_refusal_reason(reason: str, *, namespace: str, sql: Any, tables: Sequence[str] = ()) -> str:
+    """The Tier-2 writer's refusal reason with schema names redacted for a caller without ``viewSource``.
+
+    The reason is a string constant the writer composed (``NOT_ANSWERABLE_RANGE:
+    <table> covers <range>``), returned as answer text with no result row, so the
+    response scrub has no constant-derived value to redact it from. It is redacted
+    here against the same names that scrub uses: those shown to the writer, those
+    in its SQL, and the tables it retrieved. Unchanged when the request's
+    visibility is unknown or the caller may view the source.
+    """
+    vis = request_schema_visibility(namespace)
+    if vis is None or vis.source or not reason:
+        return reason
+    names = _constant_redaction_names(sql, {"retrieved_tables": list(tables)}, prompt_schema_names())
+    if len(names) > _MAX_SCHEMA_NAMES:
+        return _WITHHELD_ANSWER
+    pattern = _name_pattern(names)
+    return pattern.sub(_REDACTED, reason) if pattern is not None else reason
+
+
 def redact_constant_values(rows: list, sql: Any, names: frozenset[str]) -> tuple[list, set[str]]:
     """Redact ``names`` from constant-derived result columns; returns (rows, names found)."""
     if not rows or not names or not isinstance(sql, str) or not sql:
@@ -645,12 +767,20 @@ def _scrub_turn_metadata(
     ``smuggled`` for the caller to redact from the turn's text.
     """
     smuggled = smuggled if smuggled is not None else set()
-    constant_names = (
-        _constant_redaction_names(meta.get("queryUsed"), meta.get("metadata"), frozenset())
-        if not vis.source
-        else frozenset()
-    )
     stored_sql = meta.get("queryUsed")
+    # A compound or task turn keeps each leg's SQL in ``sqlSources`` instead of
+    # ``queryUsed``, so the constant names come from every stored statement.
+    leg_sql = {
+        str(src.get("id")): src["query"]
+        for src in (meta.get("sqlSources") or [])
+        if isinstance(src, dict) and isinstance(src.get("query"), str) and src["query"]
+    }
+    constant_names = frozenset()
+    if not vis.source:
+        names: set[str] = set(_constant_redaction_names(stored_sql, meta.get("metadata"), frozenset()))
+        for sql in leg_sql.values():
+            names |= _constant_redaction_names(sql, None, frozenset())
+        constant_names = frozenset(names)
     clean = dict(meta)
     if not vis.source:
         clean.pop("queryUsed", None)
@@ -671,16 +801,59 @@ def _scrub_turn_metadata(
         rows, found = redact_constant_values(rows, stored_sql, constant_names)
         smuggled |= found
         clean["resultRows"] = rows
+    if not vis.source and isinstance(clean.get("sqlSources"), list):
+        clean["sqlSources"] = [
+            {k: v for k, v in src.items() if k != "query"} if isinstance(src, dict) else src
+            for src in clean["sqlSources"]
+        ]
+    if isinstance(clean.get("structuredRows"), list):
+        if redactor.overflow:
+            clean["structuredRows"] = []
+        else:
+            rows = [r for r in clean["structuredRows"] if isinstance(r, dict)]
+            values = redactor.rows([dict(r.get("values") or {}) for r in rows])
+            out_values = []
+            for row, value in zip(rows, values, strict=True):
+                # Each row is redacted against the SQL that produced it (its leg's).
+                sql = leg_sql.get(str(row.get("sqlSourceId")), stored_sql)
+                (redacted,), found = redact_constant_values([value], sql, constant_names) if value else ([value], set())
+                smuggled |= found
+                out_values.append(redacted)
+            clean["structuredRows"] = [{**r, "values": v} for r, v in zip(rows, out_values, strict=True)]
     smuggled_pattern = _name_pattern(smuggled)
     if isinstance(clean.get("synthesizedAnswer"), str) and clean["synthesizedAnswer"]:
         answer = redactor.answer(clean["synthesizedAnswer"])
         clean["synthesizedAnswer"] = smuggled_pattern.sub(_REDACTED, answer) if smuggled_pattern else answer
+    if isinstance(clean.get("subAnswers"), list):
+        subs = []
+        for sub in clean["subAnswers"]:
+            if isinstance(sub, dict):
+                sub = dict(sub)
+                if isinstance(sub.get("question"), str) and sub["question"]:
+                    sub["question"] = _redact_text(redactor.text(sub["question"]), smuggled_pattern)
+                if isinstance(sub.get("answer"), str) and sub["answer"]:
+                    sub["answer"] = _redact_text(redactor.answer(sub["answer"]), smuggled_pattern)
+            subs.append(sub)
+        clean["subAnswers"] = subs
+    plan = clean.get("taskPlan")
+    if isinstance(plan, dict) and isinstance(plan.get("subQuestions"), list):
+        questions = []
+        for sq in plan["subQuestions"]:
+            if isinstance(sq, dict) and isinstance(sq.get("text"), str) and sq["text"]:
+                sq = {**sq, "text": _redact_text(redactor.text(sq["text"]), smuggled_pattern)}
+            questions.append(sq)
+        clean["taskPlan"] = {**plan, "subQuestions": questions}
     if isinstance(clean.get("supportingContent"), list):
         supporting = redactor.supporting(clean["supportingContent"])
         if smuggled_pattern is not None:
             supporting = _redact_supporting_names(supporting, smuggled_pattern)
         clean["supportingContent"] = supporting
     return clean
+
+
+def _redact_text(text: str, smuggled_pattern: re.Pattern[str] | None) -> str:
+    """``text`` with the constant-smuggled names found in the rows redacted too."""
+    return smuggled_pattern.sub(_REDACTED, text) if smuggled_pattern is not None else text
 
 
 def scrub_session_messages(messages: list[dict], vis: SchemaVisibility) -> list[dict]:

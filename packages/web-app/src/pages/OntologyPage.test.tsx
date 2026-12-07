@@ -11,18 +11,34 @@ import {
   within,
   act,
 } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import {
+  MemoryRouter,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+} from "react-router-dom";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { ProposalStatus } from "@coa/control-plane-client";
+import {
+  ToolsPanelProvider,
+  useToolsPanel,
+} from "@components/ToolsPanelProvider";
 import {
   OntologyPage,
+  proposalStatusDisplay,
+  proposalStatusText,
+  resolveCompletedInductionAction,
+} from "./OntologyPage";
+import {
+  deleteOntologyCopy,
   ontologyIngestState,
   ONTOLOGY_INGEST_STATUS,
   ONTOLOGY_INGEST_TERMINAL,
-  proposalStatusDisplay,
-  resolveCompletedInductionAction,
-} from "./OntologyPage";
-import { deleteOntologyCopy } from "@utils/ontology-display";
+} from "@utils/ontology-display";
 import type { OntologyRecord } from "../services/ontology-engine";
+import { formatAppMessage } from "../i18n/appMessages";
+import { LocaleProvider, type AppTranslate } from "../i18n/LocaleProvider";
 
 function record(overrides: Partial<OntologyRecord>): OntologyRecord {
   return {
@@ -164,23 +180,35 @@ describe("deleteOntologyCopy", () => {
   });
 });
 
+// The caller's role: true for one that can change the ontology (a data steward).
+const access = vi.hoisted(() => ({ canManage: true }));
+vi.mock("@api-hooks/use-can-manage-ontology", () => ({
+  useCanManageOntology: () => access.canManage,
+}));
+
 const listOntologies = vi.fn();
 const listFoundationalOntologies = vi.fn();
 const loadFoundationalOntology = vi.fn();
 const listAllProposals = vi.fn();
 const triggerInduction = vi.fn();
+const getInductionJob = vi.fn();
 const deleteOntology = vi.fn();
+// The Versions tab is the real one: it lists the namespace's versions.
+const listOntologyVersions = vi.fn();
 vi.mock("../services/ontology-engine", () => ({
   listOntologies: (...args: unknown[]) => listOntologies(...args),
   listFoundationalOntologies: (...args: unknown[]) =>
     listFoundationalOntologies(...args),
   listAllProposals: (...args: unknown[]) => listAllProposals(...args),
   triggerInduction: (...args: unknown[]) => triggerInduction(...args),
-  getInductionJob: vi.fn(),
+  getInductionJob: (...args: unknown[]) => getInductionJob(...args),
   uploadOntologyFile: vi.fn(),
   loadFoundationalOntology: (...args: unknown[]) =>
     loadFoundationalOntology(...args),
   deleteOntology: (...args: unknown[]) => deleteOntology(...args),
+  listOntologyVersions: (...args: unknown[]) => listOntologyVersions(...args),
+  getOntologyVersion: vi.fn(),
+  deployOntologyVersion: vi.fn(),
 }));
 
 // ApiError defined INSIDE the factory (vi.mock is hoisted above top-level
@@ -453,6 +481,66 @@ describe("OntologiesTab Actions cell", () => {
     await waitFor(() =>
       expect(view.getByRole("button", { name: "Delete" })).toBeDisabled(),
     );
+  });
+
+  it("shows a failed delete as retryable and keeps its Delete action enabled", async () => {
+    listOntologies.mockResolvedValue([
+      record({
+        ontologyId: "http://ex.org/mine",
+        uri: "http://ex.org/mine",
+        title: "My Uploaded Onto",
+        ontologyType: "user_uploaded",
+        parseStatus: "ok",
+        embeddingCount: 10,
+        status: "deleting",
+        deleteError: "Neptune DROP timed out",
+      }),
+    ]);
+    listFoundationalOntologies.mockResolvedValue({ items: [] });
+
+    const view = await renderReferenceOntologiesTab();
+
+    await view.findByText("Delete failed");
+    expect(view.queryByText("Delete in progress")).toBeNull();
+    await waitFor(() =>
+      expect(view.getByRole("button", { name: "Delete" })).toBeEnabled(),
+    );
+  });
+
+  it.each([
+    ["keeps polling while a delete runs", undefined, true],
+    ["stops polling once a delete failed", "Neptune DROP timed out", false],
+  ])("%s", async (_name, deleteError, polls) => {
+    listOntologies.mockResolvedValue([
+      record({
+        ontologyId: "http://ex.org/mine",
+        uri: "http://ex.org/mine",
+        title: "My Uploaded Onto",
+        ontologyType: "user_uploaded",
+        parseStatus: "ok",
+        embeddingCount: 10,
+        status: "deleting",
+        deleteError,
+      }),
+    ]);
+    listFoundationalOntologies.mockResolvedValue({ items: [] });
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const view = await renderReferenceOntologiesTab();
+      await view.findByText(polls ? "Delete in progress" : "Delete failed");
+      const callsBefore = listOntologies.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(8200);
+      if (polls) {
+        await waitFor(() =>
+          expect(listOntologies.mock.calls.length).toBeGreaterThan(callsBefore),
+        );
+      } else {
+        expect(listOntologies.mock.calls.length).toBe(callsBefore);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("deletes an uploaded ontology after the user types 'delete' to confirm", async () => {
@@ -849,7 +937,105 @@ describe("Induction in-flight visibility + trigger lock", () => {
       expect(btn).toHaveAttribute("aria-disabled", "true");
     });
   });
+
+  const REVIEW_ID = "74906220-1b2c-4d5e-8f90-123456789abc";
+  const AWAITING_REVIEW =
+    "Proposal 74906220 is awaiting review. Accept or cancel it before starting a new induction.";
+
+  it.each(["pending", "updated", "accept_failed"])(
+    "names a %s proposal in Start induction's reason, and links it from a notice",
+    async (status) => {
+      listAllProposals.mockResolvedValue([
+        proposal({ status: "accepted" }),
+        proposal({ proposal_id: REVIEW_ID, status }),
+      ]);
+      render(
+        <MemoryRouter initialEntries={["/namespaces/ns/ontology"]}>
+          <Routes>
+            <Route
+              path="/namespaces/:namespaceId/ontology"
+              element={<OntologyPage />}
+            />
+            <Route
+              path="/namespaces/:namespaceId/ontology/proposals/:proposalId"
+              element={<ProposalPage />}
+            />
+          </Routes>
+        </MemoryRouter>,
+      );
+      const start = await screen.findByRole("button", {
+        name: "Start induction",
+      });
+      await waitFor(() =>
+        expect(start).toHaveAccessibleDescription(AWAITING_REVIEW),
+      );
+      expect(start).toHaveAttribute("aria-disabled", "true");
+      // A disabled button's reason can't hold a link: the notice says the
+      // same, with the proposal's id as a link to its page.
+      const link = screen.getByRole("link", { name: "74906220" });
+      expect(link.parentElement?.textContent).toBe(AWAITING_REVIEW);
+      expect(link).toHaveAttribute(
+        "href",
+        `/namespaces/ns/ontology/proposals/${REVIEW_ID}`,
+      );
+      fireEvent.click(link);
+      expect(
+        await screen.findByText(`proposal page ${REVIEW_ID}`),
+      ).toBeInTheDocument();
+    },
+  );
+
+  it.each(["inducing", "accepting", "embeddings_sync"])(
+    "keeps the general reason, and no notice, while a proposal is %s",
+    async (status) => {
+      listAllProposals.mockResolvedValue([
+        proposal({ proposal_id: REVIEW_ID, status }),
+      ]);
+      renderPage();
+      const start = await screen.findByRole("button", {
+        name: "Start induction",
+      });
+      await waitFor(() =>
+        expect(start).toHaveAccessibleDescription(
+          "An induction is already in progress or a proposal is awaiting review. Finish reviewing it before starting a new one.",
+        ),
+      );
+      expect(
+        screen.queryByText(/is awaiting review\. Accept or cancel/),
+      ).toBeNull();
+      expect(screen.queryByRole("link", { name: "74906220" })).toBeNull();
+    },
+  );
+
+  it("tells a role that only reads why it can't induce, without the notice", async () => {
+    access.canManage = false;
+    try {
+      listAllProposals.mockResolvedValue([
+        proposal({ proposal_id: REVIEW_ID, status: "pending" }),
+      ]);
+      renderPage();
+      const start = await screen.findByRole("button", {
+        name: "Start induction",
+      });
+      await waitFor(() => expect(listAllProposals).toHaveBeenCalled());
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(start).toHaveAccessibleDescription(
+        "Your role on this namespace does not allow this.",
+      );
+      expect(screen.queryByRole("link", { name: "74906220" })).toBeNull();
+    } finally {
+      access.canManage = true;
+    }
+  });
 });
+
+/** The proposal page, named by the id in its address. */
+function ProposalPage() {
+  const { pathname } = useLocation();
+  return <p>proposal page {pathname.split("/").pop()}</p>;
+}
 
 describe("Ontology page — re-scanned-source warning", () => {
   beforeEach(() => {
@@ -863,7 +1049,7 @@ describe("Ontology page — re-scanned-source warning", () => {
   const WARNING = /A re-scanned source has an out-of-date induction/;
   const PENDING_WARNING = /A pending induction predates a re-scan/;
 
-  // One APPROVED database source (src-1) whose scan history has a resolved
+  // One APPROVED database source (src-1) whose scan history has an approved
   // re-scan (REVIEW row with isRescan) at `rescanAt`. Other fetches stay empty.
   function mockSourceRescannedAt(rescanAt: string) {
     mockApiGet.mockImplementation((url: unknown) => {
@@ -875,7 +1061,14 @@ describe("Ontology page — re-scanned-source warning", () => {
       }
       if (path.includes("/sources/src-1/scan")) {
         return Promise.resolve({
-          items: [{ eventType: "REVIEW", isRescan: true, at: rescanAt }],
+          items: [
+            {
+              eventType: "REVIEW",
+              isRescan: true,
+              decision: "APPROVED",
+              at: rescanAt,
+            },
+          ],
         });
       }
       return Promise.resolve({ items: [] });
@@ -923,6 +1116,41 @@ describe("Ontology page — re-scanned-source warning", () => {
     await screen.findByText(WARNING);
     // The banner names the stale source.
     await screen.findByText(/Orders DB/);
+    // The advice: re-induce and check the merged result in the designer, or
+    // start over by deleting the ontology in Explorer. A re-induction does
+    // drop the mappings of dropped tables, and an induction cannot be
+    // deleted on its own, so neither old claim is left.
+    screen.getByText(
+      /open the new proposal in the Ontology designer before you accept it/,
+    );
+    screen.getByText(/keeps its class but loses its mapping/);
+    expect(screen.queryByText(/append-only/)).toBeNull();
+    expect(screen.queryByText(/delete the affected induction/)).toBeNull();
+    const startOver = screen
+      .getByText(/To start over instead, open the induced ontology in Explorer/)
+      .closest("p");
+    expect(startOver).not.toBeNull();
+    // The delete removes every class, this source's included.
+    expect(startOver).toHaveTextContent(
+      /That also removes the classes other sources accepted into it/,
+    );
+    expect(
+      within(startOver as HTMLElement).getByRole("link", {
+        name: "View in Explorer",
+      }),
+    ).toHaveAttribute("href", "/namespaces/ns/ontology/graph?tab=ontologies");
+  });
+
+  it("says in Japanese that an edited term gets a second label, not a longer one", () => {
+    // The re-induction's label is added beside the edited one (rdfs:label is merged).
+    expect(
+      formatAppMessage(
+        "ja",
+        "Induce the source again and open the new proposal in the Ontology designer before you accept it. Accepting merges it onto the newest version: a table dropped at the source keeps its class but loses its mapping, an edited label gets the table or column name added next to it, and classes deleted or merged in the designer come back. In the designer, delete the classes of dropped tables and check what came back, then accept.",
+      ),
+    ).toContain(
+      "ラベルを編集した用語には、テーブル名または列名のラベルがもう 1 つ追加され",
+    );
   });
 
   it("pages the scan history until it finds the newest re-scan", async () => {
@@ -947,7 +1175,12 @@ describe("Ontology page — re-scanned-source warning", () => {
       if (path.endsWith("/sources/src-1/scan?nextToken=b")) {
         return Promise.resolve({
           items: [
-            { eventType: "REVIEW", isRescan: true, at: "2026-06-01T00:00:00Z" },
+            {
+              eventType: "REVIEW",
+              isRescan: true,
+              decision: "APPROVED",
+              at: "2026-06-01T00:00:00Z",
+            },
           ],
         });
       }
@@ -980,7 +1213,12 @@ describe("Ontology page — re-scanned-source warning", () => {
       ) {
         return Promise.resolve({
           items: [
-            { eventType: "REVIEW", isRescan: true, at: "2026-06-01T00:00:00Z" },
+            {
+              eventType: "REVIEW",
+              isRescan: true,
+              decision: "APPROVED",
+              at: "2026-06-01T00:00:00Z",
+            },
           ],
         });
       }
@@ -1050,6 +1288,12 @@ describe("Ontology page — re-scanned-source warning", () => {
     // accepted-induction one.
     await screen.findByText(/Orders DB/);
     expect(screen.queryByText(WARNING)).toBeNull();
+    // A new induction is refused while that proposal is pending, so the
+    // advice is to cancel it first, not to run the induction again beside it.
+    screen.getByText(
+      /A new induction can't start while it is pending: cancel it on its page/,
+    );
+    expect(screen.queryByText(/Re-run the induction/)).toBeNull();
   });
 
   it("does NOT warn when a PENDING induction postdates the re-scan", async () => {
@@ -1068,6 +1312,73 @@ describe("Ontology page — re-scanned-source warning", () => {
     listAllProposals.mockResolvedValue([
       inductionProposal("src-1", "2026-01-01T00:00:00Z", "accepted"), // stale
       inductionProposal("src-1", "2026-06-02T00:00:00Z", "pending"), // fresh
+    ]);
+    renderPage();
+    await awaitScanFetched();
+    expect(screen.queryByText(WARNING)).toBeNull();
+    expect(screen.queryByText(PENDING_WARNING)).toBeNull();
+  });
+
+  // The warning's advice changes the re-induction in the Ontology designer
+  // (updated); an accept can fail, or still run. None of them may bring the
+  // warning back, which would ask for an induction the page cannot start.
+  it.each(["updated", "accept_failed", "accepting"])(
+    "does NOT warn while the re-induction after the re-scan is %s",
+    async (status) => {
+      mockSourceRescannedAt("2026-06-01T00:00:00Z");
+      listAllProposals.mockResolvedValue([
+        inductionProposal("src-1", "2026-01-01T00:00:00Z", "accepted"), // stale
+        inductionProposal("src-1", "2026-06-02T00:00:00Z", status), // fresh
+      ]);
+      renderPage();
+      await awaitScanFetched();
+      expect(screen.queryByText(WARNING)).toBeNull();
+      expect(screen.queryByText(PENDING_WARNING)).toBeNull();
+    },
+  );
+
+  it("warns (pending) when an induction changed in the Ontology designer predates the re-scan", async () => {
+    mockSourceRescannedAt("2026-06-01T00:00:00Z");
+    listAllProposals.mockResolvedValue([
+      inductionProposal("src-1", "2026-01-01T00:00:00Z", "updated"), // older
+    ]);
+    renderPage();
+    await screen.findByText(PENDING_WARNING);
+    expect(screen.queryByText(WARNING)).toBeNull();
+  });
+
+  it("does NOT warn when the re-scan after the induction was rejected", async () => {
+    // A rejected re-scan restores the source as it was. Only the approved one
+    // before it counts, and the induction is newer than that one.
+    mockApiGet.mockImplementation((url: unknown) => {
+      const path = String(url);
+      if (path.includes("sourceType=DATABASE")) {
+        return Promise.resolve({
+          items: [{ sourceId: "src-1", name: "Orders DB", status: "APPROVED" }],
+        });
+      }
+      if (path.includes("/sources/src-1/scan")) {
+        return Promise.resolve({
+          items: [
+            {
+              eventType: "REVIEW",
+              isRescan: true,
+              decision: "REJECTED",
+              at: "2026-06-01T00:00:00Z",
+            },
+            {
+              eventType: "REVIEW",
+              isRescan: true,
+              decision: "APPROVED",
+              at: "2026-02-01T00:00:00Z",
+            },
+          ],
+        });
+      }
+      return Promise.resolve({ items: [] });
+    });
+    listAllProposals.mockResolvedValue([
+      inductionProposal("src-1", "2026-03-01T00:00:00Z"),
     ]);
     renderPage();
     await awaitScanFetched();
@@ -1101,7 +1412,12 @@ describe("Ontology page — re-scanned-source warning", () => {
       if (path.includes("/sources/src-1/scan")) {
         return Promise.resolve({
           items: [
-            { eventType: "REVIEW", isRescan: true, at: rescanEpochSeconds },
+            {
+              eventType: "REVIEW",
+              isRescan: true,
+              decision: "APPROVED",
+              at: rescanEpochSeconds,
+            },
           ],
         });
       }
@@ -1131,7 +1447,12 @@ describe("Ontology page — re-scanned-source warning", () => {
       ) {
         return Promise.resolve({
           items: [
-            { eventType: "REVIEW", isRescan: true, at: "2026-06-01T00:00:00Z" },
+            {
+              eventType: "REVIEW",
+              isRescan: true,
+              decision: "APPROVED",
+              at: "2026-06-01T00:00:00Z",
+            },
           ],
         });
       }
@@ -1211,5 +1532,470 @@ describe("Ontology page — re-scanned-source warning", () => {
     renderPage();
     await screen.findByText(WARNING);
     await screen.findByText(/Orders DB/);
+  });
+});
+
+describe("Ontology page: tabs", () => {
+  beforeEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+    listOntologies.mockResolvedValue([]);
+    listFoundationalOntologies.mockResolvedValue({ items: [] });
+    listAllProposals.mockResolvedValue([]);
+    mockApiGet.mockResolvedValue({ items: [] });
+  });
+
+  it("offers Proposals, Versions and Reference ontologies", async () => {
+    const view = within(renderPage().container);
+    const tabs = (await view.findAllByRole("tab")).map((t) => t.textContent);
+    expect(tabs).toEqual(["Proposals", "Versions", "Reference ontologies"]);
+  });
+});
+
+describe("Ontology page: each tab has its own URL", () => {
+  const NO_VERSIONS =
+    "No versions yet. Accepting a proposal publishes version 1.";
+
+  beforeEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+    listOntologies.mockResolvedValue([]);
+    listFoundationalOntologies.mockResolvedValue({ items: [] });
+    listAllProposals.mockResolvedValue([]);
+    mockApiGet.mockResolvedValue({ items: [] });
+    listOntologyVersions.mockResolvedValue({
+      versions: [],
+      activeVersion: null,
+      latestDeployment: null,
+    });
+  });
+
+  /**
+   * Where the router is, and the browser's Back, which goes one entry back in
+   * its history.
+   */
+  function Browser() {
+    const { pathname, search } = useLocation();
+    const navigate = useNavigate();
+    return (
+      <>
+        <p data-testid="where">{pathname + search}</p>
+        <button type="button" onClick={() => navigate(-1)}>
+          Browser back
+        </button>
+      </>
+    );
+  }
+
+  /**
+   * The app layout's drawer toolbar: a button for each registered drawer,
+   * named by the drawer's triggerButton.
+   */
+  function DrawerToolbar() {
+    const { state } = useToolsPanel();
+    return (
+      <div role="toolbar" aria-label="Drawers">
+        {state.drawers.map((d) => (
+          <button
+            key={d.id}
+            type="button"
+            aria-label={d.ariaLabels.triggerButton}
+          />
+        ))}
+      </div>
+    );
+  }
+
+  /** The page at the last of `entries`, with the others before it in the history. */
+  function renderAt(...entries: string[]) {
+    const view = within(
+      render(
+        <ToolsPanelProvider>
+          <MemoryRouter
+            initialEntries={entries}
+            initialIndex={entries.length - 1}
+          >
+            <DrawerToolbar />
+            <Routes>
+              <Route
+                path="/namespaces/:namespaceId/ontology"
+                element={<OntologyPage />}
+              />
+              <Route path="*" element={<p>Another page</p>} />
+            </Routes>
+            <Browser />
+          </MemoryRouter>
+        </ToolsPanelProvider>,
+      ).container,
+    );
+    return {
+      ...view,
+      where: () => view.getByTestId("where").textContent,
+      selectedTab: () => view.getByRole("tab", { selected: true }).textContent,
+      helpButtons: () =>
+        within(view.getByRole("toolbar", { name: "Drawers" }))
+          .queryAllByRole("button")
+          .map((b) => b.getAttribute("aria-label")),
+    };
+  }
+
+  /** Starts the document-to-table bridge, which needs no source selected. */
+  async function startBridge(view: ReturnType<typeof renderAt>) {
+    fireEvent.click(await view.findByText("Start induction"));
+    const strategy = (await screen.findByText("Table to Ontology")).closest(
+      "button",
+    );
+    fireEvent.mouseDown(strategy!);
+    const bridge = await screen.findByRole("option", {
+      name: /Bridge documents to tables/,
+    });
+    fireEvent.mouseUp(bridge);
+    fireEvent.click(bridge);
+    await screen.findByText(
+      /The bridge runs on this namespace's accepted ontology/,
+    );
+    fireEvent.click(
+      screen
+        .getAllByText("Start induction")
+        .map((el) => el.closest("button"))
+        .at(-1)!,
+    );
+    await waitFor(() => expect(triggerInduction).toHaveBeenCalledTimes(1));
+  }
+
+  it.each([
+    ["versions", "Versions", NO_VERSIONS],
+    [
+      "ontologies",
+      "Reference ontologies",
+      "Ontologies available for grounding. Load one from the catalog, or upload your own.",
+    ],
+  ])("opens ?tab=%s on its tab, %s", async (tab, label, shown) => {
+    const view = renderAt(`/namespaces/ns/ontology?tab=${tab}`);
+    expect(await view.findByText(shown)).toBeInTheDocument();
+    expect(view.selectedTab()).toBe(label);
+  });
+
+  it.each(["", "?tab=", "?tab=history", "?tab=Versions"])(
+    "opens Proposals for %j",
+    async (search) => {
+      const view = renderAt(`/namespaces/ns/ontology${search}`);
+      await waitFor(() => expect(listAllProposals).toHaveBeenCalled());
+      expect(view.selectedTab()).toBe("Proposals");
+      expect(listOntologyVersions).not.toHaveBeenCalled();
+    },
+  );
+
+  it("puts the tab chosen into the URL in place of the entry, and keeps the URL's other parameters", async () => {
+    const view = renderAt(
+      "/namespaces/ns/other-page",
+      "/namespaces/ns/ontology?from=home",
+    );
+    fireEvent.click(await view.findByRole("tab", { name: "Versions" }));
+    expect(await view.findByText(NO_VERSIONS)).toBeInTheDocument();
+    expect(view.where()).toBe("/namespaces/ns/ontology?from=home&tab=versions");
+
+    fireEvent.click(view.getByRole("tab", { name: "Reference ontologies" }));
+    expect(
+      await view.findByText(
+        "Ontologies available for grounding. Load one from the catalog, or upload your own.",
+      ),
+    ).toBeInTheDocument();
+    expect(view.where()).toBe(
+      "/namespaces/ns/ontology?from=home&tab=ontologies",
+    );
+
+    // Back leaves the page: the tabs added nothing to the history.
+    fireEvent.click(view.getByRole("button", { name: "Browser back" }));
+    expect(await view.findByText("Another page")).toBeInTheDocument();
+  });
+
+  it("keeps only the shown tab's help in the drawers", async () => {
+    const view = renderAt("/namespaces/ns/ontology?tab=versions");
+    await view.findByText(NO_VERSIONS);
+    expect(view.helpButtons()).toEqual(["Versions help"]);
+
+    fireEvent.click(view.getByRole("tab", { name: "Reference ontologies" }));
+    await waitFor(() =>
+      expect(view.selectedTab()).toBe("Reference ontologies"),
+    );
+    expect(view.helpButtons()).toEqual([]);
+
+    fireEvent.click(view.getByRole("tab", { name: "Versions" }));
+    await view.findByText(NO_VERSIONS);
+    expect(view.helpButtons()).toEqual(["Versions help"]);
+
+    fireEvent.click(view.getByRole("tab", { name: "Proposals" }));
+    await waitFor(() => expect(view.selectedTab()).toBe("Proposals"));
+    expect(view.helpButtons()).toEqual([]);
+  });
+
+  it("leaves the URL alone once the page closed, when the induction it started answers", async () => {
+    let answer: (job: { job_id: string }) => void = () => {};
+    triggerInduction.mockReturnValue(
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+    );
+    const view = renderAt("/namespaces/ns/ontology");
+    await startBridge(view);
+    // The user opens another page before the induction's start answers.
+    fireEvent.click(view.getByRole("button", { name: "Open Explorer" }));
+    expect(await view.findByText("Another page")).toBeInTheDocument();
+    await act(async () => {
+      answer({ job_id: "bridge-job" });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(view.where()).toBe("/namespaces/ns/ontology/graph");
+  });
+
+  describe("when an induction ends without a proposal to open", () => {
+    beforeEach(() => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      triggerInduction.mockResolvedValue({ job_id: "bridge-job" });
+      // A bridge run that proposed nothing. The proposal list it leaves
+      // behind is served only from then on.
+      getInductionJob.mockImplementation(async () => {
+        listAllProposals.mockResolvedValue([
+          {
+            proposal_id: "p-after",
+            job_id: "p-after",
+            namespace: "ns",
+            ontology_id: "http://ex.org/namespace/ns/ontology/induced#",
+            proposal_type: "induction",
+            status: "rejected",
+            created_at: "2026-07-10T00:00:00Z",
+            updated_at: "2026-07-10T00:00:00Z",
+          },
+        ]);
+        return { job_id: "bridge-job", status: "completed", bridge_report: {} };
+      });
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      getInductionJob.mockReset();
+    });
+
+    /** Lets the induction poll find the run completed. */
+    async function finishRun() {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+    }
+
+    it("loads the proposals again on the Proposals tab", async () => {
+      const view = renderAt("/namespaces/ns/ontology");
+      await startBridge(view);
+      await waitFor(() => expect(view.selectedTab()).toBe("Proposals"));
+      expect(view.queryByText("p-after")).toBeNull();
+
+      await finishRun();
+      expect(await view.findByText("p-after")).toBeInTheDocument();
+      expect(view.where()).toBe("/namespaces/ns/ontology?tab=proposals");
+    });
+
+    it("goes back to the Proposals tab from another tab", async () => {
+      const view = renderAt("/namespaces/ns/ontology");
+      await startBridge(view);
+      fireEvent.click(view.getByRole("tab", { name: "Versions" }));
+      await view.findByText(NO_VERSIONS);
+
+      await finishRun();
+      expect(await view.findByText("p-after")).toBeInTheDocument();
+      expect(view.selectedTab()).toBe("Proposals");
+      expect(view.where()).toBe("/namespaces/ns/ontology?tab=proposals");
+    });
+  });
+});
+
+describe("Proposals tab in Japanese", () => {
+  const ja: AppTranslate = (m, v) => formatAppMessage("ja", m, v);
+  const en: AppTranslate = (m, v) => formatAppMessage("en", m, v);
+  const CREATED = "2026-07-10T00:00:00Z";
+
+  beforeEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+    listOntologies.mockResolvedValue([]);
+    listFoundationalOntologies.mockResolvedValue({ items: [] });
+    mockApiGet.mockResolvedValue({ items: [] });
+  });
+
+  it("words every proposal status from the catalogue", () => {
+    for (const status of Object.values(ProposalStatus)) {
+      // Japanese text, not the raw value, for each status the API defines.
+      expect(proposalStatusText(status, ja)).toMatch(
+        /[\u3040-\u30ff\u4e00-\u9fff]/,
+      );
+    }
+    expect(proposalStatusText("cancelled", ja)).toBe("キャンセル済み");
+    expect(proposalStatusText("cancelled", en)).toBe("cancelled");
+    expect(proposalStatusText("accept_failed", en)).toBe("accept failed");
+    // A status this console does not know yet is shown as it is.
+    expect(proposalStatusText("archived", ja)).toBe("archived");
+  });
+
+  it("shows a cancelled proposal's status and creation date in Japanese", async () => {
+    window.localStorage.setItem("scl.locale", "ja");
+    try {
+      listAllProposals.mockResolvedValue([
+        {
+          proposal_id: "p1",
+          job_id: "p1",
+          namespace: "ns",
+          ontology_id: "http://ex.org/namespace/ns/ontology/induced#",
+          proposal_type: "induction",
+          status: "cancelled",
+          created_at: CREATED,
+          updated_at: CREATED,
+        },
+      ]);
+      const view = within(
+        render(
+          <LocaleProvider>
+            <MemoryRouter initialEntries={["/namespaces/ns/ontology"]}>
+              <Routes>
+                <Route
+                  path="/namespaces/:namespaceId/ontology"
+                  element={<OntologyPage />}
+                />
+              </Routes>
+            </MemoryRouter>
+          </LocaleProvider>,
+        ).container,
+      );
+      expect(await view.findByText("キャンセル済み")).toBeInTheDocument();
+      expect(
+        view.getByText(new Date(CREATED).toLocaleString("ja")),
+      ).toBeInTheDocument();
+      expect(
+        view.queryByText(new Date(CREATED).toLocaleString("en")),
+      ).toBeNull();
+    } finally {
+      window.localStorage.removeItem("scl.locale");
+    }
+  });
+});
+
+describe("Induction page by role", () => {
+  const DENIED = "Your role on this namespace does not allow this.";
+  const CANNOT_CHANGE_REFERENCES =
+    "Ontologies available for grounding. Your role on this namespace cannot load, upload or delete them.";
+
+  /** The Induction page, built anew for each render so it can be rendered again. */
+  const inductionPage = () => (
+    <MemoryRouter initialEntries={["/namespaces/ns/ontology"]}>
+      <Routes>
+        <Route
+          path="/namespaces/:namespaceId/ontology"
+          element={<OntologyPage />}
+        />
+      </Routes>
+    </MemoryRouter>
+  );
+
+  beforeEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+    access.canManage = true;
+    listAllProposals.mockResolvedValue([]);
+    mockApiGet.mockResolvedValue({ items: [] });
+    // One uploaded ontology (Delete) and one curated one not loaded yet (Load).
+    listOntologies.mockResolvedValue([
+      record({
+        ontologyId: "http://ex.org/mine",
+        uri: "http://ex.org/mine",
+        title: "My Uploaded Onto",
+        ontologyType: "user_uploaded",
+        parseStatus: "ok",
+        embeddingCount: 10,
+      }),
+    ]);
+    listFoundationalOntologies.mockResolvedValue({
+      items: [
+        {
+          key: "fibo",
+          uri: "http://ex.org/fibo",
+          title: "FIBO",
+          description: "",
+          format: "turtle",
+          domainTags: [],
+        },
+      ],
+    });
+  });
+
+  afterEach(() => {
+    access.canManage = true;
+  });
+
+  it("offers a role that only reads no induction, and says why", async () => {
+    access.canManage = false;
+    const view = within(renderPage().container);
+    const start = await view.findByRole("button", { name: "Start induction" });
+    expect(start).toHaveAttribute("aria-disabled", "true");
+    expect(start).toHaveAccessibleDescription(DENIED);
+    fireEvent.click(start);
+    expect(screen.queryByText("Strategy")).toBeNull();
+    // Reading stays offered.
+    expect(view.getByRole("button", { name: "Open Explorer" })).toBeEnabled();
+  });
+
+  it("turns off the induction dialog's Start induction too, when the role is known only after it opened", async () => {
+    // The grants load after the page: until then every action is offered.
+    const { rerender } = render(inductionPage());
+    fireEvent.click(await screen.findByText("Start induction"));
+    await screen.findByText("Strategy");
+    access.canManage = false;
+    rerender(inductionPage());
+    const dialog = screen.getByRole("dialog");
+    const start = within(dialog).getByRole("button", {
+      name: "Start induction",
+    });
+    expect(start).toHaveAttribute("aria-disabled", "true");
+    expect(start).toHaveAccessibleDescription(DENIED);
+  });
+
+  it("offers a role that only reads no upload, load or delete of a reference ontology, and says why", async () => {
+    access.canManage = false;
+    const view = await renderReferenceOntologiesTab();
+    await view.findByText("My Uploaded Onto");
+    expect(view.getByText(CANNOT_CHANGE_REFERENCES)).toBeInTheDocument();
+    const upload = view.getByRole("button", {
+      name: "Upload your own ontology",
+    });
+    expect(upload).toHaveAttribute("aria-disabled", "true");
+    expect(upload).toHaveAccessibleDescription(DENIED);
+    // Inline links take no reason of their own: the table header gives it.
+    await waitFor(() => {
+      expect(view.getByRole("button", { name: "Load" })).toBeDisabled();
+      expect(view.getByRole("button", { name: "Delete" })).toBeDisabled();
+    });
+    fireEvent.click(view.getByRole("button", { name: "Load" }));
+    fireEvent.click(view.getByRole("button", { name: "Delete" }));
+    expect(loadFoundationalOntology).not.toHaveBeenCalled();
+    expect(screen.queryByPlaceholderText("delete")).toBeNull();
+  });
+
+  it("offers induction and every reference ontology change to a role that can change the ontology", async () => {
+    const view = await renderReferenceOntologiesTab();
+    await view.findByText("My Uploaded Onto");
+    expect(view.queryByText(CANNOT_CHANGE_REFERENCES)).toBeNull();
+    expect(
+      view.getByText(
+        "Ontologies available for grounding. Load one from the catalog, or upload your own.",
+      ),
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(view.getByRole("button", { name: "Load" })).toBeEnabled();
+      expect(view.getByRole("button", { name: "Delete" })).toBeEnabled();
+    });
+    for (const name of ["Upload your own ontology", "Start induction"]) {
+      expect(view.getByRole("button", { name })).not.toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+    }
   });
 });

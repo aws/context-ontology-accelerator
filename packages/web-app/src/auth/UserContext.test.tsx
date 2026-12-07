@@ -110,6 +110,72 @@ describe("UserContext", () => {
       });
     });
 
+    it("extracts groups from the configured groupClaim, a custom claim name", async () => {
+      mockProvider.getUser.mockResolvedValue({
+        profile: { sub: "u1", okta_groups: ["okta-admin"] },
+      });
+      mockProvider.getIdToken.mockResolvedValue("tok");
+
+      await act(async () => {
+        render(
+          <UserProvider oidcConfig={oidcConfig} groupClaim="okta_groups">
+            <TestComponent />
+          </UserProvider>,
+        );
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("user-groups")).toHaveTextContent(
+          "okta-admin",
+        );
+      });
+    });
+
+    it("reads only the configured groupClaim, ignoring well-known claims", async () => {
+      mockProvider.getUser.mockResolvedValue({
+        profile: {
+          sub: "u1",
+          okta_groups: ["okta-admin"],
+          "cognito:groups": ["cognito-admin"],
+          groups: ["generic"],
+        },
+      });
+      mockProvider.getIdToken.mockResolvedValue("tok");
+
+      await act(async () => {
+        render(
+          <UserProvider oidcConfig={oidcConfig} groupClaim="okta_groups">
+            <TestComponent />
+          </UserProvider>,
+        );
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("user-groups").textContent).toBe(
+          "okta-admin",
+        );
+      });
+    });
+
+    it("returns empty groups when the configured groupClaim is absent from the token", async () => {
+      mockProvider.getUser.mockResolvedValue({
+        profile: { sub: "u1", "cognito:groups": ["cognito-admin"] },
+      });
+      mockProvider.getIdToken.mockResolvedValue("tok");
+
+      await act(async () => {
+        render(
+          <UserProvider oidcConfig={oidcConfig} groupClaim="okta_groups">
+            <TestComponent />
+          </UserProvider>,
+        );
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("user-groups")).toHaveTextContent("");
+      });
+    });
+
     it("returns empty groups when no group claims present", async () => {
       mockProvider.getUser.mockResolvedValue({
         profile: { sub: "u1" },

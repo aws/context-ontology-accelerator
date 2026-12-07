@@ -11,15 +11,256 @@ OSI spec version: v1.0 (pinned in manifest as osi_spec_version: "1.0").
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import structlog
 import yaml
+from coa_common.governed_model._shape import preview
 
 from coa_metrics.constants import VALID_SQL_DIALECTS, SqlDialect
 
+
+class _SourceFloat(float):
+    """A YAML float that keeps its source text until the document is normalized."""
+
+    text: str
+
+    def __new__(cls, value: float, text: str) -> _SourceFloat:
+        """The float ``value`` decoded from ``text``."""
+        obj = super().__new__(cls, value)
+        obj.text = text
+        return obj
+
+
+class _ExactLoader(yaml.SafeLoader):
+    """SafeLoader whose floats keep their source text, so fragment numbers can stay exact.
+
+    Repeated keys and explicit tags are read as SafeLoader does but named in ``findings``: other imports refuse both.
+    """
+
+    def __init__(self, stream: str) -> None:
+        """A loader over ``stream`` with no findings yet."""
+        super().__init__(stream)
+        self.findings: list[str] = []
+        self._merged_pairs = 0
+        self._flattened: set[int] = set()
+        self._flattening: set[int] = set()
+
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        """The node, after naming an explicit tag on it."""
+        event = self.peek_event()  # type: ignore[no-untyped-call]
+        implicit = getattr(event, "implicit", True)
+        explicit = not any(implicit) if isinstance(implicit, tuple) else not implicit
+        tag = getattr(event, "tag", None)
+        if tag not in (None, "!") and explicit:
+            self.findings.append(f"line {event.start_mark.line + 1}: the explicit YAML tag {tag!r} was read as written")
+        return super().compose_node(parent, index)
+
+    def construct_mapping(self, node: Any, deep: bool = False) -> dict[Any, Any]:
+        """The mapping, after naming each key YAML builds as one already seen (``true``/``True``, ``1``/``1.0``).
+
+        A merge key (``<<``) merges and is no repeat.
+        """
+        seen: set[Any] = set()
+        for key, _ in node.value:
+            if not isinstance(key, yaml.ScalarNode) or key.tag == "tag:yaml.org,2002:merge":
+                continue
+            if key.tag == "tag:yaml.org,2002:value":
+                key.tag = "tag:yaml.org,2002:str"
+            built = self.construct_object(key, deep=True)
+            try:
+                repeated = built in seen
+                seen.add(built)
+            except TypeError:  # an unhashable key is refused by the constructor below
+                continue
+            if repeated:
+                self.findings.append(
+                    f"line {key.start_mark.line + 1}: the key {key.value!r} appears twice in one mapping; "
+                    "the later value was imported"
+                )
+        return dict(super().construct_mapping(node, deep=deep))
+
+    def flatten_mapping(self, node: Any) -> None:
+        """Merge each ``<<`` into ``node`` as SafeLoader does, refusing past the alias cap before the pairs are copied.
+
+        Chained ``<<: [*a, *a]`` doubles the pairs per level, so copies count against ``_MAX_ALIAS_VALUES`` as made.
+        """
+        if id(node) in self._flattened:
+            return
+        if id(node) in self._flattening:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping", node.start_mark, "a merge key names a mapping that contains it"
+            )
+        self._flattening.add(id(node))
+        merged: list[Any] = []
+        own: list[Any] = []
+        for key_node, value_node in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                merged.extend(self._merge_pairs(node, value_node))
+                continue
+            if key_node.tag == "tag:yaml.org,2002:value":
+                key_node.tag = "tag:yaml.org,2002:str"
+            own.append((key_node, value_node))
+        if merged:
+            node.value = merged + own
+        self._flattening.discard(id(node))
+        self._flattened.add(id(node))
+
+    def _merge_pairs(self, node: Any, value_node: Any) -> list[Any]:
+        """The pairs one ``<<`` value merges into ``node``, earlier mappings of a list taking precedence."""
+        if isinstance(value_node, yaml.MappingNode):
+            sources = [value_node]
+        elif isinstance(value_node, yaml.SequenceNode):
+            sources = list(reversed(value_node.value))
+        else:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                f"expected a mapping or list of mappings for merging, but found {value_node.id}",
+                value_node.start_mark,
+            )
+        pairs: list[Any] = []
+        for source in sources:
+            if not isinstance(source, yaml.MappingNode):
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"expected a mapping for merging, but found {source.id}",
+                    source.start_mark,
+                )
+            self.flatten_mapping(source)
+            self._merged_pairs += len(source.value)
+            if self._merged_pairs > _MAX_ALIAS_VALUES:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"the file's merge keys (<<) would copy in more than {_MAX_ALIAS_VALUES} values",
+                    value_node.start_mark,
+                )
+            pairs.extend(source.value)
+        return pairs
+
+
+def _construct_source_float(loader: _ExactLoader, node: yaml.ScalarNode) -> float:
+    return _SourceFloat(loader.construct_yaml_float(node), loader.construct_scalar(node))
+
+
+_ExactLoader.add_constructor("tag:yaml.org,2002:float", _construct_source_float)
+
+
+def _exact_float(value: _SourceFloat) -> Decimal | float:
+    """A fragment float as the exact Decimal its text denotes; non-finite values stay floats."""
+    try:
+        num = Decimal(value.text.replace("_", ""))
+    except InvalidOperation:
+        return float(value)
+    return num if num.is_finite() else float(value)
+
+
+MAX_FILE_CHARACTERS = 50_000_000
+"""The largest OSI file read, inline or uploaded."""
+MAX_FILE_BYTES = 4 * MAX_FILE_CHARACTERS
+"""The largest upload read: any file within the character cap fits (UTF-8 takes at most four bytes a character)."""
+_MAX_ALIAS_VALUES = 250_000
+_MAX_ALIAS_CHARACTERS = MAX_FILE_CHARACTERS
+"""Additional expansion beyond the literal input, including shared blocks in bulk metric imports."""
+_SHARED_TEXT = 100
+"""A string this long is one object however often an alias names it; shorter ones may be shared by the runtime."""
+
+
+@dataclass
+class _Expansion:
+    """What a file writes out when every alias is written in full, and what it holds itself."""
+
+    sizes: dict[int, tuple[int, int]] = field(default_factory=dict)
+    own_values: int = 0
+    own_characters: int = 0
+    open_ids: set[int] = field(default_factory=set)
+    texts: set[int] = field(default_factory=set)
+
+    def size(self, node: Any) -> tuple[int, int]:
+        """(values, characters) of ``node`` written out; each object is sized once."""
+        if not isinstance(node, dict | list):
+            return 1, self._text(node)
+        if id(node) in self.open_ids:
+            raise yaml.YAMLError("an alias names an object that contains it")
+        if id(node) not in self.sizes:
+            self.open_ids.add(id(node))
+            children = [*node.keys(), *node.values()] if isinstance(node, dict) else node
+            self.own_values += 1 + len(children)
+            self.own_characters += 2 + 2 * len(children)
+            sized = [self.size(child) for child in children]
+            self.sizes[id(node)] = (1 + sum(v for v, _ in sized), 2 + sum(c + 2 for _, c in sized))
+            self.open_ids.discard(id(node))
+        return self.sizes[id(node)]
+
+    def _text(self, scalar: Any) -> int:
+        length = len(scalar) if isinstance(scalar, str) else len(str(scalar))
+        if not isinstance(scalar, str) or length < _SHARED_TEXT or id(scalar) not in self.texts:
+            self.own_characters += length
+            if isinstance(scalar, str) and length >= _SHARED_TEXT:
+                self.texts.add(id(scalar))
+        return length
+
+
+def _refuse_alias_blowup(root: Any) -> None:
+    """Refuse, as invalid YAML, a file whose aliases expand past the alias caps, or that names its own container."""
+    expansion = _Expansion()
+    values, characters = expansion.size(root)
+    if values - expansion.own_values > _MAX_ALIAS_VALUES:
+        raise yaml.YAMLError(f"the file's aliases would write out more than {_MAX_ALIAS_VALUES} values")
+    if characters - expansion.own_characters > _MAX_ALIAS_CHARACTERS:
+        raise yaml.YAMLError(f"the file's aliases would write out more than {_MAX_ALIAS_CHARACTERS} characters")
+
+
+def _normalize_floats(node: Any, exact: bool = False, seen: dict[tuple[int, bool], Any] | None = None) -> Any:
+    """Plain floats everywhere, except exact Decimals inside a COA ``fragment`` body.
+
+    Each object is rebuilt once, so an alias stays its anchor's object and is never copied out per use.
+    """
+    if isinstance(node, _SourceFloat):
+        return _exact_float(node) if exact else float(node)
+    if not isinstance(node, dict | list):
+        return node
+    seen = {} if seen is None else seen
+    if (id(node), exact) in seen:
+        return seen[(id(node), exact)]
+    if isinstance(node, list):
+        out_list: list[Any] = []
+        seen[(id(node), exact)] = out_list
+        out_list.extend(_normalize_floats(v, exact, seen) for v in node)
+        return out_list
+    out: dict[Any, Any] = {}
+    seen[(id(node), exact)] = out
+    for k, v in node.items():
+        out[k] = _normalize_floats(v, exact or (k == "fragment" and isinstance(v, dict)), seen)
+    return out
+
+
 logger = structlog.get_logger(__name__)
+
+
+class _ExportDumper(yaml.SafeDumper):
+    """SafeDumper that writes text so it reads back as written: U+0085 is a YAML line break, so it is escaped."""
+
+
+def _represent_text(dumper: yaml.SafeDumper, text: str) -> yaml.ScalarNode:
+    # Written raw, U+0085 reads back as a space; in double quotes the emitter escapes it ("\N").
+    return dumper.represent_scalar("tag:yaml.org,2002:str", text, style='"' if "\x85" in text else None)
+
+
+_ExportDumper.add_representer(str, _represent_text)
+
+
+def dump_yaml_text(data: Any, *, sort_keys: bool) -> str:
+    """``data`` (plain JSON-like values) as block YAML, Unicode kept, that reads back as written."""
+    return yaml.dump(data, Dumper=_ExportDumper, default_flow_style=False, sort_keys=sort_keys, allow_unicode=True)
+
+
+# ── OSI Spec Constants ──────────────────────────────────────────────────
 
 OSI_SPEC_VERSION = "1.0"
 OSI_VENDOR_NAME = "COA"
@@ -100,6 +341,10 @@ class OsiCustomExtension:
     ontology_concepts: list[str] = field(default_factory=list)
     defined_by: str = ""
     effective_from: str = ""
+    # A fragment metric's body, in COA storage form (snake_case, lower-case enums). OSI has
+    # no native field for it, so it round-trips inside the COA vendor extension; other
+    # tools ignore it (export is lossy for them, lossless COA-to-COA).
+    fragment: dict[str, Any] | None = None
     # Display-only metric label. ``None`` means no label. Read string-only: a
     # YAML ``label: yes`` or ``label: [a]`` is never converted to a string;
     # ``label_error`` records it so import fails that metric alone.
@@ -202,17 +447,58 @@ class ParseResult:
         return self.document is not None and len(self.errors) == 0
 
 
+_PROBLEM_LIMIT = 100
+_ERROR_LIMIT = 50
+"""The most errors one parse reports, then a count of the rest: a file of many bad entries gets a short answer."""
+_QUOTED = re.compile(r"""\s*(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")""")
+
+
+def yaml_error_message(exc: Exception) -> str:
+    """Where and why a file does not read as YAML, in a bounded message that never repeats the file's text.
+
+    The YAML library quotes what it read (an alias or tag name, a character): the quote is dropped.
+    """
+    problem = getattr(exc, "problem", None)
+    mark = getattr(exc, "problem_mark", None)
+    if isinstance(exc, yaml.MarkedYAMLError) and mark is not None:
+        reason = f": {_QUOTED.sub('', problem)[:_PROBLEM_LIMIT]}" if isinstance(problem, str) else ""
+        return f"Invalid YAML at line {mark.line + 1}, column {mark.column + 1}{reason}"
+    if isinstance(exc, yaml.reader.ReaderError):
+        return f"Invalid YAML at character {exc.position + 1}: a control character YAML does not allow"
+    if isinstance(exc, yaml.YAMLError) and not isinstance(exc, yaml.MarkedYAMLError):
+        return f"Invalid YAML: {str(exc)[:_PROBLEM_LIMIT]}"  # this module's own alias refusals
+    return "Invalid YAML"
+
+
+def load_yaml(content: str) -> tuple[Any, list[str]]:
+    """The file as the parser reads it, and what the reading names (a repeated key, an explicit tag).
+
+    Raises ``yaml.YAMLError`` for a file whose aliases would write out too much or name their own container.
+    """
+    loader = _ExactLoader(content)
+    try:
+        loaded = loader.get_single_data()
+    finally:
+        loader.dispose()
+    _refuse_alias_blowup(loaded)
+    return _normalize_floats(loaded), loader.findings
+
+
 def parse_osi_yaml(content: str) -> ParseResult:
     """Parse an OSI YAML string into an OsiDocument (ParseResult carries the document or errors)."""
     errors: list[ParseError] = []
     warnings: list[ParseWarning] = []
+    if len(content) > MAX_FILE_CHARACTERS:
+        message = f"the file is larger than {MAX_FILE_CHARACTERS} characters"
+        return ParseResult(document=None, errors=[ParseError(path="$", message=message)])
 
     try:
-        raw = yaml.safe_load(content)
-    except yaml.YAMLError as exc:
+        raw, findings = load_yaml(content)
+        warnings += [ParseWarning(path="$", message=finding) for finding in findings]
+    except (yaml.YAMLError, ValueError, TypeError, RecursionError) as exc:  # too deep, too many digits, a list key
         return ParseResult(
             document=None,
-            errors=[ParseError(path="$", message=f"Invalid YAML: {exc}")],
+            errors=[ParseError(path="$", message=yaml_error_message(exc))],
         )
 
     if not isinstance(raw, dict):
@@ -228,7 +514,7 @@ def parse_osi_yaml(content: str) -> ParseResult:
         errors.append(
             ParseError(
                 path="$.osi_spec_version",
-                message=f"Unsupported OSI spec version '{spec_version}'. Expected '{OSI_SPEC_VERSION}'",
+                message=f"Unsupported OSI spec version {preview(spec_version)}. Expected '{OSI_SPEC_VERSION}'",
             )
         )
 
@@ -236,6 +522,8 @@ def parse_osi_yaml(content: str) -> ParseResult:
 
     metrics = _parse_metrics(raw.get("metrics", []), errors, warnings)
 
+    if len(errors) > _ERROR_LIMIT:
+        errors = [*errors[:_ERROR_LIMIT], ParseError(path="$", message=f"and {len(errors) - _ERROR_LIMIT} more errors")]
     if errors:
         return ParseResult(document=None, errors=errors, warnings=warnings)
 
@@ -356,44 +644,26 @@ def _parse_single_metric(
 
     expression_raw = raw.get("expression", {})
     dialects_raw = expression_raw.get("dialects", []) if isinstance(expression_raw, dict) else []
+    # Parse custom extensions (COA vendor) up front: a fragment metric needs no dialects.
+    custom_ext = _parse_custom_extensions(raw.get("custom_extensions", []), path)
+    has_fragment = bool(custom_ext and custom_ext.fragment)
 
-    if not dialects_raw:
+    if not dialects_raw and not has_fragment:
         errors.append(
             ParseError(path=f"{path}.expression.dialects", message="At least one dialect expression is required")
         )
         return None
-
-    dialect_expressions: list[OsiDialectExpression] = []
-    for j, d in enumerate(dialects_raw):
-        d_path = f"{path}.expression.dialects[{j}]"
-        if not isinstance(d, dict):
-            errors.append(ParseError(path=d_path, message="Dialect entry must be a mapping"))
-            continue
-
-        dialect = d.get("dialect", "")
-        expr = d.get("expression", "")
-        if not dialect:
-            errors.append(ParseError(path=f"{d_path}.dialect", message="'dialect' is required"))
-            continue
-        if not expr:
-            errors.append(ParseError(path=f"{d_path}.expression", message="'expression' is required"))
-            continue
-        expression = str(expr)
-        if len(expression) > MAX_SQL_EXPRESSION_LENGTH:
-            errors.append(
-                ParseError(
-                    path=f"{d_path}.expression",
-                    message=f"'expression' must be at most {MAX_SQL_EXPRESSION_LENGTH} characters",
-                )
-            )
-            continue
-
-        dialect_expressions.append(OsiDialectExpression(dialect=str(dialect), expression=expression))
-
-    if not dialect_expressions:
+    if not isinstance(dialects_raw, list):
+        errors.append(ParseError(path=f"{path}.expression.dialects", message="'dialects' must be a list"))
         return None
 
-    custom_ext = _parse_custom_extensions(raw.get("custom_extensions", []), path)
+    dialect_expressions = [
+        parsed
+        for j, d in enumerate(dialects_raw)
+        if (parsed := _parse_dialect(d, f"{path}.expression.dialects[{j}]", errors)) is not None
+    ]
+    if not dialect_expressions and not has_fragment:
+        return None  # every listed dialect was invalid (errors recorded above)
 
     return OsiMetric(
         name=str(name),
@@ -402,6 +672,27 @@ def _parse_single_metric(
         ai_context=_parse_ai_context(raw.get("ai_context")),
         custom_extensions=custom_ext,
     )
+
+
+def _parse_dialect(d: Any, d_path: str, errors: list[ParseError]) -> OsiDialectExpression | None:
+    """One ``expression.dialects`` entry, or None with its error recorded."""
+    if not isinstance(d, dict):
+        errors.append(ParseError(path=d_path, message="Dialect entry must be a mapping"))
+        return None
+    dialect = d.get("dialect", "")
+    expr = d.get("expression", "")
+    if not dialect:
+        errors.append(ParseError(path=f"{d_path}.dialect", message="'dialect' is required"))
+        return None
+    if not expr:
+        errors.append(ParseError(path=f"{d_path}.expression", message="'expression' is required"))
+        return None
+    expression = str(expr)
+    if len(expression) > MAX_SQL_EXPRESSION_LENGTH:
+        message = f"'expression' must be at most {MAX_SQL_EXPRESSION_LENGTH} characters"
+        errors.append(ParseError(path=f"{d_path}.expression", message=message))
+        return None
+    return OsiDialectExpression(dialect=str(dialect), expression=expression)
 
 
 def _parse_ai_context(raw: Any) -> OsiAiContext | None:
@@ -428,7 +719,8 @@ def _parse_custom_extensions(raw_extensions: Any, path: str) -> OsiCustomExtensi
     for ext in raw_extensions:
         if not isinstance(ext, dict):
             continue
-        if ext.get("vendor_name", "").upper() == OSI_VENDOR_NAME:
+        vendor = ext.get("vendor_name")
+        if isinstance(vendor, str) and vendor.upper() == OSI_VENDOR_NAME:
             data = ext.get("data", {})
             if not isinstance(data, dict):
                 continue
@@ -448,6 +740,7 @@ def _parse_custom_extensions(raw_extensions: Any, path: str) -> OsiCustomExtensi
                 ontology_concepts=_opt_str_list(data, "ontology_concepts"),
                 defined_by=_opt_str(data, "defined_by"),
                 effective_from=_opt_str(data, "effective_from"),
+                fragment=data["fragment"] if isinstance(data.get("fragment"), dict) else None,
                 label=label,
                 label_error=label_error,
             )
@@ -466,7 +759,7 @@ def serialize_osi_yaml(document: OsiDocument) -> str:
 
     output["metrics"] = [_serialize_metric(m) for m in document.metrics]
 
-    return yaml.dump(output, default_flow_style=False, sort_keys=False, allow_unicode=True)
+    return dump_yaml_text(output, sort_keys=False)
 
 
 def _serialize_dataset(dataset: OsiDataset) -> dict[str, Any]:
@@ -491,41 +784,50 @@ def _serialize_metric(metric: OsiMetric) -> dict[str, Any]:
         "expression": {"dialects": [{"dialect": d.dialect, "expression": d.expression} for d in metric.expression]},
     }
 
-    if metric.ai_context:
-        ai_ctx: dict[str, Any] = {}
-        if metric.ai_context.synonyms:
-            ai_ctx["synonyms"] = metric.ai_context.synonyms
-        if metric.ai_context.instructions:
-            ai_ctx["instructions"] = metric.ai_context.instructions
-        if metric.ai_context.examples:
-            ai_ctx["examples"] = metric.ai_context.examples
-        if ai_ctx:
-            result["ai_context"] = ai_ctx
+    ai_ctx = _serialize_ai_context(metric.ai_context) if metric.ai_context else {}
+    if ai_ctx:
+        result["ai_context"] = ai_ctx
 
-    if metric.custom_extensions:
-        ext = metric.custom_extensions
-        data: dict[str, Any] = {}
-        if ext.data_source_id:
-            data["data_source_id"] = ext.data_source_id
-        if ext.source_table:
-            data["source_table"] = ext.source_table
-        if ext.unit:
-            data["unit"] = ext.unit
-        if ext.return_type:
-            data["return_type"] = ext.return_type
-        if ext.time_dimension:
-            data["time_dimension"] = ext.time_dimension
-        if ext.ontology_concepts:
-            data["ontology_concepts"] = ext.ontology_concepts
-        if ext.defined_by:
-            data["defined_by"] = ext.defined_by
-        if ext.effective_from:
-            data["effective_from"] = ext.effective_from
-        # Left out when there is no label, so exports of unlabelled metrics do not change.
-        if ext.label:
-            data["label"] = ext.label
-
-        if data:
-            result["custom_extensions"] = [{"vendor_name": OSI_VENDOR_NAME, "data": data}]
+    data = _serialize_extension_data(metric.custom_extensions) if metric.custom_extensions else {}
+    if data:
+        result["custom_extensions"] = [{"vendor_name": OSI_VENDOR_NAME, "data": data}]
 
     return result
+
+
+def _serialize_ai_context(ai_context: OsiAiContext) -> dict[str, Any]:
+    """Serialize a metric's AI context to dict, keeping only the populated fields."""
+    ai_ctx: dict[str, Any] = {}
+    if ai_context.synonyms:
+        ai_ctx["synonyms"] = ai_context.synonyms
+    if ai_context.instructions:
+        ai_ctx["instructions"] = ai_context.instructions
+    if ai_context.examples:
+        ai_ctx["examples"] = ai_context.examples
+    return ai_ctx
+
+
+# OsiCustomExtension fields, in output order; each is emitted under its own name when populated.
+_EXTENSION_DATA_FIELDS = (
+    "data_source_id",
+    "source_table",
+    "unit",
+    "return_type",
+    "time_dimension",
+    "ontology_concepts",
+    "defined_by",
+    "effective_from",
+    "fragment",
+    # Left out when there is no label, so exports of unlabelled metrics do not change.
+    "label",
+)
+
+
+def _serialize_extension_data(ext: OsiCustomExtension) -> dict[str, Any]:
+    """Serialize a metric's COA vendor extension data to dict, keeping only the populated fields."""
+    data: dict[str, Any] = {}
+    for field_name in _EXTENSION_DATA_FIELDS:
+        value = getattr(ext, field_name)
+        if value:
+            data[field_name] = value
+    return data

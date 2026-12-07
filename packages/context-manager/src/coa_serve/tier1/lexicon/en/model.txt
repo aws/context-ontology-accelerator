@@ -1,0 +1,3 @@
+# The spaCy pipeline for this language (tagger, parser, lemmatizer). Must be a
+# dependency of the package (see pyproject.toml) so it ships in the image.
+en_core_web_sm

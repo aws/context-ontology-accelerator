@@ -186,6 +186,13 @@ The authorizer reads group memberships from the ID token. Configure your IdP to 
 | Keycloak | `groups` | Add "groups" mapper to client scope |
 | Auth0 | `https://your-app/groups` | Add a Rule/Action to include roles in token; set `groupClaim` in `oidcSettings` to match |
 
+Some IdPs only emit a claim when the matching scope is requested. Okta, for
+example, returns a custom group scope's claim only when that scope is in the
+authorization request. List any such scopes in `oidcSettings.extraScopes`. They
+are appended to the standard `openid email profile` and requested by both the
+web app and the MCP proxy, so the IdP returns the claim the `groupClaim` setting
+then reads.
+
 ### 3. Configure the Authorizer Lambda
 
 You do **not** set these directly as Lambda environment variables — they're
@@ -202,6 +209,7 @@ CDK deploy.
 | `jwksUri` | `JWKS_URI` | (Optional) Explicit JWKS endpoint if not at `{issuer}/.well-known/jwks.json` |
 | `clientId` | `CLIENT_ID` | Your app's client ID (used as expected `aud` claim) |
 | `groupClaim` | `GROUP_CLAIM_NAME` | Token claim containing group list (default: `"groups"`) |
+| `extraScopes` | — (not used by the authorizer; requested by the web app and MCP proxy instead, see step 2 above) | Extra OAuth scopes appended to `openid email profile`, e.g. a custom group scope the IdP needs to emit its group claim |
 
 If you're deploying outside CDK entirely (a non-standard setup), you'd set
 these Lambda environment variables directly on the authorizer function —
@@ -349,8 +357,8 @@ make the first grants.
 When you deploy with CDK, the web app's runtime configuration
 (`runtime-config.json`) is **generated and injected into S3 automatically** —
 no manual editing required. The `WebStack` builds it from the deployed stack
-outputs (OIDC authority, client ID, API endpoint, and region) so the React app
-discovers its backends without a rebuild:
+outputs (OIDC authority, client ID, group claim, API endpoint, and region) so
+the React app discovers its backends without a rebuild:
 
 ```json
 {
@@ -358,6 +366,8 @@ discovers its backends without a rebuild:
   "stage": "dev",
   "authority": "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_XXXXX",
   "clientId": "your-client-id",
+  "groupClaim": "groups",
+  "scope": "openid email profile",
   "apiEndpoint": "https://your-api.execute-api.us-east-1.amazonaws.com/prod/",
   "serveRuntimeArn": "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/my-runtime"
 }
@@ -369,6 +379,8 @@ discovers its backends without a rebuild:
 | `stage` | Environment name (e.g. `dev`) |
 | `authority` | OIDC issuer URL. For Cognito: `https://cognito-idp.{region}.amazonaws.com/{user-pool-id}` |
 | `clientId` | The OAuth client ID from the auth stack |
+| `groupClaim` | The IdP group-claim name, matching the authorizer's `GROUP_CLAIM_NAME`. The Profile page reads group memberships from this claim |
+| `scope` | OAuth scopes the web app requests. The standard `openid email profile` plus any `oidcSettings.extraScopes` |
 | `apiEndpoint` | The deployed API Gateway endpoint |
 | `serveRuntimeArn` | AgentCore Runtime ARN for SSE streaming queries |
 
@@ -545,7 +557,8 @@ Store the following configuration in SSM Parameter Store at `/<prefix>/config` (
     "issuerUrl": "https://your-org.okta.com/oauth2/aus...",
     "clientId": "0oa...",
     "jwksUri": "https://your-org.okta.com/oauth2/aus.../v1/keys",
-    "groupClaim": "groups"
+    "groupClaim": "groups",
+    "extraScopes": ["groups"]
   },
   "claimsMappings": [
     {

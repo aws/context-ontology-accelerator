@@ -72,25 +72,38 @@ class SMUSClient(MetadataStoreClient):
         region_name: str | None = None,
         assume_role_arn: str | None = None,
         session_name: str | None = None,
+        session_policy: str | None = None,
+        config: Config | None = None,
     ) -> None:
-        """Build the DataZone client, optionally assuming an IAM role first."""
+        """Build the DataZone client, optionally assuming an IAM role first.
+
+        ``session_policy`` (an IAM policy JSON) narrows the assumed session below
+        what the role allows, e.g. to DataZone reads only. ``config`` replaces the
+        default retry config on BOTH the STS and the DataZone client: a
+        request-path caller needs explicit timeouts and few retries, where the
+        write paths want the adaptive rate limiter.
+        """
         self._domain_id = domain_id
+        client_config = config or _DATAZONE_RETRY_CONFIG
 
         if assume_role_arn:
-            sts = boto3.client("sts", region_name=region_name)
-            creds = sts.assume_role(
-                RoleArn=assume_role_arn,
-                RoleSessionName=session_name or "smus-project-access",
-            )["Credentials"]
+            sts = boto3.client("sts", region_name=region_name, config=client_config)
+            assume_kwargs: dict[str, Any] = {
+                "RoleArn": assume_role_arn,
+                "RoleSessionName": session_name or "smus-project-access",
+            }
+            if session_policy:
+                assume_kwargs["Policy"] = session_policy
+            creds = sts.assume_role(**assume_kwargs)["Credentials"]
             session = boto3.Session(
                 aws_access_key_id=creds["AccessKeyId"],
                 aws_secret_access_key=creds["SecretAccessKey"],
                 aws_session_token=creds["SessionToken"],
                 region_name=region_name,
             )
-            self._client: DataZoneServiceClient = session.client("datazone", config=_DATAZONE_RETRY_CONFIG)
+            self._client: DataZoneServiceClient = session.client("datazone", config=client_config)
         else:
-            self._client = boto3.client("datazone", region_name=region_name, config=_DATAZONE_RETRY_CONFIG)
+            self._client = boto3.client("datazone", region_name=region_name, config=client_config)
 
     def create_project(self, *, name: str, description: str = "", project_profile_id: str = "") -> ProjectResult:
         """Create a DataZone project in the configured domain.

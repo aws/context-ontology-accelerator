@@ -1,0 +1,38 @@
+@prefix s: <https://example.test/schema/> .
+@prefix e: <https://example.test/entity/> .
+@prefix m: <https://example.test/member/> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+<https://example.test/graph/primary> {
+  m:ada s:gender e:female .
+  m:ada s:affinity _:w_ada_0 .
+  _:w_ada_0 s:target e:soccer ; s:strength "6.5"^^xsd:decimal ; s:category "direct" .
+  m:ada s:affinity _:w_ada_1 .
+  _:w_ada_1 s:target e:soccer ; s:strength "8"^^xsd:decimal ; s:category "direct" .
+  m:ada s:affinity _:w_ada_2 .
+  _:w_ada_2 s:target e:jazz ; s:strength "7"^^xsd:decimal ; s:category "direct" .
+  m:berta s:gender e:female .
+  m:berta s:affinity _:w_berta_0 .
+  _:w_berta_0 s:target e:soccer ; s:strength "6"^^xsd:decimal ; s:category "direct" .
+  m:berta s:affinity _:w_berta_1 .
+  _:w_berta_1 s:target e:jazz ; s:strength "6.0000000000000000000"^^xsd:decimal ; s:category "direct" .
+  m:cyril s:gender e:male .
+  m:cyril s:affinity _:w_cyril_0 .
+  _:w_cyril_0 s:target e:soccer ; s:strength "9"^^xsd:decimal ; s:category "direct" .
+  m:cyril s:affinity _:w_cyril_1 .
+  _:w_cyril_1 s:target e:jazz ; s:strength "9"^^xsd:decimal ; s:category "direct" .
+  m:doris s:gender e:female .
+  m:doris s:affinity _:w_doris_0 .
+  _:w_doris_0 s:target e:jazz ; s:strength "9"^^xsd:decimal ; s:category "direct" .
+  m:eve s:gender e:female .
+  m:eve s:affinity _:w_eve_0 .
+  _:w_eve_0 s:target e:soccer ; s:strength "9"^^xsd:decimal ; s:category "direct" .
+}
+<https://example.test/graph/other> { m:untrusted s:gender e:female . }
+# One member whose IRI has a percent sign not followed by two hex digits, with independent soccer and jazz witnesses meeting the preset defaults.
+<https://example.test/graph/primary> {
+  <urn:bad%zz> s:gender e:female .
+  <urn:bad%zz> s:affinity _:w_bad_iri_0 .
+  _:w_bad_iri_0 s:target e:soccer ; s:strength "7"^^xsd:decimal ; s:category "direct" .
+  <urn:bad%zz> s:affinity _:w_bad_iri_1 .
+  _:w_bad_iri_1 s:target e:jazz ; s:strength "7"^^xsd:decimal ; s:category "direct" .
+}

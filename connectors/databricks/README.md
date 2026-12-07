@@ -301,8 +301,8 @@ and `CONNECTOR_SECURITY_GROUP_IDS` is ignored: the stack always creates its own 
 | `COA_PREFIX` | `coa` | COA's resource prefix token |
 | `COA_ENV_NAME` | `dev` | The COA environment this connector serves. **Spell a production environment exactly `prod`:** that literal is what makes the spill bucket and its CMK `RETAIN` on a `cdk destroy`, matching how `infra` decides the same thing. `production` or `prd` gets `DESTROY`, and a teardown then takes the key and up to a day of spill with it. There is no default: a deploy that sets neither this nor `COA_PREFIX` fails at synth naming both |
 
-They stay two rather than one composed token because recovering them from a single `coa-dev-2-` is
-ambiguous between `(coa, dev-2)` and `(coa-dev, 2)`, and the environment name may contain hyphens.
+They stay two rather than one composed token, so neither is ever recovered by splitting a name: a prefix may
+contain hyphens (`coa-dev`), and only the environment name refuses them.
 `FUNCTION_NAME_PREFIX` is not read here at all.
 
 Everything the function carries follows from those two, which is what makes it impossible for two of
@@ -584,6 +584,24 @@ cross-account role.** The registered catalog name comes back read-only on the so
 `databaseDetails.athenaDataCatalogName`, and that is the value to use as a query prefix. The full
 request and response schema, the resource policies, and the spill requirements are in
 [Custom Connector Sources](../../external-docs/content/custom-connector-sources.md#register-the-source).
+
+**Bind the connector to the namespace before you create the source.** A self-operated Databricks
+connector is a `CUSTOM_CONNECTOR` like any other, so it must carry a `{prefix}:namespace` tag listing
+the namespace that registers the source (`{prefix}` is COA's resource prefix, `coa` by default). Tag
+it before the create or the create is refused with a `403`, and removing the tag later drops the
+source to not-queryable at its next scan:
+
+```bash
+aws lambda tag-resource \
+  --resource arn:aws:lambda:<region>:<connector-account>:function:databricks-coa-connector \
+  --tags '<prefix>:namespace=<namespace id>'
+```
+
+To share one connector across namespaces, give the tag a single space-separated list of namespace
+ids — append rather than overwrite. If the connector is in another account, its owner must also grant
+`lambda:ListTags` to COA's sources-API, discovery and federation-provisioner roles in the function's
+resource policy. The full procedure is
+[Bind the connector to your namespace](../../external-docs/content/custom-connector-sources.md#bind-the-connector-to-your-namespace).
 
 COA discovers the source through Athena `SHOW`/`DESCRIBE`, which it already implements — there is no
 Databricks-specific code on COA's side.

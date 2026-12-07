@@ -5,7 +5,7 @@ import React from "react";
 import { render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { RationalePanel } from "./RationalePanel";
-import type { ChatMessage, TraceStep } from "@app-types";
+import type { ChatMessage, QueryResult, TraceStep } from "@app-types";
 import { normalizeResponse } from "@api-hooks/normalize-response";
 
 function renderPanel(props: React.ComponentProps<typeof RationalePanel>) {
@@ -102,33 +102,43 @@ describe("RationalePanel", () => {
       ).toBeLessThanOrEqual(1);
     });
 
-    it("renders latency computed from trace steps", () => {
+    it.each([
+      ["renders latency computed from trace steps", "370ms"],
+      ["renders model metadata", "anthropic.claude-3-sonnet"],
+      ["renders principal metadata", "user:jdoe@example.com"],
+      ["renders namespace metadata", "insurance-prod"],
+      ["renders request ID", "req-abc-123"],
+      // 0.92 → High. The band word is the only confidence signal shown (#1166):
+      // the raw percentage is removed entirely so users read the band, not a number.
+      [
+        "renders confidence as a LOW/MEDIUM/HIGH band word, not a raw score, as the headline",
+        "High",
+      ],
+      ["renders confidence rationale", "High confidence match"],
+      ["renders 'Open full trace' link", "Open full trace"],
+    ] as const)("%s", (_title, actual) => {
       renderPanel({ message });
       // 15 + 30 + 200 + 5 + 120 = 370
-      expect(screen.getByText("370ms")).toBeInTheDocument();
+      expect(screen.getByText(actual)).toBeInTheDocument();
     });
 
-    it("renders model metadata", () => {
-      renderPanel({ message });
-      expect(screen.getByText("anthropic.claude-3-sonnet")).toBeInTheDocument();
+    it("renders an unknown confidence as Unknown, not 0%", () => {
+      const unknown: ChatMessage = {
+        ...message,
+        response: {
+          ...message.response!,
+          result: {
+            ...message.response!.result,
+            confidence: { rationale: "" },
+          },
+        },
+      } as ChatMessage;
+      renderPanel({ message: unknown });
+      expect(screen.getByText("Unknown")).toBeInTheDocument();
+      expect(screen.queryByText("0%")).not.toBeInTheDocument();
     });
 
-    it("renders principal metadata", () => {
-      renderPanel({ message });
-      expect(screen.getByText("user:jdoe@example.com")).toBeInTheDocument();
-    });
-
-    it("renders namespace metadata", () => {
-      renderPanel({ message });
-      expect(screen.getByText("insurance-prod")).toBeInTheDocument();
-    });
-
-    it("renders request ID", () => {
-      renderPanel({ message });
-      expect(screen.getByText("req-abc-123")).toBeInTheDocument();
-    });
-
-    it("does not render the raw percentage at all", () => {
+    it("does not render the raw percentage at all (#1166)", () => {
       renderPanel({ message });
       expect(screen.queryByText("92%")).toBeNull();
     });
@@ -138,11 +148,6 @@ describe("RationalePanel", () => {
       const badge = container.querySelector('[class*="badge-color-green"]');
       expect(badge).not.toBeNull();
       expect(badge?.textContent).toBe("High");
-    });
-
-    it("renders confidence rationale", () => {
-      renderPanel({ message });
-      expect(screen.getByText("High confidence match")).toBeInTheDocument();
     });
 
     it("renders boundary control badges", () => {
@@ -178,16 +183,17 @@ describe("RationalePanel", () => {
       },
     );
 
-    it("renders data source badges", () => {
+    it.each([
+      ["renders data source badges", "Athena", "Neptune"],
+      [
+        "renders supporting content section",
+        "Supporting content (1)",
+        "underwriting-guide.pdf",
+      ],
+    ] as const)("%s", (_title, actual, caseActual) => {
       renderPanel({ message });
-      expect(screen.getByText("Athena")).toBeInTheDocument();
-      expect(screen.getByText("Neptune")).toBeInTheDocument();
-    });
-
-    it("renders supporting content section", () => {
-      renderPanel({ message });
-      expect(screen.getByText("Supporting content (1)")).toBeInTheDocument();
-      expect(screen.getByText("underwriting-guide.pdf")).toBeInTheDocument();
+      expect(screen.getByText(actual)).toBeInTheDocument();
+      expect(screen.getByText(caseActual)).toBeInTheDocument();
     });
 
     it("renders the legacy sourceDoc fallback for older Tier-3 responses", () => {
@@ -229,11 +235,6 @@ describe("RationalePanel", () => {
       expect(screen.getByText("Generate SPARQL")).toBeInTheDocument();
       expect(screen.getByText("SQL Firewall")).toBeInTheDocument();
       expect(screen.getByText("Execute SQL via VKG")).toBeInTheDocument();
-    });
-
-    it("renders 'Open full trace' link", () => {
-      renderPanel({ message });
-      expect(screen.getByText("Open full trace")).toBeInTheDocument();
     });
 
     it("renders the VKG translate→SQL failure step that triggers the retry", () => {
@@ -522,6 +523,214 @@ describe("RationalePanel", () => {
           "Tier 2 — Structured Query (NL→SQL + NL→SPARQL (graph))",
         ).length,
       ).toBeGreaterThanOrEqual(1);
+    });
+  });
+
+  describe("Why? and Show trace", () => {
+    const traced: ChatMessage = {
+      id: "msg-t",
+      role: "assistant",
+      content: "42",
+      timestamp: new Date("2026-01-01T12:00:00Z"),
+      response: {
+        requestId: "req-t",
+        result: {
+          tier: 2,
+          confidence: { score: 0.9, rationale: "matched by name" },
+          synthesizedAnswer: "42",
+          trace: [
+            { step: "t2.vkg.execute", status: "success", durationMs: 12 },
+          ],
+          partial: false,
+        },
+      },
+    };
+    const untraced: ChatMessage = {
+      ...traced,
+      response: {
+        ...traced.response!,
+        result: { ...traced.response!.result, trace: [] },
+      },
+    };
+
+    let scrolled: Element[] = [];
+    const original = Element.prototype.scrollIntoView;
+    beforeEach(() => {
+      scrolled = [];
+      Element.prototype.scrollIntoView = function (this: Element) {
+        scrolled.push(this);
+      };
+    });
+    afterEach(() => {
+      Element.prototype.scrollIntoView = original;
+    });
+
+    const panel = (
+      message: ChatMessage,
+      focus: React.ComponentProps<typeof RationalePanel>["focus"],
+    ) => (
+      <MemoryRouter>
+        <RationalePanel message={message} focus={focus} />
+      </MemoryRouter>
+    );
+
+    it("Show trace brings the execution plan into view on each request, also with the panel open", () => {
+      const { rerender } = render(
+        panel(traced, { section: "trace", request: 1 }),
+      );
+      expect(scrolled).toHaveLength(1);
+      expect(scrolled[0]).toHaveTextContent("Execution plan");
+      rerender(panel(traced, { section: "trace", request: 2 }));
+      expect(scrolled).toHaveLength(2);
+      rerender(panel(traced, { section: "trace", request: 2 }));
+      expect(scrolled).toHaveLength(2);
+    });
+
+    it("Why? brings the confidence into view, not the execution plan", () => {
+      render(panel(traced, { section: "confidence", request: 1 }));
+      expect(scrolled).toHaveLength(1);
+      expect(scrolled[0]).toHaveTextContent("matched by name");
+      expect(scrolled[0]).not.toHaveTextContent("Execution plan");
+    });
+
+    it("scrolls to a trace that arrives after Show trace was clicked", () => {
+      const { rerender } = render(
+        panel(untraced, { section: "trace", request: 1 }),
+      );
+      expect(scrolled).toHaveLength(0);
+      rerender(panel(traced, { section: "trace", request: 1 }));
+      expect(scrolled).toHaveLength(1);
+      expect(scrolled[0]).toHaveTextContent("Execution plan");
+    });
+  });
+
+  it("shows the routing decision in its own section, not under a tier", () => {
+    const message: ChatMessage = {
+      id: "msg-routing",
+      role: "assistant",
+      content: "No source in this namespace can answer this question.",
+      timestamp: new Date("2026-01-01T12:00:00Z"),
+      response: {
+        requestId: "req-routing",
+        result: {
+          tier: 0,
+          confidence: { score: 0, rationale: "No source" },
+          trace: [{ step: "routing.select", status: "success", durationMs: 0 }],
+          partial: false,
+        },
+      },
+    };
+    renderPanel({ message });
+    expect(screen.getByText("Routing")).toBeInTheDocument();
+    expect(
+      screen.queryByText("Tier 3 — Knowledge Retrieval"),
+    ).not.toBeInTheDocument();
+  });
+
+  describe("tier-0 Resolution label (not 'Tier 0')", () => {
+    // serve returns tier 0 for every answer that did not resolve at a single
+    // tier. The Resolution field must name what the answer actually is, derived
+    // from the routing plan type / clarification / guardrail flag, never "Tier 0".
+    function tier0Message(
+      result: Partial<QueryResult>,
+      extra?: Partial<ChatMessage>,
+    ): ChatMessage {
+      return {
+        id: "msg-tier0",
+        role: "assistant",
+        content: "answer",
+        timestamp: new Date("2026-01-01T12:00:00Z"),
+        ...extra,
+        response: {
+          requestId: "req-tier0",
+          result: {
+            tier: 0,
+            confidence: { score: 0, rationale: "" },
+            trace: [],
+            partial: false,
+            ...result,
+          },
+        },
+      };
+    }
+
+    it("labels a task plan 'Task plan'", () => {
+      renderPanel({
+        message: tier0Message({
+          trace: [
+            {
+              step: "routing.select",
+              status: "success",
+              durationMs: 0,
+              detail: { planType: "task" },
+            },
+          ],
+        }),
+      });
+      expect(screen.getByText("Task plan")).toBeInTheDocument();
+      expect(screen.queryByText("Tier 0")).not.toBeInTheDocument();
+    });
+
+    it("labels a compound answer 'Compound answer' even when its mode is deep-reasoning", () => {
+      // A compound answer can carry executionMode deep-reasoning (one part ran the
+      // loop). The plan type wins so it does not read "Deep Reasoning".
+      renderPanel({
+        message: tier0Message({
+          executionMode: "deep-reasoning",
+          trace: [
+            {
+              step: "routing.select",
+              status: "success",
+              durationMs: 0,
+              detail: { planType: "compound" },
+            },
+          ],
+        }),
+      });
+      expect(screen.getByText("Compound answer")).toBeInTheDocument();
+      expect(screen.queryByText("Deep Reasoning")).not.toBeInTheDocument();
+    });
+
+    it("labels a clarification 'Follow-up question'", () => {
+      renderPanel({
+        message: tier0Message({
+          trace: [
+            {
+              step: "routing.select",
+              status: "success",
+              durationMs: 0,
+              detail: { planType: "clarify" },
+            },
+          ],
+        }),
+      });
+      expect(screen.getByText("Follow-up question")).toBeInTheDocument();
+    });
+
+    it("labels a guardrail-blocked answer 'Blocked by guardrail'", () => {
+      renderPanel({
+        message: tier0Message({
+          guardrailBlocked: true,
+          trace: [
+            {
+              step: "routing.select",
+              status: "success",
+              durationMs: 0,
+              detail: { planType: "task" },
+            },
+          ],
+        }),
+      });
+      expect(screen.getByText("Blocked by guardrail")).toBeInTheDocument();
+    });
+
+    it("shows a neutral dash, not 'Tier 0', for a restored chat with no routing information", () => {
+      renderPanel({
+        message: tier0Message({ trace: [] }, { isRestored: true }),
+      });
+      expect(screen.queryByText("Tier 0")).not.toBeInTheDocument();
+      // Resolution falls back to the same em dash the other empty metadata use.
+      expect(screen.getAllByText("—").length).toBeGreaterThanOrEqual(1);
     });
   });
 });

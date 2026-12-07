@@ -53,6 +53,10 @@ class TestTheTimeoutIsSent:
             "SELECT ?s WHERE { { SELECT ?s WHERE { ?s ?p ?o } LIMIT 999999 } }",
             "SELECT ?s WHERE { OPTIONAL { ?s ?p ?o } }",
             "SELECT (EXISTS { ?a ?b ?c } AS ?e) WHERE { ?s ?p ?o }",
+            "SELECT (COUNT(*) AS ?n) WHERE { SELECT ?s WHERE { ?s ?p ?o } GROUP BY ?s HAVING (COUNT(?o) > 1) }",
+            "ASK {select ?s {?s ?p ?o}}",
+            "SELECT ?s WHERE {\n SELECT ?s WHERE { ?s ?p ?o }\n} ORDER BY ?s",
+            "CONSTRUCT { ?s <https://example.test/p> ?o } WHERE { SELECT ?s ?o WHERE { ?s ?p ?o } }",
         ],
     )
     def test_every_query_form_carries_the_timeout_in_its_where_group(self, sparql):
@@ -98,3 +102,61 @@ class TestOnlyOurTimeout:
     def test_a_hint_is_refused_even_when_no_timeout_is_asked_for(self):
         with pytest.raises(UnsafeSPARQLError):
             _check(f"SELECT ?s WHERE {{ <{_HINTS}Query> <{_HINTS}queryTimeout> 1 . ?s ?p ?o }}")
+
+
+@pytest.mark.parametrize("path", ["<urn:example:parent>*", "(<urn:example:parent>/<urn:example:owner>)+"])
+def test_repeated_paths_require_a_server_deadline(path):
+    query = f"ASK {{ FILTER EXISTS {{ ?s {path} ?o }} }}"
+    with pytest.raises(UnsafeSPARQLError) as exc:
+        _check(query)
+    assert exc.value.rule is FirewallRule.WORK_BOUND
+    assert _TIMEOUT in _outer_triples(_check(query, query_timeout_ms=7000).sparql)
+
+
+def test_optional_path_remains_available_without_a_server_deadline():
+    assert _check("ASK { ?s <urn:example:parent>? ?o }").form.value == "AskQuery"
+
+
+@pytest.mark.parametrize("deadline", [0, -1, 0.5, True, "1000"])
+def test_deadline_must_be_a_positive_integer_in_milliseconds(deadline):
+    with pytest.raises(UnsafeSPARQLError) as exc:
+        _check("ASK { ?s ?p ?o }", query_timeout_ms=deadline)
+    assert exc.value.rule is FirewallRule.WORK_BOUND
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        'REGEX(STR(?s), "^Maple Lane$", "i")',
+        'REGEX(STR(?s), "東京")',
+        'REGEX(STR(?s), "Map"^^<http://www.w3.org/2001/XMLSchema#string>)',
+        'REPLACE(STR(?s), "Street$", "St", "im") = "St"',
+        'REPLACE(STR(?s), "Street", "") = ""',
+    ],
+)
+def test_literal_matches_work_without_a_deadline(expression):
+    assert _check(f"ASK {{ ?s ?p ?o FILTER({expression}) }}").form.value == "AskQuery"
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        'REGEX(STR(?s), "Map.*")',
+        'REGEX(STR(?s), "^$")',
+        'REGEX(STR(?s), "Map Lane", "x")',
+        'REGEX(STR(?s), CONCAT("Map", "le"))',
+        'REGEX(STR(?s), "Map", ?flags)',
+        'REGEX(STR(?s), "Map", "z")',
+        "REGEX(STR(?s), ?p)",
+        'REGEX(STR(?s), "' + "a" * 129 + '")',
+        'REPLACE(STR(?s), "[ab]", "b") = "b"',
+        'REPLACE(STR(?s), "Map", ?replacement) = "b"',
+        'REPLACE(STR(?s), "Map", "$0") = "Map"',
+    ],
+)
+def test_nonliteral_regex_work_in_exists_requires_a_deadline(expression):
+    query = f"ASK {{ FILTER EXISTS {{ ?s ?p ?o FILTER({expression}) }} }}"
+    with pytest.raises(UnsafeSPARQLError) as exc:
+        _check(query)
+    assert exc.value.rule is FirewallRule.WORK_BOUND
+    assert _TIMEOUT in _outer_triples(_check(query, query_timeout_ms=7000).sparql)

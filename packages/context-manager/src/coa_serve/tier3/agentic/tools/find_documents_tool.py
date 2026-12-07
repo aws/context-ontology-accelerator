@@ -45,11 +45,13 @@ import asyncio
 from typing import TYPE_CHECKING, Any
 
 import structlog
+from coa_common.run_visibility import opensearch_filter
 
 from ...vector_retriever import ChunkResult
 from ..models import NAMED_TERM_KINDS
 from .base import ToolResult
 from .document_tool import ReadDocumentTool
+from .run_view import committed_run_view
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .registry import ToolRegistry
@@ -159,7 +161,13 @@ class FindDocumentsTool:
         top = max(1, min(_MAX_TOP_DOCUMENTS, requested))
         cls = entity_class.strip() if isinstance(entity_class, str) else ""
 
-        graph_rows, keyword_hits, notes = await self._search(namespace, clean, cls)
+        # Both channels return committed runs only; the graph channel reads the same view.
+        view = await committed_run_view(self.name, namespace)
+        if isinstance(view, ToolResult):
+            return view
+        source_filter = opensearch_filter(view) if view is not None else None
+
+        graph_rows, keyword_hits, notes = await self._search(namespace, clean, cls, source_filter)
         try:
             sources = await self._registry.document_sources(namespace)
         except Exception as exc:  # noqa: BLE001 - a Tool must never raise
@@ -174,9 +182,13 @@ class FindDocumentsTool:
         matches: list[dict] = []
         chunks: list[ChunkResult] = []
         for doc in docs:
-            bucket = ReadDocumentTool.authorize(sources, "", doc["source_key"])
-            if not bucket:
-                continue
+            owning = ReadDocumentTool.owning_buckets(sources, "", doc["source_key"])
+            if not owning:
+                continue  # key under no registered source: not a document of this namespace
+            # A key held by several sources is bucket-ambiguous: keep the document
+            # (its source id tells read_document which one), but do not stamp a
+            # single bucket onto its mention URIs.
+            bucket = owning[0] if len(owning) == 1 else ""
             match, evidence = self._render(doc, bucket)
             matches.append(match)
             chunks.extend(evidence)
@@ -205,7 +217,9 @@ class FindDocumentsTool:
 
     # ── channels ───────────────────────────────────────────────────────
 
-    async def _search(self, namespace: str, terms: list[str], cls: str) -> tuple[list[dict], list[dict], str]:
+    async def _search(
+        self, namespace: str, terms: list[str], cls: str, source_filter: dict | None
+    ) -> tuple[list[dict], list[dict], str]:
         """Run both channels concurrently, each under its own timeout; degrade per channel."""
 
         async def graph() -> list[dict]:
@@ -219,7 +233,9 @@ class FindDocumentsTool:
             if self._vector is None or self._chunk_index_for is None:
                 return []
             return await asyncio.wait_for(
-                self._vector.phrase_search(terms, index=self._chunk_index_for(namespace), size=_KEYWORD_SIZE),
+                self._vector.phrase_search(
+                    terms, index=self._chunk_index_for(namespace), size=_KEYWORD_SIZE, source_filter=source_filter
+                ),
                 timeout=_CHANNEL_TIMEOUT_S,
             )
 
@@ -249,13 +265,35 @@ class FindDocumentsTool:
 
     @staticmethod
     def _merge(terms: list[str], graph_rows: list[dict], keyword_hits: list[dict]) -> list[dict]:
-        """Pool both channels' mentions per source document and rank them (see module doc)."""
-        docs: dict[str, dict] = {}
+        """Pool both channels' mentions per source document and rank them (see module doc).
 
-        def entry(key: str) -> dict:
+        Documents are pooled by (source, key), NOT by key alone: two DOCUMENTS
+        sources on different buckets can hold the same key, and they are distinct
+        documents that must stay apart so each is labelled and read from its own
+        source. The source is the mention's lexical-graph source id (graph
+        ``source`` / keyword ``source_id``); a mention without one pools under
+        ``("", key)``. An unsourced mention is kept apart from a sourced one for
+        the same key rather than folded into it: the empty id attributes to no
+        source, so merging could silently claim a mention for the wrong document
+        when a key is genuinely shared. The cost is that an unsourced keyword hit
+        for a key a sourced channel also matched appears as its own, explicitly
+        unsourced entry (one no doc_id can be read by), which is the honest result
+        when the hit's source is unknown.
+        """
+        docs: dict[tuple[str, str], dict] = {}
+
+        def entry(source_id: str, key: str) -> dict:
             return docs.setdefault(
-                key,
-                {"source_key": key, "terms": set(), "chunks": {}, "quality": 0, "score": 0.0, "first": len(docs)},
+                (source_id, key),
+                {
+                    "source_key": key,
+                    "source_id": source_id,
+                    "terms": set(),
+                    "chunks": {},
+                    "quality": 0,
+                    "score": 0.0,
+                    "first": len(docs),
+                },
             )
 
         for row in graph_rows:
@@ -263,7 +301,7 @@ class FindDocumentsTool:
             chunk_id = row.get("chunk") or ""
             if not key or not chunk_id:
                 continue
-            doc = entry(key)
+            doc = entry(row.get("source") or "", key)
             term = row.get("term") or ""
             if term:
                 doc["terms"].add(term)
@@ -280,7 +318,7 @@ class FindDocumentsTool:
             chunk_id = hit.get("chunk_id") or ""
             if not key or not chunk_id:
                 continue
-            doc = entry(key)
+            doc = entry(hit.get("source_id") or "", key)
             matched = {terms[i] for i in hit.get("matched", []) if isinstance(i, int) and 0 <= i < len(terms)}
             doc["terms"] |= matched
             score = float(hit.get("score") or 0.0)
@@ -298,8 +336,18 @@ class FindDocumentsTool:
         return sorted(docs.values(), key=lambda d: (d["rank_key"], -d["first"]), reverse=True)
 
     def _render(self, doc: dict, bucket: str) -> tuple[dict, list[ChunkResult]]:
-        """The ``document_match`` item and the mention evidence chunks for one document."""
+        """The ``document_match`` item and the mention evidence chunks for one document.
+
+        ``bucket`` is ``""`` when the key is held by more than one source; the
+        mention URIs are then left unqualified and the match carries ``source_id``
+        so read_document can be pointed at the right source by its doc_id. The
+        single owning bucket (when there is one) is also carried on the match, so a
+        read by ``source_key`` — which records its window under the bucket — is
+        recognised as the match's already-read window.
+        """
         key = doc["source_key"]
+        source_id = doc["source_id"]
+        uri = f"s3://{bucket}/{key}" if bucket else ""
         mentions = sorted(
             doc["chunks"].items(),
             key=lambda kv: (len(kv[1]["terms"]), kv[1]["quality"], kv[1]["score"]),
@@ -321,7 +369,7 @@ class FindDocumentsTool:
                 source_doc=key,
                 relevance_score=float(len(mention["terms"])),
                 label=key,
-                uri=f"s3://{bucket}/{key}",
+                uri=uri,
             )
             for chunk_id, mention in mentions[:_SNIPPETS_PER_DOCUMENT]
             if mention["text"]
@@ -329,6 +377,8 @@ class FindDocumentsTool:
         match = {
             "type": "document_match",
             "source_key": key,
+            "source_id": source_id,
+            "bucket": bucket,
             "matched_terms": sorted(t for t in doc["terms"] if t),
             "mentions": len(doc["chunks"]),
             "entity_match": {2: "exact", 1: "contains"}.get(doc["quality"], "keyword"),

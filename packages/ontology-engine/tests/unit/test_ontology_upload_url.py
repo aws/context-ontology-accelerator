@@ -131,9 +131,12 @@ class TestGetUploadUrl:
 
 
 class TestIngestFromS3:
-    def test_returns_202(self, client):
+    def test_returns_202(self, client, monkeypatch):
         """The ingest-from-s3 endpoint returns 202 (async job)."""
         http, mock_table, _ = client
+        # Only the response is checked. The background ingest would outlive this test and reach AWS
+        # once the fixture's fakes are gone, failing a later test under the conftest's real-AWS guard.
+        monkeypatch.setattr("coa_ontology.catalog.routers.ontologies._run_ingest_from_s3", lambda *args: None)
         mock_table.get_item.return_value = {}
 
         resp = http.post(

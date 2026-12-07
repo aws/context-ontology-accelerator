@@ -1,0 +1,7 @@
+{
+ "body": {
+  "code": "duplicate_name",
+  "message": "metric 'household_total' already exists"
+ },
+ "status": 400
+}

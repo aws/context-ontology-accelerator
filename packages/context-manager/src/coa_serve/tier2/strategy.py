@@ -21,7 +21,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 import structlog
 from coa_common.constants import StructuredBackend
@@ -29,6 +29,7 @@ from coa_common.constants import StructuredBackend
 from ..exceptions import AccessDeniedError, AmbiguousReferenceError
 from ..step_ids import StepId
 from ..trace import TraceCollector
+from .unmapped_terms import DECLINED
 
 if TYPE_CHECKING:
     from ..deadline import Deadline
@@ -68,6 +69,29 @@ versus ``strategy`` is what distinguishes them.
 """
 
 
+# The one engine rejection the trace names, as a fixed client-safe code. The raw
+# engine message never leaves the server: it can echo an ARN or other internal
+# resource name (CWE-209).
+FEDERATION_INVALID_IDENTIFIER = "FEDERATION_INVALID_IDENTIFIER"
+FailureCategory = Literal["FEDERATION_INVALID_IDENTIFIER"]
+
+# Athena federation's rejection of a table or column name it cannot address
+# (non-ASCII, punctuation, a space), raised even for double-quoted names. The
+# full phrase is matched so another "Unsupported Federation Resource" reason is
+# not mislabelled as an identifier problem.
+_FEDERATION_IDENTIFIER_MARKER = "unsupported federation resource - invalid table or column names"
+
+
+def classify_engine_error(exc: BaseException) -> FailureCategory | None:
+    """Map a query-execution failure onto a client-safe category, or ``None``.
+
+    The message is read only to choose the fixed label; it is never returned.
+    """
+    if _FEDERATION_IDENTIFIER_MARKER in str(exc).lower():
+        return FEDERATION_INVALID_IDENTIFIER
+    return None
+
+
 def normalize_strategy_option(value: object) -> object:
     """Map a pre-rename ``options.strategy`` spelling onto its current member.
 
@@ -101,6 +125,25 @@ class StrategyResult:
     ontology_version: str = ""
     retrieved_tables: list[str] = field(default_factory=list)
     expanded_tables: list[str] = field(default_factory=list)
+    name_findings: list[dict[str, Any]] = field(default_factory=list)
+    empty_answer: bool = False
+    # True when the VKG's translation reads no table (``reads_no_table`` in
+    # tier2/ontop/vkg_translator.py): Ontop's no-mapping placeholder, which answers
+    # nothing. Set by the Ontop strategy only (see ``is_degenerate_result``).
+    no_table: bool = False
+
+
+@dataclass(frozen=True)
+class StrategyDeclined:
+    """A strategy's writer replied that the schema cannot answer the question.
+
+    Its prompt listed the namespace's terms that no table maps (``tier2/unmapped_terms.py``),
+    and the question asks about one of them or about something else the schema does not
+    hold. Not an answer: the chain records a failed step with the reason
+    ``cannot_answer`` and goes on to the next strategy, then Tier 3.
+    """
+
+    strategy_name: str
 
 
 @dataclass
@@ -121,6 +164,18 @@ class StrategyContext:
     # Tier-1 hit, or a caller that starts at Tier 2). Carries the authored formula
     # forward so Tier 2 extends the business's definition instead of reinventing it.
     declined_metric: DeclinedMetricContext | None = None
+    # Set by a strategy when the engine rejected its statement for a reason the
+    # user can act on (see classify_engine_error). The tier records it on the
+    # all-failed path so the UI can say why no structured answer came back.
+    last_failure_category: FailureCategory | None = None
+
+
+def name_catalog(options: dict[str, Any]) -> bool:
+    """Use optional class catalogs only when this request or deployment explicitly enables them."""
+    value = options.get("nameCatalog")
+    if isinstance(value, bool):
+        return value
+    return os.environ.get("SERVE_NAME_CATALOG_DEFAULT", "").strip().lower() in ("true", "1", "yes")
 
 
 @runtime_checkable
@@ -132,8 +187,10 @@ class StructuredQueryStrategy(Protocol):
     # fallback chains keep a strategy only when these meet the namespace's backends.
     supported_backends: frozenset[StructuredBackend]
 
-    async def resolve(self, query: str, namespace: str, context: StrategyContext) -> StrategyResult | None:
-        """Resolve a query with this strategy, returning a result or None on miss."""
+    async def resolve(
+        self, query: str, namespace: str, context: StrategyContext
+    ) -> StrategyResult | StrategyDeclined | None:
+        """Resolve a query with this strategy: a result, a decline, or None on a miss."""
         ...
 
 
@@ -205,20 +262,20 @@ def _strategy_precedence(strategy_name: str) -> int:
     return _STRATEGY_PRECEDENCE.get(strategy_name, len(_STRATEGY_PRECEDENCE))
 
 
-# Ontop emits this when the SPARQL matches no R2RML mapping: a syntactically
-# valid query carrying no data. It was returned with confidence 0.73 in
-# benchmarking, so neither the row count nor the confidence flags it.
-_DEGENERATE_SQL_MARKERS = ("uselessVariable",)
-
-
 def is_degenerate_result(result: StrategyResult) -> bool:
-    """True when a strategy returned a structurally empty no-mapping query.
+    """True when a strategy returned Ontop's no-mapping placeholder (``StrategyResult.no_table``).
 
-    Distinct from `is_low_confidence_empty`: this fires regardless of confidence,
-    because the SQL itself proves nothing was resolved.
+    Ontop answers SPARQL that matches no R2RML mapping with ``SELECT 1 AS uselessVariable
+    FROM (SELECT 1) AS tdummy``: a syntactically valid query carrying no data. It was
+    returned with confidence 0.73 in benchmarking, so neither the row count nor the
+    confidence flags it. Distinct from `is_low_confidence_empty`: this fires regardless
+    of confidence, because the translation read no table. Decided from the VKG's
+    translation, not the SQL text or the result's columns: an ``ASK`` over a mapped class
+    also selects only ``uselessVariable``, from that class's table, and is a real yes or
+    no answer; a real query that merely holds a filler ``(SELECT 1 AS uselessVariable)
+    tdummy`` table reads its own tables too, and is kept.
     """
-    sql = result.sql or ""
-    return any(marker in sql for marker in _DEGENERATE_SQL_MARKERS)
+    return result.no_table
 
 
 # A refusal says which kind it is. RANGE: the question names a period the tables do not cover,
@@ -250,18 +307,13 @@ def is_bare_not_answerable_sql(sql: str | None) -> bool:
     return bool(_NOT_ANSWERABLE_SQL_RE.match(flat))
 
 
-def not_answerable_kind(result: StrategyResult) -> str | None:
-    """The refusal kind (``range`` or ``field``) when a strategy answered that the data cannot answer.
+def _not_answerable_cell(result: StrategyResult) -> str | None:
+    """The single ``answer`` cell of a bare-refusal result, or ``None`` when it is not one.
 
-    The refusal is exactly one row with one ``answer`` cell that starts with
-    ``NOT_ANSWERABLE_RANGE:`` or ``NOT_ANSWERABLE_FIELD:``, produced by a bare literal
-    ``SELECT '...' AS answer`` statement. All three must hold, so a real data row whose value
-    happens to start with the prefix is not taken for a refusal.
-
-    The SQL writer is told to return this row for a period the tables do not cover or a measure
-    no column holds, and the SPARQL path builds the same row. It wins only when no other strategy
-    produced a real answer (see ``_resolve_parallel``). Whether the confidence floor keeps it
-    depends on the kind (see the orchestrator's Tier-2 gate). Returns None for anything else.
+    A refusal is exactly one row with one ``answer`` cell, produced by a bare literal
+    ``SELECT '...' AS answer`` statement. All of that must hold, so a real data row whose
+    value happens to start with the prefix is not taken for a refusal. The kind and the
+    reason are both read from this cell.
     """
     if len(result.rows) != 1 or not is_bare_not_answerable_sql(result.sql):
         return None
@@ -278,13 +330,48 @@ def not_answerable_kind(result: StrategyResult) -> str | None:
         value = first[0]
     else:
         return None
-    if not isinstance(value, str):
+    return value if isinstance(value, str) else None
+
+
+def not_answerable_kind(result: StrategyResult) -> str | None:
+    """The refusal kind (``range`` or ``field``) when a strategy answered that the data cannot answer.
+
+    The refusal is exactly one row with one ``answer`` cell that starts with
+    ``NOT_ANSWERABLE_RANGE:`` or ``NOT_ANSWERABLE_FIELD:``, produced by a bare literal
+    ``SELECT '...' AS answer`` statement. All three must hold, so a real data row whose value
+    happens to start with the prefix is not taken for a refusal.
+
+    The SQL writer is told to return this row for a period the tables do not cover or a measure
+    no column holds, and the SPARQL path builds the same row. It wins only when no other strategy
+    produced a real answer (see ``_resolve_parallel``). Whether the confidence floor keeps it
+    depends on the kind (see the orchestrator's Tier-2 gate). Returns None for anything else.
+    """
+    cell = _not_answerable_cell(result)
+    if cell is None:
         return None
-    text = value.lstrip()
+    text = cell.lstrip()
     for prefix, kind in _NOT_ANSWERABLE_PREFIXES.items():
         if text.startswith(prefix):
             return kind
     return None
+
+
+def not_answerable_reason(result: StrategyResult) -> str:
+    """The refusal's plain-text reason, with the ``NOT_ANSWERABLE_<KIND>:`` prefix removed.
+
+    This is what a refusal shows the user instead of the raw sentinel row: the writer's
+    own explanation of why the tables cannot answer. Returns the cell unchanged if it
+    carries no known prefix, and ``''`` when the result is not a refusal — callers gate
+    on :func:`not_answerable_kind` first, so the empty string is only a defensive fallback.
+    """
+    cell = _not_answerable_cell(result)
+    if cell is None:
+        return ""
+    text = cell.lstrip()
+    for prefix in _NOT_ANSWERABLE_PREFIXES:
+        if text.startswith(prefix):
+            return text[len(prefix) :].strip()
+    return text.strip()
 
 
 def is_not_answerable_result(result: StrategyResult) -> bool:
@@ -303,10 +390,31 @@ def is_low_confidence_empty(result: StrategyResult) -> bool:
     return result.row_count == 0 and result.confidence < EMPTY_RESULT_CONFIDENCE_FLOOR
 
 
+def _rejection_reason(result: StrategyResult) -> str | None:
+    """Why a strategy result cannot be the Tier 2 answer, or ``None`` when it can.
+
+    The single admission rule for both the sequential and the parallel path, so
+    the two cannot drift: a no-mapping placeholder query (``is_degenerate_result``)
+    and a low-confidence empty result (``is_low_confidence_empty``) are misses that
+    fall through to the next strategy, or to Tier 3 when none is left.
+    """
+    if is_degenerate_result(result):
+        return "degenerate_no_mapping"
+    if is_low_confidence_empty(result):
+        return "empty_low_confidence"
+    return None
+
+
 def _failed_step_id(strategy_name: str) -> str:
     """Trace step ID for an abandoned strategy, namespaced by its family."""
     families = {StrategyOption.NL_TO_SQL: "sql", StrategyOption.NL_TO_SPARQL: "sparql"}
     return f"t2.{families.get(strategy_name, 'vkg')}.failed"
+
+
+def _record_failure_category(trace: TraceCollector, category: FailureCategory | None) -> None:
+    """Record why Tier 2 produced no answer on one findable step, when known."""
+    if category is not None:
+        trace.record(StepId.T2_SQL_FAILED, "failed", 0, detail={"failureCategory": category})
 
 
 class StructuredQueryTier:
@@ -331,9 +439,16 @@ class StructuredQueryTier:
         context: StrategyContext,
         *,
         option: str | StrategyOption = DEFAULT_STRATEGY,
+        tier3_follows: bool = True,
         structured_backends: frozenset[StructuredBackend] | None = None,
     ) -> StrategyResult | None:
         """Execute strategies for the given option. Returns first successful result, or None.
+
+        ``tier3_follows``: whether the caller tries something else when this returns None
+        (the orchestrator asks Tier 3; the deep-reasoning planner picks another tool). The
+        orchestrator passes False when no tier runs after Tier 2 (``tierOverride`` 1 or 2).
+        The sequential chain then returns Ontop's no-mapping placeholder rather than None
+        when nothing after it answered, as it did before the chain learned to skip it.
 
         ``structured_backends`` are the namespace's backends (``SourceComposition``);
         the fallback chains keep only strategies serving one of them. ``None`` means
@@ -342,7 +457,7 @@ class StructuredQueryTier:
         strategies = self._strategies_for(option, structured_backends)
         if option == StrategyOption.BEST:
             return await self._resolve_parallel(query, namespace, context, strategies)
-        return await self._resolve_sequential(query, namespace, context, strategies)
+        return await self._resolve_sequential(query, namespace, context, strategies, tier3_follows=tier3_follows)
 
     def _strategies_for(
         self, option: str, structured_backends: frozenset[StructuredBackend] | None = None
@@ -378,9 +493,16 @@ class StructuredQueryTier:
         return fallback
 
     async def _resolve_sequential(
-        self, query: str, namespace: str, context: StrategyContext, strategies: list[StructuredQueryStrategy]
+        self,
+        query: str,
+        namespace: str,
+        context: StrategyContext,
+        strategies: list[StructuredQueryStrategy],
+        *,
+        tier3_follows: bool,
     ) -> StrategyResult | None:
         attempted: list[str] = []
+        placeholder: StrategyResult | None = None
         # When the chain includes NL→SPARQL, a non-empty result below the floor does not
         # end it: the orchestrator discards it unless Tier 2 is pinned, so stopping on it
         # would starve NL→SPARQL. The best such result is kept and returned only when no
@@ -388,15 +510,44 @@ class StructuredQueryTier:
         # NL→SPARQL in the chain, that result ends it.
         defers = any(s.name == StrategyOption.NL_TO_SPARQL for s in strategies)
         deferred: StrategyResult | None = None
-        for strategy in strategies:
+        for position, strategy in enumerate(strategies, start=1):
             attempted.append(strategy.name)
             try:
                 result = await strategy.resolve(query, namespace, context)
+                if isinstance(result, StrategyDeclined):
+                    # The writer said the schema cannot answer it: no answer from this
+                    # strategy, so the next one (then Tier 3) is asked, as for a miss.
+                    logger.info("strategy_declined", strategy=strategy.name, attempted=attempted)
+                    context.trace.record(
+                        _failed_step_id(strategy.name),
+                        "failed",
+                        0,
+                        detail={"strategy": strategy.name, "reason": DECLINED},
+                    )
+                    continue
                 if result is not None:
-                    if is_low_confidence_empty(result):
+                    # A no-mapping placeholder (Ontop's "SELECT 1 AS uselessVariable")
+                    # carries no data even at high confidence, and a zero-row result
+                    # from a low-confidence query is more likely a bad query than a
+                    # true empty answer. Either falls through to the next strategy /
+                    # Tier 3 rather than being returned as the final answer.
+                    reason = _rejection_reason(result)
+                    if reason is not None:
+                        if is_degenerate_result(result):
+                            # The placeholder is kept in case neither the next strategy
+                            # nor Tier 3 can run (see the end of the chain).
+                            placeholder = placeholder or result
+                            # A low-confidence answer kept earlier in the chain (``deferred``)
+                            # is returned instead of the placeholder, so the placeholder then
+                            # gets its failed step like any other it moved past.
+                            if position == len(strategies) and not tier3_follows and deferred is None:
+                                # Nothing runs after it: it is returned below with no
+                                # failed step, as before.
+                                continue
                         logger.info(
-                            "strategy_low_confidence_empty",
+                            "strategy_result_rejected",
                             strategy=strategy.name,
+                            reason=reason,
                             confidence=result.confidence,
                             attempted=attempted,
                         )
@@ -406,7 +557,7 @@ class StructuredQueryTier:
                             0,
                             detail={
                                 "strategy": strategy.name,
-                                "reason": "empty_low_confidence",
+                                "reason": reason,
                                 "confidence": result.confidence,
                             },
                         )
@@ -461,6 +612,8 @@ class StructuredQueryTier:
                     detail={"strategy": strategy.name, "error": type(e).__name__},
                 )
                 continue
+        # A kept low-confidence answer still has rows; the placeholder answers nothing, so
+        # the kept answer comes first.
         if deferred is not None:
             logger.info(
                 "strategy_resolved_low_confidence",
@@ -469,7 +622,14 @@ class StructuredQueryTier:
                 attempted=attempted,
             )
             return deferred
+        if placeholder is not None and not tier3_follows:
+            # Nothing else answered and nothing runs after Tier 2, so the placeholder is
+            # the answer, as before the chain learned to skip it. A caller pinned to Ontop
+            # (the workshop's REST API notebook) reads uselessVariable as a degraded answer.
+            logger.info("strategy_degenerate_returned", strategy=placeholder.strategy_name, attempted=attempted)
+            return placeholder
         logger.info("strategy_all_failed", attempted=attempted)
+        _record_failure_category(context.trace, context.last_failure_category)
         return None
 
     async def _resolve_parallel(
@@ -492,7 +652,9 @@ class StructuredQueryTier:
             for _ in strategies
         ]
 
-        async def _run_with_timeout(strategy: StructuredQueryStrategy, ctx: StrategyContext) -> StrategyResult | None:
+        async def _run_with_timeout(
+            strategy: StructuredQueryStrategy, ctx: StrategyContext
+        ) -> StrategyResult | StrategyDeclined | None:
             return await asyncio.wait_for(strategy.resolve(query, namespace, ctx), timeout=_PARALLEL_STRATEGY_TIMEOUT_S)
 
         results = await asyncio.gather(
@@ -521,29 +683,46 @@ class StructuredQueryTier:
         valid_with_ctx = [
             (r, ctx) for r, ctx in zip(results, per_strategy_contexts, strict=True) if isinstance(r, StrategyResult)
         ]
-        acceptable = [
-            (r, ctx) for r, ctx in valid_with_ctx if not is_low_confidence_empty(r) and not is_degenerate_result(r)
-        ]
+        # Keep only admissible results (see _rejection_reason): a no-mapping
+        # placeholder or a low-confidence empty is a miss. If every candidate is
+        # one, fall through to Tier 3 rather than returning a likely-wrong answer.
+        # Each candidate is judged once; the log and the trace reuse that reason.
+        judged = [(r, ctx, _rejection_reason(r)) for r, ctx in valid_with_ctx]
+        acceptable = [(r, ctx) for r, ctx, reason in judged if reason is None]
         if not acceptable:
-            if valid_with_ctx:
+            # A declined strategy gave no result: say why, as the sequential path does.
+            for r in results:
+                if isinstance(r, StrategyDeclined):
+                    context.trace.record(
+                        _failed_step_id(r.strategy_name),
+                        "failed",
+                        0,
+                        detail={"strategy": r.strategy_name, "reason": DECLINED},
+                    )
+            if judged:
                 logger.info(
-                    "tier2_parallel_all_low_confidence_empty",
-                    candidates=[r.strategy_name for r, _ in valid_with_ctx],
+                    "tier2_parallel_all_rejected",
+                    candidates=[r.strategy_name for r, _, _ in judged],
+                    reasons=[reason for _, _, reason in judged],
                 )
                 # Record a visible failure step per abandoned candidate so the
                 # trace explains why Tier 2 fell through (mirrors the sequential
                 # path); the per-strategy isolated traces are otherwise dropped.
-                for r, _ in valid_with_ctx:
+                for r, _, reason in judged:
                     context.trace.record(
                         _failed_step_id(r.strategy_name),
                         "failed",
                         0,
                         detail={
                             "strategy": r.strategy_name,
-                            "reason": "empty_low_confidence",
+                            "reason": reason,
                             "confidence": r.confidence,
                         },
                     )
+            # The isolated per-strategy traces are dropped when nothing wins, so
+            # lift the category onto the caller's trace.
+            category = next((c.last_failure_category for c in per_strategy_contexts if c.last_failure_category), None)
+            _record_failure_category(context.trace, category)
             return None
         # Pick by deterministic precedence, not LLM self-reported confidence: model
         # self-assessments within noise of each other would swap the winner between

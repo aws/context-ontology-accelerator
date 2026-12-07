@@ -1,0 +1,13 @@
+{
+  "conditions": [
+    {
+      "metric": "soccer_demographic",
+      "preset": "soccer_female"
+    },
+    {
+      "metric": "interest",
+      "preset": "jazz_direct"
+    }
+  ],
+  "read": "count"
+}
