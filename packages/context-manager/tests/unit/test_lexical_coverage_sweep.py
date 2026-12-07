@@ -234,14 +234,14 @@ class TestResolveBoundaryDegradation:
 @pytest.mark.unit
 class TestVersionPinInvariant:
     """``graphrag-lexical-graph`` stays pinned
-    to ``==3.20.0`` (in sync with kg-build's requirements.txt, the root
+    to ``==3.21.0`` (in sync with kg-build's requirements.txt, the root
     ``uv.lock``, and context-manager's own pin). No prior unit test asserted the
     pin; a silent bump would break reader/builder version parity."""
 
     def test_graphrag_lexical_graph_pinned_to_expected_version(self):
         from importlib.metadata import version
 
-        assert version("graphrag-lexical-graph") == "3.20.0"
+        assert version("graphrag-lexical-graph") == "3.21.0"
 
 
 @pytest.mark.unit
@@ -260,12 +260,13 @@ class TestStrategyBuildEngineSeam:
 
         calls: list[dict] = []
 
-        def fake_build_engine(graph_store, vector_store, *, tenant_id):
+        def fake_build_engine(graph_store, vector_store, *, tenant_id, filter_config=None):
             calls.append(
                 {
                     "graph_store": graph_store,
                     "vector_store": vector_store,
                     "tenant_id": tenant_id,
+                    "filter_config": filter_config,
                 }
             )
             return f"engine-for-{tenant_id}"
@@ -286,6 +287,8 @@ class TestStrategyBuildEngineSeam:
         assert engine == f"engine-for-{expected_tenant}"
         assert len(calls) == 1
         assert calls[0]["tenant_id"] == expected_tenant
+        # Without a committed-run view the engine is built unfiltered.
+        assert calls[0]["filter_config"] is None
         # Cached under (tenant_id, strategy.name).
         assert (expected_tenant, spec.name) in retriever._engines
 

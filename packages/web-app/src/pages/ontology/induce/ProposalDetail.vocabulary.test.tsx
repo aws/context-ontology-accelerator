@@ -1,10 +1,17 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   SplitPanelProvider,
@@ -54,10 +61,6 @@ vi.mock("@components/graph/OntologyGraphFlow", () => ({
 
 vi.mock("@components/graph/turtleToGraph", () => ({
   turtleToGraph: () => ({ nodes: [], edges: [] }),
-}));
-
-vi.mock("./ConstraintPanel", () => ({
-  ConstraintPanel: () => null,
 }));
 
 const IND = "https://example.org/ind#";
@@ -134,7 +137,13 @@ describe("ProposalDetailPage vocabulary review", () => {
     );
     expect(classCell).toBeDefined();
     expect(screen.queryByText(/^Business vocabulary/)).toBeNull();
-    expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+    // Nothing to save yet: no notice, and the Actions menu's Save changes is off.
+    expect(screen.queryByRole("button", { name: "Save changes" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Actions" }));
+    expect(
+      await screen.findByRole("menuitem", { name: "Save changes" }),
+    ).toHaveAttribute("aria-disabled", "true");
+    await user.keyboard("{Escape}");
 
     await user.click(classCell!);
     const sidePanel = await screen.findByRole("complementary", {
@@ -179,5 +188,70 @@ describe("ProposalDetailPage vocabulary review", () => {
     expect(
       order?.alternativeLabels.map((l) => `${l.value}@${l.language}`),
     ).toEqual(["オーダー@ja"]);
+  });
+
+  describe("while an accept is in flight", () => {
+    beforeEach(() => {
+      // The accept poll runs every 3 s: fake timers drive it.
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("stops an open vocabulary edit when the poll finds the proposal in the Ontology designer", async () => {
+      serviceMocks.getProposal
+        .mockResolvedValueOnce({ ...PROPOSAL, status: "accepting" })
+        .mockResolvedValue({
+          ...PROPOSAL,
+          status: "accept_failed",
+          studio: {
+            base_version: 1,
+            revision: 0,
+            opened_at: "2026-11-05T00:00:00Z",
+            opened_by: "alice",
+          },
+        });
+      renderPage();
+
+      const classCell = (await screen.findAllByText("注文")).find((element) =>
+        element.closest("tr"),
+      );
+      fireEvent.click(classCell!);
+      const sidePanel = await screen.findByRole("complementary", {
+        name: "Side panel",
+      });
+      fireEvent.click(
+        within(sidePanel).getByRole("button", { name: "Add variant to 注文" }),
+      );
+      fireEvent.change(
+        within(screen.getByRole("dialog")).getByLabelText("Label"),
+        { target: { value: "受注伝票" } },
+      );
+      expect(
+        within(screen.getByRole("dialog")).getByRole("button", {
+          name: "Apply",
+        }),
+      ).toBeEnabled();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+
+      expect(
+        await screen.findByText("Editing in Ontology designer"),
+      ).toBeTruthy();
+      const dialog = screen.getByRole("dialog");
+      expect(
+        within(dialog).getByText(
+          "This proposal can no longer be edited here. Close this dialog.",
+        ),
+      ).toBeTruthy();
+      const apply = within(dialog).getByRole("button", { name: "Apply" });
+      expect(apply).toBeDisabled();
+      fireEvent.click(apply);
+      expect(screen.getByRole("dialog")).toBeTruthy();
+      expect(screen.queryByText(/These edits cannot be saved/)).toBeNull();
+    });
   });
 });

@@ -1,0 +1,13 @@
+# Verbs that state a MEMBER attribute ("live in Germany", "based in Oslo", "signed up in 2022").
+# Any other verb in front of an attribute value is a fact about something else ("billed in
+# Germany" is the invoice, not the customer), so the matcher declines rather than filtering
+# the member's own attribute. List base forms; inflections match through the lemma.
+live
+reside
+base
+locate
+come
+sign
+join
+register
+enroll

@@ -22,6 +22,7 @@ import json
 import os
 import re
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote, urlencode, urlparse
@@ -32,7 +33,9 @@ import botocore.awsrequest
 import httpx
 import structlog
 from coa_common import GOVERNED_METRICS_ONTOLOGY_ID
-from coa_common.constants import URN_PREFIX
+from coa_common.constants import URN_PREFIX, governed_envelope_graph
+from coa_common.fragment_contract import FragmentSpec
+from coa_common.read_deadline import check_read_deadline
 
 logger = structlog.get_logger(__name__)
 
@@ -49,6 +52,10 @@ RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
 RDFS = "http://www.w3.org/2000/01/rdf-schema#"
 XSD = "http://www.w3.org/2001/XMLSchema#"
 COA_VOCAB = f"urn:{URN_PREFIX}:vocab#"
+WRITE_TOKEN = COA_VOCAB + "writeToken"
+"""A metric subject's mark of the write that created it, while that writer may still need to undo it."""
+GOVERNED_NAME = COA_VOCAB + "governedName"
+"""The name a governed metric object holds, beside its envelope, so a metric-store write can refuse it."""
 
 DEFAULT_NAMESPACE = os.getenv("DYNAMODB_DEFAULT_NAMESPACE", "default")
 
@@ -64,6 +71,11 @@ def _resolve_graph_base() -> str:
             legacy = legacy.rsplit("/graph/", 1)[0]
         return legacy.rstrip("/")
     return "https://ontology-workbench.local"
+
+
+def _envelope_graph(namespace: str) -> str:
+    """The namespace's governed envelope graph (coa_common.constants.governed_envelope_graph)."""
+    return governed_envelope_graph(namespace or DEFAULT_NAMESPACE)
 
 
 def _named_graph(namespace: str) -> str:
@@ -82,10 +94,20 @@ def _metric_uri(namespace: str, name: str) -> str:
 
 
 _IRI_FORBIDDEN = re.compile(r'[\s<>"{}|\\^`]')
+_IRI_CONTROL = re.compile(r"[\x00-\x20]")
 
 
 class InvalidMetricDefinitionError(ValueError):
     """A metric cannot be represented safely as deterministic SPARQL."""
+
+
+class MetricNameTakenError(Exception):
+    """A create wrote nothing: another writer took the name since the caller's checks."""
+
+
+def is_storable_metric_name(name: str) -> bool:
+    """Whether ``name`` can name a stored metric: no character a SPARQL IRI reference forbids (incl. #x00-#x20)."""
+    return bool(name) and not _IRI_FORBIDDEN.search(name) and not _IRI_CONTROL.search(name)
 
 
 def _iri(s: str) -> str:
@@ -114,9 +136,34 @@ def _resolved_class_uri(value: object, binding_type: object) -> str:
     return value
 
 
+# SPARQL decodes \uXXXX and \UXXXXXXXX before it parses (§19.2), even right after an escaped backslash: an escaped
+# backslash followed by u or U (``\\u`` in the query text) would decode the text after it.
+_ESCAPED_BACKSLASH_THEN_U = re.compile(r"(\\\\)([uU][0-9A-Fa-f]*)")
+
+
+def _codepoints(text: str) -> str:
+    return "".join("\\u" + format(ord(char), "04X") for char in text)
+
+
 def _esc(s: str) -> str:
-    """Escape a SPARQL string literal per SPARQL 1.1 §19.7."""
-    return s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    r"""Escape a SPARQL string literal per SPARQL 1.1 §19.7.
+
+    The letter after a stored backslash, and the hex digits that follow it, are each written as a 4-digit codepoint
+    escape, so no escape is ever followed by a hex digit. The 8-digit form isn't used: Neptune refuses a \UXXXXXXXX
+    escape in a string literal, and with it the whole update. A 4-digit escape followed by four more hex digits isn't
+    used either: rdflib, the store the unit tests run on, reads it as an 8-digit one.
+    """
+    escaped = _ESCAPED_BACKSLASH_THEN_U.sub(lambda m: m.group(1) + _codepoints(m.group(2)), s.replace("\\", "\\\\"))
+    return escaped.replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+
+
+def _literal(value: str) -> str:
+    """A SPARQL string literal of ``value``.
+
+    The one way the metric store writes a literal (an injection guard, a source scan in
+    ``test_governed_store`` refuses any other).
+    """
+    return '"' + _esc(value) + '"'
 
 
 def _sign(method: str, url: str, body: str | bytes) -> dict[str, str]:
@@ -142,7 +189,14 @@ def _sparql_query(query: str) -> dict[str, Any]:
     }
     headers.update(_sign("POST", url, body))
     t0 = time.perf_counter()
-    with httpx.Client(timeout=NEPTUNE_HTTP_TIMEOUT) as client:
+    remaining = check_read_deadline()
+    timeout = (
+        NEPTUNE_HTTP_TIMEOUT
+        if remaining is None
+        else httpx.Timeout(min(NEPTUNE_TIMEOUT, remaining), connect=min(2.0, remaining))
+    )
+    with httpx.Client(timeout=timeout) as client:
+        check_read_deadline()
         resp = client.post(url, content=body, headers=headers)
         elapsed_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
@@ -207,10 +261,76 @@ class MetricDefinition:
     ontology_concepts: list[str] = field(default_factory=list)
     defined_by: str | None = None
     effective_from: str | None = None
+    fragment: FragmentSpec | None = None
     # Display-only label (MetricLabel). Stored on ``vocab#displayLabel``, never
     # on rdfs:label or SKOS: Tier 1 lists metrics by rdfs:label and Tier 2 reads
     # skos:altLabel as synonyms, and nothing may match on the label.
     label: str | None = None
+
+
+# ── Metric property parsing ─────────────────────────────────────────────
+
+# Predicates whose literal value is stored as-is, keyed to the MetricDefinition field.
+_LITERAL_METRIC_PROPERTIES: dict[str, str] = {
+    RDFS + "comment": "description",
+    COA_VOCAB + "dataSourceId": "data_source_id",
+    COA_VOCAB + "sourceTable": "source_table",
+    COA_VOCAB + "defaultTimeGrain": "default_time_grain",
+    COA_VOCAB + "unit": "unit",
+    COA_VOCAB + "returnType": "return_type",
+    COA_VOCAB + "definedBy": "defined_by",
+    COA_VOCAB + "effectiveFrom": "effective_from",
+}
+
+
+def _parse_structured_property(predicate: str, value: str, props: dict[str, Any]) -> None:
+    """Decode a JSON-valued metric property (dialects, aiContext, fragmentSpec) into ``props``.
+
+    Unrecognized predicates are ignored.
+    """
+    if predicate == COA_VOCAB + "expressionDialects":
+        dialects_raw = json.loads(value)
+        props["expression_dialects"] = [
+            MetricDialect(dialect=d["dialect"], expression=d["expression"]) for d in dialects_raw
+        ]
+    elif predicate == COA_VOCAB + "aiContext":
+        ai_raw = json.loads(value)
+        props["ai_context"] = MetricAiContext(
+            synonyms=ai_raw.get("synonyms", []),
+            instructions=ai_raw.get("instructions", ""),
+            examples=ai_raw.get("examples", []),
+        )
+    elif predicate == COA_VOCAB + "fragmentSpec":
+        try:
+            props["fragment"] = FragmentSpec.from_json(value)
+        except ValueError as exc:
+            # One skewed record must not make get/list/export fail for the whole
+            # namespace: surface the metric without its fragment and log it, unnamed,
+            # since a reader parses a metric before the caller's grant screens it.
+            logger.warning("metric_fragment_unparseable", error=type(exc).__name__)
+
+
+# ── Neptune Metric Client ───────────────────────────────────────────────
+
+
+def _base_vocabulary_triples() -> list[str]:
+    """The :GovernedMetric base class and :governedMetricFor property, as N-Triples-style lines."""
+    governed_metric_uri = COA_VOCAB + "GovernedMetric"
+    return [
+        f"{_iri(governed_metric_uri)} {_iri(RDF + 'type')} {_iri(OWL + 'Class')} .",
+        f"{_iri(governed_metric_uri)} {_iri(RDFS + 'label')} {_literal('Governed Metric')} .",
+        f"{_iri(governed_metric_uri)} {_iri(RDFS + 'comment')}"
+        f" {_literal('Base class for all governed business metrics.')} .",
+        # Declare governedMetricFor as an owl:ObjectProperty
+        f"{_iri(COA_VOCAB + 'governedMetricFor')} {_iri(RDF + 'type')} {_iri(OWL + 'ObjectProperty')} .",
+        f"{_iri(COA_VOCAB + 'governedMetricFor')} {_iri(RDFS + 'label')} {_literal('governed metric for')} .",
+        (
+            f"{_iri(COA_VOCAB + 'governedMetricFor')} {_iri(RDFS + 'comment')}"
+            f" {_literal('Links a GovernedMetric to the OWL class it measures.')} ."
+        ),
+        f"{_iri(COA_VOCAB + 'governedMetricFor')} {_iri(RDFS + 'domain')} {_iri(governed_metric_uri)} .",
+        f"{_iri(COA_VOCAB + 'governedMetricFor')} {_iri(RDFS + 'range')} {_iri(OWL + 'Class')} .",
+    ]
 
 
 class MetricNeptuneClient:
@@ -245,19 +365,7 @@ class MetricNeptuneClient:
             self._seeded_namespaces.add(namespace)
             return
 
-        seed_triples = [
-            f"{_iri(governed_metric_uri)} {_iri(RDF + 'type')} {_iri(OWL + 'Class')} .",
-            f'{_iri(governed_metric_uri)} {_iri(RDFS + "label")} "Governed Metric" .',
-            f'{_iri(governed_metric_uri)} {_iri(RDFS + "comment")} "Base class for all governed business metrics." .',
-            f"{_iri(COA_VOCAB + 'governedMetricFor')} {_iri(RDF + 'type')} {_iri(OWL + 'ObjectProperty')} .",
-            f'{_iri(COA_VOCAB + "governedMetricFor")} {_iri(RDFS + "label")} "governed metric for" .',
-            (
-                f"{_iri(COA_VOCAB + 'governedMetricFor')} {_iri(RDFS + 'comment')}"
-                f' "Links a GovernedMetric to the OWL class it measures." .'
-            ),
-            f"{_iri(COA_VOCAB + 'governedMetricFor')} {_iri(RDFS + 'domain')} {_iri(governed_metric_uri)} .",
-            f"{_iri(COA_VOCAB + 'governedMetricFor')} {_iri(RDFS + 'range')} {_iri(OWL + 'Class')} .",
-        ]
+        seed_triples = _base_vocabulary_triples()
         sparql = f"INSERT DATA {{ GRAPH {_iri(graph)} {{\n  {chr(10).join(seed_triples)}\n}} }}"
         _sparql_update(sparql)
         self._seeded_namespaces.add(namespace)
@@ -300,7 +408,7 @@ class MetricNeptuneClient:
         # language-tagged literal is a different term from the plain one. ORDER BY
         # makes the first class per label deterministic when labels collide.
         ns_prefix = f"{_resolve_graph_base()}/{namespace}/"
-        values = " ".join(f'"{_esc(label)}"' for label in to_resolve)
+        values = " ".join(_literal(label) for label in to_resolve)
         query = f"""
         SELECT ?label ?cls WHERE {{
           VALUES ?label {{ {values} }}
@@ -308,7 +416,7 @@ class MetricNeptuneClient:
             ?cls {_iri(RDF + "type")} {_iri(OWL + "Class")} .
             ?cls {_iri(RDFS + "label")} ?classLabel .
           }}
-          FILTER(STRSTARTS(STR(?g), "{_esc(ns_prefix)}"))
+          FILTER(STRSTARTS(STR(?g), {_literal(ns_prefix)}))
           FILTER(STR(?classLabel) = ?label)
         }}
         ORDER BY ?label STR(?cls)
@@ -338,14 +446,81 @@ class MetricNeptuneClient:
         """Validate the complete local write shape without performing Neptune I/O."""
         self._build_triples(namespace, metric)
 
-    def create_metric(self, namespace: str, metric: MetricDefinition) -> None:
-        """Write metric triples to Neptune via INSERT DATA."""
+    def create_metric(
+        self, namespace: str, metric: MetricDefinition, keep_token: bool = False, token: str | None = None
+    ) -> str:
+        """Write the metric's triples while its name is free and answer the write's token.
+
+        Nothing is written, and ``MetricNameTakenError`` raised, when another writer took the name meanwhile.
+
+        The name is free when no metric of that name is stored and no governed metric holds it. Both are checked in
+        the insert itself, the governed side by the name the governed store writes beside each metric it stores (a
+        governed metric an earlier build stored, before it wrote that name, is checked only by the callers' own read
+        of the governed names). So a concurrent writer's metric is never merged into. With ``keep_token`` the subject
+        keeps the token, for ``delete_written`` and ``holds_token``, until ``release_token``; ``token`` names it (a
+        queued import's own, so a replay knows its earlier write). Once stored, a token that can't be dropped is
+        logged and left: the metric is stored either way.
+        """
+        graph, uri = _iri(_named_graph(namespace)), _iri(_metric_uri(namespace, metric.name))
+        token = token or uuid.uuid4().hex
+        triples = [*self._build_triples(namespace, metric), f"{uri} {_iri(WRITE_TOKEN)} {_literal(token)} ."]
+        self._ensure_base_vocabulary(namespace)
+        free = (
+            f"FILTER NOT EXISTS {{ GRAPH {graph} {{ {uri} ?p ?o }} }} "
+            f"FILTER NOT EXISTS {{ GRAPH {_iri(_envelope_graph(namespace))} "
+            f"{{ ?governed {_iri(GOVERNED_NAME)} {_literal(metric.name)} }} }}"
+        )
+        _sparql_update(f"INSERT {{ GRAPH {graph} {{\n  {chr(10).join(triples)}\n}} }}\nWHERE {{ {free} }}")
+        if not self._written(namespace, metric.name, token):
+            raise MetricNameTakenError(metric.name)
+        if not keep_token:
+            try:
+                self.release_token(namespace, metric.name, token)
+            except Exception as exc:  # the metric is stored: a token left behind only marks its first write
+                logger.warning("metric_token_not_released", namespace=namespace, name=metric.name, error=str(exc))
+        logger.info("Metric created", namespace=namespace, name=metric.name)
+        return token
+
+    def insert_metric(self, namespace: str, metric: MetricDefinition) -> None:
+        """Main's create: the metric's triples in one INSERT DATA, the callers having checked that the name is free."""
         graph = _named_graph(namespace)
         triples = self._build_triples(namespace, metric)
         self._ensure_base_vocabulary(namespace)
-        sparql = f"INSERT DATA {{ GRAPH {_iri(graph)} {{\n  {chr(10).join(triples)}\n}} }}"
-        _sparql_update(sparql)
+        _sparql_update(f"INSERT DATA {{ GRAPH {_iri(graph)} {{\n  {chr(10).join(triples)}\n}} }}")
         logger.info("Metric created", namespace=namespace, name=metric.name)
+
+    def _written(self, namespace: str, name: str, token: str) -> bool:
+        """Whether the insert carrying ``token`` landed; a check that fails is asked once more before it raises."""
+        try:
+            return self.holds_token(namespace, name, token)
+        except Exception as exc:
+            logger.warning("metric_write_check_retried", namespace=namespace, name=name, error=type(exc).__name__)
+            return self.holds_token(namespace, name, token)
+
+    def has_metric(self, namespace: str, name: str) -> bool:
+        """Whether a metric named ``name`` is stored: one ASK, without reading its definition."""
+        graph, uri = _iri(_named_graph(namespace)), _iri(_metric_uri(namespace, name))
+        return bool(_sparql_query(f"ASK {{ GRAPH {graph} {{ {uri} ?p ?o }} }}").get("boolean"))
+
+    def holds_token(self, namespace: str, name: str, token: str) -> bool:
+        """Whether the stored metric ``name`` is still the write ``token`` names."""
+        graph, uri = _iri(_named_graph(namespace)), _iri(_metric_uri(namespace, name))
+        return bool(
+            _sparql_query(f"ASK {{ GRAPH {graph} {{ {uri} {_iri(WRITE_TOKEN)} {_literal(token)} }} }}").get("boolean")
+        )
+
+    def release_token(self, namespace: str, name: str, token: str) -> None:
+        """Drop a write's token: the metric is its writer's for good."""
+        graph, uri = _iri(_named_graph(namespace)), _iri(_metric_uri(namespace, name))
+        _sparql_update(f"DELETE DATA {{ GRAPH {graph} {{ {uri} {_iri(WRITE_TOKEN)} {_literal(token)} }} }}")
+
+    def delete_written(self, namespace: str, name: str, token: str) -> None:
+        """Delete the metric only while it is still the write ``token`` names: another writer's update stays."""
+        graph, uri = _iri(_named_graph(namespace)), _iri(_metric_uri(namespace, name))
+        _sparql_update(
+            f"DELETE {{ GRAPH {graph} {{ {uri} ?p ?o }} }} "
+            f"WHERE {{ GRAPH {graph} {{ {uri} {_iri(WRITE_TOKEN)} {_literal(token)} . {uri} ?p ?o }} }}"
+        )
 
     def get_metric(self, namespace: str, name: str) -> MetricDefinition | None:
         """Read a single metric from Neptune. Returns None if not found."""
@@ -373,37 +548,10 @@ class MetricNeptuneClient:
         offset: int = 0,
     ) -> list[MetricDefinition]:
         """List metrics in a namespace with optional filters."""
-        graph = _named_graph(namespace)
-        filters: list[str] = []
-        if data_source_id:
-            filters.append(f'?s {_iri(COA_VOCAB + "dataSourceId")} "{_esc(data_source_id)}" .')
-        if source_table:
-            filters.append(f'?s {_iri(COA_VOCAB + "sourceTable")} "{_esc(source_table)}" .')
-        filter_clause = "\n    ".join(filters)
-
-        query = f"""
-        SELECT DISTINCT ?s WHERE {{
-          GRAPH {_iri(graph)} {{
-            ?s {_iri(RDF + "type")} {_iri(OWL + "Class")} .
-            ?s {_iri(RDFS + "subClassOf")} {_iri(COA_VOCAB + "GovernedMetric")} .
-            {filter_clause}
-          }}
-        }}
-        ORDER BY ?s
-        LIMIT {limit}
-        OFFSET {offset}
-        """
-        result = _sparql_query(query)
-        bindings = result.get("results", {}).get("bindings", [])
-
-        metrics: list[MetricDefinition] = []
-        for binding in bindings:
-            metric_uri_val = binding["s"]["value"]
-            name = metric_uri_val.rsplit(":", 1)[-1]
-            metric = self.get_metric(namespace, name)
-            if metric:
-                metrics.append(metric)
-        return metrics
+        names = self.list_metric_names(
+            namespace, limit, offset, data_source_id=data_source_id, source_table=source_table
+        )
+        return [metric for name in names if (metric := self.get_metric(namespace, name)) is not None]
 
     def get_metrics_bulk(self, namespace: str, names: list[str] | None = None) -> list[MetricDefinition]:
         """Fetch full metric definitions in a single SPARQL round-trip.
@@ -412,7 +560,10 @@ class MetricNeptuneClient:
         grouped by subject client-side. Pass ``names`` to fetch a specific subset;
         omit it to fetch every governed metric in the namespace.
         """
+        if names == []:
+            return []
         graph = _named_graph(namespace)
+        prefix = _metric_uri(namespace, "")
         values_clause = ""
         if names:
             values = " ".join(_iri(_metric_uri(namespace, n)) for n in names)
@@ -422,6 +573,7 @@ class MetricNeptuneClient:
         SELECT ?s ?p ?o WHERE {{
           GRAPH {_iri(graph)} {{
             {values_clause}
+            FILTER(STRSTARTS(STR(?s), {_literal(prefix)}))
             ?s {_iri(RDF + "type")} {_iri(OWL + "Class")} .
             ?s {_iri(RDFS + "subClassOf")} {_iri(COA_VOCAB + "GovernedMetric")} .
             ?s ?p ?o .
@@ -439,7 +591,7 @@ class MetricNeptuneClient:
 
         metrics: list[MetricDefinition] = []
         for uri, subject_bindings in grouped.items():
-            name = uri.rsplit(":", 1)[-1]
+            name = uri.removeprefix(prefix)
             metrics.append(self._parse_metric(name, subject_bindings))
         return metrics
 
@@ -477,6 +629,66 @@ class MetricNeptuneClient:
         _sparql_update(sparql)
         logger.info("Metric deleted", namespace=namespace, name=name)
         return True
+
+    def list_metric_names(
+        self,
+        namespace: str,
+        limit: int = 1000,
+        offset: int = 0,
+        *,
+        name: str | None = None,
+        data_source_id: str | None = None,
+        source_table: str | None = None,
+    ) -> list[str]:
+        """One page of legacy metric names, preserving the entire suffix of the namespace's metric URI."""
+        graph = _named_graph(namespace)
+        prefix = _metric_uri(namespace, "")
+        filters: list[str] = []
+        if name is not None:
+            filters.append(f"VALUES ?s {{ {_iri(_metric_uri(namespace, name))} }}")
+        if data_source_id:
+            filters.append(f"?s {_iri(COA_VOCAB + 'dataSourceId')} {_literal(data_source_id)} .")
+        if source_table:
+            filters.append(f"?s {_iri(COA_VOCAB + 'sourceTable')} {_literal(source_table)} .")
+        filter_clause = "\n    ".join(filters)
+
+        query = f"""
+        SELECT DISTINCT ?s WHERE {{
+          GRAPH {_iri(graph)} {{
+            ?s {_iri(RDF + "type")} {_iri(OWL + "Class")} .
+            ?s {_iri(RDFS + "subClassOf")} {_iri(COA_VOCAB + "GovernedMetric")} .
+            FILTER(STRSTARTS(STR(?s), {_literal(prefix)}))
+            {filter_clause}
+          }}
+        }}
+        ORDER BY ?s
+        LIMIT {int(limit)}
+        OFFSET {int(offset)}
+        """
+        rows = _sparql_query(query).get("results", {}).get("bindings", [])
+        return [row["s"]["value"].removeprefix(prefix) for row in rows]
+
+    def delete_metrics_named(self, namespace: str, names: list[str], batch: int = 200) -> int:
+        """Delete the legacy metrics named, a VALUES batch per update; how many of them existed.
+
+        Unlike delete_all_metrics_for_namespace, a metric created after ``names`` was listed is not touched.
+        """
+        graph = _named_graph(namespace)
+        deleted = 0
+        for start in range(0, len(names), batch):
+            chunk = [n for n in names[start : start + batch] if is_storable_metric_name(n)]
+            if not chunk:
+                continue
+            values = " ".join(_iri(_metric_uri(namespace, n)) for n in chunk)
+            count_query = f"""
+            SELECT (COUNT(DISTINCT ?s) AS ?count) WHERE {{
+              GRAPH {_iri(graph)} {{ VALUES ?s {{ {values} }} ?s {_iri(RDF + "type")} {_iri(OWL + "Class")} . }}
+            }}
+            """
+            bindings = _sparql_query(count_query).get("results", {}).get("bindings", [])
+            deleted += int(bindings[0]["count"]["value"]) if bindings else 0
+            _sparql_update(f"WITH {_iri(graph)} DELETE {{ ?s ?p ?o }} WHERE {{ VALUES ?s {{ {values} }} ?s ?p ?o . }}")
+        return deleted
 
     def delete_all_metrics_for_namespace(self, namespace: str) -> int:
         """Delete ALL governed-metric triples from the namespace's metric graph.
@@ -519,37 +731,55 @@ class MetricNeptuneClient:
         logger.info("All metrics deleted", namespace=namespace, count=count)
         return count
 
+    def drop_namespace_graph(self, namespace: str) -> None:
+        """Drop the namespace's metric graphs, in one update.
+
+        Its governed-metrics ontology graph (main's metrics and the projection) and its envelope graph (the governed
+        objects, their revisions and the catalog revision).
+
+        Only for the namespace deletion pipeline. Both graphs are the namespace's own, so no other namespace or
+        shared graph is touched. Idempotent: SILENT, so an absent graph is not an error.
+        """
+        _sparql_update(
+            f"DROP SILENT GRAPH {_iri(_named_graph(namespace))} ;\nDROP SILENT GRAPH {_iri(_envelope_graph(namespace))}"
+        )
+        logger.info("Namespace metric graph dropped", namespace=namespace)
+
+    # ── Private helpers ─────────────────────────────────────────────────
+
     def _build_triples(self, namespace: str, metric: MetricDefinition) -> list[str]:
         """Build the RDF triples for a metric definition."""
         uri = _metric_uri(namespace, metric.name)
         triples = [
             f"{_iri(uri)} {_iri(RDF + 'type')} {_iri(OWL + 'Class')} .",
             f"{_iri(uri)} {_iri(RDFS + 'subClassOf')} {_iri(COA_VOCAB + 'GovernedMetric')} .",
-            f'{_iri(uri)} {_iri(RDFS + "label")} "{_esc(metric.name)}" .',
-            f'{_iri(uri)} {_iri(RDFS + "comment")} "{_esc(metric.description)}" .',
-            f'{_iri(uri)} {_iri(COA_VOCAB + "dataSourceId")} "{_esc(metric.data_source_id)}" .',
-            f'{_iri(uri)} {_iri(COA_VOCAB + "sourceTable")} "{_esc(metric.source_table)}" .',
+            f"{_iri(uri)} {_iri(RDFS + 'label')} {_literal(metric.name)} .",
+            f"{_iri(uri)} {_iri(RDFS + 'comment')} {_literal(metric.description)} .",
+            f"{_iri(uri)} {_iri(COA_VOCAB + 'dataSourceId')} {_literal(metric.data_source_id)} .",
+            f"{_iri(uri)} {_iri(COA_VOCAB + 'sourceTable')} {_literal(metric.source_table)} .",
         ]
         if metric.label:
             # Untagged plain literal: metric-service does not know the namespace
             # language, and readers take the label only from the untagged literal.
-            triples.append(f'{_iri(uri)} {_iri(COA_VOCAB + "displayLabel")} "{_esc(metric.label)}" .')
+            triples.append(f"{_iri(uri)} {_iri(COA_VOCAB + 'displayLabel')} {_literal(metric.label)} .")
 
         dialects_json = json.dumps(
             [{"dialect": d.dialect, "expression": d.expression} for d in metric.expression_dialects]
         )
-        triples.append(f'{_iri(uri)} {_iri(COA_VOCAB + "expressionDialects")} "{_esc(dialects_json)}" .')
+        triples.append(f"{_iri(uri)} {_iri(COA_VOCAB + 'expressionDialects')} {_literal(dialects_json)} .")
 
         if metric.default_time_grain:
-            triples.append(f'{_iri(uri)} {_iri(COA_VOCAB + "defaultTimeGrain")} "{_esc(metric.default_time_grain)}" .')
+            triples.append(
+                f"{_iri(uri)} {_iri(COA_VOCAB + 'defaultTimeGrain')} {_literal(metric.default_time_grain)} ."
+            )
         if metric.unit:
-            triples.append(f'{_iri(uri)} {_iri(COA_VOCAB + "unit")} "{_esc(metric.unit)}" .')
+            triples.append(f"{_iri(uri)} {_iri(COA_VOCAB + 'unit')} {_literal(metric.unit)} .")
         if metric.return_type:
-            triples.append(f'{_iri(uri)} {_iri(COA_VOCAB + "returnType")} "{_esc(metric.return_type)}" .')
+            triples.append(f"{_iri(uri)} {_iri(COA_VOCAB + 'returnType')} {_literal(metric.return_type)} .")
         if metric.defined_by:
-            triples.append(f'{_iri(uri)} {_iri(COA_VOCAB + "definedBy")} "{_esc(metric.defined_by)}" .')
+            triples.append(f"{_iri(uri)} {_iri(COA_VOCAB + 'definedBy')} {_literal(metric.defined_by)} .")
         if metric.effective_from:
-            effective_literal = f'"{_esc(metric.effective_from)}"^^{_iri(XSD + "date")}'
+            effective_literal = f"{_literal(metric.effective_from)}^^{_iri(XSD + 'date')}"
             triples.append(f"{_iri(uri)} {_iri(COA_VOCAB + 'effectiveFrom')} {effective_literal} .")
 
         if metric.ai_context:
@@ -560,8 +790,13 @@ class MetricNeptuneClient:
                     "examples": metric.ai_context.examples,
                 }
             )
-            triples.append(f'{_iri(uri)} {_iri(COA_VOCAB + "aiContext")} "{_esc(ai_json)}" .')
+            triples.append(f"{_iri(uri)} {_iri(COA_VOCAB + 'aiContext')} {_literal(ai_json)} .")
 
+        # Fragment spec (parameters/presets/dimensions/measures) — one JSON literal
+        if metric.fragment:
+            triples.append(f"{_iri(uri)} {_iri(COA_VOCAB + 'fragmentSpec')} {_literal(metric.fragment.to_json())} .")
+
+        # Object property edges to referenced OWL classes (IRI → IRI)
         for class_uri in metric.ontology_concepts:
             if class_uri and class_uri.startswith(("http://", "https://", "urn:")):
                 triples.append(f"{_iri(uri)} {_iri(COA_VOCAB + 'governedMetricFor')} {_iri(class_uri)} .")
@@ -577,42 +812,18 @@ class MetricNeptuneClient:
             p = binding["p"]["value"]
             o_val = binding["o"]["value"]
 
-            if p == RDFS + "comment":
-                props["description"] = o_val
+            if p == COA_VOCAB + "governedMetricFor":
+                # Object property — value is an IRI
+                governed_for.append(o_val)
             elif p == COA_VOCAB + "displayLabel":
                 # Only the untagged literal is the label; a language-tagged one
                 # (e.g. a later translation) must never be returned as it.
                 if binding["o"].get("type", "literal") == "literal" and "xml:lang" not in binding["o"]:
                     props["label"] = o_val
-            elif p == COA_VOCAB + "dataSourceId":
-                props["data_source_id"] = o_val
-            elif p == COA_VOCAB + "sourceTable":
-                props["source_table"] = o_val
-            elif p == COA_VOCAB + "expressionDialects":
-                dialects_raw = json.loads(o_val)
-                props["expression_dialects"] = [
-                    MetricDialect(dialect=d["dialect"], expression=d["expression"]) for d in dialects_raw
-                ]
-            elif p == COA_VOCAB + "defaultTimeGrain":
-                props["default_time_grain"] = o_val
-            elif p == COA_VOCAB + "unit":
-                props["unit"] = o_val
-            elif p == COA_VOCAB + "returnType":
-                props["return_type"] = o_val
-            elif p == COA_VOCAB + "definedBy":
-                props["defined_by"] = o_val
-            elif p == COA_VOCAB + "effectiveFrom":
-                props["effective_from"] = o_val
-            elif p == COA_VOCAB + "aiContext":
-                ai_raw = json.loads(o_val)
-                props["ai_context"] = MetricAiContext(
-                    synonyms=ai_raw.get("synonyms", []),
-                    instructions=ai_raw.get("instructions", ""),
-                    examples=ai_raw.get("examples", []),
-                )
-            elif p == COA_VOCAB + "governedMetricFor":
-                # Object property — value is an IRI
-                governed_for.append(o_val)
+            elif p in _LITERAL_METRIC_PROPERTIES:
+                props[_LITERAL_METRIC_PROPERTIES[p]] = o_val
+            else:
+                _parse_structured_property(p, o_val, props)
 
         return MetricDefinition(
             name=name,
@@ -627,5 +838,6 @@ class MetricNeptuneClient:
             ontology_concepts=governed_for,
             defined_by=props.get("defined_by"),
             effective_from=props.get("effective_from"),
+            fragment=props.get("fragment"),
             label=props.get("label"),
         )

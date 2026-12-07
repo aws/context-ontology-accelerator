@@ -6,9 +6,11 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from coa_common.fragment_contract import FragmentSpec, MetricMeasure
 from coa_metrics.api.export_osi import _build_osi_document, _metric_to_osi, handler
 from coa_metrics.neptune_client import MetricAiContext, MetricDefinition, MetricDialect
 
@@ -48,6 +50,52 @@ def _sample_metric(
         defined_by="steward@example.com",
         effective_from="2026-01-15",
     )
+
+
+# ── Handler Tests ───────────────────────────────────────────────────────
+
+
+class TestExportOsiSchemaVisibility:
+    """The route needs viewSource; a caller without it still gets no SQL, fragment or table, as GetMetric withholds."""
+
+    @staticmethod
+    def _metric() -> MetricDefinition:
+        return replace(
+            _sample_metric(),
+            source_table="sentinel_orders",
+            expression_dialects=[MetricDialect(dialect="postgresql", expression="SUM(sentinel_orders.sentinel_total)")],
+            fragment=FragmentSpec(
+                member_key="c.sentinel_member_key",
+                measures=[MetricMeasure("spend", "sum", column="o.sentinel_amount")],
+            ),
+        )
+
+    @patch("coa_metrics.api.export_osi._get_neptune")
+    def test_without_view_source_the_export_holds_no_sql_fragment_or_table(self, mock_neptune) -> None:
+        mock_neptune.return_value.get_metrics_bulk.return_value = [self._metric()]
+        event = _make_event()
+        event["requestContext"]["authorizer"] |= {"canViewSource": "false", "canViewOntology": "true"}
+        response = handler(event, None)
+        assert response["statusCode"] == 200
+        content = json.loads(response["body"])["content"]
+        assert "monthly_revenue" in content
+        assert "sentinel" not in content
+
+    @patch("coa_metrics.api.export_osi._get_neptune")
+    def test_without_view_ontology_the_export_holds_no_ontology_concepts(self, mock_neptune) -> None:
+        mock_neptune.return_value.get_metrics_bulk.return_value = [self._metric()]
+        event = _make_event()
+        event["requestContext"]["authorizer"] |= {"canViewSource": "true", "canViewOntology": "false"}
+        content = json.loads(handler(event, None)["body"])["content"]
+        assert "sentinel_total" in content and "ind:Order" not in content
+
+    @patch("coa_metrics.api.export_osi._get_neptune")
+    def test_with_view_source_the_export_holds_them(self, mock_neptune) -> None:
+        mock_neptune.return_value.get_metrics_bulk.return_value = [self._metric()]
+        event = _make_event()
+        event["requestContext"]["authorizer"] |= {"canViewSource": "true", "canViewOntology": "true"}
+        content = json.loads(handler(event, None)["body"])["content"]
+        assert "sentinel_total" in content and "sentinel_member_key" in content
 
 
 class TestExportOsiHandler:

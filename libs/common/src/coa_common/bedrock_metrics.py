@@ -40,6 +40,12 @@ _PRICING: dict[str, dict[str, float]] = {
         "input": 1.00 / 1_000_000,
         "output": 5.00 / 1_000_000,
     },
+    "us.anthropic.claude-haiku-5-5": {
+        # Standard on-demand rate, US (us-east), confirmed against the AWS
+        # Bedrock pricing page on 2026-11-05. Prices drift — re-check periodically.
+        "input": 0.10 / 1_000_000,
+        "output": 0.50 / 1_000_000,
+    },
     "us.anthropic.claude-sonnet-4-6": {
         "input": 3.00 / 1_000_000,
         "output": 15.00 / 1_000_000,

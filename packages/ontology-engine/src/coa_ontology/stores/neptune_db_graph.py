@@ -23,10 +23,11 @@ Design notes:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlparse
@@ -37,10 +38,20 @@ import botocore.awsrequest
 import botocore.exceptions
 import httpx
 from coa_common import validate_namespace_name
-from coa_common.constants import VOCAB_URI, StructuredBackend
+from coa_common.constants import (
+    GOVERNED_METRICS_ONTOLOGY_ID,
+    GOVERNED_VOCAB_URI,
+    URN_PREFIX,
+    VOCAB_URI,
+    WORKBENCH_DEFINED_BY,
+    WORKBENCH_VOCAB_URI,
+    StructuredBackend,
+    governed_envelope_graph,
+)
 from coa_common.label_language import LabelPreference
 from coa_common.opensearch import retry_call
 
+from coa_ontology import governed_visibility
 from coa_ontology.stores.base import GraphStore
 
 log = logging.getLogger(__name__)
@@ -113,6 +124,16 @@ def _namespace_graph_prefix(namespace: str | None = None) -> str:
     return f"{_resolve_graph_base()}/{ns}"
 
 
+def _unless_governed_hidden(var: str, namespace: str | None) -> str:
+    """A FILTER leaving the governed-metrics graph out of ``?var`` when this request hides it, else nothing.
+
+    Appended to every namespace-wide graph filter; an unhidden request keeps the same query text.
+    """
+    if not governed_visibility.hidden():
+        return ""
+    return f"\n          FILTER(?{var} != {_iri(_ontology_graph_uri(GOVERNED_METRICS_ONTOLOGY_ID, namespace))})"
+
+
 def _ontology_graph_uri(ontology_id: str, namespace: str | None = None) -> str:
     """Return the named graph URI for one ontology.
 
@@ -126,7 +147,7 @@ def _ontology_graph_uri(ontology_id: str, namespace: str | None = None) -> str:
     return f"{_namespace_graph_prefix(namespace)}/{quote(ontology_id, safe='')}"
 
 
-WB = "https://ontology-workbench.local/vocab#"
+WB = WORKBENCH_VOCAB_URI
 RDFS = "http://www.w3.org/2000/01/rdf-schema#"
 RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
 OWL = "http://www.w3.org/2002/07/owl#"
@@ -186,6 +207,23 @@ def _raise_for_neptune_status(r: httpx.Response) -> None:
     r.raise_for_status()
 
 
+def _error_summary(r: httpx.Response) -> str:
+    """Neptune's error code and request id, for the error log.
+
+    The log gets neither the request text nor Neptune's message. The text can carry data the
+    namespace's grants protect and its log group does not: an ontology PATCH puts its values
+    into the update. Neptune's message can quote that text, as a parse error quotes the token
+    it stopped at.
+    """
+    try:
+        body = r.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        return "no Neptune error body"
+    return f"{body.get('code')}, requestId={body.get('requestId')}"
+
+
 def _with_oom_retry[T](op: str, fn: Callable[[], T]) -> T:
     """Run one Neptune HTTP call, retrying only ``MemoryLimitExceededException``."""
     return retry_call(
@@ -218,7 +256,11 @@ def _sparql_query(query: str) -> dict:
             elapsed_ms = (_t.perf_counter() - _t0) * 1000
             if r.status_code >= 400:
                 log.error(
-                    "SPARQL query failed (%d) %.0fms: %s\nquery=%s", r.status_code, elapsed_ms, r.text[:1500], query
+                    "SPARQL query failed (%d, %s) %.0fms  (body=%d bytes)",
+                    r.status_code,
+                    _error_summary(r),
+                    elapsed_ms,
+                    len(body),
                 )
                 _raise_for_neptune_status(r)
             log.info("SPARQL query %.0fms  (body=%d bytes)", elapsed_ms, len(body))
@@ -227,7 +269,12 @@ def _sparql_query(query: str) -> dict:
     return _with_oom_retry("neptune sparql query", _once)
 
 
-def _sparql_update(update: str) -> None:
+def _sparql_update(update: str, *, retry_oom: bool = True) -> None:
+    """Run a SPARQL update, retrying a ``MemoryLimitExceededException``.
+
+    ``retry_oom=False`` sends it once, for a caller that must not retry (the designer's
+    draft graph loads and drops, which run within a query's time budget).
+    """
     if not NDB_ENDPOINT:
         raise RuntimeError("NDB_ENDPOINT not set — configure your Neptune DB endpoint")
     import time as _t
@@ -249,15 +296,22 @@ def _sparql_update(update: str) -> None:
             elapsed_ms = (_t.perf_counter() - _t0) * 1000
             if r.status_code >= 400:
                 log.error(
-                    "SPARQL update failed (%d) %.0fms: %s\nupdate=%s", r.status_code, elapsed_ms, r.text[:1500], update
+                    "SPARQL update failed (%d, %s) %.0fms  (body=%d bytes)",
+                    r.status_code,
+                    _error_summary(r),
+                    elapsed_ms,
+                    len(body),
                 )
                 _raise_for_neptune_status(r)
             log.info("SPARQL update %.0fms  (body=%d bytes)", elapsed_ms, len(body))
 
-    _with_oom_retry("neptune sparql update", _once)
+    if retry_oom:
+        _with_oom_retry("neptune sparql update", _once)
+    else:
+        _once()
 
 
-def _gsp_post_turtle(graph_uri: str, turtle: str) -> dict:
+def _gsp_post_turtle(graph_uri: str, turtle: str, *, retry_oom: bool = True) -> dict:
     """POST a Turtle document into a named graph via Neptune's GSP endpoint.
 
     Uses the SPARQL Graph Store Protocol (``/sparql/gsp``). Neptune DB
@@ -266,7 +320,8 @@ def _gsp_post_turtle(graph_uri: str, turtle: str) -> dict:
     into SPARQL INSERT DATA batches (which hit an 8 KB query size limit).
 
     ``graph_uri`` goes into the ``?graph=`` query parameter. The special
-    value ``"default"`` writes to the default graph.
+    value ``"default"`` writes to the default graph. ``retry_oom=False`` sends
+    it once, as for ``_sparql_update``.
     """
     if not NDB_ENDPOINT:
         raise RuntimeError("NDB_ENDPOINT not set — configure your Neptune DB endpoint")
@@ -289,11 +344,18 @@ def _gsp_post_turtle(graph_uri: str, turtle: str) -> dict:
             r = c.post(url, content=body_bytes, headers=headers)
             elapsed_ms = (_t.perf_counter() - _t0) * 1000
             if r.status_code >= 400:
-                log.error("GSP POST failed (%d) %.0fms: %s", r.status_code, elapsed_ms, r.text[:500])
+                log.error(
+                    "GSP POST failed (%d, %s) %.0fms  (turtle=%d bytes, graph=%s)",
+                    r.status_code,
+                    _error_summary(r),
+                    elapsed_ms,
+                    len(body_bytes),
+                    graph_uri,
+                )
                 _raise_for_neptune_status(r)
         return elapsed_ms
 
-    elapsed_ms = _with_oom_retry("neptune gsp post", _once)
+    elapsed_ms = _with_oom_retry("neptune gsp post", _once) if retry_oom else _once()
     log.info("GSP POST %.0fms  (turtle=%d bytes, graph=%s)", elapsed_ms, len(body_bytes), graph_uri)
     return {
         "graph_uri": graph_uri,
@@ -333,7 +395,13 @@ def _gsp_get_turtle(graph_uri: str) -> str | None:
                 log.info("GSP GET 404 %.0fms  (graph=%s)", elapsed_ms, graph_uri)
                 return None
             if r.status_code >= 400:
-                log.error("GSP GET failed (%d) %.0fms: %s", r.status_code, elapsed_ms, r.text[:500])
+                log.error(
+                    "GSP GET failed (%d, %s) %.0fms  (graph=%s)",
+                    r.status_code,
+                    _error_summary(r),
+                    elapsed_ms,
+                    graph_uri,
+                )
                 _raise_for_neptune_status(r)
         log.info("GSP GET %.0fms  (turtle=%d bytes, graph=%s)", elapsed_ms, len(r.text), graph_uri)
         return r.text
@@ -373,6 +441,26 @@ def _iri(s: str) -> str:
     return f"<{s}>"
 
 
+def current_metric_uris(namespace: str, uris: set[str]) -> set[str]:
+    """Check ranked index candidates against the metric service's two current graphs in one read."""
+    validate_namespace_name(namespace)
+    prefix = f"urn:{URN_PREFIX}:{namespace}:metric:"
+    names = {uri.removeprefix(prefix) for uri in uris if uri.startswith(prefix) and len(uri) > len(prefix)}
+    if not names:
+        return set()
+    values = " ".join(json.dumps(name, ensure_ascii=False) for name in sorted(names))
+    raw_graph = _iri(_ontology_graph_uri(GOVERNED_METRICS_ONTOLOGY_ID, namespace))
+    envelope_graph = _iri(governed_envelope_graph(namespace))
+    query = f"""SELECT DISTINCT ?name WHERE {{
+        VALUES ?name {{ {values} }}
+        {{ GRAPH {raw_graph} {{ ?s a <{OWL}Class> ; <{RDFS}label> ?name ;
+            <{RDFS}subClassOf> <{GOVERNED_VOCAB_URI}GovernedMetric> }} }}
+        UNION {{ GRAPH {envelope_graph} {{ ?s <{GOVERNED_VOCAB_URI}governedKind> "metric" ;
+            <{GOVERNED_VOCAB_URI}governedName> ?name ; <{GOVERNED_VOCAB_URI}governedEnvelope> ?envelope }} }}
+    }}"""
+    return {prefix + row["name"]["value"] for row in _sparql_query(query)["results"]["bindings"]}
+
+
 def _storable_iris(uris: Iterable[str]) -> list[str]:
     """The distinct ``uris`` that :func:`_iri` accepts, sorted; the store never holds the others."""
     storable = []
@@ -403,6 +491,16 @@ def _is_storable_iri(s) -> bool:
         return True
     except ValueError:
         return False
+
+
+def _physical_name_triple(subject: str, name: str) -> str:
+    """``<subject> coa:physicalName "name"``: the table or column a mapped term is read from.
+
+    Derived from the R2RML at projection time (see ``catalog.ingest.projection_specs``),
+    like ``coa:isMapped``. Serve's NL-to-SQL foreign-key walk names a table or column by
+    it, so a relabelled term keeps its physical name there.
+    """
+    return f'{_iri(subject)} {_iri(_SCL + "physicalName")} "{_esc(name)}" .'
 
 
 def _local_name(uri: str) -> str:
@@ -674,6 +772,7 @@ class NeptuneDBGraphStore(GraphStore):
         comments,
         super_classes,
         is_mapped,
+        physical_name="",
         query_backend=None,
         data_source_id=None,
     ) -> list[str]:
@@ -684,7 +783,7 @@ class NeptuneDBGraphStore(GraphStore):
         """
         triples = [
             f"{_iri(class_uri)} {_iri(RDF + 'type')} {_iri(OWL + 'Class')} .",
-            f"{_iri(class_uri)} {_iri(WB + 'definedBy')} {_iri(ontology_uri)} .",
+            f"{_iri(class_uri)} {_iri(WORKBENCH_DEFINED_BY)} {_iri(ontology_uri)} .",
         ]
         # Tier-2 answerability marker: True when the class is the rr:class of an
         # R2RML TriplesMap (SQL-backed), so Ontop / NL->SQL can answer queries
@@ -697,6 +796,8 @@ class NeptuneDBGraphStore(GraphStore):
                 f"{_iri(class_uri)} {_iri(_SCL + 'isMapped')} "
                 f'"true"^^{_iri("http://www.w3.org/2001/XMLSchema#boolean")} .'
             )
+        if physical_name:
+            triples.append(_physical_name_triple(class_uri, physical_name))
         # Second serve gate signal: which structured backend answers the class. A
         # plain literal, matched by term equality in serve's T-Box gate. Emitted only
         # for a graph class — an absent marker is read as SQL, so the SQL path is
@@ -722,14 +823,45 @@ class NeptuneDBGraphStore(GraphStore):
             triples.append(f"{_iri(class_uri)} {_iri(RDFS + 'subClassOf')} {_iri(sup)} .")
         return triples
 
-    def _property_triples(self, ontology_uri, prop_uri, label, comment, domains, ranges) -> list[str]:
+    def _property_triples(
+        self,
+        ontology_uri,
+        prop_uri,
+        label,
+        comment,
+        domains,
+        ranges,
+        unmapped=False,
+        physical_name="",
+        mapped_domains=(),
+        mapped_ranges=(),
+    ) -> list[str]:
         """Serialize one property's projected triples (no I/O).
 
         Shared by :meth:`store_property` and :meth:`store_properties_batch`.
         """
         triples = [
-            f"{_iri(prop_uri)} {_iri(WB + 'definedBy')} {_iri(ontology_uri)} .",
+            f"{_iri(prop_uri)} {_iri(WORKBENCH_DEFINED_BY)} {_iri(ontology_uri)} .",
         ]
+        # Tier-2 marker on a property that no R2RML predicate-object map maps
+        # although one of its domains (or, for a relationship, one of its ranges) is
+        # mapped (see catalog.ingest.projection_specs): serve leaves it out of the
+        # structured prompts. Only "false" is ever written on a property; one without
+        # the triple is served as before, which keeps namespaces deployed before this
+        # marker existed unchanged.
+        if unmapped:
+            triples.append(
+                f"{_iri(prop_uri)} {_iri(_SCL + 'isMapped')} "
+                f'"false"^^{_iri("http://www.w3.org/2001/XMLSchema#boolean")} .'
+            )
+        if physical_name:
+            triples.append(_physical_name_triple(prop_uri, physical_name))
+        # Where the mapping puts a property whose domain or range says otherwise (see
+        # catalog.ingest.projection_specs): serve's NL-to-SQL foreign-key walk places it by these.
+        for predicate, placed in (("mappedDomain", mapped_domains), ("mappedRange", mapped_ranges)):
+            for c in placed or ():
+                if _is_storable_iri(c):
+                    triples.append(f"{_iri(prop_uri)} {_iri(_SCL + predicate)} {_iri(c)} .")
         if label:
             triples.append(f'{_iri(prop_uri)} {_iri(RDFS + "label")} "{_esc(label)}" .')
         if comment:
@@ -857,6 +989,7 @@ class NeptuneDBGraphStore(GraphStore):
         comments=None,
         super_classes=None,
         is_mapped=False,
+        physical_name: str = "",
         query_backend=None,
         data_source_id=None,
     ):
@@ -870,13 +1003,23 @@ class NeptuneDBGraphStore(GraphStore):
             super_classes: Parent class URIs; blank-node superclasses are skipped.
             is_mapped: When True, emit the ``coa:isMapped`` Tier-2 answerability
                 marker (structured-backed class); never emitted as false.
+            physical_name: When set, emit ``coa:physicalName``: the one table the
+                class is read from.
             query_backend: When set (``"RDF_SPARQL"`` for a graph class), emit the
                 ``coa:queryBackend`` gate signal. ``None`` for SQL.
             data_source_id: When set, emit ``coa:dataSourceId`` (graph class binding).
         """
         graph_uri = self._graph_for(ontology_uri)
         triples = self._class_triples(
-            ontology_uri, class_uri, labels, comments, super_classes, is_mapped, query_backend, data_source_id
+            ontology_uri,
+            class_uri,
+            labels,
+            comments,
+            super_classes,
+            is_mapped,
+            physical_name,
+            query_backend,
+            data_source_id,
         )
         self._emit_insert(graph_uri, triples)
         return {"uri": class_uri, "ontology_id": ontology_uri}
@@ -888,8 +1031,8 @@ class NeptuneDBGraphStore(GraphStore):
         are accumulated and flushed in a few SPARQL UPDATEs instead of one HTTP
         round-trip per class. Each ``classes`` item is a dict with keys
         ``class_uri`` and optional ``labels``/``comments``/``super_classes``/
-        ``is_mapped``/``query_backend``/``data_source_id`` (same semantics as
-        :meth:`store_class`).
+        ``is_mapped``/``physical_name``/``query_backend``/``data_source_id`` (same
+        semantics as :meth:`store_class`).
 
         Returns the number of classes projected.
         """
@@ -902,6 +1045,7 @@ class NeptuneDBGraphStore(GraphStore):
                 c.get("comments"),
                 c.get("super_classes"),
                 c.get("is_mapped", False),
+                c.get("physical_name", ""),
                 c.get("query_backend"),
                 c.get("data_source_id"),
             )
@@ -918,10 +1062,43 @@ class NeptuneDBGraphStore(GraphStore):
         comment="",
         domains=None,
         ranges=None,
+        unmapped: bool = False,
+        physical_name: str = "",
+        mapped_domains: Sequence[str] = (),
+        mapped_ranges: Sequence[str] = (),
     ):
-        """Project a property (label, comment, domains, ranges) into a graph."""
+        """Project a property (label, comment, domains, ranges) into a graph.
+
+        Args:
+            ontology_uri: URI of the owning ontology (selects the named graph).
+            prop_uri: URI of the property to store.
+            label: ``rdfs:label`` value for the property.
+            comment: ``rdfs:comment`` value for the property.
+            domains: Domain class URIs; blank-node domains are skipped.
+            ranges: Range URIs (class IRIs or datatypes); blank-node ranges are skipped.
+            unmapped: When True, emit ``coa:isMapped false``: no R2RML mapping maps the
+                property although one of its domains (or, for a relationship, one of its
+                ranges) is mapped. Never emitted as true.
+            physical_name: When set, emit ``coa:physicalName``: the one column the
+                property is read from.
+            mapped_domains: Emit ``coa:mappedDomain`` for each: a class whose TriplesMaps
+                map the property, given when the property's domains are not those classes.
+            mapped_ranges: Emit ``coa:mappedRange`` for each: a class a join of the
+                relationship reaches, given when its ranges are not those classes.
+        """
         graph_uri = self._graph_for(ontology_uri)
-        triples = self._property_triples(ontology_uri, prop_uri, label, comment, domains, ranges)
+        triples = self._property_triples(
+            ontology_uri,
+            prop_uri,
+            label,
+            comment,
+            domains,
+            ranges,
+            unmapped,
+            physical_name,
+            mapped_domains,
+            mapped_ranges,
+        )
         self._emit_insert(graph_uri, triples)
         return {"uri": prop_uri, "ontology_id": ontology_uri}
 
@@ -930,8 +1107,9 @@ class NeptuneDBGraphStore(GraphStore):
 
         The property counterpart to :meth:`store_classes_batch`. Each
         ``properties`` item is a dict with key ``prop_uri`` and optional
-        ``label``/``comment``/``domains``/``ranges`` (same semantics as
-        :meth:`store_property`). Returns the number of properties projected.
+        ``label``/``comment``/``domains``/``ranges``/``unmapped``/``physical_name``/
+        ``mapped_domains``/``mapped_ranges`` (same semantics as :meth:`store_property`).
+        Returns the number of properties projected.
         """
         graph_uri = self._graph_for(ontology_uri)
         groups = [
@@ -942,6 +1120,10 @@ class NeptuneDBGraphStore(GraphStore):
                 p.get("comment", ""),
                 p.get("domains"),
                 p.get("ranges"),
+                p.get("unmapped", False),
+                p.get("physical_name", ""),
+                p.get("mapped_domains", ()),
+                p.get("mapped_ranges", ()),
             )
             for p in properties
         ]
@@ -1091,7 +1273,7 @@ class NeptuneDBGraphStore(GraphStore):
           GRAPH ?g {{
             {_iri(vertex_uri)} ?p ?o .
           }}
-          FILTER(STRSTARTS(STR(?g), "{_esc(ns_prefix)}"))
+          FILTER(STRSTARTS(STR(?g), "{_esc(ns_prefix)}")){_unless_governed_hidden("g", namespace)}
         }}
         """
         bindings = _sparql_query(q1).get("results", {}).get("bindings", [])
@@ -1102,7 +1284,7 @@ class NeptuneDBGraphStore(GraphStore):
           GRAPH ?g {{
             ?s ?p {_iri(vertex_uri)} .
           }}
-          FILTER(STRSTARTS(STR(?g), "{_esc(ns_prefix)}"))
+          FILTER(STRSTARTS(STR(?g), "{_esc(ns_prefix)}")){_unless_governed_hidden("g", namespace)}
         }}
         """
         incoming_bindings = _sparql_query(q1b).get("results", {}).get("bindings", [])
@@ -1162,9 +1344,11 @@ class NeptuneDBGraphStore(GraphStore):
                     bucket.append(o_value)
             elif p == scl_is_mapped:
                 # Tier-2 R2RML-answerability marker (written by store_class as
-                # ``"true"^^xsd:boolean``). Surfaced as a first-class boolean so
-                # callers/tests can assert answerability without parsing edges.
-                # Absent triple == unmapped == False (structured classes only).
+                # ``"true"^^xsd:boolean``, and by store_property as ``"false"`` on a
+                # property no mapping maps although one of its domains, or for a
+                # relationship one of its ranges, is mapped). Surfaced as a first-class
+                # boolean so callers/tests can assert answerability without parsing
+                # edges. Absent triple == unmapped == False (structured classes only).
                 is_mapped = str(o_value).lower() == "true"
             else:
                 edges.append({"p": p, "o": o_value, "o_type": o_type, "direction": "outgoing"})
@@ -1211,7 +1395,7 @@ class NeptuneDBGraphStore(GraphStore):
                 SELECT ?o ?label WHERE {{
                   VALUES ?o {{ {values_clause} }}
                   GRAPH ?g {{ ?o rdfs:label ?label . }}
-                  FILTER(STRSTARTS(STR(?g), "{_esc(ns_prefix)}"))
+                  FILTER(STRSTARTS(STR(?g), "{_esc(ns_prefix)}")){_unless_governed_hidden("g", namespace)}
                 }}
                 """
                 for r in _sparql_query(q2).get("results", {}).get("bindings", []):
@@ -1232,7 +1416,7 @@ class NeptuneDBGraphStore(GraphStore):
                 SELECT ?o ?t WHERE {{
                   VALUES ?o {{ {values_clause} }}
                   GRAPH ?g {{ ?o rdf:type ?t . }}
-                  FILTER(STRSTARTS(STR(?g), "{_esc(ns_prefix)}"))
+                  FILTER(STRSTARTS(STR(?g), "{_esc(ns_prefix)}")){_unless_governed_hidden("g", namespace)}
                 }}
                 """
                 for r in _sparql_query(q3).get("results", {}).get("bindings", []):
@@ -1324,7 +1508,7 @@ class NeptuneDBGraphStore(GraphStore):
         if exclude_ontology_id:
             excluded_graph = _ontology_graph_uri(exclude_ontology_id, namespace)
             graph_filter += f"\n          FILTER(?g != {_iri(excluded_graph)})"
-        return graph_filter
+        return graph_filter + _unless_governed_hidden("g", namespace)
 
     def _search_where_clause(
         self,
@@ -1551,6 +1735,8 @@ class NeptuneDBGraphStore(GraphStore):
         A class carrying ``coa:isMapped`` maps to its ``coa:queryBackend`` value, or
         ``"SQL"`` when that marker is absent; a class mapped nowhere is left out, and so
         is an IRI the store cannot hold (no marker can be written on it).
+        Only ``coa:isMapped true`` counts, as in serve's class gate: the ``false`` that
+        :meth:`store_property` writes on an unmapped property says the opposite.
         """
         uris = _storable_iris(class_uris)
         if not uris:
@@ -1560,7 +1746,7 @@ class NeptuneDBGraphStore(GraphStore):
         SELECT DISTINCT ?c ?backend WHERE {{
           VALUES ?c {{ {" ".join(_iri(u) for u in uris)} }}
           GRAPH ?g {{
-            ?c {_iri(_SCL + "isMapped")} ?mapped .
+            ?c {_iri(_SCL + "isMapped")} true .
             OPTIONAL {{ ?c {_iri(_SCL + "queryBackend")} ?backend }}
           }}
           FILTER(STRSTARTS(STR(?g), "{_esc(ns_prefix)}"))
@@ -1956,7 +2142,7 @@ class NeptuneDBGraphStore(GraphStore):
                 OPTIONAL {{ ?classUri rdfs:label ?anyLabel }}
                 OPTIONAL {{ ?classUri <{_SCL}isMapped> ?mapped }}
               }}
-              FILTER(STRSTARTS(STR(?g), "{ns_prefix}"))
+              FILTER(STRSTARTS(STR(?g), "{ns_prefix}")){_unless_governed_hidden("g", namespace)}
               {prefix_filter}
             }}
             GROUP BY ?classUri
@@ -1971,7 +2157,7 @@ class NeptuneDBGraphStore(GraphStore):
             OPTIONAL {{ ?classUri rdfs:comment ?classDescription }}
             OPTIONAL {{ ?classUri rdfs:subClassOf ?parentClass }}
           }}
-          FILTER(STRSTARTS(STR(?g2), "{ns_prefix}"))
+          FILTER(STRSTARTS(STR(?g2), "{ns_prefix}")){_unless_governed_hidden("g2", namespace)}
         }}
         ORDER BY ?mappedRank ?sortKey ?classUri
         """
@@ -2014,7 +2200,7 @@ class NeptuneDBGraphStore(GraphStore):
                 OPTIONAL {{ ?propUri rdfs:range ?range }}
                 OPTIONAL {{ ?propUri rdfs:comment ?propDescription }}
               }}
-              FILTER(STRSTARTS(STR(?g), "{ns_prefix}"))
+              FILTER(STRSTARTS(STR(?g), "{ns_prefix}")){_unless_governed_hidden("g", namespace)}
             }}
             ORDER BY ?propLabel
             LIMIT {max_results * 5}

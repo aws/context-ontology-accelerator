@@ -13,6 +13,7 @@ from __future__ import annotations
 import pytest
 from coa_sources.database.connectors.filters import (
     GLOB_SYNTAX_HINT,
+    athena_federation_addressable,
     compile_filter,
     glob_suggestion,
     looks_like_regex,
@@ -161,3 +162,13 @@ def test_unmatched_regex_warning_only_for_a_regex_that_had_no_effect():
 def test_unmatched_regex_warning_is_silent_for_an_empty_listing():
     """An empty database or schema gave the filter nothing to match: not a mistake."""
     assert unmatched_regex_warning("^b$", "table_exclude_filter", []) is None
+
+
+@pytest.mark.parametrize("name", ["sales", "SALES_2026", "col_1", "_private"])
+def test_plain_ascii_identifiers_are_federation_addressable(name):
+    assert athena_federation_addressable(name) is True
+
+
+@pytest.mark.parametrize("name", ["T_売上集計", "対象年月", "SALES#2026", "sales-2026", "sales 2026", "sales$", ""])
+def test_non_ascii_punctuated_or_empty_identifiers_are_not_federation_addressable(name):
+    assert athena_federation_addressable(name) is False

@@ -234,14 +234,22 @@ class TestListSourcesReturnsItems:
 
 @pytest.mark.unit
 class TestListSourcesSourceTypeFilter:
-    def test_filter_by_database(self, aws_env):
-        """sourceType=DATABASE returns only DATABASE sources via BySourceType GSI."""
+    @pytest.mark.parametrize(
+        ("source_sub_type", "case_source_sub_type", "source_type", "expected"),
+        [
+            # sourceType=DATABASE returns only DATABASE sources via BySourceType GSI.
+            pytest.param("GLUE_DATABASE", "S3", "DATABASE", "db-src", id="filter_by_database"),
+            # sourceType=DOCUMENTS returns only DOCUMENTS sources.
+            pytest.param("JDBC_DATABASE", "LOCAL_UPLOAD", "DOCUMENTS", "doc-src", id="filter_by_documents"),
+        ],
+    )
+    def test_filter_by(self, aws_env, source_sub_type, case_source_sub_type, source_type, expected):
         _put_source(
             aws_env["table"],
             _NAMESPACE_ID,
             "db-src",
             source_type="DATABASE",
-            source_sub_type="GLUE_DATABASE",
+            source_sub_type=source_sub_type,
             created_at="2026-05-01T00:00:00Z",
         )
         _put_source(
@@ -249,46 +257,18 @@ class TestListSourcesSourceTypeFilter:
             _NAMESPACE_ID,
             "doc-src",
             source_type="DOCUMENTS",
-            source_sub_type="S3",
+            source_sub_type=case_source_sub_type,
             created_at="2026-04-01T00:00:00Z",
         )
 
         event = _make_event(
-            "GET", _LIST_RESOURCE, path_params={"namespaceId": _NAMESPACE_ID}, query_params={"sourceType": "DATABASE"}
+            "GET", _LIST_RESOURCE, path_params={"namespaceId": _NAMESPACE_ID}, query_params={"sourceType": source_type}
         )
         status, body = _parse_response(aws_env["handler"](event, None))
 
         assert status == 200
         assert len(body["items"]) == 1
-        assert body["items"][0]["sourceId"] == "db-src"
-
-    def test_filter_by_documents(self, aws_env):
-        """sourceType=DOCUMENTS returns only DOCUMENTS sources."""
-        _put_source(
-            aws_env["table"],
-            _NAMESPACE_ID,
-            "db-src",
-            source_type="DATABASE",
-            source_sub_type="JDBC_DATABASE",
-            created_at="2026-05-01T00:00:00Z",
-        )
-        _put_source(
-            aws_env["table"],
-            _NAMESPACE_ID,
-            "doc-src",
-            source_type="DOCUMENTS",
-            source_sub_type="LOCAL_UPLOAD",
-            created_at="2026-04-01T00:00:00Z",
-        )
-
-        event = _make_event(
-            "GET", _LIST_RESOURCE, path_params={"namespaceId": _NAMESPACE_ID}, query_params={"sourceType": "DOCUMENTS"}
-        )
-        status, body = _parse_response(aws_env["handler"](event, None))
-
-        assert status == 200
-        assert len(body["items"]) == 1
-        assert body["items"][0]["sourceId"] == "doc-src"
+        assert body["items"][0]["sourceId"] == expected
 
 
 @pytest.mark.unit
@@ -408,29 +388,20 @@ class TestValidation:
         assert status == 400
         assert "namespaceId" in body.get("error", "")
 
-    def test_invalid_max_results_string(self, aws_env):
-        """Non-integer maxResults → 400."""
+    @pytest.mark.parametrize(
+        ("value_2", "max_results"),
+        [
+            # Non-integer maxResults → 400.
+            pytest.param("maxResults", "abc", id="invalid_max_results_string"),
+            # maxResults > 100 → 400.
+            pytest.param("maxResults", "200", id="max_results_out_of_range"),
+            # Malformed nextToken → 400.
+            pytest.param("nextToken", "not-valid-base64!!!", id="invalid_next_token"),
+        ],
+    )
+    def test_invalid_max_results_string_cases(self, aws_env, value_2, max_results):
         event = _make_event(
-            "GET", _LIST_RESOURCE, path_params={"namespaceId": _NAMESPACE_ID}, query_params={"maxResults": "abc"}
-        )
-        status, body = _parse_response(aws_env["handler"](event, None))
-        assert status == 400
-
-    def test_max_results_out_of_range(self, aws_env):
-        """maxResults > 100 → 400."""
-        event = _make_event(
-            "GET", _LIST_RESOURCE, path_params={"namespaceId": _NAMESPACE_ID}, query_params={"maxResults": "200"}
-        )
-        status, body = _parse_response(aws_env["handler"](event, None))
-        assert status == 400
-
-    def test_invalid_next_token(self, aws_env):
-        """Malformed nextToken → 400."""
-        event = _make_event(
-            "GET",
-            _LIST_RESOURCE,
-            path_params={"namespaceId": _NAMESPACE_ID},
-            query_params={"nextToken": "not-valid-base64!!!"},
+            "GET", _LIST_RESOURCE, path_params={"namespaceId": _NAMESPACE_ID}, query_params={value_2: max_results}
         )
         status, body = _parse_response(aws_env["handler"](event, None))
         assert status == 400
@@ -814,6 +785,35 @@ class TestListIsUnaffectedBySubType:
         assert item["sourceSubType"] == "CUSTOM_CONNECTOR"
         for field in ("glueConfiguration", "jdbcConfiguration", "customConnectorConfiguration", "configuration"):
             assert field not in item
+
+    def test_graph_source_lists_next_to_a_glue_source(self, aws_env):
+        """Scan > Sources lists a namespace holding an RDF_SPARQL row; its response
+        validation used to reject the whole page for that one row."""
+        _put_source(aws_env["table"], _NAMESPACE_ID, "src-glue", name="sales-glue", created_at="2026-01-01T00:00:00Z")
+        _put_source(
+            aws_env["table"],
+            _NAMESPACE_ID,
+            "src-graph",
+            name="affinity-graph",
+            source_sub_type="RDF_SPARQL",
+            created_at="2026-01-02T00:00:00Z",
+            configuration={
+                "store": "neptune",
+                "dataEndpoint": "coa-dev-neptune.cluster-abc.us-west-2.neptune.amazonaws.com",
+                "region": "us-west-2",
+                "dataNamedGraph": "https://example.test/affinity/graph",
+                "authMode": "sigv4",
+            },
+        )
+        event = _make_event("GET", _LIST_RESOURCE, path_params={"namespaceId": _NAMESPACE_ID})
+        status, body = _parse_response(aws_env["handler"](event, None))
+
+        assert status == 200, body
+        assert {i["sourceId"]: i["sourceSubType"] for i in body["items"]} == {
+            "src-glue": "GLUE_DATABASE",
+            "src-graph": "RDF_SPARQL",
+        }
+        assert "sparqlConfiguration" not in next(i for i in body["items"] if i["sourceId"] == "src-graph")
 
 
 @pytest.mark.unit

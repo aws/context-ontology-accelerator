@@ -31,6 +31,7 @@ const VPC_PYTHON_DOCKERFILES = [
   "packages/context-manager/Dockerfile",
   "packages/ontology-engine/Dockerfile",
   "packages/sources/database/enrichment/Dockerfile",
+  "packages/sources/documents/preprocessing/Dockerfile",
   "packages/sources/documents/kg-build/Dockerfile",
 ];
 
@@ -81,14 +82,12 @@ describe("resolvePreferIpv4BuildArgs", () => {
 
 const TEST_ENV = { account: "123456789012", region: "us-east-1" };
 
-// No `*_image_uri` for the four VPC images, so CDK builds each one as a Docker
-// image asset. The preprocessing Lambda image stays pre-built. Staging is off
+// No `*_image_uri` for the VPC images, so CDK builds each one as a Docker
+// image asset. Staging is off
 // so synth records the build args without copying the repo-root build context.
 const ASSET_CONTEXT = {
   ecr_repository_arn: "arn:aws:ecr:us-east-1:123456789012:repository/coa-test",
   ecr_repository_name: "coa-test",
-  sources_preprocessing_image_uri:
-    "123456789012.dkr.ecr.us-east-1.amazonaws.com/coa-test:preprocessing-test",
   "aws:cdk:bundling-stacks": [],
   "aws:cdk:disable-asset-staging": true,
 };
@@ -98,6 +97,7 @@ const PREBUILT_IMAGE_KEYS = [
   "context_manager_image_uri",
   "ontology_engine_image_uri",
   "sources_db_enrichment_image_uri",
+  "sources_preprocessing_image_uri",
   "sources_kg_build_image_uri",
 ];
 const PREBUILT_CONTEXT = Object.fromEntries(
@@ -132,12 +132,14 @@ function buildStacks(context: Record<string, unknown>): {
       vpc,
       aossSecurityGroup: sg("AossSG"),
       neptuneSecurityGroup: sg("NeptuneSG"),
+      vkgSecurityGroup: sg("VkgSG"),
       lambdaSecurityGroup: sg("LambdaSG"),
       neptuneClusterArn:
         "arn:aws:neptune-db:us-east-1:123456789012:cluster:test-cluster/*",
       neptuneEndpoint:
         "test-cluster.cluster-abc.us-east-1.neptune.amazonaws.com",
       ontologyBucketArn: "arn:aws:s3:::coa-dev-ontology-artifacts",
+      ontologyBucketName: "coa-dev-ontology-artifacts",
       vkgEndpoint: "http://vkg.coa-dev-services.local:8080",
       rolesTable,
       resourceRoleMappingsTable,
@@ -163,6 +165,7 @@ function buildStacks(context: Record<string, unknown>): {
       ),
       smusDomainId: "dzd-test123",
       allowedOrigin: "https://test.example.com",
+      resourceRoleMappingsTable,
     }),
     new SourcesStack(app, "Sources", {
       network,
@@ -200,6 +203,7 @@ describe("PREFER_IPV4 build arg on the image assets", () => {
     ["Mcp", "packages/context-manager/Dockerfile", value],
     ["Ontology", "packages/ontology-engine/Dockerfile", value],
     ["Sources", "packages/sources/database/enrichment/Dockerfile", value],
+    ["Sources", "packages/sources/documents/preprocessing/Dockerfile", value],
     ["Sources", "packages/sources/documents/kg-build/Dockerfile", value],
   ];
 
@@ -239,6 +243,7 @@ describe("prefer_ipv4 with pre-built images", () => {
       "context_manager_image_uri",
       "ontology_engine_image_uri",
       "sources_db_enrichment_image_uri",
+      "sources_preprocessing_image_uri",
       "sources_kg_build_image_uri",
     ]);
   });

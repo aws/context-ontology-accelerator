@@ -3,4 +3,4 @@
 
 """COA Workflow Agents: agents that drive COA workflows through the COA REST API."""
 
-__version__ = "0.3.11"
+__version__ = "0.4.0"

@@ -1,0 +1,20 @@
+1. Which German members on the elite plan have never done a yoga workout?
+2. Show me members who signed up before 2021 but haven't logged any workouts at all.
+3. How many members are there per plan, broken down by country?
+4. List female members aged 40 who follow coach alex.
+5. Which members do any boxing or any strength workouts in berlin?
+6. French members who joined since 2023 and have no cycling sessions on record.
+7. Running vs swimming: how many members have done each, split by plan?
+8. Members exactly 28 years old on the basic plan who follow any coach.
+9. Give me Canadian members who have never worked out in toronto.
+10. Which members signed up in 2020 or 2022 and do pilates?
+11. Count of members by country who have logged at least one hiit workout in london.
+12. Australian members aged 35 who don't follow jordan or casey.
+13. Show elite-plan members who have never followed a coach.
+14. Members who do yoga in paris but have never done anything in nyc.
+15. How many Indian members per signup year are on the plus plan?
+16. Male members who do both running and cycling, grouped by studio city.
+17. UK members with no workouts in mumbai, aged over 50.
+18. Which members follow sam or riley and have done swimming since 2024?
+19. Compare average age of members on basic vs elite, per country.
+20. German or French members who signed up before 2022 and have never done strength training.

@@ -1055,6 +1055,15 @@ export const TableDetail: React.FC = () => {
       {data.added && !data.rescanDiff && <NewTablePanel />}
       {data.pendingDeletion && <DroppedTablePanel />}
 
+      {/* Federated sources (Snowflake, Oracle, ...) query through Athena, which
+          cannot address identifiers with non-ASCII characters, punctuation, or
+          spaces. Such a table is discoverable and reviewable but not queryable. */}
+      {data.queryWarning && (
+        <Alert type="warning" header={t("This table is not queryable")}>
+          {data.queryWarning}
+        </Alert>
+      )}
+
       <Container
         header={
           <Header

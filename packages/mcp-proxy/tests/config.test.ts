@@ -24,6 +24,7 @@ const ENV_KEYS = [
   "SCL_ISSUER",
   "SCL_RUNTIME_ARN",
   "SCL_RUNTIME_URL",
+  "SCL_SCOPE",
 ];
 
 describe("resolveConfig", () => {
@@ -49,6 +50,7 @@ describe("resolveConfig", () => {
     process.env.SCL_CLIENT_ID = "cid";
     process.env.SCL_ISSUER = "https://issuer.example";
     process.env.SCL_RUNTIME_URL = "https://runtime.example/invoke";
+    process.env.SCL_SCOPE = "openid email profile";
     process.env.AWS_REGION = "eu-west-1";
 
     const cfg = await resolveConfig();
@@ -60,7 +62,87 @@ describe("resolveConfig", () => {
       runtimeArn: "",
       runtimeUrl: "https://runtime.example/invoke",
       region: "eu-west-1",
+      scope: "openid email profile",
     });
+  });
+
+  it("reads the OAuth scope from SSM during discovery", async () => {
+    process.env.SCL_RUNTIME_URL = "https://runtime.example/invoke";
+    sendMock.mockImplementation((cmd: { input: { Name: string } }) => {
+      const values: Record<string, string> = {
+        "/coa/mcp-client-id": "ssm-client",
+        "/coa/issuer": "https://ssm-issuer",
+        "/coa/authentication-scopes": "openid email profile groups",
+      };
+      return Promise.resolve({ Parameter: { Value: values[cmd.input.Name] ?? "" } });
+    });
+
+    const cfg = await resolveConfig();
+
+    expect(cfg.scope).toBe("openid email profile groups");
+  });
+
+  it("defaults the scope to the standard scopes when SSM has none", async () => {
+    process.env.SCL_RUNTIME_URL = "https://runtime.example/invoke";
+    sendMock.mockImplementation((cmd: { input: { Name: string } }) => {
+      const values: Record<string, string> = {
+        "/coa/mcp-client-id": "ssm-client",
+        "/coa/issuer": "https://ssm-issuer",
+      };
+      return Promise.resolve({ Parameter: { Value: values[cmd.input.Name] ?? "" } });
+    });
+
+    const cfg = await resolveConfig();
+
+    expect(cfg.scope).toBe("openid email profile");
+  });
+
+  it("honors SCL_SCOPE without consulting SSM for the scope", async () => {
+    process.env.SCL_CLIENT_ID = "cid";
+    process.env.SCL_ISSUER = "iss";
+    process.env.SCL_RUNTIME_URL = "https://runtime.example/invoke";
+    process.env.SCL_SCOPE = "openid custom_scope";
+
+    const cfg = await resolveConfig();
+
+    expect(sendMock).not.toHaveBeenCalled();
+    expect(cfg.scope).toBe("openid custom_scope");
+  });
+
+  it("queries SSM for the OAuth scope even when clientId, issuer and runtime all come from env vars", async () => {
+    // Regression guard: the scope lookup must not be gated behind the other
+    // three fields being incomplete, or a deploy whose extraScopes changed
+    // after clientId/issuer/runtimeUrl were pinned via env vars would silently
+    // keep requesting the default scopes forever.
+    process.env.SCL_CLIENT_ID = "cid";
+    process.env.SCL_ISSUER = "iss";
+    process.env.SCL_RUNTIME_URL = "https://runtime.example/invoke";
+    const seen: string[] = [];
+    sendMock.mockImplementation((cmd: { input: { Name: string } }) => {
+      seen.push(cmd.input.Name);
+      const values: Record<string, string> = {
+        "/coa/authentication-scopes": "openid email profile groups",
+      };
+      return Promise.resolve({ Parameter: { Value: values[cmd.input.Name] ?? "" } });
+    });
+
+    const cfg = await resolveConfig();
+
+    expect(seen).toEqual(["/coa/authentication-scopes"]);
+    expect(cfg.scope).toBe("openid email profile groups");
+  });
+
+  it("logs when no SCL_SCOPE or SSM value is found, falling back to the default scopes", async () => {
+    process.env.SCL_CLIENT_ID = "cid";
+    process.env.SCL_ISSUER = "iss";
+    process.env.SCL_RUNTIME_URL = "https://runtime.example/invoke";
+    sendMock.mockResolvedValue({ Parameter: { Value: "" } });
+    const errSpy = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+
+    const cfg = await resolveConfig();
+
+    expect(cfg.scope).toBe("openid email profile");
+    expect(errSpy).toHaveBeenCalledWith(expect.stringContaining("default scopes"));
   });
 
   it("derives the AgentCore runtime URL from the ARN when no URL is given", async () => {

@@ -302,6 +302,45 @@ describe("VocabularyReviewPanel", () => {
     expect(onChange).not.toHaveBeenCalled();
   });
 
+  it("does not apply a dialog that was open when the proposal became read-only", () => {
+    const { onChange, rerender } = renderPanel();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Add variant to 顧客" }),
+    );
+    fireEvent.change(
+      within(screen.getByRole("dialog")).getByLabelText("Label"),
+      { target: { value: "取引先" } },
+    );
+    // A reload after a refused save can bring a new Turtle and the lock together.
+    rerender(
+      <VocabularyReviewPanel
+        turtle={`${TURTLE}\n<${EX}Account> <http://www.w3.org/2004/02/skos/core#altLabel> "勘定"@ja .`}
+        termIris={CUSTOMER_TERMS}
+        isReadOnly
+        onChange={onChange}
+      />,
+    );
+    const dialog = screen.getByRole("dialog");
+    expect(
+      within(dialog).getByText(
+        "This proposal can no longer be edited here. Close this dialog.",
+      ),
+    ).toBeTruthy();
+    expect(
+      within(dialog).queryByText(
+        "The proposal changed while this dialog was open. Close it and try again.",
+      ),
+    ).toBeNull();
+    const apply = within(dialog).getByRole("button", { name: "Apply" });
+    expect(apply).toBeDisabled();
+    fireEvent.click(apply);
+    fireEvent.keyDown(within(dialog).getByLabelText("Label"), {
+      key: "Enter",
+      keyCode: 13,
+    });
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
   it("does not offer Apply for a blank label", () => {
     renderPanel();
     fireEvent.click(

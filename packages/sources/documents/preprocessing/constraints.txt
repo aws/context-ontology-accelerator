@@ -2,5 +2,6 @@
 # pulling the full CUDA variant (~4 GB nvidia-* packages).
 # Must use --extra-index-url https://download.pytorch.org/whl/cpu when installing.
 torch==2.13.0+cpu
-# torch brings in setuptools; 83.0.0 fixes CVE-2026-59890 (and has no pkg_resources).
-setuptools>=83
+# torch brings in setuptools; 83.0.0 fixes CVE-2026-59890 (and has no pkg_resources), 84.2.1
+# fixes GHSA-xmj3-9gf7-h52w.
+setuptools>=84.2.1

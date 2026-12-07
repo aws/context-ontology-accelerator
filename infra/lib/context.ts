@@ -169,6 +169,46 @@ export function resolveLambdaReservedConcurrency(
   return value === 0 ? undefined : value;
 }
 
+export const DEFAULT_QUERY_INTEGRATION_TIMEOUT_S = 29;
+
+/** Regional REST integrations above 29 seconds require an approved API Gateway quota in the deployment Region. */
+export function resolveQueryIntegration(node: Node): {
+  timeoutSeconds: number;
+  endpointType: "EDGE" | "REGIONAL";
+} {
+  const rawEndpoint: unknown =
+    node.tryGetContext("api_endpoint_type") ?? "EDGE";
+  const endpointType =
+    typeof rawEndpoint === "string" ? rawEndpoint.toUpperCase() : undefined;
+  if (endpointType !== "EDGE" && endpointType !== "REGIONAL") {
+    throw new Error("api_endpoint_type must be EDGE or REGIONAL");
+  }
+  const value: unknown =
+    node.tryGetContext("query_integration_timeout_s") ??
+    DEFAULT_QUERY_INTEGRATION_TIMEOUT_S;
+  const timeoutSeconds =
+    typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
+  if (
+    typeof timeoutSeconds !== "number" ||
+    !Number.isInteger(timeoutSeconds) ||
+    timeoutSeconds < DEFAULT_QUERY_INTEGRATION_TIMEOUT_S ||
+    timeoutSeconds > 120
+  ) {
+    throw new Error(
+      "query_integration_timeout_s must be a whole number from 29 through 120",
+    );
+  }
+  if (
+    timeoutSeconds > DEFAULT_QUERY_INTEGRATION_TIMEOUT_S &&
+    endpointType !== "REGIONAL"
+  ) {
+    throw new Error(
+      "query_integration_timeout_s above 29 requires api_endpoint_type=REGIONAL and an approved API Gateway integration timeout quota",
+    );
+  }
+  return { timeoutSeconds, endpointType };
+}
+
 /** Resolved Bedrock Guardrails safeguard tier (see {@link resolveGuardrailTier}). */
 export interface GuardrailTier {
   /** CloudFormation tier name for the content and topic policies. */
@@ -289,4 +329,74 @@ export function resolvePreferIpv4BuildArgs(
     );
   }
   return { PREFER_IPV4: value };
+}
+
+/**
+ * Warn at synth when env contains '-'. Grants match this environment's resources by name (`{prefix}-{env}-*`), so with
+ * a '-' in env another environment's grants can match it: `dev`'s also match an environment named `dev-x`. A warning,
+ * not a refusal, as an existing deployment may have such a name.
+ */
+export function warnOnHyphenatedEnv(scope: Construct): void {
+  const { envName } = resolveContext(scope.node);
+  if (!String(envName).includes("-")) return;
+  cdk.Annotations.of(scope).addWarningV2(
+    "coa:envNameHyphen",
+    `env ${JSON.stringify(envName)} contains '-': another environment's name-matched grants ({prefix}-{env}-*) in ` +
+      `the same account can match this one's resources (for example "dev"'s match "dev-x"). Prefer an env name ` +
+      "without '-' for a new deployment.",
+  );
+}
+
+/**
+ * Warn at synth when resource_prefix contains '-'. Grants match this deployment's resources by name
+ * (`{prefix}-{env}-*`; `{prefix}_{env}_*` for Glue), and the env name may contain a hyphen too (warned above): prefix
+ * `coa` with env `dev` also matches prefix `coa-dev` with env `x`. A warning, not a refusal, until every deployment's
+ * prefix is known.
+ */
+export function warnOnHyphenatedPrefix(scope: Construct): void {
+  const { prefix } = resolveContext(scope.node);
+  if (!prefix.includes("-")) return;
+  cdk.Annotations.of(scope).addWarningV2(
+    "coa:resourcePrefixHyphen",
+    `resource_prefix "${prefix}" contains '-': this deployment's name-matched grants ({prefix}-{env}-*) can also ` +
+      "match another deployment in the same account whose prefix starts with this one's plus a hyphen. Prefer a " +
+      "prefix without '-' when deployments share an account.",
+  );
+}
+
+/** Context keys of removed switches whose feature is now always on, with the feature each one named. */
+const RETIRED_CONTEXT_KEYS: Readonly<Record<string, string>> = {
+  evaluate_api: "the governed-metrics API",
+  graph_sources: "graph sources",
+  metric_interchange: "metric interchange",
+};
+
+/** Fails the synth when a removed switch is still set, with any value, so it is not silently ignored. */
+export function assertNoRetiredContextKeys(node: Node): void {
+  for (const [key, feature] of Object.entries(RETIRED_CONTEXT_KEYS)) {
+    if (node.tryGetContext(key) !== undefined) {
+      throw new Error(
+        `${key} was removed: ${feature} is always on. Remove the setting.`,
+      );
+    }
+  }
+}
+
+/**
+ * A CDK context flag: true or false, as a JSON boolean (cdk.json) or the string "true" or "false" in any case,
+ * trimmed (`-c key=value`, a deploy context file); absent, it reads as `fallback`. Anything else fails the synth,
+ * naming the key, where a loose comparison read "0" or "off" as on for a negated flag and "1" or "yes" as off for
+ * a guard.
+ */
+export function contextFlag(
+  node: Node,
+  key: string,
+  fallback: boolean,
+): boolean {
+  const value = node.tryGetContext(key);
+  if (value === undefined) return fallback;
+  const text = typeof value === "string" ? value.trim().toLowerCase() : value;
+  if (text === true || text === "true") return true;
+  if (text === false || text === "false") return false;
+  throw new Error(`${key} must be true or false, got ${JSON.stringify(value)}`);
 }

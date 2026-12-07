@@ -1,7 +1,7 @@
 # The Lambdas install from requirements.lock.txt (hash-pinned), not this file.
 # After editing it, run scripts/relock-python-requirements.sh.
 cedarpy>=4.12.1
-pydantic>=2.13.5
+pydantic>=2.14.2
 pydantic-settings>=2.15.0
 structlog>=24.4.0
 cryptography>=50.0.2

@@ -3,7 +3,7 @@
 
 """Control Plane package."""
 
-__version__ = "0.3.11"
+__version__ = "0.4.0"
 
 from coa_control_plane.metadata_store import (
     AssetResult,

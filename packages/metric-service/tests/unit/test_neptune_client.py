@@ -5,10 +5,13 @@
 
 from __future__ import annotations
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from coa_common.constants import GRAPH_BASE_URI, URN_PREFIX
+from coa_common.fragment_contract import Filter, FragmentSpec, Join, JoinOn, MetricMeasure, MetricParameter
+from coa_common.read_deadline import read_deadline
+from coa_metrics import neptune_client
 from coa_metrics.neptune_client import (
     COA_VOCAB,
     OWL,
@@ -92,8 +95,9 @@ class TestCreateMetric:
         mock_query.return_value = {"boolean": True}  # base vocabulary already seeded
         client.create_metric("test-ns", sample_metric)
 
-        mock_update.assert_called_once()
-        sparql = mock_update.call_args[0][0]
+        insert, release = (call.args[0] for call in mock_update.call_args_list)  # the write, then its token dropped
+        assert release.startswith("DELETE DATA") and "writeToken" in release
+        sparql = insert
 
         assert "GRAPH" in sparql
         assert "test-ns" in sparql
@@ -171,12 +175,43 @@ class TestGetMetric:
         mock_query.return_value = {"results": {"bindings": []}}
         assert client.get_metric("test-ns", "nonexistent") is None
 
+    @patch("coa_metrics.neptune_client._sparql_query")
+    def test_an_unparseable_fragment_is_logged_without_the_metric_name(
+        self, mock_query: patch, client: MetricNeptuneClient
+    ) -> None:
+        """Every reader (an export among them) parses a metric before any grant screens it, so the log must not
+        name a metric the caller may not see."""
+        mock_query.return_value = {
+            "results": {
+                "bindings": [
+                    {"p": {"value": COA_VOCAB + "dataSourceId"}, "o": {"value": "ds-1"}},
+                    {"p": {"value": COA_VOCAB + "fragmentSpec"}, "o": {"value": "{not json"}},
+                ]
+            }
+        }
+        with patch.object(neptune_client, "logger", MagicMock()) as log:
+            metric = client.get_metric("test-ns", "hidden_margin")
+        assert metric is not None
+        assert metric.fragment is None
+        assert [c.args[0] for c in log.method_calls] == ["metric_fragment_unparseable"]
+        assert "hidden_margin" not in repr(log.method_calls)
+
 
 class TestListMetrics:
     @patch("coa_metrics.neptune_client._sparql_query")
+    def test_delete_all_lists_full_names(self, query: MagicMock, client: MetricNeptuneClient) -> None:
+        names = ["revenue", "regional:revenue"]
+        query.return_value = {
+            "results": {"bindings": [{"s": {"value": f"urn:{URN_PREFIX}:ns:metric:{n}"}} for n in names]}
+        }
+        assert client.list_metric_names("ns") == names
+        client.list_metric_names("ns", name=names[1], limit=1)
+        assert f"VALUES ?s {{ <urn:{URN_PREFIX}:ns:metric:regional:revenue> }}" in query.call_args.args[0]
+
+    @patch("coa_metrics.neptune_client._sparql_query")
     def test_list_with_no_filters(self, mock_query: patch, client: MetricNeptuneClient) -> None:
         mock_query.side_effect = [
-            {"results": {"bindings": [{"s": {"value": f"urn:{URN_PREFIX}:test-ns:metric:revenue"}}]}},
+            {"results": {"bindings": [{"s": {"value": f"urn:{URN_PREFIX}:test-ns:metric:regional:revenue"}}]}},
             {
                 "results": {
                     "bindings": [
@@ -194,10 +229,15 @@ class TestListMetrics:
 
         metrics = client.list_metrics("test-ns")
         assert len(metrics) == 1
-        assert metrics[0].name == "revenue"
+        assert metrics[0].name == "regional:revenue"
 
 
 class TestGetMetricsBulk:
+    @patch("coa_metrics.neptune_client._sparql_query")
+    def test_an_empty_selection_reads_nothing(self, query: MagicMock, client: MetricNeptuneClient) -> None:
+        assert client.get_metrics_bulk("test-ns", names=[]) == []
+        query.assert_not_called()
+
     @patch("coa_metrics.neptune_client._sparql_query")
     def test_bulk_issues_single_query_for_multiple_metrics(
         self, mock_query: patch, client: MetricNeptuneClient
@@ -207,17 +247,17 @@ class TestGetMetricsBulk:
             "results": {
                 "bindings": [
                     {
-                        "s": {"value": f"urn:{URN_PREFIX}:test-ns:metric:revenue"},
+                        "s": {"value": f"urn:{URN_PREFIX}:test-ns:metric:regional:revenue"},
                         "p": {"value": RDFS + "comment"},
                         "o": {"value": "Revenue"},
                     },
                     {
-                        "s": {"value": f"urn:{URN_PREFIX}:test-ns:metric:revenue"},
+                        "s": {"value": f"urn:{URN_PREFIX}:test-ns:metric:regional:revenue"},
                         "p": {"value": COA_VOCAB + "dataSourceId"},
                         "o": {"value": "ds-1"},
                     },
                     {
-                        "s": {"value": f"urn:{URN_PREFIX}:test-ns:metric:revenue"},
+                        "s": {"value": f"urn:{URN_PREFIX}:test-ns:metric:regional:revenue"},
                         "p": {"value": COA_VOCAB + "expressionDialects"},
                         "o": {"value": '[{"dialect": "trino", "expression": "SUM(x)"}]'},
                     },
@@ -245,9 +285,9 @@ class TestGetMetricsBulk:
         # Exactly one round-trip regardless of metric count.
         mock_query.assert_called_once()
         names = {m.name for m in metrics}
-        assert names == {"revenue", "orders_count"}
+        assert names == {"regional:revenue", "orders_count"}
         by_name = {m.name: m for m in metrics}
-        assert by_name["revenue"].description == "Revenue"
+        assert by_name["regional:revenue"].description == "Revenue"
         assert by_name["orders_count"].description == "Order count"
 
     @patch("coa_metrics.neptune_client._sparql_query")
@@ -490,3 +530,88 @@ class TestResolveClassUris:
         }
         result = client.resolve_class_uris("ns", ["http://full.uri/X", "Order"])
         assert result == ["http://full.uri/X", "http://example.org/Order"]
+
+
+class TestFragmentSpecRoundTrip:
+    """A fragment metric survives _build_triples -> _parse_metric unchanged."""
+
+    def _fragment_metric(self) -> MetricDefinition:
+        return MetricDefinition(
+            name="affinity_to",
+            description="members with affinity to a topic",
+            expression_dialects=[],
+            data_source_id="ds-abc123",
+            source_table="members",
+            fragment=FragmentSpec(
+                member_key="m.id",
+                joins=[Join("affinities", "a", [JoinOn("a.member_id", "m.id")], "many_to_one")],
+                filters=[
+                    Filter(column="a.topic_id", op="eq", param="topic"),
+                    Filter(column="a.score", op="gt", param="threshold"),
+                ],
+                parameters=[
+                    MetricParameter(name="topic", type="entity", entity_class="topic"),
+                    # Values travel as strings on the real wire path (Smithy String), not Python floats.
+                    MetricParameter(name="threshold", type="number", default="0.5", minimum=0, maximum=1),
+                ],
+                presets={"interested in": {"threshold": "0.5"}, "fanatics": {"threshold": "0.8"}},
+                dimensions={"region": "m.region", "studio_city": "w.studio_city"},
+                dimension_joins={"studio_city": Join("workouts", "w", [JoinOn("w.member_id", "m.id")], "one_to_many")},
+                subject=["subscribers"],
+                numeric=["age"],
+                measures=[
+                    MetricMeasure(
+                        name="orders",
+                        agg="count",
+                        joins=[Join("orders", "o", [JoinOn("o.member_id", "m.id")])],
+                        filters=[Filter(column="o.status", op="eq", value="paid")],
+                    )
+                ],
+            ),
+        )
+
+    def _reparse(self, client: MetricNeptuneClient, metric: MetricDefinition) -> MetricDefinition:
+        """Turn the metric's triples ("<s> <p> o .") back into SELECT bindings and parse them."""
+        bindings: list[dict] = []
+        for t in client._build_triples("test-ns", metric):
+            _, rest = t[:-2].split(" ", 1)
+            p_iri, o_raw = rest.split(" ", 1)
+            if o_raw.startswith('"'):
+                lit = o_raw[1 : o_raw.rindex('"')]
+                o_val = lit.replace('\\"', '"').replace("\\\\", "\\").replace("\\n", "\n")
+            else:
+                o_val = o_raw[1:-1]
+            bindings.append({"p": {"value": p_iri[1:-1]}, "o": {"value": o_val}})
+        return client._parse_metric(metric.name, bindings)
+
+    def test_fragment_survives_round_trip(self, client: MetricNeptuneClient) -> None:
+        original = self._fragment_metric()
+        parsed = self._reparse(client, original)
+        assert parsed.fragment == original.fragment
+
+    def test_full_metric_has_no_fragment(self, client: MetricNeptuneClient, sample_metric: MetricDefinition) -> None:
+        parsed = self._reparse(client, sample_metric)
+        assert parsed.fragment is None
+
+    def test_unparseable_fragment_is_dropped_not_raised(self, client: MetricNeptuneClient) -> None:
+        skewed = '{"member_key": "m.id", "joins": [{"x": 1}]}'
+        parsed = client._parse_metric("skewed", [{"p": {"value": COA_VOCAB + "fragmentSpec"}, "o": {"value": skewed}}])
+        assert parsed.fragment is None
+
+
+def test_scoped_catalog_read_spends_the_remaining_transport_budget(monkeypatch):
+    client = MagicMock()
+    monkeypatch.setattr(neptune_client, "NEPTUNE_ENDPOINT", "https://example.invalid")
+    monkeypatch.setattr(neptune_client, "_sign", lambda *_: {})
+    monkeypatch.setattr(neptune_client.httpx, "Client", client)
+    response = client.return_value.__enter__.return_value.post.return_value
+    response.status_code = 200
+    remaining = 0.05
+    with read_deadline(lambda: remaining):
+        neptune_client._sparql_query("ASK {}")
+        timeout = client.call_args.kwargs["timeout"]
+        assert timeout.connect == timeout.read == 0.05
+        remaining = 0
+        with pytest.raises(TimeoutError):
+            neptune_client._sparql_query("ASK {}")
+    client.assert_called_once()

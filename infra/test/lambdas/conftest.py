@@ -55,7 +55,7 @@ def _mock_metric_and_autoscaling_clients(monkeypatch):
     real_client = boto3.client
 
     def fake_client(name, *args, **kwargs):
-        if name in ("cloudwatch", "logs", "application-autoscaling", "lambda"):
+        if name in ("cloudwatch", "logs", "application-autoscaling", "lambda", "iam"):
             return MagicMock()
         return real_client(name, *args, **kwargs)
 

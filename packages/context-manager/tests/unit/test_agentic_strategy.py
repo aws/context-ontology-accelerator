@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import sys
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from coa_serve.exceptions import AccessDeniedError
@@ -22,6 +22,14 @@ from coa_serve.step_ids import StepId
 from coa_serve.tier2.strategy import StrategyContext, StrategyOption
 
 from .strands_fake import install_fake_strands
+
+
+@pytest.fixture(autouse=True)
+def _role_session():
+    """The agent's model runs on the dedicated role's session; here a stand-in, never AWS."""
+    with patch("coa_serve.agents.sql_agent.bedrock_session"):
+        yield
+
 
 GEN_SQL = "SELECT count(*) FROM orders"
 
@@ -252,17 +260,18 @@ class TestAgenticStrategy:
         assert await strat.resolve("q", "ns1", _ctx()) is None
 
     @pytest.mark.asyncio
-    async def test_graph_tool_needs_both_the_flag_and_a_client(self, monkeypatch):
-        # Two independent switches, so neither a stale env nor a wired client alone
-        # can change what the agent sees.
+    async def test_graph_tool_needs_a_client_and_defaults_on(self, monkeypatch):
+        # A wired client is still required; the deployment flag now defaults ON, so an
+        # unset env enables the tool (routed path matches the pinned benchmark arm).
         from . import strands_fake
 
         graph_client = MagicMock()
         graph_client.query = AsyncMock(return_value=[])
 
         for env, client, expected in (
-            (None, graph_client, False),  # client but no flag
-            ("true", None, False),  # flag but no client
+            (None, graph_client, True),  # client present, flag defaults on
+            (None, None, False),  # no client, nothing to wire
+            ("0", graph_client, False),  # explicit opt-out
             ("true", graph_client, True),
         ):
             if env is None:
@@ -281,7 +290,8 @@ class TestAgenticStrategy:
     async def test_per_request_option_enables_the_tool_with_the_env_flag_off(self, monkeypatch):
         from . import strands_fake
 
-        monkeypatch.delenv("SERVE_DEEP_REASONING_GRAPH_TRAVERSAL", raising=False)
+        # The flag now defaults ON, so turn it explicitly OFF to test the per-request enable.
+        monkeypatch.setenv("SERVE_DEEP_REASONING_GRAPH_TRAVERSAL", "0")
         graph_client = MagicMock()
         graph_client.query = AsyncMock(return_value=[])
 

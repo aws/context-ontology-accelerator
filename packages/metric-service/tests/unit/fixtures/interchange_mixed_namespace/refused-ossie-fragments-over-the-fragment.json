@@ -1,0 +1,7 @@
+{
+ "body": {
+  "code": "already_exists",
+  "message": "metric:paid_with.fragmentMetric.name: Metric 'paid_with' already exists in namespace 'GOLDEN'"
+ },
+ "status": 400
+}

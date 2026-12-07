@@ -51,6 +51,10 @@ class TestCostFor:
         # 1M input * $2/1M + 1M output * $10/1M = 12.00 (promotional pricing)
         assert cost_for(SONNET, 1_000_000, 1_000_000) == pytest.approx(12.00)
 
+    def test_haiku_5_5_router_rate(self) -> None:
+        # The router model: 1M input * $0.10/1M + 1M output * $0.50/1M = 0.60.
+        assert cost_for("us.anthropic.claude-haiku-5-5", 1_000_000, 1_000_000) == pytest.approx(0.60)
+
     def test_input_and_output_priced_separately(self) -> None:
         # Haiku: 1000 input = $0.001, 0 output = $0
         assert cost_for(HAIKU, 1000, 0) == pytest.approx(0.001)

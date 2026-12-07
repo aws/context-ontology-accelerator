@@ -20,7 +20,8 @@ from __future__ import annotations
 
 import os
 import re
-from typing import cast
+from collections.abc import Mapping
+from typing import Any, cast
 
 import structlog
 from botocore.exceptions import BotoCoreError, ClientError
@@ -133,14 +134,39 @@ def check_source_approved(namespace: str, data_source_id: str) -> str | None:
 
     if not item:
         return f"Data source '{data_source_id}' does not exist in namespace '{namespace}'"
+    if item.get("sourceSubType") == "RDF_SPARQL":
+        return (
+            f"Data source '{data_source_id}' is an RDF_SPARQL graph source: a SQL expression or fragment cannot be "
+            f"evaluated on it. Author Graph metrics and segments in the metric model "
+            f"(POST /namespaces/{namespace}/import-metrics)"
+        )
+    return _status_refusal(data_source_id, item)
 
-    status = str(item.get("status", ""))
+
+def _status_refusal(data_source_id: str, item: Mapping[str, Any]) -> str | None:
+    status = str(item.get("status") or "")
     if status not in _ALLOWED_STATUSES:
         return (
             f"Data source '{data_source_id}' has status '{status or 'UNKNOWN'}' — "
             f"metrics can only reference APPROVED or COMPLETED sources"
         )
     return None
+
+
+def check_registered_source_approved(namespace: str, data_source_id: str, item: Mapping[str, Any]) -> str | None:
+    """``check_source_approved`` for a source record the caller already read from the registry.
+
+    Returns None when the source is APPROVED/COMPLETED (or permissive mode is enabled), otherwise the 400 message.
+    """
+    if permissive_lookup_enabled():
+        logger.warning(
+            "permissive_source_lookup_active",
+            namespace=namespace,
+            data_source_id=data_source_id,
+            detail="source approval NOT enforced — dev/testing mode",
+        )
+        return None
+    return _status_refusal(data_source_id, item)
 
 
 def build_validation_lookup(namespace: str) -> DataSourceLookup | None:

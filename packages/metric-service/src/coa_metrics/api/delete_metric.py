@@ -5,31 +5,32 @@
 
 DELETE /namespaces/{namespaceId}/metrics/{name} → 204 No Content
 
-Removes metric from Neptune, OpenSearch, and emits EventBridge event.
+Removes metric from Neptune, OpenSearch, and emits EventBridge event. Without ``view``, and with ``view=models`` (or its
+alias ``model``), a metric of any kind is deleted. ``view=metrics`` deletes as v0.3.11: only a raw SQL metric (one with
+a metric-store subject); a metric of another kind is not found and nothing is deleted.
 """
 
 from __future__ import annotations
 
-import json
 import os
 from typing import Any
 
-import boto3
 import structlog
-from coa_common.constants import EVENT_SOURCE_PREFIX
 from coa_common.logging import setup_logging
 from coa_common.response import api_response
 
+from coa_metrics import metric_grant, metric_reader, publication
+from coa_metrics.api import governed_deletes
 from coa_metrics.api.contract import check_metric_name
 from coa_metrics.neptune_client import MetricNeptuneClient
 from coa_metrics.opensearch_client import MetricOpenSearchClient
+from coa_metrics.publication import eventbridge_client as _get_eventbridge
 
 setup_logging(os.environ.get("LOG_LEVEL", "INFO"))
 logger = structlog.get_logger(__name__)
 
 _neptune: MetricNeptuneClient | None = None
 _opensearch: MetricOpenSearchClient | None = None
-_eventbridge: Any | None = None
 
 
 def _get_neptune() -> MetricNeptuneClient:
@@ -46,13 +47,6 @@ def _get_opensearch() -> MetricOpenSearchClient:
     return _opensearch
 
 
-def _get_eventbridge() -> Any:
-    global _eventbridge  # noqa: PLW0603
-    if _eventbridge is None:
-        _eventbridge = boto3.client("events", region_name=os.environ.get("AWS_REGION", "us-east-1"))
-    return _eventbridge
-
-
 def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     """API Gateway proxy-integration Lambda handler for DELETE /namespaces/{ns}/metrics/{name}."""
     namespace = event.get("pathParameters", {}).get("namespaceId", "")
@@ -64,38 +58,46 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     name_error = check_metric_name(name)
     if name_error:
         return api_response(400, {"message": name_error})
+    query_params = event.get("queryStringParameters") or {}
+    try:
+        model = metric_reader.parse_view(query_params.get("view")).models
+    except metric_reader.ViewError as exc:
+        return api_response(400, {"message": str(exc)})
 
-    # Delete from Neptune (returns False if not found)
-    deleted = _get_neptune().delete_metric(namespace, name)
+    try:
+        grant = metric_grant.for_caller(event, namespace, "DeleteMetric")
+    except metric_grant.GrantRefusedError as refused:
+        return refused.response
+
+    # A metric the grant denies is a missing one: not read, not deleted. A grant by id holds its current name too.
+    if not grant.permits(name):
+        return api_response(404, {"message": "Metric not found in namespace"})
+    neptune = _get_neptune()
+    try:
+        if model:
+            # None also for a sqlStatement envelope whose subject is gone (a v0.3.11 delete after a rollback): no
+            # read shows it, yet it holds its name, so the delete below still clears it.
+            found = metric_reader.read_one(namespace, name)
+            if found is None and not metric_reader.holds_envelope(namespace, name):
+                return api_response(404, {"message": "Metric not found in namespace"})
+            if found is not None and not grant.permits_object(found.name, found.metric_id):
+                return api_response(404, {"message": "Metric not found in namespace"})
+        legacy = neptune.get_metric(namespace, name) is not None
+        if not (model or legacy):  # view=metrics shows raw SQL metrics only: a hidden metric looks missing
+            return api_response(404, {"message": "Metric not found in namespace"})
+        # The governed metric of the name goes first; a refusal or a failure leaves both in place. An adopted
+        # metric's legacy subject is its governed projection, so it goes with it: the delete happened either way.
+        governed = governed_deletes.delete_envelopes(namespace, {name})
+        deleted = (legacy and neptune.delete_metric(namespace, name)) or name in governed
+    except governed_deletes.GovernedDeleteRefusedError as refused:
+        return refused.response
+    except Exception:  # the legacy store (a retry finishes a delete the governed half already made)
+        logger.exception("legacy_metric_delete_failed", namespace=namespace, name=name)
+        return api_response(503, governed_deletes.UNAVAILABLE)
     if not deleted:
         return api_response(404, {"message": "Metric not found in namespace"})
 
-    # Delete OpenSearch embedding (best-effort)
-    try:
-        _get_opensearch().delete_metric_embedding(namespace, name)
-    except Exception as exc:
-        logger.warning("opensearch_delete_failed", error=str(exc), name=name)
-
-    # Emit EventBridge event (best-effort)
-    try:
-        bus_name = os.environ.get("EVENTBRIDGE_BUS_NAME", "default")
-        _get_eventbridge().put_events(
-            Entries=[
-                {
-                    "Source": f"{EVENT_SOURCE_PREFIX}.metric-service",
-                    "DetailType": f"{EVENT_SOURCE_PREFIX}.metric.published",
-                    "Detail": json.dumps(
-                        {
-                            "action": "DELETE",
-                            "namespace": namespace,
-                            "metricName": name,
-                        }
-                    ),
-                    "EventBusName": bus_name,
-                }
-            ]
-        )
-    except Exception as exc:
-        logger.warning("eventbridge_emit_failed", error=str(exc), name=name)
-
+    until = publication.deadline()
+    publication.announce(_get_eventbridge(), namespace, [publication.event_entry(namespace, "DELETE", name)], until)
+    _get_opensearch().delete_metric_embeddings(namespace, [name], until)
     return api_response(204, {})

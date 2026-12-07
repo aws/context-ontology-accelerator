@@ -66,12 +66,16 @@ def _graph_traversal_enabled(options: dict | None = None) -> bool:
 
     1. ``options.excludeTools = ["explore_graph"]`` withholds it for one request
        — the ablation key the Tier-3 deep-reasoning path already honours, and a veto
-       so it wins over the two enables below.
+       so it wins over the enables below. This is also the per-request opt-OUT now
+       that the deployment default is on.
     2. ``options.deepReasoningGraphTraversal`` turns it on for one request, the same
        per-request shape as the FK-evidence, reranker and sample-row flags.
        ``options.agenticGraphTraversal`` is the accepted pre-rename spelling.
-    3. ``SERVE_DEEP_REASONING_GRAPH_TRAVERSAL`` sets the deployment default (off);
-       ``SERVE_AGENTIC_GRAPH_TRAVERSAL`` is still read.
+    3. ``SERVE_DEEP_REASONING_GRAPH_TRAVERSAL`` sets the deployment default, now ON:
+       the pinned benchmark arm that runs this agent with the tool scored far higher
+       on FK-walk questions than the routed path that ran it without, so the routed
+       default matches the pinned arm. Set the flag to a falsy value (or exclude the
+       tool per request) to turn it off. ``SERVE_AGENTIC_GRAPH_TRAVERSAL`` is still read.
     """
     if "explore_graph" in ((options or {}).get("excludeTools") or ()):
         return False
@@ -80,7 +84,8 @@ def _graph_traversal_enabled(options: dict | None = None) -> bool:
         for key in ("deepReasoningGraphTraversal", "agenticGraphTraversal")
     ):
         return True
-    return env_with_legacy_name("SERVE_DEEP_REASONING_GRAPH_TRAVERSAL").strip().lower() in _TRUTHY
+    # Default ON: an unset flag enables the tool; an explicit falsy value disables it.
+    return env_with_legacy_name("SERVE_DEEP_REASONING_GRAPH_TRAVERSAL", "on").strip().lower() in _TRUTHY
 
 
 class AgenticStrategy:

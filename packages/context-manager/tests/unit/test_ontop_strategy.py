@@ -75,6 +75,13 @@ def _make_tier2_result(
     return result
 
 
+def _make_vkg_translator() -> AsyncMock:
+    """A stand-in for the VKG translator that has no version skew kept (``known_skew`` is synchronous)."""
+    translator = AsyncMock()
+    translator.known_skew = MagicMock(return_value=None)
+    return translator
+
+
 def _make_context(*, embedding: list[float] | None = None) -> StrategyContext:
     return StrategyContext(
         embedding=embedding,
@@ -109,7 +116,7 @@ class TestOntopStrategyResolve:
 
     @pytest.fixture
     def vkg_translator(self):
-        return AsyncMock()
+        return _make_vkg_translator()
 
     @pytest.fixture
     def vector_client(self):
@@ -281,6 +288,48 @@ class TestOntopStrategyResolve:
         assert len(validate_steps) == 1, "expected the retry's validate sub-step to be replayed"
 
     @pytest.mark.asyncio
+    async def test_a_version_skew_is_not_retried_and_the_trace_says_why(self, strategy, nl_to_sparql, vkg_translator):
+        """A VKG still on the previous version compiles any SPARQL against the old
+        mapping, so rewriting the SPARQL cannot help: no retry, no result, and the
+        compile step names both versions so the fallback is explained."""
+        nl_to_sparql.translate.return_value = _make_sparql_result()
+        skewed = _make_tier2_result(error="vkg_version_skew")
+        reason = "The VKG still serves v1; the ontology is v2."
+        skewed.trace_steps[0].detail = {"error": "vkg_version_skew", "reason": reason}
+        vkg_translator.resolve.return_value = skewed
+        context = _make_context()
+
+        result = await strategy.resolve("How many purchase orders?", "ns1", context)
+
+        assert result is None
+        assert nl_to_sparql.translate.call_count == 1
+        assert vkg_translator.resolve.call_count == 1
+        compile_steps = [s for s in context.trace.steps if s.step == "t2.vkg.compile"]
+        assert [(s.status, s.detail["reason"]) for s in compile_steps] == [("error", reason)]
+        assert not [s for s in context.trace.steps if s.step == "t2.vkg.retry"]
+
+    @pytest.mark.asyncio
+    async def test_a_kept_skew_gives_no_result_before_the_vector_search_and_the_llm(
+        self, strategy, nl_to_sparql, vkg_translator, vector_client
+    ):
+        """While the translator keeps a skew it confirmed, every translation would be refused, so none is paid for."""
+        reason = "The VKG still serves v1; the ontology is v2."
+        skew = {"error": "vkg_version_skew", "reason": reason, "vkgVersion": "v1", "ontologyVersion": "v2"}
+        vkg_translator.known_skew.return_value = skew
+        context = _make_context(embedding=[0.1] * 10)
+
+        result = await strategy.resolve("How many purchase orders?", "ns1", context)
+
+        assert result is None
+        vkg_translator.known_skew.assert_called_once_with("ns1")
+        vector_client.search.assert_not_called()
+        nl_to_sparql.translate.assert_not_called()
+        vkg_translator.resolve.assert_not_called()
+        (step,) = context.trace.steps
+        assert (step.step, step.status, step.duration_ms, step.detail) == ("t2.vkg.compile", "error", 0, skew)
+        assert step.tool_used == "ontop"
+
+    @pytest.mark.asyncio
     async def test_retry_also_fails_surfaces_both_compile_steps(self, strategy, nl_to_sparql, vkg_translator):
         """When the retry's VKG translation also fails, BOTH compile failures
         must be visible — the first attempt's and the retry's — so the trace
@@ -385,7 +434,7 @@ class TestOntopStrategyVectorHits:
 
     @pytest.fixture
     def vkg_translator(self):
-        return AsyncMock()
+        return _make_vkg_translator()
 
     @pytest.fixture
     def vector_client(self):
@@ -579,3 +628,21 @@ class TestOntopStrategyVectorHits:
         vector_client.search.assert_not_called()
         call_kwargs = nl_to_sparql.translate.call_args[1]
         assert call_kwargs["vector_hits"] is None
+
+
+@pytest.mark.unit
+async def test_a_retry_the_firewall_denies_is_a_denial_and_its_reason_stays_out_of_the_trace():
+    from coa_serve.exceptions import AccessDeniedError
+
+    nl_to_sparql, vkg = AsyncMock(), _make_vkg_translator()
+    nl_to_sparql.translate.return_value = _make_sparql_result()
+    # As the real translator returns a denial: its steps carry no reason, its error does.
+    denied = _make_tier2_result(firewall_denied=True, has_query_result=False)
+    denied.error = "Firewall denied: Table 'people' not allowed"
+    denied.firewall_result.reason = "Table 'people' not allowed"
+    vkg.resolve.side_effect = [RuntimeError("Cannot translate the SPARQL fragment"), denied]
+    strategy = OntopStrategy(nl_to_sparql=nl_to_sparql, vkg_translator=vkg)
+    context = _make_context()
+    with pytest.raises(AccessDeniedError):
+        await strategy.resolve("How many people?", "ns1", context)
+    assert "people" not in str(context.trace.steps_serializable)

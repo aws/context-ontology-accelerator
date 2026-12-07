@@ -5,13 +5,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import sys
 from collections import deque
+from dataclasses import replace
+from unittest.mock import patch
 
 import pytest
+from coa_common.guardrail_screener import GuardrailScreenerError, ScreeningResult
 from coa_serve.tier3.agentic import AgenticBudgetConfig
+from coa_serve.tier3.agentic import retriever as retriever_module
 from coa_serve.tier3.agentic.models import StopReason, SubQuestion
 from coa_serve.tier3.agentic.retriever import AgenticRetriever
 from coa_serve.tier3.agentic.tools.base import ToolResult
@@ -94,10 +99,20 @@ class FakeSynthesizer:
         conversation_history=None,
         working_answer=None,
     ):
-        self.calls.append({"query": query, "chunks": list(chunks), "entities": list(entities)})
+        self.calls.append(
+            {"query": query, "chunks": list(chunks), "entities": list(entities), "working_answer": working_answer}
+        )
         if self._raises is not None:
             raise self._raises
-        return self._result if self._result is not None else SynthesisResult(answer="ok", confidence=0.8, duration_ms=5)
+        result = (
+            self._result if self._result is not None else SynthesisResult(answer="ok", confidence=0.8, duration_ms=5)
+        )
+        # The real Synthesizer returns the chunks/entities it actually rendered
+        # (after screening) on ``prompt_chunks`` / ``graph_entities``; the retriever
+        # cites exactly those. With no screener here everything passed through is
+        # kept, so echo the inputs — otherwise supporting_content/graph_context
+        # would be empty.
+        return replace(result, prompt_chunks=tuple(chunks), graph_entities=tuple(entities))
 
 
 def make_retriever(
@@ -650,8 +665,12 @@ class TestSynthesisFailure:
         assert result.synthesized_answer == ""
         assert result.confidence == 0.0
         assert result.partial is True
-        # supporting content is still surfaced even though synthesis failed.
-        assert result.supporting_content[0]["chunkId"] == "c1"
+        # No retrieval guardrail is configured here, so there is nothing to screen:
+        # the error fallback cites the gathered context as it did before screening
+        # was added. With a screener, synthesis produced no screened set on this
+        # path, so no citations are returned (see TestWorkingAnswerScreening).
+        assert [chunk["chunkId"] for chunk in result.supporting_content] == ["c1"]
+        assert result.graph_context == ()
         errors = [s for s in synth_steps(trace) if s.status == "error"]
         assert len(errors) == 1
 
@@ -802,3 +821,180 @@ class TestLazyImportInvariant:
             f"importing retriever leaked graphrag_toolkit or failed.\nstdout={result.stdout}\nstderr={result.stderr}"
         )
         assert "OK" in result.stdout
+
+
+# ── working-answer screening (the planner's grounded best-guess) ────
+
+
+class _WorkingAnswerScreener:
+    """A retrieval screener standing in for ``GuardrailScreener`` over one text.
+
+    ``passed`` is the non-exception block shape; ``error=True`` raises the
+    producer's own :class:`GuardrailScreenerError` (an unreachable guardrail).
+    """
+
+    def __init__(self, *, blocks: bool = False, error: bool = False) -> None:
+        self._blocks = blocks
+        self._error = error
+
+    async def ascreen_texts(self, texts, **_kwargs):
+        if self._error:
+            raise GuardrailScreenerError("unreachable")
+        return [
+            ScreeningResult(
+                text_index=index,
+                passed=not self._blocks,
+                action="GUARDRAIL_INTERVENED" if self._blocks else "NONE",
+                intervention_reason="test" if self._blocks else None,
+            )
+            for index, _text in enumerate(texts)
+        ]
+
+
+_WA = "the grounded working answer"
+
+
+class _HangingSynth:
+    """A synthesizer whose call never returns inside the bounded window."""
+
+    async def synthesize(self, *a, **k):
+        await asyncio.sleep(60)
+
+
+class _AllScreenedOutSynth:
+    """Stands in for the synthesizer screening EVERY chunk out: returns its
+    no-context sentinel with empty ``prompt_chunks`` / ``graph_entities``, as the
+    real synthesizer does when a guardrail drops or times out every chunk."""
+
+    async def synthesize(self, *a, **k):
+        return SynthesisResult(
+            answer="No verified context available for this query.",
+            confidence=0.0,
+            duration_ms=1,
+        )
+
+
+@pytest.mark.unit
+class TestWorkingAnswerScreening:
+    """The planner's working answer is written from UNSCREENED documents and is both
+    rendered to synthesis and used as the timeout fallback, so it is screened with
+    the retrieval guardrail first — fail-closed: a block or a screener error drops
+    it. Security is not negotiable regardless of cost."""
+
+    def _retriever(self, *, screener, synthesizer, working_answer=_WA):
+        def populate(ctx, clock, queue):
+            ctx.chunks.append(make_chunk("c1"))
+            ctx.set_working_answer("q", working_answer)
+
+        return AgenticRetriever(
+            registry=object(),
+            controller=FakeController(on_loop=populate, stops=[StopReason.sufficiency_satisfied]),
+            decomposer=FakeDecomposer([SubQuestion(text="q")]),
+            synthesizer=synthesizer,
+            budget=AgenticBudgetConfig(),
+            clock_source=FakeClockSource(),
+            final_semantic_search=False,
+            chunk_screener=screener,
+        )
+
+    async def test_allowed_working_answer_reaches_synthesis(self):
+        synth = FakeSynthesizer(result=SynthesisResult(answer="ans", confidence=0.8, duration_ms=5))
+        retriever = self._retriever(screener=_WorkingAnswerScreener(), synthesizer=synth)
+
+        await retriever.resolve("q", NS)
+
+        assert synth.calls[0]["working_answer"] == _WA
+
+    async def test_blocked_working_answer_is_withheld_from_synthesis(self):
+        synth = FakeSynthesizer(result=SynthesisResult(answer="ans", confidence=0.8, duration_ms=5))
+        retriever = self._retriever(screener=_WorkingAnswerScreener(blocks=True), synthesizer=synth)
+
+        await retriever.resolve("q", NS)
+
+        assert synth.calls[0]["working_answer"] == ""
+
+    async def test_screener_error_withholds_working_answer_fail_closed(self):
+        # Unlike a chunk (fail-open), a screener error drops the working answer: one
+        # un-datamarked text that can become the whole answer is not let through.
+        synth = FakeSynthesizer(result=SynthesisResult(answer="ans", confidence=0.8, duration_ms=5))
+        retriever = self._retriever(screener=_WorkingAnswerScreener(error=True), synthesizer=synth)
+
+        await retriever.resolve("q", NS)
+
+        assert synth.calls[0]["working_answer"] == ""
+
+    async def test_timeout_fallback_uses_the_allowed_working_answer(self):
+        retriever = self._retriever(screener=_WorkingAnswerScreener(), synthesizer=_HangingSynth())
+
+        with patch.object(retriever_module, "_MIN_SYNTHESIS_TIMEOUT_S", 0.05):
+            result = await retriever.resolve("q", NS)
+
+        assert result.synthesized_answer == _WA
+        assert result.supporting_content == ()  # no screened set produced on timeout
+
+    async def test_timeout_fallback_drops_the_blocked_working_answer(self):
+        retriever = self._retriever(screener=_WorkingAnswerScreener(blocks=True), synthesizer=_HangingSynth())
+
+        with patch.object(retriever_module, "_MIN_SYNTHESIS_TIMEOUT_S", 0.05):
+            result = await retriever.resolve("q", NS)
+
+        # The blocked working answer must not become the fallback answer.
+        assert result.synthesized_answer == ""
+
+    async def test_no_screener_leaves_the_working_answer_through(self):
+        synth = FakeSynthesizer(result=SynthesisResult(answer="ans", confidence=0.8, duration_ms=5))
+        retriever = self._retriever(screener=None, synthesizer=synth)
+
+        await retriever.resolve("q", NS)
+
+        assert synth.calls[0]["working_answer"] == _WA
+
+    async def test_all_context_screened_out_falls_back_to_working_answer(self):
+        # Deep reasoning can screen every chunk out (e.g. all queued past the
+        # per-chunk timeout); the synthesizer then returns its no-context sentinel.
+        # A screened working answer is a better degraded result than the canned text,
+        # and the result must be marked partial so the caller knows it was degraded.
+        retriever = self._retriever(screener=_WorkingAnswerScreener(), synthesizer=_AllScreenedOutSynth())
+
+        result = await retriever.resolve("q", NS)
+
+        assert result.synthesized_answer == _WA
+        assert result.partial is True
+        assert {"source": "agentic_synthesis_context", "reason": "all_chunks_screened_out"} in list(
+            result.degraded_sources
+        )
+        assert result.supporting_content == ()  # nothing survived screening
+
+    async def test_timeout_without_screener_keeps_citations(self):
+        # With no retrieval guardrail there is nothing to screen, so a synthesis
+        # timeout must still cite the gathered context rather than dropping every
+        # citation.
+        retriever = self._retriever(screener=None, synthesizer=_HangingSynth())
+
+        with patch.object(retriever_module, "_MIN_SYNTHESIS_TIMEOUT_S", 0.05):
+            result = await retriever.resolve("q", NS)
+
+        assert result.synthesized_answer == _WA
+        assert [chunk["chunkId"] for chunk in result.supporting_content] == ["c1"]
+
+    async def test_working_answer_screen_error_marks_degraded(self):
+        # The guardrail was unreachable and a legitimate working answer was dropped
+        # fail-closed: a degradation the caller must see (result partial + reason).
+        synth = FakeSynthesizer(result=SynthesisResult(answer="ans", confidence=0.8, duration_ms=5))
+        retriever = self._retriever(screener=_WorkingAnswerScreener(error=True), synthesizer=synth)
+
+        result = await retriever.resolve("q", NS)
+
+        assert synth.calls[0]["working_answer"] == ""
+        assert result.partial is True
+        assert {"source": "agentic_working_answer", "reason": "screen_error"} in list(result.degraded_sources)
+
+    async def test_working_answer_block_does_not_mark_degraded(self):
+        # An intervention is a genuine content block, not an unreachable-guardrail
+        # degradation, so it adds no degraded source.
+        synth = FakeSynthesizer(result=SynthesisResult(answer="ans", confidence=0.8, duration_ms=5))
+        retriever = self._retriever(screener=_WorkingAnswerScreener(blocks=True), synthesizer=synth)
+
+        result = await retriever.resolve("q", NS)
+
+        assert not any(entry.get("source") == "agentic_working_answer" for entry in result.degraded_sources)

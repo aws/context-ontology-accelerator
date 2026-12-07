@@ -137,10 +137,7 @@ CREATE OR REPLACE STREAMING TABLE `workspace`.`coa_dbx_test`.`order_stream_st` A
 -- ---------------------------------------------------------------------------------------------
 -- coa_dbx_test_audit - a table whose name CONTAINS its schema's name.
 --
--- COA's serve layer carries a crawled-name rewrite that strips the schema name from wherever it
--- appears in a table name, so `coa_dbx_test_audit` would become `_audit` - a table its connector has
--- never heard of. Nothing in this connector can prevent that, but the fixture makes the bug visible
--- from the connector's side rather than only at serve time.
+-- Pins that a table name containing its schema name reaches the connector unchanged.
 -- ---------------------------------------------------------------------------------------------
 CREATE OR REPLACE TABLE `workspace`.`coa_dbx_test`.`coa_dbx_test_audit` (
   audit_id  BIGINT COMMENT 'Audit row id',

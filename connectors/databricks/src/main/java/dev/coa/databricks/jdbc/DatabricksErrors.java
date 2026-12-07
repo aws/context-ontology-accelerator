@@ -150,7 +150,7 @@ public final class DatabricksErrors
      *
      * <p>The authentication path throws the {@code RuntimeException} one:
      * {@code OAuthRefreshCredentialsProvider}, {@code DatabricksTokenFederationProvider},
-     * {@code DatabricksClientConfiguratorManager} and {@code AuthMech} all do, verified in the 3.4.2
+     * {@code DatabricksClientConfiguratorManager} and {@code AuthMech} all do, verified in the 3.4.2 and 3.4.6
      * bytecode. So with OAuth machine-to-machine a rotated-out {@code client_secret} escapes a catch on
      * {@code SQLException} alone, and escapes {@link #redact(String)} with it. The catch sites widen to
      * {@code RuntimeException} and route through here, and this method owns the judgement that

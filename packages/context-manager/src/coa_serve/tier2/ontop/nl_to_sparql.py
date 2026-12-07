@@ -5,9 +5,11 @@
 
 Orchestrates:
 1. T-Box context assembly (from routing's vector hits)
-2. Prompt assembly with system instructions + few-shot + context
+2. Prompt assembly with system instructions + few-shot + context, and the namespace's
+   terms that no table maps (``unmapped_terms``)
 3. LLM call via Bedrock Converse API
-4. SPARQL extraction from response (handles markdown code blocks)
+4. SPARQL extraction from response (handles markdown code blocks); a reply of
+   ``CANNOT_ANSWER`` to a question about a term no table maps ends the translation
 5. SPARQL validation (syntax + URI existence)
 
 Returns TranslationResult with the generated SPARQL, confidence, and validity.
@@ -19,7 +21,7 @@ import asyncio
 import os
 import re
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any
@@ -28,11 +30,17 @@ import structlog
 from coa_common.constants import StructuredBackend
 
 from ...clients.base import GraphClient, LLMClient
+from ..sparql import query_rules
+from ..unmapped_terms import UnmappedTerms, UnmappedTermsReader, declined, sparql_prompt_block
 from .sparql_validator import SPARQLValidator, ValidationResult
 from .tbox_context import TBoxContext, TBoxContextBuilder
 from .types import VectorHit
 
 logger = structlog.get_logger(__name__)
+
+# The governed segments are authored text: a tag in them cannot close or reopen the section they are shown in,
+# and the same tag in the schema or the examples cannot pose as that section.
+_GOVERNED_SEGMENTS_TAG_RE = re.compile(r"<\s*/?\s*governed_segments\s*>", re.IGNORECASE)
 
 # Wall clock for the WHOLE translation: T-Box build, the LLM call, validation, and
 # every validate-and-retry attempt. Overridable because on a wide namespace 60s is
@@ -379,6 +387,8 @@ class TranslationError(StrEnum):
     LLM_EMPTY = "llm_returned_empty_response"
     VALIDATION_FAILED = "sparql_validation_failed"
     STEP_FAILED = "pipeline_step_failed"
+    # The writer replied that the schema cannot answer the question (see ``unmapped_terms``).
+    CANNOT_ANSWER = "cannot_answer"
 
 
 @dataclass
@@ -421,7 +431,18 @@ def _without_properties(tbox: TBoxContext, excluded: frozenset[str]) -> TBoxCont
         tbox,
         properties=[p for p in tbox.properties if p.get("uri") not in excluded],
         object_properties=[p for p in tbox.object_properties if p.get("uri") not in excluded],
+        hierarchy=readable_hierarchy(tbox.hierarchy, excluded),
     )
+
+
+def readable_hierarchy(hierarchy: dict[str, tuple[str, ...]], excluded: frozenset[str]) -> dict[str, tuple[str, ...]]:
+    """``hierarchy`` without a parent or child the caller may not read; a parent left with no child goes too."""
+    readable = {
+        parent: tuple(child for child in children if child not in excluded)
+        for parent, children in hierarchy.items()
+        if parent not in excluded
+    }
+    return {parent: children for parent, children in readable.items() if children}
 
 
 class NLtoSPARQL:
@@ -441,6 +462,7 @@ class NLtoSPARQL:
         few_shot_loader=None,
         *,
         guardrail_id_provider: Callable[[], str] | None = None,
+        unmapped_terms: UnmappedTermsReader | None = None,
         backend: StructuredBackend = StructuredBackend.SQL,
         system_prompt: str = _SYSTEM_PROMPT,
     ):
@@ -462,9 +484,16 @@ class NLtoSPARQL:
                 full metric definitions.
             few_shot_loader: Optional loader of namespace-scoped few-shot examples;
                 falls back to generic examples when absent.
+            unmapped_terms: Optional shared reader of the namespace's terms that no
+                table maps. They are listed after the schema, and the writer replies
+                ``CANNOT_ANSWER`` to a question about one of them instead of writing
+                SPARQL that stands in for it. Without it, or with nothing to list, the
+                prompt is as before.
             backend: The structured backend whose classes the T-Box is gated to (the
                 second T-Box gate signal). ``SQL`` for Ontop; the native SPARQL
-                translator passes ``RDF_SPARQL``.
+                translator passes ``RDF_SPARQL``. The validator is built for the same
+                backend, so only a SQL-backed writer is refused a property deploy
+                marked ``coa:isMapped false``.
             system_prompt: LLM system prompt. Defaults to the Ontop-constrained one;
                 the native SPARQL translator supplies a full SPARQL 1.1 prompt.
         """
@@ -472,9 +501,10 @@ class NLtoSPARQL:
         self._llm = llm_client
         self._guardrail_id = guardrail_id
         self._guardrail_id_provider = guardrail_id_provider
-        self._validator = SPARQLValidator(graph_client, graph_uri_template)
+        self._validator = SPARQLValidator(graph_client, graph_uri_template, backend=backend)
         self._timeout_s = _resolve_translation_timeout_s() if timeout_s is None else timeout_s
         self._few_shot_loader = few_shot_loader
+        self._unmapped_terms = unmapped_terms
         self._backend = backend
         self._system_prompt = system_prompt
 
@@ -498,8 +528,12 @@ class NLtoSPARQL:
         vkg_error_hint: str = "",
         model_id: str | None = None,
         tbox_context: TBoxContext | None = None,
+        governed_metric: str = "",
         exclude_properties: frozenset[str] = frozenset(),
+        profile: dict | None = None,
         allowed_metrics: Collection[str] | None = None,
+        previous_sparql: str = "",
+        tbox_hook: Callable[[TBoxContext], Awaitable[TBoxContext]] | None = None,
     ) -> TranslationResult:
         """Translate a natural language query to SPARQL.
 
@@ -514,10 +548,13 @@ class NLtoSPARQL:
                 (e.g. on a VKG retry), the ontology is NOT re-fetched from Neptune —
                 only the LLM re-prompt runs. The ontology is unchanged within a single
                 request, so re-assembly is pure waste (~1.3s + Neptune round-trips).
+            governed_metric: First-party definitions Tier 1 declined; empty, the default, keeps the prompt unchanged.
             exclude_properties: Property IRIs the caller may not read; they are dropped
                 from the T-Box before the LLM sees it.
-            allowed_metrics: The caller's ``allowedMetrics`` grant; the T-Box carries only the metrics it names.
-                None means no metric restriction.
+            profile: Server-resolved caller profile used to restrict metric context.
+            allowed_metrics: Legacy metric allowlist used when no profile is supplied.
+            previous_sparql: Prior native query to revise using the supplied feedback.
+            tbox_hook: Optional native context enrichment, applied after denied properties are removed.
 
         Returns:
             TranslationResult with SPARQL, confidence, and validation status.
@@ -531,8 +568,12 @@ class NLtoSPARQL:
                     vkg_error_hint=vkg_error_hint,
                     model_id=model_id,
                     tbox_context=tbox_context,
+                    governed_metric=governed_metric,
                     exclude_properties=exclude_properties,
+                    profile=profile,
                     allowed_metrics=allowed_metrics,
+                    previous_sparql=previous_sparql,
+                    tbox_hook=tbox_hook,
                 ),
                 timeout=self._timeout_s,
             )
@@ -563,8 +604,12 @@ class NLtoSPARQL:
         vkg_error_hint: str = "",
         model_id: str | None = None,
         tbox_context: TBoxContext | None = None,
+        governed_metric: str = "",
         exclude_properties: frozenset[str] = frozenset(),
+        profile: dict | None = None,
         allowed_metrics: Collection[str] | None = None,
+        previous_sparql: str = "",
+        tbox_hook: Callable[[TBoxContext], Awaitable[TBoxContext]] | None = None,
     ) -> TranslationResult:
         start = time.perf_counter()
         trace_steps: list[dict[str, Any]] = []
@@ -586,7 +631,12 @@ class NLtoSPARQL:
             tbox, ok = await self._traced_step(
                 PipelineStep.CONTEXT_ASSEMBLY,
                 self._tbox_builder.build(
-                    vector_hits, namespace, query=query, backend=self._backend, allowed_metrics=allowed_metrics
+                    vector_hits,
+                    namespace,
+                    query=query,
+                    backend=self._backend,
+                    profile=profile,
+                    allowed_metrics=allowed_metrics,
                 ),
                 trace_steps,
                 start,
@@ -598,6 +648,8 @@ class NLtoSPARQL:
             trace_steps[-1]["detail"] = f"{len(tbox.classes)} classes, {len(tbox.properties)} properties"
 
         tbox = _without_properties(tbox, exclude_properties)
+        if self._native_rules and tbox_hook is not None and tbox.classes:
+            tbox = await tbox_hook(tbox)
 
         # No classes matched — cannot generate meaningful SPARQL
         if not tbox.classes:
@@ -621,7 +673,10 @@ class NLtoSPARQL:
                 examples = await self._few_shot_loader.load(namespace)
                 few_shot_block = FewShotExampleLoader.format_for_prompt(examples)
             except Exception as e:
-                logger.warning("few_shot_injection_skipped", error=str(e))
+                logger.warning("few_shot_injection_skipped", error_type=type(e).__name__)
+
+        # The terms no table maps, listed after the schema (none: the prompt is as before).
+        unmapped = await self._unmapped_terms.read(namespace) if self._unmapped_terms else UnmappedTerms()
 
         # Steps 2-3: LLM call + validation with retry loop.
         # On validation failure, feed the specific error back and retry (max 2).
@@ -629,18 +684,24 @@ class NLtoSPARQL:
         validation_feedback: list[str] = []
         if vkg_error_hint:
             validation_feedback.append(vkg_error_hint)
-        sparql = ""
+        sparql = previous_sparql if self._native_rules else ""
         confidence = 0.0
         validation: ValidationResult | None = None
+        rules_waived = False
 
         for attempt in range(max_validation_retries + 1):
-            user_prompt = self._build_user_prompt(query, tbox, namespace, few_shot_block)
+            # Step 2: LLM call
+            user_prompt = self._build_user_prompt(tbox, namespace, few_shot_block, governed_metric, unmapped)
+            if self._native_rules and vkg_error_hint and vkg_error_hint not in validation_feedback:
+                user_prompt += "\n\nData-source constraint:\n" + vkg_error_hint
             if validation_feedback:
                 user_prompt += (
                     "\n\n⚠️ CORRECTION REQUIRED — your previous SPARQL had errors:\n"
                     + "\n".join(f"- {fb}" for fb in validation_feedback)
                     + "\n\nPlease generate a corrected SPARQL query that avoids these issues."
                 )
+                if self._native_rules and sparql:
+                    user_prompt += "\n\nYour previous query:\n```sparql\n" + sparql + "\n```"
 
             # `guard_content` carries the user's untrusted query. It is the
             # ONLY channel for that text — the prompt itself intentionally
@@ -695,24 +756,45 @@ class NLtoSPARQL:
                     guardrail_blocked=True,
                 )
 
+            if unmapped and declined(llm_response.text):
+                # No SPARQL to validate or retry: the writer says the schema cannot answer it.
+                trace_steps[-1]["status"] = "skipped"
+                trace_steps[-1]["detail"] = TranslationError.CANNOT_ANSWER
+                logger.info("nl_to_sparql_declined", namespace=namespace, attempt=attempt + 1)
+                return TranslationResult(
+                    sparql=None,
+                    confidence=0.0,
+                    valid=False,
+                    error=TranslationError.CANNOT_ANSWER,
+                    trace_steps=trace_steps,
+                    duration_ms=self._elapsed_ms(start),
+                    tbox_context=tbox,
+                )
+
             sparql = self._extract_sparql(llm_response.text)
             confidence = self._extract_confidence(llm_response.text)
             trace_steps[-1]["detail"] = f"confidence={confidence:.2f}"
             logger.info(
                 "nl_to_sparql_raw_output",
                 sparql_length=len(sparql),
-                sparql_preview=sparql[:500],
                 attempt=attempt + 1,
             )
 
             # Step 3: Validate SPARQL, reusing the graphs the T-Box build resolved —
             # the validator's checks are the only ones re-paid on every retry attempt.
+            findings = self._rule_findings(sparql, tbox)
+            if findings and attempt == max_validation_retries and not any(f.defect for f in findings):
+                logger.info("sparql_rule_waived", namespace=namespace, rules=[f.rule for f in findings])
+                findings = []
+                rules_waived = True
             validation, ok = await self._traced_step(
                 PipelineStep.VALIDATION,
                 # getattr, not attribute access: the reuse branch above accepts a
                 # caller-supplied context (``_retry_vkg`` types it ``Any``), so a
                 # stand-in without the field must degrade to the prefix filter.
-                self._validator.validate(sparql, namespace, graph_iris=getattr(tbox, "graph_iris", None)),
+                self._rule_result(findings)
+                if findings
+                else self._validator.validate(sparql, namespace, graph_iris=getattr(tbox, "graph_iris", None)),
                 trace_steps,
                 start,
             )
@@ -725,13 +807,15 @@ class NLtoSPARQL:
                 break
 
             if attempt < max_validation_retries:
-                validation_feedback.append(validation.error or "validation failed")
+                if self._native_rules:
+                    validation_feedback = [validation.error or "validation failed"]
+                else:
+                    validation_feedback.append(validation.error or "validation failed")
                 trace_steps[-1]["status"] = "retry"
                 trace_steps[-1]["detail"] = f"attempt {attempt + 1} failed: {validation.error}"
                 logger.info(
                     "sparql_validation_retry",
                     attempt=attempt + 1,
-                    error=validation.error,
                     namespace=namespace,
                 )
             else:
@@ -753,6 +837,8 @@ class NLtoSPARQL:
         calibrated = self._calibrate_confidence(
             confidence, validation_passed=True, vector_hits=vector_hits, sparql=sparql
         )
+        if rules_waived:
+            calibrated = max(0.0, calibrated - 0.1)
         return TranslationResult(
             sparql=sparql,
             confidence=calibrated,
@@ -761,6 +847,23 @@ class NLtoSPARQL:
             duration_ms=self._elapsed_ms(start),
             tbox_context=tbox,
         )
+
+    # True only on the native RDF_SPARQL translator (tier2/sparql/nl_to_sparql.py).
+    _native_rules = False
+
+    def _rule_findings(self, sparql: str, tbox: TBoxContext) -> list[query_rules.Finding]:
+        if not self._native_rules:
+            return []
+        return query_rules.check(
+            sparql,
+            getattr(tbox, "object_properties", None) or [],
+            getattr(tbox, "hierarchy", None) or {},
+            single_valued=getattr(tbox, "single_valued", None) or frozenset(),
+        )
+
+    @staticmethod
+    async def _rule_result(findings: list[query_rules.Finding]) -> ValidationResult:
+        return ValidationResult(valid=False, error=" ".join(f.message for f in findings))
 
     async def _traced_step(
         self,
@@ -786,13 +889,10 @@ class NLtoSPARQL:
             )
             return result, True
         except Exception as e:
-            # Trace keeps the compact type name (client-facing); operators get the
-            # full message + step name in structured logs for production debugging.
             logger.warning(
                 "pipeline_step_failed",
                 step=step_name,
                 error_type=type(e).__name__,
-                error_msg=str(e),
             )
             trace_steps.append(
                 {
@@ -824,11 +924,19 @@ class NLtoSPARQL:
     def _elapsed_ms(self, start: float) -> int:
         return int((time.perf_counter() - start) * 1000)
 
-    def _build_user_prompt(self, query: str, tbox: TBoxContext, namespace: str, few_shot_block: str = "") -> str:
-        """Build the LLM user prompt: ontology schema (+ optional few-shot) + NL question."""
+    def _build_user_prompt(
+        self,
+        tbox: TBoxContext,
+        namespace: str,
+        few_shot_block: str = "",
+        governed_metric: str = "",
+        unmapped: UnmappedTerms | None = None,
+    ) -> str:
+        """Build the LLM user prompt: ontology schema (+ optional few-shot and governed definitions) + NL question.
+
+        The terms no table maps, when there are any, are listed right after the schema.
+        """
         context_text = self._tbox_builder.format_for_prompt(tbox, namespace)
-        # Log the actual schema context handed to the LLM so the NL→SPARQL INPUT
-        # is observable.
         # `has_allowed_values` flags whether any sampled enum literals reached the
         # context — the signal that lets the LLM write correct WHERE values.
         logger.info(
@@ -836,13 +944,32 @@ class NLtoSPARQL:
             namespace=namespace,
             context_chars=len(context_text),
             has_allowed_values="allowed values:" in context_text,
-            context_preview=context_text[:2000],
         )
-        parts = [context_text]
+        parts = [_GOVERNED_SEGMENTS_TAG_RE.sub("", context_text)]
+        if unmapped:
+            parts.append(_GOVERNED_SEGMENTS_TAG_RE.sub("", sparql_prompt_block(unmapped)))
         if few_shot_block:
-            parts.append(few_shot_block)
-        # The query is not embedded: it reaches the model only as guardContent.
-        parts.append("Generate a SPARQL query for the user question.")
+            parts.append(_GOVERNED_SEGMENTS_TAG_RE.sub("", few_shot_block))
+        if governed_metric:
+            segments = _GOVERNED_SEGMENTS_TAG_RE.sub("", governed_metric)
+            parts.append(
+                f"<governed_segments>\n## Governed graph segments (first-party, authoritative)\n{segments}\n"
+                "</governed_segments>"
+            )
+        # Prompt-injection scoping via Bedrock guardContent (tier3 pattern):
+        # the untrusted user query is NOT embedded in the prompt text.
+        # Instead it reaches the model as a separate guardContent block on
+        # the converse call at the caller (see `guard_content=query` in
+        # `translate`). That block is the only channel for the untrusted
+        # text and is the segment the Bedrock guardrail evaluates for
+        # prompt attacks — retrieved TBox context + instructions remain
+        # guardrail-exempt. Duplicating the query here would double the
+        # token cost with no additional protection, since the guardrail
+        # can only score the guardContent copy.
+        if unmapped:
+            parts.append("Generate a SPARQL query for the user question, or reply CANNOT_ANSWER as described above.")
+        else:
+            parts.append("Generate a SPARQL query for the user question.")
         return "\n\n".join(parts)
 
     def _extract_sparql(self, response: str) -> str:

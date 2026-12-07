@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
@@ -12,6 +14,12 @@ import pytest
 from botocore.exceptions import ClientError
 
 _MODULE = "coa_sources.database.glue_event_rescan_handler"
+
+
+def test_handler_module_imports_on_its_own():
+    """Lambda imports this module with no other module loaded, and it must import cleanly that way."""
+    result = subprocess.run([sys.executable, "-c", f"import {_MODULE}"], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
 
 
 def _sqs_event(*bodies: dict) -> dict:
@@ -182,7 +190,7 @@ def _scan_started(mock_dao: MagicMock) -> bool:
 class TestGlueEventRescanReadsTheSwitch:
     """The source record, not the message, decides whether an EVENT re-scan runs."""
 
-    def _deliver(self, row):
+    def _deliver(self, row, dao=None):
         from coa_sources.database import glue_event_rescan_handler as mod
 
         # Patch the globals the consumer's re-scan path actually reads: other
@@ -198,7 +206,7 @@ class TestGlueEventRescanReadsTheSwitch:
         with patch.dict(
             sh_globals,
             {
-                "_get_dao": lambda: mock_dao,
+                "_get_dao": lambda: dao or mock_dao,
                 "_get_ns_dao": lambda: mock_ns_dao,
                 "_get_scan_dao": lambda: MagicMock(),
                 "_get_sqs": lambda: mock_sqs,
@@ -241,6 +249,53 @@ class TestGlueEventRescanReadsTheSwitch:
         assert result == {"batchItemFailures": []}
         mock_dao.update.assert_not_called()
         mock_sqs.send_message.assert_not_called()
+
+    def test_handler_source_gone_disables_the_rule(self):
+        """The rule outlived its source and routes every later change in the database here, forever."""
+        with patch(f"{_MODULE}._disable_event_rule", autospec=True) as disable:
+            result, _, _ = self._deliver(None)
+
+        assert result == {"batchItemFailures": []}
+        disable.assert_called_once_with("src-1")
+
+    @pytest.mark.parametrize("status", ["DELETING", "DELETE_FAILED"])
+    def test_handler_dying_source_disables_the_rule(self, status):
+        """A delete attempt whose teardown failed leaves the row, and the rule would keep firing until a retry."""
+        with patch(f"{_MODULE}._disable_event_rule", autospec=True, return_value=True) as disable:
+            result, mock_dao, mock_sqs = self._deliver(_source_row(status=status, eventRescan={"enabled": True}))
+
+        assert result == {"batchItemFailures": []}
+        disable.assert_called_once_with("src-1")
+        assert not _scan_started(mock_dao)
+        mock_sqs.send_message.assert_not_called()
+
+    def test_handler_a_rule_reap_that_fails_is_logged(self):
+        with (
+            patch(f"{_MODULE}._disable_event_rule", autospec=True, return_value=False),
+            patch(f"{_MODULE}.logger") as mock_logger,
+        ):
+            self._deliver(None)
+
+        mock_logger.error.assert_called_once_with(
+            "rescan_trigger_reap_failed", namespace_id="ns-1", source_id="src-1", trigger="event_rule"
+        )
+
+    def test_handler_missing_sources_table_fails_the_message_and_keeps_the_rule(self):
+        """A misconfigured table is not a deleted source: removing the rule would lose a live trigger."""
+        from coa_common.dao.dynamodb import DynamoDBDAO
+        from moto import mock_aws
+
+        with mock_aws(), patch(f"{_MODULE}._disable_event_rule", autospec=True) as disable:
+            result, _, _ = self._deliver(None, dao=DynamoDBDAO("no-such-table", region="us-east-1"))
+
+        assert result == {"batchItemFailures": [{"itemIdentifier": "m0"}]}
+        disable.assert_not_called()
+
+    def test_handler_rule_kept_while_the_source_exists(self):
+        with patch(f"{_MODULE}._disable_event_rule", autospec=True) as disable:
+            self._deliver(_source_row(eventRescan={"enabled": False}))
+
+        disable.assert_not_called()
 
     def test_handler_event_rescan_enabled_starts_scan(self):
         result, mock_dao, mock_sqs = self._deliver(_source_row(eventRescan={"enabled": True}))

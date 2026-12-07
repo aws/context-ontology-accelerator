@@ -78,6 +78,10 @@ class SPARQLResponseTooLargeError(ValueError):
     """The endpoint's answer passed the client's byte cap; it is dropped unread."""
 
 
+class NeptuneClientUnavailableError(RuntimeError):
+    """The endpoint client cannot make a request because it is closed or cannot obtain credentials."""
+
+
 class _BoundedStream(httpx.AsyncByteStream):
     def __init__(self, stream: httpx.AsyncByteStream, max_bytes: int):
         self._stream = stream
@@ -170,7 +174,7 @@ class NeptuneGraphClient:
 
     async def _get_http(self) -> httpx.AsyncClient:
         if self._closed:
-            raise RuntimeError("the Neptune client is closed")
+            raise NeptuneClientUnavailableError("the Neptune client is closed")
         if self._http is None:
             async with self._http_lock:
                 if self._http is None:
@@ -207,6 +211,21 @@ class NeptuneGraphClient:
         return [
             {k: (v.get("value", "") if isinstance(v, dict) else str(v)) for k, v in row.items()} for row in bindings
         ]
+
+    @instrumented("neptune")
+    async def query_bindings(self, sparql: str, *, max_results: int = DEFAULT_MAX_RESULTS) -> list[dict[str, Any]]:
+        """Execute a read-only SPARQL SELECT and return the raw JSON result bindings.
+
+        Unlike :meth:`query`, each value keeps its binding object (``type``,
+        ``value``, ``datatype``, ``xml:lang``), so a caller can rebuild typed RDF
+        terms. A LIMIT is appended if none is present.
+        """
+        self._validate_sparql(sparql)
+        if "LIMIT" not in sparql.upper():
+            sparql = f"{sparql.rstrip().rstrip(';')} LIMIT {int(max_results)}"
+        data = await self._sparql_post(sparql)
+        bindings = data.get("results", {}).get("bindings", [])
+        return [{k: v for k, v in row.items() if isinstance(v, dict)} for row in bindings]
 
     @instrumented("neptune")
     async def ask(self, sparql: str) -> bool:
@@ -285,7 +304,7 @@ class NeptuneGraphClient:
 
         resp = await _post()
         if not resp.is_success:
-            logger.error("neptune_sparql_error", status=resp.status_code, body=resp.text[:500])
+            logger.error("neptune_sparql_error", status=resp.status_code)
         resp.raise_for_status()
         return resp
 
@@ -295,7 +314,9 @@ class NeptuneGraphClient:
         def _sign() -> dict[str, str]:
             credentials = self._session.get_credentials()
             if credentials is None:
-                raise ValueError("AWS credentials not found — ensure IAM role or env vars are configured")
+                raise NeptuneClientUnavailableError(
+                    "AWS credentials not found — ensure IAM role or env vars are configured"
+                )
             frozen_creds = credentials.get_frozen_credentials()
             request = AWSRequest(method=method, url=url, data=body)
             SigV4Auth(frozen_creds, "neptune-db", self._region).add_auth(request)

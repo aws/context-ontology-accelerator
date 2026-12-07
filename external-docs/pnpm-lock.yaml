@@ -12,6 +12,7 @@ overrides:
   zod@<4.6.6: 4.6.7
   katex@<0.18.2: 0.18.11
   dompurify@<3.4.17: 3.4.17
+  '@scalar/typebox@<0.1.4': 0.1.4
 
 importers:
 
@@ -450,8 +451,8 @@ packages:
     resolution: {integrity: sha512-aqR6o44CpDvgVT6dHlc1/56JRdWUrbNgaLyHKEd1KC/+Gcznix9Ud0fW7cKw2VvNgPgcqlO+MhZIrYHwbkNMew==}
     engines: {node: '>=22'}
 
-  '@scalar/typebox@0.1.3':
-    resolution: {integrity: sha512-lU055AUccECZMIfGA0z/C1StYmboAYIPJLDFBzOO81yXBi35Pxdq+I4fWX6iUZ8qcoHneiLGk9jAUM1rA93iEg==}
+  '@scalar/typebox@0.1.4':
+    resolution: {integrity: sha512-HIneHpbcBnB7aSHQQjb88gh41ZVECjRvS6oDkq24atjjJkO+Gzc6zFrMeuypLyFEq/DHMikBgFnNnT2T3rdbaA==}
 
   '@scalar/types@0.16.4':
     resolution: {integrity: sha512-fLf0ANAC3iQq0sIVdmH6aGM+pFSLyD8GfGBxSWcLpI0jE0iFAzX2A3p0qVZm7vqBT4TQnn0fSwg5U+h+FZ52BA==}
@@ -2454,7 +2455,7 @@ snapshots:
       '@scalar/sidebar': 0.9.33(tailwindcss@4.3.1)(typescript@6.0.3)
       '@scalar/snippetz': 0.9.23
       '@scalar/themes': 0.17.1
-      '@scalar/typebox': 0.1.3
+      '@scalar/typebox': 0.1.4
       '@scalar/types': 0.16.4
       '@scalar/use-codemirror': 0.14.14(typescript@6.0.3)
       '@scalar/use-hooks': 0.4.9(typescript@6.0.3)
@@ -2685,7 +2686,7 @@ snapshots:
     dependencies:
       nanoid: 5.1.16
 
-  '@scalar/typebox@0.1.3': {}
+  '@scalar/typebox@0.1.4': {}
 
   '@scalar/types@0.16.4':
     dependencies:
@@ -2742,7 +2743,7 @@ snapshots:
       '@scalar/openapi-upgrader': 0.2.11
       '@scalar/schemas': 0.7.4
       '@scalar/snippetz': 0.9.23
-      '@scalar/typebox': 0.1.3
+      '@scalar/typebox': 0.1.4
       '@scalar/types': 0.16.4
       '@scalar/validation': 0.6.2
       js-base64: 3.9.1

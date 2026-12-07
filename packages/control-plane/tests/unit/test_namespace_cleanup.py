@@ -225,6 +225,30 @@ class TestDeleteAllOntologies:
         with pytest.raises(URLError):
             cleanup.delete_all_ontologies("ns-123")
 
+    def test_the_teardown_call_carries_no_principal_header(self, monkeypatch):
+        """The engine allows a namespace-wide delete only without ``X-Coa-Principal``.
+
+        The API proxy sets that header on every public call; this internal call must not.
+        """
+        from coa_control_plane.namespace import cleanup
+
+        monkeypatch.setenv("ONTOLOGY_ENGINE_ENDPOINT", "http://ontology.internal")
+        sent = []
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = b"{}"
+
+        def _capture(req, **_k):
+            sent.append(req)
+            return response
+
+        monkeypatch.setattr(cleanup.urllib_request, "urlopen", _capture)
+
+        cleanup.delete_all_ontologies("ns-123")
+
+        (req,) = sent
+        assert req.get_method() == "DELETE" and req.full_url == "http://ontology.internal/ontologies/?namespace=ns-123"
+        assert "x-coa-principal" not in {name.lower() for name, _ in req.header_items()}
+
     def test_unconfigured_endpoint_is_still_a_noop(self, monkeypatch):
         """No endpoint configured is a deployment shape, not a teardown failure."""
         from coa_control_plane.namespace import cleanup
@@ -323,6 +347,7 @@ class TestDeleteSourcesStepDropsGraphragIndexes:
             return {"statusCode": 202}
 
         monkeypatch.setattr(delete_sources, "_invoke_sources_api", _fake_invoke)
+        monkeypatch.setattr(delete_sources, "_delete_namespace_rows", lambda ns: order.append("delete_rows"))
         monkeypatch.setattr(
             delete_sources,
             "delete_graphrag_indexes",
@@ -331,6 +356,6 @@ class TestDeleteSourcesStepDropsGraphragIndexes:
 
         result = delete_sources.handler({"namespaceId": "ns-1"}, None)
 
-        assert order == ["delete_source", "drop_indexes"], "indexes must drop AFTER sources"
+        assert order == ["delete_source", "delete_rows", "drop_indexes"], "indexes must drop AFTER sources"
         assert result["sourcesDeleted"] == 1
         assert result["graphragIndexesDeleted"] == ["chunk_x"]

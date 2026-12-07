@@ -8,7 +8,11 @@ import {
   DEFAULT_BEDROCK_CHAT_MODEL_ID,
   DEFAULT_BEDROCK_INDUCTION_MODEL_ID,
   DEFAULT_BEDROCK_LLM_MODEL_ID,
+  DEFAULT_BEDROCK_RULE_MODEL_ID,
   DEFAULT_BEDROCK_MODEL_ID,
+  DEFAULT_BEDROCK_ROUTER_MODEL_ID,
+  DEFAULT_DOC_SIGNAL_MIN_SCORE,
+  DEFAULT_DOC_SIGNAL_STANDOUT_MARGIN,
 } from "../lib/constants";
 import { geoPrefixOf, regionGeographies } from "../lib/utils/model-region";
 
@@ -69,6 +73,61 @@ describe("model-id defaults agree across TypeScript, Python and preflight", () =
     expect(preflightDefault("LLM")).toBe(DEFAULT_BEDROCK_LLM_MODEL_ID);
   });
 
+  it("document-search threshold: infra default = coa_serve config.py", () => {
+    const configPy = read(
+      "packages",
+      "context-manager",
+      "src",
+      "coa_serve",
+      "config.py",
+    );
+    const literal =
+      /_parse_float_in_range\("DOC_SIGNAL_MIN_SCORE",\s*([0-9.]+)/;
+    expect(
+      Number(
+        match(configPy, literal, "DOC_SIGNAL_MIN_SCORE default in config.py"),
+      ),
+    ).toBe(DEFAULT_DOC_SIGNAL_MIN_SCORE);
+  });
+
+  it("document standout margin: infra default = coa_serve config.py", () => {
+    const configPy = read(
+      "packages",
+      "context-manager",
+      "src",
+      "coa_serve",
+      "config.py",
+    );
+    const literal =
+      /_parse_float_in_range\("DOC_SIGNAL_STANDOUT_MARGIN",\s*([0-9.]+)/;
+    expect(
+      Number(
+        match(
+          configPy,
+          literal,
+          "DOC_SIGNAL_STANDOUT_MARGIN default in config.py",
+        ),
+      ),
+    ).toBe(DEFAULT_DOC_SIGNAL_STANDOUT_MARGIN);
+  });
+
+  it("router (intent classifier) model: ts-shared = coa_serve config.py", () => {
+    // The router model id lives in only these two places — it is not in
+    // preflight-deploy.sh or clients/bedrock.py (the Converse client reads it
+    // from ROUTER_MODEL_ID with the same fallback). Pin the two that exist.
+    const configPy = read(
+      "packages",
+      "context-manager",
+      "src",
+      "coa_serve",
+      "config.py",
+    );
+    const literal = /os\.environ\.get\("ROUTER_MODEL_ID",\s*"([^"]+)"\)/;
+    expect(
+      match(configPy, literal, "ROUTER_MODEL_ID default in config.py"),
+    ).toBe(DEFAULT_BEDROCK_ROUTER_MODEL_ID);
+  });
+
   it("embedding model: ts-shared = coa_common.constants.DEFAULT_EMBED_MODEL_ID = preflight", () => {
     const constantsPy = read(
       "libs",
@@ -105,6 +164,25 @@ describe("model-id defaults agree across TypeScript, Python and preflight", () =
     expect(preflightDefault("INDUCTION")).toBe(
       DEFAULT_BEDROCK_INDUCTION_MODEL_ID,
     );
+  });
+
+  it("rule-drafting model: ts-shared = coa_common.bedrock.FALLBACK_RULE_MODEL_ID", () => {
+    // NL -> rule drafting (translate_rule / draft-rule route). No preflight
+    // entry: unlike the deploy-time LLM/embed/chat models, the rule model is a
+    // request-time default resolved from BEDROCK_RULE_MODEL_ID, so a
+    // default-origin `us.` rule id is exempt from the synth-time region check
+    // (assertModelIdsInvocableFromRegion); only an explicitly *configured*
+    // region-invalid rule model fails synth. The TS<->Python literal still must
+    // agree so a UI showing the default matches what the engine actually
+    // invokes.
+    const bedrockPy = read("libs", "common", "src", "coa_common", "bedrock.py");
+    expect(
+      match(
+        bedrockPy,
+        /^FALLBACK_RULE_MODEL_ID\s*=\s*"([^"]+)"/m,
+        "FALLBACK_RULE_MODEL_ID",
+      ),
+    ).toBe(DEFAULT_BEDROCK_RULE_MODEL_ID);
   });
 });
 

@@ -3,6 +3,7 @@
 
 import * as cdk from "aws-cdk-lib";
 import * as bedrockagentcore from "aws-cdk-lib/aws-bedrockagentcore";
+import * as cloudwatch from "aws-cdk-lib/aws-cloudwatch";
 import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
 import * as ec2 from "aws-cdk-lib/aws-ec2";
 import * as iam from "aws-cdk-lib/aws-iam";
@@ -10,22 +11,27 @@ import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as opensearchserverless from "aws-cdk-lib/aws-opensearchserverless";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import { DockerImageAsset, Platform } from "aws-cdk-lib/aws-ecr-assets";
-import { Construct } from "constructs";
+import { Construct, Node } from "constructs";
+import { graphSourceNeptuneClusterArns } from "../../utils/graph-source-clusters";
 import type { IAlarmActionStrategy } from "cdk-monitoring-constructs/lib/common/alarm/action";
 import {
+  contextFlag,
   resolveContext,
-  namespaceTagKey,
+  DEFAULT_QUERY_INTEGRATION_TIMEOUT_S,
+  resolveQueryIntegration,
   guardrailProfileResources,
   resolvePreferIpv4BuildArgs,
 } from "../../context";
+import {
+  SERVE_MEMORY_ACTIONS,
+  SERVE_MODEL_ACTIONS,
+  embeddingArns,
+  modelArns,
+} from "../../aspects/deny-bedrock";
 import { agentCoreSupportedSubnets } from "../../utils/agentcore-az";
 import { retainAgentCoreSecurityGroup } from "../../utils/agentcore-teardown";
 import { brandEnv } from "../../utils/brand-env";
 import { parseEcrImageUri } from "../../utils/ecr-utils";
-import {
-  GRAPH_SOURCES_ENV,
-  graphSourcesEnabled,
-} from "../../utils/graph-sources";
 import { bundlePython } from "../../utils/python-bundling";
 import { fromRoot, Paths } from "../../paths";
 import { DynamoDBTable, SCLStack, SclMonitoring } from "../../constructs";
@@ -36,10 +42,45 @@ import {
   CONNECTOR_TAG_KEY,
   CONNECTOR_TAG_VALUE,
   DEFAULT_BEDROCK_LLM_MODEL_ID,
+  DEFAULT_BEDROCK_ROUTER_MODEL_ID,
+  DEFAULT_DOC_SIGNAL_MIN_SCORE,
+  DEFAULT_DOC_SIGNAL_STANDOUT_MARGIN,
   DEFAULT_BEDROCK_MODEL_ID,
   DEFAULT_GRAPH_URI_BASE,
 } from "../../constants";
 import { TABLE_NAMES } from "@coa/shared";
+
+/** The deploy-config threshold, checked at synth so a bad value fails the deploy, not the runtime. */
+export function docSignalMinScore(value: number | undefined): number {
+  if (value === undefined) return DEFAULT_DOC_SIGNAL_MIN_SCORE;
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    value < 0 ||
+    value > 1
+  ) {
+    throw new Error(
+      `docSignalMinScore must be a number from 0 to 1, got ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
+/** The deploy-config standout margin, checked at synth so a bad value fails the deploy, not the runtime. */
+export function docSignalStandoutMargin(value: number | undefined): number {
+  if (value === undefined) return DEFAULT_DOC_SIGNAL_STANDOUT_MARGIN;
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    value < 0 ||
+    value > 1
+  ) {
+    throw new Error(
+      `docSignalStandoutMargin must be a number from 0 to 1, got ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
 
 export interface ServeStackProps extends cdk.StackProps {
   /** VPC for AgentCore Runtime network interfaces. */
@@ -48,6 +89,8 @@ export interface ServeStackProps extends cdk.StackProps {
   readonly aossSecurityGroup: ec2.ISecurityGroup;
   /** Neptune cluster security group — AgentCore SG needs ingress here (Gremlin/SPARQL). */
   readonly neptuneSecurityGroup: ec2.ISecurityGroup;
+  /** Security group of the VKG ECS services — AgentCore SG needs ingress here (SPARQL translation). */
+  readonly vkgSecurityGroup: ec2.ISecurityGroup;
   /** Lambda security group (allowAllOutbound) for AOSS proxy. TODO(aoss-proxy): remove */
   readonly lambdaSecurityGroup: ec2.ISecurityGroup;
   /** Neptune cluster ARN — graph store for ontology traversal. */
@@ -57,6 +100,10 @@ export interface ServeStackProps extends cdk.StackProps {
 
   /** S3 bucket ARN — compiled ontology artifacts (OWL, R2RML). */
   readonly ontologyBucketArn: string;
+  /** S3 bucket NAME — compiled ontology artifacts. Exposed to the serve runtime
+   * as SHACL_ARTIFACTS_BUCKET so runtime SHACL validation can read the published
+   * constraints_shacl.ttl / r2rml.ttl (the IAM read grant is on ontologyBucketArn). */
+  readonly ontologyBucketName: string;
   /** VKG translation service endpoint (e.g. http://vkg.coa-dev-services.local:8080). */
   readonly vkgEndpoint: string;
   /** S3 bucket name for Athena query results. */
@@ -83,18 +130,41 @@ export interface ServeStackProps extends cdk.StackProps {
    *  Defaults to DEFAULT_BEDROCK_LLM_MODEL_ID when omitted. */
   readonly bedrockLlmModelId?: string;
 
+  /** Bedrock model ID for the query router's intent classifier. A fast Haiku-class
+   *  model run before any tier. Defaults to DEFAULT_BEDROCK_ROUTER_MODEL_ID. */
+  readonly routerModelId?: string;
+
+  /** Document-search relevance threshold (deploy-config key docSignalMinScore),
+   *  0 to 1. Defaults to DEFAULT_DOC_SIGNAL_MIN_SCORE. */
+  readonly docSignalMinScore?: number;
+
+  /** Document standout margin (deploy-config key docSignalStandoutMargin), 0 to 1:
+   *  how far the top relevant document must lead the next for a figure question to
+   *  escalate to deep reasoning. Defaults to DEFAULT_DOC_SIGNAL_STANDOUT_MARGIN. */
+  readonly docSignalStandoutMargin?: number;
+
   /** Bedrock embedding model ID for query embedding + the graphrag lexical
    *  retriever. MUST match what doc-kg-build ingested with; resolved from the
    *  SSM deploy config so a non-US deploy can set a region-appropriate model
    *  Falls back to the shared default when omitted. */
   readonly bedrockEmbedModelId?: string;
 
-  /** Comma-separated list of model IDs allowed for per-request override.
-   *  When omitted, any valid model ID is accepted (open by default). */
+  /** Explicit per-request model overrides. Without a list, dev allows any model and other environments allow the query model. */
   readonly allowedOverrideModels?: string[];
 
   /** OE alarm action strategy (SNS/chatbot routing). */
   readonly alarmAction?: IAlarmActionStrategy;
+  /**
+   * Publish the runtime role as `/{prefix}/{env}/serve/runtime-role-arn`, the query
+   * consumer the sources pipeline grants. False when the metric Lambda keeps it.
+   * @default true
+   */
+  readonly publishQueryConsumerRole?: boolean;
+  /**
+   * The region the app deploys to (CDK_DEFAULT_REGION). The coa-dev stacks are environment-agnostic, so
+   * their own region is a token at synth; checks that need a concrete region use this one.
+   */
+  readonly deployRegion?: string;
 }
 
 /**
@@ -108,12 +178,53 @@ export interface ServeStackProps extends cdk.StackProps {
  * is provided. When omitted (local dev), only the AOSS data access policy
  * and SG ingress rule are created.
  */
+/** Context key → serve env var for the runtime SHACL switches. */
+const SHACL_SWITCHES: ReadonlyArray<readonly [string, string]> = [
+  ["shacl_validation_enabled", "SHACL_VALIDATION_ENABLED"],
+  ["shacl_blocking", "SHACL_BLOCKING"],
+  ["shacl_graph_validation_enabled", "SHACL_GRAPH_VALIDATION_ENABLED"],
+  ["shacl_dr_validation_enabled", "SHACL_DR_VALIDATION_ENABLED"],
+];
+
+const TRUE_FLAG_VALUES = new Set(["true", "1", "yes"]);
+const FALSE_FLAG_VALUES = new Set(["false", "0", "no"]);
+
+/**
+ * The SHACL switch env vars whose context key is set, normalised to "true"/"false".
+ * Accepts true/1/yes and false/0/no; any other value fails synth, so a typo
+ * cannot silently turn a switch the wrong way.
+ */
+export function shaclSwitchEnv(node: Node): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, name] of SHACL_SWITCHES) {
+    const raw: unknown = node.tryGetContext(key);
+    if (raw === undefined) continue;
+    const value = String(raw).trim().toLowerCase();
+    if (TRUE_FLAG_VALUES.has(value)) {
+      env[name] = "true";
+    } else if (FALSE_FLAG_VALUES.has(value)) {
+      env[name] = "false";
+    } else {
+      throw new Error(
+        `CDK context ${key}=${String(raw)} is not a boolean; use true/1/yes or false/0/no.`,
+      );
+    }
+  }
+  return env;
+}
+
 export class ServeStack extends SCLStack {
   public readonly agentRuntimeName: string;
   /** AOSS search proxy Lambda ARN — shared with MCP stack. */
   public readonly aossProxyLambdaArn: string;
   /** AgentCore Runtime public invocations endpoint for SSE streaming. */
   public readonly queryEndpoint?: string;
+  /** The runtime's execution role (DenyBedrock leaves it only the workload tokens). */
+  public readonly runtimeRole?: iam.IRole;
+  /** coa-dev-serve-bedrock, the one role serve calls models and memory with. */
+  public readonly bedrockRole?: iam.IRole;
+  /** The runtime's SessionMemory ARN (the exception's AgentCore cap). */
+  public readonly memoryArn?: string;
 
   constructor(scope: Construct, id: string, props: ServeStackProps) {
     super(scope, id, props);
@@ -190,7 +301,40 @@ export class ServeStack extends SCLStack {
     );
     const namespacesTableArn = `arn:aws:dynamodb:${region}:${account}:table/${namespacesTableName}`;
 
+    // DataZone (read-only): the SQL firewall reads the physical columns the source
+    // scan records for a table under a caller's columnDenylist. DataZone gates
+    // Search/GetAsset on project membership, so serve assumes the shared
+    // project-access role (a project member) with a session policy limited to
+    // datazone:Search and datazone:GetAsset; the runtime role itself gets only
+    // sts:AssumeRole on that one role. Serve reads the domain id and the role ARN
+    // from SSM_PREFIX at run time (the runtime is at its environment-variable limit).
+    const projectAccessRoleArn = ssm.StringParameter.valueForStringParameter(
+      this,
+      `${ssmPrefix}/smus/dz-project-access-role-arn`,
+    );
+
     const runtimeName = this.agentRuntimeName.replace(/-/g, "_");
+    const evaluateApiUrl = evaluateRoute(
+      this.node.tryGetContext("serve_evaluate_api_url"),
+      cdk.Token.isUnresolved(region) ? props.deployRegion : region,
+    );
+    const tier1RefreshIntervalS = refreshInterval(
+      this.node.tryGetContext("serve_tier1_refresh_interval_s"),
+    );
+    if (this.node.tryGetContext("tier1_matcher_mode") !== undefined) {
+      throw new Error(
+        "tier1_matcher_mode is replaced by serve_tier1_llm_matcher: leave it unset (false) where you used spacy, " +
+          "and use -c serve_tier1_llm_matcher=true for the LLM matcher",
+      );
+    }
+    // On, the Tier 1 LLM matcher runs after spaCy declines ("cascade"); off, spaCy only, no model call.
+    const tier1MatcherMode = contextFlag(
+      this.node,
+      "serve_tier1_llm_matcher",
+      false,
+    )
+      ? "cascade"
+      : "spacy";
 
     // ── Security Group ──────────────────────────────────────────────────
 
@@ -202,26 +346,34 @@ export class ServeStack extends SCLStack {
     // Its ENIs outlive the runtime by hours; destroy.sh deletes it afterwards.
     retainAgentCoreSecurityGroup(agentCoreSg);
 
-    agentCoreSg.addEgressRule(
-      ec2.Peer.ipv4(props.vpc.vpcCidrBlock),
-      ec2.Port.tcp(443),
-      "HTTPS to VPC endpoints",
-    );
+    // COA-owned peers (Neptune, VKG) are addressed by security group, not by
+    // VPC CIDR: an imported VPC can pin workloads to secondary-CIDR subnets
+    // that the primary CIDR does not cover. HTTPS to VPC endpoints is covered
+    // by the 0.0.0.0/0 rule.
+    const vkgPort = 8080;
     agentCoreSg.addEgressRule(
       ec2.Peer.anyIpv4(),
       ec2.Port.tcp(443),
-      "HTTPS to external services via NAT",
+      "HTTPS to VPC endpoints and external services via NAT",
     );
+    agentCoreSg.addEgressRule(
+      props.neptuneSecurityGroup,
+      ec2.Port.tcp(8182),
+      "Neptune Gremlin/SPARQL",
+    );
+    // A graph source is a customer Neptune cluster, not COA-owned, so like JDBC
+    // its in-VPC egress stays CIDR-based (primary CIDR; peer ranges below).
     agentCoreSg.addEgressRule(
       ec2.Peer.ipv4(props.vpc.vpcCidrBlock),
       ec2.Port.tcp(8182),
-      "Neptune within VPC",
+      "SPARQL (graph source) within VPC",
     );
     agentCoreSg.addEgressRule(
-      ec2.Peer.ipv4(props.vpc.vpcCidrBlock),
-      ec2.Port.tcp(8080),
-      "VKG service within VPC",
+      props.vkgSecurityGroup,
+      ec2.Port.tcp(vkgPort),
+      "VKG SPARQL translation",
     );
+    // Customer databases are not COA-owned, so JDBC egress stays CIDR-based.
     agentCoreSg.addEgressRule(
       ec2.Peer.ipv4(props.vpc.vpcCidrBlock),
       ec2.Port.tcp(5432),
@@ -263,9 +415,6 @@ export class ServeStack extends SCLStack {
       ...parseCidrs("jdbc_peer_cidrs"),
       ...parseCidrs("jdbc_tgw_cidrs"),
     ];
-    // RDF_SPARQL graph sources ship dark: with `-c graph_sources=on` only, serve
-    // gets the env var, the source-cluster data read and the peer 8182 egress.
-    const graphSources = graphSourcesEnabled(this.node);
     for (const cidr of remoteCidrs) {
       for (const port of jdbcDbPorts) {
         agentCoreSg.addEgressRule(
@@ -275,15 +424,13 @@ export class ServeStack extends SCLStack {
         );
       }
       // An RDF_SPARQL graph source can be a Neptune cluster in a peered / TGW
-      // network; the in-VPC 8182 rule above does not reach it. The remote
+      // network; the in-VPC graph-source 8182 rule above does not reach it. The remote
       // cluster's own SG must also admit 8182 from this VPC (owned by that cluster).
-      if (graphSources) {
-        agentCoreSg.addEgressRule(
-          ec2.Peer.ipv4(cidr),
-          ec2.Port.tcp(8182),
-          `SPARQL (graph source) to peer network ${cidr}`,
-        );
-      }
+      agentCoreSg.addEgressRule(
+        ec2.Peer.ipv4(cidr),
+        ec2.Port.tcp(8182),
+        `SPARQL (graph source) to peer network ${cidr}`,
+      );
     }
 
     // Allow AgentCore → AOSS VPC endpoint (L1 to avoid cross-stack cycle)
@@ -308,6 +455,17 @@ export class ServeStack extends SCLStack {
       toPort: 8182,
       sourceSecurityGroupId: agentCoreSg.securityGroupId,
       description: "Allow Neptune Gremlin/SPARQL from AgentCore runtime",
+    });
+
+    // Allow AgentCore → VKG services (L1 to avoid cross-stack cycle). The serve
+    // runtime is the only VKG client, so this replaces a VPC-CIDR-wide ingress.
+    new ec2.CfnSecurityGroupIngress(this, "VkgIngress", {
+      groupId: props.vkgSecurityGroup.securityGroupId,
+      ipProtocol: "tcp",
+      fromPort: vkgPort,
+      toPort: vkgPort,
+      sourceSecurityGroupId: agentCoreSg.securityGroupId,
+      description: "Allow VKG SPARQL translation from AgentCore runtime",
     });
 
     // ── AOSS Search Proxy Lambda ──────────────────────────────────────
@@ -397,6 +555,47 @@ export class ServeStack extends SCLStack {
       alarmAction: props.alarmAction,
     });
     monitoring.monitorLambda(aossProxyFn);
+    // SHACL runtime-validation error alarm (COA/Serve EMF metrics). Fires when
+    // validator_error + validator_timeout + validator_saturated sum >= 5 over a
+    // single 5-minute window. Routed to props.alarmAction via the facade.
+    monitoring.monitorShaclValidationErrors();
+
+    // Committed-run visibility. Either metric means answers left documents out;
+    // each is a discrete EMF event, so missing data is the normal state.
+    for (const [metricName, description] of [
+      [
+        "SourceInventoryUnavailable",
+        "Document readers returned nothing because the namespace's document sources could not be read. The source_inventory_unavailable log line names the reason.",
+      ],
+      [
+        "StatementSourceFilterFailed",
+        "A GraphRAG statement query could not be narrowed to the committed runs, so answers can hold fewer documents. See the statement_source_filter_failed log line.",
+      ],
+    ]) {
+      const alarm = new cloudwatch.Alarm(this, `${metricName}Alarm`, {
+        alarmName: this.prefixed(
+          `serve-${metricName.replace(/([a-z])([A-Z])/g, "$1-$2").toLowerCase()}`,
+        ),
+        alarmDescription: description,
+        metric: new cloudwatch.Metric({
+          namespace: "COA/Serve",
+          metricName,
+          statistic: "Sum",
+          period: cdk.Duration.minutes(5),
+        }),
+        threshold: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        evaluationPeriods: 1,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+      });
+      if (props.alarmAction) {
+        props.alarmAction.addAlarmActions({
+          alarm,
+          action: props.alarmAction,
+        });
+      }
+    }
 
     // ── Session Metadata Table (DynamoDB) ────────────────────────────────
     // Lightweight index for session discovery (most-recent lookup).
@@ -486,6 +685,19 @@ export class ServeStack extends SCLStack {
         );
       }
 
+      const queryModel =
+        props.bedrockLlmModelId ?? DEFAULT_BEDROCK_LLM_MODEL_ID;
+      const routerModel =
+        props.routerModelId ?? DEFAULT_BEDROCK_ROUTER_MODEL_ID;
+      const overrideModels = props.allowedOverrideModels?.length
+        ? props.allowedOverrideModels
+        : this.envName === "dev"
+          ? undefined
+          : [queryModel];
+
+      const { timeoutSeconds: metricTimeoutSeconds } = resolveQueryIntegration(
+        this.node,
+      );
       const runtime = new bedrockagentcore.Runtime(this, "AgentCoreRuntime", {
         runtimeName,
         agentRuntimeArtifact:
@@ -526,7 +738,10 @@ export class ServeStack extends SCLStack {
           ...brandEnv(this.node),
           ENVIRONMENT: (this.node.tryGetContext("env") as string) ?? "dev",
           SSM_PREFIX: ssmPrefix,
-          LOG_LEVEL: "INFO",
+          // Serve already defaults to INFO. Reuse the slot for an extended metric timeout.
+          ...(metricTimeoutSeconds > DEFAULT_QUERY_INTEGRATION_TIMEOUT_S
+            ? { QUERY_INTEGRATION_TIMEOUT_S: String(metricTimeoutSeconds) }
+            : { LOG_LEVEL: "INFO" }),
           AWS_REGION: region,
           NEPTUNE_ENDPOINT: props.neptuneEndpoint,
           VKG_ENDPOINT: props.vkgEndpoint,
@@ -597,8 +812,12 @@ export class ServeStack extends SCLStack {
               return raw;
             })(),
           }),
-          // RDF_SPARQL graph sources (native Tier-2 SPARQL); absent means off.
-          ...(graphSources && { [GRAPH_SOURCES_ENV]: "true" }),
+          // Query routing's rollback switch: `-c router_enabled=false` makes serve
+          // answer every request through the tier cascade, as before routing.
+          // Absent unless passed, so routing stays on by default.
+          ...(this.node.tryGetContext("router_enabled") !== undefined && {
+            ROUTER_ENABLED: String(this.node.tryGetContext("router_enabled")),
+          }),
           // Tier-2 flat NL→SQL: append the tables one induced FK hop out from the
           // retrieved ones. On in the code default, so this key exists to turn it
           // OFF (`-c serve_nl2sql_graph_expand=false`) or to pin it explicitly —
@@ -708,6 +927,29 @@ export class ServeStack extends SCLStack {
             ),
           }),
           ALLOW_NO_GUARDRAIL: this.envName !== "prod" ? "true" : "false",
+          // Graph Tier 1 ships dark: set only when `-c serve_graph_tier1=<v>` is
+          // given (the runtime treats absent as off).
+          ...(this.node.tryGetContext("serve_graph_tier1") !== undefined && {
+            SERVE_GRAPH_TIER1: String(
+              this.node.tryGetContext("serve_graph_tier1"),
+            ),
+          }),
+          // The EvaluateMetrics route structured requests and graph Tier 1 call with the caller's
+          // own token. Without it structuredRequest is not read and graph Tier 1 stays off.
+          // A context key, because serve cannot reference the API stack (it depends on serve).
+          ...(evaluateApiUrl && { COA_EVALUATE_API_URL: evaluateApiUrl }),
+          // The runtime refreshes Tier 1 metrics hourly unless told otherwise; coa-dev passes 60 so a
+          // console-created metric answers within a minute.
+          ...(tier1RefreshIntervalS && {
+            SERVE_TIER1_REFRESH_INTERVAL_S: tier1RefreshIntervalS,
+          }),
+          // The one Tier 1 LLM switch (`serve_tier1_llm_matcher`, off by default): "spacy" makes no model
+          // call; "cascade" runs spaCy first and the LLM matcher only when it declines. The LLM matcher
+          // isn't in this release: "cascade" declines before any model call.
+          TIER1_MATCHER_MODE: tier1MatcherMode,
+          ...(tier1MatcherMode === "cascade" && {
+            TIER1_MATCHER_MODEL_ID: queryModel,
+          }),
           // Same base as the writers (metric-service NDB_GRAPH_URI_BASE,
           // ontology-engine neptune_db_graph). Serve reads these graphs, so a
           // reader-only override matches nothing — hence the guard above.
@@ -722,6 +964,21 @@ export class ServeStack extends SCLStack {
           GROUP_CLAIM_NAME: groupClaimName,
           MEMORY_ID: memory.memoryId,
           SESSION_METADATA_TABLE: sessionMetadata.table.tableName,
+          // Ontology-artifacts bucket for runtime SHACL validation. When
+          // set, the serve runtime loads published constraints_shacl.ttl / r2rml.ttl
+          // per namespace and validates result rows (always-on, non-blocking).
+          // Not ONTOLOGY_BUCKET: on serve that name also turns on the Tier-2
+          // few-shot example loader.
+          SHACL_ARTIFACTS_BUCKET: props.ontologyBucketName,
+          // Runtime SHACL switches. Each is emitted only when its context key is
+          // set, so a default deploy relies on the code defaults (validation,
+          // graph check and Deep Reasoning check on; blocking off) and stays
+          // inside the AgentCore runtime's 50-variable limit.
+          //   -c shacl_validation_enabled=false        kill switch (skip reason `disabled`)
+          //   -c shacl_blocking=true                   withhold rows that fail a rule
+          //   -c shacl_graph_validation_enabled=false  no namespace-graph check on Tier-3 answers
+          //   -c shacl_dr_validation_enabled=false     no row check on Deep Reasoning tool results
+          ...shaclSwitchEnv(this.node),
           SCL_CEDAR_FAIL_OPEN_NO_ROLES: (() => {
             const optIn =
               this.node.tryGetContext("cedar_fail_open_no_roles") === "true";
@@ -733,29 +990,110 @@ export class ServeStack extends SCLStack {
             return optIn ? "true" : "false";
           })(),
           // Always emitted so the effective query model is visible in the template.
-          BEDROCK_MODEL_ID:
-            props.bedrockLlmModelId ?? DEFAULT_BEDROCK_LLM_MODEL_ID,
+          BEDROCK_MODEL_ID: queryModel,
+          // The router's intent-classifier model, run before any tier. Always emitted
+          // so the effective router model is visible in the template.
+          ROUTER_MODEL_ID: routerModel,
+          // Document-search relevance threshold. Always emitted so the
+          // effective value is visible in the template.
+          DOC_SIGNAL_MIN_SCORE: String(
+            docSignalMinScore(props.docSignalMinScore),
+          ),
+          // Document standout margin. Always emitted so the effective value is
+          // visible in the template.
+          DOC_SIGNAL_STANDOUT_MARGIN: String(
+            docSignalStandoutMargin(props.docSignalStandoutMargin),
+          ),
           // Query embedding + graphrag lexical retriever MUST use the same model
           // doc-kg-build ingested with. Config-resolved so a non-US deploy
           // can set a region-appropriate model; shared ts-shared constant is the
           // fallback, keeping producers and consumers on one value.
           BEDROCK_EMBED_MODEL_ID:
             props.bedrockEmbedModelId ?? DEFAULT_BEDROCK_MODEL_ID,
-          ...(props.allowedOverrideModels?.length && {
-            ALLOWED_OVERRIDE_MODELS: props.allowedOverrideModels.join(","),
+          ...(overrideModels && {
+            ALLOWED_OVERRIDE_MODELS: overrideModels.join(","),
           }),
         },
         description: "Context Manager orchestration service",
       });
 
-      // Grant runtime access to Memory (short-term read/write for session history)
-      memory.grantWrite(runtime);
-      memory.grantRead(runtime);
+      // Serve's only Bedrock role. The runtime role assumes it for every model, embedding and
+      // memory call; the runtime role itself keeps no Bedrock grant (the workload tokens stay on it, DenyBedrock).
+      const bedrockRole = new iam.Role(this, "BedrockRole", {
+        roleName: this.prefixed("serve-bedrock"),
+        description:
+          "Serve's query model, embeddings and SessionMemory; assumed by the serve runtime role only",
+        assumedBy: new iam.ArnPrincipal(runtime.role.roleArn).withConditions({
+          StringEquals: { "aws:PrincipalAccount": account },
+        }),
+        maxSessionDuration: cdk.Duration.hours(1),
+      });
+      bedrockRole.addToPolicy(
+        new iam.PolicyStatement({
+          actions: [...SERVE_MODEL_ACTIONS],
+          // A per-request override (options.modelId) is invoked on this role too, and so is the
+          // router's model. Without an override list (dev) any well-formed model id is accepted.
+          resources: overrideModels
+            ? modelArns(this, [
+                ...new Set([queryModel, routerModel, ...overrideModels]),
+              ])
+            : [
+                `arn:aws:bedrock:*:${account}:inference-profile/*`,
+                `arn:aws:bedrock:*::foundation-model/*`,
+              ],
+        }),
+      );
+      bedrockRole.addToPolicy(
+        new iam.PolicyStatement({
+          actions: ["bedrock:InvokeModel"],
+          // The configured embedding model (BEDROCK_EMBED_MODEL_ID) besides the default ones.
+          resources: [
+            ...new Set([
+              ...embeddingArns(this),
+              ...modelArns(this, [
+                props.bedrockEmbedModelId ?? DEFAULT_BEDROCK_MODEL_ID,
+              ]),
+            ]),
+          ],
+        }),
+      );
+      bedrockRole.addToPolicy(
+        new iam.PolicyStatement({
+          actions: [...SERVE_MEMORY_ACTIONS],
+          resources: [memory.memoryArn],
+        }),
+      );
+      // The retrieval chunk screener's ApplyGuardrail, and Converse calls that carry a guardrailConfig, are both
+      // authorized against the guardrail. Without this every screen is denied and the screener lets the chunk through.
+      bedrockRole.addToPolicy(
+        new iam.PolicyStatement({
+          actions: ["bedrock:ApplyGuardrail"],
+          // With a guardrail profile (the Standard tier), the profile in every destination Region too.
+          resources: [
+            `arn:aws:bedrock:${region}:${account}:guardrail/*`,
+            ...guardrailProfileResources(this),
+          ],
+        }),
+      );
+      runtime.addToRolePolicy(
+        new iam.PolicyStatement({
+          actions: ["sts:AssumeRole"],
+          resources: [bedrockRole.roleArn],
+        }),
+      );
+      // The L2 takes its environment only at construction, before this role exists.
+      (runtime.node.defaultChild as cdk.CfnResource).addPropertyOverride(
+        "EnvironmentVariables.COA_BEDROCK_ROLE_ARN",
+        bedrockRole.roleArn,
+      );
+      this.bedrockRole = bedrockRole;
 
       // ── AgentCore public endpoint for SSE streaming ──────────────────
       // Write the runtime ARN to the config. The frontend constructs the
       // full InvokeAgentRuntime URL at runtime using the ARN + region.
       this.queryEndpoint = runtime.agentRuntimeArn;
+      this.runtimeRole = runtime.role;
+      this.memoryArn = memory.memoryArn;
 
       // ── Add service-specific IAM policies to the L2's auto-created role ──
 
@@ -792,52 +1130,41 @@ export class ServeStack extends SCLStack {
         }),
       );
 
-      // Bedrock — invoke/converse for LLM + embeddings + guardrails
-      runtime.addToRolePolicy(
-        new iam.PolicyStatement({
-          actions: [
-            "bedrock:InvokeModel",
-            "bedrock:InvokeModelWithResponseStream",
-            "bedrock:Converse",
-            "bedrock:ConverseStream",
-            "bedrock:ApplyGuardrail",
-          ],
-          resources: [
-            `arn:aws:bedrock:*:${account}:inference-profile/*`,
-            `arn:aws:bedrock:*::foundation-model/*`,
-            `arn:aws:bedrock:${region}:${account}:guardrail/*`,
-            ...guardrailProfileResources(this),
-          ],
-        }),
-      );
-
       // Neptune — graph store (read-only). Two read surfaces, two statements:
       //   1. the SHARED ontology endpoint (T-Box) — always the platform cluster;
-      //   2. a graph source's DATA endpoint (A-Box) — a customer-chosen cluster
-      //      whose resource id is known only from the source record at request
-      //      time, so it is granted on every cluster in THIS account and region
-      //      (registration accepts only a cluster of the deployment's region).
-      //      Cross-account Neptune is out of scope. The SPARQL firewall keeps every
-      //      such query read-only.
-      // Off, only the first exists, without a sid, so the deployed policy is unchanged.
+      //   2. a graph source's DATA endpoint (A-Box) — this deployment's own clusters (the platform one and the
+      //      demo graph's), and each cluster graph_source_neptune_clusters names, all in this account and region
+      //      (registration accepts only a cluster of the deployment's region). Cross-account Neptune is out of
+      //      scope. The SPARQL firewall keeps every such query read-only.
       runtime.addToRolePolicy(
         new iam.PolicyStatement({
-          ...(graphSources && { sid: "ServeNeptuneOntologyRead" }),
+          sid: "ServeNeptuneOntologyRead",
           actions: ["neptune-db:ReadDataViaQuery"],
           resources: [props.neptuneClusterArn],
         }),
       );
-      if (graphSources) {
-        runtime.addToRolePolicy(
-          new iam.PolicyStatement({
-            sid: "ServeNeptuneSourceDataRead",
-            actions: ["neptune-db:ReadDataViaQuery"],
-            resources: [
-              `arn:${cdk.Aws.PARTITION}:neptune-db:${region}:${account}:*/*`,
-            ],
-          }),
-        );
-      }
+      runtime.addToRolePolicy(
+        new iam.PolicyStatement({
+          sid: "ServeNeptuneSourceDataRead",
+          actions: ["neptune-db:ReadDataViaQuery"],
+          resources: [
+            props.neptuneClusterArn,
+            ...graphSourceNeptuneClusterArns(this, region, account),
+          ],
+          conditions: {
+            StringEquals: { "neptune-db:QueryLanguage": "Sparql" },
+          },
+        }),
+      );
+
+      // DataZone scan columns (read-only): assume the project-access role only.
+      runtime.addToRolePolicy(
+        new iam.PolicyStatement({
+          sid: "ServeDataZoneProjectAccessAssume",
+          actions: ["sts:AssumeRole"],
+          resources: [projectAccessRoleArn],
+        }),
+      );
 
       // DynamoDB — data sources registry (read-only)
       runtime.addToRolePolicy(
@@ -913,7 +1240,8 @@ export class ServeStack extends SCLStack {
         }),
       );
 
-      // Athena — query execution + federated catalog resolution
+      // Athena — query execution + federated catalog resolution. Stopping a query
+      // its wait gave up on is granted below, in this deployment's workgroups only.
       runtime.addToRolePolicy(
         new iam.PolicyStatement({
           actions: [
@@ -926,6 +1254,20 @@ export class ServeStack extends SCLStack {
           resources: [
             `arn:aws:athena:${region}:${account}:workgroup/*`,
             `arn:aws:athena:${region}:${account}:datacatalog/*`,
+          ],
+        }),
+      );
+      // Athena stop: ends a query whose caller gave up waiting, so it does not keep
+      // holding the account-wide active-query quota. Stopping is disruptive, so
+      // only in this deployment's workgroups: each namespace's own, which the
+      // namespace API names `{prefix}-{env}-{namespaceId}`, and the
+      // ATHENA_WORKGROUP_PREFIX fallback above, which uses the same prefix.
+      runtime.addToRolePolicy(
+        new iam.PolicyStatement({
+          sid: "ServeAthenaStopOwnQueries",
+          actions: ["athena:StopQueryExecution"],
+          resources: [
+            `arn:aws:athena:${region}:${account}:workgroup/${this.prefixed("*")}`,
           ],
         }),
       );
@@ -947,9 +1289,26 @@ export class ServeStack extends SCLStack {
             "redshift-data:ListStatements",
           ],
           // redshift-data actions do not support resource-level scoping to a
-          // specific workgroup/statement (statement ids are created at call time
-          // and owned by this principal); AWS models these as account-wide.
+          // specific workgroup/statement (statement ids are created at call time,
+          // and the Data API treats the role that ran one as its owner); AWS
+          // models these as account-wide.
           resources: ["*"],
+        }),
+      );
+      // Redshift Data API cancel: ends a statement whose caller gave up waiting. A
+      // statement has no ARN, so the cancel is scoped by its owner instead: only
+      // statements this role session ran, which is the serve process that cancels
+      // them (AWS's documented statement-owner condition).
+      runtime.addToRolePolicy(
+        new iam.PolicyStatement({
+          sid: "ServeRedshiftCancelOwnStatements",
+          actions: ["redshift-data:CancelStatement"],
+          resources: ["*"],
+          conditions: {
+            StringEquals: {
+              "redshift-data:statement-owner-iam-userid": "${aws:userid}",
+            },
+          },
         }),
       );
       runtime.addToRolePolicy(
@@ -1216,38 +1575,44 @@ export class ServeStack extends SCLStack {
         }),
       );
 
-      // Secrets Manager — platform secrets for this deployment prefix (e.g. the
-      // memory API key).
+      // Secrets Manager — the serve runtime holds NO identity GetSecretValue grant.
       //
-      // JDBC source credentials are NOT granted here. They are granted per secret
-      // by the federation handler, which writes a resource policy whose StringLike
-      // condition matches this namespace as a whole entry in the secret's
-      // `<prefix>:namespace` tag. Same-account access is satisfied by EITHER
-      // policy, so an identity grant covering those secrets would make that
-      // condition unenforceable: `{prefix}-*` matches the platform's own
-      // `{prefix}-{env}-datasource-*` credential-secret naming, so the runtime
-      // could read any namespace's credential secret directly and the tag
-      // condition would never be consulted. Verified against a live account: with
-      // this statement unconditioned, a secret tagged for a DIFFERENT namespace was
-      // readable.
+      // At run time the runtime reads exactly one kind of secret: a JDBC source's
+      // credential secret (coa_serve.clients.source_db, the credentialSecretArn from
+      // the source's DynamoDB config). It reads no platform secret by identity — this
+      // deployment creates no Secrets Manager secret of its own, and nothing in
+      // coa_serve calls GetSecretValue outside source_db — so there is no platform
+      // secret for an identity statement to name.
       //
-      // The two mechanisms are kept disjoint by requiring the tag to be ABSENT
-      // here: platform secrets are untagged and stay readable by identity, while
-      // every namespace-bound credential secret is reachable only through its
-      // tag-conditioned resource policy.
+      // A credential secret is reached ONLY through that secret's own resource policy,
+      // written per secret by the federation handler with a StringLike condition
+      // matching this namespace as a whole entry in the secret's `<prefix>:namespace`
+      // tag. Same-account access is the UNION of the identity and resource policies, so
+      // a broad identity grant on `${prefix}-*` would make that tag condition
+      // unenforceable: `${prefix}-*` also matches the platform's own
+      // `${prefix}-${env}-datasource-*` credential-secret naming, and a credential
+      // secret whose tag is removed ENTIRELY would then be identity-readable for any
+      // namespace (its tag-conditioned resource policy no longer applies either).
+      // Granting no identity GetSecretValue closes that residual path: an untagged
+      // `${prefix}-` secret is readable through neither policy, for every namespace.
+      //
+      // A future platform secret the runtime genuinely needs by identity must get its
+      // OWN statement naming it by exact ARN, and that name must never fall under the
+      // `${prefix}-${env}-datasource-*` credential-secret prefix.
+
+      // Read an in-account credential secret's TAGS (metadata only) so the serve
+      // runtime can re-check the `<prefix>:namespace` binding on the direct-JDBC
+      // path BEFORE GetSecretValue (coa_common.secret_binding) — the one
+      // per-request check on that path. Deliberately NOT GetSecretValue: with no
+      // identity GetSecretValue grant (see above), a credential secret's VALUE
+      // stays reachable only through that secret's own tag-conditioned resource
+      // policy, so this grant cannot read any namespace's credentials. Mirrors the
+      // discovery/federation roles' DescribeSecretForNamespaceBinding.
       runtime.addToRolePolicy(
         new iam.PolicyStatement({
-          sid: "ReadPlatformSecrets",
-          actions: ["secretsmanager:GetSecretValue"],
-          resources: [
-            `arn:aws:secretsmanager:${region}:${account}:secret:${prefix}-*`,
-          ],
-          conditions: {
-            Null: {
-              [`secretsmanager:ResourceTag/${namespaceTagKey(this.node)}`]:
-                "true",
-            },
-          },
+          sid: "DescribeSecretForNamespaceBinding",
+          actions: ["secretsmanager:DescribeSecret"],
+          resources: [`arn:aws:secretsmanager:*:${account}:secret:*`],
         }),
       );
 
@@ -1313,12 +1678,14 @@ export class ServeStack extends SCLStack {
       // connector's spill prefix and kms:Decrypt on its spill key. The wrong value hands a
       // sibling environment's serve role a read on this environment's spilled query
       // results. Every reader is listed in connectors/cdk-toolkit/src/coa-contract.ts.
-      new ssm.StringParameter(this, "AgentRuntimeRoleArnParam", {
-        parameterName: `${ssmPrefix}/${this.envName}/serve/runtime-role-arn`,
-        stringValue: runtime.role!.roleArn,
-        description:
-          "AgentCore Runtime IAM role ARN (consumer query principal)",
-      });
+      if (props.publishQueryConsumerRole ?? true) {
+        new ssm.StringParameter(this, "AgentRuntimeRoleArnParam", {
+          parameterName: `${ssmPrefix}/${this.envName}/serve/runtime-role-arn`,
+          stringValue: runtime.role!.roleArn,
+          description:
+            "AgentCore Runtime IAM role ARN (consumer query principal)",
+        });
+      }
 
       // ── Outputs ──────────────────────────────────────────────────────
       new cdk.CfnOutput(this, "AgentRuntimeArn", {
@@ -1337,4 +1704,51 @@ export class ServeStack extends SCLStack {
       description: "AgentCore Runtime name for the Context Manager",
     });
   }
+}
+
+const EVALUATE_ROUTE =
+  /^https:\/\/[a-z0-9]+\.execute-api\.([a-z]{2}(?:-[a-z]+)+-\d)\.amazonaws\.com\/[A-Za-z0-9_-]+\/?$/;
+
+/**
+ * The `serve_evaluate_api_url` context value, checked at synth: an https
+ * execute-api URL in this stack's region with exactly one stage segment and no port, query or
+ * credentials (serve itself accepts only an execute-api host). Absent means no route.
+ */
+function evaluateRoute(
+  value: unknown,
+  region: string | undefined,
+): string | undefined {
+  if (value === undefined) return undefined;
+  const url = String(value);
+  const match = EVALUATE_ROUTE.exec(url);
+  if (!match) {
+    throw new Error(
+      `serve_evaluate_api_url must be https://<api-id>.execute-api.<region>.amazonaws.com/<stage>/; got ${url}`,
+    );
+  }
+  if (!region || cdk.Token.isUnresolved(region) || match[1] !== region) {
+    throw new Error(
+      `serve_evaluate_api_url is in ${match[1]}, not this stack's region ${region}`,
+    );
+  }
+  return url;
+}
+
+/**
+ * The `serve_tier1_refresh_interval_s` context value, checked at synth: whole seconds in
+ * [60, 86400], the range the runtime accepts (it ignores anything else). Absent means the runtime default.
+ */
+function refreshInterval(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  const seconds = String(value);
+  if (
+    !/^\d+$/.test(seconds) ||
+    Number(seconds) < 60 ||
+    Number(seconds) > 86400
+  ) {
+    throw new Error(
+      `serve_tier1_refresh_interval_s must be whole seconds in [60, 86400]; got ${JSON.stringify(value)}`,
+    );
+  }
+  return seconds;
 }

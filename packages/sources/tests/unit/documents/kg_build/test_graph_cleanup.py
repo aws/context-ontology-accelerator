@@ -167,7 +167,10 @@ class TestStoreUris:
 
         mod.main()
 
-        mock_gsf.for_graph_store.assert_called_once_with(f"neptune-db://{_BASE_ENV['NEPTUNE_ENDPOINT']}:8182")
+        mock_gsf.for_graph_store.assert_called_once_with(
+            f"neptune-db://{_BASE_ENV['NEPTUNE_ENDPOINT']}:8182",
+            config={"connect_timeout": 10},
+        )
 
     @patch(_P_IDX)
     @patch(_P_GSF)
@@ -555,3 +558,132 @@ class TestMainPassesOnlyExistingIndexes:
         kwargs = mock_vsf.for_vector_store.call_args.kwargs
         assert uri and uri[0] == "dummy://"
         assert kwargs["index_names"], "index_names must be NON-empty even when EMBEDDING_INDEXES is empty"
+
+
+# ---------------------------------------------------------------------------
+# Run scope (run cleanup workflow)
+# ---------------------------------------------------------------------------
+
+_RUN_ID = "4a7c45c7-a837-4d4d-85c9-e2edc4c52f03"
+
+
+@pytest.fixture()
+def run_mod(monkeypatch, mod):
+    """graph_cleanup with the verification backoff removed; call ``main(run_id=...)``."""
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+    return mod
+
+
+def _evict_run_entry():
+    sys.modules.pop("coa_sources.documents.kg_build.run_graph_cleanup", None)
+    pkg = sys.modules.get("coa_sources.documents.kg_build")
+    if pkg and hasattr(pkg, "run_graph_cleanup"):
+        delattr(pkg, "run_graph_cleanup")
+
+
+class TestRunScopedCleanup:
+    @patch(_P_DS)
+    @patch(_P_IDX)
+    @patch(_P_GSF)
+    @patch(_P_VSF)
+    def test_selects_only_the_run_and_verifies_empty(self, mock_vsf, mock_gsf, mock_idx_cls, mock_ds_cls, run_mod):
+        _make_store_mocks(mock_gsf, mock_vsf)
+        mock_index = MagicMock()
+        mock_index.get_sources.side_effect = [[{"sourceId": "src-run"}], []]
+        mock_idx_cls.return_value = mock_index
+        mock_ds_cls.return_value.delete_source_documents.return_value = ["src-run"]
+
+        run_mod.main(run_id=_RUN_ID)
+
+        expected = {"doc_source_id": _BASE_ENV["DOC_SOURCE_ID"], "coa_run_id": _RUN_ID}
+        assert [c.kwargs["filter"] for c in mock_index.get_sources.call_args_list] == [expected, expected]
+        mock_ds_cls.return_value.delete_source_documents.assert_called_once_with(["src-run"])
+
+    @patch(_P_DS)
+    @patch(_P_IDX)
+    @patch(_P_GSF)
+    @patch(_P_VSF)
+    def test_late_rows_are_deleted_again_and_read_again(self, mock_vsf, mock_gsf, mock_idx_cls, mock_ds_cls, run_mod):
+        """A stopped writer can add rows after the first delete; the retry removes them."""
+        _make_store_mocks(mock_gsf, mock_vsf)
+        mock_index = MagicMock()
+        mock_index.get_sources.side_effect = [
+            [{"sourceId": "a"}],  # first selection
+            [{"sourceId": "late"}],  # verification read 1 finds a late row
+            [{"sourceId": "late"}],  # re-selection before the second delete
+            [],  # verification read 2
+        ]
+        mock_idx_cls.return_value = mock_index
+        mock_ds_cls.return_value.delete_source_documents.side_effect = lambda ids: ids
+
+        run_mod.main(run_id=_RUN_ID)
+
+        deleted = [c.args[0] for c in mock_ds_cls.return_value.delete_source_documents.call_args_list]
+        assert deleted == [["a"], ["late"]]
+
+    @patch(_P_DS)
+    @patch(_P_IDX)
+    @patch(_P_GSF)
+    @patch(_P_VSF)
+    def test_rows_that_never_go_away_fail_the_task_after_a_read(
+        self, mock_vsf, mock_gsf, mock_idx_cls, mock_ds_cls, run_mod
+    ):
+        _make_store_mocks(mock_gsf, mock_vsf)
+        mock_index = MagicMock()
+        mock_index.get_sources.return_value = [{"sourceId": "stuck"}]
+        mock_idx_cls.return_value = mock_index
+        mock_ds_cls.return_value.delete_source_documents.return_value = []
+
+        with pytest.raises(run_mod.RunCleanupIncompleteError):
+            run_mod.main(run_id=_RUN_ID)
+
+        # 1 selection + 3 verification reads, interleaved with 2 re-selections:
+        # the task gives up on a read, never right after a delete it did not check.
+        assert mock_index.get_sources.call_count == 6
+        assert mock_ds_cls.return_value.delete_source_documents.call_count == 3
+
+    @pytest.mark.parametrize(
+        ("run_id", "match"),
+        [
+            ("legacy", "legacy"),
+            ("", "needs a run ID"),  # never widens to the whole source
+            (_RUN_ID.upper(), "needs a run ID"),
+        ],
+    )
+    def test_an_invalid_run_is_refused_before_any_store_is_opened(self, mod, run_id, match):
+        with patch(_P_GSF) as mock_gsf, pytest.raises(RuntimeError, match=match):
+            mod.main(run_id=run_id)
+        mock_gsf.for_graph_store.assert_not_called()
+
+    def test_source_deletion_refuses_a_run_id_in_its_environment(self, monkeypatch):
+        """A workflow that set CLEANUP_RUN_ID but ran the deletion module fails closed."""
+        monkeypatch.setenv("CLEANUP_RUN_ID", _RUN_ID)
+        _evict_graph_cleanup()
+        from coa_sources.documents.kg_build import graph_cleanup
+
+        with patch(_P_GSF) as mock_gsf, pytest.raises(RuntimeError, match="run_graph_cleanup"):
+            graph_cleanup.main()
+        mock_gsf.for_graph_store.assert_not_called()
+
+    def test_the_run_entry_module_passes_the_run_from_its_environment(self, monkeypatch, mod):
+        monkeypatch.setenv("CLEANUP_RUN_ID", _RUN_ID)
+        _evict_run_entry()
+        from coa_sources.documents.kg_build import run_graph_cleanup
+
+        with patch.object(run_graph_cleanup.graph_cleanup, "main") as main:
+            run_graph_cleanup.main()
+        main.assert_called_once_with(run_id=_RUN_ID)
+
+    @patch(_P_DS)
+    @patch(_P_IDX)
+    @patch(_P_GSF)
+    @patch(_P_VSF)
+    def test_source_mode_does_not_verify(self, mock_vsf, mock_gsf, mock_idx_cls, mock_ds_cls, mod):
+        """Without a run the deletion workflow's behaviour is unchanged: one read."""
+        _make_store_mocks(mock_gsf, mock_vsf)
+        mock_index = _make_graph_index(mock_idx_cls, [{"sourceId": "s"}])
+        mock_ds_cls.return_value.delete_source_documents.return_value = ["s"]
+
+        mod.main()
+
+        assert mock_index.get_sources.call_count == 1

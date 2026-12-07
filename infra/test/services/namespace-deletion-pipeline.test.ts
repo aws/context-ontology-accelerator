@@ -38,6 +38,7 @@ describe("NamespaceDeletionPipeline", () => {
       resourceRoleMappingsTable: rrmTable,
       rolesTable,
       sourcesApiFnName: "coa-dev-sources-api",
+      sourcesTableName: "coa-dev-sources",
       metricApiFnName: "coa-dev-metric-api",
       datazoneDomainId: "dzd-123",
       namespaceApiFnRoleArn:
@@ -138,6 +139,46 @@ describe("NamespaceDeletionPipeline", () => {
                   Match.stringLikeRegexp("coa-dev-sources-api"),
                 ]),
               ],
+            },
+          }),
+        ]),
+      },
+      PolicyName: Match.stringLikeRegexp("DeleteSourcesFn"),
+    });
+  });
+
+  test("DeleteSourcesFn gets the sources table name", () => {
+    template.hasResourceProperties("AWS::Lambda::Function", {
+      FunctionName: "coa-dev-ns-deletion-sources",
+      Environment: {
+        Variables: Match.objectLike({ SOURCES_TABLE: "coa-dev-sources" }),
+      },
+    });
+  });
+
+  test("DeleteSourcesFn may delete only NS# and SECRETDEST# rows of the sources table", () => {
+    template.hasResourceProperties("AWS::IAM::Policy", {
+      PolicyDocument: {
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Sid: "NamespaceSourceRows",
+            Action: [
+              "dynamodb:DeleteItem",
+              "dynamodb:BatchWriteItem",
+              "dynamodb:Query",
+            ],
+            Resource: {
+              "Fn::Join": [
+                "",
+                Match.arrayWith([
+                  Match.stringLikeRegexp(":table/coa-dev-sources$"),
+                ]),
+              ],
+            },
+            Condition: {
+              "ForAllValues:StringLike": {
+                "dynamodb:LeadingKeys": ["NS#*", "SECRETDEST#*"],
+              },
             },
           }),
         ]),
@@ -251,6 +292,90 @@ describe("NamespaceDeletionPipeline", () => {
     });
   });
 
+  test("DeletePlatformFn may delete only the per-namespace VKG task roles under the strict prefix", () => {
+    const policies = template.findResources("AWS::IAM::Policy");
+    const deletePlatformPolicy = Object.values(policies).find((p) =>
+      (
+        (p.Properties?.PolicyName as string) ?? ""
+      ).includes("DeletePlatformFn"),
+    );
+    const statements = (
+      deletePlatformPolicy?.Properties?.PolicyDocument as {
+        Statement: { Action?: string | string[]; Resource?: unknown }[];
+      }
+    ).Statement;
+    const roleDelete = statements.filter((st) =>
+      [st.Action].flat().some((a) => a === "iam:DeleteRole"),
+    );
+    expect(roleDelete).toHaveLength(1);
+    expect(roleDelete[0].Action).toEqual([
+      "iam:ListRolePolicies",
+      "iam:DeleteRolePolicy",
+      "iam:DeleteRole",
+    ]);
+    expect(JSON.stringify(roleDelete[0].Resource)).toContain(
+      ":role/coa-dev-vkg-task-*",
+    );
+  });
+
+  test("DeletePlatformFn may delete the per-namespace VKG task roles without a VKG cluster", () => {
+    // teardown_vkg_service (cleanup.py) deletes the role before it checks for a
+    // cluster, and an AccessDenied there fails DeletePlatform.
+    const app = new cdk.App();
+    const noVkgStack = new cdk.Stack(app, "NoVkgStack");
+    const vpc = new ec2.Vpc(noVkgStack, "Vpc");
+    const table = (id: string) =>
+      new dynamodb.Table(noVkgStack, id, {
+        partitionKey: { name: "PK", type: dynamodb.AttributeType.STRING },
+      });
+    new NamespaceDeletionPipeline(noVkgStack, "DeletionPipeline", {
+      prefixed: (name: string) => `coa-dev-${name}`,
+      aossName: (name: string) => `coa-dev-${name}`,
+      lambdaCode: lambda.Code.fromInline("def handler(event, context): pass"),
+      vpc,
+      vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+      namespacesTable: table("Namespaces"),
+      resourceRoleMappingsTable: table("RRM"),
+      rolesTable: table("Roles"),
+      sourcesApiFnName: "coa-dev-sources-api",
+      sourcesTableName: "coa-dev-sources",
+      metricApiFnName: "coa-dev-metric-api",
+      resourcePrefix: "coa-dev-",
+    });
+    const noVkg = Template.fromStack(noVkgStack);
+
+    noVkg.hasResourceProperties("AWS::Lambda::Function", {
+      FunctionName: "coa-dev-ns-deletion-platform",
+      Environment: {
+        Variables: Match.objectLike({ VKG_CLUSTER_ARN: Match.absent() }),
+      },
+    });
+    noVkg.hasResourceProperties("AWS::IAM::Policy", {
+      PolicyName: Match.stringLikeRegexp("DeletePlatformFn"),
+      PolicyDocument: {
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Action: [
+              "iam:ListRolePolicies",
+              "iam:DeleteRolePolicy",
+              "iam:DeleteRole",
+            ],
+            Resource: {
+              "Fn::Join": [
+                "",
+                [
+                  "arn:aws:iam::",
+                  { Ref: "AWS::AccountId" },
+                  ":role/coa-dev-vkg-task-*",
+                ],
+              ],
+            },
+          }),
+        ]),
+      },
+    });
+  });
+
   test("the only CloudWatch Logs grant is DeletePlatformFn deleting the prefixed and legacy VKG log groups", () => {
     const flat = (v: unknown): string => {
       if (typeof v === "string") return v;
@@ -340,6 +465,7 @@ describe("NamespaceDeletionPipeline GraphRAG index teardown", () => {
       resourceRoleMappingsTable: table("RRM"),
       rolesTable: table("Roles"),
       sourcesApiFnName: "coa-dev-sources-api",
+      sourcesTableName: "coa-dev-sources",
       metricApiFnName: "coa-dev-metric-api",
       opensearchEndpoint: "https://abc.us-east-1.aoss.amazonaws.com",
       opensearchCollectionName: "coa-dev-vector-store",
@@ -406,6 +532,7 @@ describe("NamespaceDeletionPipeline GraphRAG index teardown", () => {
       resourceRoleMappingsTable: table("RRM"),
       rolesTable: table("Roles"),
       sourcesApiFnName: "coa-dev-sources-api",
+      sourcesTableName: "coa-dev-sources",
       metricApiFnName: "coa-dev-metric-api",
       resourcePrefix: "coa-dev-",
     });

@@ -5,12 +5,73 @@ $version: "2"
 
 namespace com.amazon.semanticcontext.common
 
-/// Standard error structure
+/// Standard error structure. The metric operations, and any operation whose error body carries `code`, answer with
+/// `X-Amzn-ErrorType` naming the shape, which a restJson1 client reads before a body `code` member: the client raises
+/// the modelled type, and `code` stays the reason.
 @error("client")
 structure ValidationError {
     /// Human-readable description of the validation failure.
     @required
     message: String
+
+    /// For a refused definition (a metric or segment save, or a request the schema refuses): the typed refusal
+    /// code, for example `schema_validation`, `not_in_enum` or `unsupported_syntax`.
+    code: String
+
+    /// The RFC 6901 JSON pointer of the offending element in the request body; empty for the whole body.
+    path: String
+
+    /// The identifier of the grammar or admission rule that failed, for example `fragment.filter.param-declared`.
+    rule: String
+
+    /// For an Ossie import of another tool's file that would lose items: every item that would not
+    /// be stored, so a client can show them before it imports again with acceptLosses.
+    losses: ValidationLossList
+
+    /// For a refused metric-record import: every error, each naming its record and field.
+    refusals: ValidationRefusalList
+}
+
+/// One error of a refused file.
+structure ValidationRefusal {
+    /// The RFC 6901 JSON pointer of the offending element in the file, for example `/metrics/1/fragment`.
+    @required
+    path: String
+
+    /// The typed refusal code, for example `schema_validation` or `duplicate_name`.
+    @required
+    code: String
+
+    /// The error, prefixed with its record and field, for example `metrics[1].sourceTable: ...`.
+    @required
+    message: String
+}
+
+list ValidationRefusalList {
+    member: ValidationRefusal
+}
+
+/// One item an import would not store.
+structure ValidationLoss {
+    /// The item, for example `metric:gross_profit` or `field:orders.is_large`.
+    @required
+    object: String
+
+    /// Where in the item, for example `expression`; empty for the whole item.
+    @required
+    path: String
+
+    /// Why, for example `metric_not_stored` or `computed_field`.
+    @required
+    reason: String
+
+    /// The refusal the item is given on its own.
+    @required
+    message: String
+}
+
+list ValidationLossList {
+    member: ValidationLoss
 }
 
 /// Standard pagination input
@@ -49,6 +110,11 @@ structure ConflictError {
     /// Human-readable description of the conflict.
     @required
     message: String
+
+    /// The conflict's machine-readable reason, when the operation names one: the governed deletes answer
+    /// `in_use` (another governed object references it), and UpdateMetric answers `kind_mismatch` (the body would
+    /// turn a stored fragment metric into raw SQL, and the request did not send `view=models`).
+    code: String
 }
 
 /// Returned with HTTP 403 when the caller lacks permission to perform the requested operation.

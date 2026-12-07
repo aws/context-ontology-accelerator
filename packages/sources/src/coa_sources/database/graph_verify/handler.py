@@ -55,7 +55,6 @@ from coa_common.sparql_config import (
     SparqlConfigurationError,
     SparqlSourceConfig,
     SparqlStore,
-    graph_sources_enabled,
     parse_sparql_configuration,
 )
 
@@ -121,7 +120,10 @@ def probe_neptune(config: SparqlSourceConfig) -> None:
         if code in {"AccessDeniedException", "AccessDenied", "UnauthorizedException"}:
             raise ProbeFailedError(
                 f"Access denied calling {config.base_url}; the verify role needs neptune-db:GetEngineStatus "
-                "and the cluster must have IAM authentication enabled"
+                "and the cluster must have IAM authentication enabled. A cluster in this account and region that this "
+                "deployment did not create must be listed, by its cluster resource id (cluster-...), in the "
+                "graph_source_neptune_clusters deploy setting, then redeployed; a cluster in another account "
+                "cannot be a graph source"
             ) from exc
         raise ProbeFailedError(f"Endpoint {config.base_url} returned {code or 'an error'}") from exc
     except (BotoCoreError, OSError) as exc:
@@ -131,7 +133,7 @@ def probe_neptune(config: SparqlSourceConfig) -> None:
 
 
 class AccountClusterHosts(dict[str, str]):
-    """Endpoint host → cluster identifier, plus the clusters whose IAM database authentication is off."""
+    """Endpoint host (lower-cased) → cluster identifier, plus the clusters whose IAM database authentication is off."""
 
     def __init__(self, hosts: dict[str, str] | None = None, *, iam_auth_disabled: Iterable[str] = ()) -> None:
         """``hosts`` as the mapping; ``iam_auth_disabled`` names the clusters serve could not sign for."""
@@ -139,8 +141,14 @@ class AccountClusterHosts(dict[str, str]):
         self.iam_auth_disabled = frozenset(iam_auth_disabled)
 
 
+def _cluster_hosts(clusters: Iterable[dict[str, Any]]) -> frozenset[str]:
+    """The writer, reader and custom endpoints of ``clusters``, lower-cased (host names are case-insensitive)."""
+    hosts = (h for c in clusters for h in (c.get("Endpoint"), c.get("ReaderEndpoint"), *c.get("CustomEndpoints", [])))
+    return frozenset(h.lower() for h in hosts if h)
+
+
 def _account_cluster_endpoints(region: str) -> AccountClusterHosts:
-    """Every cluster, reader and custom endpoint of this account's Neptune clusters in ``region``, to its cluster.
+    """This account's Neptune endpoints in ``region`` (lower-cased), each mapped to its cluster.
 
     A cluster is named by its identifier, which its host names encode: a cluster deleted and re-created under the
     same identifier keeps its hosts, so it must keep its claim.
@@ -157,9 +165,8 @@ def _account_cluster_endpoints(region: str) -> AccountClusterHosts:
             cluster_ids.add(cluster_id)
             if cluster.get("IAMDatabaseAuthenticationEnabled") is False:
                 iam_auth_disabled.add(cluster_id)
-            endpoints = (cluster.get("Endpoint"), cluster.get("ReaderEndpoint"), *cluster.get("CustomEndpoints", []))
-            hosts.update(dict.fromkeys((h for h in endpoints if h), cluster_id))
-    hosts.update({h: cid for cid, h in _cluster_endpoint_hosts(client) if cid in cluster_ids})
+            hosts.update(dict.fromkeys(_cluster_hosts([cluster]), cluster_id))
+    hosts.update({h.lower(): cid for cid, h in _cluster_endpoint_hosts(client) if cid in cluster_ids})
     return AccountClusterHosts(hosts, iam_auth_disabled=iam_auth_disabled)
 
 
@@ -183,14 +190,13 @@ def _platform_cluster_hosts(region: str) -> frozenset[str]:
     Instance endpoints and addresses need no entry: the account allowlist holds only cluster endpoints.
     """
     client = boto3.client("neptune", region_name=region, config=sync_boto_config(max_attempts=3))
-    clusters = client.describe_db_clusters(DBClusterIdentifier=PLATFORM_NEPTUNE_CLUSTER_ID).get("DBClusters", [])
-    hosts = {
-        h for c in clusters for h in (c.get("Endpoint"), c.get("ReaderEndpoint"), *c.get("CustomEndpoints", [])) if h
-    }
+    hosts = _cluster_hosts(
+        client.describe_db_clusters(DBClusterIdentifier=PLATFORM_NEPTUNE_CLUSTER_ID).get("DBClusters", [])
+    )
     if not hosts:
         raise PlatformClusterUnknownError(PLATFORM_NEPTUNE_CLUSTER_ID)
-    hosts.update(h for _, h in _cluster_endpoint_hosts(client, DBClusterIdentifier=PLATFORM_NEPTUNE_CLUSTER_ID))
-    return frozenset(h.lower() for h in hosts)
+    listed = _cluster_endpoint_hosts(client, DBClusterIdentifier=PLATFORM_NEPTUNE_CLUSTER_ID)
+    return hosts | frozenset(h.lower() for _, h in listed)
 
 
 def _is_transient(exc: Exception) -> bool:
@@ -243,10 +249,6 @@ PROBES: dict[SparqlStore, Callable[[SparqlSourceConfig], None]] = {
 
 def handler(event: dict[str, Any], context: object) -> None:
     """Process one graph-verify SQS record per invocation."""
-    if not graph_sources_enabled():
-        # A verify left on the queue when the deployment turned graph sources off: the source stays as it is.
-        logger.info("graph_verify_skipped_graph_sources_disabled", records=len(event.get("Records", [])))
-        return
     for record in event.get("Records", []):
         message_id = record.get("messageId", "unknown")
         try:
@@ -440,9 +442,9 @@ def _account_cluster(host: str, last_receive: bool) -> tuple[str, str | None]:
             raise
         code = _lookup_failed("graph_verify_account_lookup_failed", exc)
         return "", f"Could not list this account's Neptune clusters ({code}); nothing was probed"
-    if host not in account_hosts:
+    if host.lower() not in account_hosts:
         return "", f"Endpoint {host} is not a Neptune cluster endpoint of this account in {AWS_REGION}"
-    cluster_id = account_hosts[host]
+    cluster_id = account_hosts[host.lower()]
     if cluster_id in getattr(account_hosts, "iam_auth_disabled", ()):
         return cluster_id, (
             f"The Neptune cluster {cluster_id} does not have IAM database authentication enabled, "

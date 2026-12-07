@@ -316,6 +316,27 @@ describe("StorageStack", () => {
       });
     });
 
+    it("versions the access-logs bucket and keeps an old version only a week", () => {
+      const { template } = buildStacks();
+      template.hasResourceProperties("AWS::S3::Bucket", {
+        BucketName: Match.stringLikeRegexp("storage-logs-"),
+        VersioningConfiguration: { Status: "Enabled" },
+        LifecycleConfiguration: {
+          Rules: Match.arrayWith([
+            Match.objectLike({
+              Id: "expire-access-logs",
+              ExpirationInDays: 90,
+              NoncurrentVersionExpiration: { NoncurrentDays: 7 },
+            }),
+            Match.objectLike({
+              Id: "remove-expired-delete-markers",
+              ExpiredObjectDeleteMarker: true,
+            }),
+          ]),
+        },
+      });
+    });
+
     it("enables server access logging on each data bucket with a distinct prefix", () => {
       const { template } = buildStacks();
       for (const [namePattern, prefix] of [

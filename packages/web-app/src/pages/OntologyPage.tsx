@@ -8,9 +8,10 @@
  * All ontology-engine calls go through API Gateway via `useApiClient()`.
  * Datasource list comes from `/namespaces/{ns}/sources` (SourcesStack).
  */
-import React, { useEffect, useState } from "react";
-import { useParams, useNavigate } from "react-router-dom";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { useParams, useNavigate, useSearchParams } from "react-router-dom";
 import { useBreadcrumbTrail } from "@api-hooks/use-breadcrumb-trail";
+import { useCanManageOntology } from "@api-hooks/use-can-manage-ontology";
 import { useNamespace } from "@api-hooks/use-namespace";
 import Alert from "@cloudscape-design/components/alert";
 import Tabs from "@cloudscape-design/components/tabs";
@@ -32,6 +33,7 @@ import Popover from "@cloudscape-design/components/popover";
 import { formatTimestamp } from "@utils/helpers";
 import { LIST_ALL_MAX_PAGES } from "@utils/pagination";
 import {
+  PROPOSAL_AWAITING_REVIEW_STATUSES,
   proposalBlocksNewInduction,
   proposalScopeSortKey,
   proposalSourceTypeLabel,
@@ -61,8 +63,17 @@ import {
   localizeOntologyType,
   ontologyTypeDisplay,
   ontologyTypeGroup,
+  ontologyIngestState,
+  ONTOLOGY_INGEST_STATUS,
+  ONTOLOGY_INGEST_TERMINAL,
 } from "@utils/ontology-display";
 import { InductionStages } from "./ontology/induce/InductionStages";
+import { VersionsTab } from "./ontology/versions/VersionsTab";
+import {
+  AppLink,
+  ONTOLOGY_TABS,
+  proposalHref,
+} from "./ontology/ontology-links";
 import Badge from "@cloudscape-design/components/badge";
 import SegmentedControl from "@cloudscape-design/components/segmented-control";
 import FileUpload from "@cloudscape-design/components/file-upload";
@@ -96,16 +107,27 @@ function toEpochMs(v: unknown): number | null {
   return null;
 }
 
-/** Newest resolved-re-scan time (epoch ms) in a source's scan history — the
- *  latest REVIEW row flagged isRescan — or null if there is none. */
-function latestRescanMs(
-  items:
-    | Array<{ eventType?: string; isRescan?: boolean; at?: unknown }>
-    | undefined,
-): number | null {
+/** One row of a source's scan history (ListSourceScanJobs), as far as it is read here. */
+interface ScanHistoryItem {
+  eventType?: string;
+  isRescan?: boolean;
+  /** APPROVED or REJECTED on a REVIEW row. */
+  decision?: string;
+  at?: unknown;
+}
+
+/** Newest approved re-scan time (epoch ms) in a source's scan history, from
+ *  the latest REVIEW row flagged isRescan that approved it, or null if there
+ *  is none. A rejected re-scan restores the source as it was, so it is left
+ *  out. */
+function latestRescanMs(items: ScanHistoryItem[] | undefined): number | null {
   let max: number | null = null;
   for (const e of items ?? []) {
-    if (e.eventType === "REVIEW" && e.isRescan === true) {
+    if (
+      e.eventType === "REVIEW" &&
+      e.isRescan === true &&
+      e.decision === "APPROVED"
+    ) {
       const ms = toEpochMs(e.at);
       if (ms !== null && (max === null || ms > max)) max = ms;
     }
@@ -114,11 +136,11 @@ function latestRescanMs(
 }
 
 /**
- * Newest resolved re-scan time (epoch ms) in a source's scan history, or null.
+ * Newest approved re-scan time (epoch ms) in a source's scan history, or null.
  *
  * The history (ListSourceScanJobs) is paginated newest first, so the first page
- * holding any re-scan row holds the newest one: page only until that row is
- * found. A page can be short or empty while nextToken is still set.
+ * holding any approved re-scan row holds the newest one: page only until that
+ * row is found. A page can be short or empty while nextToken is still set.
  */
 async function fetchLatestRescanMs(
   apiClient: ApiClient,
@@ -131,7 +153,7 @@ async function fetchLatestRescanMs(
       ? `?nextToken=${encodeURIComponent(nextToken)}`
       : "";
     const page = await apiClient.get<{
-      items?: Array<{ eventType?: string; isRescan?: boolean; at?: unknown }>;
+      items?: ScanHistoryItem[];
       nextToken?: string;
     }>(`/namespaces/${namespaceId}/sources/${sourceId}/scan${query}`);
     const ms = latestRescanMs(page.items);
@@ -142,10 +164,52 @@ async function fetchLatestRescanMs(
   return null;
 }
 
+/**
+ * The page's tabs, each with its own URL, `?tab=<id>`: the ones other pages
+ * link to (ONTOLOGY_TABS), then Reference ontologies.
+ */
+const PAGE_TABS = [...ONTOLOGY_TABS, "ontologies"] as const;
+type PageTab = (typeof PAGE_TABS)[number];
+
+/**
+ * The tab a `?tab=` value names; a missing or unknown one shows Proposals.
+ */
+function pageTab(value: string | null): PageTab {
+  return PAGE_TABS.find((tab) => tab === value) ?? "proposals";
+}
+
 export function OntologyPage() {
   const { t } = useAppI18n();
   const { namespaceId } = useParams<{ namespaceId: string }>();
-  const [activeTab, setActiveTab] = useState("proposals");
+  // The tab is read from the URL, so a link can open one and a reload keeps it.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const activeTab = pageTab(searchParams.get("tab"));
+  // Switching tabs replaces the URL rather than adding to the history, and
+  // keeps its other parameters. It navigates, so once the page has closed it
+  // does nothing: a request that ends after that, such as the start of an
+  // induction, would otherwise bring the user back to this page.
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  const setActiveTab = useCallback(
+    (tab: PageTab) => {
+      if (!mounted.current) return;
+      setSearchParams(
+        (params) => {
+          params.set("tab", tab);
+          return params;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
+  // Bumped to mount the Proposals tab anew, which loads its list again.
+  const [proposalsKey, setProposalsKey] = useState(0);
 
   const { name: nsName } = useNamespace(namespaceId);
   useBreadcrumbTrail([
@@ -153,6 +217,11 @@ export function OntologyPage() {
     { text: t("Ontology") },
     { text: t("Induction") },
   ]);
+  // A role that only reads (a platform viewer) is not offered an induction the API would refuse it.
+  const canChange = useCanManageOntology(namespaceId);
+  const denied = canChange
+    ? undefined
+    : t("Your role on this namespace does not allow this.");
 
   const [inducting, setInducting] = useState(false);
   const [inductionError, setInductionError] = useState<string | null>(null);
@@ -200,6 +269,9 @@ export function OntologyPage() {
   // refresh (the backend enforces one-at-a-time with a 409; this just reflects
   // it in the UI so the user isn't invited to trigger a guaranteed conflict).
   const [inductionLocked, setInductionLocked] = useState(false);
+  // The proposal awaiting review when the lock comes from one: Start
+  // induction's reason names it, and a notice links to it.
+  const [reviewProposalId, setReviewProposalId] = useState<string | null>(null);
   // Bumped after a trigger / 409 to re-derive the lock from the server.
   const [lockRefreshKey, setLockRefreshKey] = useState(0);
   // Foundational ontology grounding — catalog fetched lazily when the
@@ -272,7 +344,7 @@ export function OntologyPage() {
         } else {
           Promise.all([
             // Only structured inductions can cover a database source, so filter
-            // to those. No status filter: we need accepted AND pending inductions.
+            // to those. No status filter: we need accepted AND in-review inductions.
             listAllProposals(apiClient, namespaceId ?? "", {
               type: "induction",
               source_type: "STRUCTURED",
@@ -296,14 +368,23 @@ export function OntologyPage() {
             .then(([proposals, rescans]) => {
               if (cancelled) return;
               // Newest induction per source id: its time (epoch ms) and the
-              // status of that newest proposal (accepted or pending).
+              // status of that newest proposal (accepted, or still in review).
+              // Every status that holds a new induction back counts as in
+              // review: the warning says to change the re-induction in the
+              // Ontology designer, which makes it read updated, and the
+              // warning must not come back then and ask for an induction the
+              // page cannot start.
               const induction = new Map<
                 string,
                 { ms: number; status: string }
               >();
               for (const p of proposals) {
                 if (p.proposal_type !== "induction") continue;
-                if (p.status !== "accepted" && p.status !== "pending") continue;
+                if (
+                  p.status !== "accepted" &&
+                  !proposalBlocksNewInduction(p.status)
+                )
+                  continue;
                 const ms = toEpochMs(p.created_at);
                 if (ms === null) continue;
                 const raw = p.metadata?.["datasource_ids"];
@@ -316,9 +397,10 @@ export function OntologyPage() {
                     induction.set(id, { ms, status: p.status });
                 }
               }
-              // A source is stale when its newest re-scan postdates its newest
-              // induction. Route the name by that induction's status: accepted =>
-              // out-of-date ontology; pending => proposal built on the old source.
+              // A source is stale when its newest approved re-scan postdates its
+              // newest induction. Route the name by that induction's status:
+              // accepted => out-of-date ontology; in review => proposal built on
+              // the old source.
               const acceptedStale: string[] = [];
               const pendingStale: string[] = [];
               for (const { sourceId, name, rescanMs } of rescans) {
@@ -454,9 +536,12 @@ export function OntologyPage() {
               `/namespaces/${namespaceId}/ontology/proposals/${action.proposalId}`,
             );
           } else {
-            // Nothing to navigate to — refresh the proposals tab.
-            setActiveTab("ontologies");
-            setTimeout(() => setActiveTab("proposals"), 0);
+            // Nothing to navigate to: show the proposals, loaded again. The
+            // tab mounts anew by key. Showing another tab for a moment would
+            // not do it: React Router renders URL changes as transitions, and
+            // React can render two in a row together, skipping the first.
+            setActiveTab("proposals");
+            setProposalsKey((k) => k + 1);
           }
         } else if (j.status === "failed") {
           setPollingJobId(null);
@@ -468,7 +553,7 @@ export function OntologyPage() {
       }
     }, 3000);
     return () => clearInterval(interval);
-  }, [pollingJobId, namespaceId, apiClient, navigate, t]);
+  }, [pollingJobId, namespaceId, apiClient, navigate, t, setActiveTab]);
 
   // Derive the induction lock from the server: an in-flight ("inducing") or a
   // completed-but-unreviewed ("pending"/"updated") proposal means a new
@@ -485,9 +570,15 @@ export function OntologyPage() {
           proposalBlocksNewInduction(p.status),
         );
         setInductionLocked(locked);
+        setReviewProposalId(
+          proposals.find((p) => PROPOSAL_AWAITING_REVIEW_STATUSES.has(p.status))
+            ?.proposal_id ?? null,
+        );
       })
       .catch(() => {
-        if (!cancelled) setInductionLocked(false);
+        if (cancelled) return;
+        setInductionLocked(false);
+        setReviewProposalId(null);
       });
     return () => {
       cancelled = true;
@@ -551,6 +642,23 @@ export function OntologyPage() {
     }
   }
 
+  // Why Start induction is off while the lock holds: the proposal awaiting
+  // review, by its short id, or else an induction or an accept still running
+  // (or a refusal that did not say which proposal).
+  const reviewing = t(
+    "Proposal {proposal} is awaiting review. Accept or cancel it before starting a new induction.",
+  );
+  const lockedReason = reviewProposalId
+    ? t(
+        "Proposal {proposal} is awaiting review. Accept or cancel it before starting a new induction.",
+        { proposal: reviewProposalId.slice(0, 8) },
+      )
+    : t(
+        "An induction is already in progress or a proposal is awaiting review. Finish reviewing it before starting a new one.",
+      );
+  // The notice says the same, with the proposal's id as a link to its page.
+  const [reviewingBefore, reviewingAfter = ""] = reviewing.split("{proposal}");
+
   return (
     <SpaceBetween size="l">
       <Header
@@ -571,10 +679,8 @@ export function OntologyPage() {
               variant="primary"
               onClick={() => setShowInductionModal(true)}
               loading={inducting}
-              disabled={inductionLocked}
-              disabledReason={t(
-                "An induction is already in progress or a proposal is awaiting review. Finish reviewing it before starting a new one.",
-              )}
+              disabled={inductionLocked || !canChange}
+              disabledReason={denied ?? lockedReason}
             >
               {t("Start induction")}
             </Button>
@@ -583,6 +689,15 @@ export function OntologyPage() {
       >
         {t("Induction")}
       </Header>
+      {canChange && inductionLocked && reviewProposalId && namespaceId && (
+        <Alert type="info">
+          {reviewingBefore}
+          <AppLink href={proposalHref(namespaceId, reviewProposalId)}>
+            {reviewProposalId.slice(0, 8)}
+          </AppLink>
+          {reviewingAfter}
+        </Alert>
+      )}
       {staleInducedSourceNames.length > 0 && (
         <Alert
           type="warning"
@@ -594,10 +709,23 @@ export function OntologyPage() {
               <b>{staleInducedSourceNames.join(", ")}</b>
               {t(". That induction no longer matches the current source.")}
             </Box>
+            {/* Accepting merges the re-induction onto the newest version, so
+                the designer is where its result can be checked and fixed:
+                the draft is published exactly as it is. */}
             <Box variant="p">
               {t(
-                "Right now, re-inducing only merges into the existing ontology (append-only): it won't remove tables dropped at the source and can duplicate edited labels. For a clean rebuild today, delete the affected induction below and induce again. Editing an induction in place isn't available yet.",
+                "Induce the source again and open the new proposal in the Ontology designer before you accept it. Accepting merges it onto the newest version: a table dropped at the source keeps its class but loses its mapping, an edited label gets the table or column name added next to it, and classes deleted or merged in the designer come back. In the designer, delete the classes of dropped tables and check what came back, then accept.",
               )}
+            </Box>
+            <Box variant="p">
+              {t(
+                "To start over instead, open the induced ontology in Explorer and choose Delete ontology. That also removes the classes other sources accepted into it, retires its versions and discards its Ontology designer edits; nothing is served until a new proposal is accepted and deployed.",
+              )}{" "}
+              <AppLink
+                href={`/namespaces/${namespaceId}/ontology/graph?tab=ontologies`}
+              >
+                {t("View in Explorer")}
+              </AppLink>
             </Box>
           </SpaceBetween>
         </Alert>
@@ -615,9 +743,11 @@ export function OntologyPage() {
                 ". The source was re-scanned and re-approved after you triggered that induction.",
               )}
             </Box>
+            {/* The engine refuses a new induction while this proposal is in
+                review, so the advice starts with getting it out of the way. */}
             <Box variant="p">
               {t(
-                "The pending proposal was built on the older source, so accepting it won't include the re-scan's changes. Re-run the induction on the current source, then accept the new proposal.",
+                "The pending proposal was built on the older source, so accepting it won't include the re-scan's changes. A new induction can't start while it is pending: cancel it on its page (Cancel proposal, under Actions), then induce the source again and accept the new proposal.",
               )}
             </Box>
           </SpaceBetween>
@@ -661,7 +791,7 @@ export function OntologyPage() {
           <SpaceBetween size="xs">
             <Box>
               {t(
-                "This selection has the same structure as an existing accepted proposal, so no new proposal was created. An accepted proposal can't be edited. To induce again with updated metadata, delete the ontology and induce again (this also removes the classes other sources accepted into it), or induce into a new namespace.",
+                "This selection has the same structure as an existing accepted proposal, so no new proposal was created. An accepted proposal can't be edited. To induce again with updated metadata, delete the ontology and induce again (this also removes the classes other sources accepted into it, retires its versions and discards its Ontology designer edits; nothing is served in its place until the new proposal is accepted and deployed), or induce into a new namespace.",
               )}
             </Box>
             <Link
@@ -705,14 +835,11 @@ export function OntologyPage() {
                   disabled={
                     (strategy !== "bridge_to_tables" &&
                       selectedDatasources.length === 0) ||
-                    inductionLocked
+                    inductionLocked ||
+                    !canChange
                   }
                   disabledReason={
-                    inductionLocked
-                      ? t(
-                          "An induction is already in progress or a proposal is awaiting review. Finish reviewing it before starting a new one.",
-                        )
-                      : undefined
+                    denied ?? (inductionLocked ? lockedReason : undefined)
                   }
                 >
                   {t("Start induction")}
@@ -1021,13 +1148,24 @@ export function OntologyPage() {
 
       <Tabs
         activeTabId={activeTab}
-        onChange={({ detail }) => setActiveTab(detail.activeTabId)}
+        onChange={({ detail }) => setActiveTab(pageTab(detail.activeTabId))}
         tabs={[
           {
             id: "proposals",
             label: t("Proposals"),
             content: (
-              <ProposalsTab apiClient={apiClient} namespace={namespaceId} />
+              <ProposalsTab
+                key={proposalsKey}
+                apiClient={apiClient}
+                namespace={namespaceId}
+              />
+            ),
+          },
+          {
+            id: "versions",
+            label: t("Versions"),
+            content: (
+              <VersionsTab apiClient={apiClient} namespace={namespaceId} />
             ),
           },
           {
@@ -1043,27 +1181,6 @@ export function OntologyPage() {
   );
 }
 
-/**
- * Ingest lifecycle of a registered (loaded) reference ontology, derived from
- * its ``parse_status`` (async parse/embed worker) with a legacy fallback for
- * rows persisted before ``parse_status`` existed.
- */
-export type OntologyIngestState = "ingesting" | "ready" | "failed";
-
-/** Terminal ingest states — polling stops once every registered row is here. */
-export const ONTOLOGY_INGEST_TERMINAL: ReadonlySet<OntologyIngestState> =
-  new Set(["ready", "failed"]);
-
-/** StatusIndicator presentation per ingest state. */
-export const ONTOLOGY_INGEST_STATUS: Record<
-  OntologyIngestState,
-  { type: "success" | "error" | "in-progress"; label: AppMessage }
-> = {
-  ready: { type: "success", label: "Ready" },
-  failed: { type: "error", label: "Parse failed" },
-  ingesting: { type: "in-progress", label: "Ingesting" },
-};
-
 const PROPOSAL_STATUS_MESSAGES: Record<string, AppMessage> = {
   accepted: "accepted",
   "accept failed": "accept failed",
@@ -1078,16 +1195,6 @@ const PROPOSAL_STATUS_MESSAGES: Record<string, AppMessage> = {
   // proposalStatusDisplay unchanged, so it needs its own entry here.
   cancelled: "cancelled",
 };
-
-/** Derive the ingest state of a registered ontology row: parse_error, then
- *  positive embeddings, then parse_status ok, else ingesting. Embeddings outrank
- *  parse_status because the foundational-load path can leave it stuck at "pending". */
-export function ontologyIngestState(row: OntologyRecord): OntologyIngestState {
-  if (row.parseStatus === "parse_error") return "failed";
-  if ((row.embeddingCount ?? 0) > 0) return "ready";
-  if (row.parseStatus === "ok") return "ready";
-  return "ingesting";
-}
 
 /** StatusIndicator type + label for a proposal's status, as shown in the
  * Proposals list. ``inducing`` is the trigger-time in-progress stub; ``failed`` is
@@ -1121,17 +1228,13 @@ export function proposalStatusDisplay(status: string): {
   return { type: "pending", label: status };
 }
 
-/** The Proposals-list status label in the reader's locale; a status this
- * console does not know is shown raw. */
+/** A proposal's status as the Proposals list words it, in the reader's
+ * language; a status this console does not know is shown as it is. */
 export function proposalStatusText(status: string, t: AppTranslate): string {
   const { label } = proposalStatusDisplay(status);
-  const message = Object.prototype.hasOwnProperty.call(
-    PROPOSAL_STATUS_MESSAGES,
-    label,
-  )
-    ? PROPOSAL_STATUS_MESSAGES[label]
-    : undefined;
-  return message ? t(message) : label;
+  return Object.prototype.hasOwnProperty.call(PROPOSAL_STATUS_MESSAGES, label)
+    ? t(PROPOSAL_STATUS_MESSAGES[label])
+    : label;
 }
 
 /** What the UI should do when an induction job reaches ``completed``.
@@ -1201,6 +1304,9 @@ function OntologiesTab({
   namespace?: string;
 }) {
   const { t } = useAppI18n();
+  // A role that only reads (a platform viewer) is not offered a load, upload or
+  // delete the API would refuse it.
+  const canChange = useCanManageOntology(namespace);
   const [items, setItems] = useState<OntologyRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -1322,7 +1428,11 @@ function OntologiesTab({
   // Poll while any ontology is mid-delete (status === "deleting") so the card
   // disappears on its own once the backend finishes tearing down the graph +
   // embeddings and removes the registry row. Same pattern as the ingest poll.
-  const hasDeletingOntology = items.some((r) => r.status === "deleting");
+  // A failed delete keeps "deleting" with a deleteError and changes no further,
+  // so it is excluded (as in the inventory view) or the poll would never stop.
+  const hasDeletingOntology = items.some(
+    (r) => r.status === "deleting" && !r.deleteError,
+  );
   useEffect(() => {
     if (!namespace || !hasDeletingOntology) return;
     const id = window.setInterval(() => {
@@ -1568,6 +1678,8 @@ function OntologiesTab({
                   <Button
                     variant="inline-link"
                     loading={loadingUris.has(e.uri ?? "")}
+                    // An inline link takes no disabledReason: the table header says why.
+                    disabled={!canChange}
                     onClick={async () => {
                       if (!namespace) return;
                       setLoadingUris((s) => new Set(s).add(e.uri ?? ""));
@@ -1611,6 +1723,8 @@ function OntologiesTab({
               // Every loaded reference ontology is deletable; the not-yet-loaded
               // catalog placeholders (``_available``) have no registry row.
               const isDeleting = e.status === "deleting";
+              // A failed delete stays "deleting" with a deleteError; re-issuing retries it.
+              const deleteFailed = isDeleting && !!e.deleteError;
               // Mirror the backend guard: a non-induced ontology can't be deleted
               // while induced ontologies are grounded against it (the API returns 409).
               const blockedByInduced =
@@ -1619,7 +1733,11 @@ function OntologiesTab({
               const deleteButton = (
                 <Button
                   variant="inline-link"
-                  disabled={isDeleting || blockedByInduced}
+                  disabled={
+                    (isDeleting && !deleteFailed) ||
+                    blockedByInduced ||
+                    !canChange
+                  }
                   onClick={() => setOntologyToDelete(e)}
                 >
                   {t("Delete")}
@@ -1627,7 +1745,11 @@ function OntologiesTab({
               );
               return (
                 <SpaceBetween direction="horizontal" size="xs">
-                  {isDeleting ? (
+                  {deleteFailed ? (
+                    <StatusIndicator type="error">
+                      {t("Delete failed")}
+                    </StatusIndicator>
+                  ) : isDeleting ? (
                     <StatusIndicator type="in-progress">
                       {t("Delete in progress")}
                     </StatusIndicator>
@@ -1671,9 +1793,15 @@ function OntologiesTab({
         header={
           <Header
             counter={`(${sortedItems.length})`}
-            description={t(
-              "Ontologies available for grounding. Load one from the catalog, or upload your own.",
-            )}
+            description={
+              canChange
+                ? t(
+                    "Ontologies available for grounding. Load one from the catalog, or upload your own.",
+                  )
+                : t(
+                    "Ontologies available for grounding. Your role on this namespace cannot load, upload or delete them.",
+                  )
+            }
             actions={
               <SpaceBetween direction="horizontal" size="xs">
                 <SegmentedControl
@@ -1710,6 +1838,10 @@ function OntologiesTab({
                 </Button>
                 <Button
                   iconName="upload"
+                  disabled={!canChange}
+                  disabledReason={t(
+                    "Your role on this namespace does not allow this.",
+                  )}
                   onClick={() => setShowUploadModal(true)}
                 >
                   {t("Upload your own ontology")}
@@ -1817,7 +1949,7 @@ function ProposalsTab({
   apiClient: ApiClient;
   namespace?: string;
 }) {
-  const { t } = useAppI18n();
+  const { t, locale } = useAppI18n();
   const [items, setItems] = useState<Proposal[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshKey, setRefreshKey] = useState(0);
@@ -1922,7 +2054,7 @@ function ProposalsTab({
           id: "created",
           header: t("Created"),
           sortingField: "created_at",
-          cell: (e) => formatTimestamp(e.created_at),
+          cell: (e) => formatTimestamp(e.created_at, locale),
         },
       ]}
       empty={<Box textAlign="center">{t("No proposals yet.")}</Box>}

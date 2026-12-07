@@ -48,6 +48,22 @@ export function extractErrorMessage(
  * reads by design.
  */
 export function isForbiddenError(err: unknown): boolean {
+  return hasHttpStatus(err, 403);
+}
+
+/** Whether a thrown API error is an HTTP 404, read as {@link isForbiddenError} reads a 403. */
+export function isNotFoundError(err: unknown): boolean {
+  return hasHttpStatus(err, 404);
+}
+
+/** A delete refused because other definitions use the object: 409 `in_use`, which never names them. */
+export function isInUseError(err: unknown): boolean {
+  return (
+    hasHttpStatus(err, 409) && (err as { code?: unknown }).code === "in_use"
+  );
+}
+
+function hasHttpStatus(err: unknown, status: number): boolean {
   if (!err || typeof err !== "object") return false;
   const e = err as {
     status?: unknown;
@@ -55,8 +71,44 @@ export function isForbiddenError(err: unknown): boolean {
     $metadata?: { httpStatusCode?: unknown };
   };
   return (
-    e.status === 403 ||
-    e.statusCode === 403 ||
-    e.$metadata?.httpStatusCode === 403
+    e.status === status ||
+    e.statusCode === status ||
+    e.$metadata?.httpStatusCode === status
   );
+}
+
+/**
+ * Read the machine-readable `code` an API error body carries, if any.
+ *
+ * For an error the operation does not model (for example the 409s of
+ * StopSourceIngestion, whose body is `{ "error": "...", "code": "RUN_CHANGED" }`),
+ * the Smithy REST-JSON client names the exception after the body's `code` and
+ * copies every body field onto it, so `code` is read off the exception first.
+ * The raw `$response.body` is parsed as a fallback, like extractErrorMessage.
+ */
+export function extractErrorCode(err: unknown): string | undefined {
+  if (typeof err !== "object" || err === null) return undefined;
+  if ("code" in err && typeof err.code === "string") return err.code;
+
+  const response = "$response" in err ? err.$response : undefined;
+  const body =
+    typeof response === "object" && response !== null && "body" in response
+      ? response.body
+      : undefined;
+  if (typeof body === "string") {
+    try {
+      const parsed: unknown = JSON.parse(body);
+      if (
+        typeof parsed === "object" &&
+        parsed !== null &&
+        "code" in parsed &&
+        typeof parsed.code === "string"
+      ) {
+        return parsed.code;
+      }
+    } catch {
+      // body wasn't JSON — ignore
+    }
+  }
+  return undefined;
 }

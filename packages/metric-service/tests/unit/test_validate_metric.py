@@ -75,8 +75,64 @@ class TestRequestValidation:
         resp = handler(_make_event(body=body), None)
         assert resp["statusCode"] == 400
 
+    def test_neither_expression_nor_fragment_returns_400(self) -> None:
+        # Both are optional in the model; "neither" must still be a malformed request, not
+        # a 200 carrying an ERROR warning (regression from making `expression` optional).
+        body = _valid_body()
+        del body["expression"]
+        resp = handler(_make_event(body=body), None)
+        assert resp["statusCode"] == 400
+        answer = json.loads(resp["body"])
+        assert "either an expression or a fragment" in answer["message"]
+        assert (answer["code"], answer["path"], answer["rule"]) == ("schema_validation", "", "metric.body-shape")
+
+    def test_empty_dialects_without_fragment_returns_400(self) -> None:
+        body = _valid_body()
+        body["expression"] = {"dialects": []}
+        resp = handler(_make_event(body=body), None)
+        assert resp["statusCode"] == 400
+
+    def test_expression_and_fragment_together_validates_the_fragment(self) -> None:
+        """As create keeps it: the fragment wins, and the report names the expression it ignored."""
+        body = _valid_body()
+        body["fragment"] = {"memberKey": "m.id"}
+        with _no_lookups:
+            resp = handler(_make_event(body=body), None)
+        assert resp["statusCode"] == 200, resp["body"]
+        assert "expression_ignored" in [w["field"] for w in json.loads(resp["body"])["warnings"]]
+
 
 class TestSuccess:
+    @pytest.mark.parametrize("fragment", [False, True], ids=["expression", "fragment"])
+    def test_sql_on_graph_validation_refuses_before_looking_for_tables(
+        self, monkeypatch: pytest.MonkeyPatch, fragment: bool
+    ) -> None:
+        monkeypatch.setenv("DATA_SOURCES_TABLE", "sources")
+        monkeypatch.delenv("ALLOW_PERMISSIVE_SOURCE_LOOKUP", raising=False)
+        body = _valid_body()
+        if fragment:
+            body.pop("expression")
+            body["fragment"] = {
+                "memberKey": "m.id",
+                "filters": [{"column": "m.genre", "op": "EQ", "param": "genre"}],
+                "parameters": [{"name": "genre", "type": "ENTITY"}],
+            }
+        with (
+            patch("coa_metrics.source_status.DynamoDBDAO") as dao_cls,
+            patch("coa_metrics.api.validate_metric.check_source_table_exists") as table_check,
+            patch.multiple(
+                "coa_metrics.api.validate_metric",
+                _get_data_source_lookup=MagicMock(return_value=None),
+                _get_ontology_lookup=MagicMock(return_value=None),
+            ),
+        ):
+            dao_cls.return_value.get.return_value = {"status": "APPROVED", "sourceSubType": "RDF_SPARQL"}
+            response = handler(_make_event(body=body), None)
+        assert response["statusCode"] == 200
+        finding = next(w for w in json.loads(response["body"])["warnings"] if w["field"] == "dataSourceId")
+        assert finding["severity"] == "ERROR" and "SQL expression or fragment" in finding["message"]
+        table_check.assert_not_called()
+
     def test_valid_metric_reports_unconfigured_catalog(self) -> None:
         with _no_lookups:
             resp = handler(_make_event(body=_valid_body()), None)
@@ -154,30 +210,24 @@ class TestErrorHandling:
         assert resp["statusCode"] == 503
         assert "validation is unavailable" in json.loads(resp["body"])["message"]
 
+    @pytest.mark.parametrize(
+        ("value_6", "expected"),
+        [
+            pytest.param("SELECT FROM WHERE )(", "sql_syntax", id="sql_error_precedes_source_validation_outage"),
+            pytest.param("COUNT(*)", "sql_shape", id="sql_shape_error_precedes_source_validation_outage"),
+        ],
+    )
     @patch("coa_metrics.api.validate_metric.check_source_approved")
-    def test_sql_error_precedes_source_validation_outage(self, mock_source: MagicMock) -> None:
+    def test_error_precedes_source_validation_outage(self, mock_source: MagicMock, value_6, expected) -> None:
         mock_source.side_effect = SourceValidationUnavailableError("DynamoDB unavailable")
         body = _valid_body()
-        body["expression"]["dialects"][0]["expression"] = "SELECT FROM WHERE )("
+        body["expression"]["dialects"][0]["expression"] = value_6
 
         resp = handler(_make_event(body=body), None)
 
         assert resp["statusCode"] == 200
         warnings = json.loads(resp["body"])["warnings"]
-        assert any(warning["field"] == "sql_syntax" and warning["severity"] == "ERROR" for warning in warnings)
-        mock_source.assert_not_called()
-
-    @patch("coa_metrics.api.validate_metric.check_source_approved")
-    def test_sql_shape_error_precedes_source_validation_outage(self, mock_source: MagicMock) -> None:
-        mock_source.side_effect = SourceValidationUnavailableError("DynamoDB unavailable")
-        body = _valid_body()
-        body["expression"]["dialects"][0]["expression"] = "COUNT(*)"
-
-        resp = handler(_make_event(body=body), None)
-
-        assert resp["statusCode"] == 200
-        warnings = json.loads(resp["body"])["warnings"]
-        assert any(warning["field"] == "sql_shape" and warning["severity"] == "ERROR" for warning in warnings)
+        assert any(warning["field"] == expected and warning["severity"] == "ERROR" for warning in warnings)
         mock_source.assert_not_called()
 
     @patch("coa_metrics.api.validate_metric.validate_metric")

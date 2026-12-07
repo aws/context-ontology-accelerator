@@ -20,6 +20,12 @@ vi.mock("@api-hooks", () => ({
   useGetSource: mockGetSource,
   useDeleteSource: () => ({ mutate: vi.fn(), isPending: false, error: null }),
   useRescanSource: () => ({ mutate: vi.fn(), isPending: false, error: null }),
+  useStopIngestion: () => ({
+    mutate: vi.fn(),
+    isPending: false,
+    error: null,
+    reset: vi.fn(),
+  }),
   useListSourceTables: () => ({ data: { items: [] }, isLoading: false }),
   useApproveSource: () => ({ mutate: vi.fn(), isPending: false, error: null }),
   useRejectSource: () => ({ mutate: vi.fn(), isPending: false, error: null }),
@@ -54,6 +60,9 @@ vi.mock("@coa/control-plane-client", () => ({
     SCANNING: "SCANNING",
     ENRICHING: "ENRICHING",
     SCAN_FAILED: "SCAN_FAILED",
+    STOPPING: "STOPPING",
+    SCAN_STOPPED: "SCAN_STOPPED",
+    STOP_FAILED: "STOP_FAILED",
     APPROVAL_FAILED: "APPROVAL_FAILED",
     REJECTION_FAILED: "REJECTION_FAILED",
   },
@@ -152,5 +161,77 @@ describe("SourceDetail — localized filter text", () => {
     ).toBeInTheDocument();
     await user.click(screen.getByRole("tab", { name: /settings/i }));
     expect(screen.getByText("(none)")).toBeInTheDocument();
+  });
+});
+
+function setDocumentSource(status: string) {
+  mockGetSource.mockReturnValue({
+    data: {
+      body: {
+        sourceId: "src-1",
+        name: "Product manuals",
+        sourceType: "DOCUMENTS",
+        sourceSubType: "S3",
+        status,
+        createdAt: "2026-01-01T00:00:00Z",
+        documentDetails: {
+          s3Prefixes: [],
+          currentRunId: "4a7c45c7-a837-4d4d-85c9-e2edc4c52f03",
+          ingestionGeneration: 3,
+          ...(status === "STOP_FAILED"
+            ? { errorMessage: "The stopped run's data could not be removed." }
+            : {}),
+        },
+      },
+    },
+    isLoading: false,
+    error: null,
+    refetch: vi.fn(),
+  });
+}
+
+describe("SourceDetail — stopping an ingestion in Japanese", () => {
+  beforeEach(() => {
+    mockGetSource.mockReset();
+    mockGetSourceScanJob.mockReset();
+    mockGetSourceScanJob.mockReturnValue({ data: undefined });
+  });
+
+  afterEach(() => {
+    window.localStorage.clear();
+    document.documentElement.lang = "";
+  });
+
+  it("offers the stop and confirms it in Japanese", async () => {
+    setDocumentSource("SCANNING");
+    renderIn("ja");
+    await user.click(await screen.findByRole("button", { name: "停止" }));
+    expect(
+      screen.getByRole("heading", { name: "この取り込みを停止しますか？" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Product manuals の実行中の取り込みを停止しますか？この実行がここまでに書き込んだデータは削除されます。",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "取り込みを停止" }),
+    ).toBeInTheDocument();
+  });
+
+  it("names the stop statuses in Japanese", async () => {
+    setDocumentSource("STOPPING");
+    const { unmount } = renderIn("ja");
+    expect(await screen.findByText("取り込みを停止中")).toBeInTheDocument();
+    expect(screen.getAllByText("停止中").length).toBeGreaterThan(0);
+    expect(
+      screen.getByRole("button", { name: "停止を再試行" }),
+    ).toBeInTheDocument();
+    unmount();
+
+    setDocumentSource("STOP_FAILED");
+    renderIn("ja");
+    expect((await screen.findAllByText("停止失敗")).length).toBeGreaterThan(0);
+    expect(screen.queryByText("Stop failed")).not.toBeInTheDocument();
   });
 });

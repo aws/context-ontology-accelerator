@@ -172,14 +172,24 @@ class ContextManagerError(Exception):
     tool layer maps every CM failure to the same ``CM <code>: <message>`` error.
     ``status_code`` is the HTTP status when AgentCore/the CM returned one;
     otherwise the gateway-style code for the failure: 504 for a timeout, 502 for
-    a transport error or an empty response stream.
+    a transport error or an empty response stream. ``error_type`` is the CM's
+    ``error`` (for example ``NoResultError``) when it signalled one.
     """
 
-    def __init__(self, status_code: int, message: str) -> None:
-        """Record ``status_code`` alongside the human-readable ``message``."""
+    def __init__(
+        self, status_code: int, message: str, rejection_code: str | None = None, error_type: str | None = None
+    ) -> None:
+        """Record ``status_code``, a rejected query's ``rejection_code`` and the ``error_type`` with the ``message``."""
         super().__init__(message)
         self.status_code = status_code
         self.message = message
+        self.rejection_code = rejection_code
+        self.error_type = error_type
+
+    def describe(self) -> str:
+        """The tool-error text: ``CM <code>: <message>``, with ``[rejectionCode=…]`` for a rejected query."""
+        suffix = f" [rejectionCode={self.rejection_code}]" if self.rejection_code else ""
+        return f"CM {self.status_code}: {self.message}{suffix}"
 
 
 class _RetryableConflictError(Exception):

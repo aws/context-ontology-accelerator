@@ -9,7 +9,7 @@ The `sources` package provides the full unified source management API and pipeli
 1. **Full CRUD API** (`coa_sources.api`) — create, list, get, delete, rescan sources; manage database table metadata; generate upload URLs.
 2. **Resource-oriented review API** — per-table/column `PUT review` and `PATCH metadata` endpoints (sync, ~400ms) for fine-grained review, plus `POST /approve` and `POST /reject` (async, 202) backed by an SQS-driven worker for bulk operations on large catalogs. See [Review API](#review-api-database-sources).
 3. **Database source pipeline** (`coa_sources.database`) — Glue/JDBC connectors (PostgreSQL/Redshift schema discovery via `information_schema`), Bedrock-powered enrichment, DataZone asset creation, scan Step Functions state machine.
-4. **Document source pipeline** (`coa_sources.documents`) — preprocessing Lambda, GraphRAG KG Build ECS task, deletion pipeline.
+4. **Document source pipeline** (`coa_sources.documents`) — preprocessing and GraphRAG KG Build ECS tasks, deletion pipeline.
 
 All pipelines are wired to `SourcesStack`.
 
@@ -95,13 +95,19 @@ Environment variables:
 | `SNOWFLAKE_HOST`, `SNOWFLAKE_SECRET_ARN`, `SNOWFLAKE_WAREHOUSE` | Required to run `test_sources_snowflake_integ.py` — Snowflake is an external SaaS account, so it cannot be stack-provisioned. All three unset ⇒ the suite skips with the missing names listed (never a silent pass). In CI they come from **project-level CI/CD variables** (Settings > CI/CD > Variables), not from `ci/mainline.yml`, so each account/fork points the suite at its own Snowflake without editing pipeline YAML. |
 | `SNOWFLAKE_DATABASE`, `SNOWFLAKE_SCHEMA` | Optional Snowflake overrides (default `SNOWFLAKE_SAMPLE_DATA` / `TPCH_SF1`). |
 
-The Snowflake account is a 30-day trial, so `test_sources_snowflake_integ.py`
+The Snowflake account is a 30-day trial with an account resource monitor, so
+`test_sources_snowflake_integ.py`
 **skips instead of failing** when a scan fails with an account-level error
-(trial ended, account suspended/locked, credentials rejected) — that is an
+(trial ended, account suspended/locked, credentials rejected, resource monitor
+credit quota used up) — that is an
 environment problem no code change can fix. The tolerated signatures are listed
 in `_ACCOUNT_UNAVAILABLE_SIGNATURES` and deliberately exclude anything a bad
 request of ours could also produce (e.g. `does not exist or not authorized`,
-which is what a wrong warehouse value looks like). The classifier has unit
+which is what a wrong warehouse value looks like). The credit-quota case
+(Snowflake error 090073) is fixed by an account admin raising or resetting the
+quota (`ALTER RESOURCE MONITOR ... SET CREDIT_QUOTA`), not by re-pointing the
+suite at another account via `SNOWFLAKE_HOST`/`SNOWFLAKE_SECRET_ARN`. The
+classifier has unit
 coverage in `tests/unit/database/test_snowflake_integ_gating.py`, since getting
 it wrong either swallows real defects or reports unfixable failures.
 
@@ -124,14 +130,14 @@ packages/sources/
 │           ├── api/                    # CRUD handlers for doc sources
 │           ├── deletion/               # S3 cleanup Lambda
 │           ├── kg_build/               # GraphRAG KG build + cleanup ECS tasks
-│           ├── preprocessing/          # PDF/DOCX preprocessing Lambda
+│           ├── preprocessing/          # PDF/DOCX preprocessing ECS task
 │           └── trigger/                # SQS trigger Lambda
 ├── database/
 │   ├── enrichment/Dockerfile           # ECS enrichment task image
 │   ├── trigger/index.py                # SQS scan trigger Lambda
 │   └── bulk_review_worker/index.py     # SQS bulk review worker Lambda (delegates to src/.../bulk_review/worker.py)
 ├── documents/
-│   ├── preprocessing/Dockerfile        # Lambda preprocessing image
+│   ├── preprocessing/Dockerfile        # ECS preprocessing image
 │   ├── kg-build/Dockerfile             # ECS KG build image
 │   ├── deletion/requirements.txt
 │   └── trigger/requirements.txt
@@ -191,6 +197,7 @@ Scan job history for sources.
 | `GET` | `/namespaces/{namespaceId}/sources/{sourceId}` | Get source detail |
 | `DELETE` | `/namespaces/{namespaceId}/sources/{sourceId}` | Delete a source. Returns `202` + `DELETING` when the teardown runs asynchronously; poll `GetSource` until it returns `404` (row removed) or `DELETE_FAILED` |
 | `POST` | `/namespaces/{namespaceId}/sources/{sourceId}/rescan` | Re-trigger scan or ingestion |
+| `POST` | `/namespaces/{namespaceId}/sources/{sourceId}/stop` | Stop a running document ingestion (removes the stopped run's data) |
 | `POST` | `/namespaces/{namespaceId}/sources/upload-urls` | Get pre-signed S3 upload URLs |
 | `GET` | `/namespaces/{namespaceId}/sources/{sourceId}/tables` | List DataZone tables (DATABASE only) |
 | `GET` | `/namespaces/{namespaceId}/sources/{sourceId}/tables/{tableId}` | Get table detail (DATABASE only) |
@@ -468,13 +475,20 @@ Consumes SQS messages from the bulk review queue and applies the review decision
 
 ## Environment Variables (Documents Pipeline)
 
-### Preprocessing Lambda (`sources-doc-preprocessing`)
+### Preprocessing ECS Task (`sources-doc-preprocessing`)
 
 | Variable | Required | Description |
 |----------|----------|-------------|
 | `BUCKET_NAME` | Yes | S3 bucket for raw uploads and staging |
 | `DOC_SOURCES_TABLE` | Yes | DynamoDB doc sources table |
-| `MAX_FILE_SIZE_MB` | No | Maximum file size in MB (default: 100) |
+| `MAX_FILE_SIZE_MB` | No | Maximum file size in MB |
+| `DOC_SOURCE_ID` | Yes | Injected by Step Functions container override |
+| `NAMESPACE_ID` | Yes | Injected by Step Functions container override |
+| `PDF_TEXT_EXTRACTION` | Yes | `embedded_text` or `vision_llm`, injected per source |
+| `VISION_MODEL_ID` | No | Deployment-level multimodal Bedrock model |
+| `VISION_CONCURRENCY` | No | Concurrent page reads (default: 25 in CDK) |
+| `VISION_PAGE_LIMIT` | No | Optional positive per-PDF paid-page ceiling |
+| `VISION_MAX_OUTPUT_BYTES_PER_PDF` | No | Maximum retained UTF-8 output per Vision-read PDF (default: 128 MiB in CDK) |
 
 ### KG Build ECS Task (`sources-doc-kg-build`)
 
@@ -873,9 +887,9 @@ DocIngestionQueue (SQS)
   → SourcesDocIngestionTriggerFn (Lambda)
     → sources-doc-ingestion-pipeline (Step Functions)
         1. DocUpdateStatusIngesting   — mark source SCANNING
-        2. SourcesPreProcessing (Lambda) — extract text from PDF/DOCX, stage to S3
-        3. SourcesKGBuild (ECS Fargate)  — build knowledge graph, index to Neptune + OpenSearch
-        4. DocUpdateStatusCompleted   — mark source COMPLETED
+        2. SourcesPreProcessing (ECS Fargate) — extract text from PDF/DOCX, stage to S3
+        3. SourcesKGBuild (ECS Fargate)  — build knowledge graph, index to Neptune + OpenSearch,
+                                           then commit the run: COMPLETED + committedRunId
         (on error) → DocUpdateStatusFailed → Fail
 ```
 
@@ -907,7 +921,13 @@ These context variables control which Docker images are deployed for pipeline ta
 | Context key | Description |
 |-------------|-------------|
 | `sources_db_enrichment_image_uri` | ECR image URI for the database enrichment ECS task |
-| `sources_preprocessing_image_uri` | ECR image URI for the document preprocessing Lambda |
+| `sources_preprocessing_image_uri` | ECR image URI for the document preprocessing ECS task |
+| `vision_concurrency` | Concurrent Vision page reads per preprocessing task (positive integer; default `25`) |
+| `vision_max_tokens` | Optional lower per-page Vision output ceiling (positive integer) |
+| `vision_page_limit` | Optional paid-page ceiling per PDF (positive integer) |
+| `vision_max_output_mb_per_pdf` | Maximum retained Vision output per PDF in MiB (positive integer; default `128`) |
+| `doc_ingestion_max_concurrency` | Maximum active document-ingestion workflows (positive integer; default `2`) |
+| `extraction_num_threads_per_worker` | KG extraction threads per worker (positive integer; default `16`) |
 | `sources_kg_build_image_uri` | ECR image URI for the document KG build ECS task |
 | `ecr_repository_arn` | ARN of the shared ECR repository |
 | `ecr_repository_name` | Name of the shared ECR repository |

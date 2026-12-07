@@ -6,10 +6,13 @@
 from __future__ import annotations
 
 import pytest
+from coa_common.run_visibility import RunVisibility, build_run_visibility, cypher_predicate
 from coa_serve.tier3.agentic.context import AccumulatedContext
 from coa_serve.tier3.agentic.retriever import AgenticRetriever
 from coa_serve.tier3.agentic.templates import CHUNK_WINDOW_EXPANSION
 from coa_serve.tier3.agentic.tools.chunk_tool import ChunkExpansionTool
+
+from .run_view_helpers import committed_view
 
 
 class _FakeStore:
@@ -96,6 +99,7 @@ def test_chunk_window_template_joins_the_source_optionally():
         source_label="`__Source__retail__`",
         hops=1,
         limit=50,
+        visible_source="",
     )
 
     assert "OPTIONAL MATCH (adj)-[:`__EXTRACTED_FROM__`]->(source:`__Source__retail__`)" in cypher
@@ -170,3 +174,44 @@ async def test_document_window_keeps_valid_chunks_and_reports_deterministic_drop
     assert [chunk.chunk_id for chunk in result.chunks] == ["valid"]
     assert result.degraded_reason == "missing_document_provenance"
     assert result.detail.endswith("dropped 2 anonymous or malformed document chunk(s)")
+
+
+# ── committed-run view ─────────────────────────────────────────────
+
+_NS = "550e8400-e29b-41d4-a716-446655440000"
+
+
+def _chunk_tool(monkeypatch) -> tuple[ChunkExpansionTool, _FakeStore]:
+    monkeypatch.setattr(ChunkExpansionTool, "_format_label", staticmethod(lambda namespace, label: f"`{label}`"))
+    tool = ChunkExpansionTool("neptune-db://fake-host:8182")
+    tool._store = _FakeStore([])
+    return tool, tool._store
+
+
+@pytest.mark.unit
+async def test_invoke_available_view_keeps_committed_and_sourceless_neighbours(monkeypatch, bind_run_view):
+    view = committed_view()
+    tool, store = _chunk_tool(monkeypatch)
+    bind_run_view(view, namespace=_NS)
+
+    await tool.invoke(namespace=_NS, chunk_ids=["chunk-seed"])
+
+    cypher, params = store.calls[0]
+    predicate, predicate_params = cypher_predicate(view, variable="source")
+    assert f"source IS NULL OR {predicate}" in cypher
+    assert params == {"chunk_ids": ["chunk-seed"], **predicate_params}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("view_name", "degraded_reason"), [("unavailable", "source_inventory_unavailable"), ("none", "")]
+)
+async def test_invoke_view_without_predicate_runs_no_query(monkeypatch, bind_run_view, view_name, degraded_reason):
+    view = RunVisibility.unavailable("read failed") if view_name == "unavailable" else build_run_visibility([])
+    tool, store = _chunk_tool(monkeypatch)
+    bind_run_view(view, namespace=_NS)
+
+    result = await tool.invoke(namespace=_NS, chunk_ids=["chunk-seed"])
+
+    assert store.calls == [] and result.chunks == ()
+    assert result.degraded_reason == degraded_reason

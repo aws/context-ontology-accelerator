@@ -13,13 +13,18 @@ never default-allow.
 from __future__ import annotations
 
 import asyncio
+import functools
 import os
 from dataclasses import dataclass, field
+from typing import Any
 
+import boto3
 import structlog
+from coa_authorization.namespace_lifecycle import MUTATING_ACTIONS
 from coa_authorization.policy_evaluator import evaluate as cedar_evaluate
 from coa_authorization.schema_visibility import VIEW_ONTOLOGY_ACTION, VIEW_SOURCE_ACTION
-from coa_common import resolve_region
+from coa_common import resolve_region, sync_boto_config
+from coa_common.metrics import emit_metric
 
 from .claims import CallerIdentity
 
@@ -32,11 +37,17 @@ _AWS_REGION = resolve_region()
 class GrantResolutionError(Exception):
     """Raised when a user's grant cannot be resolved."""
 
+    def __init__(self, message: str, *, status_code: int = 403) -> None:
+        """Carry permission refusal or retryable grant-read failure through an MCP tool error."""
+        super().__init__(message)
+        self.status_code = status_code
+
 
 # ── MCP tool → Cedar action mapping ──────────────────────────────────────────
 
 TOOL_CEDAR_ACTION: dict[str, str] = {
-    "list_metrics": "viewNamespace",
+    # REST authorizes GET /namespaces/{ns}/metrics as ("readMetric", "Metric"); list_metrics asks the same.
+    "list_metrics": "readMetric",
     # describe_schema is a pure ontology-vocabulary dump (classes/properties)
     # with no query utility, so it is HARD-denied to a schema-blind role via
     # viewOntology. translate_sparql/graph_traversal remain gated on their
@@ -49,7 +60,90 @@ TOOL_CEDAR_ACTION: dict[str, str] = {
     "translate_sparql": "query",
     "rag_retrieval": "searchDocuments",
     "graph_traversal": "traverseGraph",
+    # Metric tools: the REST authorizer's mapping for the same operation (reads readMetric, authoring
+    # manageMetric — ValidateMetric is authoring there too), so MCP never grants more than REST.
+    "get_metric": "readMetric",
+    "create_metric": "manageMetric",
+    "update_metric": "manageMetric",
+    "validate_metric": "manageMetric",
+    "compile_metrics": "readMetric",
+    "get_metric_catalog": "readMetric",
+    "evaluate_metrics": "readMetric",
+    "validate_metric_model": "manageMetric",
+    "import_metric_model": "manageMetric",
+    "list_segments": "readMetric",
+    "get_segment": "readMetric",
+    "delete_segment": "manageMetric",
+    "delete_metric": "manageMetric",
 }
+
+# The Cedar resource type each tool is authorized against; a tool not listed is a Namespace action. The metric
+# tools use REST's ("readMetric"/"manageMetric", "Metric").
+TOOL_CEDAR_RESOURCE_TYPE: dict[str, str] = {
+    "list_metrics": "Metric",
+    "get_metric": "Metric",
+    "create_metric": "Metric",
+    "update_metric": "Metric",
+    "validate_metric": "Metric",
+    "compile_metrics": "Metric",
+    "get_metric_catalog": "Metric",
+    "evaluate_metrics": "Metric",
+    "validate_metric_model": "Metric",
+    "import_metric_model": "Metric",
+    "list_segments": "Metric",
+    "get_segment": "Metric",
+    "delete_segment": "Metric",
+    "delete_metric": "Metric",
+}
+
+
+# Actions that change a namespace's content. As on the REST authorizer, Cedar sees the namespace's lifecycle status
+# for these (``context.namespaceStatus``), so default.cedar forbids them on a namespace that is not ACTIVE.
+@functools.cache
+def _dynamodb_client(region: str) -> Any:
+    """One DynamoDB client per region for the namespace-status reads: building one costs tens of milliseconds."""
+    return boto3.client("dynamodb", region_name=region, config=sync_boto_config())
+
+
+def _error_code(exc: Exception) -> str:
+    """The AWS error code of a botocore ClientError (AccessDenied, ResourceNotFound, a throttle), else the type."""
+    response = getattr(exc, "response", None)
+    code = response.get("Error", {}).get("Code") if isinstance(response, dict) else None
+    return code if isinstance(code, str) and code else type(exc).__name__
+
+
+def _namespace_status(namespace_id: str) -> str | None:
+    """The namespace's lifecycle status, None only when the namespace record does not exist.
+
+    Read fresh for every mutating call, as the REST authorizer reads it. Fails closed: a missing table setting or a
+    failed read raises GrantResolutionError, never "no status" (which would let the mutation through).
+    """
+    table = os.environ.get("NAMESPACES_TABLE_NAME", "")
+    if not table:
+        # The setting's name stays in the log; the client gets the message the roles-table check gives.
+        logger.error("namespace_status_no_table", namespace=namespace_id, detail="NAMESPACES_TABLE_NAME is unset")
+        raise GrantResolutionError("Authorization is temporarily unavailable; contact your administrator.")
+    try:
+        response = _dynamodb_client(_AWS_REGION).get_item(
+            TableName=table,
+            Key={"PK": {"S": f"NS#{namespace_id}"}, "SK": {"S": "METADATA"}},
+            ProjectionExpression="#s",
+            ExpressionAttributeNames={"#s": "status"},
+        )
+    except Exception as exc:  # any read failure denies the mutation
+        logger.error(
+            "namespace_status_lookup_failed",
+            namespace=namespace_id,
+            error=type(exc).__name__,
+            error_code=_error_code(exc),
+            detail=str(exc),
+        )
+        raise GrantResolutionError(f"Could not read the status of namespace '{namespace_id}'") from exc
+    item = response.get("Item")
+    if not item:
+        return None
+    status = item.get("status", {}).get("S")
+    return status if isinstance(status, str) else None
 
 
 def _evaluate_cedar(
@@ -59,6 +153,7 @@ def _evaluate_cedar(
     *,
     global_roles: list[str],
     resource_roles: list[dict[str, str]],
+    resource_type: str = "Namespace",
 ) -> str:
     """Load Cedar policies for the principal's roles and evaluate ``action``.
 
@@ -71,8 +166,21 @@ def _evaluate_cedar(
         logger.warning("cedar_no_policies_loaded", user_id=user_id, roles=list(role_ids))
         raise GrantResolutionError(f"No Cedar policies found for user '{user_id}'")
 
+    context: dict[str, str] | None = None
+    if action in MUTATING_ACTIONS:
+        status = _namespace_status(namespace_id)
+        if status:  # None: no such namespace, so nothing to protect; the backend answers 404
+            context = {"namespaceStatus": status}
+
     if not _is_allowed(
-        policies, user_id, action, namespace_id, global_roles=global_roles, resource_roles=resource_roles
+        policies,
+        user_id,
+        action,
+        namespace_id,
+        global_roles=global_roles,
+        resource_roles=resource_roles,
+        resource_type=resource_type,
+        context=context,
     ):
         logger.warning(
             "cedar_access_denied",
@@ -111,17 +219,20 @@ def _is_allowed(
     *,
     global_roles: list[str],
     resource_roles: list[dict[str, str]],
+    resource_type: str = "Namespace",
+    context: dict[str, str] | None = None,
 ) -> bool:
-    """Evaluate ``action`` on the namespace against already-loaded policies."""
+    """Evaluate ``action`` on the namespace (or a resource of ``resource_type`` in it) against loaded policies."""
     result = cedar_evaluate(
         policies=policies,
         user_id=user_id,
         action=action,
-        resource_type="Namespace",
+        resource_type=resource_type,
         resource_id=namespace_id,
         global_roles=global_roles,
         resource_roles=resource_roles,
         resource_attrs={"namespace": namespace_id},
+        context=context,
     )
     return bool(result.allowed)
 
@@ -166,13 +277,21 @@ def _authorize_and_decide_visibility(
     *,
     global_roles: list[str],
     resource_roles: list[dict[str, str]],
+    resource_type: str = "Namespace",
 ) -> dict[str, bool]:
     """One policy load: gate ``action`` (raises on deny), then decide the schema rights.
 
     Blocking (DynamoDB read + cedarpy), so :func:`resolve_grant` runs it off the
     event loop.
     """
-    policies = _evaluate_cedar(user_id, action, namespace_id, global_roles=global_roles, resource_roles=resource_roles)
+    policies = _evaluate_cedar(
+        user_id,
+        action,
+        namespace_id,
+        global_roles=global_roles,
+        resource_roles=resource_roles,
+        resource_type=resource_type,
+    )
     return _schema_visibility(policies, user_id, namespace_id, global_roles=global_roles, resource_roles=resource_roles)
 
 
@@ -229,6 +348,7 @@ async def resolve_grant(
     namespace_id: str,
     *,
     cedar_action: str | None = None,
+    cedar_resource_type: str = "Namespace",
 ) -> ResolvedProfile:
     """Resolve the caller's grant for the given namespace.
 
@@ -245,6 +365,7 @@ async def resolve_grant(
         namespace_id: The namespace being accessed.
         cedar_action: Cedar action to evaluate (e.g., "query", "viewNamespace").
             If None, Cedar evaluation is skipped (backward compat).
+        cedar_resource_type: Cedar resource type the action is evaluated on (``TOOL_CEDAR_RESOURCE_TYPE``).
 
     Returns:
         ResolvedProfile with the caller's data-access permissions.
@@ -289,7 +410,13 @@ async def resolve_grant(
             is_admin_group_member=any(r.lower() == "admin" for r in caller.roles),
             error=str(e),
         )
-        raise GrantResolutionError(f"Failed to resolve grant for user '{caller.user_id}': {e}") from e
+        # Counted as MetricGrantReadFailed, the metric the metric API's grant-read alarm watches, as serve counts it.
+        if not isinstance(e, ImportError):
+            # An unavailable dependency also denies access, but is not a grant data-read failure.
+            emit_metric("COA/MetricService", "MetricGrantReadFailed", 1, unit="Count")
+        raise GrantResolutionError(
+            "503: Failed to resolve grant; authorization is temporarily unavailable; retry later.", status_code=503
+        ) from e
 
     # ── Fail closed on empty grants for THIS namespace ────────────────
     # ``resolved.resource_roles`` spans every namespace the caller holds, so filter
@@ -327,7 +454,9 @@ async def resolve_grant(
                 action=cedar_action,
                 detail="Cedar evaluation required but ROLES_TABLE_NAME is unset",
             )
-            raise GrantResolutionError("Authorization is temporarily unavailable; contact your administrator.")
+            raise GrantResolutionError(
+                "Authorization is temporarily unavailable; contact your administrator.", status_code=503
+            )
         schema_visibility = await asyncio.to_thread(
             _authorize_and_decide_visibility,
             caller.user_id,
@@ -335,6 +464,7 @@ async def resolve_grant(
             namespace_id,
             global_roles=resolved.global_roles,
             resource_roles=resolved.resource_roles,
+            resource_type=cedar_resource_type,
         )
     else:
         schema_visibility = {}

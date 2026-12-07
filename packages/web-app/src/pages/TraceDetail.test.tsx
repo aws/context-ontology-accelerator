@@ -7,7 +7,14 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { LocaleProvider } from "../i18n/LocaleProvider";
-import { TraceDetail } from "./TraceDetail";
+import {
+  TraceDetail,
+  RuleWarningsSection,
+  ShaclConformanceSection,
+  getShaclStatus,
+  shaclBadgeLabel,
+} from "./TraceDetail";
+import { groupViolations } from "@components/Chat/shacl-summary";
 import type { TraceStep } from "@app-types";
 
 const useTraceDataMock = vi.fn();
@@ -292,5 +299,580 @@ describe("TraceDetail — Tier outcome in Japanese", () => {
     unmount();
     renderJapanese(traceData({ tier: 3 }));
     expect(await screen.findByText("Tier 3 — ナレッジ")).toBeInTheDocument();
+  });
+
+  it("shows the rule badge and the rule warnings section in Japanese", async () => {
+    renderJapanese(
+      traceData({
+        tier: 2,
+        trace: [
+          ...NL_TO_SQL_TRACE,
+          {
+            step: "shacl_validate",
+            status: "success",
+            durationMs: 255,
+            detail: { rowsValidated: 8, violationCount: 1 },
+            conformanceWarnings: [
+              {
+                row: 0,
+                shape: "https://ex.org/ont#claimAmount_claimAmount",
+                message: "Value is not > Literal('1500')",
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(await screen.findByText("ルール警告")).toBeInTheDocument();
+    expect(screen.getByText(/^ルール：/)).toBeInTheDocument();
+    expect(screen.queryByText("Rule warnings")).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Rules: /)).not.toBeInTheDocument();
+  });
+});
+
+describe("TraceDetail — RuleWarningsSection", () => {
+  it("renders an actionable per-row table when the shacl step has warnings", () => {
+    const trace: TraceStep[] = [
+      { step: "t2.vkg.execute", status: "success", durationMs: 100 },
+      {
+        step: "shacl_validate",
+        status: "success",
+        durationMs: 255,
+        detail: { rowsValidated: 8, violationCount: 2 },
+        conformanceWarnings: [
+          {
+            row: 0,
+            shape: "https://ex.org/ont#claimAmount_claimAmount",
+            message: "Value is not > Literal('1500')",
+          },
+          {
+            row: 3,
+            shape: "https://ex.org/ont#claimAmount_claimAmount",
+            message: "Value is not > Literal('1500')",
+          },
+        ],
+      },
+    ];
+    render(<RuleWarningsSection trace={trace} />);
+    // Section header with count
+    expect(screen.getByText("Rule warnings")).toBeInTheDocument();
+    expect(screen.getByText("(2)")).toBeInTheDocument();
+    // Per-row actionable detail: which row, which constraint, why
+    expect(screen.getByText("Row 0")).toBeInTheDocument();
+    expect(screen.getByText("Row 3")).toBeInTheDocument();
+    // Shape URI shortened to its local name (constraint column)
+    expect(screen.getAllByText("claimAmount_claimAmount").length).toBe(2);
+    // The pyshacl reason is surfaced verbatim
+    expect(screen.getAllByText(/Value is not > Literal\('1500'\)/).length).toBe(
+      2,
+    );
+  });
+
+  it("renders the WORST shacl step's violations when an earlier step was clean", () => {
+    // A trace can carry multiple shacl_validate steps. The detail
+    // table used trace.find (FIRST step), so a clean first step hid a later
+    // violation under a silent panel. The table must now surface the WORST step.
+    const trace: TraceStep[] = [
+      { step: "t2.vkg.execute", status: "success", durationMs: 100 },
+      {
+        // FIRST shacl step: ran clean, zero violations.
+        step: "shacl_validate",
+        status: "success",
+        durationMs: 40,
+        detail: { rowsValidated: 5, violationCount: 0, constraintsChecked: 3 },
+        conformanceWarnings: [],
+      },
+      { step: "t3.synthesize", status: "success", durationMs: 100 },
+      {
+        // LATER shacl step: real violations the first-step `find` would have hidden.
+        step: "shacl_validate",
+        status: "success",
+        durationMs: 255,
+        detail: { rowsValidated: 8, violationCount: 2 },
+        conformanceWarnings: [
+          {
+            row: 2,
+            shape: "https://ex.org/ont#lateViolationShape",
+            message: "Value fails the later constraint",
+          },
+          {
+            row: 6,
+            shape: "https://ex.org/ont#lateViolationShape",
+            message: "Value fails the later constraint",
+          },
+        ],
+      },
+    ];
+    render(<RuleWarningsSection trace={trace} />);
+    // The panel must appear with the LATER step's count, not render empty from the
+    // clean first step.
+    expect(screen.getByText("Rule warnings")).toBeInTheDocument();
+    expect(screen.getByText("(2)")).toBeInTheDocument();
+    expect(screen.getByText("Row 2")).toBeInTheDocument();
+    expect(screen.getByText("Row 6")).toBeInTheDocument();
+    expect(screen.getAllByText(/Value fails the later constraint/).length).toBe(
+      2,
+    );
+  });
+
+  it("renders the Tier-3 graph source as an Entity table (focusNode IRI, not Row N)", () => {
+    // The unstructured path has no result rows — each warning
+    // names the namespace instance (focusNode) that failed. The table must show
+    // the entity, not "Row 0", and must not read row-centric copy.
+    const trace: TraceStep[] = [
+      { step: "t3.synthesize", status: "success", durationMs: 100 },
+      {
+        step: "shacl_validate",
+        status: "success",
+        durationMs: 502,
+        detail: {
+          source: "tier3-graph",
+          instancesValidated: 1,
+          violationCount: 2,
+        },
+        conformanceWarnings: [
+          {
+            row: 0,
+            shape: "shacl_constraints:https://example.org/coa/trust#age",
+            message: "age: below the allowed minimum",
+            component: "MinInclusiveConstraintComponent",
+            focusNode: "https://example.org/coa/trust#req-TR-1003-cond-bad",
+          },
+          {
+            row: 0,
+            shape: "https://example.org/coa/trust#DistributionRequestRuleShape",
+            message: "fails the distribution eligibility rule",
+            component: "SPARQLConstraintComponent",
+            focusNode: "https://example.org/coa/trust#req-TR-1002-bad",
+          },
+        ],
+      },
+    ];
+    render(<RuleWarningsSection trace={trace} />);
+    expect(screen.getByText("Rule warnings")).toBeInTheDocument();
+    // Entity column, not "Result row"
+    expect(screen.getByText("Entity")).toBeInTheDocument();
+    expect(screen.queryByText("Result row")).not.toBeInTheDocument();
+    // The offending entities are surfaced by IRI local name
+    expect(screen.getByText("req-TR-1003-cond-bad")).toBeInTheDocument();
+    expect(screen.getByText("req-TR-1002-bad")).toBeInTheDocument();
+    // No row-centric label
+    expect(screen.queryByText(/^Row \d/)).not.toBeInTheDocument();
+  });
+
+  it("renders nothing when there is no shacl step", () => {
+    const trace: TraceStep[] = [
+      { step: "t1.execute", status: "success", durationMs: 10 },
+    ];
+    const { container } = render(<RuleWarningsSection trace={trace} />);
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it("renders nothing when the shacl step conformed (no warnings)", () => {
+    const trace: TraceStep[] = [
+      {
+        step: "shacl_validate",
+        status: "success",
+        durationMs: 20,
+        detail: { rowsValidated: 5, violationCount: 0 },
+        conformanceWarnings: [],
+      },
+    ];
+    const { container } = render(<RuleWarningsSection trace={trace} />);
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it("flags a rule-derived violation so it is not read as bad source data", () => {
+    const trace: TraceStep[] = [
+      {
+        step: "shacl_validate",
+        status: "success",
+        durationMs: 30,
+        detail: { rowsValidated: 1, violationCount: 1 },
+        conformanceWarnings: [
+          {
+            row: 0,
+            shape: "shacl_rules:https://ex.org/ont#band",
+            message: "Value not in ('LOW','MED')",
+            derived: true,
+          },
+        ],
+      },
+    ];
+    render(<RuleWarningsSection trace={trace} />);
+    expect(screen.getByText("(rule-derived)")).toBeInTheDocument();
+  });
+
+  it("omits the derived marker for a violation on an asserted row value", () => {
+    const trace: TraceStep[] = [
+      {
+        step: "shacl_validate",
+        status: "success",
+        durationMs: 30,
+        detail: { rowsValidated: 1, violationCount: 1 },
+        conformanceWarnings: [
+          {
+            row: 0,
+            shape: "shacl_constraints:https://ex.org/ont#amount",
+            message: "Value is not <= 100",
+          },
+        ],
+      },
+    ];
+    render(<RuleWarningsSection trace={trace} />);
+    expect(screen.queryByText("(rule-derived)")).not.toBeInTheDocument();
+  });
+
+  it("discloses unvalidated columns even when nothing violated", () => {
+    // The dangerous case: zero warnings would otherwise render an empty panel
+    // that reads as "everything checked out".
+    const trace: TraceStep[] = [
+      {
+        step: "shacl_validate",
+        status: "success",
+        durationMs: 20,
+        detail: {
+          rowsValidated: 5,
+          violationCount: 0,
+          unvalidatedColumns: ["ssn", "notes"],
+          unvalidatedColumnCount: 2,
+        },
+        conformanceWarnings: [],
+      },
+    ];
+    render(<RuleWarningsSection trace={trace} />);
+    expect(screen.getByText(/ssn, notes/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/does not mean the values are\s+correct/),
+    ).toBeInTheDocument();
+  });
+
+  it("reports the exact total when the column list was capped", () => {
+    const trace: TraceStep[] = [
+      {
+        step: "shacl_validate",
+        status: "success",
+        durationMs: 20,
+        detail: {
+          rowsValidated: 5,
+          violationCount: 0,
+          unvalidatedColumns: ["a", "b"],
+          unvalidatedColumnCount: 7,
+        },
+        conformanceWarnings: [],
+      },
+    ];
+    render(<RuleWarningsSection trace={trace} />);
+    expect(screen.getByText(/\(\+5 more\)/)).toBeInTheDocument();
+  });
+});
+
+describe("TraceDetail — getShaclStatus (Boundary controls badge)", () => {
+  it("reports 'conforms' when the shacl step ran with no violations", () => {
+    const trace: TraceStep[] = [
+      {
+        step: "shacl_validate",
+        status: "success",
+        durationMs: 6,
+        detail: { rowsValidated: 5, violationCount: 0, constraintsChecked: 3 },
+        conformanceWarnings: [],
+      },
+    ];
+    expect(getShaclStatus(trace)).toBe("conforms");
+  });
+
+  it("reports 'warnings' when the shacl step found violations", () => {
+    const trace: TraceStep[] = [
+      {
+        step: "shacl_validate",
+        status: "success",
+        durationMs: 8,
+        detail: { rowsValidated: 8, violationCount: 2 },
+        conformanceWarnings: [
+          { row: 0, shape: "x", message: "m" },
+          { row: 3, shape: "x", message: "m" },
+        ],
+      },
+    ];
+    expect(getShaclStatus(trace)).toBe("warnings");
+  });
+
+  it("reports 'n/a' when the shacl step skipped (no shapes published)", () => {
+    const trace: TraceStep[] = [
+      {
+        step: "shacl_validate",
+        status: "skipped",
+        durationMs: 0,
+        detail: {
+          rowsValidated: 5,
+          violationCount: 0,
+          skipReason: "no_shapes",
+        },
+      },
+    ];
+    expect(getShaclStatus(trace)).toBe("n/a");
+  });
+
+  it("reports 'n/a' when there is no shacl step at all", () => {
+    const trace: TraceStep[] = [
+      { step: "t1.execute", status: "success", durationMs: 10 },
+    ];
+    expect(getShaclStatus(trace)).toBe("n/a");
+  });
+
+  it("reports 'suppressed' + a 'N rows suppressed' label when strict-mode blocking withheld rows", () => {
+    const trace: TraceStep[] = [
+      {
+        step: "shacl_validate",
+        status: "success",
+        durationMs: 8,
+        detail: { rowsValidated: 4, violationCount: 2 },
+      },
+      {
+        step: "shacl_blocking",
+        status: "success",
+        durationMs: 1,
+        detail: { blocking: true, rowsWithheld: 2, rowsReturned: 2 },
+      },
+    ];
+    // Blocking suppression takes precedence over the informational "warnings" state.
+    expect(getShaclStatus(trace)).toBe("suppressed");
+    expect(shaclBadgeLabel(trace, "suppressed")).toBe("2 rows suppressed");
+  });
+});
+
+describe("TraceDetail — shaclBadgeLabel (violation count on badge)", () => {
+  const warnStep = (violationCount: number, n: number): TraceStep[] => [
+    {
+      step: "shacl_validate",
+      status: "success",
+      durationMs: 3,
+      detail: { rowsValidated: 10, violationCount },
+      conformanceWarnings: Array.from({ length: n }, (_, i) => ({
+        row: i,
+        shape: "x",
+        message: "m",
+      })),
+    },
+  ];
+
+  it("shows a singular '1 warning' count", () => {
+    expect(shaclBadgeLabel(warnStep(1, 1), "warnings")).toBe("1 warning");
+  });
+
+  it("shows a plural warning count", () => {
+    expect(shaclBadgeLabel(warnStep(3, 3), "warnings")).toBe("3 warnings");
+  });
+
+  it("passes through non-warning statuses unchanged", () => {
+    expect(shaclBadgeLabel([], "conforms")).toBe("conforms");
+    expect(shaclBadgeLabel([], "n/a")).toBe("n/a");
+  });
+});
+
+describe("TraceDetail — groupViolations", () => {
+  it("groups by (shape, component) and counts distinct rows", () => {
+    const groups = groupViolations([
+      {
+        row: 0,
+        shape: "shacl_constraints:https://ex#LossRatioMetricShape.loss_ratio",
+        message: "m",
+        component: "MaxInclusiveConstraintComponent",
+      },
+      {
+        row: 1,
+        shape: "shacl_constraints:https://ex#LossRatioMetricShape.loss_ratio",
+        message: "m",
+        component: "MaxInclusiveConstraintComponent",
+      },
+      {
+        row: 0,
+        shape: "shacl_constraints:https://ex#ClaimShape.status",
+        message: "m",
+        component: "MinCountConstraintComponent",
+      },
+    ]);
+    // Two groups; the 2-row group sorts first.
+    expect(groups).toHaveLength(2);
+    expect(groups[0]).toEqual({
+      label: "LossRatioMetricShape.loss_ratio",
+      component: "MaxInclusiveConstraintComponent",
+      rowCount: 2,
+    });
+    expect(groups[1]).toEqual({
+      label: "ClaimShape.status",
+      component: "MinCountConstraintComponent",
+      rowCount: 1,
+    });
+  });
+
+  it("does not double-count a row hitting two constraints in the same group", () => {
+    const groups = groupViolations([
+      { row: 0, shape: "s#a.x", message: "m", component: "C" },
+      { row: 0, shape: "s#a.x", message: "m2", component: "C" },
+    ]);
+    expect(groups[0].rowCount).toBe(1);
+  });
+});
+
+describe("TraceDetail — ShaclConformanceSection", () => {
+  it("says when some rules could not be checked, even with no violations", () => {
+    const trace: TraceStep[] = [
+      {
+        step: "shacl_validate",
+        status: "success",
+        durationMs: 3,
+        detail: {
+          violationCount: 0,
+          constraintsChecked: 2,
+          partial: true,
+          partialError: "validator_timeout",
+        },
+      },
+    ];
+    const { container } = render(<ShaclConformanceSection trace={trace} />);
+    expect(
+      container.querySelector('[data-testid="shacl-partial"]')?.textContent,
+    ).toContain("Some rules could not be checked");
+  });
+
+  it("renders the summary line and a grouped per-violation line", () => {
+    const trace: TraceStep[] = [
+      {
+        step: "shacl_validate",
+        status: "success",
+        durationMs: 3,
+        detail: {
+          rowsValidated: 1,
+          violationCount: 1,
+          constraintsChecked: 2,
+          shapesEvaluated: 1,
+        },
+        conformanceWarnings: [
+          {
+            row: 0,
+            shape:
+              "shacl_constraints:https://ex#LossRatioMetricShape.loss_ratio",
+            message: "loss_ratio: above the allowed maximum",
+            component: "MaxInclusiveConstraintComponent",
+          },
+        ],
+      },
+    ];
+    const { container } = render(<ShaclConformanceSection trace={trace} />);
+    expect(screen.getByText("Rule conformance")).toBeInTheDocument();
+    const text = (container.textContent ?? "").replace(/\s+/g, " ");
+    // Summary line: singularized counts + duration.
+    expect(text).toContain("1 issue · 2 value rules checked · 3 ms");
+    // Grouped violation line in plain language: the property, the row count
+    // and what went wrong — never the shape or SHACL component id.
+    expect(text).toContain("loss_ratio: 1 row — above the maximum");
+    expect(text).not.toMatch(/ConstraintComponent|Shape/);
+  });
+
+  it("renders nothing on a clean pass (no violations)", () => {
+    const trace: TraceStep[] = [
+      {
+        step: "shacl_validate",
+        status: "success",
+        durationMs: 2,
+        detail: { rowsValidated: 5, violationCount: 0, constraintsChecked: 3 },
+        conformanceWarnings: [],
+      },
+    ];
+    const { container } = render(<ShaclConformanceSection trace={trace} />);
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it("renders nothing when validation was skipped", () => {
+    const trace: TraceStep[] = [
+      {
+        step: "shacl_validate",
+        status: "skipped",
+        durationMs: 0,
+        detail: { violationCount: 0, skipReason: "no_shapes" },
+      },
+    ];
+    const { container } = render(<ShaclConformanceSection trace={trace} />);
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it("renders a 'Skipped — <reason>' line for a notable skip (row_cap) with numbers", () => {
+    const trace: TraceStep[] = [
+      {
+        step: "shacl_validate",
+        status: "skipped",
+        durationMs: 0,
+        detail: {
+          violationCount: 0,
+          skipReason: "row_cap",
+          resultRowCount: 52000,
+          rowCap: 10000,
+        },
+      },
+    ];
+    const { container } = render(<ShaclConformanceSection trace={trace} />);
+    const text = (container.textContent ?? "").replace(/\s+/g, " ");
+    expect(text).toContain("Rule conformance");
+    expect(text).toContain(
+      "Skipped — result set (52,000 rows) exceeds the validation cap (10,000).",
+    );
+  });
+});
+
+describe("TraceDetail — tier-0 Tier outcome (not 'Tier 0')", () => {
+  beforeEach(() => {
+    useTraceDataMock.mockReset();
+  });
+
+  function routingTrace(planType: string): TraceStep[] {
+    return [
+      {
+        step: "routing.select",
+        status: "success",
+        durationMs: 0,
+        detail: { planType },
+      },
+    ];
+  }
+
+  it("labels a task plan 'Task plan'", () => {
+    renderWith(traceData({ tier: 0, trace: routingTrace("task") }));
+    expect(screen.getByText("Task plan")).toBeInTheDocument();
+    expect(screen.queryByText(/Tier 0/)).not.toBeInTheDocument();
+  });
+
+  it("labels a compound answer 'Compound answer' even in deep-reasoning mode", () => {
+    renderWith(
+      traceData({
+        tier: 0,
+        trace: routingTrace("compound"),
+        executionMode: "deep-reasoning",
+      }),
+    );
+    expect(screen.getByText("Compound answer")).toBeInTheDocument();
+    expect(screen.queryByText("Deep Reasoning")).not.toBeInTheDocument();
+  });
+
+  it("labels a clarification 'Follow-up question'", () => {
+    renderWith(traceData({ tier: 0, trace: routingTrace("clarify") }));
+    expect(screen.getByText("Follow-up question")).toBeInTheDocument();
+  });
+
+  it("labels a guardrail-blocked answer 'Blocked by guardrail'", () => {
+    renderWith(
+      traceData({
+        tier: 0,
+        trace: routingTrace("task"),
+        guardrailBlocked: true,
+      }),
+    );
+    expect(screen.getByText("Blocked by guardrail")).toBeInTheDocument();
+  });
+
+  it("never reads 'Tier 0 — knowledge' when no routing information is present", () => {
+    renderWith(traceData({ tier: 0, trace: [] }));
+    expect(screen.queryByText("Tier 0 — knowledge")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Tier 0/)).not.toBeInTheDocument();
   });
 });

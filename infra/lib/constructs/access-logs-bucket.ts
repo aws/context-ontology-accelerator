@@ -15,7 +15,11 @@ export interface AccessLogsBucketProps {
    */
   readonly nameSuffix: string;
 
-  /** Days to retain access logs before expiry. Default 90. */
+  /**
+   * Days to retain access logs before expiry. Default 90. The bucket is
+   * versioned, so a log that expires, or is deleted or overwritten, stays
+   * recoverable for `NONCURRENT_VERSION_DAYS` more days, then goes for good.
+   */
   readonly retentionDays?: number;
 
   /**
@@ -26,6 +30,13 @@ export interface AccessLogsBucketProps {
    */
   readonly objectOwnership?: s3.ObjectOwnership;
 }
+
+/**
+ * How long a log version is kept once it is no longer current. Short, so the
+ * logs live about `retentionDays` in all and the bucket holds little more than
+ * its current logs (which also keeps the teardown's empty fast).
+ */
+const NONCURRENT_VERSION_DAYS = 7;
 
 /**
  * Hardened S3 bucket used as the server-access-log **target** for other
@@ -58,13 +69,25 @@ export class AccessLogsBucket extends SCLConstruct {
       encryption: s3.BucketEncryption.S3_MANAGED,
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
       enforceSSL: true,
-      versioned: false,
+      // Versioned, so a deleted or overwritten log stays recoverable for a while;
+      // scripts/destroy.sh empties every version on teardown.
+      versioned: true,
       objectOwnership: props.objectOwnership,
       lifecycleRules: [
         {
           id: "expire-access-logs",
           enabled: true,
           expiration: cdk.Duration.days(props.retentionDays ?? 90),
+          noncurrentVersionExpiration: cdk.Duration.days(
+            NONCURRENT_VERSION_DAYS,
+          ),
+        },
+        // A rule with expiration days removes a delete marker only once it is as
+        // old as that; this one removes it as soon as no version is left behind it.
+        {
+          id: "remove-expired-delete-markers",
+          enabled: true,
+          expiredObjectDeleteMarker: true,
         },
       ],
       removalPolicy: isProd

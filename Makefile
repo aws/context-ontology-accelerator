@@ -1,4 +1,4 @@
-.PHONY: setup generate format lint test test-unit test-integ build load-test load-test-slow load-test-teardown deploy-dev deploy-serve deploy-example-connector deploy-databricks-connector destroy-dev gc-assets preflight docs web-dev vkg-dev version version-check
+.PHONY: setup generate format lint test test-unit test-integ build load-test load-test-slow load-test-teardown deploy-dev deploy-serve deploy-example-connector deploy-databricks-connector destroy-dev gc-assets preflight docs web-dev vkg-dev version version-check tf-sync-check tf-drift-check
 
 # smithy-generate.sh needs pnpm, and setup-dev.sh needs the members it generates,
 # so setup first installs the pnpm version .mise.toml pins when pnpm is missing.
@@ -26,6 +26,16 @@ version-check:
 
 lint: version-check
 	pnpm nx run-many -t lint
+
+## Name each CDK change on this branch (vs origin/main) whose terraform/ root did not change.
+tf-sync-check:
+	@python3 scripts/ci/tf-sync-check.py
+
+## Compare the Terraform cdk-tf derives from the CDK app with terraform/ (internal-docs/design/terraform-drift-check.md).
+## CASE=dev ROOTS=sources narrow the run; CDK_TF names the cdk-tf command.
+## Run `make generate` first, with terraform and cdk-tf on PATH (terraform/README.md, Running the drift check locally).
+tf-drift-check:
+	PYTHONPATH=scripts/terraform python3 -m drift $(foreach c,$(CASE),--case $(c)) $(foreach r,$(ROOTS),--root $(r))
 
 test: test-unit
 
@@ -134,8 +144,9 @@ deploy-databricks-connector:
 ## stack. AgentCore releases its ENIs up to 8 h after the Runtimes
 ## are deleted; until then the VPC, its subnets and two security groups stay,
 ## and scripts/destroy.sh exits 3 (make reports it as 2) — re-run it later.
-## Optional env vars: SCL_PREFIX (default: coa — matches the CDK app), SCL_DESTROY_YES=1 to
-## skip the confirmation prompt (e.g. in CI), SCL_DESTROY_CONCURRENCY (4), and the wait
+## Optional env vars: SCL_PREFIX (default: coa — matches the CDK app), SCL_DESTROY_YES=1 with
+## SCL_DESTROY_ACCOUNT=<account id> to skip the confirmation prompt (e.g. in CI; a run without a
+## terminal needs both), SCL_DESTROY_CONCURRENCY (4), and the wait
 ## budgets SCL_ENI_WAIT_MAX_SECONDS (0), SCL_ECS_WAIT_MAX_SECONDS (300),
 ## SCL_DOMAIN_WAIT_MAX_SECONDS (300), SCL_CLOUDMAP_WAIT_MAX_SECONDS (180),
 ## SCL_CONNECTOR_DELETE_WAIT_MAX_SECONDS (1800).

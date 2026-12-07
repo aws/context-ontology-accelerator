@@ -93,3 +93,53 @@ class TestClientErrorDetail:
             "error": "TimeoutError",
             "timeoutSeconds": 30,
         }
+
+
+class TestConformanceWarningIriScrub:
+    """``conformanceWarnings`` must not leak internal namespace IRIs.
+
+    The constrained-property IRI (``shape``) and the Tier-3 instance IRI
+    (``focusNode``) are reduced to local names on serialization, on EVERY path
+    (field serializer), while value-free fields pass through untouched.
+    """
+
+    def _step(self, warnings: list[dict]) -> TraceStep:
+        return TraceStep(step="shacl_validate", status="done", durationMs=12, conformanceWarnings=warnings)
+
+    def test_shape_iri_reduced_to_local_name(self):
+        step = self._step([{"row": 0, "shape": "https://example.org/ind#premium", "message": "premium: must be > 0"}])
+        out = step.model_dump(by_alias=True, exclude_none=True)
+        w = out["conformanceWarnings"][0]
+        assert w["shape"] == "premium"
+        assert "example.org" not in str(out)
+
+    def test_tier3_focus_node_iri_reduced(self):
+        step = self._step(
+            [{"row": 0, "shape": "p", "message": "m", "focusNode": "https://internal.ns/ind#req-TR-1002-bad"}]
+        )
+        w = step.model_dump(by_alias=True, exclude_none=True)["conformanceWarnings"][0]
+        assert w["focusNode"] == "req-TR-1002-bad"
+        assert "internal.ns" not in str(w)
+
+    def test_slash_delimited_iri_reduced(self):
+        step = self._step([{"row": 1, "shape": "http://ex/path/status", "message": "m"}])
+        w = step.model_dump(by_alias=True, exclude_none=True)["conformanceWarnings"][0]
+        assert w["shape"] == "status"
+
+    def test_already_local_identifier_unchanged(self):
+        # A warning already carrying a local name (row path) must pass through.
+        step = self._step([{"row": 2, "shape": "amount", "message": "amount: below minimum", "component": "MinCount"}])
+        w = step.model_dump(by_alias=True, exclude_none=True)["conformanceWarnings"][0]
+        assert w["shape"] == "amount"
+        assert w["message"] == "amount: below minimum"
+        assert w["component"] == "MinCount"
+
+    def test_non_iri_fields_preserved(self):
+        step = self._step([{"row": 3, "shape": "http://ex#s", "message": "m", "derived": True}])
+        w = step.model_dump(by_alias=True, exclude_none=True)["conformanceWarnings"][0]
+        assert w["row"] == 3
+        assert w["derived"] is True
+
+    def test_none_warnings_excluded(self):
+        step = TraceStep(step="t1.resolve", status="done", durationMs=5)
+        assert "conformanceWarnings" not in step.model_dump(by_alias=True, exclude_none=True)

@@ -1,0 +1,122 @@
+version: 0.2.0.dev0
+name: soccer_jazz_demonstration
+description: Synthetic female demographic with independent soccer and jazz affinities.
+datasets:
+- name: members
+  source: "SELECT DISTINCT ?member WHERE { GRAPH <https://example.test/graph/primary> { ?member ?predicate ?object . FILTER (?predicate IN (<https://example.test/schema/affinity>, <https://example.test/schema/gender>)) } }"
+custom_extensions:
+- vendor_name: COA
+  data: |-
+    {
+      "profile": "coa.parameterized-metrics",
+      "profileVersion": "0.1.0",
+      "source": {
+        "id": "local-demo",
+        "graph": "https://example.test/graph/primary",
+        "allowedPredicates": [
+          "https://example.test/schema/gender",
+          "https://example.test/schema/affinity",
+          "https://example.test/schema/target",
+          "https://example.test/schema/strength",
+          "https://example.test/schema/category"
+        ]
+      },
+      "metrics": [
+        {
+          "queryBackend": "SPARQL",
+          "dataSourceId": "local-demo",
+          "memberKey": "?member",
+          "name": "soccer_demographic",
+          "body": "?member <https://example.test/schema/gender> ?gender .\n?member <https://example.test/schema/affinity> ?helper .\n?helper <https://example.test/schema/target> ?target .\n?helper <https://example.test/schema/strength> ?value .\n?helper <https://example.test/schema/category> ?category .\nFILTER (?value >= ?minimum)",
+          "parameters": {
+            "gender": {
+              "type": "entity",
+              "binding": {
+                "kind": "iri"
+              },
+              "default": "https://example.test/entity/female"
+            },
+            "target": {
+              "type": "entity",
+              "binding": {
+                "kind": "iri"
+              },
+              "default": "https://example.test/entity/soccer"
+            },
+            "minimum": {
+              "type": "number",
+              "default": 6,
+              "minimum": 0,
+              "maximum": 10,
+              "binding": {
+                "kind": "literal",
+                "datatype": "http://www.w3.org/2001/XMLSchema#decimal"
+              }
+            },
+            "category": {
+              "type": "enum",
+              "allowedValues": [
+                "direct",
+                "inferred"
+              ],
+              "default": "direct",
+              "binding": {
+                "kind": "literal",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              }
+            }
+          },
+          "presets": {
+            "soccer_female": {
+              "target": "https://example.test/entity/soccer",
+              "gender": "https://example.test/entity/female"
+            }
+          }
+        },
+        {
+          "queryBackend": "SPARQL",
+          "dataSourceId": "local-demo",
+          "memberKey": "?member",
+          "name": "interest",
+          "body": "?member <https://example.test/schema/affinity> ?helper .\n?helper <https://example.test/schema/target> ?target .\n?helper <https://example.test/schema/strength> ?value .\n?helper <https://example.test/schema/category> ?category .\nFILTER (?value >= ?minimum)",
+          "parameters": {
+            "target": {
+              "type": "entity",
+              "binding": {
+                "kind": "iri"
+              }
+            },
+            "minimum": {
+              "type": "number",
+              "default": 6,
+              "minimum": 0,
+              "maximum": 10,
+              "binding": {
+                "kind": "literal",
+                "datatype": "http://www.w3.org/2001/XMLSchema#decimal"
+              }
+            },
+            "category": {
+              "type": "enum",
+              "allowedValues": [
+                "direct",
+                "inferred"
+              ],
+              "default": "direct",
+              "binding": {
+                "kind": "literal",
+                "datatype": "http://www.w3.org/2001/XMLSchema#string"
+              }
+            }
+          },
+          "presets": {
+            "jazz_direct": {
+              "target": "https://example.test/entity/jazz"
+            },
+            "soccer_direct": {
+              "target": "https://example.test/entity/soccer"
+            }
+          }
+        }
+      ]
+    }

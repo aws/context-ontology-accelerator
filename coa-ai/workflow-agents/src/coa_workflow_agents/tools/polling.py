@@ -149,6 +149,7 @@ def poll_to_terminal[T: dict[str, Any]](
     timeout_s: float,
     operation: str,
     interval_s: float = 5.0,
+    progress: Callable[[T], str] | None = None,
     _sleep: Callable[[float], None] | None = None,
 ) -> T:
     """Poll ``fetch`` until ``is_terminal`` or ``is_failure``; return the terminal state.
@@ -156,7 +157,8 @@ def poll_to_terminal[T: dict[str, Any]](
     ``description`` labels progress and errors and may carry ids, so it is never logged;
     ``operation`` is the literal logged instead. ``timeout_s`` is wall-clock, retries
     included, and is clamped to the run deadline. ``fetch`` must release anything it
-    opens. ``_sleep`` is a test hook. A raising predicate is a ``PollFailureError``; a
+    opens. ``progress`` gives the state a progress report shows, by default the
+    ``status``. ``_sleep`` is a test hook. A raising predicate is a ``PollFailureError``; a
     non-retryable ``fetch`` error is re-raised as-is.
     """
     if _sleep is None:
@@ -207,7 +209,7 @@ def poll_to_terminal[T: dict[str, Any]](
             raise PollFailureError(description, last)
         if terminal:
             return last
-        report_progress(f"{description}: {last.get('status', 'in progress')}")
+        report_progress(f"{description}: {progress(last) if progress else last.get('status', 'in progress')}")
         if time.monotonic() >= deadline:
             raise _poll_timeout(description, operation, timeout_s, last, run_deadline=run_bound)
         _sleep(interval_s)

@@ -15,10 +15,6 @@ import { SCLStack } from "../../constructs/scl-stack";
 import { resolveContext } from "../../context";
 import { fromRoot, Paths } from "../../paths";
 import { bundlePython } from "../../utils/python-bundling";
-import {
-  GRAPH_SOURCES_ENV,
-  graphSourcesEnabled,
-} from "../../utils/graph-sources";
 
 export interface DataLayerStackProps extends cdk.StackProps {
   /** VPC for Lambda placement (AgentCore Runtime requires VPC connectivity). */
@@ -79,8 +75,6 @@ export class DataLayerStack extends SCLStack {
         AGENTCORE_RUNTIME_ARN: runtimeArn,
         ONTOLOGY_PROXY_LAMBDA_ARN: ontologyProxyLambdaArn,
         ALLOWED_ORIGIN: props.allowedOrigin ?? "*",
-        // The REST contract accepts strategy=nl_to_sparql only with `-c graph_sources=on`.
-        ...(graphSourcesEnabled(this.node) && { [GRAPH_SOURCES_ENV]: "true" }),
       },
     });
 

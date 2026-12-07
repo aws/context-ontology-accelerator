@@ -1,0 +1,4 @@
+# Negating words, in addition to what the model marks (Polarity=Neg, a negation dependency).
+# Needed because models do not mark every negator: "never"-class adverbs carry no feature in
+# any probed model, and the Japanese copula ない ("ではない") has no Polarity. List base forms.
+# English: none needed — the parser labels "never" as neg and "not" carries Polarity=Neg.

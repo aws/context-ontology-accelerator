@@ -51,6 +51,11 @@ SOURCE_TABLE_MAX_LENGTH = 256
 JOB_ID_MIN_LENGTH = 1
 JOB_ID_MAX_LENGTH = 128
 
+# DeleteSegment.segmentId (GovernedObjectId): a ULID or an identifier
+GOVERNED_ID_MIN_LENGTH = 1
+GOVERNED_ID_MAX_LENGTH = 128
+GOVERNED_ID_PATTERN = re.compile(r"[A-Za-z0-9_]+")
+
 # GetOsiUploadUrl.filename
 FILENAME_MIN_LENGTH = 1
 FILENAME_MAX_LENGTH = 255
@@ -153,6 +158,14 @@ def check_string(value: Any, field: str, *, min_length: int = 0, max_length: int
             return f"{field} must be {min_length}-{max_length} characters"
         return f"{field} must be at most {max_length} characters"
     return None
+
+
+def check_governed_id(value: Any, field: str) -> str | None:
+    """A governed object's id (GovernedObjectId): 1-128 letters, digits or underscores; the value is not echoed."""
+    error = check_string(value, field, min_length=GOVERNED_ID_MIN_LENGTH, max_length=GOVERNED_ID_MAX_LENGTH)
+    if error is None and not GOVERNED_ID_PATTERN.fullmatch(value):
+        return f"{field} must contain only letters, digits and underscores"
+    return error
 
 
 def check_metric_name(value: Any, field: str = "name") -> str | None:

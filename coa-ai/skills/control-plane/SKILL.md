@@ -22,16 +22,16 @@ For query requests and the SSE protocol, read `external-docs/content/serve.md`.
 ## Core Concepts
 
 - **Docs first.** Read the page for the task in `external-docs/content/` before you act: `sources.md`, `ontologies.md`, `agent-access.md`, `role-permission-management.md`. API shapes are in `models/src/main/smithy/*.smithy`. Check the deployed version against `VERSION` and read the release notes for anything newer.
-- **Lifecycle.** Scan a source, review its column notes and keys, approve it, then induce. Induction makes a proposal: a draft ontology plus R2RML mappings. Validate and accept it to make it live.
+- **Lifecycle.** Scan a source, review its column notes and keys, approve it, then induce. Induction makes a proposal: a draft ontology plus R2RML mappings. Validate and accept it: the accept publishes the next ontology version and its deployment makes it live; poll `GET /proposals/{proposalId}` until `autoDeployStatus` is `DEPLOYED` (`autoDeployHeld` says why no deployment started).
 - **One open proposal per namespace.** A new induction returns 409 until the open one is accepted, rejected or cancelled.
-- **Accept only adds.** Accepting merges into the live ontology. To rename or remove a class, delete the ontology and induce again.
+- **A plain accept only adds.** It merges onto the newest version. To rename, merge or remove a class, edit a proposal that is in review in the Ontology designer and accept its draft. Deleting the induced ontology retires all its versions and discards the designer edits.
 - **Tables build the ontology.** "Table to Ontology" induction turns tables into classes. Documents build a separate document graph used for search answers.
 - **Document formats.** Document sources read PDF, TXT, DOCX, MD and HTML. Load spreadsheets as Glue tables instead (see below).
 - **Deleting files is not enough.** A re-scan of a document source never removes a file deleted from S3. Delete the source and create it again.
 - **Busy sources.** COA refuses to delete a source while it is scanning (409). Wait for the scan to end.
 - **Namespace tag.** Every Glue database, document bucket and JDBC secret needs the tag `<prefix>:namespace = <namespace ID>`. The prefix is the deployment's `resource_prefix`, `coa` by default.
 - **Models.** Model IDs live in the SSM deploy config `/{prefix}/config`, not in the repo.
-- **MCP is read-only.** The MCP server's 6 tools (`list_metrics`, `describe_schema`, `query`, `translate_sparql`, `rag_retrieval`, `graph_traversal`) cannot edit sources or ontologies. Edits go through this API.
+- **MCP edits metrics only.** The MCP server's tools read and query (`list_metrics`, `describe_schema`, `query`, `translate_sparql`, `rag_retrieval`, `graph_traversal`), and author metrics (`get_metric`, `validate_metric`, `create_metric`, `update_metric`, plus `compile_metrics` for the SQL or SPARQL a metric call runs). They cannot edit sources or ontologies. Those edits go through this API.
 - **Permissions.** `manageOntology` covers induce, edit, accept and delete. `data-steward` has it and `data-analyst` does not.
 
 ## Quick Start
@@ -78,7 +78,7 @@ Common calls (prefix each path with `$API/namespaces/$NS`):
 | List or read proposals | `GET /proposals`, `GET /proposals/{proposalId}` | `proposals`, paged with `nextToken` |
 | Accept or cancel | `POST /proposals/{proposalId}/accept`, `POST /proposals/{proposalId}/cancel` | |
 | List ontologies | `GET /ontologies` | `ontologies`, paged with `nextToken` |
-| Delete an ontology | `DELETE /ontologies?ontology_id=<URL-encoded IRI>` (202; poll `GET /ontologies` until it is gone) | |
+| Delete an ontology | `DELETE /ontologies?ontology_id=<URL-encoded IRI>` (202; poll `GET /ontologies` until it is gone; 409 while a deployment, another delete or a version publish runs) | |
 
 Response shapes are in `models/src/main/smithy/`. A page can be short or empty while `nextToken` is set, so keep paging until it is absent. The induction, proposal and ontology endpoints take snake_case request keys, as shown above.
 
@@ -101,7 +101,7 @@ Before deleting an ontology, save it with `GET /ontologies/{ontologyId}/download
 | Empty list from `GET /sources` | Reading `.sources` | The list is under `items` |
 | 409 on `POST /induce` | A proposal is still open | Accept, reject or cancel it |
 | 409 on source delete | Source is scanning | Wait for the scan to end |
-| A removed class still shows | Accept only adds | Delete the ontology and induce again |
+| A removed class still shows | A plain accept only adds | Delete it in the Ontology designer and accept the draft |
 | A deleted document still answers | Re-scans don't remove files | Delete and re-create the document source |
 | 400 on source create | Missing namespace tag | Tag the database, bucket or secret |
 | Answers cover the whole dataset | The question names no entity | Name a specific customer, product or order |

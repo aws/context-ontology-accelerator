@@ -11,12 +11,15 @@ per-text sanitisation, and the retry↔subdivide layering.
 
 from __future__ import annotations
 
+import inspect
 import json
 import multiprocessing
 import pickle
 import subprocess
 import sys
-from unittest.mock import MagicMock
+import threading
+import time
+from unittest.mock import MagicMock, patch
 
 import pytest
 from botocore.exceptions import ClientError, ConnectTimeoutError, ReadTimeoutError
@@ -397,6 +400,22 @@ class TestReadTimeoutConfig:
         assert BedrockEmbedder(model_id="us.cohere.embed-v4:0", read_timeout=30)._read_timeout == 30
 
 
+class TestRetries:
+    def test_retries_0_makes_one_call_per_batch_and_connects_within_the_read_timeout(self):
+        client = MagicMock()
+        client.invoke_model.side_effect = _client_error("ModelTimeoutException")
+        embedder = BedrockEmbedder(model_id="us.cohere.embed-v4:0", read_timeout=2.5, retries=0)
+        embedder._client = client
+        for texts in (["a", "b", "c"], ["only"]):  # neither halved nor retried
+            with pytest.raises(ClientError):
+                embedder.embed_documents(texts)
+        assert client.invoke_model.call_count == 2
+        with patch.object(embeddings.boto3, "client") as make:
+            BedrockEmbedder(model_id="us.cohere.embed-v4:0", read_timeout=2.5, retries=0).client  # noqa: B018
+        config = make.call_args.kwargs["config"]
+        assert config.retries == {"total_max_attempts": 1, "mode": "standard"} and config.connect_timeout == 2.5
+
+
 class TestLlamaIndexAdapter:
     """The graphrag adapter must route text→search_document, query→search_query
     and request the configured dimension (so Cohere v4 returns 1024, not 1536)."""
@@ -731,3 +750,92 @@ def test_prep_logs_when_input_exceeds_the_char_cap():
     cuts = [e for e in logs if e["event"] == "embedding_input_truncated"]
     assert len(cuts) == 1
     assert cuts[0]["chars"] == embeddings._MAX_INPUT_CHARS + 5
+
+
+class TestSessionFactory:
+    """An optional, lazy session factory for the client."""
+
+    def _config(self, client_call):
+        config = client_call.kwargs["config"]
+        return (config.max_pool_connections, config.read_timeout, config.retries)
+
+    def test_session_factory_keeps_its_position_and_defaults_to_none(self):
+        params = list(inspect.signature(BedrockEmbedder.__init__).parameters.values())
+        assert [p.name for p in params[-2:]] == ["session_factory", "retries"]
+        assert params[-2].default is None
+        assert params[-2].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+
+    def test_without_a_factory_boto3_client_gets_todays_exact_arguments(self, monkeypatch):
+        ambient = MagicMock()
+        monkeypatch.setattr(embeddings.boto3, "client", ambient)
+        e = BedrockEmbedder(
+            model_id="amazon.titan-embed-text-v2:0", region="us-west-2", max_workers=12, read_timeout=33
+        )
+        assert e.client is ambient.return_value
+        [call] = ambient.call_args_list
+        assert call.args == ("bedrock-runtime",)
+        assert set(call.kwargs) == {"region_name", "config"}
+        assert call.kwargs["region_name"] == "us-west-2"
+        assert self._config(call) == (12, 33, {"max_attempts": 5, "mode": "adaptive"})
+
+    def test_the_factory_is_not_called_in_init_and_builds_the_same_client_once(self, monkeypatch):
+        ambient = MagicMock()
+        monkeypatch.setattr(embeddings.boto3, "client", ambient)
+        session = MagicMock()
+        factory = MagicMock(return_value=session)
+        e = BedrockEmbedder(
+            model_id="amazon.titan-embed-text-v2:0",
+            region="us-west-2",
+            max_workers=12,
+            read_timeout=33,
+            session_factory=factory,
+        )
+        factory.assert_not_called()
+        assert e.client is session.client.return_value
+        assert e.client is session.client.return_value
+        factory.assert_called_once_with()
+        [call] = session.client.call_args_list
+        assert call.args == ("bedrock-runtime",)
+        assert call.kwargs["region_name"] == "us-west-2"
+        assert self._config(call) == (12, 33, {"max_attempts": 5, "mode": "adaptive"})
+        ambient.assert_not_called()
+
+    def test_racing_threads_make_one_factory_call_and_one_client(self, monkeypatch):
+        monkeypatch.setattr(embeddings.boto3, "client", MagicMock())
+        calls = []
+        barrier = threading.Barrier(8)
+
+        def factory():
+            calls.append(threading.get_ident())
+            time.sleep(0.05)
+            return MagicMock()
+
+        e = BedrockEmbedder(model_id="amazon.titan-embed-text-v2:0", region="us-west-2", session_factory=factory)
+        seen = []
+
+        def access():
+            barrier.wait()
+            seen.append(e.client)
+
+        threads = [threading.Thread(target=access) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert len(calls) == 1
+        assert len({id(c) for c in seen}) == 1
+
+    def test_a_failing_factory_propagates_never_falls_back_and_is_not_cached(self, monkeypatch):
+        ambient = MagicMock()
+        monkeypatch.setattr(embeddings.boto3, "client", ambient)
+        session = MagicMock()
+        factory = MagicMock(side_effect=[RuntimeError("no dedicated role"), session])
+        e = BedrockEmbedder(model_id="amazon.titan-embed-text-v2:0", region="us-west-2", session_factory=factory)
+        with pytest.raises(RuntimeError, match="no dedicated role"):
+            e.embed_query("how many households")
+        ambient.assert_not_called()
+        assert e.client is session.client.return_value
+        assert factory.call_count == 2
+
+    def test_the_llama_index_adapter_stays_factory_free(self):
+        assert "session_factory" not in inspect.signature(make_llama_index_embedding).parameters

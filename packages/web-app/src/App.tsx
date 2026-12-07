@@ -1,8 +1,15 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import React, { useEffect, useMemo, useState } from "react";
-import { Routes, Route, useNavigate, useLocation } from "react-router-dom";
+import React, { useContext, useEffect, useMemo, useState } from "react";
+import {
+  Navigate,
+  Routes,
+  Route,
+  useNavigate,
+  useLocation,
+  useParams,
+} from "react-router-dom";
 import AppLayout from "@cloudscape-design/components/app-layout-toolbar";
 import Flashbar from "@cloudscape-design/components/flashbar";
 import SideNavigation from "@cloudscape-design/components/side-navigation";
@@ -30,14 +37,25 @@ import { SourceList } from "./pages/SourceList";
 import { ConnectSource } from "./pages/ConnectSource";
 import { SourceDetail } from "./pages/SourceDetail";
 import { OntologyPage } from "./pages/OntologyPage";
-import { ProposalDetailPage } from "./pages/ontology/induce/ProposalDetail";
+import { ProposalDetailRoute } from "./pages/ontology/induce/ProposalDetail";
+import { StudioRoute } from "./pages/ontology/studio/StudioPage";
+import { designerHref } from "./pages/ontology/ontology-links";
+import { VersionDetailRoute } from "./pages/ontology/versions/VersionDetailPage";
 import { GraphSearchPage } from "./pages/ontology/GraphSearch";
 import { InducedOntologyDetailPage } from "./pages/ontology/InducedOntologyDetail";
 import { OntologyClassDetailPage } from "./pages/ontology/OntologyClassDetail";
 import { MetricList } from "./pages/MetricList";
+import { RulesPage } from "./pages/governance/RulesPage";
+import { RulesForm } from "./pages/governance/RulesForm";
 import { IdentityPage } from "./pages/IdentityPage";
 import { SystemHealthPage } from "./pages/SystemHealthPage";
 import { MetricDetail } from "./pages/MetricDetail";
+import { GraphMetricDetail } from "./pages/GraphMetricDetail";
+import { EvaluateMetrics } from "./pages/EvaluateMetrics";
+import {
+  RuntimeConfigContext,
+  evaluatePanelEnabled,
+} from "@components/RuntimeContext";
 import { MetricForm } from "./pages/MetricForm";
 import { useUser } from "./auth";
 import {
@@ -49,6 +67,9 @@ import {
   useSplitPanel,
 } from "@components/SplitPanelProvider";
 import {
+  APP_HELP_DRAWER_ID,
+  INFO_ICON,
+  shownDrawers,
   ToolsPanelProvider,
   useToolsPanel,
 } from "@components/ToolsPanelProvider";
@@ -59,6 +80,7 @@ import {
   useBreadcrumbs,
   type BreadcrumbItem,
 } from "@components/BreadcrumbProvider";
+import { FullScreenProvider } from "@components/FullScreenProvider";
 import BreadcrumbGroup from "@cloudscape-design/components/breadcrumb-group";
 import type { ButtonDropdownProps } from "@cloudscape-design/components/button-dropdown";
 import { PlaygroundHelpPanel } from "./pages/PlaygroundHelpPanel";
@@ -71,6 +93,7 @@ import {
   SUPPORTED_LOCALES,
 } from "./i18n/LocaleProvider";
 import { VersionBadge } from "@components/VersionBadge";
+import { useShellLayout, useSplitPanelSize } from "./shell-layout";
 import { namespaceSwitcherName } from "@utils/namespace-status";
 
 const DARK_MODE_KEY = "scl.darkMode";
@@ -102,13 +125,30 @@ if (typeof document !== "undefined") {
   applyDensity(initialCompact ? Density.Compact : Density.Comfortable);
 }
 
+/**
+ * The Ontology designer's earlier address, …/studio: a link shared before
+ * the rename opens the designer, with its query string and hash.
+ */
+function DesignerRedirect() {
+  const { namespaceId = "", proposalId = "" } = useParams();
+  const { search, hash } = useLocation();
+  return (
+    <Navigate
+      replace
+      to={`${designerHref(namespaceId, proposalId)}${search}${hash}`}
+    />
+  );
+}
+
 export default function App() {
   return (
     <NamespaceProvider>
       <SplitPanelProvider>
         <ToolsPanelProvider>
           <BreadcrumbProvider>
-            <AppShell />
+            <FullScreenProvider>
+              <AppShell />
+            </FullScreenProvider>
           </BreadcrumbProvider>
         </ToolsPanelProvider>
       </SplitPanelProvider>
@@ -120,7 +160,8 @@ function AppShell() {
   const navigate = useNavigate();
   const location = useLocation();
   const { user, logout } = useUser();
-  const [navOpen, setNavOpen] = useState(true);
+  const { navigationOpen, setNavigationOpen, maxContentWidth, chromeHidden } =
+    useShellLayout();
   const [darkMode, setDarkMode] = useState(initialDark);
   const [densityCompact, setDensityCompact] = useState(initialCompact);
   const { locale, setLocale } = useLocale();
@@ -143,33 +184,36 @@ function AppShell() {
     unregisterDrawer,
   } = useToolsPanel();
 
+  // The app-wide help. A page with help of its own offers that one instead
+  // (see shownDrawers).
   useEffect(() => {
     registerDrawer({
-      id: "help",
+      id: APP_HELP_DRAWER_ID,
       content: <PlaygroundHelpPanel />,
-      trigger: {
-        iconSvg: (
-          <svg
-            viewBox="0 0 16 16"
-            xmlns="http://www.w3.org/2000/svg"
-            focusable="false"
-            aria-hidden="true"
-          >
-            <circle cx="8" cy="8" r="7" fill="none" stroke="currentColor" />
-            <path d="M8 12V7M8 6V4" stroke="currentColor" />
-          </svg>
-        ),
-      },
+      trigger: { iconSvg: INFO_ICON },
       ariaLabels: {
         drawerName: t("Info"),
+        // The toolbar shows its button as an icon alone: this is its only name.
+        triggerButton: t("Info"),
         closeButton: t("Close info"),
       },
     });
-    return () => unregisterDrawer("help");
+    return () => unregisterDrawer(APP_HELP_DRAWER_ID);
   }, [registerDrawer, unregisterDrawer, t]);
-  const [splitPanelPreferences, setSplitPanelPreferences] = useState<{
-    position: "side" | "bottom";
-  }>({ position: "side" });
+  const offered = shownDrawers(toolsPanelState);
+  // The position the user picked in the panel's preferences wins over the
+  // one the page opened it with.
+  const [chosenSplitPanelPosition, setChosenSplitPanelPosition] = useState<
+    "side" | "bottom" | null
+  >(null);
+  const splitPanelPosition =
+    chosenSplitPanelPosition ?? splitPanelState.defaultPosition ?? "side";
+  const splitPanelPreferences = useMemo(
+    () => ({ position: splitPanelPosition }),
+    [splitPanelPosition],
+  );
+  const [splitPanelSize, setSplitPanelSize] =
+    useSplitPanelSize(splitPanelPosition);
   const [namespaceWarning, setNamespaceWarning] = useState(false);
 
   // The namespace list and create routes have no "current namespace" and
@@ -188,6 +232,8 @@ function AppShell() {
   }, [densityCompact]);
 
   const nsPath = namespaceId ? `/namespaces/${namespaceId}` : "#";
+  // Off unless runtime-config.json turns on the Evaluate page.
+  const showEvaluate = evaluatePanelEnabled(useContext(RuntimeConfigContext));
   const namespaceScopedNavItems = [
     {
       type: "section" as const,
@@ -214,10 +260,30 @@ function AppShell() {
           text: t("Explorer"),
           href: `${nsPath}/ontology/graph`,
         },
+      ],
+    },
+    {
+      type: "section" as const,
+      text: t("Governance"),
+      items: [
         {
           type: "link" as const,
           text: t("Metrics"),
           href: `${nsPath}/metrics`,
+        },
+        ...(showEvaluate
+          ? [
+              {
+                type: "link" as const,
+                text: t("Evaluate metrics"),
+                href: `${nsPath}/evaluate`,
+              },
+            ]
+          : []),
+        {
+          type: "link" as const,
+          text: t("Rules"),
+          href: `${nsPath}/governance/rules`,
         },
       ],
     },
@@ -437,9 +503,20 @@ function AppShell() {
     ],
   );
 
+  // A full-screen page keeps its place in the layout (so nothing remounts),
+  // while the chrome around it is hidden, also from the tab order and the
+  // accessibility tree.
   return (
     <>
-      <div id="top-nav" style={{ position: "sticky", top: 0, zIndex: 1001 }}>
+      <div
+        id="top-nav"
+        style={{
+          position: "sticky",
+          top: 0,
+          zIndex: 1001,
+          display: chromeHidden ? "none" : undefined,
+        }}
+      >
         <TopNavigation
           identity={{
             href: "/",
@@ -455,24 +532,28 @@ function AppShell() {
       </div>
       <AppLayout
         headerSelector="#top-nav"
+        maxContentWidth={maxContentWidth}
+        disableContentPaddings={chromeHidden}
         breadcrumbs={
-          <BreadcrumbGroup
-            ariaLabel={t("Breadcrumbs")}
-            // Encode each crumb's index in its href so the click handler can
-            // resolve back to the source item and run its onClick action.
-            items={effectiveCrumbs.map((b, i) => ({
-              text: b.text,
-              href: `#${i}`,
-            }))}
-            onClick={(e) => {
-              e.preventDefault();
-              const idx = Number(e.detail.href.replace("#", ""));
-              effectiveCrumbs[idx]?.onClick?.();
-            }}
-          />
+          chromeHidden ? undefined : (
+            <BreadcrumbGroup
+              ariaLabel={t("Breadcrumbs")}
+              // Encode each crumb's index in its href so the click handler can
+              // resolve back to the source item and run its onClick action.
+              items={effectiveCrumbs.map((b, i) => ({
+                text: b.text,
+                href: `#${i}`,
+              }))}
+              onClick={(e) => {
+                e.preventDefault();
+                const idx = Number(e.detail.href.replace("#", ""));
+                effectiveCrumbs[idx]?.onClick?.();
+              }}
+            />
+          )
         }
         notifications={
-          namespaceWarning ? (
+          namespaceWarning && !chromeHidden ? (
             <Flashbar
               items={[
                 {
@@ -487,17 +568,22 @@ function AppShell() {
           ) : undefined
         }
         splitPanel={
-          splitPanelState.isOpen && splitPanelState.content ? (
-            <SplitPanel header={splitPanelState.header}>
+          splitPanelState.isOpen && splitPanelState.content && !chromeHidden ? (
+            <SplitPanel
+              header={splitPanelState.header}
+              headerActions={splitPanelState.headerActions}
+            >
               {splitPanelState.content}
             </SplitPanel>
           ) : undefined
         }
         splitPanelOpen={splitPanelState.isOpen}
         onSplitPanelToggle={() => closePanel()}
+        splitPanelSize={splitPanelSize}
+        onSplitPanelResize={({ detail }) => setSplitPanelSize(detail.size)}
         splitPanelPreferences={splitPanelPreferences}
         onSplitPanelPreferencesChange={({ detail }) =>
-          setSplitPanelPreferences(detail)
+          setChosenSplitPanelPosition(detail.position)
         }
         navigation={
           <SideNavigation
@@ -553,16 +639,20 @@ function AppShell() {
             }}
           />
         }
-        navigationOpen={navOpen}
-        onNavigationChange={({ detail }) => setNavOpen(detail.open)}
+        navigationHide={chromeHidden}
+        navigationOpen={navigationOpen}
+        onNavigationChange={({ detail }) => setNavigationOpen(detail.open)}
         toolsHide
-        drawers={toolsPanelState.drawers.map((d: DrawerDefinition) => ({
+        // The drawers stay in full screen, so a page's Info link still opens
+        // its help there. Their buttons are then all the layout's toolbar
+        // holds: it has no menu button or breadcrumbs to show.
+        drawers={offered.drawers.map((d: DrawerDefinition) => ({
           id: d.id,
           content: d.content,
           trigger: d.trigger,
           ariaLabels: d.ariaLabels,
         }))}
-        activeDrawerId={toolsPanelState.activeDrawerId}
+        activeDrawerId={offered.activeDrawerId}
         onDrawerChange={({ detail }) => {
           if (detail.activeDrawerId) openDrawer(detail.activeDrawerId);
           else closeDrawer();
@@ -621,7 +711,27 @@ function AppShell() {
                 path="/namespaces/:namespaceId/ontology/proposals/:proposalId"
                 element={
                   <SchemaAccessGate kind="ontology">
-                    <ProposalDetailPage />
+                    <ProposalDetailRoute />
+                  </SchemaAccessGate>
+                }
+              />
+              <Route
+                path="/namespaces/:namespaceId/ontology/proposals/:proposalId/designer"
+                element={
+                  <SchemaAccessGate kind="ontology">
+                    <StudioRoute />
+                  </SchemaAccessGate>
+                }
+              />
+              <Route
+                path="/namespaces/:namespaceId/ontology/proposals/:proposalId/studio"
+                element={<DesignerRedirect />}
+              />
+              <Route
+                path="/namespaces/:namespaceId/ontology/versions/:version"
+                element={
+                  <SchemaAccessGate kind="ontology">
+                    <VersionDetailRoute />
                   </SchemaAccessGate>
                 }
               />
@@ -654,6 +764,18 @@ function AppShell() {
                 element={<MetricList />}
               />
               <Route
+                path="/namespaces/:namespaceId/governance/rules"
+                element={<RulesPage />}
+              />
+              <Route
+                path="/namespaces/:namespaceId/governance/rules/new"
+                element={<RulesForm />}
+              />
+              <Route
+                path="/namespaces/:namespaceId/governance/rules/:ruleId/edit"
+                element={<RulesForm />}
+              />
+              <Route
                 path="/namespaces/:namespaceId/metrics/create"
                 element={<MetricForm />}
               />
@@ -665,6 +787,20 @@ function AppShell() {
                 path="/namespaces/:namespaceId/metrics/:metricName/edit"
                 element={<MetricForm />}
               />
+              <Route
+                path="/namespaces/:namespaceId/graph-metrics/:segmentId"
+                element={<GraphMetricDetail />}
+              />
+              <Route
+                path="/namespaces/:namespaceId/graph-metrics/:segmentId/edit"
+                element={<MetricForm />}
+              />
+              {showEvaluate && (
+                <Route
+                  path="/namespaces/:namespaceId/evaluate"
+                  element={<EvaluateMetrics />}
+                />
+              )}
               <Route path="/identity" element={<IdentityPage />} />
               <Route path="/system-health" element={<SystemHealthPage />} />
               <Route path="/profile" element={<ProfilePage />} />
@@ -678,7 +814,7 @@ function AppShell() {
           </PageErrorBoundary>
         }
       />
-      <VersionBadge />
+      {!chromeHidden && <VersionBadge />}
     </>
   );
 }

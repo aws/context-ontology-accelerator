@@ -4,6 +4,13 @@ target-version = "py312"
 extend-exclude = ["workshop"]
 [lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "D"]
+# Zero violations when switched on: constant comparisons and asserts (PLR0133, PLW0129, PT015), an assignment inside
+# an assert (RUF018), dead or redundant statements (PIE790, PIE794, PIE796, PIE804, PLW0120, PLW0127, PLW0128), pytest
+# misuse (PT010, PT014, PT024-7) and a blanket `# noqa` without a rule code (PGH004).
+extend-select = [
+  "PGH004", "PIE790", "PIE794", "PIE796", "PIE804", "PLR0133", "PLW0120", "PLW0127", "PLW0128", "PLW0129",
+  "PT010", "PT014", "PT015", "PT024", "PT025", "PT026", "PT027", "RUF018",
+]
 
 [lint.pydocstyle]
 convention = "google"

@@ -43,9 +43,11 @@ def _make_update_event(body: dict | None = None, namespace: str = "test-ns", nam
 
 
 def _make_delete_event(namespace: str = "test-ns", name: str = "revenue") -> dict:
+    """A delete through ``view=metrics`` (v0.3.11), which reaches only main's store, the one mocked here."""
     return {
         "httpMethod": "DELETE",
         "pathParameters": {"namespaceId": namespace, "name": name},
+        "queryStringParameters": {"view": "metrics"},
         "requestContext": {"authorizer": {"claims": {"email": "deleter@example.com"}}},
     }
 
@@ -359,6 +361,24 @@ class TestUpdateOntologyConceptsAndBlankFields:
     @patch("coa_metrics.api.update_metric._get_eventbridge")
     @patch("coa_metrics.api.update_metric._get_opensearch")
     @patch("coa_metrics.api.update_metric._get_neptune")
+    def test_a_schema_blind_save_keeps_concepts_without_echoing_them(
+        self, mock_neptune: MagicMock, _os: MagicMock, _eb: MagicMock
+    ) -> None:
+        """The response withholds what the caller may not read: the kept concepts, and the source schema."""
+        mock_neptune.return_value.get_metric.return_value = self._existing_with_concepts()
+        event = _make_update_event(body=_valid_update_body())
+        event["requestContext"]["authorizer"].update({"canViewSource": "false", "canViewOntology": "false"})
+        resp = update_handler(event, None)
+        assert resp["statusCode"] == 200
+        assert mock_neptune.return_value.update_metric.call_args.args[2].ontology_concepts == self._STORED
+        metric = json.loads(resp["body"])["metric"]
+        assert "ontologyConcepts" not in metric and "StoredConcept" not in resp["body"]
+        assert metric["expression"] == {"dialects": []} and metric["sourceTable"] == ""
+        assert "fragment" not in metric
+
+    @patch("coa_metrics.api.update_metric._get_eventbridge")
+    @patch("coa_metrics.api.update_metric._get_opensearch")
+    @patch("coa_metrics.api.update_metric._get_neptune")
     def test_explicit_empty_clears(self, mock_neptune: MagicMock, _os: MagicMock, _eb: MagicMock) -> None:
         resp, written = self._run(mock_neptune, {**_valid_update_body(), "ontologyConcepts": []})
         assert resp["statusCode"] == 200
@@ -507,7 +527,8 @@ class TestDeleteMetric:
 
         delete_handler(_make_delete_event(), None)
 
-        mock_opensearch.return_value.delete_metric_embedding.assert_called_once_with("test-ns", "revenue")
+        (call,) = mock_opensearch.return_value.delete_metric_embeddings.call_args_list
+        assert call.args[:2] == ("test-ns", ["revenue"])
 
     @patch("coa_metrics.api.delete_metric._get_eventbridge")
     @patch("coa_metrics.api.delete_metric._get_opensearch")
@@ -532,7 +553,7 @@ class TestDeleteMetric:
         self, mock_neptune: MagicMock, mock_opensearch: MagicMock, mock_eventbridge: MagicMock
     ) -> None:
         mock_neptune.return_value.delete_metric.return_value = True
-        mock_opensearch.return_value.delete_metric_embedding.side_effect = RuntimeError("OSS down")
+        mock_opensearch.return_value.delete_metric_embeddings.return_value = None
         mock_eventbridge.return_value.put_events.return_value = {}
 
         resp = delete_handler(_make_delete_event(), None)

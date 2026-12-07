@@ -1,0 +1,25 @@
+1. how many German members signed up before 2022?
+2. members who do any boxing at all, how many?
+3. Australian members on elite, count them
+4. signups per plan since 2021
+5. show me members aged 30 exactly who follow jordan
+6. uk vs germany, which has more plus subscribers?
+7. how many members have never logged a single workout at all?
+8. breakdown of members by country for anyone who signed up after 2023
+9. french members doing yoga in paris, how many of them
+10. average age per plan, split by gender
+11. members who do running or cycling (either one) and are coached by sam
+12. count of elite members in india aged over 40
+13. how many workouts happen in berlin vs london?
+14. canadian signups 2020 through 2022, how many
+15. members following alex or morgan — give me the total
+16. per studio_city, how many members train there?
+17. anyone aged 25 exactly on basic plan? count em
+18. german members who do strength training at all, before 2023 signup
+19. hiit vs pilates — which activity has more members doing it?
+20. female elite members by country, how many each
+21. members who signed up since 2024 and haven't done any swimming
+22. show male members aged 35 in australia on the plus plan
+23. coaches ranked by how many members follow them
+24. how many us members do boxing in nyc vs la?
+25. per signup_year, count of members who do any workout in mumbai

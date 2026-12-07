@@ -11,7 +11,36 @@ parameters (``guardrail-id``, ``retrieval-guardrail-id``,
 ``retrieval-guardrail-version``) on a short TTL so an operator change reaches
 every instance within the TTL. It fronts nothing else.
 
-* **TTL.** Reads are served from cache; the first caller past expiry refreshes.
+It is NOT correct for the guardrail, which is the one piece of serve config that
+can change *underneath a running container*: an operator edits the SSM parameter
+``<prefix>/bedrock/guardrail-id`` (no redeploy). After such an edit a
+warm, session-pinned playground instance kept applying the pre-edit guardrail
+(PII masking rewrote query literals to ``{NAME}``, breaking text-to-SQL) until
+the instance eventually cycled — up to the AgentCore microVM lifetime (idle 15m
+/ max 8h) later — while freshly-started API/MCP instances already had the new
+value. The four SSM guardrail parameters are the *only* serve config that can
+drift this way; every other field is environment-backed and cannot.
+
+This provider makes those four parameters live: it re-reads them from SSM on a
+short TTL instead of baking them in at startup, so an operator change converges
+on every instance within the TTL regardless of how long the instance has been
+warm or which microVM a session is pinned to.
+
+Design
+------
+* **Scope — guardrail only.** ``_get_ssm_parameter`` is the sole SSM read in
+  serve and is called for exactly four parameters (``guardrail-id``,
+  ``retrieval-guardrail-id``, ``retrieval-guardrail-version``,
+  ``explain-guardrail-id``). This provider owns those four and nothing else. It
+  is deliberately NOT named
+  ``ConfigProvider``: it does not (and must not) front the environment-backed
+  fields, for which a TTL re-read would only ever return the same value.
+* **TTL + stale-while-revalidate.** A single ``ttl_s`` (default 60s) bounds
+  worst-case staleness. Reads are served from cache; when the cache is older
+  than the TTL the *first* caller past expiry triggers a refresh and, on
+  success, adopts the new value. Guardrail changes are rare, operator-initiated
+  events, so 60s is comfortably fresh while collapsing SSM traffic to ~1
+  ``GetParameter``/parameter/minute/instance regardless of request volume.
 * **Last-known-good on error.** A failing SSM read never fails an invoke and
   never flips the guardrail off: the previously cached value is retained without
   advancing the TTL, so the next call retries. ``ParameterNotFound`` maps to
@@ -48,11 +77,12 @@ DEFAULT_GUARDRAIL_TTL_S = 60.0
 
 @dataclass(frozen=True)
 class _GuardrailSnapshot:
-    """Immutable snapshot of the three guardrail parameters at one point in time."""
+    """Immutable snapshot of the four guardrail parameters at one point in time."""
 
     guardrail_id: str
     retrieval_guardrail_id: str
     retrieval_guardrail_version: str
+    explain_guardrail_id: str
 
 
 class GuardrailConfigProvider:
@@ -101,6 +131,12 @@ class GuardrailConfigProvider:
     def _retrieval_guardrail_version_param(self) -> str:
         return f"{self._ssm_prefix}/bedrock/retrieval-guardrail-version"
 
+    @property
+    def _explain_guardrail_id_param(self) -> str:
+        return f"{self._ssm_prefix}/bedrock/explain-guardrail-id"
+
+    # -- refresh ------------------------------------------------------------
+
     def _read_from_ssm(self) -> _GuardrailSnapshot:
         """Read the three parameters and apply the ``none`` + env-disable rules.
 
@@ -118,6 +154,7 @@ class GuardrailConfigProvider:
                 guardrail_id="",
                 retrieval_guardrail_id="",
                 retrieval_guardrail_version="DRAFT",
+                explain_guardrail_id="",
             )
 
         guardrail_id = self._ssm_getter(self._guardrail_id_param, required=False)
@@ -127,11 +164,17 @@ class GuardrailConfigProvider:
         retrieval_guardrail_version = (
             self._ssm_getter(self._retrieval_guardrail_version_param, required=False) or "DRAFT"
         )
+        # Dedicated denial-explanation guardrail. Same ``none`` -> "" normalization
+        # as ``load_config`` (config.py) so the live path and startup path agree.
+        explain_guardrail_id = self._ssm_getter(self._explain_guardrail_id_param, required=False)
+        if explain_guardrail_id == "none":
+            explain_guardrail_id = ""
 
         return _GuardrailSnapshot(
             guardrail_id=guardrail_id,
             retrieval_guardrail_id=retrieval_guardrail_id,
             retrieval_guardrail_version=retrieval_guardrail_version,
+            explain_guardrail_id=explain_guardrail_id,
         )
 
     def _current(self) -> _GuardrailSnapshot:
@@ -191,12 +234,14 @@ class GuardrailConfigProvider:
                 guardrail_id=fresh.guardrail_id or None,
                 retrieval_guardrail_id=fresh.retrieval_guardrail_id or None,
                 retrieval_guardrail_version=fresh.retrieval_guardrail_version,
+                explain_guardrail_id=fresh.explain_guardrail_id or None,
             )
             return
         if (
             prev.guardrail_id != fresh.guardrail_id
             or prev.retrieval_guardrail_id != fresh.retrieval_guardrail_id
             or prev.retrieval_guardrail_version != fresh.retrieval_guardrail_version
+            or prev.explain_guardrail_id != fresh.explain_guardrail_id
         ):
             logger.info(
                 "guardrail_config_changed",
@@ -206,6 +251,8 @@ class GuardrailConfigProvider:
                 new_retrieval_guardrail_id=fresh.retrieval_guardrail_id or None,
                 old_retrieval_guardrail_version=prev.retrieval_guardrail_version,
                 new_retrieval_guardrail_version=fresh.retrieval_guardrail_version,
+                old_explain_guardrail_id=prev.explain_guardrail_id or None,
+                new_explain_guardrail_id=fresh.explain_guardrail_id or None,
                 ttl_s=self._ttl_s,
             )
 
@@ -220,6 +267,10 @@ class GuardrailConfigProvider:
     def retrieval_guardrail_version(self) -> str:
         """Current retrieval guardrail version (defaults to "DRAFT")."""
         return self._current().retrieval_guardrail_version
+
+    def explain_guardrail_id(self) -> str:
+        """Current denial-explanation guardrail id ("" when unset/none/disabled)."""
+        return self._current().explain_guardrail_id
 
     def prime(self) -> None:
         """Eagerly perform the first SSM read (optional; accessors do it lazily)."""

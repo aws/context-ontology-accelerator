@@ -24,6 +24,12 @@ export interface OidcSettings {
   readonly jwksUri?: string;
   /** JWT claim name that carries group membership (e.g. "groups"). */
   readonly groupClaim?: string;
+  /**
+   * Extra OAuth scopes to request on top of the standard `openid email profile`.
+   * Some IdPs only emit a claim (e.g. a group claim) when its scope is requested;
+   * list those scopes here. Requested by both the web app and the MCP proxy.
+   */
+  readonly extraScopes?: readonly string[];
 }
 
 /** Maps an IdP group claim value to one or more application roles. */
@@ -125,6 +131,28 @@ export interface SsmConfig {
    *  Defaults to DEFAULT_BEDROCK_LLM_MODEL_ID when omitted. */
   readonly bedrockLlmModelId?: string;
 
+  /** Bedrock model ID for the serve query router (intent
+   *  classification), a fast Haiku-class model run on every query. Defaults to
+   *  DEFAULT_BEDROCK_ROUTER_MODEL_ID (Claude Haiku 5.5) when omitted. */
+  readonly bedrockRouterModelId?: string;
+
+  /** Document-search score (0 to 1) at or above which a document counts as
+   *  relevant to a question, so a figure question is answered by deep reasoning
+   *  with the document's caveat. One value for the whole deployment, and
+   *  specific to the embedding model: the default (0.41) was calibrated for
+   *  Cohere Embed v4, so recalibrate it after changing bedrockEmbedModelId.
+   *  Feeds serve's DOC_SIGNAL_MIN_SCORE. Defaults to DEFAULT_DOC_SIGNAL_MIN_SCORE. */
+  readonly docSignalMinScore?: number;
+
+  /** Document standout margin (0 to 1): how far the top relevant document must
+   *  lead the next relevant one before a figure question is answered by deep
+   *  reasoning rather than on its own tier. Guards against a cluster of near-equal
+   *  topical matches escalating every figure question. One value for the whole
+   *  deployment and specific to the embedding model, like docSignalMinScore, so
+   *  recalibrate it after changing bedrockEmbedModelId. Feeds serve's
+   *  DOC_SIGNAL_STANDOUT_MARGIN. Defaults to DEFAULT_DOC_SIGNAL_STANDOUT_MARGIN. */
+  readonly docSignalStandoutMargin?: number;
+
   /** Bedrock embedding model ID used by every embedding producer and consumer
    *  (induction, doc-kg-build, metric matching, serve retrieval). All must use
    *  the SAME model — vectors from different models are not comparable — so
@@ -132,6 +160,10 @@ export interface SsmConfig {
    *  migration; set it at initial deploy. Accepts geo inference profiles
    *  (us./eu.) and bare in-region IDs. Defaults to us.cohere.embed-v4:0. */
   readonly bedrockEmbedModelId?: string;
+
+  /** How metric reads apply the caller's `allowedMetrics` grant: "strict" (default) hides a denied metric as a
+   *  missing one; "report" serves it and logs what strict would hide, for a short window before strict. */
+  readonly metricGrantMode?: "strict" | "report";
 
   /** Embedding vector dimension for the model above. Baked into the OpenSearch
    *  index at creation (not changeable afterwards), so it must be settable at
@@ -159,7 +191,20 @@ export interface SsmConfig {
    *  in-region IDs. */
   readonly bedrockGroundingLlmModelId?: string;
 
+  /** Vision-capable Bedrock model ID used to read rendered PDF pages.
+   *  Defaults to DEFAULT_VISION_MODEL_ID, independent of bedrockLlmModelId. */
+  readonly bedrockVisionModelId?: string;
+
+  /** Bedrock model ID used by the ontology-engine NL -> rule drafting path
+   *  (BEDROCK_RULE_MODEL_ID: the Checks "Generate" affordance and
+   *  document-import body generation). Defaults to Opus 5.5
+   *  (DEFAULT_BEDROCK_RULE_MODEL_ID) — comprehension-sensitive, so it uses the
+   *  strongest model rather than the cheaper chat default. Set a region-valid
+   *  profile here to override it on a non-US deploy (the default `us.` profile
+   *  is US-only). Accepts geo inference profiles and bare in-region IDs. */
+  readonly bedrockRuleModelId?: string;
+
   /** Model IDs allowed for per-request override via options.modelId.
-   *  When omitted or empty, any valid model ID is accepted. */
+   *  Omitted or empty allows any well-formed model in dev and only the query model elsewhere. */
   readonly allowedOverrideModels?: string[];
 }

@@ -21,7 +21,6 @@ from botocore.exceptions import ClientError, EndpointConnectionError
 from coa_common.constants import SOURCE_ACTIVE_STATUSES
 from coa_common.dao import DynamoDBDAO
 from coa_common.dao.base import PaginatedResult
-from coa_common.sparql_config import GRAPH_SOURCES_ENV
 from moto import mock_aws
 
 _SH = "coa_sources.api.sources_handler"
@@ -177,6 +176,69 @@ class TestFinishDatabaseSourceDeletionOrdering:
             assert sh.finish_database_source_deletion(_NAMESPACE_ID, _SOURCE_ID, "GLUE_DATABASE", "cat") is True
 
         assert order == ["assets", "jobs", "row"]
+
+    def test_triggers_are_torn_down_first(self):
+        """A PUT that read the source live before DELETING may have re-armed a trigger after the first teardown."""
+        import coa_sources.api.sources_handler as sh
+
+        order: list[str] = []
+        mock_dao = MagicMock()
+        mock_dao.delete.side_effect = lambda *a, **k: order.append("row")
+
+        with (
+            patch(f"{_SH}._get_dao", return_value=mock_dao),
+            patch(f"{_SH}._delete_source_datazone_assets", side_effect=lambda *a: order.append("assets") or (0, True)),
+            patch(f"{_SH}._delete_source_scan_jobs", return_value=0),
+            patch(f"{_SH}._delete_rescan_schedule", side_effect=lambda sid: order.append(f"schedule:{sid}") or True),
+            patch(f"{_SH}._disable_event_rule", side_effect=lambda sid: order.append(f"rule:{sid}") or True),
+        ):
+            assert sh.finish_database_source_deletion(_NAMESPACE_ID, _SOURCE_ID, "GLUE_DATABASE", "cat") is True
+
+        assert order == [f"schedule:{_SOURCE_ID}", f"rule:{_SOURCE_ID}", "assets", "row"]
+
+    @pytest.mark.parametrize("assets", [(0, False), RuntimeError("datazone down")], ids=["incomplete", "raised"])
+    def test_an_attempt_that_keeps_the_row_still_removes_the_triggers(self, assets):
+        """Otherwise a source left DELETE_FAILED keeps a live trigger that nothing reaps."""
+        import coa_sources.api.sources_handler as sh
+
+        mock_dao = MagicMock()
+        effect = {"side_effect": assets} if isinstance(assets, Exception) else {"return_value": assets}
+        with (
+            patch(f"{_SH}._get_dao", return_value=mock_dao),
+            patch(f"{_SH}._delete_source_datazone_assets", **effect),
+            patch(f"{_SH}._delete_source_scan_jobs", return_value=0),
+            patch(f"{_SH}._delete_rescan_schedule", return_value=True) as schedule,
+            patch(f"{_SH}._disable_event_rule", return_value=True) as rule,
+        ):
+            assert sh.finish_database_source_deletion(_NAMESPACE_ID, _SOURCE_ID, "GLUE_DATABASE", "cat") is False
+
+        mock_dao.delete.assert_not_called()
+        schedule.assert_called_once_with(_SOURCE_ID)
+        rule.assert_called_once_with(_SOURCE_ID)
+
+    def test_a_trigger_left_behind_is_logged_against_the_source(self):
+        """The row still goes; the error event names the source the orphaned trigger belonged to."""
+        import coa_sources.api.sources_handler as sh
+
+        mock_dao = MagicMock()
+        with (
+            patch(f"{_SH}._get_dao", return_value=mock_dao),
+            patch(f"{_SH}._delete_source_datazone_assets", return_value=(0, True)),
+            patch(f"{_SH}._delete_source_scan_jobs", return_value=0),
+            patch(f"{_SH}._delete_rescan_schedule", return_value=False),
+            patch(f"{_SH}._disable_event_rule", return_value=True),
+            patch(f"{_SH}.logger") as mock_logger,
+        ):
+            assert sh.finish_database_source_deletion(_NAMESPACE_ID, _SOURCE_ID, "GLUE_DATABASE", "cat") is True
+
+        mock_dao.delete.assert_called_once()
+        mock_logger.error.assert_called_once_with(
+            "source_delete_trigger_teardown_incomplete",
+            source_id=_SOURCE_ID,
+            namespace_id=_NAMESPACE_ID,
+            schedule_removed=False,
+            rule_removed=True,
+        )
 
     def test_asset_cleanup_raising_keeps_the_row(self):
         import coa_sources.api.sources_handler as sh
@@ -886,12 +948,8 @@ class TestGraphClusterClaimRelease:
         mock_dao.delete.assert_called_once()
 
 
-class TestDeleteOfAStrandedGraphSource:
-    """With graph sources off nothing will verify a REGISTERED graph source, so delete takes it; nothing else moves."""
-
-    @pytest.fixture(autouse=True)
-    def _graph_sources_off(self, monkeypatch):
-        monkeypatch.delenv(GRAPH_SOURCES_ENV, raising=False)
+class TestDeleteOfAnActiveGraphSource:
+    """A graph source in an active status, REGISTERED included, is not deleted."""
 
     def _delete(self, item, *, queue_url=""):
         import coa_sources.api.sources_handler as sh
@@ -915,37 +973,9 @@ class TestDeleteOfAStrandedGraphSource:
     def _graph_item(status="REGISTERED"):
         return {**_db_source_item(status), "sourceSubType": "RDF_SPARQL", "graphClusterClaim": _CLAIM_PK}
 
-    def test_a_registered_graph_source_is_deleted_and_its_claim_released(self):
-        status, body, mock_dao, _ = self._delete(self._graph_item())
-        assert status == 200
-        assert body["status"] == "DELETED"
-        mock_dao.delete.assert_called_once_with({"PK": f"NS#{_NAMESPACE_ID}", "SK": f"SRC#{_SOURCE_ID}"})
-        ((items,), _) = mock_dao.transact_write.call_args
-        (delete,) = [i["Delete"] for i in items]
-        assert delete["Key"] == {"PK": _CLAIM_PK, "SK": "CLAIM"}
-
-    def test_a_registered_graph_source_is_handed_to_the_worker(self):
-        status, body, mock_dao, mock_sqs = self._delete(self._graph_item(), queue_url=_QUEUE_URL)
-        assert status == 202
-        assert body == {"sourceId": _SOURCE_ID, "status": "DELETING"}
-        assert mock_dao.update.call_args.args[1]["status"] == "DELETING"
-        sent = json.loads(mock_sqs.send_message.call_args.kwargs["MessageBody"])
-        assert sent["sub_type"] == "RDF_SPARQL"
-
-    @pytest.mark.parametrize("status", sorted(SOURCE_ACTIVE_STATUSES - {"REGISTERED"}))
-    def test_a_graph_source_in_another_active_status_is_still_409(self, status):
+    @pytest.mark.parametrize("status", sorted(SOURCE_ACTIVE_STATUSES))
+    def test_an_active_graph_source_is_409(self, status):
         code, _, mock_dao, _ = self._delete(self._graph_item(status))
-        assert code == 409
-        mock_dao.delete.assert_not_called()
-
-    def test_a_registered_sql_source_is_still_409(self):
-        code, _, mock_dao, _ = self._delete(_db_source_item("REGISTERED"))
-        assert code == 409
-        mock_dao.delete.assert_not_called()
-
-    def test_with_graph_sources_on_a_registered_graph_source_is_still_409(self, monkeypatch):
-        monkeypatch.setenv(GRAPH_SOURCES_ENV, "true")
-        code, _, mock_dao, _ = self._delete(self._graph_item())
         assert code == 409
         mock_dao.delete.assert_not_called()
         mock_dao.transact_write.assert_not_called()

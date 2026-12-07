@@ -88,6 +88,11 @@ export const Paths = {
     "packages/sources/src/coa_sources/documents/trigger",
   ),
 
+  /** packages/sources/src/coa_sources/documents/ingestion_dlq — document ingestion dead-letter handler Lambda source. */
+  sourcesDocumentsIngestionDlq: fromRoot(
+    "packages/sources/src/coa_sources/documents/ingestion_dlq",
+  ),
+
   /** packages/ontology-engine/src — ontology engine API proxy Lambda source. */
   ontologyEngineSrc: fromRoot("packages/ontology-engine/src"),
 } as const;

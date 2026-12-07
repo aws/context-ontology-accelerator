@@ -1,0 +1,7 @@
+{
+ "body": {
+  "code": "graph_only_namespace",
+  "message": "a graph-only namespace has no relational dataset Ossie can hold; nothing is exported. Use the COA-native export (export-metrics?documentFormat=coa-native, format coa-native-governed-model)."
+ },
+ "status": 400
+}

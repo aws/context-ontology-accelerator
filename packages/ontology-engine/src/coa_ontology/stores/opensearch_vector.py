@@ -27,11 +27,15 @@ from __future__ import annotations
 import logging
 import os
 from collections import defaultdict
+from itertools import batched
 from typing import Any
 
 from coa_common import AossVectorClient, ontology_vector_index_name
+from coa_common.constants import GOVERNED_METRICS_ONTOLOGY_ID
 
+from coa_ontology import governed_visibility
 from coa_ontology.stores.base import EmbeddingHit, VectorStore
+from coa_ontology.stores.neptune_db_graph import current_metric_uris
 
 log = logging.getLogger(__name__)
 
@@ -42,6 +46,25 @@ OSS_REGION = os.getenv("OSS_REGION", os.getenv("AWS_REGION", "us-east-1"))
 OSS_INDEX = os.getenv("OSS_INDEX", "ontology-workbench-embeddings")
 OSS_DIMENSIONS = int(os.getenv("OSS_DIMENSIONS", "1024"))
 DEFAULT_NAMESPACE = os.getenv("DYNAMODB_DEFAULT_NAMESPACE", "default")
+
+
+def _unless_governed_hidden(filters: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``filters`` plus one leaving the governed metrics' embeddings out, when this request hides them."""
+    if not governed_visibility.hidden():
+        return filters
+    governed = [{"term": {"entity_type": "metric"}}, {"term": {"ontology_id": GOVERNED_METRICS_ONTOLOGY_ID}}]
+    return [*filters, {"bool": {"must_not": governed}}]
+
+
+def _governed_embedding(row: dict) -> bool:
+    return row.get("ontology_id") == GOVERNED_METRICS_ONTOLOGY_ID and row.get("entity_type") == "metric"
+
+
+def _retired_uris(rows: list[dict], namespace: str) -> set[str]:
+    candidates = {row["entity_uri"] for row in rows if _governed_embedding(row)}
+    for group in batched(tuple(candidates), 128):
+        candidates.difference_update(current_metric_uris(namespace, set(group)))
+    return candidates
 
 
 def _index_for_namespace(namespace: str | None = None) -> str:
@@ -203,7 +226,9 @@ class OpenSearchVectorStore(VectorStore):
             filters.append({"term": {"entity_type": entity_type}})
         if embedding_type:
             filters.append({"term": {"embedding_type": embedding_type}})
-        return self._aoss().filter_search(idx, filters, size=1000)
+        rows = self._aoss().filter_search(idx, _unless_governed_hidden(filters), size=1000)
+        retired = _retired_uris(rows, self._resolve_ns(namespace) or DEFAULT_NAMESPACE)
+        return [row for row in rows if not _governed_embedding(row) or row["entity_uri"] not in retired]
 
     def list_embeddings_for_ontology(
         self,
@@ -237,6 +262,31 @@ class OpenSearchVectorStore(VectorStore):
         """
         idx = self._read_index(namespace)
         return self._aoss().iter_source_field(idx, [{"term": {"ontology_id": ontology_id}}], "entity_uri")
+
+    def _current_nearest(self, index, vector, top_k, filters, namespace):
+        # Requery the same ranked window with retired metric documents excluded. Each refill stays bounded.
+        excluded: set[str] = set()
+        retries = 2
+        while True:
+            page = self._aoss().knn_search(index, vector, top_k=top_k, filters=filters)
+            retired = _retired_uris(page, self._resolve_ns(namespace) or DEFAULT_NAMESPACE)
+            if not retired:
+                return page
+            current = [row for row in page if not _governed_embedding(row) or row["entity_uri"] not in retired]
+            if retries == 0 or len(page) < top_k or retired <= excluded:
+                return current
+            retries -= 1
+            excluded.update(retired)
+            stale_rows = {
+                "bool": {
+                    "filter": [
+                        {"term": {"ontology_id": GOVERNED_METRICS_ONTOLOGY_ID}},
+                        {"term": {"entity_type": "metric"}},
+                        {"terms": {"entity_uri": sorted(retired)}},
+                    ]
+                }
+            }
+            filters = [*filters, {"bool": {"must_not": [stale_rows]}}]
 
     def search_nearest(
         self,
@@ -275,7 +325,7 @@ class OpenSearchVectorStore(VectorStore):
             filters.append({"term": {"entity_type": entity_type}})
         if ontology_id:
             filters.append({"term": {"ontology_id": ontology_id}})
-        raw_hits = self._aoss().knn_search(idx, vector, top_k=top_k, filters=filters)
+        raw_hits = self._current_nearest(idx, vector, top_k, _unless_governed_hidden(filters), namespace)
         hits = []
         for s in raw_hits:
             # NOTE: the ``VectorStore.search_nearest`` protocol expects raw cosine

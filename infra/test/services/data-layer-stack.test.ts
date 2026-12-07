@@ -119,38 +119,3 @@ describe("DataLayerStack", () => {
     );
   });
 });
-
-describe("DataLayerStack - graph sources switch", () => {
-  const apiEnv = (context: Record<string, unknown>) => {
-    const app = new cdk.App({ context: { ...TEST_CONTEXT, ...context } });
-    const depStack = new cdk.Stack(app, "DepStack", {
-      env: { account: "123456789012", region: "us-east-1" },
-    });
-    const vpc = new ec2.Vpc(depStack, "Vpc", { maxAzs: 2 });
-    const stack = new DataLayerStack(app, "TestDataLayer", {
-      env: { account: "123456789012", region: "us-east-1" },
-      vpc,
-      lambdaSecurityGroup: new ec2.SecurityGroup(depStack, "LambdaSg", { vpc }),
-    });
-    const fns = Template.fromStack(stack).findResources(
-      "AWS::Lambda::Function",
-    );
-    return Object.values(fns).map(
-      (f: any) => f.Properties.Environment?.Variables ?? {},
-    );
-  };
-
-  it("leaves GRAPH_SOURCES_ENABLED unset when off, so nl_to_sparql is refused as on main", () => {
-    for (const env of apiEnv({})) {
-      expect(env).not.toHaveProperty("GRAPH_SOURCES_ENABLED");
-    }
-  });
-
-  it("sets GRAPH_SOURCES_ENABLED on the API Lambda when on", () => {
-    expect(
-      apiEnv({ graph_sources: "on" }).some(
-        (env) => env.GRAPH_SOURCES_ENABLED === "true",
-      ),
-    ).toBe(true);
-  });
-});

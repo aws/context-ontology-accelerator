@@ -1,0 +1,44 @@
+osi_spec_version: '1.0'
+datasets:
+- name: orders
+  source: sales.orders
+  data_source_id: ds-1
+metrics:
+- name: monthly_revenue
+  description: Total revenue from completed orders
+  expression:
+    dialects:
+    - dialect: ANSI_SQL
+      expression: SELECT SUM(total_amount) FROM sales.orders WHERE status = 'done'
+    - dialect: ANSI_SQL
+      expression: SELECT SUM(total_amount) FROM sales.orders WHERE status = 'done'
+  ai_context:
+    synonyms:
+    - revenue
+    - sales
+    instructions: Completed orders only.
+    examples:
+    - revenue last month
+  custom_extensions:
+  - vendor_name: COA
+    data:
+      data_source_id: ds-1
+      source_table: sales.orders
+      unit: USD
+      return_type: decimal
+      time_dimension: month
+      ontology_concepts:
+      - urn:ex:Order
+      defined_by: steward@example.com
+      effective_from: '2026-01-01'
+- name: order_count
+  description: Orders placed
+  expression:
+    dialects:
+    - dialect: ANSI_SQL
+      expression: SELECT COUNT(order_id) FROM sales.orders
+  custom_extensions:
+  - vendor_name: COA
+    data:
+      data_source_id: ds-1
+      source_table: sales.orders

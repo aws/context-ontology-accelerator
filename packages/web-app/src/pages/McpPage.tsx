@@ -20,6 +20,8 @@ import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
 import { RuntimeConfigContext, useCurrentNamespace } from "@components";
 import { buildMcpEndpoint } from "@utils/build-mcp-endpoint";
+import type { AppMessage } from "../i18n/appMessages";
+import { useAppI18n } from "../i18n/LocaleProvider";
 import {
   PROXY_BUILD_COMMAND,
   PROXY_CHECKSUM_SCOPE,
@@ -27,13 +29,29 @@ import {
 } from "./mcp-proxy-build";
 
 /**
- * Tools exposed by the MCP server: a manual copy of the @mcp.tool() functions in
- * packages/mcp-server/src/coa_mcp/server.py, to be updated with them.
+ * Tools exposed by the MCP server. Mirrors the @mcp.tool() functions and
+ * METRIC_READ_TOOLS / METRIC_WRITE_TOOLS in packages/mcp-server/src/coa_mcp/server.py
+ * (McpPage.test.tsx reads them) — one-line summaries are taken from their docstrings.
+ * `writes` marks a tool that changes the namespace: the server registers it only
+ * when the deployment sets `mcp_metric_write_tools`, which the console cannot read,
+ * so the table labels it opt-in; and it is left out of the generated `autoApprove`
+ * list, so the client asks before each call.
  */
-const MCP_TOOLS: readonly { name: string; description: string }[] = [
+interface McpTool {
+  readonly name: string;
+  readonly description: AppMessage;
+  readonly writes?: boolean;
+}
+
+const MCP_TOOLS: readonly McpTool[] = [
+  {
+    name: "list_namespaces",
+    description:
+      "List visible namespaces without selecting, ranking, or recommending one.",
+  },
   {
     name: "list_metrics",
-    description: "List governed metric definitions in the namespace.",
+    description: "List metric definitions in the namespace.",
   },
   {
     name: "describe_schema",
@@ -59,7 +77,74 @@ const MCP_TOOLS: readonly { name: string; description: string }[] = [
     description:
       "Traverse the semantic graph for entity relationships and context.",
   },
+  {
+    name: "get_metric",
+    description:
+      "Get one metric definition of any kind by name, with a raw SQL metric's SQL beside it.",
+  },
+  {
+    name: "validate_metric",
+    description: "Validate a metric definition without saving it.",
+  },
+  {
+    name: "create_metric",
+    description: "Create a metric definition in the namespace.",
+    writes: true,
+  },
+  {
+    name: "update_metric",
+    description: "Replace an existing metric definition.",
+    writes: true,
+  },
+  {
+    name: "delete_metric",
+    description: "Delete a metric of any kind by name.",
+    writes: true,
+  },
+  {
+    name: "compile_metrics",
+    description:
+      "Show the SQL or SPARQL a metric call would run, without running it.",
+  },
+  {
+    name: "get_metric_catalog",
+    description:
+      "List the SQL and Graph model entities, segments and metrics the caller may read.",
+  },
+  {
+    name: "evaluate_metrics",
+    description:
+      "Answer a structured SQL or Graph metric call under the caller's current grants.",
+  },
+  {
+    name: "validate_metric_model",
+    description:
+      "Validate inline SQL or Graph model documents without writing or publishing.",
+  },
+  {
+    name: "import_metric_model",
+    description: "Import inline SQL or Graph model documents atomically.",
+    writes: true,
+  },
+  {
+    name: "list_segments",
+    description: "List the caller's readable SQL and Graph segments.",
+  },
+  {
+    name: "get_segment",
+    description: "Read a SQL or Graph segment by its stable id.",
+  },
+  {
+    name: "delete_segment",
+    description: "Delete a segment by id.",
+    writes: true,
+  },
 ];
+
+/** Tools a client may run without asking: every tool that does not write. */
+const AUTO_APPROVED: readonly string[] = MCP_TOOLS.filter(
+  (tool) => !tool.writes,
+).map((tool) => tool.name);
 
 /** The SSM prefix this deployment publishes MCP config under. The proxy reads
  * `${prefix}/mcp-client-id`, `${prefix}/issuer`, and `${prefix}/mcp/runtime-arn`
@@ -174,7 +259,7 @@ function buildJsonConfig(region: string): string {
             AWS_REGION: region,
             RESOURCE_PREFIX: SSM_RESOURCE_PREFIX,
           },
-          autoApprove: MCP_TOOLS.map((t) => t.name),
+          autoApprove: AUTO_APPROVED,
         },
       },
     },
@@ -191,6 +276,7 @@ function buildClaudeCodeCommand(region: string): string {
 }
 
 export const McpPage: React.FC = () => {
+  const { t } = useAppI18n();
   const runtimeContext = useContext(RuntimeConfigContext);
   const { namespaceId, current } = useCurrentNamespace();
   const endpoint = buildMcpEndpoint(runtimeContext);
@@ -401,9 +487,13 @@ export const McpPage: React.FC = () => {
               ariaLabel="Copy the verification prompt"
             />
             <Box variant="p">
-              A working setup returns a list of governed metrics for the
-              namespace (not an error and not an empty refusal). If the browser
-              login did not open, the proxy path in your config is likely wrong.
+              {t(
+                "A working setup returns a list of metrics for the namespace you chose.",
+              )}
+            </Box>
+            <Box variant="p">
+              If the browser login did not open, the proxy path in your config
+              is likely wrong.
             </Box>
           </SpaceBetween>
         </ExpandableSection>
@@ -458,7 +548,7 @@ export const McpPage: React.FC = () => {
         <ExpandableSection
           variant="container"
           headerText={`Available tools (${MCP_TOOLS.length})`}
-          headerDescription="The tools this MCP server exposes, for reference while you use it."
+          headerDescription="The tools this MCP server can expose, for reference while you use it. The tools that write are registered only when the deployment sets mcp_metric_write_tools."
         >
           <Table
             variant="embedded"
@@ -467,12 +557,20 @@ export const McpPage: React.FC = () => {
               {
                 id: "name",
                 header: "Tool",
-                cell: (t) => <Box variant="code">{t.name}</Box>,
+                cell: (tool) => <Box variant="code">{tool.name}</Box>,
               },
               {
                 id: "description",
                 header: "Description",
-                cell: (t) => t.description,
+                cell: (tool) => t(tool.description),
+              },
+              {
+                id: "registered",
+                header: "Registered",
+                cell: (tool) =>
+                  tool.writes
+                    ? t("Opt-in: only with mcp_metric_write_tools")
+                    : t("Always"),
               },
             ]}
           />

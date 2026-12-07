@@ -19,6 +19,19 @@ use com.amazon.semanticcontext.common#S3BucketArn
 use com.amazon.semanticcontext.common#S3Prefix
 use com.amazon.semanticcontext.common#Uuid
 
+// ── input-bound suppressions for our shapes only ─────────────────────────────────
+// main's input-bounds linters (linters.smithy) stay on for every other shape. Input bounds (@length/@range) are
+// not set on these members yet, so the bounds linters are suppressed for them only.
+apply SparqlConfiguration$allowedPredicates @suppress(["InputCollectionMissingLength"])
+
+apply SparqlConfiguration$predicatePolicy @suppress(["InputCollectionMissingLength"])
+
+apply SparqlPredicateDeclaration$datatypes @suppress(["InputCollectionMissingLength"])
+
+apply SparqlPredicateList$member @suppress(["InputStringMissingLength"])
+
+apply SparqlPredicatePolicy$key @suppress(["InputStringMissingLength"])
+
 /// Table identifier (database.table format).
 @length(min: 1, max: 512)
 @pattern("^[a-zA-Z0-9_\\-:.]+$")
@@ -505,6 +518,38 @@ structure SparqlConfiguration {
 
     /// Credential for non-SigV4 auth modes. Rejected for `neptune`.
     credentialSecretArn: SecretArn
+
+    /// The predicates graph metrics on this source may read (absolute IRIs, unique). The graph route answers
+    /// from a source only when it declares them; a query outside them is refused before it is sent.
+    allowedPredicates: SparqlPredicateList
+
+    /// Trusted declarations about allowed predicates (for example that a dimension is functional), keyed by
+    /// predicate IRI; each key must be in allowedPredicates.
+    predicatePolicy: SparqlPredicatePolicy
+}
+
+list SparqlPredicateList {
+    member: String
+}
+
+map SparqlPredicatePolicy {
+    key: String
+    value: SparqlPredicateDeclaration
+}
+
+/// What the source owner declares about one predicate.
+structure SparqlPredicateDeclaration {
+    /// At most one value per subject.
+    functional: Boolean
+
+    /// At most one subject per value.
+    inverseFunctional: Boolean
+
+    /// Its values are IRIs.
+    iriValued: Boolean
+
+    /// The literal datatypes (IRIs) its values may have.
+    datatypes: SparqlPredicateList
 }
 
 /// Execution engine choice for a Glue/Iceberg source. A deliberately narrow
@@ -849,6 +894,15 @@ structure TableSummary {
     /// since the last approved scan). Derived from the re-scan backup; not
     /// persisted; absent outside RESCAN_REVIEW.
     added: Boolean
+
+    /// Human-readable warning that the table cannot be queried through the
+    /// source's execution engine, even though it was discovered. Set on
+    /// Athena-federated sources when the table name or a column name contains a
+    /// character Athena federation cannot address: a non-ASCII identifier,
+    /// punctuation such as `#`, `-` or `$`, or a space. Derived at list time
+    /// from the stored names; not persisted. Absent when the table is fully
+    /// addressable.
+    queryWarning: String
 }
 
 list TableSummaryList {
@@ -910,9 +964,68 @@ enum ExtractionMode {
     SEPARATED = "separated"
 }
 
+/// How a PDF's page content is turned into text.
+///
+/// `EMBEDDED_TEXT` reads the text layer the PDF carries. On a drawing or a
+/// drawing-heavy page that layer can hold bare numbers without their labels, or
+/// nothing at all. `VISION_LLM` has a multimodal model read each rendered page,
+/// and is billed per page.
+enum PdfTextExtraction {
+    /// Read the PDF's own text layer only. Cheapest; loses visual meaning.
+    EMBEDDED_TEXT = "embedded_text"
+
+    /// Render every page and interpret it with a multimodal LLM. Highest fidelity
+    /// for drawings and spec tables; billed per page.
+    VISION_LLM = "vision_llm"
+}
+
+/// How much authority an ontology has over unstructured extraction, mirroring
+/// graphrag-toolkit's ontology_authority. Applied as a constraint on the entity
+/// and relationship types the extractor emits.
+enum OntologyAuthority {
+    /// Adopt the ontology's names for the terms it declares; keep facts it does
+    /// not cover. The default when an ontology is selected.
+    ALIGN = "align"
+
+    /// Additionally drop facts that do not conform to the ontology — unknown
+    /// entity/relationship types, or values failing a declared datatype,
+    /// domain or range.
+    STRICT = "strict"
+}
+
+/// Optional ontology that guides unstructured (DOCUMENTS) extraction. When set,
+/// the kg-build task downloads the referenced Turtle and passes it to graphrag's
+/// ExtractionConfig(ontology=...), steering (align) or constraining (strict) the
+/// entity/relationship types emitted. Coexists with preferredEntityClassifications
+/// and inferEntityClassifications: an explicit preferred list still wins, and
+/// corpus inference (when enabled) runs in extend rather than replace mode so it
+/// does not discard the ontology's seeded classes — graphrag only rejects
+/// combining an ontology with replace-mode inference.
+structure OntologyGuide {
+    /// Key of the ontology Turtle (.ttl) the user supplied for this source,
+    /// under this namespace's own upload prefix (what GetDocumentUploadUrls
+    /// produces) — i.e. "{namespaceId}/raw/{uploadId}/{filename}". Rejected
+    /// with 400 if it names another namespace's prefix or a full s3:// URI;
+    /// kg-build downloads it at ingest and hands it to graphrag.
+    @required
+    @length(min: 1, max: 2048)
+    ontologyS3Uri: String
+
+    /// How much authority the ontology has over extraction. Defaults to "align"
+    /// when omitted.
+    authority: OntologyAuthority
+}
+
 /// Configuration for document extraction behaviour.
 structure ExtractionConfig {
     extractionMode: ExtractionMode
+
+    /// How PDF page content becomes text. Defaults to `EMBEDDED_TEXT`.
+    ///
+    /// The model used for `VISION_LLM` is set by the deployment, not per source.
+    /// Bedrock checks access to it when ingestion first invokes it, not at deploy
+    /// time.
+    pdfTextExtraction: PdfTextExtraction
 
     /// Whether to use Bedrock batch inference for extraction.
     useBatchInference: Boolean
@@ -981,6 +1094,10 @@ structure ExtractionConfig {
     deletePrevVersions: Boolean
 
     bedrockModelArn: BedrockModelArn
+
+    /// Optional ontology-guided extraction (T0). Absent means no ontology
+    /// guidance and extraction behaves exactly as before. See OntologyGuide.
+    ontologyGuide: OntologyGuide
 }
 
 /// A user-supplied list of entity classifications. Members must be non-empty
@@ -1011,10 +1128,11 @@ list S3PrefixList {
 
 /// Type of per-file preprocessing issue.
 enum PreprocessingIssueType {
-    /// The file was skipped during preprocessing.
+    /// The file was skipped during preprocessing or dropped by content screening.
     SKIPPED = "skipped"
 
-    /// The file errored during preprocessing.
+    /// The file errored during preprocessing. Also covers a file that was
+    /// ingested with pages missing; the reason names those pages.
     ERROR = "error"
 }
 
@@ -1172,6 +1290,21 @@ enum SourceStatus {
 
     /// Processing failed
     SCAN_FAILED
+
+    /// A stop was accepted and the stopped run's data is being removed.
+    /// Answers keep coming from the last completed run. Rescan and delete wait
+    /// until the stop ends (document sources only).
+    STOPPING
+
+    /// The ingestion was stopped and the stopped run's data was verified
+    /// removed. Data from earlier completed runs is kept (document sources
+    /// only).
+    SCAN_STOPPED
+
+    /// The stopped run's data could not be removed. Answers keep coming from
+    /// the last completed run. Stop again to retry the removal, or delete the
+    /// source (document sources only).
+    STOP_FAILED
 
     /// Deletion in progress
     DELETING
@@ -1533,6 +1666,14 @@ structure RescanSchedule {
     timezone: String
 }
 
+/// Identifier of one document ingestion run, as a lower-case canonical UUID.
+/// Create and rescan allocate random (version 4) run IDs. A queue message
+/// written before run IDs existed is adopted under a name-based (version 5)
+/// UUID derived from its message ID, so every UUID version is accepted.
+@pattern("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+@length(min: 36, max: 36)
+string IngestionRunId
+
 /// Type-specific detail for DOCUMENTS sources.
 structure DocumentSourceDetail {
     /// S3 key prefixes ingested for this source.
@@ -1544,10 +1685,20 @@ structure DocumentSourceDetail {
 
     extractionConfig: ExtractionConfig
 
+    /// Ingestion run this source currently owns: run 1 at create, a new run
+    /// on each rescan. A client that acts on a running ingestion sends this
+    /// value back so that the request cannot apply to a later run.
+    currentRunId: IngestionRunId
+
+    /// Per-source ingestion generation, 1 at create and incremented by each
+    /// rescan. Paired with currentRunId to identify one run exactly.
+    @range(min: 1)
+    ingestionGeneration: Long
+
     /// Total number of files considered for ingestion.
     filesTotal: Integer
 
-    /// Number of files skipped during preprocessing.
+    /// Number of files skipped during preprocessing or dropped by content screening.
     filesSkipped: Integer
 
     /// Number of files that errored during preprocessing.
@@ -1693,6 +1844,89 @@ operation DeleteSource {
     }
 }
 
+/// Stop the running ingestion of a document source.
+///
+/// The request names the exact run the caller observed (`currentRunId` and
+/// `ingestionGeneration` from GetSource), so a stop sent late cannot stop a
+/// later run: it returns 409 with `code: RUN_CHANGED` instead. The stop is
+/// recorded before the workflow is stopped, so no later write of the stopped
+/// run changes the source. The response is `202` with `status: STOPPING`.
+/// The source then moves to `SCAN_STOPPED` once the stopped run's data is
+/// verified removed, or to `STOP_FAILED` if the removal fails. Data from
+/// earlier completed runs is kept, and answers keep coming from the last
+/// completed run during the removal and after it.
+///
+/// `clientRequestToken` makes the call safe to retry: the same token with the
+/// same run returns the same response, and the same token with a different
+/// run returns 409 `IDEMPOTENCY_TOKEN_REUSED`. Once a stop of a run is
+/// accepted, any stop that names the same run continues it, whatever the
+/// token: it completes a stop whose request failed part-way, restarts the
+/// removal of a `STOPPING` or `STOP_FAILED` source, and returns 202 for a run
+/// that is already `SCAN_STOPPED`.
+///
+/// The other 409 code is `EXECUTION_NOT_READY` (the ingestion has not
+/// registered its workflow yet; retry). A 409 without a code means the source
+/// has nothing to stop, is not a document source, or is being deleted. A 500
+/// is safe to retry.
+@http(method: "POST", uri: "/namespaces/{namespaceId}/sources/{sourceId}/stop", code: 202)
+operation StopSourceIngestion {
+    input := {
+        @required
+        @httpLabel
+        namespaceId: Uuid
+
+        /// Identifier of the document source whose ingestion should stop.
+        @required
+        @httpLabel
+        sourceId: SourceId
+
+        /// The run the caller observed, from `documentDetails.currentRunId`.
+        @required
+        expectedRunId: IngestionRunId
+
+        /// The generation the caller observed, from
+        /// `documentDetails.ingestionGeneration`. At most 2^53 - 1, the
+        /// largest integer a JavaScript client can send exactly.
+        @required
+        @range(min: 1, max: 9007199254740991)
+        expectedGeneration: Long
+
+        /// Idempotency token for this stop request. Reuse it only to retry
+        /// the same request.
+        @required
+        clientRequestToken: Uuid
+    }
+
+    output := {
+        /// Identifier of the source.
+        @required
+        sourceId: String
+
+        /// `STOPPING`: the stop of this run is accepted. It names the
+        /// accepted stop, not the source's current status, which GetSource
+        /// returns (a replay can find the source already `SCAN_STOPPED`).
+        @required
+        status: SourceStatus
+
+        /// The run accepted for stopping.
+        @required
+        runId: IngestionRunId
+
+        /// The generation accepted for stopping.
+        @required
+        generation: Long
+    }
+
+    // The 409 body carries its reason in ConflictError's `code` member
+    // (RUN_CHANGED, IDEMPOTENCY_TOKEN_REUSED, EXECUTION_NOT_READY) next to
+    // `error`. The response names the shape in `X-Amzn-ErrorType: ConflictError`,
+    // which a restJson1 client reads before the body `code`, so the client
+    // raises a ConflictError whose `code` is the reason.
+    errors: [
+        ConflictError
+    ]
+}
+
 /// Re-trigger the scan/ingestion pipeline for an existing source.
 @http(method: "POST", uri: "/namespaces/{namespaceId}/sources/{sourceId}/rescan")
 operation RescanSource {
@@ -1755,6 +1989,12 @@ operation UpdateSourceMetadata {
         jdbcConfiguration: JdbcConfiguration
 
         customConnectorConfiguration: CustomConnectorConfiguration
+
+        /// RDF_SPARQL policy update. Supply the current full configuration with
+        /// the desired allowedPredicates and predicatePolicy. Connection fields,
+        /// authentication and dataNamedGraph must remain unchanged.
+        /// A policy change pauses queries until reachability re-verification succeeds.
+        sparqlConfiguration: SparqlConfiguration
 
         // No databricksSqlWarehouseConfiguration, deliberately. A Databricks
         // source's connection facts are written TWICE at create — on the record
@@ -1927,6 +2167,14 @@ structure GetSourceTableOutput {
     /// (it did not exist in the last approved scan). It therefore has no
     /// old-vs-new diff — the whole table is new. Absent/false otherwise.
     added: Boolean
+
+    /// Human-readable warning that the table cannot be queried through the
+    /// source's execution engine, even though it was discovered. Set on
+    /// Athena-federated sources (Snowflake, Oracle, and other JDBC engines that
+    /// serve through Athena) when the table name or a column name contains a
+    /// character Athena federation cannot address. Derived at read time; not
+    /// persisted. Absent when the table is fully addressable.
+    queryWarning: String
 }
 
 // ── Resource-oriented review endpoints ────────────────────────────────────────
@@ -2419,7 +2667,8 @@ structure ListSourceScanJobsOutput with [PaginatedOutput] {
 /// Configure (or disable) the recurring rescan schedule for a DATABASE source.
 /// Setting enabled=true with a scheduleExpression creates or updates an
 /// EventBridge schedule that fires a SCHEDULED rescan on that cadence; setting
-/// enabled=false removes it.
+/// enabled=false removes it. A source in DELETING or DELETE_FAILED returns
+/// ConflictError (409); deleting a source removes its schedule.
 @http(method: "PUT", uri: "/namespaces/{namespaceId}/sources/{sourceId}/rescan-schedule")
 @idempotent
 operation PutSourceRescanSchedule {
@@ -2461,6 +2710,10 @@ operation PutSourceRescanSchedule {
         @required
         rescanSchedule: RescanSchedule
     }
+
+    errors: [
+        ConflictError
+    ]
 }
 
 /// A single scan-history entry: either a scan of the source or a steward
@@ -2471,7 +2724,9 @@ list ScanJobEntryList {
 
 /// Enable or disable event-driven rescans for a DATABASE source (Glue only).
 /// When enabled, an EventBridge rule matching the source's Glue Data Catalog
-/// changes fires an EVENT rescan; disabling removes the rule.
+/// changes fires an EVENT rescan; disabling removes the rule. A source in
+/// DELETING or DELETE_FAILED returns ConflictError (409); deleting a source
+/// removes its rule.
 @http(method: "PUT", uri: "/namespaces/{namespaceId}/sources/{sourceId}/event-rescan")
 @idempotent
 operation PutSourceEventRescan {
@@ -2499,6 +2754,10 @@ operation PutSourceEventRescan {
         @required
         eventRescan: EventRescanConfig
     }
+
+    errors: [
+        ConflictError
+    ]
 }
 
 /// One row in a source's scan history.

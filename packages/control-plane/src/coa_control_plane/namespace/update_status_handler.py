@@ -72,7 +72,7 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
 
     current_status = item.get("status")
 
-    allowed = _VALID_TRANSITIONS.get(current_status, set())
+    allowed = _VALID_TRANSITIONS.get(current_status, set()) if current_status is not None else set()
     if new_status not in allowed:
         return api_response(
             409,
@@ -82,6 +82,8 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     _get_ns_dao().update(key={"PK": f"NS#{namespace_id}", "SK": "METADATA"}, update_fields={"status": new_status})
 
     updated = _get_ns_dao().get({"PK": f"NS#{namespace_id}", "SK": "METADATA"})
+    if not updated:
+        return api_response(404, {"message": "Namespace not found"})
     ns = {
         "namespaceId": updated.get("namespaceId"),
         "name": updated.get("name"),

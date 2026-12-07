@@ -67,6 +67,9 @@ const LOCALIZED_SOURCE_STATUS_LABELS: Readonly<Record<string, AppMessage>> = {
   "Approval failed": "Approval failed",
   "Rejection failed": "Rejection failed",
   "Scan failed": "Scan failed",
+  Stopping: "Stopping",
+  Stopped: "Stopped",
+  "Stop failed": "Stop failed",
   "Delete failed": "Delete failed",
   Deleting: "Deleting",
   Deleted: "Deleted",
@@ -86,11 +89,14 @@ function localizedSourceStatus(
 const SUMMARY_STATUS_PRIORITY = [
   "PENDING_REVIEW",
   "SCAN_FAILED",
+  "STOP_FAILED",
   "SCANNING",
+  "STOPPING",
   "APPROVED",
   "REGISTERED",
   "ENRICHING",
   "COMPLETED",
+  "SCAN_STOPPED",
 ];
 
 const PAGE_SIZE_OPTIONS: Array<

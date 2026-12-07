@@ -6,16 +6,20 @@
 from __future__ import annotations
 
 import json
+from threading import get_ident
 from unittest.mock import MagicMock, patch
 
+import boto3
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ReadTimeoutError
+from botocore.response import StreamingBody
 from coa_common.constants import RESOURCE_PREFIX
 from coa_mcp.clients.lambda_client import (
     LambdaApiError,
     LambdaClient,
     LambdaInvokeError,
 )
+from urllib3.exceptions import ReadTimeoutError as HttpReadTimeout
 
 
 @pytest.fixture
@@ -53,6 +57,79 @@ def _make_function_error_response(error_message: str = "Something broke") -> dic
     payload_stream = MagicMock()
     payload_stream.read.return_value = json.dumps({"errorMessage": error_message}).encode()
     return {"Payload": payload_stream, "StatusCode": 200, "FunctionError": "Unhandled"}
+
+
+@pytest.mark.unit
+def test_lambda_clients_allow_only_one_total_attempt(monkeypatch):
+    monkeypatch.setenv("AWS_MAX_ATTEMPTS", "5")
+    session = boto3.Session(aws_access_key_id="testing", aws_secret_access_key="testing")
+    with patch("coa_mcp.clients.lambda_client.boto3.client", side_effect=session.client):
+        client = LambdaClient(region="us-east-1")
+    for transport in (client._lambda_client, client._metric_lambda_client):
+        assert transport.meta.config.retries["total_max_attempts"] == 1
+        transport.close()
+
+
+@pytest.mark.unit
+async def test_response_read_timeout_maps_to_invoke_failure_on_worker(lambda_client, mock_boto3_client):
+    threads = []
+    raw = MagicMock()
+
+    def invoke(**kwargs):
+        threads.append(get_ident())
+        return {"Payload": StreamingBody(raw, None)}
+
+    def timeout(*args):
+        threads.append(get_ident())
+        raise HttpReadTimeout(None, "offline", "timed out")
+
+    mock_boto3_client.invoke.side_effect = invoke
+    raw.read.side_effect = timeout
+    with pytest.raises(LambdaInvokeError) as error:
+        await lambda_client.invoke_api(
+            "metric-api", "POST", "/namespaces/{namespaceId}/evaluate-metrics", {"namespaceId": "sales"}
+        )
+    assert isinstance(error.value.__cause__, ReadTimeoutError)
+    assert threads[0] == threads[1] != get_ident()
+    mock_boto3_client.invoke.assert_called_once()
+    raw.close.assert_called_once()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_only_evaluate_metrics_uses_the_longer_transport():
+    default, metric = MagicMock(), MagicMock()
+    with (
+        patch("coa_mcp.clients.lambda_client.boto3") as boto,
+        patch("coa_mcp.clients.lambda_client.BotoConfig") as config,
+    ):
+        boto.client.side_effect = [default, metric]
+        default.invoke.return_value = _make_lambda_response(200, {"status": "ok"})
+        metric.invoke.return_value = _make_lambda_response(200, {"status": "ok"})
+        client = LambdaClient(region="us-east-1")
+        assert [call.kwargs["read_timeout"] for call in config.call_args_list] == [30, 125]
+        await client.invoke_api(
+            function_name="metric-api",
+            method="POST",
+            resource="/namespaces/{namespaceId}/evaluate-metrics",
+            path_params={"namespaceId": "sales"},
+            body={"metricIds": ["revenue"]},
+            bearer_token="caller-token",
+            authorizer_context={"principalId": "caller", "canViewSourceSchema": False},
+        )
+        assert metric.invoke.call_count == 1
+        event = json.loads(metric.invoke.call_args.kwargs["Payload"])
+        assert event["requestContext"]["stage"] == "mcp"
+        assert event["requestContext"]["authorizer"] == {"principalId": "caller", "canViewSourceSchema": False}
+        assert event["headers"]["Authorization"] == "Bearer caller-token"
+        await client.invoke_api(
+            function_name="metric-api",
+            method="GET",
+            resource="/namespaces/{namespaceId}/metrics",
+            path_params={"namespaceId": "sales"},
+        )
+        assert default.invoke.call_count == 1
+        assert metric.invoke.call_count == 1
 
 
 @pytest.mark.unit
@@ -110,6 +187,19 @@ async def test_client_error_raises_lambda_invoke_error(lambda_client, mock_boto3
         {"Error": {"Code": "TooManyRequestsException", "Message": "Rate exceeded"}},
         "Invoke",
     )
+
+    with pytest.raises(LambdaInvokeError, match="Lambda invoke failed"):
+        await lambda_client.invoke_api(
+            function_name=f"{RESOURCE_PREFIX}-dev-metric-api",
+            method="GET",
+            resource="/namespaces/{namespaceId}/metrics",
+            path_params={"namespaceId": "ns1"},
+        )
+
+
+@pytest.mark.unit
+async def test_read_timeout_raises_lambda_invoke_error(lambda_client, mock_boto3_client):
+    mock_boto3_client.invoke.side_effect = ReadTimeoutError(endpoint_url="https://lambda.us-east-1.amazonaws.com")
 
     with pytest.raises(LambdaInvokeError, match="Lambda invoke failed"):
         await lambda_client.invoke_api(

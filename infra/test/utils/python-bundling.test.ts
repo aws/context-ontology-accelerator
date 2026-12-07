@@ -5,11 +5,17 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 
+import * as cdk from "aws-cdk-lib";
+import { Template } from "aws-cdk-lib/assertions";
+import * as lambda from "aws-cdk-lib/aws-lambda";
+
 import { fromRoot } from "../../lib/paths";
 import {
   _computeSourceHash,
   _isHashLocked,
+  _pipInstallCommand,
   _uvInstallCommand,
+  bundlePython,
   type PythonBundlingOptions,
 } from "../../lib/utils/python-bundling";
 
@@ -783,5 +789,150 @@ describe("_isHashLocked", () => {
       true,
     );
     expect(_isHashLocked("/r/packages/sources/requirements.txt")).toBe(false);
+  });
+});
+
+describe("hash-locked installs and the Lambda runtime constraints", () => {
+  // `--require-hashes` rejects any requirement that is not an exact `==` pin, and
+  // the runtime constraints are ranges (botocore's bounds), so passing both fails
+  // every locked bundle. The relock script applies the constraints when it
+  // compiles the lock instead; an unlocked install still takes them directly.
+  const lock = "/repo/packages/x/requirements.lock.txt";
+  const loose = "/repo/packages/x/requirements.txt";
+
+  it.each([
+    ["uv", _uvInstallCommand],
+    ["pip", _pipInstallCommand],
+  ])(
+    "%s: a lock installs with --require-hashes and no constraint flag",
+    (_, build) => {
+      const cmd = build({ srcDirs: [], requirementsFile: lock }) ?? "";
+      expect(cmd).toContain("--require-hashes");
+      expect(cmd).not.toMatch(/--constraint|\s-c\s/);
+    },
+  );
+
+  it.each([
+    ["uv", _uvInstallCommand, "--constraint"],
+    ["pip", _pipInstallCommand, " -c "],
+  ])(
+    "%s: an unlocked install keeps the runtime constraints",
+    (_, build, flag) => {
+      const cmd = build({ srcDirs: [], requirementsFile: loose }) ?? "";
+      expect(cmd).toContain(flag);
+      expect(cmd).toContain("lambda-runtime-constraints.txt");
+      expect(cmd).not.toContain("--require-hashes");
+    },
+  );
+
+  it("the relock script compiles every lock under the runtime constraints", () => {
+    const script = fs.readFileSync(
+      path.join(__dirname, "../../../scripts/relock-python-requirements.sh"),
+      "utf-8",
+    );
+    expect(script).toContain(
+      "--constraint infra/lib/utils/lambda-runtime-constraints.txt",
+    );
+  });
+});
+
+describe("COA_PYTHON_BUNDLE_MANIFEST", () => {
+  let dir: string;
+  const saved = process.env.COA_PYTHON_BUNDLE_MANIFEST;
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "coa-bundle-manifest-"));
+  });
+
+  afterEach(() => {
+    if (saved === undefined) {
+      delete process.env.COA_PYTHON_BUNDLE_MANIFEST;
+    } else {
+      process.env.COA_PYTHON_BUNDLE_MANIFEST = saved;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function synthFunction(): Record<string, unknown> {
+    const app = new cdk.App({ context: { "aws:cdk:bundling-stacks": [] } });
+    const stack = new cdk.Stack(app, "ManifestTest");
+    const srcDirs = [fromRoot("libs/common/src")];
+    new lambda.Function(stack, "Fn", {
+      runtime: lambda.Runtime.PYTHON_3_12,
+      handler: "coa_common.constants.handler",
+      code: bundlePython({
+        srcDirs,
+        requirementsFile: fromRoot(
+          "packages/control-plane/requirements.lock.txt",
+        ),
+      }),
+    });
+    const fn = Template.fromStack(stack).findResources("AWS::Lambda::Function");
+    return Object.values(fn)[0] as Record<string, unknown>;
+  }
+
+  it("records each function's bundle inputs under the S3 key its template references", () => {
+    const manifest = path.join(dir, "bundles.jsonl");
+    process.env.COA_PYTHON_BUNDLE_MANIFEST = manifest;
+    const fn = synthFunction() as {
+      Properties: { Code: { S3Key: string } };
+    };
+    const entries = fs
+      .readFileSync(manifest, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(entries).toEqual([
+      {
+        objectKey: fn.Properties.Code.S3Key,
+        srcDirs: [fromRoot("libs/common/src")],
+        requirementsFile: fromRoot(
+          "packages/control-plane/requirements.lock.txt",
+        ),
+      },
+    ]);
+  });
+
+  function readManifest(manifest: string): Record<string, unknown>[] {
+    return fs
+      .readFileSync(manifest, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+  }
+
+  it("records one line per function when functions share a bundle, and null for no requirements", () => {
+    const manifest = path.join(dir, "bundles.jsonl");
+    process.env.COA_PYTHON_BUNDLE_MANIFEST = manifest;
+    const app = new cdk.App({ context: { "aws:cdk:bundling-stacks": [] } });
+    const stack = new cdk.Stack(app, "SharedBundle");
+    const code = bundlePython({ srcDirs: [fromRoot("libs/common/src")] });
+    for (const id of ["First", "Second"]) {
+      new lambda.Function(stack, id, {
+        runtime: lambda.Runtime.PYTHON_3_12,
+        handler: "coa_common.constants.handler",
+        code,
+      });
+    }
+    const keys = Object.values(
+      Template.fromStack(stack).findResources("AWS::Lambda::Function"),
+    ).map(
+      (fn) =>
+        (fn as { Properties: { Code: { S3Key: string } } }).Properties.Code
+          .S3Key,
+    );
+    const entry = {
+      objectKey: keys[0],
+      srcDirs: [fromRoot("libs/common/src")],
+      requirementsFile: null,
+    };
+    expect(new Set(keys).size).toBe(1);
+    expect(readManifest(manifest)).toEqual([entry, entry]);
+  });
+
+  it("writes nothing when the variable is unset", () => {
+    delete process.env.COA_PYTHON_BUNDLE_MANIFEST;
+    synthFunction();
+    expect(fs.readdirSync(dir)).toEqual([]);
   });
 });

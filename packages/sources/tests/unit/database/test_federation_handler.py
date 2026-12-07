@@ -50,6 +50,19 @@ def _secret_bound():
         yield require
 
 
+@pytest.fixture(autouse=True)
+def _connector_bound():
+    """Default the custom-connector namespace-binding re-check to "bound".
+
+    The CONNECTOR_BACKED cases below are about the queryable flip, not binding;
+    the real check calls lambda:ListTags, which the network guard refuses. The
+    binding re-check itself is covered in TestCustomConnectorBindingGate, which
+    patches this to refuse.
+    """
+    with patch(f"{MODULE}.require_connector_namespace_binding") as require:
+        yield require
+
+
 # The account every GLUE_DATABASE case below declares as its `catalogId`, and
 # the account `_deployment_account` pins the grant to — so a case is
 # same-account unless it says otherwise.
@@ -507,19 +520,19 @@ class TestUnhandledSubType:
         assert out == {"provisioned": False, "reason": "not-jdbc"}
         dao.update.assert_not_called()
 
-    def test_an_unrecognised_sub_type_is_a_no_op(self):
+    @pytest.mark.parametrize(
+        "source_sub_type",
+        [
+            pytest.param("SOMETHING_LEGACY", id="an_unrecognised_sub_type_is_a_no_op"),
+            # These never reach this pipeline; a row carrying one is mis-stored, and
+            # policing that is not this handler's job.
+            pytest.param("S3", id="a_documents_sub_type_is_a_no_op"),
+        ],
+    )
+    def test_sub_type_is_a_no_op(self, source_sub_type):
         from coa_sources.database.pipeline.federation_handler import handler
 
-        ctx, _ = _patch_dao({"sourceSubType": "SOMETHING_LEGACY"})
-        with ctx:
-            assert handler(_EVENT)["reason"] == "not-jdbc"
-
-    def test_a_documents_sub_type_is_a_no_op(self):
-        from coa_sources.database.pipeline.federation_handler import handler
-
-        # These never reach this pipeline; a row carrying one is mis-stored, and
-        # policing that is not this handler's job.
-        ctx, _ = _patch_dao({"sourceSubType": "S3"})
+        ctx, _ = _patch_dao({"sourceSubType": source_sub_type})
         with ctx:
             assert handler(_EVENT)["reason"] == "not-jdbc"
 
@@ -676,3 +689,147 @@ class TestScanTimeNamespaceBinding:
         ):
             handler(_EVENT)
         _secret_bound.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("reason", "retryable", "clears"),
+        [("not-listed", False, True), ("account-unresolved", True, False)],
+        ids=["definite-refusal-clears", "retryable-leaves-flag"],
+    )
+    def test_refusal_clears_queryable_only_when_not_retryable(self, _secret_bound, reason, retryable, clears):
+        """A definite refusal writes ``queryable: False`` (serve gates on it) before
+        re-raising; a retryable verdict leaves the flag for the next scan. The
+        binding error propagates either way.
+
+        The existing refusal test raises a plain RuntimeError, which
+        ``except SecretNamespaceBindingError`` does not catch, so it never reaches
+        this write.
+        """
+        # Take the classes from the module the handler imported them through: another
+        # test re-imports coa_common, and a fresh class would miss its isinstance check.
+        from coa_sources.database.pipeline.federation_handler import handler
+        from coa_sources.database.secret_binding import BindingVerdict, SecretNamespaceBindingError
+
+        _secret_bound.side_effect = SecretNamespaceBindingError(
+            f"Credential secret is not bound to namespace ns-1 [{reason}]",
+            BindingVerdict(ok=False, reason=reason, retryable=retryable),
+        )
+        ctx, dao = _patch_dao(_JDBC_ITEM)
+        with ctx, pytest.raises(SecretNamespaceBindingError):
+            handler(_EVENT)
+
+        if clears:
+            dao.update.assert_called_once()
+            assert dao.update.call_args.kwargs["update_fields"] == {"queryable": False}
+            assert dao.update.call_args.kwargs["condition"] == "attribute_exists(PK)"
+            assert dao.update.call_args.kwargs["raise_on_error"] is False
+        else:
+            dao.update.assert_not_called()
+
+    def test_logs_when_the_queryable_clear_does_not_land(self, _secret_bound, caplog):
+        """serve gates on the stored queryable flag, so a clear that does not land
+        leaves the source routable after a refusal — the case this change closes.
+        It must be logged, and the binding error must still be what propagates."""
+        import logging
+
+        from coa_sources.database.pipeline.federation_handler import handler
+
+        # Take the classes from the module the handler imported them through: another
+        # test re-imports coa_common, and a fresh class would miss its isinstance check.
+        from coa_sources.database.secret_binding import BindingVerdict, SecretNamespaceBindingError
+
+        _secret_bound.side_effect = SecretNamespaceBindingError(
+            "not bound [not-listed]", BindingVerdict(ok=False, reason="not-listed")
+        )
+        ctx, dao = _patch_dao(_JDBC_ITEM)
+        dao.update.return_value = False  # update(..., raise_on_error=False) reports it did not land
+        with ctx, caplog.at_level(logging.WARNING, logger=MODULE), pytest.raises(SecretNamespaceBindingError):
+            handler(_EVENT)
+        failed = [r for r in caplog.records if "federation_queryable_clear_failed" in r.getMessage()]
+        assert len(failed) == 1
+
+    def test_a_failing_clear_does_not_replace_the_binding_error(self, _secret_bound):
+        """A BotoCoreError from the clear's update_item is not caught by the DAO, so
+        it would otherwise replace the binding error the operator needs to see. It
+        must be swallowed and the SecretNamespaceBindingError re-raised unchanged."""
+        # Take the classes from the module the handler imported them through: another
+        # test re-imports coa_common, and a fresh class would miss its isinstance check.
+        from coa_sources.database.pipeline.federation_handler import handler
+        from coa_sources.database.secret_binding import BindingVerdict, SecretNamespaceBindingError
+
+        _secret_bound.side_effect = SecretNamespaceBindingError(
+            "not bound [not-listed]", BindingVerdict(ok=False, reason="not-listed")
+        )
+        ctx, dao = _patch_dao(_JDBC_ITEM)
+        dao.update.side_effect = RuntimeError("ddb update_item boom")
+        with ctx, pytest.raises(SecretNamespaceBindingError):
+            handler(_EVENT)
+
+
+@pytest.mark.unit
+class TestCustomConnectorBindingGate:
+    """The federation step re-checks a CUSTOM_CONNECTOR's namespace binding from
+    the STORED ARN before it writes ``queryable: True``, mirroring the Glue
+    branch's ownership re-check. On refusal it writes ``queryable: false`` (serve
+    gates on that attribute) and fails the step with the client-safe message."""
+
+    _ITEM = {
+        "sourceSubType": "CUSTOM_CONNECTOR",
+        "athenaDataCatalogName": "coadevds_abc123",
+        "configuration": json.dumps(
+            {
+                "connectorFunctionArn": "arn:aws:lambda:us-east-1:111122223333:function:acme",
+                "databaseName": "widgets",
+            }
+        ),
+    }
+
+    def test_refusal_writes_queryable_false_and_fails_the_step(self, _connector_bound):
+        from coa_sources.database.connector_binding import ConnectorBindingError
+        from coa_sources.database.pipeline.federation_handler import handler
+
+        _connector_bound.side_effect = ConnectorBindingError("The connector Lambda is not bound to namespace 'ns-1'.")
+        ctx, dao = _patch_dao(self._ITEM)
+        with ctx, pytest.raises(ConnectorBindingError):
+            handler(_EVENT)
+        # queryable: false written so serve stops routing to the catalog.
+        assert dao.update.call_args.kwargs["update_fields"] == {"queryable": False}
+
+    def test_refusal_logs_when_the_queryable_false_write_does_not_land(self, _connector_bound, caplog):
+        """serve gates on the stored queryable flag, so a write that fails leaves it
+        routing to an unbound connector. The failure must be logged, not ignored."""
+        import logging
+
+        from coa_sources.database.connector_binding import ConnectorBindingError
+        from coa_sources.database.pipeline.federation_handler import handler
+
+        _connector_bound.side_effect = ConnectorBindingError("The connector Lambda is not bound to namespace 'ns-1'.")
+        ctx, dao = _patch_dao(self._ITEM)
+        dao.update.return_value = False  # update(..., raise_on_error=False) reports it did not land
+        with ctx, caplog.at_level(logging.WARNING, logger=MODULE), pytest.raises(ConnectorBindingError):
+            handler(_EVENT)
+        assert dao.update.call_args.kwargs["update_fields"] == {"queryable": False}
+        failed = [r for r in caplog.records if "custom_connector_disable_failed" in r.getMessage()]
+        assert len(failed) == 1
+
+    def test_a_bound_connector_is_marked_queryable(self, _connector_bound):
+        from coa_sources.database.pipeline.federation_handler import handler
+
+        ctx, dao = _patch_dao(self._ITEM)
+        with ctx:
+            out = handler(_EVENT)
+        assert out == {"provisioned": False, "reason": "connector-backed", "queryable": True}
+        assert dao.update.call_args.kwargs["update_fields"] == {"queryable": True}
+        # Re-checked with the STORED ARN.
+        _connector_bound.assert_called_once()
+        assert _connector_bound.call_args.args[0].endswith("function:acme")
+
+    def test_databricks_is_not_tag_bound(self, _connector_bound):
+        """DATABRICKS_SQL_WAREHOUSE is connector-backed but bound through the
+        customer's role, not a per-function tag, so the tag check must not run."""
+        from coa_sources.database.pipeline.federation_handler import handler
+
+        ctx, _ = _patch_dao({"sourceSubType": "DATABRICKS_SQL_WAREHOUSE", "athenaDataCatalogName": "coadevds_x"})
+        with ctx:
+            out = handler(_EVENT)
+        assert out["queryable"] is True
+        _connector_bound.assert_not_called()

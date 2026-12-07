@@ -1,156 +1,18 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for _persist_induced_to_s3 and /datasources/induced endpoint."""
+"""Unit tests for what proposals persist to S3, and the /datasources/induced endpoint.
 
-from unittest.mock import MagicMock, patch
+schema.sql and the VKG ontology, the constraints artifact a review saves, and the single writer of the SHACL
+runtime artifacts.
+"""
+
+from unittest.mock import patch
 
 import pytest
 from coa_ontology.inducer.services.data_catalog import CatalogColumn, CatalogConstraint, CatalogTable
 
 pytestmark = pytest.mark.unit
-
-# Each stored mapping is a standalone Turtle document (persist refuses one it cannot parse).
-_R2RML_PREFIXES = "@prefix rr: <http://www.w3.org/ns/r2rml#> .\n@prefix : <http://ex.org/> .\n"
-
-
-class TestPersistInducedToS3:
-    """Tests for proposals._persist_induced_to_s3."""
-
-    @patch("boto3.client")
-    @patch("coa_ontology.stores.neptune_db_graph._gsp_get_turtle")
-    @patch("coa_ontology.proposals.dynamo_store")
-    def test_writes_ontology_and_r2rml(self, mock_dynamo, mock_gsp, mock_s3_client):
-        from coa_ontology.proposals import _persist_induced_to_s3
-
-        mock_gsp.return_value = "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n:Claim a owl:Class ."
-        mock_dynamo.list_proposals.return_value = [
-            {"r2rml_turtle": _R2RML_PREFIXES + ":TM1 a rr:TriplesMap ."},
-            {"r2rml_turtle": _R2RML_PREFIXES + ":TM2 a rr:TriplesMap ."},
-        ]
-        mock_s3 = MagicMock()
-        mock_s3_client.return_value = mock_s3
-
-        _persist_induced_to_s3(
-            "http://example.org/ns/test/onto#",
-            "my-namespace",
-            "https://coa.amazon.com/graph/my-namespace/encoded-uri",
-        )
-
-        assert mock_s3.put_object.call_count == 4
-        calls = mock_s3.put_object.call_args_list
-        # induced/ writes
-        assert calls[0].kwargs["Key"].endswith(".ttl")
-        assert "my-namespace/induced/" in calls[0].kwargs["Key"]
-        assert b"owl:Class" in calls[0].kwargs["Body"]
-        assert calls[1].kwargs["Key"].endswith(".r2rml.ttl")
-        assert b"TriplesMap" in calls[1].kwargs["Body"]
-        # latest/ writes (VKG consumption)
-        assert calls[2].kwargs["Key"] == "ontologies/my-namespace/latest/ontology.ttl"
-        assert b"owl:Class" in calls[2].kwargs["Body"]
-        assert calls[3].kwargs["Key"] == "ontologies/my-namespace/latest/mappings.r2rml"
-        assert b"TriplesMap" in calls[3].kwargs["Body"]
-
-    @patch("boto3.client")
-    @patch("coa_ontology.stores.neptune_db_graph._gsp_get_turtle")
-    @patch("coa_ontology.proposals.dynamo_store")
-    def test_skips_when_no_turtle(self, mock_dynamo, mock_gsp, mock_s3_client):
-        from coa_ontology.proposals import _persist_induced_to_s3
-
-        mock_gsp.return_value = None
-        mock_s3 = MagicMock()
-        mock_s3_client.return_value = mock_s3
-
-        _persist_induced_to_s3("http://x.org/o#", "ns", "https://graph/uri")
-        mock_s3.put_object.assert_not_called()
-
-    @patch("boto3.client")
-    @patch("coa_ontology.stores.neptune_db_graph._gsp_get_turtle")
-    @patch("coa_ontology.proposals.dynamo_store")
-    def test_skips_r2rml_when_none(self, mock_dynamo, mock_gsp, mock_s3_client):
-        from coa_ontology.proposals import _persist_induced_to_s3
-
-        mock_gsp.return_value = ":X a owl:Class ."
-        mock_dynamo.list_proposals.return_value = [{"r2rml_turtle": ""}]
-        mock_s3 = MagicMock()
-        mock_s3_client.return_value = mock_s3
-
-        _persist_induced_to_s3("http://x.org/o#", "ns", "https://graph/uri")
-        # induced ontology + latest ontology (no r2rml)
-        assert mock_s3.put_object.call_count == 2
-        keys = [c.kwargs["Key"] for c in mock_s3.put_object.call_args_list]
-        assert any("induced/" in k for k in keys)
-        assert any("latest/ontology.ttl" in k for k in keys)
-
-    @patch("boto3.client")
-    @patch("coa_ontology.stores.neptune_db_graph._gsp_get_turtle")
-    @patch("coa_ontology.proposals.dynamo_store")
-    def test_deduplicates_prefixes(self, mock_dynamo, mock_gsp, mock_s3_client):
-        from coa_ontology.proposals import _persist_induced_to_s3
-
-        mock_gsp.return_value = ":X a owl:Class ."
-        mock_dynamo.list_proposals.return_value = [
-            {"r2rml_turtle": _R2RML_PREFIXES + ":TM1 a rr:TriplesMap ."},
-            {"r2rml_turtle": _R2RML_PREFIXES + ":TM2 a rr:TriplesMap ."},
-        ]
-        mock_s3 = MagicMock()
-        mock_s3_client.return_value = mock_s3
-
-        _persist_induced_to_s3("http://x.org/o#", "ns", "https://graph/uri")
-
-        # Check the induced r2rml (index 1)
-        r2rml_body = mock_s3.put_object.call_args_list[1].kwargs["Body"].decode()
-        assert r2rml_body.count("@prefix rr:") == 1
-        assert ":TM1" in r2rml_body
-        assert ":TM2" in r2rml_body
-        # Check the latest r2rml (index 3) has same content
-        latest_r2rml = mock_s3.put_object.call_args_list[3].kwargs["Body"].decode()
-        assert latest_r2rml == r2rml_body
-
-    @patch("boto3.client")
-    @patch("coa_ontology.stores.neptune_db_graph._gsp_get_turtle")
-    @patch("coa_ontology.proposals.dynamo_store")
-    def test_deduplicates_triplesmaps_across_proposals(self, mock_dynamo, mock_gsp, mock_s3_client):
-        from coa_ontology.proposals import _persist_induced_to_s3
-
-        # Two proposals both define TriplesMap_Claim with a logicalTable
-        r2rml_common = (
-            "@prefix rr: <http://www.w3.org/ns/r2rml#> .\n"
-            "@prefix ind: <http://ex.org/> .\n"
-            "ind:TriplesMap_Claim a rr:TriplesMap ;\n"
-            '    rr:logicalTable [ rr:tableName "\\"claim\\"" ] .\n'
-        )
-        mock_gsp.return_value = "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n<http://ex.org/Claim> a owl:Class ."
-        mock_dynamo.list_proposals.return_value = [
-            {"r2rml_turtle": r2rml_common},
-            {"r2rml_turtle": r2rml_common},
-        ]
-        mock_s3 = MagicMock()
-        mock_s3_client.return_value = mock_s3
-
-        _persist_induced_to_s3("http://x.org/o#", "ns", "https://graph/uri")
-
-        # The latest R2RML (index 3) should have TriplesMap_Claim only once
-        latest_r2rml = mock_s3.put_object.call_args_list[3].kwargs["Body"].decode()
-        assert latest_r2rml.count("TriplesMap_Claim") >= 1
-        # Ontop would fail if there are 2 logicalTable nodes — verify only 1
-        assert latest_r2rml.count("tableName") == 1
-
-    @patch("boto3.client")
-    @patch("coa_ontology.stores.neptune_db_graph._gsp_get_turtle")
-    @patch("coa_ontology.proposals.dynamo_store")
-    def test_raises_on_s3_error(self, mock_dynamo, mock_gsp, mock_s3_client):
-        """An S3 write failure raises so the accept step can retry."""
-        from coa_ontology.proposals import _persist_induced_to_s3
-
-        mock_gsp.return_value = ":X a owl:Class ."
-        mock_dynamo.list_proposals.return_value = []
-        mock_s3 = MagicMock()
-        mock_s3.put_object.side_effect = Exception("S3 boom")
-        mock_s3_client.return_value = mock_s3
-
-        with pytest.raises(Exception, match="S3 boom"):
-            _persist_induced_to_s3("http://x.org/o#", "ns", "https://graph/uri")
 
 
 class TestGenerateSchemaSql:
@@ -189,39 +51,6 @@ class TestGenerateSchemaSql:
         mock_fetch.side_effect = RuntimeError("catalog endpoint 503")
         with pytest.raises(SchemaSqlGenerationError, match="RuntimeError: catalog endpoint 503"):
             _generate_schema_sql("ns", "http://x.org/o#")
-
-
-class TestPersistSchemaSqlFailureIsNonFatalButVisible:
-    """A schema.sql generation failure during persist logs at ERROR, writes no
-    schema.sql, and does not crash persist.
-    """
-
-    @patch("coa_ontology.proposals._generate_schema_sql")
-    @patch("boto3.client")
-    @patch("coa_ontology.stores.neptune_db_graph._gsp_get_turtle")
-    @patch("coa_ontology.proposals.dynamo_store")
-    def test_generation_failure_logs_error_and_skips_schema_sql(
-        self, mock_dynamo, mock_gsp, mock_s3_client, mock_gen, caplog
-    ):
-        import logging
-
-        from coa_ontology.proposals import SchemaSqlGenerationError, _persist_induced_to_s3
-
-        mock_gsp.return_value = ":X a owl:Class ."
-        mock_dynamo.list_proposals.return_value = []
-        mock_s3 = MagicMock()
-        mock_s3_client.return_value = mock_s3
-        mock_gen.side_effect = SchemaSqlGenerationError("RuntimeError: catalog endpoint 503")
-
-        with caplog.at_level(logging.ERROR):
-            # Must not raise — persist stays best-effort.
-            _persist_induced_to_s3("http://x.org/o#", "ns", "https://graph/uri")
-
-        # No schema.sql was written (generation failed).
-        keys = [c.kwargs["Key"] for c in mock_s3.put_object.call_args_list]
-        assert not any(k.endswith("schema.sql") for k in keys)
-        # But the failure is visible as an ERROR log, not silently swallowed.
-        assert any("schema.sql generation FAILED" in r.message for r in caplog.records)
 
 
 class TestListInducedDatasources:
@@ -385,6 +214,42 @@ class TestCleanOntologyForVkg:
         # name should remain xsd:string (already matches)
         assert "string" in result
 
+    @pytest.mark.parametrize(
+        "literal_range",
+        [
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#PlainLiteral",
+            "http://www.w3.org/2000/01/rdf-schema#Literal",
+        ],
+    )
+    def test_aligns_a_non_xsd_literal_range_with_r2rml_datatype(self, literal_range):
+        """Ontop's copy must carry the column's datatype whatever literal range the ontology gives the property."""
+        from coa_ontology.proposals import _clean_ontology_for_vkg
+        from rdflib import Graph, URIRef
+        from rdflib.namespace import RDFS, XSD
+
+        ontology = f"""
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+<http://ex.org/amount> a owl:DatatypeProperty ;
+    rdfs:range <{literal_range}> .
+<http://ex.org/Target> a owl:Class .
+<http://ex.org/buyer> a owl:ObjectProperty ;
+    rdfs:range <http://ex.org/Target> .
+"""
+        r2rml = """
+@prefix rr: <http://www.w3.org/ns/r2rml#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+<http://ex.org/POM_Amount> rr:predicate <http://ex.org/amount> ;
+    rr:objectMap <http://ex.org/POM_Amount/OM> .
+<http://ex.org/POM_Amount/OM> rr:column "amount" ;
+    rr:datatype xsd:decimal .
+"""
+        g = Graph().parse(data=_clean_ontology_for_vkg(ontology, r2rml_turtle=r2rml), format="turtle")
+        assert set(g.objects(URIRef("http://ex.org/amount"), RDFS.range)) == {XSD.decimal}
+        # A class range is not a literal range: it is never replaced.
+        assert set(g.objects(URIRef("http://ex.org/buyer"), RDFS.range)) == {URIRef("http://ex.org/Target")}
+
     def test_r2rml_alignment_no_op_when_no_r2rml(self):
         from coa_ontology.proposals import _clean_ontology_for_vkg
 
@@ -466,7 +331,7 @@ class TestCleanOntologyForVkg:
 
 
 class TestSqlIdent:
-    """Tests for sql_ident — SQL-delimited identifier formatting (Option B).
+    """Tests for sql_ident — SQL-delimited identifier formatting.
 
     Identifiers are preserved verbatim and wrapped in double quotes; nothing is
     stripped, lowercased, or otherwise mangled, so the emitted SQL matches the
@@ -692,99 +557,86 @@ class TestTablesToH2Ddl:
         assert '"."orders"' not in ddl
 
 
-class TestSubstepFailureVisibility:
-    """A failing accept substep raises instead of swallowing its error.
+class TestAcceptDoesNotPublishShacl:
+    """Neither an accept nor a deployment writes the SHACL runtime artifacts.
 
-    reconcile_counts and the EventBridge notify are non-fatal retried steps;
-    a schema.sql failure is logged at ERROR and does not fail persist.
+    ``rules_store.publish`` is the ONLY writer of ``latest/{constraints,rules}_shacl.ttl``. An
+    accept-time SHACL writer (``_compile_and_persist_shacl``) raced it for the same two S3 keys (each
+    writer's full overwrite erased the other's checks) and enforced induced constraints that never
+    entered the Rules store, bypassing steward review. An accept publishes an ontology version and
+    writes nothing to ``latest/``; a deployment copies the version's VKG files there
+    (``versions.storage.VKG_FILES``) and leaves every other ``latest/`` file, so a store-published
+    artifact survives both.
     """
 
-    def test_reconcile_counts_raises_so_the_wrapper_can_retry(self):
-        """Must RAISE, not swallow. Non-fatality is the caller's declaration
-        (``_run_accept_step(..., fatal=False)``); a step that catches its own
-        exception makes the wrapper's 3-attempt retry silently never happen."""
-        from coa_ontology.proposals import _reconcile_counts
+    def test_a_deployment_writes_no_shacl_artifacts(self, versions_aws):
+        from coa_common.constants import ONTOLOGY_ARTIFACT_SHACL, ONTOLOGY_ARTIFACT_SHACL_RULES
+        from coa_ontology.versions import storage
 
-        with (
-            patch(
-                "coa_ontology.stores.build_stores",
-                side_effect=RuntimeError("neptune down"),
-            ),
-            pytest.raises(RuntimeError, match="neptune down"),
-        ):
-            _reconcile_counts("http://x.org/o#", "ns", "https://graph/uri")
+        shacl = (ONTOLOGY_ARTIFACT_SHACL, ONTOLOGY_ARTIFACT_SHACL_RULES)
+        assert not set(shacl) & set(storage.VKG_FILES.values())
+        for name in shacl:
+            versions_aws.s3.put_object(
+                Bucket=versions_aws.bucket, Key=storage.latest_key("ns-1", name), Body=b"published"
+            )
+        files = {"vkg/ontology.ttl": "<a> <b> <c> .\n", "mappings.r2rml": "<m> <n> <o> .\n"}
+        storage.write_snapshot("ns-1", 1, files, '{"files": {"vkg/ontology.ttl": {}, "mappings.r2rml": {}}}')
 
-    def test_reconcile_counts_reports_nothing_to_do_as_false(self):
-        """``False`` is reserved for 'genuinely nothing to reconcile' (no counts
-        from the backend) — checkpointed ``skipped``, not a false ``done``."""
-        from coa_ontology.proposals import _reconcile_counts
+        storage.publish_to_latest("ns-1", 1)
+        # The VKG payload is written...
+        assert storage.read_latest("ns-1", "ontology.ttl") == files["vkg/ontology.ttl"]
+        # ...and undeploying clears it, but neither touches the SHACL artifacts.
+        storage.clear_latest("ns-1")
+        assert [storage.read_latest("ns-1", name) for name in shacl] == ["published", "published"]
 
-        graph = MagicMock()
-        graph.count_classes_and_properties.return_value = {}
-        with (
-            patch("coa_ontology.stores.build_stores", return_value=(graph, MagicMock())),
-            patch("coa_ontology.proposals.dynamo_store"),
-        ):
-            assert _reconcile_counts("http://x.org/o#", "ns", "https://graph/uri") is False
+    def test_compile_and_persist_shacl_removed(self):
+        """The accept-time SHACL writer is gone (regression guard: single publisher)."""
+        from coa_ontology import proposals
 
-    def test_reconcile_counts_reports_success_as_true(self):
-        from coa_ontology.proposals import _reconcile_counts
+        assert not hasattr(proposals, "_compile_and_persist_shacl"), (
+            "accept-time SHACL writer must stay removed; latest/*_shacl.ttl is written only by rules_store.publish"
+        )
 
-        graph = MagicMock()
-        graph.count_classes_and_properties.return_value = {"classes": 3, "properties": 4}
-        with (
-            patch("coa_ontology.stores.build_stores", return_value=(graph, MagicMock())),
-            patch("coa_ontology.proposals.dynamo_store"),
-        ):
-            assert _reconcile_counts("http://x.org/o#", "ns", "https://graph/uri") is True
 
-    def test_emit_ontology_published_raises_so_the_wrapper_can_retry(self):
-        """A lost VKG-reload signal must be retried, not swallowed on attempt 1:
-        S3 is correct but VKG keeps serving the previous payload."""
-        from coa_ontology.proposals import _emit_ontology_published
+class TestConstraintsArtifactFollowsTheEditWrite:
+    """``update_proposal`` writes a reviewed constraint config only once the conditional edit write took the edit.
 
-        with (
-            patch("boto3.client") as mock_client,
-            pytest.raises(RuntimeError, match="eventbridge down"),
-        ):
-            mock_client.return_value.put_events.side_effect = RuntimeError("eventbridge down")
-            _emit_ontology_published("ns", "v1")
+    The ``constraints`` artifact has one key, not one under ``revisions/``: written first, an edit the write
+    refuses (an accept or a designer open landed after the route's read) would still change what an accept
+    publishes.
+    """
 
-    def test_emit_ontology_published_raises_on_partial_failure(self):
-        """FailedEntryCount > 0 is a failure even though put_events returned 200,
-        so it must raise into the retry like any other transient failure."""
-        from coa_ontology.proposals import _emit_ontology_published
+    @staticmethod
+    def _stub(monkeypatch, rows, update_row):
+        from coa_ontology import proposals
 
-        with (
-            patch("boto3.client") as mock_client,
-            pytest.raises(RuntimeError, match="FailedEntryCount=1"),
-        ):
-            mock_client.return_value.put_events.return_value = {"FailedEntryCount": 1, "Entries": [{"ErrorCode": "x"}]}
-            _emit_ontology_published("ns", "v1")
+        writes: list[str] = []
+        monkeypatch.setattr(
+            proposals.dynamo_store,
+            "get_proposal_by_id",
+            lambda pid, namespace="default", **_: {"proposal_id": pid, "metadata": {}, "status": next(rows)},
+        )
+        monkeypatch.setattr(proposals.dynamo_store, "put_proposal_constraints", lambda *_: writes.append("constraints"))
+        monkeypatch.setattr(proposals.dynamo_store, "update_proposal", lambda *_, **__: update_row(writes))
+        return proposals, writes
 
-    def test_emit_ontology_published_reports_success_as_true(self):
-        from coa_ontology.proposals import _emit_ontology_published
+    def test_the_artifact_is_written_after_the_row(self, monkeypatch):
+        proposals, writes = self._stub(monkeypatch, iter(["pending"]), lambda writes: writes.append("row"))
+        body = proposals.UpdateProposalRequest(proposal_id="p1", constraint_config={"classes": []})
+        assert proposals.update_proposal(body, namespace="ns") == {"proposal_id": "p1", "status": "updated"}
+        assert writes == ["row", "constraints"]
 
-        with patch("boto3.client") as mock_client:
-            mock_client.return_value.put_events.return_value = {"FailedEntryCount": 0, "Entries": [{"EventId": "e1"}]}
-            assert _emit_ontology_published("ns", "v1") is True
+    def test_an_edit_the_write_refuses_leaves_the_artifact_alone(self, monkeypatch):
+        from botocore.exceptions import ClientError
+        from fastapi import HTTPException
 
-    def test_persist_no_longer_emits_the_event_itself(self):
-        """notify_vkg is its own retried step; persist must do S3 writes only,
-        so a lost notification can't be hidden inside a successful persist."""
-        from coa_ontology.proposals import _persist_induced_to_s3
+        def refuse(_writes):
+            raise ClientError({"Error": {"Code": "ConditionalCheckFailedException", "Message": "x"}}, "UpdateItem")
 
-        with (
-            patch("boto3.client") as mock_client,
-            patch(
-                "coa_ontology.stores.neptune_db_graph._gsp_get_turtle",
-                return_value=":X a owl:Class .",
-            ),
-            patch("coa_ontology.proposals.dynamo_store") as mock_ds,
-            patch("coa_ontology.proposals._generate_schema_sql", return_value=None),
-            patch("coa_ontology.proposals._emit_ontology_published") as mock_emit,
-        ):
-            mock_ds.list_proposals.return_value = []
-            mock_client.return_value = MagicMock()
-            _persist_induced_to_s3("http://x.org/o#", "ns", "https://graph/uri")
-        mock_emit.assert_not_called()
+        # The route reads the proposal in review; the row read again after the lost write is being accepted.
+        proposals, writes = self._stub(monkeypatch, iter(["pending", "accepting"]), refuse)
+        body = proposals.UpdateProposalRequest(proposal_id="p1", constraint_config={"classes": []})
+        with pytest.raises(HTTPException) as exc:
+            proposals.update_proposal(body, namespace="ns")
+        assert exc.value.status_code == 409
+        assert writes == []

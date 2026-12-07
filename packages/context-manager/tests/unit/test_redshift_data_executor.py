@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from unittest.mock import AsyncMock, MagicMock
 
@@ -18,6 +19,7 @@ from coa_serve.clients.redshift_data import (
     RedshiftTimeoutError,
 )
 from coa_serve.clients.sources_registry import SQLNamespaceScope
+from coa_serve.tier2.sql_firewall import UnsafeSQLError
 
 
 def _make_executor(client: MagicMock) -> RedshiftDataAPIExecutor:
@@ -128,16 +130,6 @@ class TestFailureLogsOmitSql:
         # sqlglot error messages echo a snippet of the offending SQL.
         raise sqlglot.errors.ParseError(f"Invalid expression. Line 1.\n  {cls._SQL}")
 
-    def test_transpile_failure_logs_length_not_sql(self, monkeypatch):
-        monkeypatch.setattr("coa_serve.clients.redshift_data.sqlglot.transpile", self._boom)
-        with structlog.testing.capture_logs() as logs:
-            assert RedshiftDataAPIExecutor._transpile_to_redshift(self._SQL) == self._SQL
-        event = next(log for log in logs if log["event"] == "redshift_trino_transpile_failed")
-        assert "sql" not in event
-        assert event["sql_len"] == len(self._SQL)
-        assert event["error_type"] == "ParseError"
-        assert "alice@example.com" not in repr(logs)
-
     def test_rewrite_parse_failure_logs_length_not_sql(self, monkeypatch):
         monkeypatch.setattr("coa_serve.clients.redshift_data.sqlglot.parse_one", self._boom)
         with structlog.testing.capture_logs() as logs, pytest.raises(RedshiftQueryError) as raised:
@@ -162,7 +154,7 @@ class TestFailureLogsOmitSql:
 
 @pytest.mark.unit
 class TestNonSqlglotErrorsPropagate:
-    """Only sqlglot failures fall back to the input SQL; a genuine bug must surface."""
+    """Programming errors propagate instead of being classified as SQL failures."""
 
     @staticmethod
     def _bug(*_args, **_kwargs):
@@ -208,6 +200,29 @@ class TestTranspileAndLimit:
         assert "2000" in out
         assert out.rstrip().upper().endswith("LIMIT 1000")
 
+    async def test_execute_prepared_submits_exact_sql_without_rewriting(self):
+        executor = _make_executor(MagicMock())
+        prepared = 'SELECT id FROM awsdatacatalog."sales"."claims" LIMIT 7'
+        executor._resolve_workgroup_and_database = AsyncMock(side_effect=AssertionError("unexpected re-resolution"))
+        executor._authorize_rewritten_sql = AsyncMock()
+        executor._start_statement = AsyncMock(return_value="statement-1")
+        executor._wait_for_completion = AsyncMock()
+        executor._get_results = AsyncMock(return_value=([], ["id"], False))
+
+        result = await executor.execute_prepared(
+            prepared,
+            namespace="demo",
+            data_source_id="ds-redshift",
+            workgroup="serve-workgroup",
+            glue_database="sales",
+            max_rows=7,
+        )
+
+        executor._resolve_workgroup_and_database.assert_not_awaited()
+        executor._authorize_rewritten_sql.assert_awaited_once_with(prepared, "demo", "sales", None)
+        executor._start_statement.assert_awaited_once_with(prepared, "serve-workgroup")
+        assert result.sql == prepared
+
 
 @pytest.mark.unit
 class TestRecordToDict:
@@ -223,6 +238,16 @@ class TestRecordToDict:
 @pytest.mark.unit
 class TestStateMachine:
     """describe_statement polling → FINISHED / FAILED / timeout classification."""
+
+    @pytest.fixture(
+        params=[
+            (RedshiftDataAPIExecutor.execute, "SELECT id FROM claims"),
+            (RedshiftDataAPIExecutor.execute_prepared, 'SELECT id FROM awsdatacatalog."insurance_lake".claims LIMIT 7'),
+        ],
+        ids=["ordinary", "prepared"],
+    )
+    def execution_case(self, request):
+        return request.param
 
     async def test_finished_returns_rows(self):
         client = MagicMock()
@@ -242,6 +267,21 @@ class TestStateMachine:
         assert result.columns == ["n"]
         # The executor tags the result so the serve trace can report the engine.
         assert result.engine == "redshift"
+
+    async def test_the_result_names_the_statement_redshift_ran(self):
+        """The console showed the SQL from before the executor capped and rewrote it."""
+        client = MagicMock()
+        client.execute_statement.return_value = {"Id": "stmt-1"}
+        client.describe_statement.return_value = {"Status": "FINISHED"}
+        client.get_statement_result.return_value = {"ColumnMetadata": [{"label": "id"}], "Records": []}
+        ex = _make_executor(client)
+        ex._resolve_workgroup_and_database = AsyncMock(return_value=("my-wg", "insurance_lake"))
+
+        result = await ex.execute(
+            "SELECT id FROM claims", namespace="ns", data_source_id="src", max_rows=1001, timeout_seconds=5
+        )
+        sent = client.execute_statement.call_args.kwargs["Sql"]
+        assert result.sql == sent and "LIMIT 1001" in sent and "awsdatacatalog" in sent
 
     async def test_failed_statement_raises_query_error(self):
         client = MagicMock()
@@ -263,6 +303,52 @@ class TestStateMachine:
 
         with pytest.raises(RedshiftTimeoutError):
             await ex.execute("SELECT id FROM claims", namespace="ns", data_source_id="src", timeout_seconds=1)
+
+    async def test_timeout_cancels_the_statement(self, execution_case):
+        execute, sql = execution_case
+        client = MagicMock()
+        client.execute_statement.return_value = {"Id": "stmt-4"}
+        client.describe_statement.return_value = {"Status": "STARTED"}
+        ex = _make_executor(client)
+        ex._resolve_workgroup_and_database = AsyncMock(return_value=("my-wg", "insurance_lake"))
+
+        with pytest.raises(RedshiftTimeoutError):
+            await execute(ex, sql, namespace="ns", data_source_id="src", timeout_seconds=1)
+
+        await _until(lambda: client.cancel_statement.called)
+        client.cancel_statement.assert_called_once_with(Id="stmt-4")
+
+    async def test_a_caller_that_stops_waiting_cancels_the_statement(self, execution_case):
+        execute, sql = execution_case
+        client = MagicMock()
+        client.execute_statement.return_value = {"Id": "stmt-5"}
+        client.describe_statement.return_value = {"Status": "STARTED"}
+        ex = _make_executor(client)
+        ex._resolve_workgroup_and_database = AsyncMock(return_value=("my-wg", "insurance_lake"))
+
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(
+                execute(ex, sql, namespace="ns", data_source_id="src", timeout_seconds=30),
+                timeout=0.5,
+            )
+
+        await _until(lambda: client.cancel_statement.called)
+        client.cancel_statement.assert_called_once_with(Id="stmt-5")
+
+    async def test_a_finished_statement_is_not_cancelled(self):
+        client = MagicMock()
+        client.execute_statement.return_value = {"Id": "stmt-6"}
+        client.describe_statement.return_value = {"Status": "FINISHED"}
+        client.get_statement_result.return_value = {
+            "ColumnMetadata": [{"label": "id"}],
+            "Records": [[{"longValue": 1}]],
+        }
+        ex = _make_executor(client)
+        ex._resolve_workgroup_and_database = AsyncMock(return_value=("my-wg", "insurance_lake"))
+
+        await ex.execute("SELECT id FROM claims", namespace="ns", data_source_id="src", timeout_seconds=5)
+
+        client.cancel_statement.assert_not_called()
 
     async def test_missing_workgroup_raises_value_error(self):
         client = MagicMock()
@@ -292,6 +378,14 @@ class TestStateMachine:
             )
 
         client.execute_statement.assert_not_called()
+
+
+async def _until(predicate, timeout: float = 2.0) -> None:
+    """Wait for a background executor call to land (the cancel is submitted, not awaited)."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not predicate() and loop.time() < deadline:
+        await asyncio.sleep(0.02)
 
 
 @pytest.mark.unit
@@ -361,6 +455,35 @@ class TestFederatedCatalogNeverReachesAwsDataCatalog:
             client.describe_statement.return_value = {"Status": "FINISHED"}
             client.get_statement_result.return_value = {"ColumnMetadata": [{"label": "id"}], "Records": []}
         return ex, client
+
+    async def test_transpile_failure_never_submits_or_logs_sql(self, monkeypatch):
+        ex, client = self._executor(set(), set(), ok=True)
+        monkeypatch.setattr("coa_serve.clients.redshift_data.sqlglot.transpile", TestFailureLogsOmitSql._boom)
+        with structlog.testing.capture_logs() as logs, pytest.raises(RedshiftQueryError, match="Unable to transpile"):
+            await ex.execute(TestFailureLogsOmitSql._SQL, namespace="tenant-a", data_source_id="src")
+        client.execute_statement.assert_not_called()
+        event = next(log for log in logs if log["event"] == "redshift_trino_transpile_failed")
+        assert event["error_type"] == "ParseError" and "alice@example.com" not in repr(logs)
+
+    async def test_two_read_only_statements_are_refused_before_submission(self):
+        ex, client = self._executor(set(), set(), ok=True)
+        with pytest.raises(UnsafeSQLError, match="single SQL statement"):
+            await ex.execute("SELECT 1; SELECT 2", namespace="tenant-a", data_source_id="src")
+        client.execute_statement.assert_not_called()
+
+    async def test_rewritten_batch_is_refused_before_submission(self, monkeypatch):
+        ex, client = self._executor(set(), set(), ok=True)
+        monkeypatch.setattr(ex, "_prepare_sql", lambda *_: "SELECT 1; SELECT 2")
+        with pytest.raises(RedshiftQueryError, match="single SQL statement"):
+            await ex.execute("SELECT 1", namespace="tenant-a", data_source_id="src")
+        client.execute_statement.assert_not_called()
+
+    @pytest.mark.parametrize("suffix", ["; -- finished;", " /* note; */", " -- done;"])
+    async def test_literal_and_comment_semicolons_preserve_one_capped_statement(self, suffix):
+        ex, client = self._executor(set(), set(), ok=True)
+        await ex.execute("SELECT 'a;b' FROM claims" + suffix, namespace="tenant-a", data_source_id="src", max_rows=3)
+        parsed = sqlglot.parse_one(client.execute_statement.call_args.kwargs["Sql"], read="redshift")
+        assert parsed.expressions[0].this == "a;b" and parsed.args["limit"].expression.this == "3"
 
     @pytest.mark.parametrize(
         ("sql", "native", "federated"),
@@ -451,8 +574,6 @@ class TestFederatedCatalogNeverReachesAwsDataCatalog:
         assert lookup.await_count == 0
 
     async def test_sql_the_rewriter_cannot_parse_is_never_submitted(self, monkeypatch):
-        # The real rewriter runs; only its input is made unparseable (as a transpile
-        # fallback can hand it). It must refuse, not submit the SQL unchanged.
         ex, client = self._executor({"tenant_a_db"}, set())
         lookup = ex._sources.sql_namespace_scope
         monkeypatch.setattr(RedshiftDataAPIExecutor, "_transpile_to_redshift", staticmethod(lambda _sql: ")(*&^"))

@@ -44,6 +44,7 @@ import json
 import re
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -271,9 +272,32 @@ def _list_operations() -> list[tuple[str, str, str]]:
 @pytest.fixture()
 def empty_table(monkeypatch):
     from coa_ontology import dynamo_store
+    from coa_ontology.studio import changes as studio_changes
+    from coa_ontology.studio import draft as studio_draft
 
     table = _FakeDynamoTable()
     monkeypatch.setattr(dynamo_store, "_get_table", lambda: table)
+    # ListStudioHistory reads a draft's change records from S3: a draft with no history yet.
+    monkeypatch.setattr(
+        studio_changes,
+        "history",
+        lambda *args: {"revision": 0, "entries": [], "next": None, "canUndo": False, "canRedo": False},
+    )
+    # ListStudioEvents and ListStudioChangeSets first read the proposal's draft: an open one at revision 0.
+    monkeypatch.setattr(studio_draft, "get_proposal", lambda namespace, proposal_id: {"status": "pending"})
+    monkeypatch.setattr(studio_draft, "require_state", lambda item, editable: SimpleNamespace(revision=0))
+    # ListRules reads its store from S3 (not DynamoDB like the other List* ops),
+    # so stub the S3 text read to an empty store — otherwise the envelope test
+    # makes a live S3 GetObject and fails with NoCredentialsError in CI.
+    monkeypatch.setattr(dynamo_store, "_get_s3_text", lambda *a, **k: "")
+    # ListRules also reads the published artifacts' metadata (S3 HEAD): nothing published.
+    from coa_ontology import rules_store
+
+    monkeypatch.setattr(
+        rules_store,
+        "published_rules_state",
+        lambda namespace: {"publishedOutsideRules": False, "ontologyRemoved": False},
+    )
     return table
 
 

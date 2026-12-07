@@ -2,15 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type {
+  ConfidenceScore,
+  ClarificationOptionView,
+  ClarificationView,
   PlaygroundResponse,
+  SqlSourceView,
+  SubAnswerView,
   TraceStep,
   ExecutionMode,
 } from "@app-types/playground";
 import { normalizeGraphContext } from "@utils/graph-context";
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+import { isRecord } from "@utils/type-guards";
 
 function isTraceStep(value: unknown): value is TraceStep {
   return (
@@ -18,6 +20,78 @@ function isTraceStep(value: unknown): value is TraceStep {
     typeof value.step === "string" &&
     typeof value.status === "string" &&
     typeof value.durationMs === "number"
+  );
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function isClarificationOption(
+  value: unknown,
+): value is ClarificationOptionView {
+  return (
+    isRecord(value) &&
+    isNonEmptyString(value.id) &&
+    isNonEmptyString(value.label) &&
+    isNonEmptyString(value.query)
+  );
+}
+
+/**
+ * The clarification, when the response carries a usable one: an id, a question
+ * and two to five well-formed options (the contract's bounds). Anything else is
+ * dropped, and the prose in `synthesizedAnswer` is shown as a normal answer.
+ */
+export function normalizeClarification(
+  value: unknown,
+): ClarificationView | undefined {
+  if (
+    !isRecord(value) ||
+    !isNonEmptyString(value.clarificationId) ||
+    !isNonEmptyString(value.question) ||
+    !Array.isArray(value.options)
+  ) {
+    return undefined;
+  }
+  const options = value.options;
+  if (
+    options.length < 2 ||
+    options.length > 5 ||
+    !options.every(isClarificationOption)
+  ) {
+    return undefined;
+  }
+  return {
+    clarificationId: value.clarificationId,
+    question: value.question,
+    options: options.map(({ id, label, query }) => ({ id, label, query })),
+  };
+}
+
+/** The well-formed sub-answers: an id and a question, with the answer when it is text. */
+export function normalizeSubAnswers(value: unknown): SubAnswerView[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((v): SubAnswerView[] =>
+    isRecord(v) && isNonEmptyString(v.id) && typeof v.question === "string"
+      ? [
+          {
+            id: v.id,
+            question: v.question,
+            ...(typeof v.answer === "string" && { answer: v.answer }),
+          },
+        ]
+      : [],
+  );
+}
+
+/** The well-formed SQL sources: an id, with the query when it is shown. */
+export function normalizeSqlSources(value: unknown): SqlSourceView[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((v): SqlSourceView[] =>
+    isRecord(v) && isNonEmptyString(v.id)
+      ? [{ id: v.id, ...(typeof v.query === "string" && { query: v.query }) }]
+      : [],
   );
 }
 
@@ -38,16 +112,13 @@ export function normalizeResponse(raw: unknown): PlaygroundResponse | null {
 
   const tier = typeof rawResult.tier === "number" ? rawResult.tier : 0;
 
-  let confidence: { score: number; rationale: string };
-  if (isRecord(rawResult.confidence)) {
-    const rawConf = rawResult.confidence;
-    confidence = {
-      score: typeof rawConf.score === "number" ? rawConf.score : 0,
-      rationale: typeof rawConf.rationale === "string" ? rawConf.rationale : "",
-    };
-  } else {
-    confidence = { score: 0, rationale: "" };
-  }
+  // A missing or non-numeric score stays missing: 0 would read as a real "Confidence 0%".
+  const rawConf = isRecord(rawResult.confidence) ? rawResult.confidence : {};
+  const confidence: ConfidenceScore = {
+    ...(typeof rawConf.score === "number" &&
+      Number.isFinite(rawConf.score) && { score: rawConf.score }),
+    rationale: typeof rawConf.rationale === "string" ? rawConf.rationale : "",
+  };
 
   const trace = Array.isArray(rawResult.trace)
     ? rawResult.trace.filter(isTraceStep)
@@ -56,6 +127,19 @@ export function normalizeResponse(raw: unknown): PlaygroundResponse | null {
   const partial =
     typeof rawResult.partial === "boolean" ? rawResult.partial : false;
   const graphContext = normalizeGraphContext(rawResult.graphContext);
+  const requestId =
+    typeof raw.requestId === "string" ? raw.requestId : undefined;
+  const clarification = normalizeClarification(rawResult.clarification);
+  if (rawResult.clarification != null && !clarification) {
+    // Shown as a plain answer; logged so a contract change in serve is noticed.
+    // No clarification text is logged.
+    console.warn("clarification dropped: it does not match the contract", {
+      requestId,
+    });
+  }
+
+  const subAnswers = normalizeSubAnswers(rawResult.subAnswers);
+  const sqlSources = normalizeSqlSources(rawResult.sqlSources);
 
   const result = {
     tier,
@@ -83,6 +167,9 @@ export function normalizeResponse(raw: unknown): PlaygroundResponse | null {
         rawResult.supportingContent as PlaygroundResponse["result"]["supportingContent"],
     }),
     ...(graphContext && { graphContext }),
+    ...(clarification && { clarification }),
+    ...(subAnswers.length > 0 && { subAnswers }),
+    ...(sqlSources.length > 0 && { sqlSources }),
     ...(Array.isArray(rawResult.dataSources) && {
       dataSources: rawResult.dataSources as string[],
     }),
@@ -99,7 +186,7 @@ export function normalizeResponse(raw: unknown): PlaygroundResponse | null {
 
   return {
     result,
-    ...(typeof raw.requestId === "string" && { requestId: raw.requestId }),
+    ...(requestId && { requestId }),
     ...(typeof raw.sessionId === "string" && { sessionId: raw.sessionId }),
   };
 }

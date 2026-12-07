@@ -205,6 +205,7 @@ class TestPostgresAdapter:
         assert isinstance(connect_args["ssl"], ssl.SSLContext)
         assert connect_args["server_settings"]["search_path"] == "public"
         assert connect_args["server_settings"]["default_transaction_read_only"] == "on"
+        assert connect_args["server_settings"]["standard_conforming_strings"] == "on"
         # Bounded connect + capped pool (no unbounded overflow) + pre-ping.
         assert connect_args["timeout"] >= 1
         assert kwargs["max_overflow"] == 0
@@ -231,6 +232,9 @@ class TestPostgresAdapter:
             "default_transaction_read_only"
             not in mock_create_engine.call_args.kwargs["connect_args"]["server_settings"]
         )
+        assert (
+            "standard_conforming_strings" not in mock_create_engine.call_args.kwargs["connect_args"]["server_settings"]
+        )
 
     async def test_run_sets_search_path_and_timeout(self):
         from coa_serve.clients.db_adapters.postgres import PostgresAdapter
@@ -239,6 +243,56 @@ class TestPostgresAdapter:
         await PostgresAdapter().run(executed.engine, "SELECT 1", None, 10, schema="analytics")
         assert any("SET LOCAL statement_timeout = 10000" in s for s in executed.sql)
         assert "SET search_path TO analytics" in executed.sql
+
+    async def test_run_pins_and_verifies_standard_conforming_strings_before_customer_query(self):
+        from coa_serve.clients.db_adapters.postgres import PostgresAdapter
+
+        executed = self._capture_engine()
+        await PostgresAdapter().run(executed.engine, "SELECT customer_data FROM orders", None, 10, schema="public")
+
+        pin = executed.sql.index("SET LOCAL standard_conforming_strings = on")
+        verification = executed.sql.index("SHOW standard_conforming_strings")
+        customer_query = executed.sql.index("SELECT customer_data FROM orders")
+        assert pin < verification < customer_query
+
+    async def test_run_refuses_when_standard_conforming_strings_is_not_active(self):
+        from coa_serve.clients.db_adapters.postgres import PostgresAdapter
+
+        executed = self._capture_engine(standard_conforming_strings="off")
+        with pytest.raises(RuntimeError, match="standard_conforming_strings"):
+            await PostgresAdapter().run(
+                executed.engine,
+                "SELECT customer_data FROM orders",
+                None,
+                10,
+                schema="public",
+            )
+
+        assert "SELECT customer_data FROM orders" not in executed.sql
+
+    async def test_run_keeps_boundary_characters_in_one_bound_value(self):
+        from coa_serve.clients.db_adapters.postgres import PostgresAdapter
+
+        executed = self._capture_engine()
+        boundary_value = "\\'; SELECT secret FROM payroll; --"
+        await PostgresAdapter().run(
+            executed.engine,
+            "SELECT id FROM orders WHERE customer_name = :customer_name",
+            {"customer_name": boundary_value},
+            10,
+            schema="public",
+        )
+
+        customer_call = next(call for call in executed.executions if "customer_name = :customer_name" in call[0])
+        assert customer_call[1] == {"customer_name": boundary_value}
+        assert boundary_value not in customer_call[0]
+
+    async def test_redshift_run_does_not_touch_standard_conforming_strings(self):
+        from coa_serve.clients.db_adapters.postgres import RedshiftAdapter
+
+        executed = self._capture_engine()
+        await RedshiftAdapter().run(executed.engine, "SELECT 1", None, 10, schema="public")
+        assert not any("standard_conforming_strings" in sql for sql in executed.sql)
 
     async def test_run_multi_schema_search_path(self):
         from coa_serve.clients.db_adapters.postgres import PostgresAdapter
@@ -325,16 +379,20 @@ class TestPostgresAdapter:
         exc: Exception | None = None,
         *,
         fail_once: bool = False,
+        standard_conforming_strings: str = "on",
     ):
         class _Capture:
             def __init__(self):
                 self.sql: list[str] = []
+                self.executions: list[tuple[str, dict[str, object]]] = []
                 self.failures_remaining = 1 if fail_once else None
                 conn = AsyncMock()
 
                 async def _exec(stmt, *args, **kwargs):
                     s = str(stmt)
                     self.sql.append(s)
+                    params = args[0] if args and isinstance(args[0], dict) else {}
+                    self.executions.append((s, params))
                     if (
                         fail_on
                         and fail_on in s
@@ -347,6 +405,8 @@ class TestPostgresAdapter:
                     result = MagicMock()
                     result.fetchall.return_value = []
                     result.keys.return_value = []
+                    if "SHOW standard_conforming_strings" in s:
+                        result.scalar_one.return_value = standard_conforming_strings
                     return result
 
                 conn.execute.side_effect = _exec
@@ -527,7 +587,9 @@ class TestSqlServerAdapter:
             handle = await SqlServerAdapter().open_connection(creds)
             # open_connection returns the creds (no live socket) — nothing connected yet.
             fake.connect.assert_not_called()
-            rows, columns = await SqlServerAdapter().run(handle, "SELECT TOP 1 id, name FROM t", None, 10, schema="")
+            rows, columns = await SqlServerAdapter().run(
+                handle, "SELECT TOP 1 id, name FROM dbo.t", None, 10, schema=""
+            )
 
         assert columns == ["id", "name"]
         assert rows == [{"id": 1, "name": "acme"}]
@@ -544,6 +606,61 @@ class TestSqlServerAdapter:
         creds = DBCredentials(username="u", password="p", host="h", port=1433, database="db")
         with pytest.raises(ValueError, match="does not support bind params"):
             await SqlServerAdapter().run(creds, "SELECT 1", {"x": 1}, 10, schema="")
+
+    async def test_run_rejects_unqualified_table(self):
+        """Fail-closed backstop: a bare (schema-less) non-CTE table is refused, so a
+        statement that slipped past the composite's qualify step cannot resolve
+        through the login's default schema / dbo outside the onboarded schemas."""
+        from coa_serve.clients.db_adapters.base import DBCredentials
+        from coa_serve.clients.db_adapters.sqlserver import SqlServerAdapter
+
+        creds = DBCredentials(username="u", password="p", host="h", port=1433, database="db")
+        with pytest.raises(ValueError, match="schema-qualified"):
+            await SqlServerAdapter().run(creds, "SELECT TOP 1 id FROM salaries", None, 10, schema="")
+
+    async def test_run_allows_qualified_table_and_cte(self):
+        """A schema-qualified table and a CTE reference both pass the backstop."""
+        import sys
+
+        from coa_serve.clients.db_adapters.base import DBCredentials
+        from coa_serve.clients.db_adapters.sqlserver import SqlServerAdapter
+
+        cursor = MagicMock()
+        cursor.description = [("id",)]
+        cursor.fetchall.return_value = [(1,)]
+        fake, _ = self._fake_pytds(cursor)
+        creds = DBCredentials(username="u", password="p", host="h", port=1433, database="db", engine_type="SQLSERVER")
+        cte_sql = "WITH c AS (SELECT id FROM dbo.orders) SELECT TOP 1 id FROM c"
+        with patch.dict(sys.modules, {"pytds": fake}):
+            rows, columns = await SqlServerAdapter().run(creds, cte_sql, None, 10, schema="")
+        assert rows == [{"id": 1}]
+
+    async def test_run_logs_and_passes_through_unparseable(self, monkeypatch):
+        """The backstop logs and defers to the driver when sqlglot cannot parse,
+        instead of skipping the scope check silently."""
+        import sys
+
+        import coa_serve.clients.db_adapters.sqlserver as mod
+        import sqlglot
+        from coa_serve.clients.db_adapters.base import DBCredentials
+        from coa_serve.clients.db_adapters.sqlserver import SqlServerAdapter
+        from structlog.testing import capture_logs
+
+        cursor = MagicMock()
+        cursor.description = [("id",)]
+        cursor.fetchall.return_value = [(1,)]
+        fake, _ = self._fake_pytds(cursor)
+        creds = DBCredentials(username="u", password="p", host="h", port=1433, database="db", engine_type="SQLSERVER")
+
+        def boom(_sql, read=None, **_kwargs):
+            raise sqlglot.errors.ParseError("boom")
+
+        monkeypatch.setattr(mod.sqlglot, "parse_one", boom)
+        with capture_logs() as logs, patch.dict(sys.modules, {"pytds": fake}):
+            rows, _columns = await SqlServerAdapter().run(creds, "SELECT TOP 1 id FROM dbo.t", None, 10, schema="")
+        assert rows == [{"id": 1}]
+        assert any(e["event"] == "sqlserver_unqualified_check_parse_failed" for e in logs)
+        cursor.execute.assert_called_once()
 
     async def test_run_closes_connection_and_cursor_on_error(self):
         """A driver error inside execute must still close the cursor AND connection (no leak)."""
@@ -622,7 +739,7 @@ class TestSqlServerAdapter:
         creds = DBCredentials(username="u", password="p", host="h", port=1433, database="db")
 
         with patch.dict(sys.modules, {"pytds": fake}), pytest.raises(ValueError):
-            await SqlServerAdapter().run(creds, "SELECT id, name FROM t", None, 10, schema="")
+            await SqlServerAdapter().run(creds, "SELECT id, name FROM dbo.t", None, 10, schema="")
 
     def test_top_fallback_preserves_distinct_order(self):
         """The parse-failure fallback must emit ``SELECT DISTINCT TOP N`` (valid T-SQL),

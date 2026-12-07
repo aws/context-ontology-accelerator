@@ -34,6 +34,18 @@ _needs_tools = pytest.mark.skipif(
 )
 
 
+# (release line, lowest fixed version on it). Pinned to a line, not a plain minimum: 2.19 and
+# 2.20 never got the jackson-databind fix, and Ontop's Spring Boot 2.7 needs the 2.18 line.
+_ADVISORY_FLOORS = {
+    "jackson-databind": ((2, 18), "2.18.12"),
+    "guava": ((33,), "33.7.2-jre"),
+}
+
+
+def _version_key(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in re.findall(r"\d+", version.split("-")[0]))
+
+
 def _entries(text: str) -> list[list[str]]:
     return [line.split() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
 
@@ -82,6 +94,22 @@ class TestManifest:
     def test_each_artifact_appears_once(self):
         artifacts = [path.split("/")[-3] for path, _ in _entries(_MANIFEST.read_text())]
         assert len(artifacts) == len(set(artifacts))
+
+    def test_pins_meet_security_advisory_floors(self):
+        # Ontop ships Spring 5.3, so a polymorphic-typing bypass in jackson-databind is a
+        # gadget-chain risk. Floors: CVE-2026-110879 (jackson-databind 2.18.12 on the 2.18
+        # line Ontop needs) and CVE-2026-102554 (guava 33.7.2).
+        pins = {path.split("/")[-3]: path.split("/")[-2] for path, _ in _entries(_MANIFEST.read_text())}
+        for artifact, (line, floor) in _ADVISORY_FLOORS.items():
+            assert artifact in pins, f"{artifact} is no longer overridden"
+            pinned = _version_key(pins[artifact])
+            assert pinned[: len(line)] == line, (artifact, pins[artifact], "off the release line", line)
+            assert pinned >= _version_key(floor), (artifact, pins[artifact], floor)
+
+    def test_jackson_modules_are_version_aligned(self):
+        entries = _entries(_MANIFEST.read_text())
+        versions = {path.split("/")[-2] for path, _ in entries if path.startswith("com/fasterxml/jackson/")}
+        assert len(versions) == 1, versions
 
 
 @_needs_tools

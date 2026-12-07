@@ -24,6 +24,16 @@ from coa_serve.tier3.knowledge_retriever import KnowledgeRetriever
 from coa_serve.tier3.vector_retriever import ChunkResult
 
 
+@pytest.fixture(autouse=True)
+def _dedicated_toolkit_session(monkeypatch):
+    from coa_serve.lexical import baseline_retriever as baseline
+
+    monkeypatch.setenv("COA_BEDROCK_ROLE_ARN", "arn:aws:iam::111122223333:role/serve-bedrock")
+    monkeypatch.setattr(baseline, "_graphrag_configured", False)
+    with patch.object(baseline, "bedrock_session", return_value=MagicMock()):
+        yield
+
+
 def _make_baseline_result(chunks=None, entities=None):
     from .lexical_helpers import make_baseline_result
 
@@ -311,6 +321,58 @@ class TestConnectionRetry:
 
         assert result == ["ok-node"]
         assert calls["n"] == 2  # one transient SSL-EOF failure retried, second succeeded
+
+    def test_retries_opensearch_search_connection_drop_then_succeeds(self):
+        """A stale-pooled-connection drop on the toolkit's vector-store (_search)
+        read surfaces as an opensearch-py ConnectionError over urllib3 — NOT a
+        GraphQueryError — and must be retried on the (idempotent) read path, just
+        like the Neptune openCypher drops. Regression guard for the benchmark
+        document questions whose lexical retrieval zeroed out when a reused AOSS
+        keep-alive socket dropped on first use."""
+        retriever = self._retriever()
+        calls = {"n": 0}
+
+        class _Engine:
+            def retrieve(self, query):
+                calls["n"] += 1
+                if calls["n"] < 2:
+                    raise RuntimeError(
+                        "ConnectionError(('Connection aborted.', "
+                        "RemoteDisconnected('Remote end closed connection without response'))) "
+                        "caused by: ProtocolError('Connection aborted.', ...)"
+                    )
+                return ["ok-node"]
+
+        with (
+            patch.object(retriever, "_get_engine", return_value=_Engine()),
+            patch("time.sleep"),
+        ):
+            result = retriever._retrieve_sync("q", "ns", DEFAULT_SPEC)
+
+        assert result == ["ok-node"]
+        assert calls["n"] == 2
+
+    def test_retries_connection_reset_then_succeeds(self):
+        """ECONNRESET on a reused socket ("Connection reset by peer") is a transient
+        drop and is retried on an idempotent read."""
+        retriever = self._retriever()
+        calls = {"n": 0}
+
+        class _Engine:
+            def retrieve(self, query):
+                calls["n"] += 1
+                if calls["n"] < 2:
+                    raise RuntimeError("('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))")
+                return ["ok-node"]
+
+        with (
+            patch.object(retriever, "_get_engine", return_value=_Engine()),
+            patch("time.sleep"),
+        ):
+            result = retriever._retrieve_sync("q", "ns", DEFAULT_SPEC)
+
+        assert result == ["ok-node"]
+        assert calls["n"] == 2
 
     def test_persistent_ssl_validation_failure_not_retried(self):
         """A generic ``SSL validation failed`` (e.g. a real cert misconfiguration)
@@ -1717,14 +1779,16 @@ class TestRetiredModelPatch:
                 os.environ.pop("BEDROCK_MODEL_ID", None)
                 os.environ.update(env)
                 importlib.reload(br)
-                br.ensure_graphrag_configured()
+                with _patch.object(br, "bedrock_session", return_value=MagicMock()):
+                    br.ensure_graphrag_configured()
                 assert expected == br._ACTIVE_MODEL
                 assert expected == _graphrag_cfg.DEFAULT_EXTRACTION_MODEL
                 assert expected == _graphrag_cfg.DEFAULT_RESPONSE_MODEL
         finally:
             # Restore the module (and the toolkit constants) to the default patch.
             importlib.reload(br)
-            br.ensure_graphrag_configured()
+            with _patch.object(br, "bedrock_session", return_value=MagicMock()):
+                br.ensure_graphrag_configured()
 
 
 # ── Lazy graphrag-toolkit import ────────────────────────────────────
@@ -1800,6 +1864,7 @@ class TestGraphragImportIsLazy:
 
             spec = dataclasses.replace(DEFAULT_SPEC, build_engine=lambda *args, **kwargs: object())
             with (
+                patch("coa_serve.lexical.baseline_retriever.bedrock_session"),
                 patch("graphrag_toolkit.lexical_graph.storage.GraphStoreFactory.for_graph_store", fake_store),
                 patch("graphrag_toolkit.lexical_graph.storage.VectorStoreFactory.for_vector_store"),
             ):
@@ -1809,3 +1874,122 @@ class TestGraphragImportIsLazy:
             """
         )
         assert "OK" in _run_isolated(code)
+
+
+# ── committed-run view ──────────────────────────────────────────────
+
+_NS = "550e8400-e29b-41d4-a716-446655440000"
+_SRC_A = "4c3e4ba1-6a0f-4a49-8d52-abd6b42e2b22"
+_SRC_B = "0d0e8f3a-1b2c-4d5e-8f90-a1b2c3d4e5f6"
+_RUN_A1 = "11111111-1111-4111-8111-111111111111"
+_RUN_A2 = "22222222-2222-4222-8222-222222222222"
+_RUN_B1 = "33333333-3333-4333-8333-333333333333"
+
+
+def _view(*committed_and_legacy):
+    """Items from ``(source, run_or_None)`` pairs."""
+    from coa_common.run_visibility import build_run_visibility
+
+    items = []
+    for source_id, run_id in committed_and_legacy:
+        item = {"SK": f"SRC#{source_id}", "sourceId": source_id, "sourceType": "DOCUMENTS", "status": "COMPLETED"}
+        if run_id:
+            item["committedRunId"] = run_id
+        items.append(item)
+    return build_run_visibility(items)
+
+
+def _retriever_with_stub_builder():
+    from .lexical_helpers import make_baseline_retriever, make_strategy_spec
+
+    calls = []
+
+    def build_engine(graph_store, vector_store, *, tenant_id, filter_config=None):
+        calls.append({"graph_store": graph_store, "filter_config": filter_config})
+        return MagicMock(name=f"engine-{len(calls)}")
+
+    spec = make_strategy_spec(build_engine=build_engine)
+    return make_baseline_retriever(strategy=spec), calls, spec
+
+
+def _run_ids(filter_config):
+    return [f.value for f in filter_config.source_filters.filters if getattr(f, "key", "") == "coa_run_id"]
+
+
+@pytest.mark.unit
+class TestEngineFollowsTheView:
+    def test_get_engine_same_view_in_another_order_reuses_the_engine(self):
+        retriever, calls, spec = _retriever_with_stub_builder()
+        with (
+            patch("graphrag_toolkit.lexical_graph.storage.GraphStoreFactory") as graph_factory,
+            patch("graphrag_toolkit.lexical_graph.storage.VectorStoreFactory"),
+        ):
+            first = retriever._get_engine(_NS, spec, _view((_SRC_A, _RUN_A1), (_SRC_B, None)))
+            same = retriever._get_engine(_NS, spec, _view((_SRC_B, None), (_SRC_A, _RUN_A1)))
+
+        assert first is same and len(calls) == 1
+        assert _run_ids(calls[0]["filter_config"]) == [_RUN_A1]
+        assert graph_factory.for_graph_store.call_count == 1
+
+    @pytest.mark.parametrize(
+        "after",
+        [((_SRC_A, _RUN_A2), (_SRC_B, None)), ((_SRC_A, _RUN_A1), (_SRC_B, _RUN_B1))],
+        ids=["new-commit", "legacy-to-committed"],
+    )
+    def test_get_engine_changed_view_rebuilds_on_the_same_stores(self, after):
+        retriever, calls, spec = _retriever_with_stub_builder()
+        with (
+            patch("graphrag_toolkit.lexical_graph.storage.GraphStoreFactory") as graph_factory,
+            patch("graphrag_toolkit.lexical_graph.storage.VectorStoreFactory") as vector_factory,
+        ):
+            before = retriever._get_engine(_NS, spec, _view((_SRC_A, _RUN_A1), (_SRC_B, None)))
+            rebuilt = retriever._get_engine(_NS, spec, _view(*after))
+
+        assert before is not rebuilt
+        assert _run_ids(calls[1]["filter_config"]) == sorted(r for _, r in after if r)
+        assert calls[0]["graph_store"] is calls[1]["graph_store"]
+        assert graph_factory.for_graph_store.call_count == 1 and vector_factory.for_vector_store.call_count == 1
+        assert len(retriever._engines) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("view_name", "status"), [("none", "success"), ("unavailable", "degraded")])
+    async def test_retrieve_view_without_predicate_builds_no_engine(self, view_name, status):
+        from coa_common.run_visibility import RunVisibility
+
+        view = _view() if view_name == "none" else RunVisibility.unavailable("source items read failed: ClientError")
+        retriever, calls, spec = _retriever_with_stub_builder()
+
+        result = await retriever.retrieve("q", _NS, spec, run_visibility=view)
+
+        assert result.chunks == () and result.entities == () and calls == []
+        assert result.trace_steps[0]["status"] == status
+        assert result.source_inventory_unavailable is (view_name == "unavailable")
+        # The detail goes to the client; the view's reason stays in the logs.
+        assert "ClientError" not in result.trace_steps[0]["detail"]
+
+    @pytest.mark.asyncio
+    async def test_retrieve_takes_the_request_view_when_none_is_passed(self, bind_run_view):
+        view = _view()
+        reads = bind_run_view(view, namespace=_NS)
+        retriever, calls, spec = _retriever_with_stub_builder()
+
+        result = await retriever.retrieve("q", _NS, spec)
+
+        assert reads == [_NS] and calls == [] and result.chunks == ()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("passed", [True, False], ids=["passed-view", "request-view"])
+    async def test_retrieve_available_view_filters_the_engine(self, bind_run_view, passed):
+        view = _view((_SRC_A, _RUN_A1), (_SRC_B, None))
+        reads = [] if passed else bind_run_view(view, namespace=_NS)
+        retriever, calls, spec = _retriever_with_stub_builder()
+
+        with (
+            patch("graphrag_toolkit.lexical_graph.storage.GraphStoreFactory"),
+            patch("graphrag_toolkit.lexical_graph.storage.VectorStoreFactory"),
+        ):
+            await retriever.retrieve("q", _NS, spec, run_visibility=view if passed else None)
+
+        assert reads == ([] if passed else [_NS])
+        assert len(calls) == 1
+        assert _run_ids(calls[0]["filter_config"]) == [_RUN_A1]

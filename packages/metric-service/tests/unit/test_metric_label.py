@@ -17,6 +17,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from coa_metrics import metric_grant
 from coa_metrics.api import contract
 from coa_metrics.api.create_metric import _metric_to_dict
 from coa_metrics.api.create_metric import handler as create_handler
@@ -39,6 +40,8 @@ from coa_metrics.neptune_client import (
 from coa_metrics.opensearch_client import _build_embedding_text
 from coa_metrics.osi_parser import OsiDocument, parse_osi_yaml, serialize_osi_yaml
 from coa_metrics.source_status import PERMISSIVE_ENV, SourceValidationUnavailableError
+
+_UNRESTRICTED = metric_grant.MetricGrant(surface="ImportOsi", namespace="test-ns", allowed=None, strict=True)
 
 pytestmark = pytest.mark.unit
 
@@ -654,7 +657,7 @@ def test_export_then_async_import_keeps_the_label(label: str | None) -> None:
     neptune = MagicMock()
     neptune.get_metric.return_value = None
 
-    plan = _build_offset_plan("test-ns", 0, list(document.metrics), document, neptune)
+    plan = _build_offset_plan("test-ns", 0, list(document.metrics), document, neptune, _UNRESTRICTED)
     replayed = parse_plan_payload(canonical_plan_payload_bytes(plan))
 
     [entry] = replayed.entries
@@ -668,7 +671,7 @@ def test_export_then_async_import_keeps_the_label(label: str | None) -> None:
 def test_async_plan_records_a_bad_label_as_that_metrics_error() -> None:
     result = parse_osi_yaml(_osi_yaml("yes"))
     assert result.document is not None
-    plan = _build_offset_plan("test-ns", 0, list(result.document.metrics), result.document, MagicMock())
+    plan = _build_offset_plan("test-ns", 0, list(result.document.metrics), result.document, MagicMock(), _UNRESTRICTED)
     [entry] = plan.entries
     assert entry.disposition == MetricDisposition.ERROR
     assert entry.error is not None
@@ -692,7 +695,7 @@ def test_async_plan_duplicate_warning_says_when_the_label_is_cleared(
     assert result.document is not None
     neptune = MagicMock()
     neptune.get_metric.return_value = None
-    plan = _build_offset_plan("test-ns", 0, list(result.document.metrics), result.document, neptune)
+    plan = _build_offset_plan("test-ns", 0, list(result.document.metrics), result.document, neptune, _UNRESTRICTED)
     created, duplicate = plan.entries
     assert created.disposition == MetricDisposition.CREATE
     assert duplicate.disposition == MetricDisposition.UPDATE

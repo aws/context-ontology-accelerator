@@ -28,6 +28,8 @@ from coa_common.constants import StructuredBackend
 from ...clients.base import GraphClient, LLMClient
 from ..ontop.nl_to_sparql import NLtoSPARQL
 from ..ontop.types import VectorHit
+from .native_context import NativeTBoxContextBuilder
+from .native_validator import NativeSPARQLValidator
 
 # Full SPARQL 1.1 prompt. Deliberately does NOT carry the Ontop anti-subquery /
 # SUM(IF) rules — those exist only because Ontop cannot compile them to SQL. A
@@ -63,6 +65,46 @@ NATIVE_SPARQL_SYSTEM_PROMPT = (
     "  case-insensitive or partial matching.\n"
     "- When a property lists 'allowed values: [...]', match one of those literals\n"
     "  exactly and case-sensitively.\n\n"
+    "HOW QUERIES ARE WRITTEN (a query that breaks a rule is sent back):\n"
+    "- Scope: SPARQL evaluates each { } group on its own. Every variable a BIND,\n"
+    "  FILTER or ORDER BY reads must be bound inside that same group. Two exceptions:\n"
+    "  a FILTER written directly inside an OPTIONAL also sees the variables bound\n"
+    "  before the OPTIONAL, and FILTER EXISTS / NOT EXISTS sees the outer row. A\n"
+    "  subquery sees only its own variables: project the join variable instead of\n"
+    "  filtering on an outer one. Never BIND inside a UNION branch from a variable\n"
+    "  bound outside it. After GROUP BY, only group keys and aggregates are visible.\n"
+    "- Declared properties: connect two entities with the property the schema declares\n"
+    "  between their classes (see Join paths), not a variable predicate (?a ?p ?b).\n"
+    "  Use a variable predicate only when the question asks which property.\n"
+    "- Counting: count the answer entities with COUNT(DISTINCT ?x); COUNT(*) only\n"
+    "  when the question asks for a number of rows.\n"
+    "- Ranking: for 'most', 'most popular' or 'which ... the most', order by how many\n"
+    "  answer entities have it (counted as the Counting rule says) or by a total of the\n"
+    "  measure the question names, descending. Rank by an average only when the\n"
+    "  question asks for the average, highest or best-rated value itself: an average\n"
+    "  over entities with few observations otherwise ranks first. Optionally show the\n"
+    "  average as an extra column.\n"
+    "- Negation: 'X without Y' is FILTER NOT EXISTS { ... }, never != on a joined value.\n"
+    "- Several conditions on one entity ('A that have B and C'): build the main pattern\n"
+    "  from the condition that matches the fewest triples, and test each other\n"
+    "  condition with FILTER EXISTS { ... } on that same entity, so the store stops at\n"
+    "  the first match instead of joining every combination. Only a condition none of\n"
+    "  whose variables is selected, grouped, ordered or aggregated moves into the test,\n"
+    "  and EXISTS does not repeat rows: count entities with COUNT(DISTINCT), not rows.\n"
+    "  Inside the test, use an entity's IRI when it is known. A test that is one lookup\n"
+    "  per entity (whether a link exists) goes before one that reads many linked\n"
+    "  entities. When the output needs values from a large pattern, find the matching\n"
+    "  entities first in a subquery and join the values to them. When the condition\n"
+    "  sizes are measured, you are told them.\n"
+    "NO INFERENCE: the store runs no RDFS/OWL reasoning.\n"
+    "- A triple stored with a sub-property or subclass is NOT also stored with its\n"
+    "  parent. When the schema's Hierarchy section lists children of a property or\n"
+    "  class, query the specific child the question is about; for a question about\n"
+    "  all of them, combine the children (ind:a|ind:b) and count with COUNT(DISTINCT).\n"
+    "- The ontology is normally not in the queried graph: do not navigate it with\n"
+    "  rdfs:subClassOf, rdfs:subPropertyOf, rdfs:domain/range or owl: axioms; use\n"
+    "  the Hierarchy section instead. rdfs:label and rdfs:comment on instances\n"
+    "  are data and fine to use.\n\n"
     "═══════════════════════════════════════════════════════════════\n"
     "EXAMPLES\n"
     "═══════════════════════════════════════════════════════════════\n\n"
@@ -155,6 +197,8 @@ _NATIVE_HIGH_COMPLEXITY_PENALTY = 0.05
 class NativeNLtoSPARQL(NLtoSPARQL):
     """Full-SPARQL-1.1 NL→SPARQL translator, gated to the ``RDF_SPARQL`` backend."""
 
+    _native_rules = True
+
     def __init__(
         self,
         graph_client: GraphClient,
@@ -187,6 +231,8 @@ class NativeNLtoSPARQL(NLtoSPARQL):
             backend=StructuredBackend.RDF_SPARQL,
             system_prompt=NATIVE_SPARQL_SYSTEM_PROMPT,
         )
+        self._tbox_builder = NativeTBoxContextBuilder(graph_client, graph_uri_template)
+        self._validator = NativeSPARQLValidator(graph_client, graph_uri_template)
 
     def _calibrate_confidence(
         self,

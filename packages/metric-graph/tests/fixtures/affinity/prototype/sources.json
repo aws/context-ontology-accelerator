@@ -1,0 +1,52 @@
+{
+ "sources": {
+  "affinity": {
+   "dataset_path": "graph.trig",
+   "graph": "https://example.test/affinity/graph",
+   "significant_digits": 15,
+   "allowed_predicates": [
+    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+    "https://example.test/affinity/schema/appAffinity",
+    "https://example.test/affinity/schema/brandAffinity",
+    "https://example.test/affinity/schema/dma",
+    "https://example.test/affinity/schema/genreAffinity",
+    "https://example.test/affinity/schema/networkAffinity",
+    "https://example.test/affinity/schema/score",
+    "https://example.test/affinity/schema/target"
+   ],
+   "max_rows": 100,
+   "timeout_seconds": 30,
+   "predicate_policy": {
+    "https://example.test/affinity/schema/dma": {
+     "functional": true,
+     "datatypes": [
+      "http://www.w3.org/2001/XMLSchema#string"
+     ]
+    },
+    "https://example.test/affinity/schema/target": {
+     "functional": true,
+     "iriValued": true
+    },
+    "https://example.test/affinity/schema/score": {
+     "functional": true,
+     "datatypes": [
+      "http://www.w3.org/2001/XMLSchema#decimal"
+     ]
+    },
+    "https://example.test/affinity/schema/appAffinity": {
+     "inverseFunctional": true
+    },
+    "https://example.test/affinity/schema/brandAffinity": {
+     "inverseFunctional": true
+    },
+    "https://example.test/affinity/schema/genreAffinity": {
+     "inverseFunctional": true
+    },
+    "https://example.test/affinity/schema/networkAffinity": {
+     "inverseFunctional": true
+    }
+   },
+   "max_groups": 100
+  }
+ }
+}

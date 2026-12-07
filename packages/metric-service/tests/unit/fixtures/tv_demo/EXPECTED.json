@@ -1,0 +1,118 @@
+{
+ "calls": [
+  {
+   "name": "households that watched sports for 30+ minutes",
+   "call": {
+    "entity": "household",
+    "segments": [
+     {
+      "segment": "watched_genre",
+      "params": {
+       "genre": "https://example.test/tv/id/genre/sports",
+       "minMinutes": 30
+      }
+     }
+    ],
+    "metrics": [
+     "member_count"
+    ]
+   },
+   "expected": {
+    "status": "ok",
+    "value": 4
+   }
+  },
+  {
+   "name": "their viewing minutes by DMA",
+   "call": {
+    "entity": "household",
+    "segments": [
+     {
+      "segment": "watched_genre",
+      "params": {
+       "genre": "https://example.test/tv/id/genre/sports",
+       "minMinutes": 30
+      }
+     }
+    ],
+    "metrics": [
+     "total_minutes"
+    ],
+    "groupBy": [
+     {
+      "field": "households.dma"
+     }
+    ]
+   },
+   "expected": {
+    "status": "ok",
+    "groups": [
+     {
+      "key": "Chicago",
+      "value": "210"
+     },
+     {
+      "key": "Los Angeles",
+      "value": "105"
+     },
+     {
+      "key": "New York",
+      "value": "270"
+     }
+    ]
+   }
+  },
+  {
+   "name": "their viewing minutes in September 2026 (New York time)",
+   "call": {
+    "entity": "household",
+    "segments": [
+     {
+      "segment": "watched_genre",
+      "params": {
+       "genre": "https://example.test/tv/id/genre/sports",
+       "minMinutes": 30
+      }
+     }
+    ],
+    "metrics": [
+     "total_minutes"
+    ],
+    "timeRange": {
+     "start": "2026-09-01",
+     "end": "2026-10-01"
+    }
+   },
+   "expected": {
+    "status": "ok",
+    "value": "530",
+    "resolved_range": {
+     "start": "2026-09-01T00:00:00-04:00",
+     "end": "2026-10-01T00:00:00-04:00"
+    }
+   }
+  },
+  {
+   "name": "heavy viewers (preset, minMinutes 120): viewing minutes",
+   "call": {
+    "entity": "household",
+    "segments": [
+     {
+      "segment": "watched_genre",
+      "params": {
+       "genre": "https://example.test/tv/id/genre/sports"
+      },
+      "preset": "heavy viewers"
+     }
+    ],
+    "metrics": [
+     "total_minutes"
+    ]
+   },
+   "expected": {
+    "status": "ok",
+    "value": "360"
+   }
+  }
+ ]
+}

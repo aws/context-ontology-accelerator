@@ -281,6 +281,51 @@ class TestQueryBackendFilter:
 
 @pytest.mark.unit
 class TestHybridAndHealth:
+    async def test_search_documents_by_keys_filters_on_key_and_ranks_by_condition(self):
+        client, aoss = _client(
+            search_raw={
+                "hits": {
+                    "hits": [
+                        {
+                            "_id": "c9",
+                            "_score": 0.4,
+                            "_source": {
+                                "value": "spatial disorientation led to loss of control",
+                                "metadata": {
+                                    "source": {
+                                        "sourceId": "aws:doc:900",
+                                        "metadata": {"source_s3_key": "reports/20001206X01950.md"},
+                                    }
+                                },
+                            },
+                        }
+                    ]
+                }
+            }
+        )
+
+        hits = await client.search_documents_by_keys(
+            "spatial disorientation", ["20001206X01950", "20020314X00344"], index="chunk_x", size=50
+        )
+
+        index, body = aoss.search_raw.call_args.args
+        assert index == "chunk_x"
+        bool_q = body["query"]["bool"]
+        # Candidate documents are a server-side FILTER (match_phrase per id on the key),
+        # so every candidate is reachable; the condition is a should used for ranking.
+        key_should = bool_q["filter"][0]["bool"]["should"]
+        matched_keys = {clause["match_phrase"]["metadata.source.metadata.source_s3_key"] for clause in key_should}
+        assert matched_keys == {"20001206X01950", "20020314X00344"}
+        assert any("match" in clause and "value" in clause["match"] for clause in bool_q["should"])
+        # Hits are shaped like any other chunk (unique id + uploaded-file basename).
+        assert hits[0].metadata["source_doc"] == "aws:doc:900"
+        assert hits[0].metadata["source_doc_name"] == "20001206X01950.md"
+
+    async def test_search_documents_by_keys_no_keys_skips_search(self):
+        client, aoss = _client(search_raw={"hits": {"hits": []}})
+        assert await client.search_documents_by_keys("q", [], index="chunk_x") == []
+        aoss.search_raw.assert_not_called()
+
     async def test_health_check_ok_maps_to_healthy(self):
         client, aoss = _client(health_check={"status": "ok", "index": "document-chunks"})
         result = await client.health_check()
@@ -294,3 +339,135 @@ class TestHybridAndHealth:
     async def test_close_is_noop(self):
         client, _ = _client()
         await client.close()  # must not raise
+
+
+# ── committed-run filter on chunk searches ───────────────────────────────
+
+_SOURCE_FILTER = {"bool": {"should": [{"terms": {"metadata.source.metadata.coa_run_id.keyword": ["r1"]}}]}}
+_NMSLIB_REFUSAL = "Internal search error: RequestError(400, 'Engine [NMSLIB] does not support filters')"
+
+
+@pytest.mark.unit
+class TestSourceFilter:
+    async def test_search_source_filter_is_anded_with_the_other_filters(self):
+        client, aoss = _client(knn_search=[])
+
+        await client.search([0.1] * 8, index="chunk_x", entity_type="class", source_filter=_SOURCE_FILTER)
+
+        assert aoss.knn_search.call_args.kwargs["filters"] == [{"term": {"entity_type": "class"}}, _SOURCE_FILTER]
+
+    async def test_search_index_refusing_knn_filter_is_searched_exactly_from_then_on(self, monkeypatch):
+        from coa_serve.clients import opensearch
+        from coa_serve.clients.opensearch import VectorSearchProxyError
+
+        metrics: list[tuple] = []
+        monkeypatch.setattr(opensearch, "emit_metric", lambda *args: metrics.append(args))
+        client, aoss = _client(exact_knn_search=[{"_id": "c1", "_score": 0.4, "value": "text"}])
+        aoss.knn_search.side_effect = VectorSearchProxyError(_NMSLIB_REFUSAL)
+
+        first = await client.search([0.1] * 8, top_k=3, index="chunk_x", source_filter=_SOURCE_FILTER)
+        second = await client.search([0.1] * 8, top_k=3, index="chunk_x", source_filter=_SOURCE_FILTER)
+
+        counts = [m for m in metrics if m[1] == "ChunkFilterFallback"]
+        latencies = [m for m in metrics if m[1] == "ChunkFilterFallbackLatency"]
+        assert counts == [("COA/Serve", "ChunkFilterFallback", 1, "Count")] * 2
+        assert [(m[0], m[3]) for m in latencies] == [("COA/Serve", "Milliseconds")] * 2
+        assert all(m[2] >= 0 for m in latencies)
+        assert aoss.knn_search.call_count == 1
+        assert aoss.exact_knn_search.call_count == 2
+        assert aoss.exact_knn_search.call_args.args[0] == "chunk_x"
+        assert aoss.exact_knn_search.call_args.kwargs["filters"] == [_SOURCE_FILTER]
+        assert aoss.exact_knn_search.call_args.kwargs["top_k"] == 3
+        assert [h.id for h in first] == [h.id for h in second] == ["c1"]
+
+    @pytest.mark.parametrize(
+        ("elapsed", "recheck", "knn_calls", "expected"),
+        [
+            (899.0, None, 1, "c1"),
+            (900.0, [{"_id": "c2", "_score": 0.9}], 2, "c2"),
+            (900.0, "refused", 2, "c1"),
+            (900.0, RuntimeError("Vector search proxy returned an error"), 2, "c1"),
+        ],
+        ids=["within-recheck", "recheck-accepted", "recheck-refused-again", "recheck-other-error"],
+    )
+    async def test_search_refused_index_is_tried_filtered_again_after_the_recheck_period(
+        self, elapsed, recheck, knn_calls, expected
+    ):
+        from coa_serve.clients.opensearch import VectorSearchProxyError
+
+        client, aoss = _client(exact_knn_search=[{"_id": "c1", "_score": 0.4, "value": "text"}])
+        refusal = VectorSearchProxyError(_NMSLIB_REFUSAL)
+        aoss.knn_search.side_effect = [refusal, refusal if recheck == "refused" else recheck]
+
+        await client.search([0.1] * 8, index="chunk_x", source_filter=_SOURCE_FILTER)
+        # As if the refusal had been seen ``elapsed`` seconds ago.
+        client._knn_filter_refused["chunk_x"] -= elapsed
+        stale = client._knn_filter_refused["chunk_x"]
+        hits = await client.search([0.1] * 8, index="chunk_x", source_filter=_SOURCE_FILTER)
+
+        assert aoss.knn_search.call_count == knn_calls
+        assert [h.id for h in hits] == [expected]
+        if knn_calls == 2 and expected == "c1":
+            # Searched exactly again, and not re-checked for another period.
+            assert client._knn_filter_refused["chunk_x"] > stale
+
+    async def test_exact_search_latency_is_emitted_when_the_search_fails(self, monkeypatch):
+        from coa_serve.clients import opensearch
+        from coa_serve.clients.opensearch import VectorSearchProxyError
+
+        metrics: list[tuple] = []
+        monkeypatch.setattr(opensearch, "emit_metric", lambda *args: metrics.append(args))
+        client, aoss = _client()
+        aoss.knn_search.side_effect = VectorSearchProxyError(_NMSLIB_REFUSAL)
+        aoss.exact_knn_search.side_effect = RuntimeError("Vector search proxy returned an error")
+
+        with pytest.raises(RuntimeError):
+            await client.search([0.1] * 8, index="chunk_x", source_filter=_SOURCE_FILTER)
+
+        assert [m[1] for m in metrics] == ["ChunkFilterFallback", "ChunkFilterFallbackLatency"]
+
+    @pytest.mark.parametrize(
+        ("error", "source_filter"),
+        [
+            (RuntimeError("Vector search proxy returned an error"), _SOURCE_FILTER),
+            (RuntimeError(_NMSLIB_REFUSAL), None),
+        ],
+        ids=["other-error", "no-source-filter"],
+    )
+    async def test_search_other_failure_is_raised_not_retried(self, error, source_filter):
+        client, aoss = _client()
+        aoss.knn_search.side_effect = error
+
+        with pytest.raises(RuntimeError):
+            await client.search([0.1] * 8, index="chunk_x", source_filter=source_filter)
+        aoss.exact_knn_search.assert_not_called()
+
+    def test_proxy_transport_error_keeps_proxy_text_off_the_message(self):
+        import json
+        from types import SimpleNamespace
+
+        from coa_serve.clients.opensearch import OpenSearchVectorClient, VectorSearchProxyError
+
+        client = OpenSearchVectorClient.__new__(OpenSearchVectorClient)
+        client._proxy_lambda_arn = "arn:aws:lambda:ap-northeast-1:123456789012:function:proxy"
+        payload = json.dumps({"statusCode": 500, "error": "Internal search error: host refused"}).encode()
+        client._lambda_client = MagicMock()
+        client._lambda_client.invoke.return_value = {"Payload": SimpleNamespace(read=lambda: payload)}
+
+        with pytest.raises(VectorSearchProxyError) as caught:
+            client._proxy_transport("search", "chunk_x", {})
+
+        assert str(caught.value) == "Vector search proxy returned an error"
+        assert caught.value.error == "Internal search error: host refused"
+
+    async def test_phrase_search_source_filter_restricts_without_scoring(self):
+        client, aoss = _client(search_raw={"hits": {"hits": []}})
+
+        await client.phrase_search(["Dispute 17601"], index="chunk_x", source_filter=_SOURCE_FILTER)
+        filtered = aoss.search_raw.call_args.args[1]["query"]["bool"]
+        await client.phrase_search(["Dispute 17601"], index="chunk_x")
+        unfiltered = aoss.search_raw.call_args.args[1]["query"]["bool"]
+
+        assert filtered["filter"] == [_SOURCE_FILTER]
+        assert filtered["minimum_should_match"] == 1 and len(filtered["should"]) == 1
+        assert "filter" not in unfiltered

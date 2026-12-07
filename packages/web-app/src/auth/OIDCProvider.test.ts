@@ -384,4 +384,38 @@ describe("OIDCProvider", () => {
       expect(mockUM.signoutRedirect).not.toHaveBeenCalled();
     });
   });
+
+  // OIDCProvider.build() is a module-level singleton, so these two cases each
+  // reset the module registry and re-import fresh — otherwise the second
+  // test's build() call would just return the first test's already-built
+  // instance and never re-invoke the UserManager constructor.
+  describe("scope passed to the UserManager", () => {
+    afterEach(() => {
+      vi.resetModules();
+    });
+
+    it("passes the configured scope through, so an IdP that gates a claim behind it gets requested", async () => {
+      vi.resetModules();
+      const { OIDCProvider: FreshProvider } = await import("./OIDCProvider");
+      const { UserManager: FreshUserManager } = await import("oidc-client-ts");
+
+      FreshProvider.build({ ...config, scope: "openid email profile groups" });
+
+      expect(FreshUserManager).toHaveBeenCalledWith(
+        expect.objectContaining({ scope: "openid email profile groups" }),
+      );
+    });
+
+    it("falls back to the standard scopes when none is configured", async () => {
+      vi.resetModules();
+      const { OIDCProvider: FreshProvider } = await import("./OIDCProvider");
+      const { UserManager: FreshUserManager } = await import("oidc-client-ts");
+
+      FreshProvider.build(config);
+
+      expect(FreshUserManager).toHaveBeenCalledWith(
+        expect.objectContaining({ scope: "openid email profile" }),
+      );
+    });
+  });
 });

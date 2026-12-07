@@ -32,13 +32,21 @@ class TestMCPConfig:
         assert config.environment == "dev"
         assert config.log_level == "INFO"
         assert config.aws_region == "us-east-1"
-        assert config.mcp_host == "0.0.0.0"
+        assert config.mcp_host == "127.0.0.1"
         assert config.mcp_port == 8000
         assert config.auth_enabled is True
 
     def test_aws_region_env_override(self, monkeypatch):
         monkeypatch.setenv("SCL_AWS_REGION", "eu-central-1")
         assert MCPConfig().aws_region == "eu-central-1"
+
+    def test_listener_defaults_to_loopback(self, monkeypatch):
+        monkeypatch.delenv("SCL_MCP_HOST", raising=False)
+        assert MCPConfig().mcp_host == "127.0.0.1"
+
+    def test_explicit_host_override_still_allows_the_deployed_listener(self, monkeypatch):
+        monkeypatch.setenv("SCL_MCP_HOST", "0.0.0.0")
+        assert MCPConfig().mcp_host == "0.0.0.0"
 
     def test_aws_region_follows_runtime_environment(self, monkeypatch):
         # The MCP stack sets AWS_REGION (not SCL_AWS_REGION), so the config
@@ -90,9 +98,25 @@ class TestAuthDisabledGuard:
 
     @pytest.mark.parametrize("mcp_mode", [None, "false", ""])
     def test_auth_disabled_outside_container_still_allowed(self, monkeypatch, mcp_mode):
+        monkeypatch.delenv("SCL_MCP_HOST", raising=False)
         if mcp_mode is None:
             monkeypatch.delenv("SCL_MCP_MODE", raising=False)
         else:
             monkeypatch.setenv("SCL_MCP_MODE", mcp_mode)
         monkeypatch.setenv("SCL_AUTH_ENABLED", "false")
         assert MCPConfig().auth_enabled is False
+
+    @pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.20", "devbox.example.com"])
+    def test_auth_disabled_on_a_network_listener_refuses_to_start(self, monkeypatch, host):
+        monkeypatch.delenv("SCL_MCP_MODE", raising=False)
+        monkeypatch.setenv("SCL_AUTH_ENABLED", "false")
+        monkeypatch.setenv("SCL_MCP_HOST", host)
+        with pytest.raises(ValueError, match="SCL_MCP_HOST"):
+            MCPConfig()
+
+    @pytest.mark.parametrize("host", ["127.0.0.1", "127.0.0.2", "::1", "localhost"])
+    def test_auth_disabled_on_loopback_is_allowed(self, monkeypatch, host):
+        monkeypatch.delenv("SCL_MCP_MODE", raising=False)
+        monkeypatch.setenv("SCL_AUTH_ENABLED", "false")
+        monkeypatch.setenv("SCL_MCP_HOST", host)
+        assert MCPConfig().mcp_host == host

@@ -12,36 +12,79 @@ SPARQL as a hint for the knowledge retriever.
 
 from __future__ import annotations
 
+import asyncio
 import re
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 import structlog
 from coa_common.constants import URN_PREFIX as _URN_PREFIX
+from coa_common.constants import StructuredBackend
+from rdflib.paths import Path
 from rdflib.plugins.sparql import prepareQuery
+from rdflib.term import URIRef
 
 from ...clients.base import GraphClient
+from ...clients.ttl_cache import TtlLruCache
 from ...query_utils import (
+    IS_MAPPED_IRI,
+    NEPTUNE_HINT_PREFIX,
+    SPARQL_PREFIXES,
+    backend_gate,
     get_graph_uri_template,
     graph_scoped_body,
     namespace_graph_prefix,
+    query_timeout_hint,
+    unmapped_property_filter,
     validate_namespace,
 )
+from ..sparql_algebra import SAFE_URI_RE as _SAFE_URI_RE
 
 logger = structlog.get_logger(__name__)
 
-_SAFE_URI_RE = re.compile(r"^https?://[^\s<>{}\"|\\^`'();]+\Z")  # \Z, not $, so a trailing newline is rejected
+_MAX_FEEDBACK_CHARS = 240
 
 # Max URIs to validate per query. LLM-generated SPARQL can reference many IRIs;
 # validating all would produce large Neptune VALUES clauses risking timeouts.
 # 10 is sufficient to catch hallucinated URIs (the primary failure mode).
 _MAX_URI_VALIDATION_COUNT = 10
+# Max terms the query console's pre-translation check reads. Higher than the cap
+# above because a miss here is not a hallucination but a real term with no mapping,
+# and a multi-join query names more than ten terms; one VALUES clause keeps it cheap.
+_MAX_VKG_TERM_CHECK_COUNT = 50
+# The properties deploy marked unmapped are read per namespace and kept this long, so a
+# validation costs no Neptune query for them and a deploy is seen within a minute (the
+# served version is read on the same schedule, see ``served_version.ServedVersionReader``).
+_UNMAPPED_CACHE_TTL_S = 60.0
+_UNMAPPED_CACHE_NAMESPACES = 512
+# The budget of the read of a namespace's marked properties; its query also carries it as
+# Neptune's queryTimeout hint.
+_UNMAPPED_READ_TIMEOUT_S = 2.0
+# How long a namespace whose marker read failed or timed out is validated without its
+# markers before it is read again, so an answer that validates three times waits once.
+_UNMAPPED_FAILED_TTL_S = 30.0
+# Rows read for one namespace's marked properties. A namespace with more keeps the first
+# ones read, and the rest are checked by existence only, as before they were marked.
+_MAX_UNMAPPED_READ = 10_000
+# A prefixed name's escaped local-name character (``ind:esc\-aped``), which SPARQL reads
+# without its backslash; rdflib keeps the backslash in the IRI.
+_PN_LOCAL_ESC_RE = re.compile(r"\\([_~.\-!$&'()*+,;=/?#@%])")
 
 # GovernedMetric URI pattern (<urn:{prefix}:{ns}:metric:{name}>). Metric
 # IRIs live under urn:{prefix}: (not the http(s) ontology base), so the existing
 # http-only URI-existence check skips them — recognizing the pattern lets the
 # validator treat a well-formed metric IRI as valid rather than "not found".
-
 _GOVERNED_METRIC_URI_RE = re.compile(rf"^urn:{re.escape(_URN_PREFIX)}:[^\s:]+:metric:[^\s>]+$")
+
+# What the query console says about a term of a caller's query that the VKG cannot answer.
+NOT_A_TERM = "<{iri}> is not a class or property of the deployed ontology."
+NO_TABLE_MAPPING = "<{iri}> has no table mapping, so the VKG cannot answer it."
+# A class or property is linked when the graph declares another term its subclass or subproperty, or
+# an equivalent of it: Ontop answers it through that term, so having no marker of its own refuses nothing.
+_LINKS = "rdfs:subClassOf|owl:equivalentClass|rdfs:subPropertyOf|owl:equivalentProperty"
+_EQUIVALENCES = "owl:equivalentClass|owl:equivalentProperty"
 
 __all__ = ["SPARQLValidator", "ValidationResult"]
 
@@ -57,10 +100,33 @@ class ValidationResult:
 class SPARQLValidator:
     """Validates LLM-generated SPARQL for syntax correctness and URI existence."""
 
-    def __init__(self, graph_client: GraphClient, graph_uri_template: str | None = None):
-        """Bind the graph client and named-graph URI template for validation."""
+    def __init__(
+        self,
+        graph_client: GraphClient,
+        graph_uri_template: str | None = None,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        backend: StructuredBackend = StructuredBackend.SQL,
+    ):
+        """Bind the graph client and named-graph URI template for validation.
+
+        ``clock`` is the monotonic clock for the kept reads of each namespace's unmapped
+        properties, injectable for tests. ``backend`` is the backend that answers the
+        validated queries: the ``coa:isMapped false`` property marker comes from the
+        R2RML, so only a query a SQL backend answers is refused for naming a marked
+        property. The native writer of a graph source (``RDF_SPARQL``) is checked
+        without it.
+        """
         self._graph = graph_client
         self._graph_uri_template = get_graph_uri_template(graph_uri_template)
+        self._checks_unmapped = backend == StructuredBackend.SQL
+        self._unmapped: TtlLruCache[str, frozenset[str]] = TtlLruCache(
+            ttl_s=_UNMAPPED_CACHE_TTL_S, max_size=_UNMAPPED_CACHE_NAMESPACES, time_fn=clock
+        )
+        # The namespaces whose last read of the markers failed or timed out.
+        self._unmapped_failed: TtlLruCache[str, bool] = TtlLruCache(
+            ttl_s=_UNMAPPED_FAILED_TTL_S, max_size=_UNMAPPED_CACHE_NAMESPACES, time_fn=clock
+        )
 
     async def validate(self, sparql: str, namespace: str, graph_iris: list[str] | None = None) -> ValidationResult:
         """Four-stage validation: syntax, URI existence, domain/range, determinism.
@@ -318,52 +384,37 @@ class SPARQLValidator:
             logger.debug("sparql_syntax_error", sparql_length=len(sparql))
             return ValidationResult(valid=False, error="SPARQL syntax error")
 
+    _subject_names = ""
+
     async def _validate_uris(
         self, sparql: str, namespace: str, graph_iris: list[str] | None = None
     ) -> ValidationResult:
-        """Verify that URIs in the SPARQL exist in the namespace's published graph.
-
-        ``graph_iris`` scopes the check to the namespace's graphs. Those are resolved
-        by an ``owl:Ontology``-anchored query, so they are a SUBSET of the graphs
-        under the namespace prefix: a subject that lives only in an unmarked graph is
-        missing from the scoped count but present in the namespace. A shortfall is
-        therefore confirmed against the full prefix before it becomes a rejection.
-        """
+        """Confirm absent subjects across the full namespace before rejecting a scoped vocabulary lookup."""
         try:
-            # GovernedMetric IRIs use the urn:coa:{ns}:metric:{name}
-            # scheme — validate them by PATTERN (they aren't http subjects in the
-            # ontology graph, so the existence check below would false-reject a
-            # legitimate metric reference). A urn:coa:...:metric token that does
-            # NOT match the strict pattern is a malformed/hallucinated metric IRI
-            # → reject. Well-formed ones are accepted and excluded from the http
-            # existence check.
+            # GovernedMetric IRIs (urn:coa:{ns}:metric:{name}) are not http subjects of the ontology graph, so they are
+            # validated by pattern: a malformed one is rejected, a well-formed one skips the existence check below.
             metric_urns = re.findall(rf"<(urn:{re.escape(_URN_PREFIX)}:[^>]+)>", sparql)
             for urn in metric_urns:
                 if ":metric:" in urn and not _GOVERNED_METRIC_URI_RE.match(urn):
                     logger.warning("malformed_governed_metric_uri", urn=urn, namespace=namespace)
                     return ValidationResult(valid=False, error="Malformed GovernedMetric URI")
 
-            uris = self._extract_uris(sparql)
+            uris = self._uris_to_check(sparql, namespace)
             if not uris:
-                return ValidationResult(valid=True)
+                return await self._refuse_unmapped_names(sparql, namespace)
+            if any(not _SAFE_URI_RE.match(uri) for uri in uris):
+                return ValidationResult(valid=False, error="URI contains invalid characters")
 
-            # Validate URI format (prevent injection)
-            safe_uris = []
-            for uri in uris[:_MAX_URI_VALIDATION_COUNT]:
-                if not _SAFE_URI_RE.match(uri):
-                    return ValidationResult(valid=False, error="URI contains invalid characters")
-                safe_uris.append(uri)
-
-            # Single round-trip batch check: count URIs that exist as subjects
-            values_clause = " ".join(f"(<{uri}>)" for uri in safe_uris)
+            values_clause = " ".join(f"(<{uri}>)" for uri in uris)
             graph_uri_prefix = namespace_graph_prefix(self._graph_uri_template, namespace)
-            # COUNT(DISTINCT ?s) is what makes this safe to scope: a subject in two
-            # of the namespace's graphs still counts once, so the threshold below is
-            # unaffected by the query form.
-            body = f"VALUES (?s) {{ {values_clause} }} ?s ?p ?o"
-            found = await self._count_subjects(body, graph_uri_prefix, graph_iris)
-            if found < len(safe_uris) and graph_iris:
-                unscoped = await self._count_subjects(body, graph_uri_prefix, None)
+            # A property deploy marked unmapped is not counted, so a query naming one gets
+            # the feedback of an unknown IRI. That is for a SQL backend only (see
+            # ``backend`` in ``__init__``).
+            unmapped = unmapped_property_filter("?s") if self._checks_unmapped else ""
+            body = f"VALUES (?s) {{ {values_clause} }} ?s ?p ?o . {unmapped}"
+            found, present = await self._found_subjects(body, graph_uri_prefix, graph_iris)
+            if found < len(uris) and graph_iris:
+                unscoped, present_unscoped = await self._found_subjects(body, graph_uri_prefix, None)
                 if unscoped > found:
                     logger.warning(
                         "graph_scope_recheck_saved_uri_check",
@@ -372,29 +423,207 @@ class SPARQLValidator:
                         scoped_found=found,
                         unscoped_found=unscoped,
                     )
-                found = unscoped
+                found, present = unscoped, present_unscoped
 
-            if found < len(safe_uris):
+            if found < len(uris):
+                missing = [u for u in uris if u not in present] if present is not None else []
                 logger.warning(
                     "uri_batch_check_failed",
                     namespace=namespace,
-                    expected=len(safe_uris),
+                    expected=len(uris),
                     found=found,
                     graphs=len(graph_iris or []),
-                    uris=safe_uris[:5],
+                    uris=(missing or uris)[:5],
                 )
-                return ValidationResult(valid=False, error="URI not found in ontology")
+                return ValidationResult(valid=False, error=self._missing_message(missing))
 
-            return ValidationResult(valid=True)
+            return await self._refuse_unmapped_names(sparql, namespace)
         except Exception as e:
             logger.debug("uri_validation_error", error=str(e))
             return ValidationResult(valid=False, error="URI validation failed")
 
-    async def _count_subjects(self, body: str, graph_uri_prefix: str, graph_iris: list[str] | None) -> int:
-        """Count distinct subjects matching ``body``, scoped to ``graph_iris`` if given."""
+    async def _refuse_unmapped_names(self, sparql: str, namespace: str) -> ValidationResult:
+        """Refuse a query that names a property deploy marked unmapped, however it spells it.
+
+        The writer is told to use prefixed names, and a query may also name a full IRI,
+        one relative to its ``BASE``, or a prefixed name with the empty prefix or with
+        ``-``, ``.``, ``%HH`` or an escape in its local name. Every IRI comes from the
+        parsed query, so each spelling is the IRI SPARQL gives it, and all of them are
+        checked, not only the first ones. They are compared with the namespace's marked
+        properties (:meth:`_unmapped_properties`), so a name that merely does not exist
+        passes as it always has, and a namespace without markers is judged exactly as
+        before. Fails open: when the markers cannot be read, nothing is refused for them.
+        A validator for a graph source's queries refuses nothing here and reads no markers.
+        """
+        if not self._checks_unmapped:
+            return ValidationResult(valid=True)
+        named = {iri for iri in self._query_iris(sparql) if not iri.startswith(self._STANDARD_PREFIXES)}
+        if not named:
+            return ValidationResult(valid=True)  # nothing a deploy marks
+        named &= await self._unmapped_properties(namespace)
+        if named:
+            logger.warning("uri_unmapped_property", namespace=namespace, uris=sorted(named)[:5])
+            return ValidationResult(valid=False, error="URI not found in ontology")
+        return ValidationResult(valid=True)
+
+    async def _unmapped_properties(self, namespace: str) -> frozenset[str]:
+        """The properties deploy marked unmapped in ``namespace``, read at most once a minute.
+
+        One read serves every validation of the namespace in that window (an answer
+        validates its SPARQL up to three times). The read has 2 s, and its query carries
+        the same budget as Neptune's ``queryTimeout`` hint. When it fails or takes longer,
+        the markers refuse nothing, and for the next 30 s the namespace is not read again.
+        Read over the namespace's graph prefix: the marker matches few triples, and the
+        prefix covers every graph the namespace's queries are checked against. Empty when
+        the markers cannot be read.
+        """
+        cached = self._unmapped.get(namespace)
+        if cached is not None:
+            return cached
+        if self._unmapped_failed.get(namespace):
+            return frozenset()
+        graph_uri_prefix = namespace_graph_prefix(self._graph_uri_template, namespace)
+        body = f"?s <{IS_MAPPED_IRI}> false ."
+        hint = query_timeout_hint(_UNMAPPED_READ_TIMEOUT_S)
+        try:
+            rows = await asyncio.wait_for(
+                self._graph.query(
+                    f"{NEPTUNE_HINT_PREFIX} SELECT DISTINCT ?s WHERE {{ {hint}"
+                    f"{graph_scoped_body(body, graph_uri_prefix, None)} }} LIMIT {_MAX_UNMAPPED_READ}"
+                ),
+                timeout=_UNMAPPED_READ_TIMEOUT_S,
+            )
+        except Exception as e:  # a timeout included: the validation goes on without the markers
+            logger.warning("unmapped_property_check_failed", namespace=namespace, error=type(e).__name__)
+            self._unmapped_failed.set(namespace, True)
+            return frozenset()
+        if len(rows) >= _MAX_UNMAPPED_READ:
+            logger.warning("unmapped_property_read_truncated", namespace=namespace, limit=_MAX_UNMAPPED_READ)
+        unmapped = frozenset(row["s"] for row in rows if row.get("s"))
+        self._unmapped.set(namespace, unmapped)
+        return unmapped
+
+    @staticmethod
+    def _query_iris(sparql: str) -> set[str]:
+        """Every IRI the parsed query names, as SPARQL resolves it (empty when it does not parse).
+
+        Read from the query's algebra, so string contents, comments and prefix
+        declarations name nothing, and a property path names each of its IRIs.
+        """
+        try:
+            algebra = prepareQuery(sparql).algebra
+        except Exception:
+            return set()
+        iris: set[str] = set()
+        pending: list[Any] = [algebra]
+        seen: set[int] = set()
+        while pending:
+            node = pending.pop()
+            if isinstance(node, URIRef):
+                iris.add(_PN_LOCAL_ESC_RE.sub(r"\1", str(node)))
+                continue
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            if isinstance(node, Path):
+                pending.extend(vars(node).values())
+            elif isinstance(node, dict):
+                pending.extend(node.values())
+            elif isinstance(node, (list, tuple, set, frozenset)):
+                pending.extend(node)
+        return iris
+
+    async def refuse_vkg_terms(
+        self, classes: list[str], properties: list[str], namespace: str, *, timeout_s: float = 3.0
+    ) -> str | None:
+        """Why the VKG cannot answer a query naming these classes and properties; ``None`` refuses nothing.
+
+        The query console asks this before the VKG translates a caller's own query, with one Neptune
+        query over the namespace's graphs. Standard vocabularies pass, as they do in :meth:`validate`.
+        A term the graphs neither describe nor name as a parent or an equivalent of one of theirs is no
+        term of the deployed ontology (:data:`NOT_A_TERM`). Structured queries cannot answer a property
+        deploy marked ``coa:isMapped false``, nor a class with no ``coa:isMapped true`` that no other
+        term links to (:data:`NO_TABLE_MAPPING`): a parent of a mapped class is answered through it.
+        A namespace without class markers keeps today's checks, so nothing is refused there. At most
+        50 terms are checked. Fails open: when the graphs cannot be read, nothing is refused.
+        ``timeout_s`` is how long the caller waits for the answer; the query carries it as Neptune's
+        ``queryTimeout`` hint. A class an upload bound to a graph source (``coa:queryBackend``
+        ``"RDF_SPARQL"``) has no table, so its ``coa:isMapped true`` is neither a table mapping nor
+        a class marker of the namespace here.
+        """
+        terms = sorted(
+            t for t in {*classes, *properties} if not t.startswith(self._STANDARD_PREFIXES) and _SAFE_URI_RE.match(t)
+        )[:_MAX_VKG_TERM_CHECK_COUNT]
+        if not terms:
+            return None
+        prefix = namespace_graph_prefix(self._graph_uri_template, namespace)
+        values = "VALUES ?term { " + " ".join(f"<{t}>" for t in terms) + " }"
+        # No property carries coa:queryBackend, so the gate leaves the property markers as they are.
+        sql_only = backend_gate("term", StructuredBackend.SQL)
+        described = graph_scoped_body(f"{values} ?term ?p ?o .", prefix)
+        linked = graph_scoped_body(f"{values} {{ ?x {_LINKS} ?term }} UNION {{ ?term {_EQUIVALENCES} ?x }}", prefix)
+        marked = graph_scoped_body(f"{values} ?term <{IS_MAPPED_IRI}> ?mapped . {sql_only}", prefix)
+        any_class = graph_scoped_body(f"?term <{IS_MAPPED_IRI}> true . {sql_only}", prefix)
+        sparql = (
+            f"{SPARQL_PREFIXES}{NEPTUNE_HINT_PREFIX}\nSELECT DISTINCT ?term ?fact WHERE {{\n"
+            f"  {query_timeout_hint(timeout_s)}\n"
+            f'  {{ {described} BIND("term" AS ?fact) }}\n'
+            f'  UNION {{ {linked} BIND("linked" AS ?fact) }}\n'
+            f"  UNION {{ {marked} BIND(STR(?mapped) AS ?fact) }}\n"
+            f'  UNION {{ SELECT ?term ?fact WHERE {{ {any_class} BIND("marker" AS ?fact) }} LIMIT 1 }}\n'
+            "}"
+        )
+        try:
+            rows = await self._graph.query(sparql)
+        except Exception as e:
+            logger.warning("vkg_terms_check_failed", namespace=namespace, error=type(e).__name__)
+            return None
+        facts: dict[str, set[str]] = {}
+        for row in rows:
+            facts.setdefault(row.get("term", ""), set()).add(row.get("fact", ""))
+        if not any("marker" in f or "true" in f for f in facts.values()):
+            return None
+        unknown = [t for t in terms if not facts.get(t, set()) & {"term", "linked"}]
+        unmapped = [
+            t
+            for t in terms
+            if t not in unknown
+            and ((t in properties and "false" in facts[t]) or (t in classes and not facts[t] & {"true", "linked"}))
+        ]
+        sentences = [NOT_A_TERM.format(iri=t) for t in unknown] + [NO_TABLE_MAPPING.format(iri=t) for t in unmapped]
+        if sentences:
+            logger.info("vkg_terms_refused", namespace=namespace, unknown=len(unknown), unmapped=len(unmapped))
+        return " ".join(sentences) or None
+
+    def _uris_to_check(self, sparql: str, namespace: str) -> list[str]:
+        return self._extract_uris(sparql)[:_MAX_URI_VALIDATION_COUNT]
+
+    @staticmethod
+    def _missing_message(missing: list[str]) -> str:
+        """The rejection, naming the missing terms when the store said which were found."""
+        if not missing:
+            return "URI not found in ontology"
+        named = ", ".join(f"<{u}>" for u in missing)
+        if len(named) > _MAX_FEEDBACK_CHARS:
+            named = named[:_MAX_FEEDBACK_CHARS].rsplit(", ", 1)[0] + ", …"
+        return f"URI not found in ontology: {named}. Use only the classes and properties the schema lists."
+
+    async def _found_subjects(
+        self, body: str, graph_uri_prefix: str, graph_iris: list[str] | None
+    ) -> tuple[int, set[str] | None]:
+        """Distinct subjects matching ``body`` (scoped to ``graph_iris`` if given): their count, and which they are.
+
+        The IRIs come back in the same round trip; ``None`` when the store does not return them, which only costs
+        the rejection its names.
+        """
         scoped = graph_scoped_body(body, graph_uri_prefix, graph_iris)
-        rows = await self._graph.query(f"SELECT (COUNT(DISTINCT ?s) AS ?found) WHERE {{ {scoped} }}")
-        return int(rows[0]["found"]) if rows else 0
+        rows = await self._graph.query(
+            f"SELECT (COUNT(DISTINCT ?s) AS ?found){self._subject_names} WHERE {{ {scoped} }}"
+        )
+        if not rows:
+            return 0, None
+        iris = rows[0].get("iris") if self._subject_names else None
+        return int(rows[0]["found"]), set(str(iris).split()) if iris is not None else None
 
     async def _ask_scoped(self, body: str, graph_uri_prefix: str, graph_iris: list[str] | None) -> bool:
         """ASK ``body``, scoped to ``graph_iris`` if given."""
@@ -451,13 +680,17 @@ class SPARQLValidator:
                 logger.warning("domain_range_mismatch", class_uri=class_uri, prop_uri=prop_uri)
                 return ValidationResult(valid=False, error="Property used on incompatible class (domain mismatch)")
 
-        # Range validation: check typed literals against declared rdfs:range
+        return await self._validate_literal_ranges(sparql, namespace, graph_iris, _MAX_URI_VALIDATION_COUNT)
+
+    async def _validate_literal_ranges(
+        self, sparql: str, namespace: str, graph_iris: list[str] | None, limit: int
+    ) -> ValidationResult:
         try:
             range_pairs = self._extract_property_literal_types(sparql)
         except Exception as e:
             logger.warning("property_literal_type_extract_failed", error=str(e), namespace=namespace)
             return ValidationResult(valid=True)
-        for prop_uri, literal_type in range_pairs[:_MAX_URI_VALIDATION_COUNT]:
+        for prop_uri, literal_type in range_pairs[:limit]:
             if not (_SAFE_URI_RE.match(prop_uri) and _SAFE_URI_RE.match(literal_type)):
                 continue
             try:

@@ -12,84 +12,26 @@ client call. It runs without a deployment.
 
 from __future__ import annotations
 
-import ast
 import re
 from pathlib import Path
 
 import pytest
 from coa_workflow_agents.clients import coa_api_client
+from coa_workflow_agents.clients.routes import PLACEHOLDER, routes_by_method
 
 from tests.routes import MUTATING_ROUTES, READ_ONLY_ROUTES
 
 pytestmark = pytest.mark.unit
 
-# Client methods that send a request, and the HTTP method each one uses.
-_SENDERS = {
-    "get": "GET",
-    "post": "POST",
-    "post_idempotent": "POST",
-    "_post_maybe_idempotent": "POST",
-    "put": "PUT",
-    "patch": "PATCH",
-    "delete": "DELETE",
-}
-# The generic senders themselves: their ``path`` argument is a parameter, not a route.
-_GENERIC = {*_SENDERS, "_request"}
-_PLACEHOLDER = "{}"
-
-
-def _template(node: ast.expr) -> str:
-    """The path template of an f-string or literal path, query part dropped.
-
-    A ``{_seg(x)}`` or any other interpolated segment becomes ``{}``; an
-    interpolation that only appends a query string (a trailing ``{q}`` or a
-    ``{_query_string(...)}``) is dropped.
-    """
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value.split("?")[0]
-    if not isinstance(node, ast.JoinedStr):
-        raise AssertionError(f"line {node.lineno}: client path is not a literal or f-string: {ast.unparse(node)}")
-    parts: list[str] = []
-    for i, value in enumerate(node.values):
-        if isinstance(value, ast.Constant):
-            parts.append(str(value.value))
-            continue
-        assert isinstance(value, ast.FormattedValue)
-        inner = value.value
-        is_query_builder = isinstance(inner, ast.Call) and getattr(inner.func, "id", "") == "_query_string"
-        is_seg = isinstance(inner, ast.Call) and getattr(inner.func, "id", "") == "_seg"
-        if is_query_builder or (not is_seg and i == len(node.values) - 1):
-            continue
-        parts.append(_PLACEHOLDER)
-    return "".join(parts).split("?")[0]
-
 
 def _client_routes() -> set[tuple[str, str]]:
     """Every ``(method, template)`` a ``CoaApiClient`` method sends."""
-    tree = ast.parse(Path(coa_api_client.__file__).read_text())
-    client = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "CoaApiClient")
-    routes: set[tuple[str, str]] = set()
-    for method in client.body:
-        if not isinstance(method, ast.FunctionDef) or method.name in _GENERIC:
-            continue
-        for call in ast.walk(method):
-            if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)):
-                continue
-            if not (isinstance(call.func.value, ast.Name) and call.func.value.id == "self"):
-                continue
-            name = call.func.attr
-            if name == "_request":
-                verb = call.args[0]
-                assert isinstance(verb, ast.Constant), f"{method.name}: _request method is not a literal"
-                routes.add((str(verb.value), _template(call.args[1])))
-            elif name in _SENDERS:
-                routes.add((_SENDERS[name], _template(call.args[0])))
-    return routes
+    return set().union(*routes_by_method().values())
 
 
 def _pattern(template: str) -> re.Pattern[str]:
     """A regex matching a listed route against a client template (``{}`` = one segment)."""
-    return re.compile("".join("[^/]+" if p == _PLACEHOLDER else re.escape(p) for p in re.split(r"(\{\})", template)))
+    return re.compile("".join("[^/]+" if p == PLACEHOLDER else re.escape(p) for p in re.split(r"(\{\})", template)))
 
 
 def _listed(routes: list[tuple[str, str]]) -> list[tuple[str, str]]:
@@ -133,3 +75,21 @@ def test_every_listed_route_is_a_client_route() -> None:
         if not any(cm == m and _pattern(t).fullmatch(lp) for cm, t in client)
     )
     assert not stale, f"listed routes the client does not call: {stale}"
+
+
+def test_a_client_method_reports_the_routes_of_a_client_method_it_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A method that delegates to another client method sends that method's request, so it carries its route."""
+    source = tmp_path / "coa_api_client.py"
+    source.write_text(
+        "class CoaApiClient:\n"
+        "    def get_rule(self, namespace_id, rule_id):\n"
+        "        return self.get(f'/namespaces/{_seg(namespace_id)}/rules/{_seg(rule_id)}')\n"
+        "\n"
+        "    def get_rule_again(self, namespace_id, rule_id):\n"
+        "        return self.get_rule(namespace_id, rule_id)\n"
+    )
+    monkeypatch.setattr(coa_api_client, "__file__", str(source))
+
+    assert routes_by_method()["get_rule_again"] == {("GET", "/namespaces/{}/rules/{}")}

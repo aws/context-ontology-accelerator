@@ -5,6 +5,7 @@ import * as cdk from "aws-cdk-lib";
 import * as cognito from "aws-cdk-lib/aws-cognito";
 import { Template, Match } from "aws-cdk-lib/assertions";
 import { IdpAuthenticationStack } from "../../lib/stacks/foundation";
+import { resolveOauthScopes } from "../../lib/stacks/foundation/idp-authentication-stack";
 import { IdpType, IdpAuthenticationStackProps } from "../../lib/types";
 import { DEFAULT_RESOURCE_PREFIX, DEFAULT_ENV } from "../../lib/constants";
 
@@ -12,6 +13,64 @@ const TEST_CONTEXT = {
   resource_prefix: DEFAULT_RESOURCE_PREFIX,
   env: DEFAULT_ENV,
 };
+
+describe("resolveOauthScopes", () => {
+  test("returns the standard scopes when no extras given", () => {
+    expect(resolveOauthScopes()).toBe("openid email profile");
+    expect(resolveOauthScopes([])).toBe("openid email profile");
+  });
+
+  test("appends extra scopes after the standard ones", () => {
+    expect(resolveOauthScopes(["groups"])).toBe("openid email profile groups");
+  });
+
+  test("de-duplicates so a repeated standard scope is requested once", () => {
+    expect(resolveOauthScopes(["openid", "groups"])).toBe(
+      "openid email profile groups",
+    );
+  });
+
+  test("trims whitespace and drops empty entries", () => {
+    expect(resolveOauthScopes([" groups ", "", "  "])).toBe(
+      "openid email profile groups",
+    );
+  });
+
+  // extraScopes comes from the `${prefix}/config` SSM JSON, not a typed
+  // caller, so a malformed value must fail synth with a clear message
+  // instead of spreading into characters, throwing a bare TypeError, or
+  // writing an untrusted string into the SSM parameter every sign-in sends
+  // to the IdP (RFC 6749 scope-token: no spaces or quotes inside an entry).
+  test("rejects a string instead of an array (would otherwise spread into characters)", () => {
+    expect(() => resolveOauthScopes("groups")).toThrow(/must be an array of strings/);
+  });
+
+  test("rejects a number", () => {
+    expect(() => resolveOauthScopes(42)).toThrow(/must be an array of strings/);
+  });
+
+  test("rejects a plain object", () => {
+    expect(() => resolveOauthScopes({ groups: true })).toThrow(/must be an array of strings/);
+  });
+
+  test("rejects an array containing a non-string entry", () => {
+    expect(() => resolveOauthScopes(["groups", 1])).toThrow(/must be an array of strings/);
+  });
+
+  test("rejects an entry with inner whitespace", () => {
+    expect(() => resolveOauthScopes(["groups admin"])).toThrow(/not a valid OAuth scope token/);
+  });
+
+  test("rejects an entry containing a quote", () => {
+    expect(() => resolveOauthScopes(['groups"'])).toThrow(/not a valid OAuth scope token/);
+  });
+
+  test("accepts scope-token characters RFC 6749 allows outside letters/digits", () => {
+    expect(resolveOauthScopes(["custom.scope-1:read"])).toBe(
+      "openid email profile custom.scope-1:read",
+    );
+  });
+});
 
 describe("IdpAuthenticationStack (Cognito)", () => {
   let template: Template;
@@ -50,6 +109,10 @@ describe("IdpAuthenticationStack (Cognito)", () => {
     });
     template.hasResourceProperties("AWS::SSM::Parameter", {
       Name: `/${DEFAULT_RESOURCE_PREFIX}/authentication-group-token-name`,
+    });
+    template.hasResourceProperties("AWS::SSM::Parameter", {
+      Name: `/${DEFAULT_RESOURCE_PREFIX}/authentication-scopes`,
+      Value: "openid email profile",
     });
   });
 
@@ -141,6 +204,52 @@ describe("IdpAuthenticationStack (OIDC)", () => {
       Value: "groups",
     });
   });
+
+  test("stores the standard OAuth scopes in SSM when no extras configured", () => {
+    template.hasResourceProperties("AWS::SSM::Parameter", {
+      Name: `/${DEFAULT_RESOURCE_PREFIX}/authentication-scopes`,
+      Value: "openid email profile",
+    });
+  });
+});
+
+describe("IdpAuthenticationStack (OIDC with extraScopes)", () => {
+  test("appends extraScopes to the standard scopes in SSM", () => {
+    const app = new cdk.App({ context: TEST_CONTEXT });
+    const template = Template.fromStack(
+      new IdpAuthenticationStack(app, "OidcExtraScopes", {
+        idpType: IdpType.OIDC,
+        oidcSettings: {
+          issuerUrl: "https://dev-123.okta.com/oauth2/default",
+          clientId: "0oa1bcdef",
+          extraScopes: ["groups"],
+        },
+      }),
+    );
+
+    template.hasResourceProperties("AWS::SSM::Parameter", {
+      Name: `/${DEFAULT_RESOURCE_PREFIX}/authentication-scopes`,
+      Value: "openid email profile groups",
+    });
+  });
+
+  test("fails synth, not a bare TypeError, when the SSM config JSON's extraScopes is malformed", () => {
+    const app = new cdk.App({ context: TEST_CONTEXT });
+    expect(
+      () =>
+        new IdpAuthenticationStack(app, "OidcBadExtraScopes", {
+          idpType: IdpType.OIDC,
+          oidcSettings: {
+            issuerUrl: "https://dev-123.okta.com/oauth2/default",
+            clientId: "0oa1bcdef",
+            // Cast through `unknown` — this models what an unvalidated SSM
+            // config JSON can actually hand the stack, not a value the
+            // typed OidcSettings interface would ever allow a caller to pass.
+            extraScopes: "groups" as unknown as string[],
+          },
+        }),
+    ).toThrow(/oidcSettings\.extraScopes/);
+  });
 });
 
 describe("IdpAuthenticationStack (OIDC with jwksUri)", () => {
@@ -175,9 +284,9 @@ describe("IdpAuthenticationStack (OIDC with jwksUri)", () => {
       }),
     );
 
-    // Should have 4 SSM params (client-id, mcp-client-id, issuer,
-    // group-token-name) but NOT jwks-uri
-    template.resourceCountIs("AWS::SSM::Parameter", 4);
+    // Should have 5 SSM params (client-id, mcp-client-id, issuer,
+    // group-token-name, authentication-scopes) but NOT jwks-uri
+    template.resourceCountIs("AWS::SSM::Parameter", 5);
   });
 });
 

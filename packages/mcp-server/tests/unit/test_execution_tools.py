@@ -12,13 +12,29 @@ from __future__ import annotations
 from unittest.mock import AsyncMock
 
 import pytest
-from coa_mcp.tools.execution import (
-    QUERY_TIMEOUT_MS_MAX,
-    execute_graph_traversal,
-    execute_query,
-    execute_rag_retrieval,
-    execute_translate_sparql,
-)
+from coa_mcp.tools.execution import QUERY_TIMEOUT_MS_MAX
+from coa_mcp.tools.execution import execute_graph_traversal as _execute_graph_traversal
+from coa_mcp.tools.execution import execute_query as _execute_query
+from coa_mcp.tools.execution import execute_rag_retrieval as _execute_rag_retrieval
+from coa_mcp.tools.execution import execute_translate_sparql as _execute_translate_sparql
+
+_REQUEST_ID = "req-test"
+
+
+async def execute_query(*args, request_id: str = _REQUEST_ID, **kwargs):
+    return await _execute_query(*args, request_id=request_id, **kwargs)
+
+
+async def execute_translate_sparql(*args, request_id: str = _REQUEST_ID, **kwargs):
+    return await _execute_translate_sparql(*args, request_id=request_id, **kwargs)
+
+
+async def execute_rag_retrieval(*args, request_id: str = _REQUEST_ID, **kwargs):
+    return await _execute_rag_retrieval(*args, request_id=request_id, **kwargs)
+
+
+async def execute_graph_traversal(*args, request_id: str = _REQUEST_ID, **kwargs):
+    return await _execute_graph_traversal(*args, request_id=request_id, **kwargs)
 
 
 @pytest.fixture
@@ -51,13 +67,66 @@ class TestExecuteQuery:
     """Tests for the query execution tool."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("value", [None, False, True])
+    async def test_name_catalog_does_not_change_identity_or_runtime_session(self, mock_cm, profile, value):
+        await execute_query(
+            mock_cm, "which names?", "sales", profile, "token", name_catalog=value, runtime_session_id="scoped-session"
+        )
+        payload, token = mock_cm.invoke.call_args.args
+        assert token == "token"
+        assert payload["profile"]["userId"] == profile["userId"]
+        assert mock_cm.invoke.call_args.kwargs["runtime_session_id"] == "scoped-session"
+        if value is None:
+            assert "nameCatalog" not in payload["options"]
+        else:
+            assert payload["options"]["nameCatalog"] is value
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("value", ["false", 0, 1, [], {}])
+    async def test_invalid_name_catalog_never_invokes_context_manager(self, mock_cm, profile, value):
+        with pytest.raises(ValueError, match="nameCatalog"):
+            await execute_query(mock_cm, "q", "sales", profile, "token", name_catalog=value)
+        mock_cm.invoke.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_invokes_cm_with_correct_payload(self, mock_cm, profile):
         await execute_query(mock_cm, "what is revenue by region?", "sales", profile, "my-token")
         mock_cm.invoke.assert_called_once()
         payload, token = mock_cm.invoke.call_args[0]
         assert payload["query"] == "what is revenue by region?"
         assert payload["namespace"] == "sales"
+        assert payload["requestId"] == _REQUEST_ID
         assert token == "my-token"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("kwargs", "options"),
+        [
+            ({}, {}),
+            ({"allow_clarification": False}, {"allowClarification": False}),
+            ({"allow_clarification": True}, {"allowClarification": True}),
+            ({"answers_clarification": {"id": "clr_1"}}, {"answersClarification": {"id": "clr_1"}}),
+            (
+                {"answers_clarification": {"id": "clr_1", "text": "the net one"}},
+                {"answersClarification": {"id": "clr_1", "text": "the net one"}},
+            ),
+        ],
+    )
+    async def test_forwards_clarification_options_only_when_given(self, mock_cm, profile, kwargs, options):
+        await execute_query(mock_cm, "revenue?", "sales", profile, "tok", **kwargs)
+        sent = mock_cm.invoke.call_args[0][0]["options"]
+        assert {k: v for k, v in sent.items() if "larification" in k} == options
+
+    @pytest.mark.asyncio
+    async def test_returns_a_clarification_unchanged(self, mock_cm, profile):
+        clarification = {
+            "clarificationId": "clr_1",
+            "question": "Which revenue?",
+            "options": [{"id": "1", "label": "Net", "query": "net?"}, {"id": "2", "label": "Gross", "query": "gross?"}],
+        }
+        mock_cm.invoke.return_value = {"result": {"tier": 0, "clarification": clarification}, "requestId": "r"}
+        result = await execute_query(mock_cm, "revenue?", "sales", profile, "tok")
+        assert result["result"]["clarification"] == clarification
 
     @pytest.mark.asyncio
     async def test_returns_query_result_envelope(self, mock_cm, profile):
@@ -271,6 +340,7 @@ class TestExecuteTranslateSparql:
         assert payload["action"] == "translate"
         assert payload["query"] == "revenue by region"
         assert payload["namespace"] == "sales"
+        assert payload["requestId"] == _REQUEST_ID
 
     @pytest.mark.asyncio
     async def test_returns_sparql_query(self, mock_cm, profile):
@@ -298,6 +368,7 @@ class TestExecuteRagRetrieval:
         assert payload["action"] == "kbSearch"
         assert payload["query"] == "revenue growth"
         assert payload["namespace"] == "sales"
+        assert payload["requestId"] == _REQUEST_ID
 
     @pytest.mark.asyncio
     async def test_top_k_capped_at_100(self, mock_cm, profile):
@@ -336,6 +407,7 @@ class TestExecuteGraphTraversal:
         # ``startUri`` lives inside ``options``, matching the data-layer handler.
         assert payload["options"]["startUri"] == "urn:customer:1"
         assert payload["namespace"] == "sales"
+        assert payload["requestId"] == _REQUEST_ID
 
     @pytest.mark.asyncio
     async def test_relationship_filter_forwarded(self, mock_cm, profile):
@@ -443,3 +515,85 @@ class TestRuntimeSessionIdForwarding:
         mock_cm.invoke.return_value = cm_response
         await helper(mock_cm, "q", "sales", profile, "tok")
         assert mock_cm.invoke.call_args.kwargs["runtime_session_id"] is None
+
+
+@pytest.mark.unit
+class TestQuerySessionId:
+    """``sessionId`` continues a conversation. It must reach serve at the payload
+    top level, where ``_setup_streaming_session`` reads it to load the last turns;
+    nested under ``options`` serve would never see it. Dropping it reinstates the
+    defect — every MCP call starts a fresh session, so follow-ups lose history."""
+
+    _ULID = "01HQ8XK7S9ABCDEF0123456789"
+
+    @pytest.mark.asyncio
+    async def test_session_id_forwarded_at_top_level(self, mock_cm, profile):
+        await execute_query(mock_cm, "what about Fresno County?", "bird", profile, "tok", session_id=self._ULID)
+        payload = mock_cm.invoke.call_args[0][0]
+        assert payload["sessionId"] == self._ULID
+        assert "sessionId" not in payload["options"]
+
+    @pytest.mark.asyncio
+    async def test_session_id_absent_not_forwarded(self, mock_cm, profile):
+        """A one-shot call sends neither key: it stays stateless, so serve stores
+        nothing and creates no session."""
+        await execute_query(mock_cm, "revenue?", "sales", profile, "tok")
+        payload = mock_cm.invoke.call_args[0][0]
+        assert "sessionId" not in payload
+        assert "startSession" not in payload
+
+    @pytest.mark.asyncio
+    async def test_start_session_asks_serve_for_a_session(self, mock_cm, profile):
+        await execute_query(mock_cm, "revenue?", "sales", profile, "tok", start_session=True)
+        assert mock_cm.invoke.call_args[0][0]["startSession"] is True
+
+    @pytest.mark.asyncio
+    async def test_a_session_id_wins_over_start_session(self, mock_cm, profile):
+        await execute_query(mock_cm, "q", "ns", profile, "tok", session_id=self._ULID, start_session=True)
+        payload = mock_cm.invoke.call_args[0][0]
+        assert payload["sessionId"] == self._ULID
+        assert "startSession" not in payload
+
+    @pytest.mark.parametrize("ok", [_ULID, "a", "A1_b-2", "x" * 128])
+    @pytest.mark.asyncio
+    async def test_valid_session_id_accepted(self, mock_cm, profile, ok):
+        await execute_query(mock_cm, "q", "ns", profile, "tok", session_id=ok)
+        assert mock_cm.invoke.call_args[0][0]["sessionId"] == ok
+
+    @pytest.mark.parametrize(
+        "bad",
+        ["", "has space", "bad/char", "slash/", "bad!char", "-leading", "x" * 129, "abc\n", 123, True],
+    )
+    @pytest.mark.asyncio
+    async def test_invalid_session_id_rejected(self, mock_cm, profile, bad):
+        """A malformed session id is a tool error before the CM is called — never
+        forwarded to the session layer (format/length mirror serve's identifier
+        shape). ``bool`` and non-strings are rejected too."""
+        with pytest.raises(ValueError, match="sessionId"):
+            await execute_query(mock_cm, "revenue?", "sales", profile, "tok", session_id=bad)
+        mock_cm.invoke.assert_not_called()
+
+
+@pytest.mark.unit
+class TestRejectionCode:
+    def test_a_rejected_query_keeps_its_rejection_code(self):
+        from coa_mcp.clients.context_manager import ContextManagerError
+        from coa_mcp.tools.execution import _raise_for_cm_error
+
+        with pytest.raises(ContextManagerError) as excinfo:
+            _raise_for_cm_error({"statusCode": 400, "message": "not a question", "rejectionCode": "GIBBERISH"})
+        assert excinfo.value.rejection_code == "GIBBERISH"
+        assert excinfo.value.describe() == "CM 400: not a question [rejectionCode=GIBBERISH]"
+
+    def test_the_cm_error_type_is_kept(self):
+        from coa_mcp.clients.context_manager import ContextManagerError
+        from coa_mcp.tools.execution import _raise_for_cm_error
+
+        with pytest.raises(ContextManagerError) as excinfo:
+            _raise_for_cm_error({"error": "NoResultError", "message": "No result", "statusCode": 404})
+        assert (excinfo.value.status_code, excinfo.value.error_type) == (404, "NoResultError")
+
+    def test_other_errors_describe_as_before(self):
+        from coa_mcp.clients.context_manager import ContextManagerError
+
+        assert ContextManagerError(500, "boom").describe() == "CM 500: boom"

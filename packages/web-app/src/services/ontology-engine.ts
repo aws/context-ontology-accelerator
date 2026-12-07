@@ -14,6 +14,7 @@
 import type { OntologyRecord } from "@coa/control-plane-client";
 import type { ApiClient } from "../components/ApiClientProvider";
 import { collectAllPages } from "../utils/pagination";
+import type { DeployStep } from "./ontology-versions-types";
 
 export type InductionJobStage =
   | "pending"
@@ -78,6 +79,38 @@ export interface Proposal {
    * next successful accept. Legacy failures may instead carry it on
    * status === "pending". */
   accept_error?: string;
+  /** The accept's last step. ``code`` is "RebaseRequired" when a newer version beat a designer
+   * draft's publish; read it only while status === "accept_failed" (a later rebase leaves it). */
+  accept_progress?: { step: string; state: string; code?: string };
+  /** Version this proposal's accept published; set once status === "accepted". */
+  published_version?: number;
+  /** Why the automatic deployment after accept did not start (absent when it started or was not requested).
+   * Also briefly absent right after status flips to "accepted": the accept
+   * worker records the deploy outcome (this or auto_deploy_id) only afterwards. */
+  auto_deploy_held?: AutoDeployHeld;
+  /** Id of the deployment that accept started automatically (absent when none was started). */
+  auto_deploy_id?: string;
+  /** Ontology designer draft state; absent until the proposal is opened in the designer.
+   * Its Turtle editors are then read-only and accept needs ``expectedRevision``. */
+  studio?: ProposalStudio | null;
+}
+
+/** The ``studio`` field of a proposal open in the Ontology designer. */
+export interface ProposalStudio {
+  base_version: number | null;
+  revision: number;
+  /** Term counts of the draft at ``revision``. The draft is the next version as accepting it
+   * would publish it (the newest version with the proposal merged onto it), so these are not
+   * the proposal's own counts. ``objectProperties`` also counts annotation properties and
+   * ``rdf:Property`` declarations, so it is not a count of relationships. */
+  counts?: {
+    classes: number;
+    objectProperties: number;
+    datatypeProperties: number;
+    triplesMaps: number;
+  };
+  opened_at: string;
+  opened_by: string;
 }
 
 /** Response from POST /accept (202 Accepted).
@@ -394,14 +427,21 @@ export async function acceptProposal(
   apiClient: ApiClient,
   namespace: string,
   proposalId: string,
-  opts?: { ontology_id?: string },
+  opts?: { ontology_id?: string; deploy?: boolean; expectedRevision?: number },
 ): Promise<AcceptResult> {
-  const body = opts?.ontology_id
-    ? { ontology_id: opts.ontology_id }
-    : undefined;
+  const body: Record<string, unknown> = {};
+  if (opts?.ontology_id) body.ontology_id = opts.ontology_id;
+  if (opts?.deploy !== undefined) body.deploy = opts.deploy;
+  // Required by the engine for a proposal open in the Ontology designer: the reviewed revision.
+  // Errors then: 422 ExpectedRevisionRequired, 409 DraftConflict, 409 RebaseRequired. A newer
+  // version landing after those checks fails the accept later: status "accept_failed" with
+  // accept_progress.code "RebaseRequired". That code is only meaningful while the status is
+  // "accept_failed": the row can keep the old one after a successful rebase.
+  if (opts?.expectedRevision !== undefined)
+    body.expectedRevision = opts.expectedRevision;
   return apiClient.post<AcceptResult>(
     `/namespaces/${encodeURIComponent(namespace)}/proposals/${encodeURIComponent(proposalId)}/accept`,
-    body ?? {},
+    body,
   );
 }
 
@@ -494,6 +534,8 @@ export interface DatatypeRepairResult {
   repaired_count: number;
   changes: Array<{ found: string; canonical: string }>;
   dry_run?: boolean;
+  /** The draft's revision after a repair of a proposal open in the Ontology designer (not on a preview). */
+  revision?: number;
 }
 
 /**
@@ -508,11 +550,18 @@ export async function repairProposalDatatypes(
   apiClient: ApiClient,
   namespace: string,
   proposalId: string,
-  opts?: { dryRun?: boolean },
+  opts?: { dryRun?: boolean; expectedRevision?: number },
 ): Promise<DatatypeRepairResult> {
+  const body: Record<string, unknown> = {};
+  if (opts?.dryRun) body.dry_run = true;
+  // Required to repair (not to preview) a proposal open in the Ontology designer, whose draft is
+  // changed instead of the stored Turtle. Errors: 422 ExpectedRevisionRequired, 409 DraftConflict,
+  // ProposalNotEditable and InvalidChange.
+  if (opts?.expectedRevision !== undefined)
+    body.expectedRevision = opts.expectedRevision;
   return apiClient.post<DatatypeRepairResult>(
     `/namespaces/${encodeURIComponent(namespace)}/proposals/${encodeURIComponent(proposalId)}/repair-datatypes`,
-    opts?.dryRun ? { dry_run: true } : {},
+    body,
   );
 }
 
@@ -553,18 +602,81 @@ export async function getInferConstraintsJob(
   );
 }
 
+/**
+ * Compile a reviewed ConstraintConfig into the two SHACL artifacts.
+ *
+ * PREVIEW ONLY — nothing is persisted or enforced by this call. Publication
+ * happens when the proposal is accepted (the Steward-review-only gate); use
+ * `saveConstraintConfig` first if the steward's edits must survive.
+ *
+ * `shapes_turtle` -> `constraints_shacl.ttl` (per-value constraints)
+ * `rules_turtle`  -> `rules_shacl.ttl` (SHACL-AF rules; "" when there are none)
+ *
+ * The two pastes are independent: `customTurtle` is appended to the constraints
+ * artifact, `customRulesTurtle` to the rules artifact. A malformed rules paste
+ * returns 400 (the rules compiler parse-validates before emitting).
+ */
 export async function compileConstraints(
   apiClient: ApiClient,
   namespace: string,
   proposalId: string,
   constraintConfig: unknown,
   customTurtle?: string,
-): Promise<{ proposal_id: string; shapes_turtle: string }> {
-  return apiClient.post<{ proposal_id: string; shapes_turtle: string }>(
+  customRulesTurtle?: string,
+): Promise<{
+  proposal_id: string;
+  shapes_turtle: string;
+  rules_turtle?: string;
+}> {
+  return apiClient.post<{
+    proposal_id: string;
+    shapes_turtle: string;
+    rules_turtle?: string;
+  }>(
     `/namespaces/${encodeURIComponent(namespace)}/proposals/${encodeURIComponent(proposalId)}/compile-constraints`,
     {
       constraint_config: constraintConfig,
       ...(customTurtle && { custom_turtle: customTurtle }),
+      ...(customRulesTurtle && { custom_rules_turtle: customRulesTurtle }),
+    },
+  );
+}
+
+/**
+ * Persist the steward's reviewed constraint config (and any pasted SHACL rules)
+ * onto the proposal so ACCEPT compiles THOSE instead of the originally induced
+ * config.
+ *
+ * Without this, steward edits would live only in React state and be lost on
+ * accept. Persisting is NOT
+ * enforcing: the config is only compiled and published to the query path when a
+ * human accepts the proposal.
+ *
+ * Both pastes are persisted, one per published artifact:
+ *   `customTurtle`       -> constraints_shacl.ttl
+ *   `customRulesTurtle`  -> rules_shacl.ttl
+ *
+ * A malformed config or either paste is rejected with 422.
+ */
+export async function saveConstraintConfig(
+  apiClient: ApiClient,
+  namespace: string,
+  proposalId: string,
+  constraintConfig: unknown,
+  customRulesTurtle?: string,
+  customTurtle?: string,
+): Promise<{ proposal_id: string; status: string }> {
+  return apiClient.post<{ proposal_id: string; status: string }>(
+    `/namespaces/${encodeURIComponent(namespace)}/proposals/update`,
+    {
+      proposal_id: proposalId,
+      constraint_config: constraintConfig,
+      ...(customRulesTurtle !== undefined && {
+        custom_rules_turtle: customRulesTurtle,
+      }),
+      ...(customTurtle !== undefined && {
+        custom_turtle: customTurtle,
+      }),
     },
   );
 }
@@ -955,5 +1067,213 @@ export async function uploadOntologyFile(
   return apiClient.post(
     `/namespaces/${encodeURIComponent(namespace)}/ontologies/${encodeURIComponent(ontologyId)}/ingest-from-s3`,
     { s3_key: s3Key, title, format, ontology_type: "user_uploaded" },
+  );
+}
+
+export type OntologyVersionStatus =
+  | "PUBLISHING"
+  | "PUBLISHED"
+  | "PUBLISH_FAILED";
+export type OntologyDeploymentStatus =
+  | "DEPLOYING"
+  | "DEPLOYED"
+  | "DEPLOY_FAILED";
+export type SchemaKind = "classes" | "objectProperties" | "datatypeProperties";
+
+export interface DiffCounts {
+  added: number;
+  removed: number;
+  changed: number;
+}
+
+export interface OntologyVersion {
+  version: number;
+  status: OntologyVersionStatus;
+  parentVersion?: number | null;
+  ontologyId: string;
+  source: "PROPOSAL" | "BOOTSTRAP";
+  sourceProposalId?: string | null;
+  createdBy?: string | null;
+  createdAt?: string | null;
+  diffSummary?: Partial<Record<SchemaKind, DiffCounts>> | null;
+  error?: string | null;
+}
+
+export interface OntologyDeployment {
+  deploymentId: string;
+  version: number;
+  status: OntologyDeploymentStatus;
+  partial: boolean;
+  /** Finished steps only; a step still running has no entry yet. */
+  progress: Partial<Record<DeployStep, "done" | "failed">>;
+  requestedBy?: string | null;
+  error?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface BreakingMetric {
+  metricId: string;
+  name: string;
+  missingClassIri: string;
+}
+
+export interface AutoDeployHeld {
+  reason: "BREAKING_METRICS" | "DEPLOY_IN_PROGRESS" | "DEPLOY_FAILED_TO_START";
+  metrics?: BreakingMetric[];
+  /** True when metrics that the caller's grant does not show held it; they are not in `metrics`. */
+  metricsHidden?: boolean;
+  error?: string;
+}
+
+export interface OntologyVersionList {
+  versions: OntologyVersion[];
+  /** Set on a single page when more versions follow; absent once all pages are collected. */
+  nextToken?: string;
+  activeVersion?: number | null;
+  latestDeployment?: OntologyDeployment | null;
+  /**
+   * The latest deployment that may have changed what is served: attempts that failed
+   * before their swap left serving untouched and are skipped. `partial` here means
+   * serving is still half-swapped, whatever the latest attempt did.
+   */
+  servingDeployment?: OntologyDeployment | null;
+  /** Versions at or below this belong to a deleted ontology and cannot be deployed. */
+  resetAfterVersion?: number | null;
+  /**
+   * The namespace serves an ontology accepted before it had versions; its next
+   * accept, or opening one of its proposals in the Ontology designer, records
+   * it as v1. Absent otherwise.
+   */
+  servesUnversionedOntology?: boolean;
+}
+
+/** A column a version's mapping reads that the approved source catalog does not list. */
+export interface MissingColumn {
+  table: string;
+  column: string;
+  /** The terms whose mapping reads it. */
+  iris: string[];
+}
+
+/**
+ * A version's mapping checked against the approved source catalog. Best
+ * effort: `error` is set when the catalog could not be read in time, and the
+ * lists then say nothing.
+ */
+export interface CatalogGaps {
+  missingTables: string[];
+  missingColumns: MissingColumn[];
+  error?: string | null;
+  /** The code of `error`, such as CATALOG_UNREADABLE. */
+  errorCode?: string | null;
+}
+
+export interface OntologyVersionDetail {
+  version: OntologyVersion;
+  /** Snapshot manifest (snapshot.build_manifest); `{}` unless the version is PUBLISHED. */
+  manifest: {
+    formatVersion?: number;
+    tripleCount?: number;
+    /** Every proposal merged into this version or a version it was built on. */
+    sourceProposals?: string[];
+    files?: Record<string, { sha256: string; bytes: number }>;
+  } & Record<string, unknown>;
+  diff: Partial<
+    Record<
+      SchemaKind,
+      { added: string[]; removed: string[]; changed: string[] }
+    >
+  >;
+  downloadUrls: Record<string, string>;
+  breakingMetrics: BreakingMetric[];
+  /** True when metrics that the caller's grant does not show would break; they are not in `breakingMetrics`. */
+  breakingMetricsHidden?: boolean;
+  /** Only when the read asked for it (`checkCatalog`) and the version has a mapping. */
+  catalogGaps?: CatalogGaps;
+}
+
+function ontologyPath(namespace: string): string {
+  return `/namespaces/${encodeURIComponent(namespace)}/ontology`;
+}
+
+/** One page of ListOntologyVersions; the namespace-wide fields are on every page. */
+export async function listOntologyVersionsPage(
+  apiClient: ApiClient,
+  namespace: string,
+  opts?: { nextToken?: string; maxResults?: number },
+): Promise<OntologyVersionList> {
+  const page = await apiClient.get<Partial<OntologyVersionList> | undefined>(
+    `${ontologyPath(namespace)}/versions${qs(opts ?? {})}`,
+  );
+  return { ...page, versions: page?.versions ?? [] };
+}
+
+/**
+ * Every version of the namespace, newest first, by following ``nextToken`` to
+ * the end. The namespace-wide fields come from the last page read, the most
+ * recent answer.
+ */
+export async function listOntologyVersions(
+  apiClient: ApiClient,
+  namespace: string,
+): Promise<OntologyVersionList> {
+  let last: OntologyVersionList = { versions: [] };
+  const versions = await collectAllPages(
+    "ListOntologyVersions",
+    async (nextToken) => {
+      last = await listOntologyVersionsPage(apiClient, namespace, {
+        nextToken,
+      });
+      return { items: last.versions, nextToken: last.nextToken };
+    },
+  );
+  return {
+    activeVersion: last.activeVersion,
+    latestDeployment: last.latestDeployment,
+    servingDeployment: last.servingDeployment,
+    resetAfterVersion: last.resetAfterVersion,
+    servesUnversionedOntology: last.servesUnversionedOntology,
+    versions,
+  };
+}
+
+/**
+ * One version's snapshot and deploy impact. `checkCatalog` also checks its
+ * mapping against the approved source catalog (`catalogGaps`), which reads
+ * the catalog, so a poll leaves it out.
+ */
+export async function getOntologyVersion(
+  apiClient: ApiClient,
+  namespace: string,
+  version: number,
+  opts?: { checkCatalog?: boolean },
+): Promise<OntologyVersionDetail> {
+  return apiClient.get<OntologyVersionDetail>(
+    `${ontologyPath(namespace)}/versions/${version}${qs({
+      checkCatalog: opts?.checkCatalog ? "true" : undefined,
+    })}`,
+  );
+}
+
+export async function deployOntologyVersion(
+  apiClient: ApiClient,
+  namespace: string,
+  version: number,
+  acknowledgedBreakingMetrics: string[] = [],
+): Promise<{ deploymentId: string }> {
+  return apiClient.post<{ deploymentId: string }>(
+    `${ontologyPath(namespace)}/versions/${version}/deploy`,
+    { acknowledgedBreakingMetrics },
+  );
+}
+
+export async function getOntologyDeployment(
+  apiClient: ApiClient,
+  namespace: string,
+  deploymentId: string,
+): Promise<OntologyDeployment> {
+  return apiClient.get<OntologyDeployment>(
+    `${ontologyPath(namespace)}/deployments/${encodeURIComponent(deploymentId)}`,
   );
 }

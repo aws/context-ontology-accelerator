@@ -9,24 +9,22 @@ A metric's SQL ``expression`` and ``sourceTable`` disclose table/column names
 read metrics by name, description and AI context, but those fields are withheld.
 
 The rights arrive as ``canViewSource`` / ``canViewOntology`` in the authorizer
-context (parsed by :mod:`coa_authorization.schema_visibility`). Only an explicit
-non-``"true"`` value withholds. Exception to fail-closed (``missing="full"``): a
-request carrying NEITHER flag predates them (deploy window, or dev mode without a
-roles table), and withholding there would blank definitions for every caller. A
-request carrying only one flag withholds the other.
+context. Deployed handlers withhold each field unless the authorizer grants its
+schema permission. The local API accepts legacy events that omit both flags.
 """
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from coa_authorization.schema_visibility import SchemaVisibility, from_authorizer_context
 
 
 def visibility_from_event(event: dict[str, Any]) -> SchemaVisibility:
-    """Read the caller's schema rights from the authorizer context (missing both = full)."""
+    """Read schema rights from the authorizer context, failing closed in Lambda."""
     ctx = (event.get("requestContext") or {}).get("authorizer") or {}
-    return from_authorizer_context(ctx, missing="full")
+    return from_authorizer_context(ctx, missing="blind" if os.environ.get("AWS_LAMBDA_FUNCTION_NAME") else "full")
 
 
 def withhold_metric_schema(metric: dict[str, Any], vis: SchemaVisibility) -> dict[str, Any]:
@@ -44,3 +42,91 @@ def withhold_metric_schema(metric: dict[str, Any], vis: SchemaVisibility) -> dic
     if not vis.ontology:
         out.pop("ontologyConcepts", None)
     return out
+
+
+_SQL_MEASURES = ("sqlStatement", "fragment")
+
+
+def _withheld_measure(measure: Any, vis: SchemaVisibility, graph: bool) -> Any:
+    if not isinstance(measure, dict):
+        return measure
+    if "agg" in measure and "field" in measure and not (vis.ontology if graph else vis.source):
+        return {k: v for k, v in measure.items() if k != "field"}  # the function stays; the field names schema
+    if not vis.source and any(k in measure for k in _SQL_MEASURES):
+        return {"bodyKind": "sql"}
+    if not vis.ontology and "sparqlStatement" in measure:
+        return {"bodyKind": "sparql"}
+    return measure
+
+
+def _withheld_governed_metric(metric: dict[str, Any], vis: SchemaVisibility, graph: bool) -> dict[str, Any]:
+    measure = metric.get("measure")
+    out = {**metric, "measure": _withheld_measure(measure, vis, graph)} if "measure" in metric else dict(metric)
+    if not vis.source:
+        out.pop("dataset", None)
+    if not vis.ontology:
+        out.pop("ontologyConcepts", None)
+    return out
+
+
+def _withheld_segment(segment: dict[str, Any], vis: SchemaVisibility) -> dict[str, Any]:
+    out = dict(segment)
+    body = segment.get("body")
+    language = next((k for k in ("sql", "sparql") if isinstance(body, dict) and k in body), None)
+    if (language == "sql" and not vis.source) or (language == "sparql" and not vis.ontology):
+        out.pop("body")
+        out["bodyKind"] = language
+    scope = segment.get("scope")
+    if not vis.source and isinstance(scope, dict) and "dataset" in scope:
+        out["scope"] = {k: v for k, v in scope.items() if k != "dataset"}
+    return out
+
+
+def withhold_catalog_schema(
+    view: dict[str, Any], vis: SchemaVisibility, graph_metric_ids: frozenset[str] = frozenset()
+) -> dict[str, Any]:
+    """The Evaluate catalog with the schema the caller may not read withheld (returns a new dict).
+
+    Without ``viewSource``: SQL and fragment measures, segment SQL bodies, datasets (a metric's, a segment scope's).
+    Without ``viewOntology``: SPARQL statements, segment SPARQL bodies and ontology concepts. A withheld body leaves
+    ``bodyKind`` (``sql`` or ``sparql``). An aggregate keeps its function (``agg``) and loses its ``field``, which
+    names a table and column (or, for a metric in ``graph_metric_ids``, a graph field): without ``viewSource`` for a
+    SQL metric, without ``viewOntology`` for a graph one. Ids, names, parameters, presets, the entities and
+    ``metricFilterFields`` stay, so the caller still sees what it may evaluate.
+    """
+    if vis.full:
+        return view
+    out = dict(view)
+    out["segments"] = [_withheld_segment(s, vis) if isinstance(s, dict) else s for s in view.get("segments", [])]
+    out["metrics"] = [
+        _withheld_governed_metric(m, vis, m.get("metricId") in graph_metric_ids) if isinstance(m, dict) else m
+        for m in view.get("metrics", [])
+    ]
+    return out
+
+
+def _query_language(query: str) -> str:
+    """``sparql`` when the statement parses as SPARQL 1.1, ``sql`` when it does not, ``unknown`` otherwise."""
+    from pyparsing import ParseException  # noqa: PLC0415  the evaluate routes' parser: not loaded by main's routes
+    from rdflib.plugins.sparql import prepareQuery  # noqa: PLC0415
+
+    try:
+        prepareQuery(query)
+    except ParseException:
+        return "sql"
+    except Exception:  # noqa: BLE001  a statement rdflib parsed but cannot prepare is evidence of neither
+        return "unknown"
+    return "sparql"
+
+
+def withhold_evaluated_query(answer: dict[str, Any], vis: SchemaVisibility) -> dict[str, Any]:
+    """An EvaluateMetrics answer without its compiled ``query`` unless the caller may see that language's schema.
+
+    SQL needs ``viewSource``, SPARQL ``viewOntology``; a statement whose language can't be told needs both.
+    """
+    query = answer.get("query")
+    if not isinstance(query, str) or vis.full:
+        return answer
+    language = _query_language(query)
+    allowed = {"sql": vis.source, "sparql": vis.ontology}.get(language, False)
+    return answer if allowed else {k: v for k, v in answer.items() if k != "query"}

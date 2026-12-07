@@ -1,6 +1,6 @@
 [project]
 name = "coa-sources"
-version = "0.3.11"
+version = "0.4.0"
 description = "Unified Sources for Context Ontology Accelerator"
 requires-python = ">=3.12"
 
@@ -13,15 +13,15 @@ dependencies = [
     # emSign intermediates. botocore also uses certifi's bundle over its own when installed.
     "certifi>=2026.10.19",
     "botocore>=1.35.0",
-    "pydantic>=2.13.4",
+    "pydantic>=2.14.2",
     "structlog>=25.5.0",
 ]
 
 # deptry (ci/deptry.yml). Imported inside the code for one image or Lambda bundle, and installed
 # there from that code's requirements.txt (database drivers, the preprocessing and kg-build stacks).
 [tool.deptry.per_rule_ignores]
-DEP001 = ["graphrag_toolkit", "llama_index", "opensearchpy", "oracledb", "pg8000", "pymysql", "pypdfium2", "pytds", "snowflake", "unstructured"]
-DEP003 = ["graphrag_toolkit", "llama_index", "opensearchpy", "oracledb", "pg8000", "pymysql", "pypdfium2", "pytds", "snowflake", "unstructured"]
+DEP001 = ["graphrag_toolkit", "llama_index", "opensearchpy", "oracledb", "pg8000", "PIL", "pymysql", "pypdfium2", "pytds", "snowflake", "unstructured"]
+DEP003 = ["graphrag_toolkit", "llama_index", "opensearchpy", "oracledb", "pg8000", "PIL", "pymysql", "pypdfium2", "pytds", "snowflake", "unstructured"]
 
 [build-system]
 requires = ["hatchling"]
@@ -44,7 +44,9 @@ markers = [
     "unit: Unit tests",
     "integ: Integration tests",
     "security: Security / data-lifecycle tests (e.g. customer-content removal on delete)",
-    "batch_inference: Runs a real Bedrock batch job; CI runs it in its own jobs, integ-test-sources-batch and integ-test-beta-batch",
+    "batch_inference: Runs a real Bedrock batch job; CI excludes it from integ-test-sources and runs it in the nightly submit/verify jobs",
+    "batch_inference_submit: Submit phase of the split batch test — registers the source and records its identity, does not wait",
+    "batch_inference_verify: Verify phase of the split batch test — polls the night-old source to COMPLETED, asserts, and cleans up",
     "real_glue_ownership: Opt out of the unit conftest's Glue ownership stub and exercise the real check",
 ]
 pythonpath = ["."]

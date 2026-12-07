@@ -75,6 +75,8 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     _get_ns_dao().update(key={"PK": f"NS#{namespace_id}", "SK": "METADATA"}, update_fields=update_fields)
 
     updated = _get_ns_dao().get({"PK": f"NS#{namespace_id}", "SK": "METADATA"})
+    if not updated:
+        return api_response(404, {"message": "Namespace not found"})
     ns = {
         "namespaceId": updated.get("namespaceId"),
         "name": updated.get("name"),

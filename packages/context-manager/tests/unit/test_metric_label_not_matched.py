@@ -11,8 +11,10 @@ a labelled metric and checks it is listed once, under its ``name``.
 
 from __future__ import annotations
 
+from urllib.parse import quote
+
 import pytest
-from coa_common.constants import URN_PREFIX
+from coa_common.constants import GOVERNED_METRICS_ONTOLOGY_ID, URN_PREFIX
 from coa_serve.tier1.metric_resolver import _metric_list_sparql
 from rdflib import Dataset, Literal, URIRef
 from rdflib.namespace import OWL, RDF, RDFS
@@ -21,12 +23,13 @@ pytestmark = pytest.mark.unit
 
 _TEMPLATE = "https://ontology-workbench.local/{namespace}"
 _VOCAB = f"urn:{URN_PREFIX}:vocab#"
+_GOVERNED_GRAPH = f"https://ontology-workbench.local/sales/{quote(GOVERNED_METRICS_ONTOLOGY_ID, safe='')}"
 
 
 def _labelled_metric_graph() -> Dataset:
     """The triples metric-service ``_build_triples`` writes for a metric with a label."""
     dataset = Dataset()
-    graph = dataset.graph(URIRef("https://ontology-workbench.local/sales/governed-metrics"))
+    graph = dataset.graph(URIRef(_GOVERNED_GRAPH))
     metric = URIRef(f"urn:{URN_PREFIX}:sales:metric:revenue_total")
     graph.add((metric, RDF.type, OWL.Class))
     graph.add((metric, RDFS.subClassOf, URIRef(_VOCAB + "GovernedMetric")))

@@ -1,0 +1,2 @@
+# A request for an explicitly bounded page of member identities.
+give\s+me\s+(?P<quantity>\S+(?:\s+(?:or|and|to)\s+\S+)?)\s+examples?\s+of\b

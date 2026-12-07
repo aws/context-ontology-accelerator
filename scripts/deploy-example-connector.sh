@@ -44,6 +44,12 @@ if [[ ! "$ENV" =~ ^[a-zA-Z0-9-]+$ ]]; then
   echo "       stack name, which allows no underscores. Got: $ENV" >&2
   exit 1
 fi
+# The platform's grants match {prefix}-{env}-*, so with a '-' in env another environment's grants can match this
+# one's resources ("dev"'s also match "dev-x"). The infra app warns about it at synth too (infra/lib/context.ts).
+if [[ "$ENV" == *-* ]]; then
+  echo "WARNING: env '$ENV' contains '-': another environment's {prefix}-{env}-* grants in this account can" >&2
+  echo "         match its resources. Prefer an env name without '-' for a new deployment." >&2
+fi
 if [[ ! "$PREFIX" =~ ^[a-zA-Z][a-zA-Z0-9-]*$ ]]; then
   echo "ERROR: SCL_PREFIX must start with a letter and contain only letters, digits and" >&2
   echo "       hyphens (it becomes part of a CloudFormation stack name), got: $PREFIX" >&2

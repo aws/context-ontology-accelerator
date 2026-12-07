@@ -16,7 +16,7 @@ reads "206 | Query timed out" and "210 | Query timed out"; no other type is desc
 from __future__ import annotations
 
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from coa_serve.clients.athena import AthenaQueryError, AthenaQueryExecutor, AthenaTimeoutError
@@ -85,3 +85,16 @@ async def test_the_client_poll_deadline_is_an_unproven_timeout() -> None:
     with pytest.raises(AthenaTimeoutError) as raised:
         await _executor({"State": "RUNNING"})._wait_for_completion("qid-1", 0)
     assert raised.value.remote_cancelled is False
+
+
+async def test_athena_polls_early_then_backs_off_to_the_existing_cap() -> None:
+    executor = _executor({"State": "RUNNING"})
+    executor._athena.get_query_execution.side_effect = [
+        {"QueryExecution": {"Status": {"State": state}}} for state in ["RUNNING"] * 9 + ["SUCCEEDED"]
+    ]
+
+    with patch("coa_serve.clients.athena.asyncio.sleep", new_callable=AsyncMock) as sleep:
+        await executor._wait_for_completion("qid-1", 30)
+
+    assert sleep.await_args_list == [call(delay) for delay in (0.25, 0.25, 0.25, 0.5, 1, 2, 4, 5, 5)]
+    assert executor._athena.get_query_execution.call_args_list == [call(QueryExecutionId="qid-1")] * 10

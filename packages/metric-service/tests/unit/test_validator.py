@@ -8,6 +8,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock
 
 import pytest
+import sqlglot
 from coa_common.constants import URN_PREFIX
 from coa_metrics.lookups import TABLE_NO_METADATA, TABLE_UNAPPROVED, source_table_rejection
 from coa_metrics.validator import (
@@ -201,8 +202,37 @@ class TestCheck1SqlSyntax:
 class TestCheckSelectShape:
     """check_select_shape mirrors the serve firewall's SELECT-only rule."""
 
+    def test_requires_one_statement_while_accepting_literal_and_comment_semicolons(self):
+        assert "single SQL statement" in check_select_shape("SELECT 1; SELECT 2", "TRINO")
+        assert check_select_shape("SELECT 'a;b' FROM claims; -- note;", "TRINO") is None
+
     def test_full_select_passes(self) -> None:
         assert check_select_shape("SELECT COUNT(*) AS total FROM orders", "TRINO") is None
+
+    @pytest.mark.parametrize("dialect", ["POSTGRESQL", "TRINO"])
+    def test_expression_field_requires_unambiguous_function_resolution(self, dialect) -> None:
+        error = check_select_shape("SELECT (ROW(t.amount, 2)).f1 FROM t", dialect)
+        assert error is not None and "Ambiguous SQL function" in error
+
+    @pytest.mark.parametrize("lookup", ["t.items[1]", "ELEMENT_AT(t.items, 1)"])
+    def test_trino_lookup_field_passes(self, lookup):
+        assert check_select_shape(f"SELECT {lookup}.quantity FROM t", "TRINO") is None
+
+    def test_trino_checks_lookup_arity(self):
+        error = check_select_shape("SELECT ELEMENT_AT(t.items, 1, 2) FROM t", "TRINO")
+        assert error is not None and "ELEMENT_AT requires exactly two arguments" in error
+
+    @pytest.mark.parametrize("aggregate_type", [sqlglot.exp.AnonymousAggFunc, sqlglot.exp.CombinedAggFunc])
+    def test_generic_aggregate_nodes_require_unambiguous_function_resolution(self, aggregate_type, monkeypatch):
+        sql = "SELECT SUM(t.amount) FROM t"
+        statement = sqlglot.parse_one(sql, read="postgres")
+        statement.set(
+            "expressions", [aggregate_type(this="sum", expressions=[sqlglot.exp.column("amount", table="t")])]
+        )
+        monkeypatch.setattr(sqlglot, "parse", lambda *args, **kwargs: [statement.copy()])
+
+        error = check_select_shape(sql, "POSTGRESQL")
+        assert error is not None and "Ambiguous SQL function" in error
 
     def test_cte_select_passes(self) -> None:
         sql = "WITH t AS (SELECT amount FROM orders) SELECT SUM(amount) FROM t"
@@ -1253,3 +1283,222 @@ class TestNeptuneOntologyLookupUriValidation:
         lookup = self._lookup()
         lookup._sparql_query.side_effect = Exception("neptune down")
         assert lookup.class_exists("ind:Order", "sales") is False
+
+
+def _fragment_body(expression: dict | None = None, **overrides: object) -> dict:
+    fragment = {
+        "memberKey": "m.id",
+        "filters": [{"column": "a.topic_id", "op": "EQ", "param": "topic"}],
+        "parameters": [{"name": "topic", "type": "ENTITY"}],
+        **overrides,
+    }
+    body = {"dataSourceId": "ds-1", "sourceTable": "members", "fragment": fragment}
+    return body if expression is None else {**body, "expression": expression}
+
+
+def _threshold(**bounds: object) -> dict:
+    return {
+        "parameters": [{"name": "threshold", "type": "NUMBER", **bounds}],
+        "filters": [{"column": "a.score", "op": "GT", "param": "threshold"}],
+    }
+
+
+_ENUM_EV = {"name": "ev", "type": "ENUM", "allowedValues": ["observed", "modeled"], "defaultValue": "guessed"}
+_INVALID_FRAGMENT_BODIES = {
+    "filter-undeclared-param": (
+        _fragment_body(filters=[{"column": "a.x", "op": "EQ", "param": "ghost"}]),
+        "undeclared parameter",
+    ),
+    "filter-param-and-value": (
+        _fragment_body(filters=[{"column": "a.x", "op": "EQ", "param": "topic", "value": "jazz"}]),
+        "exactly one",
+    ),
+    "number-min-above-max": (_fragment_body(**_threshold(minimum=1, maximum=0)), "greater than maximum"),
+    "number-default-out-of-range": (_fragment_body(**_threshold(minimum=0, maximum=1, defaultValue="5")), "outside"),
+    # Compose time would silently ignore a preset key that is not a declared parameter.
+    "preset-undeclared-param": (_fragment_body(presets={"fanatics": {"ghost": "0.8"}}), "undeclared parameter"),
+    "enum-default-not-allowed": (
+        _fragment_body(parameters=[_ENUM_EV], filters=[{"column": "m.ev", "op": "EQ", "param": "ev"}]),
+        "not an allowed value",
+    ),
+    "sum-measure-no-column": (_fragment_body(measures=[{"name": "spend", "agg": "SUM"}]), "needs a column"),
+    "expression-and-fragment": (
+        _fragment_body(expression={"dialects": [{"dialect": "trino", "expression": "SELECT 1"}]}),
+        "cannot have both",
+    ),
+    "neither-expression-nor-fragment": (
+        {"dataSourceId": "ds-1", "sourceTable": "t"},
+        "either an expression or a fragment",
+    ),
+}
+
+
+class TestFragmentBodyValidation:
+    """Check 0 + fragment structural checks (typed joins/filters, not SQL fragments)."""
+
+    # Create's soft validation sends an empty expression wrapper next to the fragment.
+    @pytest.mark.parametrize("expression", [None, {"dialects": []}], ids=["fragment", "empty-expression-wrapper"])
+    def test_fragment_passes_without_a_dialect_warning(self, expression) -> None:
+        result = validate_metric(_fragment_body(expression=expression))
+        assert result.valid, result.errors
+        assert not any("dialect" in w["message"] for w in result.warnings)
+
+    @pytest.mark.parametrize("body,message", _INVALID_FRAGMENT_BODIES.values(), ids=_INVALID_FRAGMENT_BODIES.keys())
+    def test_invalid_fragment_body_errors(self, body, message) -> None:
+        result = validate_metric(body)
+        assert not result.valid
+        assert any(message in e["message"] for e in result.errors)
+
+    def test_injected_identifier_rejected(self) -> None:
+        # A table/column goes into SQL unquoted, so write time rejects it rather than the serve firewall.
+        bad_join = [{"table": "orders; DROP TABLE x", "alias": "o", "on": [{"left": "o.m", "right": "m.id"}]}]
+        for body in (
+            _fragment_body(joins=bad_join),
+            _fragment_body(filters=[{"column": "a.x = 1 OR 1=1", "op": "EQ", "value": "z"}]),
+            _fragment_body(memberKey="m.id; DELETE"),
+        ):
+            result = validate_metric(body)
+            assert not result.valid
+            assert any("identifier" in e["message"] or "column reference" in e["message"] for e in result.errors)
+
+
+class TestMemberGrainWarning:
+    """Soft WARNING when the member table is not one row per member (scan-recorded PK)."""
+
+    class _Lookup(DataSourceLookup):
+        def __init__(self, pk):
+            self._pk = pk
+
+        def data_source_exists(self, data_source_id):
+            return True
+
+        def table_exists(self, data_source_id, table_name):
+            return True
+
+        def get_table_columns(self, data_source_id, table_name):
+            return None
+
+        def get_primary_key(self, data_source_id, table_name):
+            return self._pk
+
+    def _grain_warnings(self, pk) -> list[dict]:
+        body = _fragment_body(
+            memberKey="c.customer_unique_id",
+            filters=[{"column": "o.order_status", "op": "EQ", "param": "status"}],
+            parameters=[{"name": "status", "type": "ENTITY"}],
+        )
+        result = validate_metric({**body, "sourceTable": "customers"}, data_sources_lookup=self._Lookup(pk))
+        assert result.valid, result.errors  # a warning never blocks
+        return [w for w in result.warnings if w["check"] == "member_grain"]
+
+    def test_member_key_differs_from_table_key_warns(self) -> None:
+        (w,) = self._grain_warnings(["customer_id"])
+        assert "customer_unique_id" in w["message"] and "customer_id" in w["message"]
+
+    @pytest.mark.parametrize("pk", [pytest.param(["customer_unique_id"], id="member-key-is-table-key"), None])
+    def test_matching_or_unknown_table_key_is_silent(self, pk) -> None:
+        assert self._grain_warnings(pk) == []
+
+
+# PostgreSQL built-ins that run a query, or read a relation, schema, database,
+# large object or server directory named in an argument. The serve firewall
+# refuses these, so a stored metric must be refused at write time too.
+_QUERY_TEXT_FUNCTIONS = [
+    # XML export family.
+    "query_to_xml",
+    "query_to_xml_and_xmlschema",
+    "query_to_xmlschema",
+    "table_to_xml",
+    "table_to_xml_and_xmlschema",
+    "table_to_xmlschema",
+    "cursor_to_xml",
+    "cursor_to_xmlschema",
+    "schema_to_xml",
+    "schema_to_xml_and_xmlschema",
+    "schema_to_xmlschema",
+    "database_to_xml",
+    "database_to_xml_and_xmlschema",
+    "database_to_xmlschema",
+    # Full-text search over a query given as text.
+    "ts_stat",
+    "ts_rewrite",
+    # Large-object readers.
+    "lo_get",
+    "loread",
+    # Server-directory listers.
+    "pg_ls_logdir",
+    "pg_ls_waldir",
+    "pg_ls_tmpdir",
+    "pg_ls_archive_statusdir",
+    "pg_ls_logicalmapdir",
+    "pg_ls_logicalsnapdir",
+    "pg_ls_replslotdir",
+    # dblink entrypoints that run or fetch a remote query.
+    "dblink_send_query",
+    "dblink_get_result",
+    "dblink_open",
+    "dblink_fetch",
+    # Activity-stats functions that expose concurrent sessions' query text under
+    # the shared credential.
+    "pg_stat_get_activity",
+    "pg_stat_statements",
+    "pg_stat_statements_info",
+]
+
+
+def _mixed_case(name: str) -> str:
+    return "".join(ch.upper() if i % 2 else ch.lower() for i, ch in enumerate(name))
+
+
+def _call_spellings(fn: str) -> list[str]:
+    return [f"{fn}('a', 'b')", f"pg_catalog.{fn}('a', 'b')", f"{_mixed_case(fn)}('a', 'b')"]
+
+
+def _placements(call: str) -> list[str]:
+    return [
+        f"SELECT {call} AS v FROM orders",
+        f"SELECT id FROM orders WHERE {call} IS NOT NULL",
+        f"SELECT id FROM orders WHERE id IN (SELECT {call} FROM customers)",
+        f"WITH c AS (SELECT {call} AS v FROM orders) SELECT v FROM c",
+        f"SELECT id FROM orders ORDER BY {call}",
+    ]
+
+
+class TestQueryTextFunctionsRejectedByShape:
+    """check_select_shape refuses every PostgreSQL built-in that runs a query or reads a relation.
+
+    Matches the serve firewall's dangerous-function gate so a metric carrying
+    one of these is blocked at onboarding rather than accepted and then refused
+    (or executed) at serve time. Checked in the ``TRINO`` and ``POSTGRESQL``
+    dialects, wherever the call sits, bare and schema-qualified, mixed case.
+    """
+
+    @pytest.mark.parametrize("fn", _QUERY_TEXT_FUNCTIONS)
+    @pytest.mark.parametrize("dialect", ["TRINO", "POSTGRESQL"])
+    def test_rejected_everywhere(self, fn: str, dialect: str) -> None:
+        for call in _call_spellings(fn):
+            for sql in _placements(call):
+                error = check_select_shape(sql, dialect)
+                assert error is not None, f"{sql} ({dialect}) was not refused"
+                assert "forbidden function" in error, f"{sql} ({dialect}): {error}"
+
+    def test_message_names_the_bare_function_for_a_schema_qualified_call(self) -> None:
+        error = check_select_shape(
+            "SELECT pg_catalog.query_to_xml('SELECT ssn FROM hr.salaries', true, false, '') FROM orders",
+            "POSTGRESQL",
+        )
+        assert error is not None
+        assert "forbidden function 'query_to_xml'" in error
+
+    def test_benign_column_named_like_a_blocked_call_still_passes(self) -> None:
+        assert check_select_shape("SELECT xml_data FROM orders", "POSTGRESQL") is None
+
+    def test_typed_function_over_a_blocked_named_column_passes(self) -> None:
+        """``UPPER(query_to_xml)`` is a typed Func over a column, identified by its own name.
+
+        The column named like a blocked call must not be mistaken for the call,
+        so this exercises the typed-node branch of the shared name helper that
+        the column-free ``xml_data`` case cannot.
+        """
+        for dialect in ("TRINO", "POSTGRESQL"):
+            assert check_select_shape("SELECT UPPER(query_to_xml) AS v FROM orders", dialect) is None

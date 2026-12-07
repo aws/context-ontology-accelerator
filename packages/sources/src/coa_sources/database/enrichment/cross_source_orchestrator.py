@@ -80,13 +80,20 @@ def _release_namespace_lock(dao: DynamoDBDAO, namespace_id: str) -> None:
 
     Best-effort: a failure here must not mask the pass's own outcome, but it is
     logged because an unreleased lock delays the next pass by up to _LOCK_TTL_S.
+    The write is conditional on the row existing: namespace deletion removes the
+    row, and an unconditional update from a pass still running would recreate it.
     """
     try:
         dao.update(
             key={"PK": f"NS#{namespace_id}", "SK": _LOCK_SK},
             update_fields={"lockedAt": 0},
+            condition="attribute_exists(PK)",
         )
-    except Exception:
+    except Exception as exc:
+        if isinstance(exc, ClientError) and exc.response.get("Error", {}).get("Code") == (
+            "ConditionalCheckFailedException"
+        ):
+            return
         logger.warning(
             "cross_source_lock_release_failed: namespace=%s — next pass may wait up to %ss for the stale TTL",
             namespace_id,

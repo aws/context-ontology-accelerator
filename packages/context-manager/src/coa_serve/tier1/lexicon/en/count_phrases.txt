@@ -1,0 +1,5 @@
+# Phrases that ask for a count rather than a list of members. Their words are scaffolding.
+how many
+count
+number of
+total

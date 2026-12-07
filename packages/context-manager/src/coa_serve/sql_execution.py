@@ -58,6 +58,7 @@ class SqlExecutionOutcome:
         row_count: Number of rows returned on ``OK``.
         truncated: True when the executor capped the result at ``max_rows``.
         engine: Executing engine tag ("athena" | "redshift" | "jdbc"), when set.
+        column_types: Engine type per column, when the executor reports it (Athena).
         data_source_id: The source the statement was routed to.
         reason: Denial reason, unsafe-SQL message, or engine error text.
         duration_ms: Wall time of the authorize+execute pair.
@@ -70,6 +71,7 @@ class SqlExecutionOutcome:
     row_count: int = 0
     truncated: bool = False
     engine: str = ""
+    column_types: dict[str, str] = field(default_factory=dict)
     data_source_id: str = ""
     reason: str = ""
     duration_ms: int = 0
@@ -179,6 +181,7 @@ class SqlExecutionService:
             row_count=result.row_count,
             truncated=getattr(result, "truncated", False),
             engine=getattr(result, "engine", "") or "",
+            column_types=dict(getattr(result, "column_types", None) or {}),
             data_source_id=resolved_source,
             duration_ms=elapsed_ms(),
         )

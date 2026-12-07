@@ -36,6 +36,12 @@ export const useUser = () => useContext(UserContext);
 
 interface UserProviderProps extends PropsWithChildren {
   oidcConfig: OidcConfig;
+  /**
+   * Configured IdP group claim name (the deployment's `oidcSettings.groupClaim`). When set, groups are
+   * read from this claim alone, matching the backend, which reads only `GROUP_CLAIM_NAME`. The well-known
+   * names below apply only when no claim is configured.
+   */
+  groupClaim?: string;
 }
 
 function extractString(
@@ -65,6 +71,7 @@ function extractList(
 
 export const UserProvider: React.FC<UserProviderProps> = ({
   oidcConfig,
+  groupClaim,
   children,
 }) => {
   const [user, setUser] = useState<UserInfo | undefined>(undefined);
@@ -91,15 +98,17 @@ export const UserProvider: React.FC<UserProviderProps> = ({
                 "preferred_username",
               ),
               email: oidcUser.profile.email ?? "",
-              groups: extractList(
-                profile,
-                "cognito:groups",
-                "groups",
-                "custom:groups",
-                "custom:team",
-                "team",
-                "department",
-              ),
+              groups: groupClaim
+                ? extractList(profile, groupClaim)
+                : extractList(
+                    profile,
+                    "cognito:groups",
+                    "groups",
+                    "custom:groups",
+                    "custom:team",
+                    "team",
+                    "department",
+                  ),
             });
           }
         }
@@ -113,7 +122,7 @@ export const UserProvider: React.FC<UserProviderProps> = ({
       }
     };
     void load();
-  }, [oidcConfig]);
+  }, [oidcConfig, groupClaim]);
 
   const logout = async () => {
     const provider = OIDCProvider.build(oidcConfig);

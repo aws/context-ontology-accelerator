@@ -18,7 +18,7 @@ from coa_serve.tier3.knowledge_retriever import (
     _supporting_content_from_chunk,
 )
 from coa_serve.tier3.synthesizer import Synthesizer
-from coa_serve.tier3.vector_retriever import ChunkResult, VectorRetriever
+from coa_serve.tier3.vector_retriever import ChunkResult, ChunkSearchResults, VectorRetriever
 
 
 @pytest.fixture
@@ -517,6 +517,37 @@ class TestKnowledgeRetrieverDegradedSources:
         vec_step = next(s for s in result.trace_steps if s["step"] == "t3.vector_search")
         assert vec_step["status"] == "timeout"
 
+    async def test_vector_search_unreadable_source_list_recorded_as_degraded(self, graph_traverser, synthesizer):
+        vector = MagicMock()
+        vector.search = AsyncMock(return_value=ChunkSearchResults([], source_inventory_unavailable=True))
+        retriever = KnowledgeRetriever(vector, graph_traverser, synthesizer)
+
+        result = await retriever.resolve("test", "550e8400-e29b-41d4-a716-446655440000", embedding=[0.1] * 10)
+
+        vector_steps = [d for d in result.degraded_sources if d["source"] == "t3.vector_search"]
+        assert [d["reason"] for d in vector_steps] == ["source_inventory_unavailable"]
+
+    async def test_lexical_unreadable_source_list_recorded_as_degraded(self, synthesizer):
+        from coa_serve.lexical.baseline_retriever import BaselineResult
+        from coa_serve.lexical.strategies import RetrieverStrategy
+
+        lexical = MagicMock()
+        lexical.retrieve = AsyncMock(
+            return_value=BaselineResult(
+                chunks=(),
+                entities=(),
+                trace_steps=({"step": "lexical_baseline_retrieve", "status": "degraded", "detail": "x"},),
+                source_inventory_unavailable=True,
+            )
+        )
+        retriever = KnowledgeRetriever(None, None, synthesizer, lexical_retriever=lexical)
+
+        result = await retriever.resolve(
+            "test", "550e8400-e29b-41d4-a716-446655440000", retriever_strategy=RetrieverStrategy.TOPIC_BEAM
+        )
+
+        assert "source_inventory_unavailable" in [d["reason"] for d in result.degraded_sources]
+
     def test_float_env_contract(self, monkeypatch):
         # Env contract: per-source var > single-knob default > 10.0; malformed
         # values fall back instead of crashing import.
@@ -661,3 +692,40 @@ async def test_lexical_path_cites_only_screened_prompt_chunks(mock_bedrock):
 
     assert [item["chunkId"] for item in result.supporting_content] == ["c1", "c2", "c3", "c4"]
     assert result.supporting_content_truncated is True
+
+
+@pytest.mark.unit
+class TestExhaustiveStandardAnswer:
+    async def test_an_exhaustive_question_widens_the_search_and_the_synthesis(self, graph_traverser, mock_bedrock):
+        vector = MagicMock()
+        vector.search = AsyncMock(return_value=[])
+        synth = MagicMock()
+        synth.synthesize = AsyncMock(side_effect=RuntimeError("stop here"))
+        retriever = KnowledgeRetriever(vector, graph_traverser, synth)
+        with pytest.raises(Exception):  # noqa: B017 — only the calls made before synthesis matter
+            await retriever.resolve("list every X", "ns", embedding=[0.1] * 4, exhaustive=True)
+        from coa_serve.tier3.knowledge_retriever import EXHAUSTIVE_TOP_K
+
+        assert vector.search.await_args.kwargs.get("top_k") == EXHAUSTIVE_TOP_K
+        assert synth.synthesize.await_args.kwargs.get("exhaustive") is True
+
+    async def test_the_configured_breadth_reaches_the_search(self, graph_traverser):
+        vector = MagicMock()
+        vector.search = AsyncMock(return_value=[])
+        synth = MagicMock()
+        synth.synthesize = AsyncMock(side_effect=RuntimeError("stop here"))
+        retriever = KnowledgeRetriever(vector, graph_traverser, synth, exhaustive_top_k=80)
+        with pytest.raises(Exception):  # noqa: B017
+            await retriever.resolve("list every X", "ns", embedding=[0.1] * 4, exhaustive=True)
+        assert vector.search.await_args.kwargs.get("top_k") == 80
+
+    async def test_an_ordinary_question_keeps_the_default_search(self, graph_traverser):
+        vector = MagicMock()
+        vector.search = AsyncMock(return_value=[])
+        synth = MagicMock()
+        synth.synthesize = AsyncMock(side_effect=RuntimeError("stop here"))
+        retriever = KnowledgeRetriever(vector, graph_traverser, synth)
+        with pytest.raises(Exception):  # noqa: B017
+            await retriever.resolve("what is X", "ns", embedding=[0.1] * 4)
+        assert "top_k" not in vector.search.await_args.kwargs
+        assert "exhaustive" not in synth.synthesize.await_args.kwargs

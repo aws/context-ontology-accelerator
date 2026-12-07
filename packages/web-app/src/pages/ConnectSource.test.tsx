@@ -10,12 +10,15 @@ import { LocaleProvider } from "../i18n/LocaleProvider";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { RuntimeConfigContext } from "@components/RuntimeContext";
-import type { RuntimeContext } from "@components/RuntimeContext";
 import {
   ConnectSource,
   validateCrossAccountRoleArn as validateRoleArn,
+  buildExtractionConfig,
+  initialModel,
+  validateStep2,
+  safeOntologyUploadFilename,
 } from "./ConnectSource";
+import { formatEnglishMessage } from "../i18n/appMessages";
 // The shim defined by the vi.mock factory below, so `instanceof` inside the page
 // sees the same class a real service error would present.
 import { ControlPlaneServiceServiceException } from "@coa/control-plane-client";
@@ -91,6 +94,10 @@ vi.mock("@api-hooks", () => ({
 vi.mock("@coa/control-plane-client", () => ({
   SourceType: { DATABASE: "DATABASE", DOCUMENTS: "DOCUMENTS" },
   SparqlStore: { NEPTUNE: "neptune" },
+  PdfTextExtraction: {
+    EMBEDDED_TEXT: "embedded_text",
+    VISION_LLM: "vision_llm",
+  },
   ControlPlaneServiceServiceException: class extends Error {
     constructor(msg = "ControlPlaneServiceServiceException") {
       super(msg);
@@ -113,6 +120,22 @@ vi.mock("@coa/shared", async (importOriginal) => ({
 vi.mock("@utils/helpers", () => ({
   S3_ARN_RE: /^arn:aws:s3:::[a-z0-9.-]+$/,
   validateS3Prefix: () => null,
+}));
+
+// Client identity must be stable across renders — see OntologyPage.test.tsx's
+// identical note; the namespace-ontology fetch effect lists `apiClient` in its
+// deps, so a fresh object per call would re-run it (and re-run the mocked
+// listOntologies call count assertions) on every render.
+const stableApiClient = { get: vi.fn() };
+vi.mock("@components/ApiClientProvider", () => ({
+  useApiClient: () => stableApiClient,
+}));
+
+const mockListOntologies = vi.fn();
+const mockDownloadOntology = vi.fn();
+vi.mock("../services/ontology-engine", () => ({
+  listOntologies: (...args: unknown[]) => mockListOntologies(...args),
+  downloadOntology: (...args: unknown[]) => mockDownloadOntology(...args),
 }));
 
 // LocaleProvider sits at the app root in production and supplies the wizard's
@@ -150,6 +173,8 @@ afterEach(() => {
 
 beforeEach(() => {
   mockUploadUrls.mockReset().mockResolvedValue(UPLOAD_URLS_OK);
+  mockListOntologies.mockReset().mockResolvedValue([]);
+  mockDownloadOntology.mockReset();
 });
 
 /** Click the wizard's "Next" button. Cloudscape renders it with that label. */
@@ -475,37 +500,25 @@ describe("ConnectSource — cross-account IAM role validation", () => {
     ).toBeUndefined();
   });
 
-  it("rejects role ARN missing datasource-access infix", () => {
-    const error = validateCrossAccountRoleArn(
+  it.each([
+    [
+      "rejects role ARN missing datasource-access infix",
       "arn:aws:iam::123456789012:role/coa-dev-my-role",
-    );
-    expect(error).toBe(
-      "Role ARN must match pattern: arn:aws:iam::ACCOUNT:role/{prefix}-datasource-access-*",
-    );
-  });
-
-  it("rejects role ARN with datasource-access but no prefix", () => {
-    const error = validateCrossAccountRoleArn(
+    ],
+    [
+      "rejects role ARN with datasource-access but no prefix",
       "arn:aws:iam::123456789012:role/datasource-access-acme",
-    );
-    expect(error).toBe(
-      "Role ARN must match pattern: arn:aws:iam::ACCOUNT:role/{prefix}-datasource-access-*",
-    );
-  });
-
-  it("rejects role ARN with datasource-access but no suffix", () => {
-    const error = validateCrossAccountRoleArn(
+    ],
+    [
+      "rejects role ARN with datasource-access but no suffix",
       "arn:aws:iam::123456789012:role/coa-dev-datasource-access-",
-    );
-    expect(error).toBe(
-      "Role ARN must match pattern: arn:aws:iam::ACCOUNT:role/{prefix}-datasource-access-*",
-    );
-  });
-
-  it("rejects invalid account number", () => {
-    const error = validateCrossAccountRoleArn(
+    ],
+    [
+      "rejects invalid account number",
       "arn:aws:iam::12345:role/coa-dev-datasource-access-acme",
-    );
+    ],
+  ] as const)("%s", (_title, arn) => {
+    const error = validateCrossAccountRoleArn(arn);
     expect(error).toBe(
       "Role ARN must match pattern: arn:aws:iam::ACCOUNT:role/{prefix}-datasource-access-*",
     );
@@ -1669,59 +1682,6 @@ async function submitFromReview() {
   await user.click(screen.getByRole("button", { name: /^connect source$/i }));
 }
 
-const BASE_RUNTIME_CONFIG: RuntimeContext = {
-  region: "us-east-1",
-  authority: "https://issuer.example.com",
-  clientId: "client-abc",
-  oidcConfig: {
-    authority: "https://issuer.example.com",
-    clientId: "client-abc",
-  },
-};
-
-function wrapperWithRuntimeConfig(ctx: RuntimeContext) {
-  return ({ children }: { children: React.ReactNode }) => (
-    <RuntimeConfigContext.Provider value={ctx}>
-      {wrapper({ children })}
-    </RuntimeConfigContext.Provider>
-  );
-}
-
-const graphOnWrapper = wrapperWithRuntimeConfig({
-  ...BASE_RUNTIME_CONFIG,
-  graphSourcesEnabled: true,
-});
-
-describe("ConnectSource — graph sources switch", () => {
-  it("hides the graph tile when there is no runtime config", () => {
-    render(<ConnectSource />, { wrapper });
-    expect(screen.getByLabelText("Glue database")).toBeInTheDocument();
-    expect(
-      screen.queryByLabelText("Graph database (SPARQL)"),
-    ).not.toBeInTheDocument();
-    expect(screen.queryByText(/queried natively with SPARQL/)).toBeNull();
-  });
-
-  it("hides the graph tile when graphSourcesEnabled is false", () => {
-    render(<ConnectSource />, {
-      wrapper: wrapperWithRuntimeConfig({
-        ...BASE_RUNTIME_CONFIG,
-        graphSourcesEnabled: false,
-      }),
-    });
-    expect(
-      screen.queryByLabelText("Graph database (SPARQL)"),
-    ).not.toBeInTheDocument();
-  });
-
-  it("shows the graph tile when graphSourcesEnabled is true", () => {
-    render(<ConnectSource />, { wrapper: graphOnWrapper });
-    expect(
-      screen.getByLabelText("Graph database (SPARQL)"),
-    ).toBeInTheDocument();
-  });
-});
-
 describe("ConnectSource — RDF_SPARQL graph source", () => {
   beforeEach(() => {
     mockCreate.mockReset();
@@ -1729,14 +1689,14 @@ describe("ConnectSource — RDF_SPARQL graph source", () => {
   });
 
   it("offers the graph source as a step-1 source kind", () => {
-    render(<ConnectSource />, { wrapper: graphOnWrapper });
+    render(<ConnectSource />, { wrapper });
     expect(
       screen.getByText(/queried natively with SPARQL/),
     ).toBeInTheDocument();
   });
 
   it("goes straight to review — a graph source is not enriched", async () => {
-    render(<ConnectSource />, { wrapper: graphOnWrapper });
+    render(<ConnectSource />, { wrapper });
     await fillSparqlStep();
     await clickNext();
     expect(
@@ -1749,7 +1709,7 @@ describe("ConnectSource — RDF_SPARQL graph source", () => {
   });
 
   it("submits only sparqlConfiguration with the API field names", async () => {
-    render(<ConnectSource />, { wrapper: graphOnWrapper });
+    render(<ConnectSource />, { wrapper });
     await fillSparqlStep();
     await submitFromReview();
 
@@ -1773,7 +1733,7 @@ describe("ConnectSource — RDF_SPARQL graph source", () => {
   });
 
   it("sends the optional region and named graph when given", async () => {
-    render(<ConnectSource />, { wrapper: graphOnWrapper });
+    render(<ConnectSource />, { wrapper });
     await fillSparqlStep();
     await user.type(screen.getByPlaceholderText("us-east-1"), "eu-west-1");
     await user.type(
@@ -1787,8 +1747,81 @@ describe("ConnectSource — RDF_SPARQL graph source", () => {
     expect(cfg.dataNamedGraph).toBe("https://coa.example.com/graphs/support");
   });
 
+  it("sends the allowed predicates, one IRI per line", async () => {
+    render(<ConnectSource />, { wrapper });
+    await fillSparqlStep();
+    await user.click(screen.getByLabelText("Allowed predicates"));
+    await user.paste(
+      "  https://example.test/s/appAffinity \n\nhttps://example.test/s/dma\n",
+    );
+    await submitFromReview();
+    const cfg =
+      mockCreate.mock.calls[0][0].body.databaseSource.sparqlConfiguration;
+    expect(cfg.allowedPredicates).toEqual([
+      "https://example.test/s/appAffinity",
+      "https://example.test/s/dma",
+    ]);
+  }, 15000);
+
+  it("sends predicate declarations in the create API shape", async () => {
+    render(<ConnectSource />, { wrapper });
+    await fillSparqlStep();
+    await user.click(screen.getByLabelText("Allowed predicates"));
+    await user.paste("https://example.test/schema/dma");
+    await user.click(screen.getByLabelText("Predicate policy"));
+    await user.paste(
+      JSON.stringify({
+        "https://example.test/schema/dma": { functional: true },
+      }),
+    );
+    await submitFromReview();
+    expect(
+      mockCreate.mock.calls[0][0].body.databaseSource.sparqlConfiguration
+        .predicatePolicy,
+    ).toEqual({
+      "https://example.test/schema/dma": { functional: true },
+    });
+  }, 15000);
+
+  it.each([
+    "not-json",
+    "[]",
+    JSON.stringify({
+      "https://example.test/schema/dma": { functional: "yes" },
+    }),
+    JSON.stringify({
+      "https://example.test/not-allowed": { functional: true },
+    }),
+  ])(
+    "refuses invalid predicate policy before connect: %s",
+    async (policy) => {
+      render(<ConnectSource />, { wrapper });
+      await fillSparqlStep();
+      await user.click(screen.getByLabelText("Allowed predicates"));
+      await user.paste("https://example.test/schema/dma");
+      await user.click(screen.getByLabelText("Predicate policy"));
+      await user.paste(policy);
+      await clickNext();
+      expect(screen.getByText(/Predicate policy must be/)).toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: /^connect source$/i }),
+      ).not.toBeInTheDocument();
+      expect(mockCreate).not.toHaveBeenCalled();
+    },
+    15000,
+  );
+
+  it("sends no allowed predicates when none are given", async () => {
+    render(<ConnectSource />, { wrapper });
+    await fillSparqlStep();
+    await submitFromReview();
+    expect(
+      mockCreate.mock.calls[0][0].body.databaseSource.sparqlConfiguration,
+    ).not.toHaveProperty("allowedPredicates", expect.anything());
+  }, 15000);
+
   it("omits the port when it is cleared, so the server default applies", async () => {
-    render(<ConnectSource />, { wrapper: graphOnWrapper });
+    render(<ConnectSource />, { wrapper });
     await fillSparqlStep();
     await user.clear(screen.getByPlaceholderText("8182"));
     await submitFromReview();
@@ -1797,22 +1830,22 @@ describe("ConnectSource — RDF_SPARQL graph source", () => {
     ).toBeUndefined();
   });
 
-  it("warns that only port 8182 is reachable", async () => {
-    render(<ConnectSource />, { wrapper: graphOnWrapper });
+  it("warns that only port 8182 is accepted", async () => {
+    render(<ConnectSource />, { wrapper });
     await user.click(screen.getByLabelText("Graph database (SPARQL)"));
     await clickNext();
-    expect(screen.getByText(/allow only port 8182/)).toBeInTheDocument();
-  });
+    expect(screen.getByText(/accepts only port 8182/)).toBeInTheDocument();
+  }, 15000);
 
   it("shows authentication as read-only SigV4 / IAM", async () => {
-    render(<ConnectSource />, { wrapper: graphOnWrapper });
+    render(<ConnectSource />, { wrapper });
     await user.click(screen.getByLabelText("Graph database (SPARQL)"));
     await clickNext();
     expect(screen.getByDisplayValue("SigV4 / IAM")).toHaveAttribute("readonly");
   });
 
   it("blocks Next without an endpoint", async () => {
-    render(<ConnectSource />, { wrapper: graphOnWrapper });
+    render(<ConnectSource />, { wrapper });
     await user.click(screen.getByLabelText("Graph database (SPARQL)"));
     await clickNext();
     await user.type(
@@ -1827,14 +1860,14 @@ describe("ConnectSource — RDF_SPARQL graph source", () => {
   });
 
   it("rejects an endpoint that is not a host or https URL", async () => {
-    render(<ConnectSource />, { wrapper: graphOnWrapper });
+    render(<ConnectSource />, { wrapper });
     await fillSparqlStep("http://db.example.com");
     await clickNext();
     expect(screen.getByText(/Must be a host/)).toBeInTheDocument();
   });
 
   it("rejects a named graph that could break out of an IRI", async () => {
-    render(<ConnectSource />, { wrapper: graphOnWrapper });
+    render(<ConnectSource />, { wrapper });
     await fillSparqlStep();
     await user.type(
       screen.getByPlaceholderText("https://example.com/graphs/support"),
@@ -1847,14 +1880,69 @@ describe("ConnectSource — RDF_SPARQL graph source", () => {
   });
 
   it("rejects an out-of-range port", async () => {
-    render(<ConnectSource />, { wrapper: graphOnWrapper });
+    render(<ConnectSource />, { wrapper });
     await fillSparqlStep();
     const port = screen.getByPlaceholderText("8182");
     await user.clear(port);
     await user.type(port, "70000");
     await clickNext();
     expect(screen.getByText(/between 1 and 65535/)).toBeInTheDocument();
-  });
+  }, 15000);
+
+  it("says Neptune accepts only port 8182", async () => {
+    render(<ConnectSource />, { wrapper });
+    await fillSparqlStep();
+    expect(
+      screen.getByText(
+        "Neptune accepts only port 8182; registration refuses any other port.",
+      ),
+    ).toBeInTheDocument();
+  }, 15000);
+
+  it("refuses a port other than 8182 before submitting, as registration would", async () => {
+    render(<ConnectSource />, { wrapper });
+    await fillSparqlStep();
+    const port = screen.getByPlaceholderText("8182");
+    await user.clear(port);
+    await user.type(port, "9999");
+    await clickNext();
+    expect(
+      screen.getByText("Must be 8182, the only port a Neptune source accepts."),
+    ).toBeInTheDocument();
+    expect(mockCreate).not.toHaveBeenCalled();
+  }, 15000);
+
+  it.each([
+    "https://db.cluster-abc.us-east-1.neptune.amazonaws.com:9999",
+    "db.cluster-abc.us-east-1.neptune.amazonaws.com:443/sparql",
+  ])(
+    "refuses an endpoint naming a port other than 8182 before submitting, as registration would (%s)",
+    async (endpoint) => {
+      render(<ConnectSource />, { wrapper });
+      await fillSparqlStep(endpoint);
+      await clickNext();
+      expect(
+        screen.getByText(
+          "The endpoint's port must be 8182, the only port a Neptune source accepts.",
+        ),
+      ).toBeInTheDocument();
+      expect(mockCreate).not.toHaveBeenCalled();
+    },
+    15000,
+  );
+
+  it("accepts an endpoint that names port 8182", async () => {
+    render(<ConnectSource />, { wrapper });
+    await fillSparqlStep(
+      "https://db.cluster-abc.us-east-1.neptune.amazonaws.com:8182",
+    );
+    await clickNext();
+    expect(
+      screen.queryByText(
+        "The endpoint's port must be 8182, the only port a Neptune source accepts.",
+      ),
+    ).not.toBeInTheDocument();
+  }, 15000);
 });
 
 describe("ConnectSource — Japanese document configuration", () => {
@@ -1906,5 +1994,485 @@ describe("ConnectSource — Japanese document configuration", () => {
       screen.getByText("大（表や CJK のテキスト向け、1024 トークン）"),
     ).toBeInTheDocument();
     expect(screen.queryByText("Default (256 tokens)")).not.toBeInTheDocument();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// PDF text extraction mode
+// ---------------------------------------------------------------------------
+
+/** Walk the wizard to the DOCUMENTS → S3 form with the minimum valid inputs. */
+async function navigateToDocumentsS3Step() {
+  // Step 1 — pick Documents, then advance.
+  await user.click(screen.getByText(/^Documents$/));
+  await clickNext();
+  // Step 2 — the S3 tab.
+  await user.click(screen.getByRole("tab", { name: /s3/i }));
+  await user.type(screen.getByPlaceholderText("e.g. product-docs"), "my-docs");
+  await user.type(
+    screen.getByPlaceholderText("arn:aws:s3:::my-bucket"),
+    "arn:aws:s3:::my-bucket",
+  );
+  await user.type(screen.getByPlaceholderText("documents/"), "docs/");
+}
+
+describe("ConnectSource — PDF text extraction mode", () => {
+  beforeEach(() => {
+    mockCreate.mockReset();
+    mockCreateAsync.mockReset();
+  });
+
+  it("defaults to embedded_text so an ingestion's cost profile never changes silently", async () => {
+    render(<ConnectSource />, { wrapper });
+
+    await navigateToDocumentsS3Step();
+    await clickNext();
+    await user.click(screen.getByRole("button", { name: /^connect source$/i }));
+
+    expect(mockCreate).toHaveBeenCalledTimes(1);
+    const body = mockCreate.mock.calls[0][0].body;
+    expect(body.documentSource.extractionConfig.pdfTextExtraction).toBe(
+      "embedded_text",
+    );
+  });
+
+  it("offers both modes and no third one", async () => {
+    // Two modes deliberately: an earlier draft had a `hybrid` that fell back to
+    // the model when the text layer "yields nothing", and the trigger is wrong in
+    // the case it exists for — a dimension drawing returns bare integers, which is
+    // a non-empty result, so the fallback never fires. Asserting the absence keeps
+    // it from being reintroduced as a well-meaning default.
+    render(<ConnectSource />, { wrapper });
+
+    await navigateToDocumentsS3Step();
+    await user.click(screen.getByText(/Advanced options/i));
+    await user.click(screen.getByRole("button", { name: /Text layer only/i }));
+
+    expect(screen.getByText(/LLM reads every page/i)).toBeInTheDocument();
+    expect(screen.queryByText(/fall back to LLM/i)).not.toBeInTheDocument();
+  });
+
+  it("submits the selected mode", async () => {
+    render(<ConnectSource />, { wrapper });
+
+    await navigateToDocumentsS3Step();
+    await user.click(screen.getByText(/Advanced options/i));
+    await user.click(screen.getByRole("button", { name: /Text layer only/i }));
+    await user.click(screen.getByText(/LLM reads every page/i));
+
+    await clickNext();
+    await user.click(screen.getByRole("button", { name: /^connect source$/i }));
+
+    expect(mockCreate).toHaveBeenCalledTimes(1);
+    const body = mockCreate.mock.calls[0][0].body;
+    expect(body.documentSource.extractionConfig.pdfTextExtraction).toBe(
+      "vision_llm",
+    );
+  });
+
+  it("shows the per-page cost implication of the selected mode", async () => {
+    // The vision mode bills per page, so a user must not be able to start a paid
+    // ingestion without the cost having been on screen at the moment of choosing.
+    render(<ConnectSource />, { wrapper });
+
+    await navigateToDocumentsS3Step();
+    await user.click(screen.getByText(/Advanced options/i));
+
+    expect(
+      screen.getByText(/Free, but a dimension drawing/i),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Text layer only/i }));
+    await user.click(screen.getByText(/LLM reads every page/i));
+
+    expect(screen.getByText(/every page is billed/i)).toBeInTheDocument();
+  });
+});
+
+describe("buildExtractionConfig — ontology guide", () => {
+  it("emits ontologyGuide whenever an ontology source is chosen with a URI, independent of vocabularyMode", () => {
+    const resolved = buildExtractionConfig({
+      ...initialModel,
+      ontologySource: "namespace",
+      ontologyS3Uri: "ns1/raw/u1/contracts.ttl",
+      ontologyAuthority: "strict",
+    });
+    expect(resolved.ontologyGuide).toEqual({
+      ontologyS3Uri: "ns1/raw/u1/contracts.ttl",
+      authority: "strict",
+    });
+
+    const defaultAuthority = buildExtractionConfig({
+      ...initialModel,
+      ontologySource: "namespace",
+      ontologyS3Uri: "ns1/raw/u1/other.ttl",
+    });
+    // Authority defaults to align.
+    expect(defaultAuthority.ontologyGuide).toEqual({
+      ontologyS3Uri: "ns1/raw/u1/other.ttl",
+      authority: "align",
+    });
+  });
+
+  it("coexists with the class vocabulary — infer mode + ontology emits BOTH", () => {
+    const cfg = buildExtractionConfig({
+      ...initialModel,
+      vocabularyMode: "infer",
+      ontologySource: "namespace",
+      ontologyS3Uri: "ns1/raw/u1/o.ttl",
+    });
+    expect(cfg.inferEntityClassifications).toBe(true);
+    expect(cfg.ontologyGuide).toEqual({
+      ontologyS3Uri: "ns1/raw/u1/o.ttl",
+      authority: "align",
+    });
+  });
+
+  it("keeps custom classes alongside an ontology (no forced infer-off, no dropped classes)", () => {
+    const cfg = buildExtractionConfig({
+      ...initialModel,
+      vocabularyMode: "custom",
+      preferredEntityClassifications: ["Policy", "Claim"],
+      ontologySource: "namespace",
+      ontologyS3Uri: "ns1/raw/u1/o.ttl",
+    });
+    expect(cfg.preferredEntityClassifications).toEqual(["Policy", "Claim"]);
+    expect(cfg.inferEntityClassifications).toBe(false);
+    expect(cfg.ontologyGuide).toEqual({
+      ontologyS3Uri: "ns1/raw/u1/o.ttl",
+      authority: "align",
+    });
+  });
+
+  it("omits ontologyGuide when the source is None, or chosen but no URI supplied", () => {
+    expect(buildExtractionConfig(initialModel).ontologyGuide).toBeUndefined();
+    expect(
+      buildExtractionConfig({
+        ...initialModel,
+        ontologySource: "namespace",
+        ontologyS3Uri: "",
+      }).ontologyGuide,
+    ).toBeUndefined();
+  });
+
+  it("fails Step-2 validation when an ontology source is chosen with no resolved URI", () => {
+    const base = {
+      ...initialModel,
+      sourceKind: "DOCUMENTS" as const,
+      docUploadName: "docs",
+      docUploadFiles: [new File(["x"], "a.txt", { type: "text/plain" })],
+    };
+    const bad = validateStep2(
+      { ...base, ontologySource: "namespace", ontologyS3Uri: "" },
+      "upload",
+      formatEnglishMessage,
+    );
+    expect(bad.ontologyS3Uri).toBeTruthy();
+
+    const ok = validateStep2(
+      {
+        ...base,
+        ontologySource: "namespace",
+        ontologyS3Uri: "ns1/raw/u1/o.ttl",
+      },
+      "upload",
+      formatEnglishMessage,
+    );
+    expect(ok.ontologyS3Uri).toBeUndefined();
+  });
+});
+
+function ontologyRecord(overrides: Record<string, unknown> = {}) {
+  return {
+    ontologyId: "onto-1",
+    uri: "http://ex.org/o",
+    title: "Insurance Ontology",
+    ontologyType: "foundational",
+    format: "turtle",
+    domainTags: [],
+    classCount: 0,
+    propertyCount: 0,
+    axiomCount: 0,
+    embeddingCount: 1,
+    parseStatus: "ok",
+    createdAt: "",
+    updatedAt: "",
+    ...overrides,
+  };
+}
+
+describe("safeOntologyUploadFilename", () => {
+  it("passes through an already-safe slug", () => {
+    expect(safeOntologyUploadFilename("bird-omni-catalog")).toBe(
+      "bird-omni-catalog.ttl",
+    );
+  });
+
+  it("strips the scheme/host/path slashes and colons from a full IRI", () => {
+    expect(
+      safeOntologyUploadFilename("https://example.org/bird-omni-catalog/"),
+    ).toBe("https_example.org_bird-omni-catalog.ttl");
+  });
+
+  it("breaks up a '..' sequence so the upload-url traversal guard can't fire", () => {
+    const result = safeOntologyUploadFilename("../../etc/passwd");
+    expect(result).not.toContain("..");
+    expect(result).not.toContain("/");
+  });
+
+  it("never starts with '.' or '_' even when the id does", () => {
+    expect(safeOntologyUploadFilename(".hidden")).toBe("hidden.ttl");
+    expect(safeOntologyUploadFilename("___onto")).toBe("onto.ttl");
+  });
+
+  it("falls back to a non-empty name when the id sanitizes to nothing", () => {
+    expect(safeOntologyUploadFilename("###")).toBe("ontology.ttl");
+    expect(safeOntologyUploadFilename("")).toBe("ontology.ttl");
+  });
+
+  it("caps the length for a pathologically long IRI", () => {
+    const result = safeOntologyUploadFilename("a".repeat(500));
+    expect(result.length).toBeLessThanOrEqual(104); // 100 + ".ttl"
+  });
+
+  it("never produces a filename the backend's path-traversal guard rejects", () => {
+    const inputs = [
+      "https://example.org/bird-omni-catalog/",
+      "urn:coa:induced:ns1:abc123",
+      "http://ex.org/onto#Fragment",
+      "../../../etc/passwd",
+      "..",
+      ".",
+      "a/b\\c\0d",
+    ];
+    for (const id of inputs) {
+      const filename = safeOntologyUploadFilename(id);
+      const decoded = decodeURIComponent(filename);
+      expect(decoded).not.toMatch(/[/\\\0]/);
+      expect(decoded).not.toContain("..");
+      expect(decoded.startsWith(".")).toBe(false);
+    }
+  });
+});
+
+describe("ConnectSource — namespace ontology picker", () => {
+  beforeEach(() => {
+    mockCreate.mockReset();
+    mockCreateAsync.mockReset();
+  });
+
+  async function openOntologyPicker() {
+    await fillDocumentUploadStep();
+    await user.click(screen.getByText("Advanced options"));
+    await user.click(screen.getByText("Select a namespace ontology"));
+  }
+
+  it("lists the namespace's registered ontologies, disabling not-ready rows", async () => {
+    mockListOntologies.mockResolvedValue([
+      ontologyRecord({ ontologyId: "ready-1", title: "Ready Ontology" }),
+      ontologyRecord({
+        ontologyId: "failed-1",
+        title: "Failed Ontology",
+        parseStatus: "parse_error",
+        embeddingCount: 0,
+      }),
+    ]);
+    render(<ConnectSource />, { wrapper });
+
+    await openOntologyPicker();
+    await user.click(screen.getByText("Choose an ontology"));
+
+    expect(await screen.findByText("Ready Ontology")).toBeInTheDocument();
+    const failedOption = screen.getByText("Failed Ontology");
+    expect(failedOption).toBeInTheDocument();
+    expect(screen.getByText("⚠️ Ingest failed")).toBeInTheDocument();
+  });
+
+  it("downloads the picked ontology's Turtle and uploads it, resolving ontologyS3Uri", async () => {
+    mockListOntologies.mockResolvedValue([
+      ontologyRecord({ ontologyId: "ready-1", title: "Ready Ontology" }),
+    ]);
+    mockDownloadOntology.mockResolvedValue("@prefix ex: <http://ex.org/> .");
+    mockUploadUrls.mockResolvedValue({
+      uploadId: "11111111-1111-4111-8111-111111111111",
+      s3Prefix: `${NS_ID}/raw/11111111-1111-4111-8111-111111111111/`,
+      uploadUrls: [
+        { filename: "ready-1.ttl", uploadUrl: "https://upload.example/put" },
+      ],
+    });
+    const putSpy = vi
+      .spyOn(global, "fetch")
+      .mockResolvedValue({ ok: true } as Response);
+    render(<ConnectSource />, { wrapper });
+
+    await openOntologyPicker();
+    await user.click(screen.getByText("Choose an ontology"));
+    await user.click(await screen.findByText("Ready Ontology"));
+
+    await waitFor(() => {
+      expect(mockDownloadOntology).toHaveBeenCalledWith(
+        stableApiClient,
+        NS_ID,
+        "ready-1",
+      );
+    });
+    await waitFor(() => {
+      expect(mockUploadUrls).toHaveBeenCalledWith({
+        files: [{ filename: "ready-1.ttl", contentType: "text/plain" }],
+      });
+    });
+    expect(await screen.findByText("Uploaded.")).toBeInTheDocument();
+    expect(putSpy).toHaveBeenCalledWith(
+      "https://upload.example/put",
+      expect.objectContaining({ method: "PUT" }),
+    );
+    putSpy.mockRestore();
+  });
+
+  it("sanitizes a URI-shaped ontologyId into a safe filename, even when the title is a plain slug", async () => {
+    // Regression: the Select's label is the ontology's title ("bird-omni-
+    // catalog"), but its id — what actually gets uploaded — is often the full
+    // IRI the upload modal asks for. Passing the id through unsanitized used
+    // to produce a filename with "/" in it, rejected by the upload-url
+    // endpoint's path-traversal guard.
+    mockListOntologies.mockResolvedValue([
+      ontologyRecord({
+        ontologyId: "https://example.org/bird-omni-catalog/",
+        title: "bird-omni-catalog",
+      }),
+    ]);
+    mockDownloadOntology.mockResolvedValue("@prefix ex: <http://ex.org/> .");
+    mockUploadUrls.mockResolvedValue({
+      uploadId: "11111111-1111-4111-8111-111111111111",
+      s3Prefix: `${NS_ID}/raw/11111111-1111-4111-8111-111111111111/`,
+      uploadUrls: [
+        {
+          filename: "https_example.org_bird-omni-catalog.ttl",
+          uploadUrl: "https://upload.example/put",
+        },
+      ],
+    });
+    const putSpy = vi
+      .spyOn(global, "fetch")
+      .mockResolvedValue({ ok: true } as Response);
+    render(<ConnectSource />, { wrapper });
+
+    await openOntologyPicker();
+    await user.click(screen.getByText("Choose an ontology"));
+    await user.click(await screen.findByText("bird-omni-catalog"));
+
+    await waitFor(() => {
+      expect(mockDownloadOntology).toHaveBeenCalledWith(
+        stableApiClient,
+        NS_ID,
+        "https://example.org/bird-omni-catalog/",
+      );
+    });
+    await waitFor(() => {
+      expect(mockUploadUrls).toHaveBeenCalledWith({
+        files: [
+          {
+            filename: "https_example.org_bird-omni-catalog.ttl",
+            contentType: "text/plain",
+          },
+        ],
+      });
+    });
+    expect(await screen.findByText("Uploaded.")).toBeInTheDocument();
+    putSpy.mockRestore();
+  });
+
+  it("surfaces a download failure instead of silently guiding with no ontology", async () => {
+    mockListOntologies.mockResolvedValue([
+      ontologyRecord({ ontologyId: "ready-1", title: "Ready Ontology" }),
+    ]);
+    mockDownloadOntology.mockRejectedValue(new Error("download exploded"));
+    render(<ConnectSource />, { wrapper });
+
+    await openOntologyPicker();
+    await user.click(screen.getByText("Choose an ontology"));
+    await user.click(await screen.findByText("Ready Ontology"));
+
+    expect(await screen.findByText("download exploded")).toBeInTheDocument();
+  });
+
+  it("surfaces a listOntologies failure", async () => {
+    mockListOntologies.mockRejectedValue(new Error("registry unreachable"));
+    render(<ConnectSource />, { wrapper });
+
+    await openOntologyPicker();
+
+    expect(await screen.findByText("registry unreachable")).toBeInTheDocument();
+  });
+
+  it("surfaces an upload PUT failure rather than silently guiding with no ontology", async () => {
+    mockListOntologies.mockResolvedValue([
+      ontologyRecord({ ontologyId: "ready-1", title: "Ready Ontology" }),
+    ]);
+    mockDownloadOntology.mockResolvedValue("@prefix ex: <http://ex.org/> .");
+    mockUploadUrls.mockResolvedValue({
+      uploadId: "11111111-1111-4111-8111-111111111111",
+      s3Prefix: `${NS_ID}/raw/11111111-1111-4111-8111-111111111111/`,
+      uploadUrls: [
+        { filename: "ready-1.ttl", uploadUrl: "https://upload.example/put" },
+      ],
+    });
+    const putSpy = vi.spyOn(global, "fetch").mockResolvedValue({
+      ok: false,
+      status: 403,
+      statusText: "Forbidden",
+    } as Response);
+    render(<ConnectSource />, { wrapper });
+
+    await openOntologyPicker();
+    await user.click(screen.getByText("Choose an ontology"));
+    await user.click(await screen.findByText("Ready Ontology"));
+
+    expect(await screen.findByText("403 Forbidden")).toBeInTheDocument();
+    putSpy.mockRestore();
+  });
+
+  it("clears the resolved ontology and upload state when switching back to None", async () => {
+    mockListOntologies.mockResolvedValue([
+      ontologyRecord({ ontologyId: "ready-1", title: "Ready Ontology" }),
+    ]);
+    mockDownloadOntology.mockResolvedValue("@prefix ex: <http://ex.org/> .");
+    mockUploadUrls.mockResolvedValue({
+      uploadId: "11111111-1111-4111-8111-111111111111",
+      s3Prefix: `${NS_ID}/raw/11111111-1111-4111-8111-111111111111/`,
+      uploadUrls: [
+        { filename: "ready-1.ttl", uploadUrl: "https://upload.example/put" },
+      ],
+    });
+    const putSpy = vi
+      .spyOn(global, "fetch")
+      .mockResolvedValue({ ok: true } as Response);
+    render(<ConnectSource />, { wrapper });
+
+    await openOntologyPicker();
+    await user.click(screen.getByText("Choose an ontology"));
+    await user.click(await screen.findByText("Ready Ontology"));
+    expect(await screen.findByText("Uploaded.")).toBeInTheDocument();
+
+    await user.click(screen.getByText("None"));
+
+    expect(screen.queryByText("Uploaded.")).not.toBeInTheDocument();
+    expect(screen.queryByText("Namespace ontology")).not.toBeInTheDocument();
+    putSpy.mockRestore();
+  });
+
+  it("fetches the namespace's ontologies only once across repeated opens", async () => {
+    mockListOntologies.mockResolvedValue([
+      ontologyRecord({ ontologyId: "ready-1", title: "Ready Ontology" }),
+    ]);
+    render(<ConnectSource />, { wrapper });
+
+    await openOntologyPicker();
+    await screen.findByText("Namespace ontology");
+    await user.click(screen.getByText("None"));
+    await user.click(screen.getByText("Select a namespace ontology"));
+    await screen.findByText("Namespace ontology");
+
+    expect(mockListOntologies).toHaveBeenCalledTimes(1);
   });
 });

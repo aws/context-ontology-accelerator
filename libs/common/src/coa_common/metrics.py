@@ -17,17 +17,23 @@ import json
 import time
 
 
-def emit_metric(namespace: str, name: str, value: float, unit: str = "None", **dimensions: str | None) -> None:
-    """Emit a single EMF metric. Dimensions must be low-cardinality."""
+def emit_metric(
+    namespace: str, name: str, value: float, unit: str = "None", *, rollup: bool = False, **dimensions: str | None
+) -> None:
+    """Emit one EMF metric; dimensions must be low-cardinality.
+
+    ``rollup`` also declares the empty dimension set, so the no-dimension series exists for alarms to watch.
+    """
     try:
         dims = {k: str(v) for k, v in dimensions.items() if v is not None}
+        sets = [list(dims.keys()), []] if rollup and dims else [list(dims.keys())]
         doc = {
             "_aws": {
                 "Timestamp": int(time.time() * 1000),
                 "CloudWatchMetrics": [
                     {
                         "Namespace": namespace,
-                        "Dimensions": [list(dims.keys())],
+                        "Dimensions": sets,
                         "Metrics": [{"Name": name, "Unit": unit}],
                     }
                 ],
@@ -35,6 +41,8 @@ def emit_metric(namespace: str, name: str, value: float, unit: str = "None", **d
             name: value,
             **dims,
         }
-        print(json.dumps(doc))
+        # Flushed per line: stdout is block-buffered in the runtime, so without it a
+        # metric waits for the next log line and the last request's metrics are lost.
+        print(json.dumps(doc), flush=True)
     except Exception:  # noqa: BLE001
         pass

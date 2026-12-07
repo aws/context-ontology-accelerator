@@ -268,3 +268,94 @@ class TestRevisePrefetchSql:
             "p", "q", ctx, _clock(), TraceCollector(), namespace="ns", tools=_Tools(_Same()), tool_context={}
         )
         assert ok and ctx.sql_log == ["SELECT same"]
+
+
+def _withholding_hook(withheld_ids: set[str]):
+    """A blocking SHACL hook fake: keeps every row whose ``id`` is not in ``withheld_ids``."""
+
+    async def hook(rows, columns, ontology_version, trace):
+        return [row for row in rows if row.get("id") not in withheld_ids]
+
+    return hook
+
+
+def _rows(*ids: str) -> tuple[dict, ...]:
+    return tuple({"id": i, "part": 1} for i in ids)
+
+
+class _RecordingController(_Controller):
+    """Records the rows the result check was shown."""
+
+    def __init__(self, problem: str) -> None:
+        super().__init__(True, problem)
+        self.seen_rows: list[str] = []
+
+    async def check_sql_result(self, question, ctx):
+        self.seen_rows.append(str((ctx.last_sql or {}).get("rows")))
+        return await super().check_sql_result(question, ctx)
+
+
+class TestRevisedRowsAreChecked:
+    """Blocking must hold on the result check's rewrite, as on every other SQL result."""
+
+    @pytest.mark.asyncio
+    async def test_a_withheld_row_in_the_rewritten_result_never_enters_the_context(self):
+        ctx = AccumulatedContext()
+        ctx.add(ToolResult(rows=_rows("ok-1"), columns=("id", "part")))
+        ctx.last_sql = {"sql": "SELECT bad", "rows": "[]", "row_count": 1}
+        revised = ToolResult(rows=_rows("ok-2", "WITHHELD-9"), columns=("id", "part"), detail="nl_to_sql: 2 rows")
+        tool = _SqlTool(("SELECT good", revised))
+        ok = await _retriever()._revise_prefetch_sql(
+            "p",
+            "q",
+            ctx,
+            _clock(),
+            TraceCollector(),
+            namespace="ns",
+            tools=_Tools(tool),
+            tool_context={},
+            shacl_hook=_withholding_hook({"WITHHELD-9"}),
+        )
+        assert ok
+        assert ctx.rows == [{"id": "ok-2", "part": 1}]
+        assert "WITHHELD-9" not in str(ctx.last_sql)
+
+    @pytest.mark.asyncio
+    async def test_the_result_check_and_the_trace_see_only_rows_that_passed_blocking(self):
+        controller = _RecordingController("part looks wrong")
+        first = ToolResult(rows=_rows("ok-1", "WITHHELD-1"), columns=("id", "part"), detail="nl_to_sql: 2 rows")
+        second = ToolResult(rows=_rows("ok-2", "WITHHELD-2"), columns=("id", "part"), detail="nl_to_sql: 2 rows")
+
+        class _RecordingSql(_SqlTool):
+            async def invoke(self, **kw):
+                self.calls.append(kw)
+                sql, result = self._results.pop(0)
+                ctx = kw["accumulated_context"]
+                # The real tool records its rows on last_sql before the hook runs.
+                ctx.last_sql = {"sql": sql, "rows": str(list(result.rows)[:5]), "row_count": len(result.rows)}
+                ctx.sql_log.append(sql)
+                return result
+
+        tool = _RecordingSql(("SELECT bad", first), ("SELECT good", second))
+        ctx = AccumulatedContext()
+        ctx.schema_visible = True
+        trace = TraceCollector()
+        await _retriever(controller)._prefetch(
+            "q",
+            ctx,
+            _clock(),
+            trace,
+            namespace="ns",
+            tools=_Tools(tool),
+            sql_allowed=True,
+            read_allowed=False,
+            tool_context={"options": {"sqlResultCheck": True, "sqlRevision": True}},
+            shacl_hook=_withholding_hook({"WITHHELD-1", "WITHHELD-2"}),
+        )
+        assert controller.seen_rows and all("WITHHELD" not in seen for seen in controller.seen_rows)
+        # The rewrite's feedback (previous rows) is written from last_sql.
+        assert "WITHHELD" not in str(tool.calls[1].get("revise")) + str(ctx.last_sql)
+        assert ctx.rows == [{"id": "ok-2", "part": 1}]
+        details = " ".join(str(s.detail) for s in trace.steps)
+        assert "WITHHELD" not in details
+        assert "2 rows" not in details

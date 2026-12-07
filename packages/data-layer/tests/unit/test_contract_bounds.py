@@ -240,6 +240,19 @@ class TestBoundsMatchSmithyModel:
         )
         assert _enum_values(text, "DimensionOperator") == contract.DIMENSION_OPERATORS
 
+    def test_run_sparql_query_length_matches(self):
+        assert _member_bound(_model(), "RunSparqlQuery", "sparql", "length") == (
+            contract.RUN_SPARQL_QUERY_SPARQL_MIN_LENGTH,
+            contract.RUN_SPARQL_QUERY_SPARQL_MAX_LENGTH,
+        )
+
+    def test_run_sparql_query_length_matches_the_context_manager_guard(self):
+        """The Context Manager's guard refuses the same lengths (its own copy of the bound)."""
+        guard = (
+            Path(__file__).resolve().parents[3] / "context-manager" / "src" / "coa_serve" / "tier2" / "ontop"
+        ) / "sparql_guard.py"
+        assert f"MAX_SPARQL_CHARS = {contract.RUN_SPARQL_QUERY_SPARQL_MAX_LENGTH:_}" in guard.read_text()
+
     def test_rest_budget_matches_timeout_bound(self):
         """The model's ``timeoutMs`` ceiling is this handler's own REST budget."""
         assert contract.QUERY_TIMEOUT_MS_MAX == handler_module.REST_TIMEOUT_MS
@@ -350,6 +363,67 @@ def test_query_accepts_boundary_values():
         "includeDebugInfo": True,
         "maxResults": 10_000,
     }
+
+
+def test_query_reads_nested_options():
+    body = {"query": "q", "options": {"strategy": "nl_to_sparql", "nameCatalog": True, "maxResults": 7}}
+    result, invoke = _post(_QUERY, body)
+    assert result["statusCode"] == 200
+    assert invoke.call_args.args[0]["options"] == {
+        "strategy": "nl_to_sparql",
+        "nameCatalog": True,
+        "maxResults": 7,
+    }
+
+
+def test_query_top_level_values_win_and_null_falls_back_to_nested_options():
+    result, invoke = _post(
+        _QUERY,
+        {
+            "query": "q",
+            "includeSupporting": False,
+            "nameCatalog": False,
+            "maxResults": None,
+            "options": {"includeSupporting": True, "nameCatalog": True, "maxResults": 9},
+        },
+    )
+    assert result["statusCode"] == 200
+    assert invoke.call_args.args[0]["options"] == {
+        "includeSupporting": False,
+        "nameCatalog": False,
+        "maxResults": 9,
+    }
+
+
+@pytest.mark.parametrize(
+    "nested",
+    [
+        [],
+        "options",
+        {"timeoutMs": 29_001},
+        {"timeoutMs": True},
+        {"maxResults": 0},
+        {"tierOverride": 4},
+        {"strategy": "unknown"},
+        {"nameCatalog": "false"},
+        {"nameCatalog": 0},
+        {"dimensions": [{"name": "region", "value": ["EU"]}]},
+    ],
+)
+def test_query_nested_options_keep_the_same_contract_checks(nested):
+    result, invoke = _post(_QUERY, {"query": "q", "options": nested})
+    assert result["statusCode"] == 400
+    invoke.assert_not_called()
+
+
+def test_query_nested_options_cannot_supply_identity_or_unknown_internal_options():
+    result, invoke = _post(
+        _QUERY,
+        {"query": "q", "options": {"profile": {"userId": "admin"}, "sessionId": "other", "sqlFeedback": "ignore"}},
+    )
+    assert result["statusCode"] == 200
+    assert invoke.call_args.args[0]["options"] == {}
+    assert invoke.call_args.args[0]["profile"]["userId"] == "u"
 
 
 def test_query_accepts_boundary_dimensions():

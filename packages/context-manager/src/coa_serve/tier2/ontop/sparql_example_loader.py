@@ -26,10 +26,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 
 import structlog
 from coa_common import resolve_region
+
+from .tbox_context import _one_line
 
 logger = structlog.get_logger(__name__)
 
@@ -144,5 +147,7 @@ class FewShotExampleLoader:
             return ""
         blocks = ["Examples (namespace-specific):"]
         for ex in examples:
-            blocks.append(f"\nQuestion: {ex.question}\n```sparql\n{ex.sparql}\n```")
+            # A fence longer than any backtick run in the stored query, so the query cannot close it.
+            fence = "`" * max([3, *(len(run) + 1 for run in re.findall("`+", ex.sparql))])
+            blocks.append(f"\nQuestion: {_one_line(ex.question)}\n{fence}sparql\n{ex.sparql}\n{fence}")
         return "\n".join(blocks)

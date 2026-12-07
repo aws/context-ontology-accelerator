@@ -434,6 +434,8 @@ class _Chunk:
         self.relevance_score = 0.9
         self.uri = ""
         self.statements: tuple[str, ...] = ()
+        # ChunkResult.display_name, which the synthesizer reads for the document header.
+        self.display_name = self.label
 
 
 class _Tool:

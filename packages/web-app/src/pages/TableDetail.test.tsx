@@ -400,6 +400,19 @@ describe("TableDetail re-scan diff (old vs new)", () => {
     ).toBeInTheDocument();
   });
 
+  it("warns when the source's query engine cannot address the table", () => {
+    const queryWarning =
+      "This table cannot be queried. Its name contains characters this source's query engine (Athena federation) cannot address. Discovery and review still work, but queries that reference it will fail.";
+    mockUseGetSourceTable.mockReturnValue({
+      data: { ...baseTableData, queryWarning },
+      isLoading: false,
+      error: null,
+    });
+    render(<TableDetail />, { wrapper });
+    expect(screen.getByText("This table is not queryable")).toBeInTheDocument();
+    expect(screen.getByText(queryWarning)).toBeInTheDocument();
+  });
+
   it("shows only Pending deletion (not a duplicate Removed badge) for a re-scan-dropped column", () => {
     mockUseGetSourceTable.mockReturnValue({
       data: {

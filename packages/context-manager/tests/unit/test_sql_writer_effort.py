@@ -90,3 +90,36 @@ class TestWriterCalls:
         assert (await client.converse("q", effort="medium")).text == "ok"
         # The first call learns the rejection and retries; the second omits effort up front.
         assert sent == [{"output_config": {"effort": "medium"}}, None, None]
+
+    @pytest.mark.asyncio
+    async def test_thinking_off_is_sent_and_a_rejecting_model_falls_back(self, monkeypatch):
+        from botocore.exceptions import ClientError
+        from coa_serve.clients import bedrock
+
+        monkeypatch.setattr(bedrock, "_MODELS_REJECTING_THINKING", set())
+        sent = []
+
+        def converse(**kw):
+            sent.append(kw.get("additionalModelRequestFields"))
+            if kw["modelId"] == "old-model" and "additionalModelRequestFields" in kw:
+                raise ClientError(
+                    {"Error": {"Code": "ValidationException", "Message": "thinking: Extra inputs are not permitted"}},
+                    "Converse",
+                )
+            return {"output": {"message": {"content": [{"text": "ok"}]}}}
+
+        mock_client = MagicMock()
+        mock_client.converse.side_effect = converse
+        client = BedrockLLMClient(model_id="new-model", region="us-east-1")
+        client._client = mock_client
+        assert (await client.converse("q", thinking=False)).text == "ok"
+        assert sent == [{"thinking": {"type": "disabled"}}]
+        sent.clear()
+        # A model that rejects the field is learned; the call is retried without it, then sent without it.
+        assert (await client.converse("q", thinking=False, model_id="old-model")).text == "ok"
+        assert (await client.converse("q", thinking=False, model_id="old-model")).text == "ok"
+        assert sent == [{"thinking": {"type": "disabled"}}, None, None]
+        sent.clear()
+        # None leaves the model's default.
+        assert (await client.converse("q")).text == "ok"
+        assert sent == [None]

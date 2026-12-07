@@ -50,6 +50,9 @@ def handler(event: dict, context: object) -> None:
                 execution_input["scanJobPK"] = body["scanJobPK"]
             if "scanJobSK" in body:
                 execution_input["scanJobSK"] = body["scanJobSK"]
+            # The reaper matches the execution to the source's current run by it.
+            if "runId" in body:
+                execution_input["runId"] = body["runId"]
             # Pass bare sourceId (without DS# prefix) for sources-table status updates.
             # Messages sent before re-scans carried it (still queued, or redriven
             # from the DLQ) have only datasourceId, so derive it from that.

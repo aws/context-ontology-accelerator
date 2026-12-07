@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import time
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from coa_serve.clients.base import ConverseResult, VectorHit
@@ -23,6 +23,8 @@ pytestmark = pytest.mark.unit
 NS = "3f2b8c1e-4d5a-4b6c-8d7e-9f0a1b2c3d4e"
 REVENUE_TEXT = "total_revenue Sum of net revenue per region"
 MARGIN_TEXT = "gross_margin Gross margin after supplier rebates"
+REVENUE_CONTEXT = "Metric: total_revenue — Sum of net revenue"
+MARGIN_CONTEXT = "Metric: gross_margin — Gross margin"
 
 
 def _metric_hit(name: str, text: str) -> VectorHit:
@@ -68,9 +70,13 @@ async def _prompts(
     llm = AsyncMock()
     llm.converse.return_value = ConverseResult(text="no query")
     vectors = AsyncMock()
-    vectors.search.side_effect = lambda *_, entity_type=None, **__: [] if entity_type == "class" else hits
+    vectors.search.side_effect = lambda *_, entity_type=None, **__: hits if entity_type in (None, "metric") else []
     translator = NLtoSPARQL(graph, llm, graph_uri_template="https://g.local/{namespace}", metric_resolver=resolver)
-    strategy = OntopStrategy(translator, AsyncMock(), vector_client=vectors, oss_ontology_index="coa-ontology")
+    vkg = AsyncMock()
+    vkg.known_skew = MagicMock(return_value=None)  # synchronous; no version skew is kept
+    strategy = OntopStrategy(
+        translator, vkg, vector_client=vectors, oss_ontology_index="coa-ontology", metric_resolver=resolver
+    )
     await strategy.resolve("revenue by region", NS, StrategyContext(embedding=[0.1], profile=profile))
     prompts = [call.kwargs["prompt"] for call in llm.converse.call_args_list]
     assert prompts, "the translator never reached the LLM"
@@ -80,8 +86,9 @@ async def _prompts(
 @pytest.mark.parametrize("grant", [["m-rev"], ["total_revenue"]], ids=["by-id", "by-name"])
 async def test_a_restricted_caller_sees_only_the_metrics_its_grant_permits(grant: list[str]) -> None:
     prompts = await _prompts({"allowedMetrics": grant})
-    assert all(REVENUE_TEXT in p for p in prompts)
-    assert not any(MARGIN_TEXT in p for p in prompts)
+    assert all(REVENUE_CONTEXT in p for p in prompts)
+    assert not any("Metric: gross_margin" in p for p in prompts)
+    assert not any(REVENUE_TEXT in p or MARGIN_TEXT in p for p in prompts)
 
 
 async def test_an_empty_grant_permits_no_metric() -> None:
@@ -91,7 +98,7 @@ async def test_an_empty_grant_permits_no_metric() -> None:
 
 async def test_a_caller_without_a_metric_grant_sees_every_metric() -> None:
     prompts = await _prompts({})
-    assert all(REVENUE_TEXT in p and MARGIN_TEXT in p for p in prompts)
+    assert all(REVENUE_CONTEXT in p and MARGIN_CONTEXT in p for p in prompts)
 
 
 async def test_a_hit_takes_an_id_only_from_a_definition_of_its_exact_name() -> None:
@@ -170,6 +177,18 @@ async def _warm_resolver(neptune: AsyncMock, monkeypatch: pytest.MonkeyPatch) ->
     return resolver, clock
 
 
+@pytest.mark.parametrize("profile", [{}, {"allowedMetrics": ["gross_margin"]}])
+async def test_deleted_metric_is_absent_from_prompt_even_while_snapshot_and_vector_hit_remain(
+    profile: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    neptune = AsyncMock()
+    neptune.query.return_value = _published("total_revenue", "gross_margin")
+    resolver, _ = await _warm_resolver(neptune, monkeypatch)
+    neptune.query.return_value = _published("total_revenue")
+    prompts = await _prompts(profile, [_metric_hit("gross_margin", MARGIN_TEXT)], resolver=resolver)
+    assert all("gross_margin" not in prompt for prompt in prompts)
+
+
 async def test_an_id_grant_reaches_a_metric_published_after_the_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
     """Tier 2 alone never runs the Tier 1 lookup that re-reads the namespace, so the grant check reads it itself."""
     neptune = AsyncMock()
@@ -182,7 +201,8 @@ async def test_an_id_grant_reaches_a_metric_published_after_the_snapshot(monkeyp
         {"allowedMetrics": [f"{NS}:gross_margin"]}, [_metric_hit("gross_margin", MARGIN_TEXT)], resolver=resolver
     )
 
-    assert all(MARGIN_TEXT in p for p in prompts)
+    assert all("gross_margin as published" in p for p in prompts)
+    assert not any(MARGIN_TEXT in p for p in prompts)
 
 
 async def test_an_id_grant_is_left_out_when_the_metric_read_fails(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -197,7 +217,7 @@ async def test_an_id_grant_is_left_out_when_the_metric_read_fails(monkeypatch: p
         {"allowedMetrics": [f"{NS}:gross_margin"]}, [_metric_hit("gross_margin", MARGIN_TEXT)], resolver=resolver
     )
 
-    assert not any(MARGIN_TEXT in p for p in prompts)
+    assert not any("gross_margin" in p for p in prompts)
 
 
 async def _hang(*_: Any, **__: Any) -> list[dict[str, str]]:

@@ -90,9 +90,23 @@ class SSEEmitter:
         payload = result.model_dump(by_alias=True, exclude_none=True, mode="json")
         return self._make_envelope("done", {"result": payload})
 
-    def format_error(self, error: str, message: str, status_code: int, *, llm_usage: dict | None = None) -> dict:
-        """Build an error event for mid-stream failures."""
+    def format_error(
+        self,
+        error: str,
+        message: str,
+        status_code: int,
+        *,
+        llm_usage: dict | None = None,
+        rejection_code: str | None = None,
+    ) -> dict:
+        """Build an error event for mid-stream failures.
+
+        ``rejection_code`` is the ``QueryRejectedError`` contract's required member
+        (``rejectionCode``), carried on the stream as on the JSON response.
+        """
         payload = {"error": error, "message": message, "statusCode": status_code}
+        if rejection_code is not None:
+            payload["rejectionCode"] = rejection_code
         if llm_usage is not None:
             payload["llmUsage"] = llm_usage
         return self._make_envelope(

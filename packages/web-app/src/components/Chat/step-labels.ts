@@ -3,6 +3,7 @@
 
 import type { AppMessage } from "../../i18n/appMessages";
 import type { AppTranslate } from "../../i18n/LocaleProvider";
+import { isRecord } from "@utils/type-guards";
 
 /**
  * Canonical trace step taxonomy → human-readable labels.
@@ -17,8 +18,19 @@ import type { AppTranslate } from "../../i18n/LocaleProvider";
 export const STEP_LABELS: Readonly<Record<string, AppMessage>> = {
   "t1.metric_match": "Searching metric catalog",
   "t1.execute": "Running query",
+  "t1.evaluate": "Evaluating with COA EvaluateMetrics",
+  "t1.graph_match": "Matching graph segments",
   "query.embed": "Embedding query",
   "routing.select": "Routing query",
+  // Steps the routed plans add: the hybrid plan's report checks, and deep
+  // reasoning's first pass (document search and prefetched results).
+  "hybrid.verify": "Checking each record's report",
+  find_documents_preload: "Finding relevant documents",
+  prefetch_metric: "Fetching the governed metric",
+  prefetch_sql: "Running a first query",
+  prefetch_sql_late: "Running a first query",
+  prefetch_read_documents: "Reading documents",
+  prefetch_done: "Gathering first results",
   "t2.sql.generate": "Generating SQL",
   "t2.sql.execute": "Running query",
   "t2.vkg.context": "Loading ontology context",
@@ -39,6 +51,8 @@ export const STEP_LABELS: Readonly<Record<string, AppMessage>> = {
   "t3.synthesize": "Synthesizing answer",
   "t3.guardrail": "Applying guardrail",
   "response.assemble": "Assembling response",
+  shacl_validate: "Checking rules",
+  shacl_blocking: "Withholding non-conforming rows",
   // Deep-reasoning mode (options.mode="deep-reasoning"). These IDs are emitted bare
   // — without a `t1./t2./t3.` prefix — by the reasoning loop, so they must be listed
   // explicitly or the whole deep-reasoning trace renders unlabeled. The IDs keep
@@ -73,8 +87,12 @@ export const STEP_DISPLAY_NAMES: Readonly<Record<string, AppMessage>> = {
   "t1.authorize": "Cedar authorize",
   "t1.firewall": "SQL Firewall",
   "t1.execute": "Execute metric query",
+  "t1.evaluate": "COA EvaluateMetrics",
+  "t1.graph_match": "Match graph segments",
   "query.embed": "Embed query",
   "routing.select": "Route intent",
+  "hybrid.verify": "Check reports",
+  find_documents_preload: "Find documents",
   "t2.sql.generate": "Generate SQL",
   "t2.sql.authorize": "Cedar authorize",
   "t2.sql.firewall": "SQL Firewall",
@@ -105,6 +123,10 @@ export const STEP_DISPLAY_NAMES: Readonly<Record<string, AppMessage>> = {
   "t3.guardrail": "Bedrock guardrail",
   // Client-side only — emitted by use-playground-chat.ts, not the Python backend.
   "response.assemble": "Assemble response",
+  // runtime SHACL validation of result rows (informational, non-blocking).
+  shacl_validate: "Rule validation",
+  // per-request blocking mode — withholds violating rows.
+  shacl_blocking: "Rule blocking",
   // Legacy ID from the graphrag lexical-baseline retrieval path (not migrated
   // to the t3.* taxonomy); labeled explicitly so it doesn't fall back to raw.
   lexical_baseline_retrieve: "Lexical retrieval",
@@ -176,6 +198,13 @@ export function localizeDisplayStep(t: AppTranslate, stepId: string): string {
 }
 
 export function localizeTraceStep(t: AppTranslate, stepId: string): string {
+  // SHACL steps carry a curated display label (STEP_DISPLAY_NAMES) rather than
+  // the compact trace name; TRACE_STEP_NAMES intentionally omits them so the one
+  // reviewed wording ("Rule validation") is the single source of truth.
+  if (isShaclStep(stepId)) {
+    const curated: AppMessage | undefined = STEP_DISPLAY_NAMES[stepId];
+    if (curated) return t(curated);
+  }
   const message = TRACE_STEP_NAMES[stepId as keyof typeof TRACE_STEP_NAMES];
   return message ? t(message) : humanizeStepId(stepId);
 }
@@ -331,6 +360,139 @@ export function tier2Title(
         strategies: strategies.join(" + "),
       })
     : t("Tier 2 — Structured Query");
+}
+
+/**
+ * Resolve a display label for a trace step: prefer the curated noun-phrase in
+ * STEP_DISPLAY_NAMES, then the live label, else a humanized fallback. Used by
+ * the trace surfaces so curated steps (e.g. shacl_validate → "Rule
+ * validation") never fall back to a raw title-cased ID.
+ */
+export function stepLabel(stepId: string): string {
+  return (
+    STEP_DISPLAY_NAMES[stepId] ?? STEP_LABELS[stepId] ?? humanizeStepId(stepId)
+  );
+}
+
+/**
+ * True for any SHACL trace step. Every trace surface must treat these specially
+ * (curated label + warning-aware status), so keep the membership test HERE rather
+ * than repeating `step.step === "shacl_validate"` inline — an inline check silently
+ * excluded `shacl_blocking`, which then rendered green while withholding rows.
+ */
+export function isShaclStep(stepId: string): boolean {
+  return stepId === "shacl_validate" || stepId === "shacl_blocking";
+}
+
+/**
+ * Status for a SHACL trace step. The backend reports status="success" for BOTH
+ * SHACL steps even when the outcome is degraded:
+ *   - shacl_validate: conformance warnings are informational/non-blocking
+ *   - shacl_blocking: rows were WITHHELD from the answer
+ * A plain mapTraceStatus would show green in both cases. Surface an amber
+ * "warning" instead so a degraded result is visible at a glance.
+ *
+ * Pass the relevant count for the step: warning count for shacl_validate,
+ * withheld-row count for shacl_blocking. Use shaclStepCount() to derive it.
+ */
+export function shaclStepStatus(
+  status: string,
+  warningCount: number,
+): TraceStatusType {
+  if (status === "success" && warningCount > 0) return "warning";
+  return mapTraceStatus(status);
+}
+
+/**
+ * The count that makes a SHACL step "degraded", read off the step itself so no
+ * caller has to know which field matters for which step.
+ */
+export function shaclStepCount(step: {
+  step: string;
+  detail?: string | Record<string, unknown> | null;
+  conformanceWarnings?: unknown[] | null;
+}): number {
+  if (step.step === "shacl_blocking") {
+    const d = step.detail;
+    const rec =
+      typeof d === "string"
+        ? (() => {
+            try {
+              const parsed: unknown = JSON.parse(d);
+              return isRecord(parsed) ? parsed : undefined;
+            } catch {
+              return undefined;
+            }
+          })()
+        : (d ?? undefined);
+    const withheld = rec?.["rowsWithheld"];
+    return typeof withheld === "number" ? withheld : 0;
+  }
+  return (step.conformanceWarnings ?? []).length;
+}
+
+/**
+ * The routing plan the request took, read from the `planType` recorded on the
+ * top-level `routing.select` trace step (serve `_record_routing_select`). One
+ * of `single_tier` / `agentic` / `compound` / `task` / `clarify` / `no_source`,
+ * or `undefined` when no routing step is present (a pinned request, or a trace
+ * recorded without it). A compound or task plan records a nested `routing.select`
+ * per part, so the FIRST one — the top-level plan — is the one read here.
+ */
+export function routingPlanType(
+  trace: readonly { step: string; detail?: string | Record<string, unknown> }[],
+): string | undefined {
+  const detail = trace.find((s) => s.step === "routing.select")?.detail;
+  if (detail && typeof detail === "object") {
+    const planType = detail.planType;
+    if (typeof planType === "string") return planType;
+  }
+  return undefined;
+}
+
+/** The signals a tier-0 result carries that identify what it actually is. */
+export interface ZeroTierSignals {
+  readonly guardrailBlocked?: boolean;
+  /** A follow-up returned instead of an answer; its presence is enough. */
+  readonly clarification?: unknown;
+  /** Part or step answers of a compound or task answer. */
+  readonly subAnswers?: readonly unknown[];
+}
+
+const PLAN_TYPE_LABELS: Readonly<Record<string, AppMessage>> = {
+  task: "Task plan",
+  compound: "Compound answer",
+  clarify: "Follow-up question",
+  no_source: "No matching source",
+};
+
+/**
+ * What a tier-0 result actually is. serve returns tier 0 for every answer that
+ * did not resolve at a single tier — a blocked answer, a clarification, a
+ * compound answer or a task plan (orchestrator `_composite_response`,
+ * router/clarify `clarification_result`) — and the web defaults a restored chat
+ * to tier 0, so "Tier 0" is never a real resolution. Derive the real label from
+ * the fields the response already carries, preferring the routing plan type on
+ * the `routing.select` trace step. Returns `null` when nothing identifies the
+ * answer (e.g. a restored turn with no stored routing trace), so the caller can
+ * show a neutral placeholder rather than a misleading tier.
+ */
+export function zeroTierResolution(
+  t: AppTranslate,
+  signals: ZeroTierSignals,
+  trace: readonly { step: string; detail?: string | Record<string, unknown> }[],
+): string | null {
+  if (signals.guardrailBlocked) return t("Blocked by guardrail");
+  if (signals.clarification) return t("Follow-up question");
+  const planLabel = PLAN_TYPE_LABELS[routingPlanType(trace) ?? ""];
+  if (planLabel) return t(planLabel);
+  // No routing plan type to read (restored turn, or a pinned request). Sub-answers
+  // still mark it as a multi-part answer, but without the plan type task and
+  // compound can't be told apart, so name it generically.
+  if (signals.subAnswers && signals.subAnswers.length > 0) {
+    return t("Multi-part answer");
+  }
+  return null;
 }
 
 /**

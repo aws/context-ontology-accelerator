@@ -11,7 +11,7 @@ from coa_metrics.api.contract import METRIC_LABEL_MAX_LENGTH, METRIC_LABEL_MIN_L
 from coa_metrics.constants import dialect_hint
 from coa_metrics.source_status import DATA_SOURCE_ID_FORMAT_MESSAGE
 
-_EXPRESSION_SHAPE_HINT = (
+EXPRESSION_SHAPE_HINT = (
     'Expected shape: "expression": {"dialects": [{"dialect": <SqlDialect>, '
     '"expression": <SQL>}]} — a top-level "dialects" array is not valid; '
     'it must be nested under "expression".'
@@ -44,7 +44,7 @@ def format_validation_error(exc: ValidationError) -> str:
         return msg
 
     if loc == ("expression",):
-        return f"{msg}. {_EXPRESSION_SHAPE_HINT}"
+        return f"{msg}. {EXPRESSION_SHAPE_HINT}"
 
     # The generated @pattern error is the raw regex and does not name the field.
     if loc == ("dataSourceId",) and first.get("type") == "value_error":

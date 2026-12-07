@@ -492,3 +492,38 @@ class TestGuardrailScreenerLiveProvider:
         kwargs = mock_client.apply_guardrail.call_args.kwargs
         assert kwargs["guardrailIdentifier"] == "gr-static"
         assert kwargs["guardrailVersion"] == "9"
+
+
+class TestGuardrailScreenerSession:
+    """The client comes from an injected session when one is given (serve's dedicated Bedrock role)."""
+
+    def test_the_client_is_built_from_the_session_factory(self):
+        session = MagicMock()
+        screener = GuardrailScreener(
+            guardrail_id="gr-test", guardrail_version="1", region="us-west-2", session_factory=lambda: session
+        )
+        with patch("coa_common.guardrail_screener.boto3.client") as ambient_client:
+            client = screener._get_client()
+        assert client is session.client.return_value
+        assert session.client.call_args.args == ("bedrock-runtime",)
+        assert session.client.call_args.kwargs["region_name"] == "us-west-2"
+        ambient_client.assert_not_called()
+
+    def test_a_failing_session_factory_propagates_and_caches_nothing(self):
+        def unavailable():
+            raise RuntimeError("no role")
+
+        screener = GuardrailScreener(guardrail_id="gr-test", region="us-west-2", session_factory=unavailable)
+        with (
+            patch("coa_common.guardrail_screener.boto3.client") as ambient_client,
+            pytest.raises(RuntimeError, match="no role"),
+        ):
+            screener._get_client()
+        assert screener._client is None
+        ambient_client.assert_not_called()
+
+    def test_without_a_session_factory_the_default_client_is_unchanged(self):
+        screener = GuardrailScreener(guardrail_id="gr-test", region="us-west-2")
+        with patch("coa_common.guardrail_screener.boto3.client") as ambient_client:
+            assert screener._get_client() is ambient_client.return_value
+        assert ambient_client.call_args.kwargs["region_name"] == "us-west-2"

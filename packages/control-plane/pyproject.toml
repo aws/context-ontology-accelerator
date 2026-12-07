@@ -1,6 +1,6 @@
 [project]
 name = "coa-control-plane"
-version = "0.3.11"
+version = "0.4.0"
 description = "Control Plane for Context Ontology Accelerator"
 requires-python = ">=3.12"
 
@@ -10,7 +10,7 @@ dependencies = [
     "cedarpy>=4.8.0",
     "boto3>=1.35.0",
     "mypy-boto3-datazone>=1.35.0",
-    "pydantic>=2.13.4",
+    "pydantic>=2.14.2",
     "structlog>=24.0",
     "opensearch-py>=2.5",
     "botocore>=1.35.0",

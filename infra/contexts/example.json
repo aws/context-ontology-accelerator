@@ -1,0 +1,8 @@
+{
+  "resource_prefix": "coa",
+  "env": "dev",
+  "project_tag": "coa-example",
+  "playground": "true",
+  "deny_bedrock": "false",
+  "evaluate_panel": "false"
+}

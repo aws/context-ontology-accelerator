@@ -1,0 +1,9 @@
+# Words that exclude the following value or clause ("excluding the us", "without yoga").
+# Negation itself (not, never) is NOT listed: it comes from the parser (neg / Polarity=Neg).
+exclude
+without
+except
+excl
+minus
+sans
+no

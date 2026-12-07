@@ -1,0 +1,13 @@
+# Range / temporal prepositions the matcher cannot shape on its own -> decline
+# (unless a range or comparison construction in range.tsv / comparisons.tsv claims them first).
+from
+over
+under
+between
+during
+within
+above
+below
+before
+after
+since

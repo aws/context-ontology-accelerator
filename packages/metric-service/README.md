@@ -9,9 +9,15 @@ update, delete, bulk delete, OSI import/export, and **validation**. Each metric 
 as an `owl:Class` in the namespace's published ontology graph (Neptune) and
 embedded in OpenSearch for semantic search (Tier 0 routing).
 
-Metrics carry one or more dialect-specific SQL expressions plus metadata
-(`dataSourceId`, `sourceTable`, `ontologyConcepts`). Before a metric is
-trusted for query resolution, it is run through a 6-check validation system.
+A metric is raw SQL (`expression`: one or more dialect-specific statements) or a
+fragment (`fragment`: a parameterized member body), plus metadata (`dataSourceId`,
+`sourceTable`, `ontologyConcepts`). Every metric is one governed record, written by one
+writer; a raw SQL metric's record also writes the metric-store subject main's shape is
+read from. GetMetric, ListMetrics, DeleteMetric and BulkDeleteMetrics act on every kind by
+default and read it as `Metric` (`kind` is `raw`, `fragment` or `aggregate`), with raw SQL
+metrics also in main's shape; `?view=metrics` keeps v0.3.11 (raw SQL only, main's shape)
+and `?view=models` answers `Metric` alone. Before a metric
+is trusted for query resolution, it is run through a 6-check validation system.
 
 ## Getting Started
 
@@ -77,22 +83,30 @@ directions via SPARQL.
 | Method | Path | Description |
 |--------|------|-------------|
 | POST | `/namespaces/{ns}/metrics` | Create a new metric |
-| GET | `/namespaces/{ns}/metrics` | List metrics (paginated, filterable) |
-| GET | `/namespaces/{ns}/metrics/{name}` | Get a single metric |
+| GET | `/namespaces/{ns}/metrics` | List every kind as `Metric` (`models`) and the raw SQL ones among them in main's shape (`metrics`), paginated and filterable; `?view=models` or `?view=metrics` (v0.3.11, raw SQL only) for one member |
+| GET | `/namespaces/{ns}/metrics/{name}` | Get any kind as `{model}`, with `metric` beside it for raw SQL; `?view=metrics` reads raw SQL only |
 | PUT | `/namespaces/{ns}/metrics/{name}` | Update a metric (full replacement) |
-| DELETE | `/namespaces/{ns}/metrics/{name}` | Delete a metric |
-| POST | `/namespaces/{ns}/bulk-delete-metrics` | Delete multiple metrics by `names` list or `filter` (`dataSourceId`/`sourceTable`/`namePrefix`); returns `deleted` count and `notFound` list |
+| DELETE | `/namespaces/{ns}/metrics/{name}` | Delete any kind (`409` `in_use` while referenced); `?view=metrics` deletes raw SQL only |
+| POST | `/namespaces/{ns}/bulk-delete-metrics` | Delete multiple metrics by `names` list or `filter` (`dataSourceId`/`sourceTable`/`namePrefix`); returns `deleted` count and `notFound` list; every kind, or raw SQL only with `?view=metrics` |
 | POST | `/namespaces/{ns}/metrics/validate` | Dry-run validation (Checks 1–6) without persisting |
 | POST | `/namespaces/{ns}/import-osi` | Import metrics from OSI v1.0 YAML (`s3Key` from upload-url **OR** `content` inline; the two are mutually exclusive). Returns `202` with `jobId` for any import with at least one metric |
 | POST | `/namespaces/{ns}/import-osi/upload-url` | Get a pre-signed S3 PUT URL for large OSI files |
 | GET | `/namespaces/{ns}/import-jobs/{jobId}` | Poll async import status |
 | GET | `/namespaces/{ns}/export-osi` | Export metrics as OSI v1.0 YAML (`format=inline` or `format=s3`) |
+| POST | `/namespaces/{ns}/import-metrics` | Select `documentFormat`; synchronous formats import atomically, `dryRun` validates without writing, OSI preserves its 200/202 workflow |
+| GET | `/namespaces/{ns}/export-metrics` | Select `documentFormat`; inline `content` or `format=s3` download URL with omission reports |
+| POST | `/namespaces/{ns}/evaluate-metrics` | Evaluate governed metrics and segments (SQL or graph) |
+| POST | `/namespaces/{ns}/evaluate-metrics/compile` | The SQL or SPARQL an evaluate call runs, returned without running it (same call, same refusals) |
+| GET | `/namespaces/{ns}/evaluate-metrics/catalog` | Each entity with the dimensions a member count may group by, and the stored segments and metrics (what the caller may read) |
+| GET | `/namespaces/{ns}/segments` | List segments |
+| GET | `/namespaces/{ns}/segments/{segmentId}` | Get a segment |
+| DELETE | `/namespaces/{ns}/segments/{segmentId}` | Delete a segment |
 
 ### Authentication & Authorization
 
 All endpoints require a valid Bearer token (Cognito/OIDC). Cedar actions:
-- Read operations (`GET`): `readMetric`
-- Write operations (`POST`, `PUT`, `DELETE`): `manageMetric`
+- Read operations (`GET` and `POST /namespaces/{namespaceId}/evaluate-metrics`): `readMetric`
+- Metric creation, updates, imports, validation and deletion (the other `POST` routes, `PUT` and `DELETE`): `manageMetric`
 
 ### Query Parameters (List)
 
@@ -245,6 +259,7 @@ response body.
 | `OSS_INDEX_PREFIX` | No | OpenSearch index name prefix — shared with ontology-engine (default: `ontology-workbench-embeddings`) |
 | `OSS_DIMENSIONS` | No | Embedding vector dimensions (default: `1024`) |
 | `ALLOWED_ORIGIN` | No | CORS allowed origin |
+| `SQL_FUNCTION_POLICY` | No | Governs the metric SQL **function allowlist** (`coa_common.sql_safety`), enforced on the metric write path (`check_select_shape`, on create/update and OSI import). Default `enforce`: a call outside the per-dialect allowlist is refused. `log` = log-only trial (`metric_sql_function_not_in_allowlist`); the always-on dangerous-function denylist still applies in both modes. Must be set per function — the CDK/Terraform stacks don't set it — so set `log` on these Lambdas too, not only the serve runtime. See the context-manager README `SQL_FUNCTION_POLICY` row. |
 | `LOG_LEVEL` | No | Log level (default: `INFO`) |
 
 ### Import Worker Lambda
@@ -257,6 +272,7 @@ response body.
 | `IMPORT_QUEUE_URL` | Yes | SQS URL for continuation messages |
 | `IMPORT_JOBS_TABLE` | Yes | DynamoDB table for job progress tracking |
 | `DATA_SOURCES_TABLE` | No | For dataset resolution validation |
+| `SQL_FUNCTION_POLICY` | No | Same meaning as in the MetricApiFn table above: `enforce` (default) refuses a metric SQL call outside the per-dialect function allowlist during OSI import; `log` is a log-only trial. The denylist is always enforced. Set per function (the stacks don't set it); cross-reference the context-manager README. |
 
 ## DynamoDB Schema
 
@@ -344,6 +360,7 @@ Auth uses SigV4 (`aoss` service) via `opensearch-py` + `requests_aws4auth`.
 | Validation warnings but metric still created | The finding is advisory; SQL safety/shape, source approval, and provably absent `sourceTable` findings are hard errors instead | Review the advisory metadata or ontology finding and fix it at your pace |
 | Import returns 202 but job stays `IN_PROGRESS` | Worker Lambda errored or continuation message was lost | Check the import worker CloudWatch logs; check the DLQ |
 | Import job `FAILED` immediately | OSI YAML parse error or dataset resolution failure | Check the `errors` field on the job; verify datasets reference valid `data_source_id` values |
+| Import job `FAILED` mid-run with "Import recovery failed because its queue message was invalid" | A queue message for the job had a different `s3Key` or `chunkSize` than the job, or an offset past `metricsTotal` | Run the import again; the import worker logs `import_message_s3_key_mismatch` or `import_message_interval_invalid` for the bad message |
 | Neptune timeout on list/get | Large namespace or Neptune instance under-provisioned | Check Neptune CloudWatch metrics; consider increasing instance size |
 | OpenSearch embed fails (metric still created) | AOSS collection unreachable or Bedrock throttled | Best-effort — metric exists in Neptune; re-embed by updating the metric |
 | `sqlglot` import error in Lambda | Missing dependency in Lambda package | Verify `sqlglot>=25.0` is in the Lambda bundle |

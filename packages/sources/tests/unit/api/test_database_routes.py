@@ -13,13 +13,13 @@ from __future__ import annotations
 import base64
 import json
 import os
+import uuid
 from unittest.mock import MagicMock, call, create_autospec, patch
 
 import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError
 from coa_common.dao.base import PaginatedResult
 from coa_common.datazone_forms import FORM_TYPE_NAME
-from coa_common.sparql_config import GRAPH_SOURCES_DISABLED_MESSAGE, GRAPH_SOURCES_ENV
 from coa_control_plane_server.models.source_type import SourceType
 
 # ---------------------------------------------------------------------------
@@ -39,6 +39,7 @@ _SOURCE_ID = "src-db-001"
 import coa_sources.api.sources_handler  # noqa: F401, I001
 import coa_sources.api.database_routes as _dr  # noqa: E402, I001
 from coa_sources.database import glue_ownership as _go  # noqa: E402, I001
+from coa_sources.database.connector_binding import ConnectorBindingVerdict  # noqa: E402, I001
 from tests.unit.conftest import dao_double  # noqa: E402
 
 _DR = "coa_sources.api.database_routes"
@@ -100,6 +101,14 @@ def reset_lazy_clients():
     with (
         patch("coa_sources.api.database_routes.adjust_namespace_source_count"),
         patch("coa_sources.api.database_routes._validate_credential_secret_binding", return_value=None),
+        # The custom-connector → namespace binding check (lambda:ListTags + tag
+        # match) is exercised in test_custom_connector_binding.py. Default it to a
+        # pass here so the create-source routing/metadata tests need no tagged
+        # connector; the binding-specific tests patch it themselves.
+        patch(
+            "coa_sources.api.database_routes.check_connector_namespace_binding",
+            return_value=ConnectorBindingVerdict(ok=True, reason="bound"),
+        ),
     ):
         yield
     sh._dao = None
@@ -187,6 +196,22 @@ class TestCreateDatabaseSource:
         mock_sqs.send_message.assert_called_once()
         # The first scan is INITIAL, so the history can name its trigger too.
         assert mock_scan_dao.put.call_args[0][0]["triggerType"] == "INITIAL"
+
+    def test_create_gives_the_first_scan_one_run_id_on_the_source_and_in_the_message(self):
+        mock_dao = dao_double()
+        mock_sqs = MagicMock()
+
+        with (
+            patch(f"{_DR}._get_dao", return_value=mock_dao),
+            patch(f"{_DR}._get_scan_dao", return_value=dao_double()),
+            patch(f"{_DR}._get_sqs", return_value=mock_sqs),
+        ):
+            status, _ = _parse(_dr._create_database_source(_make_glue_db_req(), _NAMESPACE_ID, namespace_language="en"))
+
+        assert status == 202
+        run_id = _source_put(mock_dao)["currentRunId"]
+        assert str(uuid.UUID(run_id)) == run_id
+        assert json.loads(mock_sqs.send_message.call_args[1]["MessageBody"])["runId"] == run_id
 
     def test_create_snapshots_namespace_language_into_scan_job_and_input(self):
         mock_scan_dao = MagicMock()
@@ -308,42 +333,39 @@ class TestCreateDatabaseSource:
         # JDBC schema is resolved per-table, so no single athenaDatabase.
         assert "athenaDatabase" not in put_item
 
-    def test_create_jdbc_source_mysql_uses_direct_jdbc(self):
+    @pytest.mark.parametrize(
+        ("engine", "expected"),
+        [
+            pytest.param("MYSQL", "JDBC", id="create_jdbc_source_mysql_uses_direct_jdbc"),
+            # SQL Server now has a direct-JDBC serve adapter (python-tds).
+            pytest.param("SQLSERVER", "JDBC", id="create_jdbc_source_sqlserver_uses_direct_jdbc"),
+            # An engine with no direct dialect yet (e.g. Snowflake) must fall back to
+            # Athena, not claim a direct JDBC path that isn't implemented.
+            pytest.param("SNOWFLAKE", "ATHENA", id="create_jdbc_source_without_direct_dialect_uses_athena"),
+        ],
+    )
+    def test_create_jdbc_source(self, engine, expected):
+        # MySQL now has a direct-JDBC serve adapter (aiomysql), so it routes to
+        # the direct path rather than Athena federation.
         mock_dao = dao_double()
         with (
             patch(f"{_DR}._get_dao", return_value=mock_dao),
             patch(f"{_DR}._get_scan_dao", return_value=MagicMock()),
             patch(f"{_DR}._get_sqs", return_value=MagicMock()),
         ):
-            _dr._create_database_source(_make_jdbc_db_req(engine="MYSQL"), _NAMESPACE_ID, namespace_language="en")
+            _dr._create_database_source(_make_jdbc_db_req(engine=engine), _NAMESPACE_ID, namespace_language="en")
 
-        assert _source_put(mock_dao)["queryEngine"] == "JDBC"
+        assert _source_put(mock_dao)["queryEngine"] == expected
 
-    def test_create_jdbc_source_sqlserver_uses_direct_jdbc(self):
-        mock_dao = dao_double()
-        with (
-            patch(f"{_DR}._get_dao", return_value=mock_dao),
-            patch(f"{_DR}._get_scan_dao", return_value=MagicMock()),
-            patch(f"{_DR}._get_sqs", return_value=MagicMock()),
-        ):
-            _dr._create_database_source(_make_jdbc_db_req(engine="SQLSERVER"), _NAMESPACE_ID, namespace_language="en")
-
-        assert _source_put(mock_dao)["queryEngine"] == "JDBC"
-
-    def test_create_jdbc_source_without_direct_dialect_uses_athena(self):
-        # An engine with no direct dialect yet (e.g. Snowflake) must fall back to
-        # Athena, not claim a direct JDBC path that isn't implemented.
-        mock_dao = dao_double()
-        with (
-            patch(f"{_DR}._get_dao", return_value=mock_dao),
-            patch(f"{_DR}._get_scan_dao", return_value=MagicMock()),
-            patch(f"{_DR}._get_sqs", return_value=MagicMock()),
-        ):
-            _dr._create_database_source(_make_jdbc_db_req(engine="SNOWFLAKE"), _NAMESPACE_ID, namespace_language="en")
-
-        assert _source_put(mock_dao)["queryEngine"] == "ATHENA"
-
-    def test_create_glue_source_omits_catalog_name_when_absent(self):
+    @pytest.mark.parametrize(
+        "expected_text",
+        [
+            pytest.param("athenaDataCatalogName", id="create_glue_source_omits_catalog_name_when_absent"),
+            # When the caller does not specify the enrichment toggle, the field
+            pytest.param("metadataEnrichmentEnabled", id="create_omits_metadata_enrichment_when_unset"),
+        ],
+    )
+    def test_dao_double(self, expected_text):
         mock_dao = dao_double()
 
         with (
@@ -353,7 +375,7 @@ class TestCreateDatabaseSource:
         ):
             _dr._create_database_source(_make_glue_db_req(), _NAMESPACE_ID, namespace_language="en")
 
-        assert "athenaDataCatalogName" not in _source_put(mock_dao)
+        assert expected_text not in _source_put(mock_dao)
 
     # ── Redshift execution engine for Glue sources ──────────────
 
@@ -464,20 +486,6 @@ class TestCreateDatabaseSource:
         assert len(_source_puts(mock_dao)) == 1
         put_item = _source_put(mock_dao)
         assert put_item["sourceSubType"] == "JDBC_DATABASE"
-
-    def test_create_omits_metadata_enrichment_when_unset(self):
-        """When the caller does not specify the enrichment toggle, the field
-        is absent from the persisted item — readers treat this as 'enabled'
-        (the historical default). Round-trips never persist a synthetic value."""
-        mock_dao = dao_double()
-        with (
-            patch(f"{_DR}._get_dao", return_value=mock_dao),
-            patch(f"{_DR}._get_scan_dao", return_value=MagicMock()),
-            patch(f"{_DR}._get_sqs", return_value=MagicMock()),
-        ):
-            _dr._create_database_source(_make_glue_db_req(), _NAMESPACE_ID, namespace_language="en")
-
-        assert "metadataEnrichmentEnabled" not in _source_put(mock_dao)
 
     def test_create_persists_metadata_enrichment_disabled(self):
         mock_dao = dao_double()
@@ -1570,20 +1578,29 @@ class TestUpdateGlueConfiguration:
             )
         return status, resp, mock_dao
 
-    def test_rejects_a_repointed_database_name(self):
+    @pytest.mark.parametrize(
+        ("catalog_id", "database_name", "expected_text"),
+        [
+            pytest.param(
+                "123456789012",
+                "someone_elses_db",
+                "databaseName cannot be changed after creation",
+                id="rejects_a_repointed_database_name",
+            ),
+            pytest.param(
+                "123456789012:scldevds_deadbeef",
+                "mydb",
+                "catalogId cannot be changed after creation",
+                id="rejects_a_repointed_catalog_id",
+            ),
+        ],
+    )
+    def test_rejects_a_repointed(self, catalog_id, database_name, expected_text):
         status, body, mock_dao = self._update(
-            {"catalogId": "123456789012", "region": "us-east-1", "databaseName": "someone_elses_db"}
+            {"catalogId": catalog_id, "region": "us-east-1", "databaseName": database_name}
         )
         assert status == 400
-        assert "databaseName cannot be changed after creation" in body["error"]
-        mock_dao.update.assert_not_called()
-
-    def test_rejects_a_repointed_catalog_id(self):
-        status, body, mock_dao = self._update(
-            {"catalogId": "123456789012:scldevds_deadbeef", "region": "us-east-1", "databaseName": "mydb"}
-        )
-        assert status == 400
-        assert "catalogId cannot be changed after creation" in body["error"]
+        assert expected_text in body["error"]
         mock_dao.update.assert_not_called()
 
     def test_allows_an_unchanged_target(self):
@@ -1826,15 +1843,28 @@ class TestHandleUpdateMetadata:
         assert status == 400
         mock_dao.update.assert_not_called()
 
-    def test_update_cannot_repoint_jdbc_host(self):
-        """host is immutable: it decides which server receives the credentials.
-
-        The credential secret is bound to the NAMESPACE, not to whoever edits the
-        source, so without this `manageSource` on a namespace is enough to redirect
-        a source another steward registered at a host the editor controls and have
-        discovery deliver that namespace's database credentials to it. The binding
-        check still passes there — the secret is unchanged; the destination moved.
-        """
+    @pytest.mark.parametrize(
+        ("host", "credential_secret_arn", "expected_text"),
+        [
+            # host is immutable: it decides which server receives the credentials.
+            pytest.param(
+                "attacker.example.com",
+                "arn:aws:secretsmanager:us-east-1:111122223333:secret:s-AbCdEf",
+                "host",
+                id="update_cannot_repoint_jdbc_host",
+            ),
+            # Swapping the secret is caught here as well as by the binding check, so a
+            # secret that happens to be tagged for this namespace still cannot be
+            # substituted for the one the source was registered with.
+            pytest.param(
+                "prod-db.internal",
+                "arn:aws:secretsmanager:us-east-1:111122223333:secret:elevated-XyZ123",
+                "credentialSecretArn",
+                id="update_cannot_swap_jdbc_credential_secret",
+            ),
+        ],
+    )
+    def test_update_cannot(self, host, credential_secret_arn, expected_text):
         mock_dao = dao_double()
         item = self._db_item()
         item["sourceSubType"] = "JDBC_DATABASE"
@@ -1857,58 +1887,17 @@ class TestHandleUpdateMetadata:
                     {
                         "jdbcConfiguration": {
                             "engine": "POSTGRESQL",
-                            "host": "attacker.example.com",
+                            "host": host,
                             "port": 5432,
                             "databaseName": "mydb",
-                            "credentialSecretArn": ("arn:aws:secretsmanager:us-east-1:111122223333:secret:s-AbCdEf"),
+                            "credentialSecretArn": (credential_secret_arn),
                         }
                     }
                 )
             }
             status, body = _parse(_dr._handle_update_metadata(event, _NAMESPACE_ID, _SOURCE_ID))
         assert status == 400
-        assert "host" in body["error"]
-        mock_dao.update.assert_not_called()
-
-    def test_update_cannot_swap_jdbc_credential_secret(self):
-        # Swapping the secret is caught here as well as by the binding check, so a
-        # secret that happens to be tagged for this namespace still cannot be
-        # substituted for the one the source was registered with.
-        mock_dao = dao_double()
-        item = self._db_item()
-        item["sourceSubType"] = "JDBC_DATABASE"
-        item["configuration"] = json.dumps(
-            {
-                "engine": "POSTGRESQL",
-                "host": "prod-db.internal",
-                "port": 5432,
-                "databaseName": "mydb",
-                "credentialSecretArn": "arn:aws:secretsmanager:us-east-1:111122223333:secret:s-AbCdEf",
-            }
-        )
-        mock_dao.get.return_value = item
-        with (
-            patch(f"{_DR}._get_dao", return_value=mock_dao),
-            patch(f"{_DR}._validate_credential_secret_binding", return_value=None),
-        ):
-            event = {
-                "body": json.dumps(
-                    {
-                        "jdbcConfiguration": {
-                            "engine": "POSTGRESQL",
-                            "host": "prod-db.internal",
-                            "port": 5432,
-                            "databaseName": "mydb",
-                            "credentialSecretArn": (
-                                "arn:aws:secretsmanager:us-east-1:111122223333:secret:elevated-XyZ123"
-                            ),
-                        }
-                    }
-                )
-            }
-            status, body = _parse(_dr._handle_update_metadata(event, _NAMESPACE_ID, _SOURCE_ID))
-        assert status == 400
-        assert "credentialSecretArn" in body["error"]
+        assert expected_text in body["error"]
         mock_dao.update.assert_not_called()
 
     def test_update_jdbc_may_echo_immutable_fields_to_edit_a_filter(self):
@@ -2049,10 +2038,17 @@ class TestHandleListTables:
 
         assert status == 404
 
-    def test_list_tables_invalid_max_results_returns_400(self):
+    @pytest.mark.parametrize(
+        ("value_2", "max_results"),
+        [
+            pytest.param("maxResults", "abc", id="list_tables_invalid_max_results_returns_400"),
+            pytest.param("reviewStatus", "INVALID_STATUS", id="list_tables_invalid_review_status_returns_400"),
+        ],
+    )
+    def test_list_tables_invalid(self, value_2, max_results):
         with patch(f"{_DR}._SMUS_DOMAIN_ID", "domain-id"):
             status, _ = _parse(
-                _dr._handle_list_tables(self._make_list_event({"maxResults": "abc"}), _NAMESPACE_ID, _SOURCE_ID)
+                _dr._handle_list_tables(self._make_list_event({value_2: max_results}), _NAMESPACE_ID, _SOURCE_ID)
             )
         assert status == 400
 
@@ -2066,15 +2062,6 @@ class TestHandleListTables:
         assert status == 400
         assert "between 1 and 1000" in body["error"]
         assert "at most 50" in body["error"]
-
-    def test_list_tables_invalid_review_status_returns_400(self):
-        with patch(f"{_DR}._SMUS_DOMAIN_ID", "domain-id"):
-            status, _ = _parse(
-                _dr._handle_list_tables(
-                    self._make_list_event({"reviewStatus": "INVALID_STATUS"}), _NAMESPACE_ID, _SOURCE_ID
-                )
-            )
-        assert status == 400
 
     def test_list_tables_happy_path(self):
         mock_ns_dao = dao_double()
@@ -3046,6 +3033,173 @@ class TestHandleListTables:
 
         _, kwargs = mock_smus.search_assets.call_args
         assert kwargs["include_forms"] is True
+
+
+_TABLE_WARNING = (
+    "This table cannot be queried. Its name contains characters this source's query engine "
+    "(Athena federation) cannot address. Discovery and review still work, but queries that "
+    "reference it will fail."
+)
+
+
+def _source_dao(*, sub_type: str = "JDBC_DATABASE", query_engine: str = "ATHENA") -> MagicMock:
+    dao = dao_double()
+    dao.get.return_value = {"sourceSubType": sub_type, "queryEngine": query_engine}
+    return dao
+
+
+@pytest.mark.unit
+class TestFederationQueryWarning:
+    """A federated table whose names Athena federation cannot address is flagged."""
+
+    def _list_one(self, dao: MagicMock, table_name: str, columns: list[str]) -> dict:
+        mock_ns_dao = dao_double()
+        mock_ns_dao.get.return_value = {"dataZoneProjectId": "proj-123"}
+        asset = MagicMock()
+        asset.name = f"DS#{_SOURCE_ID}:mydb.{table_name}"
+        asset.asset_id = "asset-001"
+        asset.forms_output = [
+            {
+                "formName": FORM_TYPE_NAME,
+                "content": json.dumps(
+                    {
+                        "databaseName": "mydb",
+                        "tableName": table_name,
+                        "columns": [{"name": c} for c in columns],
+                        "reviewStatus": "PENDING_REVIEW",
+                    }
+                ),
+            }
+        ]
+        mock_smus = MagicMock()
+        mock_smus.search_assets.return_value = MagicMock(items=[asset], next_token=None)
+        with (
+            patch(f"{_DR}._SMUS_DOMAIN_ID", "domain-id"),
+            patch(f"{_DR}._get_ns_dao", return_value=mock_ns_dao),
+            patch(f"{_DR}._get_smus_client", return_value=mock_smus),
+            patch(f"{_DR}._get_dao", return_value=dao),
+        ):
+            status, body = _parse(
+                _dr._handle_list_tables({"httpMethod": "GET", "queryStringParameters": {}}, _NAMESPACE_ID, _SOURCE_ID)
+            )
+        assert status == 200
+        return body["items"][0]
+
+    def test_federated_table_with_japanese_name_is_flagged(self):
+        item = self._list_one(_source_dao(), "T_売上集計", ["ID", "AMOUNT"])
+        assert item["queryWarning"] == _TABLE_WARNING
+
+    def test_federated_columns_are_listed_and_truncated_after_five(self):
+        bad = ["a#", "b-", "c$", "d e", "対象年月", "f#", "g#"]
+        item = self._list_one(_source_dao(), "sales", ["id", *bad])
+        assert item["queryWarning"] == (
+            "Some columns cannot be queried through this source's query engine (Athena federation): "
+            "a#, b-, c$, d e, 対象年月 (and 2 more). Queries that reference them will fail."
+        )
+
+    def test_federated_clean_names_get_no_warning(self):
+        dao = _source_dao()
+        item = self._list_one(dao, "sales", ["id", "amount"])
+        assert "queryWarning" not in item
+        # Clean names never pay for the engine probe.
+        assert all(c.kwargs.get("projection") != ["sourceSubType", "queryEngine"] for c in dao.get.call_args_list)
+
+    def test_direct_sql_engine_never_warns(self):
+        item = self._list_one(_source_dao(query_engine="JDBC"), "T_売上集計", ["bad#col"])
+        assert "queryWarning" not in item
+
+    def test_glue_source_never_warns(self):
+        item = self._list_one(_source_dao(sub_type="GLUE_DATABASE"), "T_売上集計", ["bad#col"])
+        assert "queryWarning" not in item
+
+    def test_probe_failure_degrades_to_no_warning(self):
+        dao = dao_double()
+        dao.get.side_effect = ClientError({"Error": {"Code": "ThrottlingException"}}, "GetItem")
+        item = self._list_one(dao, "T_売上集計", ["ID"])
+        assert "queryWarning" not in item
+
+    def test_get_table_carries_the_warning_for_a_federated_source(self):
+        mock_ns_dao = dao_double()
+        mock_ns_dao.get.return_value = {"dataZoneProjectId": "proj-123"}
+        mock_smus = MagicMock()
+        _mock_single_asset_load(
+            mock_smus,
+            table_id="sales.T_売上集計",
+            form_content=_serialize_table(table_name="T_売上集計", columns=[{"name": "ID"}]),
+        )
+        with (
+            patch(f"{_DR}._SMUS_DOMAIN_ID", "domain-id"),
+            patch(f"{_DR}._get_ns_dao", return_value=mock_ns_dao),
+            patch(f"{_DR}._get_smus_client", return_value=mock_smus),
+            patch(f"{_DR}._get_dao", return_value=_source_dao()),
+        ):
+            status, body = _parse(_dr._handle_get_table(_NAMESPACE_ID, _SOURCE_ID, "sales.T_売上集計"))
+        assert status == 200
+        assert body["queryWarning"] == _TABLE_WARNING
+
+
+@pytest.mark.unit
+class TestFederationQueryWarningBuilder:
+    """_federation_query_warning's branches, called directly."""
+
+    def test_clean_table_and_columns_returns_none(self):
+        assert _dr._federation_query_warning("sales", ["id", "amount"]) is None
+
+    def test_unaddressable_table_warns_about_the_table_and_skips_columns(self):
+        assert _dr._federation_query_warning("T_売上集計", ["also#bad"]) == _TABLE_WARNING
+
+    def test_only_unaddressable_columns_are_listed(self):
+        assert _dr._federation_query_warning("sales", ["id", "価格", "amount", "a b"]) == (
+            "Some columns cannot be queried through this source's query engine "
+            "(Athena federation): 価格, a b. Queries that reference them will fail."
+        )
+
+    def test_more_than_five_bad_columns_are_truncated(self):
+        warning = _dr._federation_query_warning("sales", ["c1#", "c2#", "c3#", "c4#", "c5#", "c6#", "c7#"])
+        assert warning == (
+            "Some columns cannot be queried through this source's query engine "
+            "(Athena federation): c1#, c2#, c3#, c4#, c5# (and 2 more). Queries that reference them will fail."
+        )
+
+    def test_empty_table_name_is_not_flagged(self):
+        assert _dr._federation_query_warning("", ["id", "amount"]) is None
+
+    def test_empty_column_names_are_skipped(self):
+        assert _dr._federation_query_warning("sales", ["id", ""]) is None
+
+
+@pytest.mark.unit
+class TestSourceUsesAthenaFederation:
+    """Only a JDBC source whose query engine is Athena federation is flagged."""
+
+    def _probe(self, dao: MagicMock) -> bool:
+        with patch(f"{_DR}._get_dao", return_value=dao):
+            return _dr._source_uses_athena_federation(_NAMESPACE_ID, _SOURCE_ID)
+
+    def test_jdbc_athena_source_is_federated(self):
+        assert self._probe(_source_dao()) is True
+
+    def test_jdbc_direct_driver_source_is_not_federated(self):
+        assert self._probe(_source_dao(query_engine="JDBC")) is False
+
+    def test_jdbc_missing_query_engine_is_federated(self):
+        # A JDBC row with no queryEngine is served through Athena, so it is flagged.
+        dao = dao_double()
+        dao.get.return_value = {"sourceSubType": "JDBC_DATABASE"}
+        assert self._probe(dao) is True
+
+    def test_non_jdbc_source_is_not_federated(self):
+        assert self._probe(_source_dao(sub_type="GLUE_DATABASE")) is False
+
+    def test_missing_source_is_not_federated(self):
+        dao = dao_double()
+        dao.get.return_value = None
+        assert self._probe(dao) is False
+
+    def test_read_failure_degrades_to_not_federated(self):
+        dao = dao_double()
+        dao.get.side_effect = ClientError({"Error": {"Code": "AccessDeniedException"}}, "GetItem")
+        assert self._probe(dao) is False
 
 
 # ===================================================================
@@ -5128,20 +5282,16 @@ class TestTerminalEditGuard:
         assert status == 409
         _review_env["smus"].create_asset_revision.assert_not_called()
 
-    def test_table_metadata_edit_allowed_when_pending(self, _review_env):
+    @pytest.mark.parametrize(
+        "table_status",
+        [
+            pytest.param("PENDING_REVIEW", id="table_metadata_edit_allowed_when_pending"),
+            pytest.param("APPROVED", id="table_metadata_edit_allowed_when_approved"),
+        ],
+    )
+    def test_table_metadata_edit_allowed_when(self, _review_env, table_status):
         _mock_single_asset_load(
-            _review_env["smus"], table_id=self._TABLE_ID, form_content=_serialize_table(table_status="PENDING_REVIEW")
-        )
-        status, _ = _parse(
-            _dr._handle_update_table_metadata(
-                self._event({"overrides": {"description": "x"}}), _NAMESPACE_ID, _SOURCE_ID, self._TABLE_ID
-            )
-        )
-        assert status == 200
-
-    def test_table_metadata_edit_allowed_when_approved(self, _review_env):
-        _mock_single_asset_load(
-            _review_env["smus"], table_id=self._TABLE_ID, form_content=_serialize_table(table_status="APPROVED")
+            _review_env["smus"], table_id=self._TABLE_ID, form_content=_serialize_table(table_status=table_status)
         )
         status, _ = _parse(
             _dr._handle_update_table_metadata(
@@ -6143,9 +6293,89 @@ class TestHandlePutRescanSchedule:
                 {"Error": {"Code": "ThrottlingException"}}, "DeleteSchedule"
             )
             assert _dr._delete_rescan_schedule(_SOURCE_ID) is False
+            # A connection error is a failed delete too, not an exception for the caller.
+            mock_scheduler.delete_schedule.side_effect = EndpointConnectionError(endpoint_url="https://scheduler")
+            assert _dr._delete_rescan_schedule(_SOURCE_ID) is False
         with patch(f"{_DR}._RESCAN_SCHEDULE_GROUP", ""):
             # Scheduling not configured: no schedule can exist.
             assert _dr._delete_rescan_schedule(_SOURCE_ID) is True
+
+    @pytest.mark.parametrize("failing_call", ["remove_targets", "delete_rule"])
+    def test_disable_event_rule_reports_a_connection_error_as_not_gone(self, failing_call):
+        mock_events = MagicMock()
+        mock_events.remove_targets.return_value = {"FailedEntryCount": 0}
+        getattr(mock_events, failing_call).side_effect = EndpointConnectionError(endpoint_url="https://events")
+        with (
+            patch(f"{_DR}._get_events", return_value=mock_events),
+            patch(f"{_DR}._GLUE_EVENT_RULE_PREFIX", "coa-dev-glue-rescan"),
+        ):
+            assert _dr._disable_event_rule(_SOURCE_ID) is False
+
+    @pytest.mark.parametrize("status", ["DELETING", "DELETE_FAILED"])
+    def test_put_rescan_schedule_refused_while_deleting(self, status):
+        # The delete already ran its trigger teardown, so a schedule armed now would outlive the source.
+        mock_dao = MagicMock()
+        mock_dao.get.return_value = {"sourceType": "DATABASE", "status": status}
+        mock_scheduler = MagicMock()
+
+        with (
+            patch(f"{_DR}._get_dao", return_value=mock_dao),
+            patch(f"{_DR}._get_scheduler", return_value=mock_scheduler),
+            patch(f"{_DR}._RESCAN_SCHEDULE_GROUP", "grp"),
+            patch(f"{_DR}._RESCAN_TARGET_ARN", "arn:lambda"),
+            patch(f"{_DR}._RESCAN_SCHEDULE_ROLE_ARN", "arn:role"),
+        ):
+            status_code, _ = _parse(_dr._handle_put_rescan_schedule(self._enable_event(), _NAMESPACE_ID, _SOURCE_ID))
+
+        assert status_code == 409
+        assert mock_scheduler.method_calls == []
+        mock_dao.update.assert_not_called()
+
+    def test_source_that_starts_deleting_mid_put_loses_its_new_schedule(self):
+        """The read saw a live source, but the delete flipped it before the write: the write's status
+        condition fails, so the schedule just armed is rolled back and the caller gets 409."""
+        mock_dao = MagicMock()
+        mock_dao.get.return_value = {"sourceType": "DATABASE", "status": "ACTIVE"}
+        mock_dao.update.side_effect = ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+        mock_scheduler = MagicMock()
+
+        with (
+            patch(f"{_DR}._get_dao", return_value=mock_dao),
+            patch(f"{_DR}._get_scheduler", return_value=mock_scheduler),
+            patch(f"{_DR}._RESCAN_SCHEDULE_GROUP", "grp"),
+            patch(f"{_DR}._RESCAN_TARGET_ARN", "arn:lambda"),
+            patch(f"{_DR}._RESCAN_SCHEDULE_ROLE_ARN", "arn:role"),
+        ):
+            status_code, _ = _parse(_dr._handle_put_rescan_schedule(self._enable_event(), _NAMESPACE_ID, _SOURCE_ID))
+
+        assert status_code == 409
+        kwargs = mock_dao.update.call_args.kwargs
+        assert "#status" in kwargs["condition"]
+        assert set(kwargs["condition_values"].values()) == {"DELETING", "DELETE_FAILED"}
+        mock_scheduler.delete_schedule.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("reread", "expected"), [(None, 404), ({"status": "DELETING"}, 409)], ids=["gone", "dying"]
+    )
+    def test_a_lost_write_answers_by_what_a_consistent_reread_finds(self, reread, expected):
+        """The guard fails on a missing row as well as a dying one; only the re-read tells them apart."""
+        mock_dao = MagicMock()
+        mock_dao.get.side_effect = [{"sourceType": "DATABASE", "status": "ACTIVE"}, reread]
+        mock_dao.update.side_effect = ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+        mock_scheduler = MagicMock()
+
+        with (
+            patch(f"{_DR}._get_dao", return_value=mock_dao),
+            patch(f"{_DR}._get_scheduler", return_value=mock_scheduler),
+            patch(f"{_DR}._RESCAN_SCHEDULE_GROUP", "grp"),
+            patch(f"{_DR}._RESCAN_TARGET_ARN", "arn:lambda"),
+            patch(f"{_DR}._RESCAN_SCHEDULE_ROLE_ARN", "arn:role"),
+        ):
+            status_code, _ = _parse(_dr._handle_put_rescan_schedule(self._enable_event(), _NAMESPACE_ID, _SOURCE_ID))
+
+        assert status_code == expected
+        assert mock_dao.get.call_args.kwargs == {"consistent_read": True}
+        mock_scheduler.delete_schedule.assert_called_once()
 
 
 @pytest.mark.unit
@@ -6436,6 +6666,113 @@ class TestHandlePutEventRescan:
         assert body["eventRescan"] == {"enabled": False}
         assert mock_dao.update.call_args[0][1]["eventRescan"] == {"enabled": False}
 
+    @pytest.mark.parametrize("status", ["DELETING", "DELETE_FAILED"])
+    def test_put_event_rescan_refused_while_deleting(self, status):
+        mock_dao = MagicMock()
+        mock_dao.get.return_value = {**self._glue_item(), "status": status}
+        mock_events = MagicMock()
+
+        with (
+            patch(f"{_DR}._get_dao", return_value=mock_dao),
+            patch(f"{_DR}._get_events", return_value=mock_events),
+            patch(f"{_DR}._AWS_REGION", "us-east-1"),
+            patch(f"{_DR}._GLUE_EVENT_QUEUE_ARN", "arn:aws:sqs:us-east-1:1:glue-q"),
+            patch(f"{_DR}._GLUE_EVENT_RULE_PREFIX", "coa-dev-glue-rescan"),
+        ):
+            event = {"body": json.dumps({"enabled": True})}
+            status_code, _ = _parse(_dr._handle_put_event_rescan(event, _NAMESPACE_ID, _SOURCE_ID))
+
+        assert status_code == 409
+        assert mock_events.method_calls == []
+        mock_dao.update.assert_not_called()
+
+    def test_source_that_starts_deleting_mid_put_loses_its_new_rule(self):
+        mock_dao = MagicMock()
+        mock_dao.get.return_value = self._glue_item()
+        mock_dao.update.side_effect = ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+        mock_events = MagicMock()
+
+        with (
+            patch(f"{_DR}._get_dao", return_value=mock_dao),
+            patch(f"{_DR}._get_events", return_value=mock_events),
+            patch(f"{_DR}._GLUE_EVENT_QUEUE_ARN", "arn:aws:sqs:us-east-1:1:glue-q"),
+            patch(f"{_DR}._GLUE_EVENT_RULE_PREFIX", "coa-dev-glue-rescan"),
+        ):
+            event = {"body": json.dumps({"enabled": True})}
+            status_code, _ = _parse(_dr._handle_put_event_rescan(event, _NAMESPACE_ID, _SOURCE_ID))
+
+        assert status_code == 409
+        kwargs = mock_dao.update.call_args.kwargs
+        assert "#status" in kwargs["condition"]
+        assert set(kwargs["condition_values"].values()) == {"DELETING", "DELETE_FAILED"}
+        mock_events.put_rule.assert_called_once()
+        mock_events.delete_rule.assert_called_once()
+
+    def test_a_disable_that_lost_to_a_finished_delete_answers_404(self):
+        mock_dao = MagicMock()
+        mock_dao.get.side_effect = [self._glue_item(), None]
+        mock_dao.update.side_effect = ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+        mock_events = MagicMock()
+        mock_events.remove_targets.return_value = {"FailedEntryCount": 0}
+
+        with (
+            patch(f"{_DR}._get_dao", return_value=mock_dao),
+            patch(f"{_DR}._get_events", return_value=mock_events),
+            patch(f"{_DR}._GLUE_EVENT_RULE_PREFIX", "coa-dev-glue-rescan"),
+        ):
+            event = {"body": json.dumps({"enabled": False})}
+            status_code, _ = _parse(_dr._handle_put_event_rescan(event, _NAMESPACE_ID, _SOURCE_ID))
+
+        assert status_code == 404
+        # Nothing was armed, so nothing is rolled back: the one delete is the disable itself.
+        mock_events.delete_rule.assert_called_once()
+
+
+@pytest.mark.unit
+class TestLiveSourceGuard:
+    """The trigger PUTs' write condition, evaluated by DynamoDB rather than substring-checked."""
+
+    @pytest.mark.parametrize(
+        ("row", "passes"),
+        [
+            ({"status": "ACTIVE"}, True),
+            ({"status": "APPROVED"}, True),
+            ({}, True),
+            ({"status": "DELETING"}, False),
+            ({"status": "DELETE_FAILED"}, False),
+            (None, False),
+        ],
+        ids=["active", "approved", "no-status", "deleting", "delete-failed", "missing"],
+    )
+    def test_guard_through_the_real_dao(self, row, passes):
+        import boto3
+        from coa_common.dao.dynamodb import DynamoDBDAO
+        from moto import mock_aws
+
+        key = {"PK": f"NS#{_NAMESPACE_ID}", "SK": f"SRC#{_SOURCE_ID}"}
+        with mock_aws():
+            table = boto3.resource("dynamodb", region_name="us-east-1").create_table(
+                TableName="sources",
+                KeySchema=[{"AttributeName": "PK", "KeyType": "HASH"}, {"AttributeName": "SK", "KeyType": "RANGE"}],
+                AttributeDefinitions=[
+                    {"AttributeName": "PK", "AttributeType": "S"},
+                    {"AttributeName": "SK", "AttributeType": "S"},
+                ],
+                BillingMode="PAY_PER_REQUEST",
+            )
+            if row is not None:
+                table.put_item(Item={**key, **row})
+            dao = DynamoDBDAO("sources", region="us-east-1")
+
+            if passes:
+                dao.update(key, {"rescanSchedule": {"enabled": False}}, **_dr._LIVE_SOURCE_GUARD)
+                assert table.get_item(Key=key)["Item"]["rescanSchedule"] == {"enabled": False}
+            else:
+                with pytest.raises(ClientError) as exc:
+                    dao.update(key, {"rescanSchedule": {"enabled": False}}, **_dr._LIVE_SOURCE_GUARD)
+                assert exc.value.response["Error"]["Code"] == "ConditionalCheckFailedException"
+                assert table.scan()["Items"] == ([] if row is None else [{**key, **row}])
+
 
 # ===================================================================
 # _create_database_source — RDF_SPARQL (graph) sources
@@ -6464,10 +6801,6 @@ def _make_sparql_db_req(**config):
 class TestCreateSparqlSource:
     """A graph source is registered and verified for reachability, never scanned."""
 
-    @pytest.fixture(autouse=True)
-    def _graph_sources_on(self, monkeypatch):
-        monkeypatch.setenv(GRAPH_SOURCES_ENV, "true")
-
     def _create(self, req, *, verify_queue=_GRAPH_VERIFY_QUEUE, sqs=None, dao=None):
         mock_dao = dao or MagicMock()
         mock_scan_dao = MagicMock()
@@ -6486,22 +6819,7 @@ class TestCreateSparqlSource:
         claim.assert_not_called()
         return status, body, mock_dao, mock_scan_dao, mock_sqs, counter
 
-    @pytest.mark.parametrize("value", [None, "", "false", "off"])
-    def test_create_sparql_source_with_graph_sources_off_is_400_and_writes_nothing(self, monkeypatch, value):
-        if value is None:
-            monkeypatch.delenv(GRAPH_SOURCES_ENV)
-        else:
-            monkeypatch.setenv(GRAPH_SOURCES_ENV, value)
-        status, body, mock_dao, mock_scan_dao, mock_sqs, counter = self._create(_make_sparql_db_req())
-        assert status == 400
-        assert body == {"error": GRAPH_SOURCES_DISABLED_MESSAGE}
-        mock_dao.put.assert_not_called()
-        mock_scan_dao.put.assert_not_called()
-        mock_sqs.send_message.assert_not_called()
-        counter.assert_not_called()
-
-    def test_create_sparql_source_with_graph_sources_on_registers_it(self, monkeypatch):
-        monkeypatch.setenv(GRAPH_SOURCES_ENV, " On ")
+    def test_create_sparql_source_registers_it(self):
         status, body, mock_dao, _, mock_sqs, _ = self._create(_make_sparql_db_req())
         assert status == 202
         assert body["status"] == "REGISTERED"
@@ -6521,6 +6839,23 @@ class TestCreateSparqlSource:
         assert "athenaCatalog" not in item
         assert "athenaDataCatalogName" not in item
         assert "queryEngine" not in item
+
+    def test_create_sparql_source_stores_its_predicate_allowlist_and_policy(self):
+        """The allowlist the graph route enforces is part of the registration."""
+        allowed = ["https://example.test/s/appAffinity", "https://example.test/s/dma"]
+        policy = {"https://example.test/s/dma": {"functional": True}}
+        _, _, mock_dao, _, _, _ = self._create(_make_sparql_db_req(allowedPredicates=allowed, predicatePolicy=policy))
+        stored = json.loads(_source_put(mock_dao)["configuration"])
+        assert (stored["allowedPredicates"], stored["predicatePolicy"]) == (allowed, policy)
+
+    def test_create_sparql_source_refuses_a_policy_outside_the_allowlist(self):
+        req = _make_sparql_db_req(
+            allowedPredicates=["https://example.test/s/a"],
+            predicatePolicy={"https://example.test/s/b": {"functional": True}},
+        )
+        status, body, mock_dao, _, _, _ = self._create(req)
+        assert status == 400 and "https://example.test/s/b" in body["error"]
+        assert _source_puts(mock_dao) == []
 
     def test_create_sparql_source_stores_the_normalised_configuration(self):
         _, _, mock_dao, _, _, _ = self._create(_make_sparql_db_req(dataNamedGraph="https://example.test/ns/acme/data"))
@@ -6642,8 +6977,8 @@ class TestCreateSparqlSource:
         assert "sparqlConfiguration" in body["error"]
         mock_dao.put.assert_not_called()
 
-    def test_sparql_configuration_update_is_not_supported(self):
-        """A graph source's configuration is immutable."""
+    def test_sparql_connection_update_is_refused(self):
+        """Policy can change, while a graph source's connection remains fixed."""
         item = {
             "PK": f"NS#{_NAMESPACE_ID}",
             "SK": f"SRC#{_SOURCE_ID}",
@@ -6654,7 +6989,11 @@ class TestCreateSparqlSource:
         }
         mock_dao = MagicMock()
         mock_dao.get.return_value = item
-        event = {"body": json.dumps({"sparqlConfiguration": {"dataEndpoint": "other.example.com"}})}
+        event = {
+            "body": json.dumps(
+                {"sparqlConfiguration": {"dataEndpoint": "other.cluster-abc.us-east-1.neptune.amazonaws.com"}}
+            )
+        }
         with patch(f"{_DR}._get_dao", return_value=mock_dao):
             status, body = _parse(_dr._handle_update_metadata(event, _NAMESPACE_ID, _SOURCE_ID))
         assert status == 400

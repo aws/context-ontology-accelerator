@@ -5,9 +5,12 @@ import { useEffect, useRef, useState, useCallback, isValidElement } from 'react'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { pages, type PageId } from '../pages'
+import { resolvePagePath } from '../utils/pageLinks'
+import { parseSections, type Section } from '../utils/sections'
 import { slugify } from '../utils/slugify'
 
-// Map .md filenames to hash route page IDs
+// Map each page's path under content/ to its hash route page ID. A link is resolved against the folder of the
+// page it is on, so `guide.md` from workflow-agents/runbook.md and `../rules.md` from it both find their page.
 const mdFileToPageId: Record<string, PageId> = {
   'architecture.md': 'architecture',
   'deploying.md': 'deploying',
@@ -15,6 +18,12 @@ const mdFileToPageId: Record<string, PageId> = {
   'authentication-setup.md': 'authentication-setup',
   'role-permission-management.md': 'role-permissions',
   'agent-access.md': 'agent-access',
+  'workflow-agents/index.md': 'workflow-agents',
+  'workflow-agents/guide.md': 'workflow-agents-guide',
+  'workflow-agents/tutorial.md': 'workflow-agents-tutorial',
+  'workflow-agents/cookbook.md': 'workflow-agents-cookbook',
+  'workflow-agents/reference.md': 'workflow-agents-reference',
+  'workflow-agents/runbook.md': 'workflow-agents-runbook',
   'cedar-policy-authoring.md': 'cedar-policies',
   'sources.md': 'sources',
   'index.md': 'sources',
@@ -22,11 +31,30 @@ const mdFileToPageId: Record<string, PageId> = {
   'custom-connector-sources.md': 'custom-connector-sources',
   'databricks-sources.md': 'databricks-sources',
   'ontologies.md': 'ontologies',
+  'rules.md': 'rules',
   'metrics.md': 'metrics',
+  'coa-native.md': 'coa-native',
+  'ossie-fragment-metrics.md': 'ossie-fragment-metrics',
+  'cross-network-connectivity.md': 'cross-network-connectivity',
   'serve.md': 'serve',
   'getting-started.md': 'getting-started',
   'package-guide.md': 'package-guide',
   'smithy-codegen.md': 'smithy-codegen'
+}
+
+// Pages whose sections fold: the heading levels that start a section, and the levels that start closed.
+// The tool reference is 2,000 lines of per-agent sections, so those start closed; the rest start open.
+const COLLAPSIBLE_PAGES: Partial<Record<PageId, { levels: number[]; closed: number[] }>> = {
+  'workflow-agents-guide': { levels: [2], closed: [] },
+  'workflow-agents-tutorial': { levels: [2], closed: [] },
+  'workflow-agents-cookbook': { levels: [2], closed: [] },
+  'workflow-agents-reference': { levels: [2, 3], closed: [3] },
+  'workflow-agents-runbook': { levels: [2], closed: [] },
+}
+
+// Open every folded section around `el`, so a link to something inside one can scroll to it.
+function openAround(el: HTMLElement): void {
+  for (let d = el.closest('details'); d; d = d.parentElement?.closest('details') ?? null) d.open = true
 }
 
 // Load mermaid lazily to avoid blocking initial render
@@ -47,6 +75,8 @@ function getMermaid() {
 
 interface MarkdownPageProps {
   content: string
+  /** The page being shown, so its relative links resolve against its own folder. */
+  pageId?: PageId
 }
 
 // Convert MkDocs admonition syntax to blockquotes that react-markdown renders
@@ -101,9 +131,13 @@ function Mermaid({ chart }: { chart: string }): React.JSX.Element {
   return <div ref={containerRef} className="mermaid-diagram my-4 flex justify-center [&_svg]:max-w-full" />
 }
 
-function resolveHref(href: string): string {
-  const filename = href.split('/').pop()?.split('#')[0] ?? href
-  const pageId = mdFileToPageId[filename]
+// Each page's own path, for resolving its relative links (the first path listed for an ID wins).
+const pageIdToPath: Partial<Record<PageId, string>> = {}
+for (const [path, id] of Object.entries(mdFileToPageId)) pageIdToPath[id] ??= path
+
+/** `href` (a path to a .md file, relative to the page at `fromPath`) as a hash route, or unchanged. */
+function resolveHref(href: string, fromPath = ''): string {
+  const pageId = mdFileToPageId[resolvePagePath(href, fromPath)]
   if (pageId && pageId in pages) {
     return `#/${pageId}`
   }
@@ -126,7 +160,9 @@ function childrenToText(children: React.ReactNode): string {
   return ''
 }
 
-export function MarkdownPage({ content }: MarkdownPageProps): React.JSX.Element {
+export function MarkdownPage({ content, pageId }: MarkdownPageProps): React.JSX.Element {
+  const articleRef = useRef<HTMLElement>(null)
+  const fromPath = pageId ? (pageIdToPath[pageId] ?? '') : ''
   const renderCode = useCallback(
     (props: { className?: string; children?: React.ReactNode }) => {
       const match = /language-mermaid/.exec(props.className ?? '')
@@ -143,7 +179,7 @@ export function MarkdownPage({ content }: MarkdownPageProps): React.JSX.Element 
     (props: { href?: string; children?: React.ReactNode }) => {
       const href = props.href ?? ''
       if (href.endsWith('.md') || href.includes('.md#') || href.includes('.md)')) {
-        const resolved = resolveHref(href)
+        const resolved = resolveHref(href, fromPath)
         return <a href={resolved}>{props.children}</a>
       }
       // Same-page anchor (e.g. `[Appendix A](#appendix-a-...)`). Scroll directly
@@ -160,9 +196,10 @@ export function MarkdownPage({ content }: MarkdownPageProps): React.JSX.Element 
             href={href}
             onClick={(event) => {
               event.preventDefault()
-              document
-                .getElementById(href.slice(1))
-                ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+              const target = document.getElementById(href.slice(1))
+              if (!target) return
+              openAround(target)
+              target.scrollIntoView({ behavior: 'smooth', block: 'start' })
             }}
           >
             {props.children}
@@ -175,27 +212,50 @@ export function MarkdownPage({ content }: MarkdownPageProps): React.JSX.Element 
         </a>
       )
     },
-    [],
+    [fromPath],
   )
 
+  const components = {
+    code: renderCode,
+    a: renderLink,
+    // The markdown is authored for MkDocs, which auto-generates heading
+    // ids for its in-page links. react-markdown does not, so add them
+    // here — without these, every `](#...)` link in content/ has no
+    // target to scroll to.
+    h2: ({ children }: { children?: React.ReactNode }) => <h2 id={slugify(childrenToText(children))}>{children}</h2>,
+    h3: ({ children }: { children?: React.ReactNode }) => <h3 id={slugify(childrenToText(children))}>{children}</h3>,
+    h4: ({ children }: { children?: React.ReactNode }) => <h4 id={slugify(childrenToText(children))}>{children}</h4>,
+  }
+  // Pages carry HTML comments (the generated-block markers); without skipHtml they show as text.
+  const render = (md: string): React.JSX.Element => (
+    <Markdown remarkPlugins={[remarkGfm]} skipHtml components={components}>
+      {md}
+    </Markdown>
+  )
+
+  const fold = pageId ? COLLAPSIBLE_PAGES[pageId] : undefined
+  if (!fold) return <article className="prose max-w-none">{render(preprocessAdmonitions(content))}</article>
+
+  const { intro, sections } = parseSections(preprocessAdmonitions(content), fold.levels)
+  const renderSection = (section: Section, index: number): React.JSX.Element => (
+    <details key={`${index}-${section.heading}`} className="doc-section" open={!fold.closed.includes(section.level)}>
+      <summary>{render(section.heading)}</summary>
+      {section.body.trim() && render(section.body)}
+      {section.children.map(renderSection)}
+    </details>
+  )
+  const setAll = (open: boolean): void => {
+    for (const d of articleRef.current?.querySelectorAll('details') ?? []) d.open = open
+  }
   return (
-    <article className="prose max-w-none">
-      <Markdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          code: renderCode,
-          a: renderLink,
-          // The markdown is authored for MkDocs, which auto-generates heading
-          // ids for its in-page links. react-markdown does not, so add them
-          // here — without these, every `](#...)` link in content/ has no
-          // target to scroll to.
-          h2: ({ children }) => <h2 id={slugify(childrenToText(children))}>{children}</h2>,
-          h3: ({ children }) => <h3 id={slugify(childrenToText(children))}>{children}</h3>,
-          h4: ({ children }) => <h4 id={slugify(childrenToText(children))}>{children}</h4>,
-        }}
-      >
-        {preprocessAdmonitions(content)}
-      </Markdown>
+    <article className="prose max-w-none" key={pageId} ref={articleRef}>
+      {render(intro)}
+      <p className="doc-section-controls">
+        <button type="button" onClick={() => setAll(true)}>Expand all</button>
+        {' · '}
+        <button type="button" onClick={() => setAll(false)}>Collapse all</button>
+      </p>
+      {sections.map(renderSection)}
     </article>
   )
 }

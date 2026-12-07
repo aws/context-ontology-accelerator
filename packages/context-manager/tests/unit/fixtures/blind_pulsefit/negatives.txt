@@ -1,0 +1,16 @@
+# Negative cases: a phrasal verb whose particle flips the fact. Tier 1 must decline each one, never
+# answer it as the plain verb. An earlier version answered 1-8 as the opposite fact ("signed OFF" as
+# "signed up", "gave UP yoga" as "does yoga"), because the particle was skipped as filler.
+# 9-12 already declined there and are kept so they keep declining.
+1. members who signed off in 2020
+2. how many members signed off in 2021
+3. members who signed out in 2020
+4. members who gave up yoga
+5. how many members gave up running
+6. members who gave up boxing in paris
+7. members who gave away yoga
+8. members who followed up riley
+9. members who dropped out of yoga
+10. members who opted out of yoga
+11. members who walked away from yoga
+12. members who switched off running

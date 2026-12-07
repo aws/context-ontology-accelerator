@@ -81,3 +81,13 @@ def _mock_jwks(monkeypatch):
     yield
 
     claims._get_authorizer.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_namespace_status_client():
+    """The resolver caches its DynamoDB client; each test patches boto3.client, so it starts without one."""
+    from coa_mcp.auth import grant_resolver
+
+    grant_resolver._dynamodb_client.cache_clear()
+    yield
+    grant_resolver._dynamodb_client.cache_clear()

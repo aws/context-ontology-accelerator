@@ -55,10 +55,10 @@ const VALID_KEYS = new Set([
   "propertyCount",
   "createdAt",
   // other row types in the same files: the sources table (sourceId), the
-  // metrics table (name, a required MetricDefinition field), and the proposals
+  // metrics table (key, a composite identity across metric kinds), and the proposals
   // table, which is still snake_case on the wire.
   "sourceId",
-  "name",
+  "key",
   "status",
   "proposal_id",
   "created_at",
@@ -110,6 +110,15 @@ describe("Cloudscape table keys stay in sync with their row type", () => {
     for (const key of keys) {
       expect(VALID_KEYS, `${rel}: "${key}"`).toContain(key);
     }
+  });
+
+  it("allows namespace metrics to track by their composite key", () => {
+    const keys = tableKeys(
+      readFileSync(join(PAGES_DIR, "GetNamespace.tsx"), "utf8"),
+    );
+    expect(keys).toContain("key");
+    expect(VALID_KEYS).toContain("key");
+    expect(VALID_KEYS).not.toContain("name");
   });
 
   it("carries no unused allowlist entries", () => {

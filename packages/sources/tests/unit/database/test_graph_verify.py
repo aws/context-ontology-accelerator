@@ -14,7 +14,7 @@ import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError
 from coa_common.dao.base import PaginatedResult
 from coa_common.dao.dynamodb import DynamoDBDAO
-from coa_common.sparql_config import GRAPH_SOURCES_ENV, SparqlStore, parse_sparql_configuration
+from coa_common.sparql_config import SparqlStore, parse_sparql_configuration
 from moto import mock_aws
 
 from tests.unit.conftest import dao_double
@@ -59,11 +59,6 @@ _PLATFORM_HOSTS = frozenset(
 )
 # The real platform lookup, before the autouse fixture below replaces it for the rest of the module.
 _PLATFORM_CLUSTER_HOSTS = gv._platform_cluster_hosts
-
-
-@pytest.fixture(autouse=True)
-def _graph_sources_on(monkeypatch):
-    monkeypatch.setenv(GRAPH_SOURCES_ENV, "true")
 
 
 @pytest.fixture(autouse=True)
@@ -234,6 +229,18 @@ class TestSkippedMessages:
         dao.update.side_effect = ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
         with patch.dict(gv.PROBES, {SparqlStore.NEPTUNE: MagicMock()}):
             gv.handler(_event(_MESSAGE), None)  # no raise
+        # the cluster-claim note and the status, each written once and conditionally on the row; neither is retried
+        assert dao.update.call_count == 2
+        assert all(c.kwargs.get("condition") for c in dao.update.call_args_list)
+
+    def test_a_transient_error_on_the_status_write_is_raised_for_sqs_retry(self, daos):
+        dao, _ = daos
+        dao.get.return_value = _graph_item()
+        dao.update.side_effect = ClientError(
+            {"Error": {"Code": "ProvisionedThroughputExceededException"}}, "UpdateItem"
+        )
+        with patch.dict(gv.PROBES, {SparqlStore.NEPTUNE: MagicMock()}), pytest.raises(ClientError):
+            gv.handler(_event(_MESSAGE), None)
 
     def test_transient_ddb_error_is_raised_for_sqs_retry(self, daos):
         dao, _ = daos
@@ -249,35 +256,6 @@ class TestSkippedMessages:
         assert _source_fields(dao)["status"] == "APPROVED"
         assert "lastScanJobId" not in _source_fields(dao)
         scan_dao.update.assert_not_called()
-
-
-class TestGraphSourcesOff:
-    """A verify still queued when the deployment turned graph sources off changes nothing."""
-
-    @pytest.fixture(autouse=True)
-    def _graph_sources_off(self, monkeypatch):
-        monkeypatch.delenv(GRAPH_SOURCES_ENV)
-
-    def test_a_queued_verify_probes_claims_and_approves_nothing(self, daos):
-        dao, scan_dao = daos
-        dao.get.return_value = _graph_item()
-        probe = MagicMock()
-        with patch.dict(gv.PROBES, {SparqlStore.NEPTUNE: probe}), patch(f"{MODULE}.logger") as logger:
-            gv.handler(_event(_MESSAGE), None)
-        probe.assert_not_called()
-        dao.update.assert_not_called()
-        dao.put.assert_not_called()
-        dao.transact_write.assert_not_called()
-        scan_dao.update.assert_not_called()
-        assert logger.info.call_args.args[0] == "graph_verify_skipped_graph_sources_disabled"
-
-    def test_with_graph_sources_on_the_same_verify_approves(self, daos, monkeypatch):
-        monkeypatch.setenv(GRAPH_SOURCES_ENV, "on")
-        dao, _ = daos
-        dao.get.return_value = _graph_item()
-        with patch.dict(gv.PROBES, {SparqlStore.NEPTUNE: MagicMock()}):
-            gv.handler(_event(_MESSAGE), None)
-        assert _source_fields(dao)["status"] == "APPROVED"
 
 
 class TestProbeNeptune:
@@ -315,6 +293,16 @@ class TestProbeNeptune:
         with patch(f"{MODULE}.boto3.client", return_value=client), pytest.raises(gv.ProbeFailedError) as exc:
             gv.probe_neptune(self._config())
         assert "neptune-db:GetEngineStatus" in str(exc.value)
+
+    def test_access_denied_names_the_setting_that_grants_another_cluster(self):
+        # The verify role reaches only this deployment's clusters and those the deploy setting lists.
+        client = MagicMock()
+        client.get_engine_status.side_effect = ClientError(
+            {"Error": {"Code": "AccessDeniedException"}}, "GetEngineStatus"
+        )
+        with patch(f"{MODULE}.boto3.client", return_value=client), pytest.raises(gv.ProbeFailedError) as exc:
+            gv.probe_neptune(self._config())
+        assert "graph_source_neptune_clusters" in str(exc.value) and "cluster resource id" in str(exc.value)
 
     def test_connection_error_is_reported_as_unreachable(self):
         client = MagicMock()
@@ -366,6 +354,17 @@ class TestAccountConfinement:
         probe.assert_not_called()
         described.assert_not_called()
 
+    def test_an_endpoint_typed_in_upper_case_is_an_invalid_configuration_and_nothing_is_probed(self, daos):
+        fields, probe, described = self._run(daos, _graph_item(dataEndpoint=_HOST.upper()), {_HOST})
+        assert fields["status"] == "SCAN_FAILED"
+        assert fields["errorMessage"].startswith("Invalid source configuration")
+        probe.assert_not_called()
+        described.assert_not_called()
+
+    def test_the_cluster_lookup_ignores_the_case_of_a_host_the_configuration_check_did_not_see(self):
+        with patch(f"{MODULE}._account_cluster_endpoints", return_value=gv.AccountClusterHosts({_HOST: _CLUSTER})):
+            assert gv._account_cluster(_HOST.upper(), last_receive=True) == (_CLUSTER, None)
+
     def test_a_source_in_another_region_is_refused_before_any_request(self, daos):
         west = "db.cluster-abc.us-west-2.neptune.amazonaws.com"
         fields, probe, described = self._run(daos, _graph_item(dataEndpoint=west, region="us-west-2"), {west})
@@ -398,6 +397,14 @@ class TestAccountConfinement:
             "db.cluster-ro-abc.us-east-1.neptune.amazonaws.com",
             "r.cluster-custom-abc.us-east-1.neptune.amazonaws.com",
         }
+
+    def test_endpoints_are_lower_cased_as_the_platform_cluster_s_are(self):
+        client = MagicMock()
+        client.get_paginator.return_value.paginate.return_value = [
+            {"DBClusters": [{"Engine": "neptune", "Endpoint": _HOST.upper(), "CustomEndpoints": ["R.Custom.Example"]}]}
+        ]
+        with patch(f"{MODULE}.boto3.client", return_value=client):
+            assert set(_ACCOUNT_CLUSTER_ENDPOINTS("us-east-1")) == {_HOST, "r.custom.example"}
 
 
 class TestIamDatabaseAuthentication:
@@ -602,6 +609,34 @@ class TestCustomEndpoints:
         )
         with patch(f"{MODULE}.boto3.client", return_value=client):
             assert other not in _ACCOUNT_CLUSTER_ENDPOINTS("us-east-1")
+
+    def test_a_custom_endpoint_listed_in_mixed_case_resolves_to_its_cluster_and_keeps_its_iam_refusal(self):
+        client = _paging_client(
+            {
+                "describe_db_clusters": [
+                    {
+                        "DBClusters": [
+                            {
+                                "DBClusterIdentifier": "db",
+                                "Engine": "neptune",
+                                "Endpoint": _HOST,
+                                "IAMDatabaseAuthenticationEnabled": False,
+                            }
+                        ]
+                    }
+                ],
+                "describe_db_cluster_endpoints": [
+                    {"DBClusterEndpoints": [{"DBClusterIdentifier": "db", "Endpoint": _CUSTOM.upper()}]}
+                ],
+            }
+        )
+        with (
+            patch(f"{MODULE}._account_cluster_endpoints", _ACCOUNT_CLUSTER_ENDPOINTS),
+            patch(f"{MODULE}.boto3.client", return_value=client),
+        ):
+            cluster_id, refusal = gv._account_cluster(_CUSTOM, last_receive=True)
+        assert cluster_id == "db"
+        assert "IAM database authentication" in refusal
 
     def test_the_platform_clusters_custom_endpoints_are_refused(self):
         client = _paging_client(
@@ -1298,6 +1333,13 @@ class TestPlatformClusterRefusal:
             fields, probe = self._run(daos, _graph_item(dataEndpoint=upper))
         assert fields["status"] == "SCAN_FAILED"
         probe.assert_not_called()
+
+    def test_the_refusal_check_itself_ignores_case(self):
+        # The source configuration admits only a lower-case host, so the handler never reaches this check with an
+        # upper-case one; the check itself must still refuse it.
+        refusal = gv._platform_refusal("COA-PLATFORM.cluster-abc.us-east-1.neptune.amazonaws.com")
+        assert refusal is not None
+        assert "platform's ontology cluster" in refusal
 
     def test_another_cluster_of_the_account_is_still_approved(self, daos):
         fields, probe = self._run(daos, _graph_item())

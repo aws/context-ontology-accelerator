@@ -312,6 +312,83 @@ class TestPendingSql:
         assert [s.step for s in trace.steps] == ["prefetch_sql_late"]
 
     @pytest.mark.asyncio
+    async def test_late_fold_validates_through_the_shacl_hook_before_ctx_add(self):
+        """A slow-SQL result folded LATE via ``take_pending_sql`` must
+        go through the SAME ``shacl_hook`` the normal tool path uses, BEFORE ``ctx.add``.
+
+        Without the fix the ``options.keepSlowSql`` late fold did ``ctx.add(result)``
+        directly — no hook, no ``shacl_validate`` step — so a slow query's rows could
+        ground the answer entirely unvalidated. Assert the hook is called with the
+        late result's (rows, columns, ontology_version), a ``shacl_validate`` step is
+        recorded, AND a blocked row is withheld before it reaches ``ctx``.
+        """
+        import asyncio
+        import time
+
+        from coa_serve.tier3.agentic.controller import PendingSql, take_pending_sql
+
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        fut.set_result(
+            ToolResult(
+                rows=({"age": 5, "gpa": 1.0}, {"age": 30, "gpa": 3.5}),
+                columns=("age", "gpa"),
+                ontology_version="v7",
+                items=tuple({"type": "row", "age": a, "gpa": g} for a, g in ((5, 1.0), (30, 3.5))),
+                detail="2 rows",
+            )
+        )
+        ctx = _ctx()
+        ctx.pending_sql = PendingSql(fut, "q", time.perf_counter())
+
+        calls: list[tuple] = []
+
+        async def hook(hook_rows, columns, ontology_version, hook_trace):  # noqa: ANN001
+            calls.append((hook_rows, columns, ontology_version))
+            hook_trace.record(
+                "shacl_validate",
+                "success",
+                1,
+                detail={"rowsValidated": len(hook_rows), "violationCount": 1},
+                tool_used="pyshacl",
+            )
+            # Per-request blocking withholds the flagged first row.
+            return [hook_rows[1]]
+
+        trace = TraceCollector()
+        taken = await take_pending_sql(ctx, trace, shacl_hook=hook)
+
+        assert taken is True
+        # The hook ran on the late result's (rows, columns, version) exactly once.
+        assert len(calls) == 1
+        hook_rows, columns, ontology_version = calls[0]
+        assert hook_rows == [{"age": 5, "gpa": 1.0}, {"age": 30, "gpa": 3.5}]
+        assert columns == ["age", "gpa"]
+        assert ontology_version == "v7"
+        # A ``shacl_validate`` step was recorded (it was absent before the fix).
+        assert [s.step for s in trace.steps] == ["shacl_validate", "prefetch_sql_late"]
+        # Only the conforming row reached the context — the blocked row was withheld
+        # BEFORE ctx.add, so the synthesizer never sees it.
+        assert ctx.rows == [{"age": 30, "gpa": 3.5}]
+
+    @pytest.mark.asyncio
+    async def test_late_fold_without_hook_is_unchanged(self):
+        """Backward-compat: ``shacl_hook=None`` (or omitted) folds the late result
+        exactly as before — no ``shacl_validate`` step, rows accumulated as-is."""
+        import asyncio
+        import time
+
+        from coa_serve.tier3.agentic.controller import PendingSql, take_pending_sql
+
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        fut.set_result(ToolResult(rows=({"n": 1},), columns=("n",), ontology_version="v7", detail="1 row"))
+        ctx = _ctx()
+        ctx.pending_sql = PendingSql(fut, "q", time.perf_counter())
+        trace = TraceCollector()
+        assert await take_pending_sql(ctx, trace) is True
+        assert ctx.rows == [{"n": 1}]
+        assert not [s for s in trace.steps if s.step == "shacl_validate"]
+
+    @pytest.mark.asyncio
     async def test_late_access_denied_propagates(self):
         import asyncio
         import time
@@ -440,3 +517,174 @@ class TestKeepSlowSqlPrefetch:
     def test_option_validated(self):
         with pytest.raises(ValueError):
             InvokeRequest(query="q", namespace=NS, options={"keepSlowSql": "yes"})
+
+
+# ── SHACL row-validation on the Deep-Reasoning fast-path prefetch ──
+#
+# The main agentic loop validates each structured tool's (rows, columns) via the
+# shacl_hook (controller._run_loop). The fast-path prefetch (prefetchMode=assess)
+# can set skip_loop=True so the main loop never runs — so the prefetch must call
+# the SAME hook BEFORE accumulation, or prefetched nl_to_sql rows reach synthesis
+# unvalidated (the bypass this suite guards). Mirrors ``TestShaclHook`` in
+# test_tier3_agentic_controller.py, at the prefetch seam.
+
+
+class _StructuredTool:
+    """An nl_to_sql tool that returns scripted (rows, columns) with a version."""
+
+    description = "sql"
+    input_schema = {"query": "str"}
+    output_schema: dict = {}
+
+    def __init__(self, name: str, rows: tuple[dict, ...], columns: tuple[str, ...]) -> None:
+        self.name = name
+        self._rows = rows
+        self._columns = columns
+        self.calls = 0
+
+    async def invoke(self, *, namespace, query="", **_):
+        self.calls += 1
+        return ToolResult(
+            rows=self._rows,
+            columns=self._columns,
+            ontology_version="v7",
+            items=tuple({"type": "row", **r} for r in self._rows),
+            detail=f"nl_to_sql: {len(self._rows)} rows",
+        )
+
+
+class _SufficientController:
+    """A controller whose prefetch sufficiency check always passes (skip_loop=True).
+
+    ``assess`` returning ``(True, ...)`` with no insufficiency reason makes the
+    retriever set ``skip_loop=True`` so the MAIN LOOP IS SKIPPED — the exact
+    fast-path on which the prefetched rows must still be validated.
+    """
+
+    async def assess(self, sub_question, ctx):
+        return True, "a working answer"
+
+    async def run_one_loop(self, sub_question, ctx, registry, clock, queue, trace, *, namespace, **kw):
+        raise AssertionError("main loop must be skipped on the passing fast path")
+
+
+class _RecordingSynth:
+    """A synthesizer that records the structured rows it was handed for synthesis."""
+
+    def __init__(self) -> None:
+        self.structured_rows: list[dict] | None = None
+
+    async def synthesize(self, query, chunks, entities, *, structured_data=None, **_):
+        self.structured_rows = list(structured_data) if structured_data is not None else []
+        return SynthesisResult(answer="ok", confidence=0.8, duration_ms=1)
+
+
+def _prefetch_retriever(tool, *, synth=None, controller=None) -> AgenticRetriever:
+    reg = ToolRegistry()
+    reg.register(tool)
+    return AgenticRetriever(
+        reg,
+        controller or _SufficientController(),
+        _Decomposer(),
+        synth or _Synth(),
+        AgenticBudgetConfig(max_steps=2, time_budget_s=60),
+        final_semantic_search=False,
+    )
+
+
+class TestPrefetchShaclHook:
+    """The prefetch (skip_loop=True) path must reuse the SAME shacl_hook as the loop."""
+
+    @pytest.mark.asyncio
+    async def test_prefetch_only_path_runs_the_hook_and_records_shacl_validate(self):
+        """A prefetch-only (skip_loop=True) run validates the prefetched rows: the
+        hook is called once with the prefetched (rows, columns, ontology_version)
+        and a ``shacl_validate`` step carrying rowsValidated=N + the expected
+        violations is recorded — proving the fast-path rows now hit the hook."""
+        rows = ({"age": 5, "gpa": 1.0}, {"age": 30, "gpa": 3.5})
+        tool = _StructuredTool("nl_to_sql", rows, ("age", "gpa"))
+        calls: list[tuple] = []
+
+        async def hook(hook_rows, columns, ontology_version, hook_trace):  # noqa: ANN001
+            calls.append((hook_rows, columns, ontology_version))
+            # Record the SAME trace-step shape the real orchestrator hook emits,
+            # including the row-level violation set (row 0's gpa is too low).
+            hook_trace.record(
+                "shacl_validate",
+                "success",
+                1,
+                detail={"rowsValidated": len(hook_rows), "violationCount": 1},
+                tool_used="pyshacl",
+                conformance_warnings=[{"row": 0, "shape": "gpa", "message": "gpa below minimum"}],
+            )
+            return None  # informational — nothing withheld
+
+        trace = TraceCollector()
+        await _prefetch_retriever(tool).resolve(
+            "q", NS, options={"prefetchMode": "assess"}, trace=trace, shacl_hook=hook
+        )
+
+        # The main loop was skipped (controller.run_one_loop raises if reached), so
+        # the ONLY place the rows could have been validated is the prefetch seam.
+        assert tool.calls == 1
+        assert len(calls) == 1
+        hook_rows, columns, ontology_version = calls[0]
+        assert hook_rows == [{"age": 5, "gpa": 1.0}, {"age": 30, "gpa": 3.5}]
+        assert columns == ["age", "gpa"]
+        assert ontology_version == "v7"
+
+        shacl = [s for s in trace.steps if s.step == "shacl_validate"]
+        assert len(shacl) == 1
+        assert shacl[0].detail == {"rowsValidated": 2, "violationCount": 1}
+        assert shacl[0].conformance_warnings == [{"row": 0, "shape": "gpa", "message": "gpa below minimum"}]
+
+    @pytest.mark.asyncio
+    async def test_prefetch_blocking_withholds_flagged_rows_before_accumulation(self):
+        """When the hook returns a filtered row list (per-request blocking withheld a
+        row), the prefetch swaps the kept rows into the result BEFORE ``ctx.add`` so a
+        blocked row never reaches the context the synthesizer reads."""
+        rows = ({"age": 5, "gpa": 1.0}, {"age": 30, "gpa": 3.5})
+        tool = _StructuredTool("nl_to_sql", rows, ("age", "gpa"))
+
+        async def hook(hook_rows, columns, ontology_version, hook_trace):  # noqa: ANN001
+            # Blocking withholds the first (flagged) row, keeps the conforming one.
+            return [hook_rows[1]]
+
+        synth = _RecordingSynth()
+        await _prefetch_retriever(tool, synth=synth).resolve(
+            "q", NS, options={"prefetchMode": "assess"}, trace=TraceCollector(), shacl_hook=hook
+        )
+        # Only the conforming row survived into the context the synthesizer reads.
+        assert synth.structured_rows == [{"age": 30, "gpa": 3.5}]
+
+    @pytest.mark.asyncio
+    async def test_prefetch_hook_error_is_fail_open(self):
+        """A hook that raises must be swallowed — the prefetched rows survive unchanged
+        and the prefetch still completes (fail-open), identical to the loop path."""
+        rows = ({"age": 5, "gpa": 1.0},)
+        tool = _StructuredTool("nl_to_sql", rows, ("age", "gpa"))
+
+        async def boom(hook_rows, columns, ontology_version, hook_trace):  # noqa: ANN001
+            raise RuntimeError("pyshacl exploded")
+
+        synth = _RecordingSynth()
+        trace = TraceCollector()
+        result = await _prefetch_retriever(tool, synth=synth).resolve(
+            "q", NS, options={"prefetchMode": "assess"}, trace=trace, shacl_hook=boom
+        )
+        assert result is not None
+        # Fail-open: the row was accumulated unchanged despite the hook raising, and
+        # the prefetch SQL still recorded success.
+        assert synth.structured_rows == [{"age": 5, "gpa": 1.0}]
+        assert [s.status for s in trace.steps if s.step == "prefetch_sql"] == ["success"]
+
+    @pytest.mark.asyncio
+    async def test_no_hook_leaves_the_prefetch_path_unchanged(self):
+        """``shacl_hook=None`` (no validator wired) is a no-op: no shacl_validate step,
+        rows accumulated as-is — the pre-existing fast-path behaviour."""
+        rows = ({"age": 5, "gpa": 1.0},)
+        tool = _StructuredTool("nl_to_sql", rows, ("age", "gpa"))
+        trace = TraceCollector()
+        await _prefetch_retriever(tool).resolve("q", NS, options={"prefetchMode": "assess"}, trace=trace)
+        assert not [s for s in trace.steps if s.step == "shacl_validate"]
+        assert [s.status for s in trace.steps if s.step == "prefetch_sql"] == ["success"]

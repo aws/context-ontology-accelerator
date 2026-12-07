@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import React from "react";
+import React, { useEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Badge,
@@ -14,8 +14,14 @@ import {
   Steps,
 } from "@cloudscape-design/components";
 import type { StepsProps } from "@cloudscape-design/components/steps";
-import type { TraceStep, ChatMessage } from "@app-types";
+import type { TraceStep, ChatMessage, QueryResult } from "@app-types";
 import { formatStepDetail } from "./format-step-detail";
+import { confidenceBand, type ConfidenceBand } from "../confidence";
+import {
+  countText,
+  getShaclSummary,
+  groupLineText,
+} from "@components/Chat/shacl-summary";
 import {
   CEDAR_STEP_IDS,
   FIREWALL_STEP_IDS,
@@ -25,6 +31,10 @@ import {
   mapTraceStatus,
   tier2FamiliesIn,
   tier2Title,
+  isShaclStep,
+  shaclStepCount,
+  shaclStepStatus,
+  zeroTierResolution,
 } from "@components/Chat/step-labels";
 import type { AppMessage } from "../../../i18n/appMessages";
 import { useAppI18n, type AppTranslate } from "../../../i18n/LocaleProvider";
@@ -33,6 +43,17 @@ export interface RationalePanelProps {
   message: ChatMessage | undefined;
   sessionId?: string | null;
   userQuery?: string;
+  /** The section to bring into view: "Why?" asks for the confidence, "Show trace" for the execution plan. A new
+   *  `request` number scrolls again, even with the panel already open. */
+  focus?: RationaleFocusRequest;
+}
+
+/** Where an answer's rationale opens. */
+export type RationaleFocus = "confidence" | "trace";
+
+export interface RationaleFocusRequest {
+  section: RationaleFocus;
+  request: number;
 }
 
 const TIER_LABELS: Readonly<Record<number, AppMessage>> = {
@@ -57,18 +78,39 @@ const MIN_NOTABLE_SAVINGS_MS = 500;
  */
 function resolutionLabel(
   t: AppTranslate,
-  tier: number,
+  result: QueryResult,
   trace: TraceStep[],
-  executionMode?: string,
 ): string {
-  if (executionMode === "deep-reasoning") {
+  // A tier-0 result did not resolve at a single tier: it is a blocked answer, a
+  // clarification, a compound answer or a task plan (serve returns tier 0 for
+  // all of these), or a restored chat the web defaulted to tier 0. Show what the
+  // answer actually is, not "Tier 0". Checked BEFORE executionMode because a
+  // compound or task answer can carry mode "deep-reasoning" (one part ran the
+  // loop) yet is a compound/task answer, not a Deep Reasoning one.
+  if (result.tier === 0) {
+    return (
+      zeroTierResolution(
+        t,
+        {
+          guardrailBlocked: result.guardrailBlocked,
+          clarification: result.clarification,
+          subAnswers: result.subAnswers,
+        },
+        trace,
+      ) ?? "—"
+    );
+  }
+  // Mode wins over tier: a Deep Reasoning answer resolves at tier 3 but is not
+  // Standard mode's Tier-3 result. Standard / unset falls through to the
+  // tier label below.
+  if (result.executionMode === "deep-reasoning") {
     return t(DEEP_REASONING_LABEL);
   }
-  if (tier === 2) {
+  if (result.tier === 2) {
     return tier2Title(t, trace);
   }
-  const label = TIER_LABELS[tier];
-  return label ? t(label) : t("Tier {tier}", { tier });
+  const label = TIER_LABELS[result.tier];
+  return label ? t(label) : t("Tier {tier}", { tier: result.tier });
 }
 
 function formatStepName(t: AppTranslate, name: string): string {
@@ -81,23 +123,9 @@ function formatDuration(ms: number): string {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
-// Confidence display bands only, independent of the backend routing filter.
-// They reuse the badge-colour thresholds so the word and colour agree.
-const CONFIDENCE_HIGH_MIN = 0.8;
-const CONFIDENCE_MEDIUM_MIN = 0.5;
-
-type ConfidenceBand = "High" | "Medium" | "Low";
-
-function confidenceBand(score: number): ConfidenceBand {
-  if (score >= CONFIDENCE_HIGH_MIN) return "High";
-  if (score >= CONFIDENCE_MEDIUM_MIN) return "Medium";
-  return "Low";
-}
-
 function confidenceBadgeColor(
-  score: number,
+  band: ConfidenceBand,
 ): "green" | "severity-medium" | "red" {
-  const band = confidenceBand(score);
   if (band === "High") return "green";
   if (band === "Medium") return "severity-medium";
   return "red";
@@ -132,6 +160,14 @@ function getStepDetail(t: AppTranslate, step: TraceStep): React.ReactNode {
     step.wallMs != null
       ? t("{duration} wall", { duration: formatDuration(step.wallMs) })
       : formatDuration(step.durationMs);
+  // Grouped rule-validation summary (shared with TracePanel / TraceDetail): one
+  // line per (shape, constraint-component) with a distinct-row count, capped
+  // with "+N more rule groups". Prefers the backend violationsByGroup
+  // aggregate (exact past the raw-list cap) via getShaclSummary.
+  const shaclSummary =
+    step.step === "shacl_validate" ? getShaclSummary([step]) : null;
+  const groups = shaclSummary?.groups ?? [];
+  const MAX_GROUPS = 8;
 
   return (
     <Box variant="small" color="text-body-secondary">
@@ -144,6 +180,24 @@ function getStepDetail(t: AppTranslate, step: TraceStep): React.ReactNode {
       >
         {statusLabel} · {timeLabel}
       </Box>
+      {groups.length > 0 && (
+        <ul className="shacl-warning-list">
+          {groups.slice(0, MAX_GROUPS).map((grp, i) => (
+            <li key={`${grp.label}-${i}`}>
+              <Box variant="small" color="text-status-warning">
+                {groupLineText(grp, shaclSummary?.unit ?? "row", t)}
+              </Box>
+            </li>
+          ))}
+          {groups.length > MAX_GROUPS && (
+            <li>
+              <Box variant="small" color="text-body-secondary">
+                +{countText(groups.length - MAX_GROUPS, "more rule group", t)}
+              </Box>
+            </li>
+          )}
+        </ul>
+      )}
     </Box>
   );
 }
@@ -152,9 +206,25 @@ export const RationalePanel: React.FC<RationalePanelProps> = ({
   message,
   sessionId,
   userQuery,
+  focus,
 }) => {
   const { t } = useAppI18n();
   const navigate = useNavigate();
+  const confidenceRef = useRef<HTMLDivElement>(null);
+  const planRef = useRef<HTMLDivElement>(null);
+  const handledRequest = useRef(0);
+  const hasPlan =
+    (message?.response?.result.trace ?? message?.liveTraceSteps ?? []).length >
+    0;
+  useEffect(() => {
+    if (!focus || focus.request === handledRequest.current) return;
+    const target =
+      focus.section === "trace" ? planRef.current : confidenceRef.current;
+    // A trace still streaming has no plan yet: the request waits for it.
+    if (!target) return;
+    handledRequest.current = focus.request;
+    target.scrollIntoView?.({ behavior: "smooth", block: "start" });
+  }, [focus, hasPlan]);
   if (!message || !message.response) {
     return (
       <Box padding="l" textAlign="center" color="text-body-secondary">
@@ -164,6 +234,7 @@ export const RationalePanel: React.FC<RationalePanelProps> = ({
   }
 
   const { result, requestId } = message.response;
+  const band = confidenceBand(result.confidence.score);
   const trace = result.trace ?? message.liveTraceSteps ?? [];
   const metadata = result.metadata ?? {};
   const { namespace, modelId, principal } = metadata;
@@ -179,7 +250,7 @@ export const RationalePanel: React.FC<RationalePanelProps> = ({
         items={[
           {
             label: t("Resolution"),
-            value: resolutionLabel(t, result.tier, trace, result.executionMode),
+            value: resolutionLabel(t, result, trace),
           },
           { label: t("Latency"), value: `${latencyMs}ms` },
           {
@@ -201,17 +272,21 @@ export const RationalePanel: React.FC<RationalePanelProps> = ({
         ]}
       />
 
-      <SpaceBetween size="xxs">
-        <Box variant="h5">{t("Confidence")}</Box>
-        <SpaceBetween size="xs" direction="horizontal" alignItems="center">
-          <Badge color={confidenceBadgeColor(result.confidence.score)}>
-            {confidenceBand(result.confidence.score)}
-          </Badge>
-          <Box variant="span" color="text-body-secondary" fontSize="body-s">
-            {result.confidence.rationale}
-          </Box>
+      <div ref={confidenceRef}>
+        <SpaceBetween size="xxs">
+          <Box variant="h5">{t("Confidence")}</Box>
+          <SpaceBetween size="xs" direction="horizontal" alignItems="center">
+            {band === null ? (
+              <Badge color="grey">{t("Unknown")}</Badge>
+            ) : (
+              <Badge color={confidenceBadgeColor(band)}>{t(band)}</Badge>
+            )}
+            <Box variant="span" color="text-body-secondary" fontSize="body-s">
+              {result.confidence.rationale}
+            </Box>
+          </SpaceBetween>
         </SpaceBetween>
-      </SpaceBetween>
+      </div>
 
       <SpaceBetween size="xxs">
         <Box variant="h5">{t("Boundary controls")}</Box>
@@ -301,49 +376,51 @@ export const RationalePanel: React.FC<RationalePanelProps> = ({
       )}
 
       {trace.length > 0 && (
-        <SpaceBetween size="s">
-          <Box variant="h3">{t("Execution plan")}</Box>
-          {buildTierSections(t, trace).map((section) => (
-            <SpaceBetween size="xxs" key={section.key}>
-              <Box variant="h5" color="text-body-secondary">
-                {section.title}
-              </Box>
-              {section.steps.length > 0 && (
-                <Steps ariaLabel={section.title} steps={section.steps} />
-              )}
-              {section.subgroups?.map((sub) => (
-                <SpaceBetween size="xxs" key={sub.label}>
-                  <Box
-                    variant="small"
-                    fontWeight="bold"
-                    color="text-body-secondary"
-                    padding={{ left: "s" }}
-                  >
-                    {sub.label}
-                  </Box>
-                  <Box padding={{ left: "s" }}>
-                    <Steps
-                      ariaLabel={`${section.title} — ${sub.label}`}
-                      steps={sub.steps}
-                    />
-                  </Box>
-                </SpaceBetween>
-              ))}
-            </SpaceBetween>
-          ))}
-          <Link
-            fontSize="body-s"
-            onFollow={() => {
-              const rid = message.response?.requestId ?? message.requestId;
-              if (!sessionId || !rid) return;
-              navigate(`/playground/trace/${sessionId}/${rid}`, {
-                state: { message, query: userQuery },
-              });
-            }}
-          >
-            {t("Open full trace")}
-          </Link>
-        </SpaceBetween>
+        <div ref={planRef}>
+          <SpaceBetween size="s">
+            <Box variant="h3">{t("Execution plan")}</Box>
+            {buildTierSections(t, trace).map((section) => (
+              <SpaceBetween size="xxs" key={section.key}>
+                <Box variant="h5" color="text-body-secondary">
+                  {section.title}
+                </Box>
+                {section.steps.length > 0 && (
+                  <Steps ariaLabel={section.title} steps={section.steps} />
+                )}
+                {section.subgroups?.map((sub) => (
+                  <SpaceBetween size="xxs" key={sub.label}>
+                    <Box
+                      variant="small"
+                      fontWeight="bold"
+                      color="text-body-secondary"
+                      padding={{ left: "s" }}
+                    >
+                      {sub.label}
+                    </Box>
+                    <Box padding={{ left: "s" }}>
+                      <Steps
+                        ariaLabel={`${section.title} — ${sub.label}`}
+                        steps={sub.steps}
+                      />
+                    </Box>
+                  </SpaceBetween>
+                ))}
+              </SpaceBetween>
+            ))}
+            <Link
+              fontSize="body-s"
+              onFollow={() => {
+                const rid = message.response?.requestId ?? message.requestId;
+                if (!sessionId || !rid) return;
+                navigate(`/playground/trace/${sessionId}/${rid}`, {
+                  state: { message, query: userQuery },
+                });
+              }}
+            >
+              {t("Open full trace")}
+            </Link>
+          </SpaceBetween>
+        </div>
       )}
     </SpaceBetween>
   );
@@ -364,17 +441,23 @@ interface TierSection {
 }
 
 const SECTION_TITLES: Readonly<Record<string, AppMessage>> = {
+  routing: "Routing",
   t1: "Tier 1 — Metric Match",
   t2: "Tier 2 — Structured Query",
   t3: "Tier 3 — Knowledge Retrieval",
   other: "Other",
 };
 
-const SECTION_ORDER = ["t1", "t2", "t3", "other"];
+// Stable display order for sections.
+const SECTION_ORDER = ["routing", "t1", "t2", "t3", "other"];
 
-// Setup steps (embedding/routing) run once Tier 1 misses, as a lead-in to the
-// retrieval tiers — they are folded into the first retrieval section that ran.
-const SETUP_STEP_IDS = new Set(["query.embed", "routing.select"]);
+// The routing decision runs before any tier and picks which ones run, so it has
+// its own section rather than being filed under a tier it may not have chosen.
+const ROUTING_STEP_IDS = new Set(["routing.select"]);
+
+// The embedding runs once Tier 1 misses, as a lead-in to the retrieval tiers —
+// it is folded into the first retrieval section that ran.
+const SETUP_STEP_IDS = new Set(["query.embed"]);
 
 /**
  * Classify a step ID into a tier-section key. Setup steps are routed to the
@@ -382,6 +465,7 @@ const SETUP_STEP_IDS = new Set(["query.embed", "routing.select"]);
  * lead-in rather than a free-floating section.
  */
 function sectionKeyFor(stepId: string, setupTarget: string): string {
+  if (ROUTING_STEP_IDS.has(stepId)) return "routing";
   if (SETUP_STEP_IDS.has(stepId)) return setupTarget;
   if (stepId.startsWith("t1.")) return "t1";
   if (stepId.startsWith("t2.")) return "t2";
@@ -406,12 +490,22 @@ function buildTierSections(t: AppTranslate, trace: TraceStep[]): TierSection[] {
     }
   }
 
-  const setupTarget = trace.some((s) => s.step.startsWith("t2.")) ? "t2" : "t3";
+  // Fold setup steps into the first retrieval tier that actually ran; when only Tier 1 ran (a Tier 1 answer), into
+  // Tier 1, so source gating's "Route intent" does not open a Tier 3 section.
+  const ran = (prefix: string) => trace.some((s) => s.step.startsWith(prefix));
+  const setupTarget = ran("t2.")
+    ? "t2"
+    : ran("t3.") || ran("lexical_baseline_retrieve") || !ran("t1.")
+      ? "t3"
+      : "t1";
 
   const toRow = (step: TraceStep): StepsProps.Step => {
     const children = childrenByGroup.get(step.step);
+    const status = isShaclStep(step.step)
+      ? shaclStepStatus(step.status, shaclStepCount(step))
+      : mapTraceStatus(step.status);
     return {
-      status: mapTraceStatus(step.status),
+      status,
       header: formatStepName(t, step.step),
       details: children
         ? getGroupDetail(t, step, children)
@@ -430,7 +524,7 @@ function buildTierSections(t: AppTranslate, trace: TraceStep[]): TierSection[] {
 
   // When more than one Tier 2 strategy ran, split the t2 section's steps into
   // labeled subgroups so each maps to a name in the title. Setup steps folded
-  // into t2 (embed/routing) stay as the section's lead-in steps.
+  // into t2 (embed) stay as the section's lead-in steps.
   const families = tier2FamiliesIn(trace);
   const splitTier2 = families.length > 1;
 

@@ -125,20 +125,38 @@ cd "$REPO_ROOT" || { err "Failed to change to repository root: $REPO_ROOT"; exit
 echo "=== Destroying $ENV ($STACK_PREFIX-*, region $REGION) ==="
 echo ""
 
-if ! command -v aws >/dev/null 2>&1 || ! aws sts get-caller-identity >/dev/null 2>&1; then
+if ! command -v aws >/dev/null 2>&1 \
+    || ! CALLER_ACCOUNT="$(aws sts get-caller-identity --query Account --output text 2>/dev/null)"; then
   err "AWS credentials not available. Configure credentials before destroying."
   exit 1
 fi
-ok "AWS credentials valid ($(aws sts get-caller-identity --query Account --output text 2>/dev/null))"
+if [[ ! "$CALLER_ACCOUNT" =~ ^[0-9]{12}$ ]]; then
+  err "Could not read the account of the credentials (got '${CALLER_ACCOUNT}')."
+  exit 1
+fi
+ok "AWS credentials valid ($CALLER_ACCOUNT)"
 
-if [ -t 0 ] && [ "${SCL_DESTROY_YES:-}" != "1" ]; then
+# Nothing is deleted until someone approved this account: typed 'yes' at the prompt, which
+# names it, or, to skip the prompt (no terminal, or SCL_DESTROY_YES=1), both SCL_DESTROY_YES=1
+# and SCL_DESTROY_ACCOUNT set to the account the credentials are for.
+if [ -n "${SCL_DESTROY_ACCOUNT:-}" ] && [ "$SCL_DESTROY_ACCOUNT" != "$CALLER_ACCOUNT" ]; then
+  err "SCL_DESTROY_ACCOUNT is $SCL_DESTROY_ACCOUNT, but the credentials are for account $CALLER_ACCOUNT."
+  exit 1
+fi
+if [ "${SCL_DESTROY_YES:-}" == "1" ] || [ ! -t 0 ]; then
+  if [ "${SCL_DESTROY_YES:-}" != "1" ] || [ -z "${SCL_DESTROY_ACCOUNT:-}" ]; then
+    err "Destroying without the prompt needs SCL_DESTROY_YES=1 and SCL_DESTROY_ACCOUNT=$CALLER_ACCOUNT (the account to destroy in)."
+    exit 1
+  fi
+else
   echo ""
-  read -r -p "Destroy all '${STACK_PREFIX}-*' stacks in $REGION? Type 'yes' to continue: " CONFIRM
+  read -r -p "Destroy all '${STACK_PREFIX}-*' stacks in account $CALLER_ACCOUNT, $REGION? Type 'yes' to continue: " CONFIRM
   if [ "$CONFIRM" != "yes" ]; then
     echo "Aborted."
     exit 1
   fi
 fi
+APPROVED_ACCOUNT="$CALLER_ACCOUNT"
 
 # ── Helpers ──────────────────────────────────────────────────────────────
 
@@ -1077,6 +1095,61 @@ for RUNTIME_ID in ${DELETED_RUNTIME_IDS[@]+"${DELETED_RUNTIME_IDS[@]}"}; do
   fi
 done
 
+# Deletes every object version and delete marker in a bucket. The access-log buckets are
+# versioned (constructs/access-logs-bucket.ts), so `aws s3 rm` would only add delete markers.
+# A page holds at most 1000 entries, the most one delete-objects call takes, and goes in on
+# stdin: 1000 long keys can pass Linux's 128 KiB limit on one argument. A page that comes
+# back unchanged after its delete (a key S3 refused, or kept) is tried twice more, then
+# given up, so neither a transient error nor a key that never goes stops or hangs the run.
+empty_versioned_bucket() {
+  local bucket="$1" region="$2" page batch previous="" result="" tries=0
+  while :; do
+    page="$(aws s3api list-object-versions --bucket "$bucket" --region "$region" \
+      --expected-bucket-owner "$APPROVED_ACCOUNT" --max-keys 1000 --no-paginate --output json)" || return 1
+    batch="$(printf '%s' "$page" | python3 -c '
+import json, sys
+page = json.loads(sys.stdin.read() or "{}")
+objects = [{"Key": o["Key"], "VersionId": o["VersionId"]}
+           for kind in ("Versions", "DeleteMarkers") for o in page.get(kind) or []]
+print(json.dumps({"Objects": objects[:1000], "Quiet": True}) if objects else "")')" || return 1
+    [ -n "$batch" ] || return 0
+    if [ "$batch" == "$previous" ]; then
+      tries=$((tries + 1))
+      if [ "$tries" -ge 3 ]; then
+        err "Could not delete every version in $bucket: ${result:-the same versions came back after each delete}"
+        return 1
+      fi
+      sleep 5
+    else
+      tries=0
+    fi
+    previous="$batch"
+    # Quiet mode prints only the entries it could not delete (nothing when all went).
+    result="$(printf '%s' "$batch" | aws s3api delete-objects --bucket "$bucket" --region "$region" \
+      --expected-bucket-owner "$APPROVED_ACCOUNT" --delete file:///dev/stdin --output json)" || return 1
+  done
+}
+
+# Whether step 7 may empty bucket $3 of stack $1: the classifier already matched the name to
+# one of that stack's own access-log buckets (never in prod), and the stack must be in the
+# approved account too. Emptying deletes every old version for good.
+may_empty_log_bucket() {
+  local name="$1" region="$2" bucket="$3" stack_id stack_account
+  if ! stack_id=$(aws cloudformation describe-stacks --stack-name "$name" --region "$region" \
+      --query 'Stacks[0].StackId' --output text 2>&1); then
+    err "$name: not emptying $bucket: could not read the stack's account: $stack_id"
+    return 1
+  fi
+  stack_account=$(echo "$stack_id" | cut -d: -f5)
+  if [ "$stack_account" != "$APPROVED_ACCOUNT" ]; then
+    err "$name: not emptying $bucket: the stack is in account '${stack_account}', not $APPROVED_ACCOUNT."
+    return 1
+  fi
+}
+
+# Buckets step 7 refused to empty (not the stack's own): the closing report prints no fix for them.
+REFUSED_BUCKETS=()
+
 # Fix what a DELETE_FAILED stack is known to fail on (see teardown_failures.py)
 # and delete it again. Returns 0 on progress, 1 when it needs a person.
 fix_failed_stack() {
@@ -1100,11 +1173,16 @@ fix_failed_stack() {
       case "$action" in
         retain-*) [[ " ${retain[*]-} " == *" $logical "* ]] || retain+=("$logical") ;;
         empty-bucket) buckets+=("$physical") ;;
+        foreign-bucket)
+          err "$name: not emptying $physical: not one of this stack's access-log buckets in account $APPROVED_ACCOUNT (or a prod one)."
+          REFUSED_BUCKETS+=("$physical")
+          unknown+=("$logical ($rtype)") ;;
         *) unknown+=("$logical ($rtype)") ;;
       esac
     done < <(aws cloudformation list-stack-resources --stack-name "$name" --region "$stack_region" \
         --output json 2>/dev/null | python3 "$CLASSIFIER" classify \
-        --runtime-sgs "${AGENTCORE_SG_IDS[*]-}" --deleted-runtimes "${DELETED_RUNTIME_IDS[*]-}")
+        --runtime-sgs "${AGENTCORE_SG_IDS[*]-}" --deleted-runtimes "${DELETED_RUNTIME_IDS[*]-}" \
+        --stack "$name" --stack-prefix "$STACK_PREFIX" --account "$APPROVED_ACCOUNT" --env "$ENV")
 
     if [ "$rows" -eq 0 ]; then
       err "$name is DELETE_FAILED with no failed resource this script can fix."
@@ -1114,10 +1192,13 @@ fix_failed_stack() {
       err "$name failed to delete for a reason this script does not handle: ${unknown[*]}"
       return 1
     fi
+    # Every bucket is checked before any is emptied.
+    for bucket in ${buckets[@]+"${buckets[@]}"}; do
+      may_empty_log_bucket "$name" "$stack_region" "$bucket" || return 1
+    done
     for bucket in ${buckets[@]+"${buckets[@]}"}; do
       info "$name: access-log bucket $bucket refilled after its auto-delete — emptying it"
-      # Server-access-log buckets are unversioned (constructs/access-logs-bucket.ts).
-      aws s3 rm "s3://$bucket" --recursive --only-show-errors --region "$stack_region" || return 1
+      empty_versioned_bucket "$bucket" "$stack_region" || return 1
     done
     [ ${#retain[@]} -eq 0 ] && return 0  # emptied buckets: the next pass deletes it
     info "$name: deleting it again without ${retain[*]} (AgentCore still holds or deleted them)"
@@ -1704,13 +1785,22 @@ if [ -n "$REMAINING" ]; then
           echo "" >&2
           ;;
         *BucketNotEmpty*|*"bucket is not empty"*|*"not empty"*)
+          if [[ " ${REFUSED_BUCKETS[*]-} " == *" $PHYSICAL_ID "* ]]; then
+            echo "NOT EMPTIED: $STACK_NAME/$LOGICAL_ID — $PHYSICAL_ID is not one of this stack's" >&2
+            echo "  access-log buckets in account $APPROVED_ACCOUNT, so this script deletes nothing in it." >&2
+            echo "  Find out who owns it and what it holds before deleting anything." >&2
+            echo "" >&2
+            continue
+          fi
           echo "KNOWN ISSUE: $STACK_NAME/$LOGICAL_ID — bucket not empty" >&2
           echo "  (autoDeleteObjects custom resource didn't fully clear it —" >&2
           echo "  same upstream CDK race as above). Bucket: $PHYSICAL_ID" >&2
           echo "  Fix: empty it manually (handles versioned buckets too)," >&2
           echo "  then re-run this script:" >&2
-          echo "    aws s3api delete-objects --bucket $PHYSICAL_ID --region $REGION --delete \"\$(" >&2
+          echo "    aws s3api delete-objects --bucket $PHYSICAL_ID --region $REGION \\" >&2
+          echo "      --expected-bucket-owner $APPROVED_ACCOUNT --delete \"\$(" >&2
           echo "      aws s3api list-object-versions --bucket $PHYSICAL_ID --region $REGION \\" >&2
+          echo "        --expected-bucket-owner $APPROVED_ACCOUNT \\" >&2
           echo "        --output json --query '{Objects: Versions[].{Key:Key,VersionId:VersionId}}')\"" >&2
           echo "" >&2
           ;;

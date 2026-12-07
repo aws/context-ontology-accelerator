@@ -268,6 +268,7 @@ make build
 | `sources`                     | Unified source registry API (DATABASE + DOCUMENTS): discovery, scanning, review, metadata enrichment pipelines |
 | `ontology-engine`             | Ontology induction, validation, graph/catalog storage, and reasoning |
 | `metric-service`              | Metric authoring, validation, and OSI v1.0 import/export |
+| `metric-graph`                | Parameterized graph (SPARQL) metrics: catalog import, parameter binding, one- or two-fragment composition and export; the metric service's graph routes run it |
 | `vkg`                         | Virtual Knowledge Graph translation server (Ontop-backed SPARQL/SQL federation) |
 | `mcp-server`                  | Model Context Protocol server exposing discovery and execution tools for AI agents |
 | `mcp-proxy`                   | Stdio-to-Streamable-HTTP bridge so local MCP clients (Kiro, Claude Desktop, Cursor) can reach the MCP server on AgentCore Runtime |

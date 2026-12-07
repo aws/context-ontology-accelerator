@@ -22,17 +22,18 @@ Role policies are loaded once per invocation and that one policy text serves the
 main decision and every flag; each flag fails closed. The grant handlers treat a
 missing key as "withhold", so on grant-listing routes the key is always emitted:
 in dev mode without a roles table it carries the withholding value (``"false"``
-/ ``""``), as a Cedar-disabled serve would. Metric reads stay flagless in dev
-mode, where the metric service deliberately keeps full definitions.
+/ ``""``), as a Cedar-disabled serve would. Deployed metric reads withhold schema when those flags are absent.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from typing import Any
 
 import structlog
+from coa_authorization.namespace_lifecycle import MUTATING_ACTIONS as _MUTATING_ACTIONS
 from coa_authorization.policy_evaluator import evaluate, evaluate_batch
 from coa_authorization.schema_visibility import (
     CAN_VIEW_ONTOLOGY,
@@ -59,19 +60,19 @@ logger = structlog.get_logger(__name__)
 
 EXECUTE_API_ACTION = "execute-api:Invoke"
 
-# Mutating Cedar actions denied on ARCHIVED namespaces by the ``forbid`` in
-# ``default.cedar``. This set decides when namespace status is fetched for
-# ``context.namespaceStatus``. Reads and the recovery actions are excluded.
-_MUTATING_ACTIONS: frozenset[str] = frozenset(
-    {
-        "manageSource",
-        "manageMetric",
-        "manageOntology",
-        "manageNamespace",
-        "grantPermissions",
-        "manageRoles",
-    }
-)
+# ---------------------------------------------------------------------------
+# Mutating actions blocked while a namespace is ARCHIVED
+# ---------------------------------------------------------------------------
+# An ARCHIVED namespace is frozen (data retained for audit, no management).
+# These Cedar actions are the mutating operations that must be denied while a
+# namespace is ARCHIVED. The actual deny is enforced by the archived-namespace
+# mutation guard (a ``forbid`` folded into ``default.cedar``, which is always
+# loaded) — this set decides when the authorizer fetches namespace status and
+# populates ``context.namespaceStatus`` so the guard can fire. Reads/queries
+# are intentionally excluded (queries remain allowed on ARCHIVED namespaces),
+# as are the lifecycle actions needed to recover an archived namespace
+# (``setNamespaceStatus``, ``deleteNamespace``).
+
 
 _token_authorizer: TokenAuthorizer | None = None
 
@@ -96,7 +97,7 @@ _local_cache_version: int = 0
 # principal cache key -> (expires_at_monotonic, global_roles, resource_roles).
 # The expiry is carried in the entry itself so there is one structure to clear
 # and no second dict to keep in sync.
-_roles_cache: dict[str, tuple[float, list[str], list[dict[str, str]]]] = {}
+_roles_cache: dict[tuple[str, tuple[str, ...]], tuple[float, list[str], list[dict[str, str]]]] = {}
 
 # Backstop bounds on the in-process role cache. The stream-driven version
 # counter is the primary invalidation path; these cap the damage when it is
@@ -248,7 +249,7 @@ def _resolve_roles(
     Returns (global_roles, resource_roles) where resource_roles is a list of
     dicts with ``role`` and ``resourceUID`` keys for Cedar evaluation.
     """
-    cache_key = f"{principal_id}:{','.join(sorted(groups))}"
+    cache_key = (principal_id, tuple(sorted(groups)))
     cached = _roles_cache.get(cache_key)
     if cached is not None:
         expires_at, cached_global, cached_resource = cached
@@ -413,10 +414,8 @@ def _schema_visibility_context(
 def _withheld_schema_context(route: tuple[str, str]) -> dict[str, str]:
     """Explicit withholding flags for a request allowed without Cedar (dev mode, no roles table).
 
-    The grant handlers fail closed on a missing key anyway; emitting it keeps the
-    contract explicit and matches a Cedar-disabled serve. Metric reads are left
-    flagless on purpose: the metric service's deliberate missing-flag rule then
-    returns full definitions in dev mode.
+    Grant-list routes emit explicit withholding values. Deployed metric routes
+    withhold schema when both flags are absent.
     """
     if route in _GRANT_LIST_ROUTES:
         return {CAN_VIEW_SOURCE: "false"}
@@ -537,6 +536,9 @@ _PATH_MAPPING: dict[str, dict[str, tuple[str, str]]] = {
     "/namespaces/{namespaceId}/sources/{sourceId}/rescan": {
         "POST": ("manageSource", "Source"),
     },
+    "/namespaces/{namespaceId}/sources/{sourceId}/stop": {
+        "POST": ("manageSource", "Source"),
+    },
     # Automated re-scan triggers: enabling either is a standing instruction to
     # re-scan, so same authority as doing it by hand.
     "/namespaces/{namespaceId}/sources/{sourceId}/rescan-schedule": {
@@ -612,14 +614,39 @@ _PATH_MAPPING: dict[str, dict[str, tuple[str, str]]] = {
         "POST": ("manageMetric", "Metric"),
     },
     # OSI export is a full dump of every metric definition (SQL expressions and
-    # source tables), and import-job status reports on authoring that names them,
-    # so both need source-schema visibility, not just readMetric — a schema-blind
-    # data-analyst is denied them.
+    # source tables), and import-job status reports on authoring that names them;
+    # the OSSIE, COA-native and metric-records exports below dump definitions too.
+    # All of them need source-schema visibility, not just readMetric — a schema-blind
+    # data-analyst is denied them (ADR: decompose-viewnamespace-schema-visibility).
     "/namespaces/{namespaceId}/import-jobs/{jobId}": {
         "GET": ("viewSource", "Metric"),
     },
     "/namespaces/{namespaceId}/export-osi": {
         "GET": ("viewSource", "Metric"),
+    },
+    "/namespaces/{namespaceId}/import-metrics": {
+        "POST": ("manageMetric", "Metric"),
+    },
+    "/namespaces/{namespaceId}/export-metrics": {
+        "GET": ("viewSource", "Metric"),
+    },
+    # EvaluateMetrics and the reads that name its calls are reads; the unified import is authoring.
+    "/namespaces/{namespaceId}/evaluate-metrics": {
+        "POST": ("readMetric", "Metric"),
+    },
+    # CompileMetrics shows the statement EvaluateMetrics runs, so it is authorized exactly as EvaluateMetrics.
+    "/namespaces/{namespaceId}/evaluate-metrics/compile": {
+        "POST": ("readMetric", "Metric"),
+    },
+    "/namespaces/{namespaceId}/evaluate-metrics/catalog": {
+        "GET": ("readMetric", "Metric"),
+    },
+    "/namespaces/{namespaceId}/segments": {
+        "GET": ("readMetric", "Metric"),
+    },
+    "/namespaces/{namespaceId}/segments/{segmentId}": {
+        "GET": ("readMetric", "Metric"),
+        "DELETE": ("manageMetric", "Metric"),  # deleting a governed segment is authoring
     },
     # ── Ontology induction ─────────────────────────────────────────────
     # Induction jobs operate on the namespace's Ontology; review of generated
@@ -673,12 +700,129 @@ _PATH_MAPPING: dict[str, dict[str, tuple[str, str]]] = {
     "/namespaces/{namespaceId}/proposals/reject": {
         "POST": ("manageOntology", "OntologyProposal"),
     },
+    # ── Ontology designer ─────────────────────────────────────────
+    # A draft is the proposal's ontology, so reading one is viewOntology like
+    # reading the proposal (decomposed from viewNamespace, so a schema-blind role
+    # is denied it). Opening a draft and every change to it edit the proposal, so
+    # they are manageOntology like the proposal edits above.
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio": {
+        "GET": ("viewOntology", "OntologyProposal"),
+        "POST": ("manageOntology", "OntologyProposal"),
+    },
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/graph": {"GET": ("viewOntology", "OntologyProposal")},
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/term": {"GET": ("viewOntology", "OntologyProposal")},
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/terms": {"GET": ("viewOntology", "OntologyProposal")},
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/history": {"GET": ("viewOntology", "OntologyProposal")},
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/accept-preview": {
+        "GET": ("viewOntology", "OntologyProposal"),
+    },
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/changes": {"POST": ("manageOntology", "OntologyProposal")},
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/undo": {"POST": ("manageOntology", "OntologyProposal")},
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/redo": {"POST": ("manageOntology", "OntologyProposal")},
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/rebase": {"POST": ("manageOntology", "OntologyProposal")},
+    # ── Ontology designer assistant ─────────────────────────────────────
+    # Sending a message runs the assistant, and applying or discarding one of its
+    # change sets edits the proposal; reading the chat and previewing are ontology
+    # reads (viewOntology), as both name the draft's terms.
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/messages": {
+        "POST": ("manageOntology", "OntologyProposal"),
+    },
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/events": {"GET": ("viewOntology", "OntologyProposal")},
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/changesets": {
+        "GET": ("viewOntology", "OntologyProposal"),
+    },
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/changesets/{changeSetId}/preview": {
+        "GET": ("viewOntology", "OntologyProposal"),
+    },
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/changesets/{changeSetId}/apply": {
+        "POST": ("manageOntology", "OntologyProposal"),
+    },
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/changesets/{changeSetId}/discard": {
+        "POST": ("manageOntology", "OntologyProposal"),
+    },
+    # ── Ontology designer checks, queries and questions ────────────────
+    # Checks and queries only read, but what they read is the draft's ontology: the
+    # query console is an ontology tool, so both are viewOntology, as is listing the
+    # competency questions. Saving, deleting and checking a question are manageOntology.
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/checks": {"GET": ("viewOntology", "OntologyProposal")},
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/queries": {
+        "POST": ("viewOntology", "OntologyProposal"),
+    },
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/questions/{questionId}/check": {
+        "POST": ("manageOntology", "OntologyProposal"),
+    },
+    "/namespaces/{namespaceId}/studio/questions": {"GET": ("viewOntology", "Ontology")},
+    "/namespaces/{namespaceId}/studio/questions/{questionId}": {
+        "PUT": ("manageOntology", "Ontology"),
+        "DELETE": ("manageOntology", "Ontology"),
+    },
+    # ── Rules (SHACL governance: value and cross-field rules) ────────────────────────────
+    # Rules are ontology-governance artifacts (the SHACL analog of the
+    # proposals above). READS → viewOntology: a rule definition (shape IRIs,
+    # property paths, SPARQL/Turtle rule bodies, datatype/enum/pattern
+    # constraints) is ontology SCHEMA, not query results, so a schema-blind
+    # role (data-analyst, which lacks viewOntology at the schema
+    # -visibility boundary) must not read them — otherwise it could recover the
+    # very shape/class/property identifiers that response-level scrubbing
+    # (scrub_trace_step) withholds. WRITES / job launches →
+    # manageOntology (data-steward, namespace-owner, namespace-maintainer,
+    # platform-admin — the roles that may change the governed ontology).
+    # Resource type Ontology, namespace-scoped. Without these entries all 15
+    # /rules operations (12 paths) fell through to denyAll.
+    "/namespaces/{namespaceId}/rules": {
+        "GET": ("viewOntology", "Ontology"),
+        "POST": ("manageOntology", "Ontology"),
+    },
+    "/namespaces/{namespaceId}/rules/{ruleId}": {
+        "GET": ("viewOntology", "Ontology"),
+        "PUT": ("manageOntology", "Ontology"),
+        "DELETE": ("manageOntology", "Ontology"),
+    },
+    "/namespaces/{namespaceId}/rules/{ruleId}/turtle": {
+        "GET": ("viewOntology", "Ontology"),
+    },
+    "/namespaces/{namespaceId}/rules/draft": {
+        "POST": ("manageOntology", "Ontology"),
+    },
+    "/namespaces/{namespaceId}/rules/publish": {
+        "POST": ("manageOntology", "Ontology"),
+    },
+    "/namespaces/{namespaceId}/rules/infer": {
+        "POST": ("manageOntology", "Ontology"),
+    },
+    "/namespaces/{namespaceId}/rules/infer/jobs/{jobId}": {
+        "GET": ("viewOntology", "Ontology"),
+    },
+    "/namespaces/{namespaceId}/rules/import/upload-url": {
+        "POST": ("manageOntology", "Ontology"),
+    },
+    "/namespaces/{namespaceId}/rules/import": {
+        "POST": ("manageOntology", "Ontology"),
+    },
+    "/namespaces/{namespaceId}/rules/import/jobs/{jobId}": {
+        "GET": ("viewOntology", "Ontology"),
+    },
+    "/namespaces/{namespaceId}/rules/dry-run": {
+        "POST": ("manageOntology", "Ontology"),
+    },
+    "/namespaces/{namespaceId}/rules/dry-run/jobs/{jobId}": {
+        "GET": ("viewOntology", "Ontology"),
+    },
     # ── Data Layer (Serve) — runtime query/retrieval ─────────────────────
     "/namespaces/{namespaceId}/query": {
         "POST": ("query", "Namespace"),
     },
     "/namespaces/{namespaceId}/translate": {
         "POST": ("translateQuery", "Namespace"),
+    },
+    # RunSparqlQuery (the Ontology designer's query console over the deployed ontology): the
+    # caller writes SPARQL in the ontology's classes and properties, so like the draft console
+    # (POST .../studio/queries) it is an ontology tool, gated on viewOntology rather than query
+    # (a schema-blind role is denied it). Serve's own checks still apply: it admits the
+    # namespace on query, its firewall applies the caller's table grants to the SQL the SPARQL
+    # becomes, and it withholds that SQL from a caller without viewSource.
+    "/namespaces/{namespaceId}/sparql": {
+        "POST": ("viewOntology", "Namespace"),
     },
     "/namespaces/{namespaceId}/kb/search": {
         "POST": ("searchDocuments", "Namespace"),
@@ -737,6 +881,24 @@ _PATH_MAPPING: dict[str, dict[str, tuple[str, str]]] = {
     },
     "/namespaces/{namespaceId}/ontology/foundational/{key}/load": {
         "POST": ("manageOntology", "Ontology"),
+    },
+    # ── Ontology versions ──────────────────────────────────────────────
+    # Listing, inspecting and polling are reads of the ontology, so they are
+    # viewOntology like the other ontology reads (decomposed from viewNamespace,
+    # so a schema-blind role is denied them). Deploy/rollback changes what the
+    # namespace serves, so it is manageOntology like accept (data-steward and
+    # above), and the ARCHIVED-namespace forbid in default.cedar applies.
+    "/namespaces/{namespaceId}/ontology/versions": {
+        "GET": ("viewOntology", "Ontology"),
+    },
+    "/namespaces/{namespaceId}/ontology/versions/{version}": {
+        "GET": ("viewOntology", "Ontology"),
+    },
+    "/namespaces/{namespaceId}/ontology/versions/{version}/deploy": {
+        "POST": ("manageOntology", "Ontology"),
+    },
+    "/namespaces/{namespaceId}/ontology/deployments/{deploymentId}": {
+        "GET": ("viewOntology", "Ontology"),
     },
     "/namespaces/{namespaceId}/proposals/{proposalId}/repair-datatypes": {
         "POST": ("manageOntology", "OntologyProposal"),
@@ -828,7 +990,9 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:  # noqa: ARG
         return _build_policy("", "Deny", method_arn)
 
     principal_id = result.principal_id  # email
-    if not principal_id:
+    # Blank counts as missing: the API proxy forwards no X-Coa-Principal for it, and the
+    # ontology engine reads that header's absence as an internal call.
+    if not principal_id or not principal_id.strip():
         logger.warning("No principal in token")
         emit_authorizer_error(reason="no_principal")
         return _build_policy("", "Deny", method_arn)
@@ -927,19 +1091,14 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:  # noqa: ARG
         "sub": result.sub,
         "email": result.email,
         "groups": ",".join(result.groups),
+        "groupsJson": json.dumps(result.groups, separators=(",", ":")),
         "globalRoles": ",".join(global_roles),
         "tokenType": result.token_type.value,
     }
     if result.agent_identity:
         auth_context["agentIdentity"] = result.agent_identity
-    if is_allowed and roles_table and (cedar_action == "readMetric" or route in _GRANT_LIST_ROUTES):
-        # Metric definitions carry SQL and source-table names (viewSource) and
-        # ontology concept IRIs (viewOntology); grant summaries carry table
-        # allowlists and column denylists (viewSource only, so viewOntology is
-        # not evaluated there). The downstream handlers withhold those fields
-        # unless these flags are "true". Safe per request because the
-        # authorizer result cache is off (resultTtlInSeconds: 0 in the Smithy
-        # model).
+    if is_allowed and roles_table and (_cedar_resource_type == "Metric" or route in _GRANT_LIST_ROUTES):
+        # Metric definitions carry both source and ontology metadata. Grant lists carry only source metadata.
         auth_context.update(
             _schema_visibility_context(
                 policies,

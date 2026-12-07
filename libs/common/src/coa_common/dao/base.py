@@ -9,6 +9,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from coa_common.read_deadline import check_read_deadline
+
 
 @dataclass
 class PaginatedResult:
@@ -30,6 +32,10 @@ class QueryParams:
     exclusive_start_key: dict[str, Any] | None = None
     scan_forward: bool = True
     consistent_read: bool = False
+
+
+class QueryPageCapExceededError(RuntimeError):
+    """``query_all`` reached ``max_pages`` with a cursor still open; the result would be partial."""
 
 
 class DatastoreDAO(ABC):
@@ -60,6 +66,8 @@ class DatastoreDAO(ABC):
         update_fields: dict[str, Any],
         *,
         remove_fields: list[str] | None = None,
+        add_to_sets: dict[str, set[str]] | None = None,
+        delete_from_sets: dict[str, set[str]] | None = None,
         condition: str | None = None,
         condition_values: dict[str, Any] | None = None,
         condition_names: dict[str, str] | None = None,
@@ -67,6 +75,10 @@ class DatastoreDAO(ABC):
         raise_on_error: bool = True,
     ) -> bool:
         """Partially update an item's attributes. Returns True on success.
+
+        ``add_to_sets`` and ``delete_from_sets`` add members to, or remove
+        members from, string-set attributes in the same update (DynamoDB
+        ``ADD`` / ``DELETE``). Removing the last member removes the attribute.
 
         ``condition_values`` and ``condition_names`` are caller-supplied
         placeholder maps for the ``ConditionExpression``. They are merged with
@@ -91,17 +103,19 @@ class DatastoreDAO(ABC):
         reads must use this method. ``params.limit`` bounds each page.
 
         Raises:
-            RuntimeError: If ``max_pages`` is exhausted while a cursor remains.
+            QueryPageCapExceededError: If ``max_pages`` is exhausted while a cursor remains
+                (a ``RuntimeError``, so existing handlers still catch it).
         """
         items: list[dict[str, Any]] = []
         page_params = params
         for _ in range(max_pages):
+            check_read_deadline()
             page = self.query(page_params)
             items.extend(page.items)
             if not page.last_evaluated_key:
                 return items
             page_params = replace(page_params, exclusive_start_key=page.last_evaluated_key)
-        raise RuntimeError(
+        raise QueryPageCapExceededError(
             f"query_all exceeded {max_pages} pages without exhausting the cursor "
             f"(index={params.index_name!r}); refusing to return a partial result set"
         )
