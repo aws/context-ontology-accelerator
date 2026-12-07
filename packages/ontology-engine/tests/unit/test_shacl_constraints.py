@@ -11,6 +11,7 @@ and NL → constraints), which previously had no unit coverage.
 from __future__ import annotations
 
 import re
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -470,6 +471,19 @@ class TestDefang:
     def test_partial_tag_left_intact(self):
         # No closing '>' → not a tag → passes through unchanged.
         assert _defang("</document without close") == "</document without close"
+
+    def test_a_long_run_of_spaces_after_an_open_bracket_is_fast(self):
+        # The old pattern put two whitespace runs either side of an optional '/', so a '<' followed by
+        # many spaces and no tag made the engine try every split of the run (quadratic per '<').
+        text = ("<" + " " * 5000) * 20
+        started = time.perf_counter()
+        assert _defang(text) == text
+        assert time.perf_counter() - started < 0.5
+
+    def test_whitespace_around_the_slash_is_still_tolerated(self):
+        assert _defang("<  /  document_content  >") == ""
+        assert _defang("<\t/\ndocument>") == ""
+        assert _defang("<//document>") == "<//document>"
 
 
 # ── ENUM → sh:in (constraints artifact) ───────────────────────────────────

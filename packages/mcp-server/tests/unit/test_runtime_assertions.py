@@ -5,10 +5,17 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from coa_mcp.contracts import semantic_error_result
 
-from ..integ.test_mcp_runtime import _assert_tool_denied, _assert_tool_reached
+# The helpers under test live in the integ suite, which the public mirror does not publish
+# (.npmignore drops every tests/integ/), so the module is skipped there rather than failing to import.
+if not (Path(__file__).resolve().parents[1] / "integ" / "test_mcp_runtime.py").is_file():
+    pytest.skip("tests/integ/ is not published to the public mirror (.npmignore)", allow_module_level=True)
+
+from ..integ.test_mcp_runtime import _assert_tool_denied, _assert_tool_reached  # noqa: E402
 
 
 @pytest.mark.unit

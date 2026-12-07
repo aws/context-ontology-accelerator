@@ -27,6 +27,11 @@ dev = [
 ]
 
 [tool.uv]
+# Install packages as copies, not hardlinks into uv's cache. NLTK 3.10's path hardening refuses a data
+# file with more than one link (pathsec.open, CWE-59), so a hardlinked install (uv's default where the
+# cache shares the filesystem, as on GitHub runners) fails every code path that loads NLTK's stopwords,
+# including document chunking.
+link-mode = "copy"
 # uv < 0.13.4 embeds roots that trust the compromised eMudhra/emSign intermediates
 # (GHSA-hq85-5cpj-mr62); refuse to run with an older uv instead of fetching wheels with it.
 required-version = ">=0.13.4"
