@@ -101,6 +101,10 @@ class PostgresAdapter(EngineAdapter):
             # SQL or user-defined functions. Redshift uses its own transaction
             # syntax and retains the firewall + least-privilege credential gate.
             server_settings["default_transaction_read_only"] = "on"
+            # Keep string-literal parsing independent of a source database's
+            # cluster/session default. The SQL firewall and PostgreSQL must
+            # interpret backslashes the same way before the query is submitted.
+            server_settings["standard_conforming_strings"] = "on"
         return create_async_engine(
             url,
             pool_size=_POOL_SIZE,
@@ -171,6 +175,18 @@ class PostgresAdapter(EngineAdapter):
         async with engine.begin() as db:
             # SET LOCAL cannot be parameterized; timeout_ms validated to 1..300000.
             await db.execute(text(f"SET LOCAL statement_timeout = {timeout_ms}"))
+            if self.engine_type == "POSTGRESQL":
+                # The connection-level server setting protects newly opened pooled
+                # connections. Reassert and verify it inside every transaction as
+                # the last boundary before a caller value is bound and submitted.
+                # If a proxy, role, or source policy prevents the setting, fail
+                # closed rather than execute under backslash-escape semantics that
+                # differ from the firewall's parser.
+                await db.execute(text("SET LOCAL standard_conforming_strings = on"))
+                setting = await db.execute(text("SHOW standard_conforming_strings"))
+                if str(setting.scalar_one()).lower() != "on":
+                    logger.error("standard_conforming_strings_verification_failed")
+                    raise RuntimeError("standard_conforming_strings is not active")
             # Redshift Serverless ignores search_path set via asyncpg server_settings
             # on connection startup, so set it per-transaction here. SET search_path
             # cannot be parameterized (identifiers were validated above).

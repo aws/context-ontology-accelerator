@@ -221,17 +221,18 @@ case $? in
 esac
 
 # ── 7. Lambda reserved-concurrency headroom (requires AWS credentials) ────
-# The VKG-reload and doc-preprocessing Lambdas each reserve
-# `lambda_reserved_concurrency` (default 5) executions. Lambda refuses ANY
-# reservation that would drop account-wide unreserved concurrency below its
-# floor of 10 — the reduced default AWS applies to some new accounts. We check
-# ACTUAL unreserved headroom (not the raw L-B99A9384 quota) because other
-# functions' existing reservations already reduce it. Without this, deploy runs
-# ~30 min then fails and rolls back on coa-dev-vkg / coa-dev-sources.
+# The VKG-reload Lambda reserves `lambda_reserved_concurrency` (default 5)
+# executions. Document preprocessing runs on ECS Fargate and consumes no Lambda
+# concurrency. Lambda refuses ANY reservation that would drop account-wide
+# unreserved concurrency below its floor of 10 — the reduced default AWS applies
+# to some new accounts. We check ACTUAL unreserved headroom (not the raw
+# L-B99A9384 quota) because other functions' existing reservations already
+# reduce it. Without this, deploy runs ~30 min then fails and rolls back on
+# coa-dev-vkg.
 RESERVED_PER_FN="${SCL_LAMBDA_RESERVED_CONCURRENCY:-5}"
 if [[ "$RESERVED_PER_FN" =~ ^[0-9]+$ ]] && [ "$RESERVED_PER_FN" -gt 0 ]; then
   if command -v aws >/dev/null 2>&1 && aws sts get-caller-identity >/dev/null 2>&1; then
-    NUM_RESERVED_FNS=2 # VkgReloadFn + SourcesPreProcessingFn
+    NUM_RESERVED_FNS=1 # VkgReloadFn
     NEEDED=$((RESERVED_PER_FN * NUM_RESERVED_FNS))
     MIN_UNRESERVED=10 # Lambda's hard floor; binding on reduced-quota accounts
     UNRESERVED=$(aws lambda get-account-settings --region "$REGION" \
@@ -300,6 +301,7 @@ _DEFAULT_LLM_MODEL_ID="us.anthropic.claude-sonnet-5"
 _DEFAULT_EMBED_MODEL_ID="us.cohere.embed-v4:0"
 _DEFAULT_INDUCTION_MODEL_ID="us.anthropic.claude-sonnet-5"
 _DEFAULT_CHAT_MODEL_ID="us.anthropic.claude-haiku-4-5-20251001-v1:0"
+_DEFAULT_VISION_MODEL_ID="global.anthropic.claude-sonnet-5-5"
 _CONFIG_PARAM="/${SCL_PREFIX:-coa}/config"
 
 # Geographies (as inference-profile prefixes) whose profiles are published in
@@ -339,6 +341,7 @@ _coa_resolve_model_ids() {
   _COA_DEFAULT_EMBED_MODEL_ID="$_DEFAULT_EMBED_MODEL_ID" \
   _COA_DEFAULT_INDUCTION_MODEL_ID="$_DEFAULT_INDUCTION_MODEL_ID" \
   _COA_DEFAULT_CHAT_MODEL_ID="$_DEFAULT_CHAT_MODEL_ID" \
+  _COA_DEFAULT_VISION_MODEL_ID="$_DEFAULT_VISION_MODEL_ID" \
   node -e '
     const fail = (message) => {
       console.error(message);
@@ -355,6 +358,22 @@ _coa_resolve_model_ids() {
       fail("config root must be an object");
     }
 
+    const configuredValue = (key) => {
+      const value = Object.prototype.hasOwnProperty.call(config, key)
+        ? config[key]
+        : null;
+      if (value === null || (typeof value === "string" && /^\s*$/.test(value))) {
+        return null;
+      }
+      if (typeof value !== "string") {
+        fail(`${key} must be a string`);
+      }
+      if (/\s/.test(value)) {
+        fail(`${key} must not contain whitespace`);
+      }
+      return value;
+    };
+
     const defaults = [
       ["bedrockLlmModelId", process.env._COA_DEFAULT_LLM_MODEL_ID],
       ["bedrockEmbedModelId", process.env._COA_DEFAULT_EMBED_MODEL_ID],
@@ -362,23 +381,21 @@ _coa_resolve_model_ids() {
       ["bedrockChatModelId", process.env._COA_DEFAULT_CHAT_MODEL_ID],
     ];
     const rows = defaults.map(([key, fallback]) => {
-      const value = Object.prototype.hasOwnProperty.call(config, key)
-        ? config[key]
-        : null;
-      if (value === null) {
-        return [key, fallback, "default"];
-      }
-      if (typeof value !== "string") {
-        fail(`${key} must be a string`);
-      }
-      if (/^\s*$/.test(value)) {
-        return [key, fallback, "default"];
-      }
-      if (/\s/.test(value)) {
-        fail(`${key} must not contain whitespace`);
-      }
-      return [key, value, "config"];
+      const value = configuredValue(key);
+      return value === null
+        ? [key, fallback, "default"]
+        : [key, value, "config"];
     });
+    const vision = configuredValue("bedrockVisionModelId");
+    rows.push(
+      vision !== null
+        ? ["bedrockVisionModelId", vision, "config"]
+        : [
+            "bedrockVisionModelId",
+            process.env._COA_DEFAULT_VISION_MODEL_ID,
+            "default",
+          ],
+    );
     process.stdout.write(`${rows.map((row) => row.join("\t")).join("\n")}\n`);
   ' "$1"
 }

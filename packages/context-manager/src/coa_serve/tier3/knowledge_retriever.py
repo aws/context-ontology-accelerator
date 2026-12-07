@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from ..lexical.baseline_retriever import BaselineLexicalRetriever
     from ..lexical.strategies import RetrieverStrategy
 
+from ..run_scope import SOURCE_INVENTORY_UNAVAILABLE, SOURCE_INVENTORY_UNAVAILABLE_DETAIL
 from ..step_ids import StepId
 from ..trace import TraceCollector, client_error_detail
 from .graph_traverser import GraphTraverser
@@ -50,6 +51,10 @@ def _float_env(name: str, default: float) -> float:
 
 _PER_SOURCE_TIMEOUT_S = _float_env("TIER3_PER_SOURCE_TIMEOUT_S", 10.0)
 VECTOR_SEARCH_TIMEOUT_S = _float_env("TIER3_VECTOR_TIMEOUT", _PER_SOURCE_TIMEOUT_S)
+# Passages a "list every X" question reads on the standard path (the retriever caps it
+# at its own maximum); the synthesis then keeps one per document.
+# Configured through ``TIER3_EXHAUSTIVE_TOP_K`` (config.py); this is the default.
+EXHAUSTIVE_TOP_K = 50
 GRAPH_TRAVERSE_TIMEOUT_S = _float_env("TIER3_GRAPH_TIMEOUT", _PER_SOURCE_TIMEOUT_S)
 # Bound on the follow-up language detection (one short model call). The language
 # is advisory: when it does not arrive in time, synthesis uses the generic
@@ -194,6 +199,17 @@ class Tier3Result:
     # caller opts in via ``options.includeDebugInfo`` — see the assembler.
     query_used: str | None = None
     sparql_generated: str | None = None
+    # The synthesizer emitted its "could not answer from the context" marker: none of
+    # the retrieved passages addressed the question (distinct from a guardrail block and
+    # from a partial answer). The orchestrator's single-tier knowledge path treats this
+    # like "found nothing" and gives the question one deep-reasoning attempt.
+    could_not_answer: bool = False
+    # The synthesizer emitted its [INSUFFICIENT_CONTEXT] marker: some retrieved passages
+    # were relevant but did not contain the fact the question asked for, so the answer
+    # hedged. The orchestrator's single-tier knowledge path escalates it to one
+    # deep-reasoning attempt, the same as ``could_not_answer``. A correct
+    # bounded answer does not set it.
+    insufficient_context: bool = False
 
 
 class KnowledgeRetriever:
@@ -205,6 +221,7 @@ class KnowledgeRetriever:
         graph_traverser: GraphTraverser | None,
         synthesizer: Synthesizer,
         lexical_retriever: BaselineLexicalRetriever | None = None,
+        exhaustive_top_k: int = EXHAUSTIVE_TOP_K,
     ):
         """Wire the retrieval sources and synthesizer for Tier 3.
 
@@ -213,7 +230,9 @@ class KnowledgeRetriever:
             graph_traverser: Optional Neptune graph traverser.
             synthesizer: LLM synthesizer that composes the final answer.
             lexical_retriever: Optional graphrag lexical baseline retriever.
+            exhaustive_top_k: Passages an enumeration reads (``TIER3_EXHAUSTIVE_TOP_K``).
         """
+        self._exhaustive_top_k = exhaustive_top_k
         self._vector = vector_retriever
         self._graph = graph_traverser
         self._synthesizer = synthesizer
@@ -234,6 +253,10 @@ class KnowledgeRetriever:
         """
         return self._lexical is not None
 
+    def set_lexical_retriever(self, lexical_retriever: BaselineLexicalRetriever | None) -> None:
+        """Set the lexical baseline retriever, which ``main`` builds for the query path after the rest of serve."""
+        self._lexical = lexical_retriever
+
     async def resolve(
         self,
         query: str,
@@ -250,6 +273,7 @@ class KnowledgeRetriever:
         retriever_strategy: RetrieverStrategy | None = None,
         model_id: str | None = None,
         hide_governed: bool = False,
+        exhaustive: bool = False,
     ) -> Tier3Result:
         """Run parallel retrieval and synthesize a response.
 
@@ -269,7 +293,10 @@ class KnowledgeRetriever:
                 ignored entirely on the hand-rolled path.
             model_id: Optional per-call LLM model override for synthesis.
             hide_governed: For a caller whose grant declares ``allowedMetrics``: traverse without the
-                governed-metrics graph.
+                governed-metrics graph, so no hidden metric's name reaches the synthesis prompt.
+            exhaustive: A "list every X" question: the vector search reads up to
+                ``EXHAUSTIVE_TOP_K`` passages and the synthesis keeps one per document
+                (the synthesizer's per-document window), so the answer can cover the set.
 
         Returns:
             Tier3Result with synthesized answer, supporting content, and trace.
@@ -309,7 +336,10 @@ class KnowledgeRetriever:
             coros.append(("graph_traverse", graph_coro))
 
         if embedding is not None and self._vector is not None:
-            coros.append(("vector_search", self._vector.search(embedding, namespace)))
+            if exhaustive:
+                coros.append(("vector_search", self._vector.search(embedding, namespace, top_k=self._exhaustive_top_k)))
+            else:
+                coros.append(("vector_search", self._vector.search(embedding, namespace)))
 
         results: dict[str, tuple[Any, int]] = {}
         degraded_sources: list[dict] = []
@@ -444,6 +474,7 @@ class KnowledgeRetriever:
                     on_token=on_token,
                     model_id=model_id,
                     **language,
+                    **({"exhaustive": True} if exhaustive else {}),
                 )
             else:
                 synthesis = await self._synthesizer.synthesize(
@@ -455,6 +486,7 @@ class KnowledgeRetriever:
                     conversation_history=conversation_history,
                     model_id=model_id,
                     **language,
+                    **({"exhaustive": True} if exhaustive else {}),
                 )
             trace_steps.append(
                 {
@@ -500,6 +532,8 @@ class KnowledgeRetriever:
             guardrail_blocked=synthesis.guardrail_blocked,
             trace_steps=tuple(trace_steps),
             degraded_sources=tuple(degraded_sources),
+            could_not_answer=synthesis.could_not_answer,
+            insufficient_context=synthesis.insufficient_context,
         )
 
     async def _resolve_via_lexical(
@@ -557,6 +591,14 @@ class KnowledgeRetriever:
                         "source": StepId.LEXICAL_BASELINE_RETRIEVE,
                         "reason": "missing_document_provenance",
                         "detail": f"dropped {dropped_chunk_count} anonymous or malformed document chunks",
+                    }
+                )
+            if getattr(baseline_result, "source_inventory_unavailable", False):
+                degraded_sources.append(
+                    {
+                        "source": StepId.LEXICAL_BASELINE_RETRIEVE,
+                        "reason": SOURCE_INVENTORY_UNAVAILABLE,
+                        "detail": SOURCE_INVENTORY_UNAVAILABLE_DETAIL,
                     }
                 )
             if getattr(baseline_result, "scores_unranked", False):
@@ -662,6 +704,8 @@ class KnowledgeRetriever:
             guardrail_blocked=synthesis.guardrail_blocked,
             trace_steps=tuple(trace_steps),
             degraded_sources=tuple(degraded_sources),
+            could_not_answer=synthesis.could_not_answer,
+            insufficient_context=synthesis.insufficient_context,
         )
 
     async def _resolve_answer_language(
@@ -749,6 +793,10 @@ class KnowledgeRetriever:
             status = "timeout"
             detail = f"Exceeded {timeout_s}s timeout"
             degraded_sources.append({"source": source_name, "reason": "timeout", "detail": detail})
+        elif getattr(result, "source_inventory_unavailable", False):
+            status = "degraded"
+            detail = SOURCE_INVENTORY_UNAVAILABLE_DETAIL
+            degraded_sources.append({"source": source_name, "reason": SOURCE_INVENTORY_UNAVAILABLE, "detail": detail})
         elif is_error:
             status = "error"
             detail = "retrieval_error"

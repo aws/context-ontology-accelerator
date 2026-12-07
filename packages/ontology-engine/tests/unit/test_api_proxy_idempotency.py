@@ -149,6 +149,12 @@ _WRAPPED_RESOURCES = [
     "/namespaces/{namespaceId}/ontology/foundational/{key}/load",
     "/namespaces/{namespaceId}/proposals/{proposalId}/infer-constraints",
     "/namespaces/{namespaceId}/proposals/{proposalId}/validate",
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/messages",
+    "/namespaces/{namespaceId}/rules",
+    "/namespaces/{namespaceId}/rules/infer",
+    "/namespaces/{namespaceId}/rules/import",
+    "/namespaces/{namespaceId}/rules/dry-run",
+    "/namespaces/{namespaceId}/rules/publish",
 ]
 
 

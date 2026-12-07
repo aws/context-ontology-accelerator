@@ -18,6 +18,21 @@ logger = structlog.get_logger(__name__)
 # Returned by get_caller_identity when the event carries no caller identity.
 UNKNOWN_CALLER = "unknown"
 
+# The header a Smithy restJson1 client reads first to pick an error's modelled type. Without it the client falls back
+# to the body's ``code`` member (which ValidationError and ConflictError carry as a reason, such as ``in_use``) and
+# names the error after that reason.
+ERROR_TYPE_HEADER = "X-Amzn-ErrorType"
+
+# The common.smithy error shapes the control-plane service models, by the status each is answered with.
+MODELED_ERROR_TYPES: dict[int, str] = {
+    400: "ValidationError",
+    403: "AccessDeniedError",
+    404: "NotFoundError",
+    409: "ConflictError",
+    500: "InternalServerError",
+    503: "ServiceUnavailableError",
+}
+
 
 def _get_allowed_origin() -> str:
     origin = os.environ.get("ALLOWED_ORIGIN", "")
@@ -35,6 +50,8 @@ def cors_headers() -> dict[str, str]:
         "Access-Control-Allow-Origin": _get_allowed_origin(),
         "Access-Control-Allow-Headers": "Content-Type,Authorization",
         "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS",
+        # Lets a browser client read the modelled error type on a cross-origin error response.
+        "Access-Control-Expose-Headers": "x-amzn-ErrorType",
     }
 
 
@@ -44,6 +61,20 @@ def api_response(status: int, body: dict, extra_headers: dict | None = None) -> 
     if extra_headers:
         headers.update(extra_headers)
     return {"statusCode": status, "headers": headers, "body": json.dumps(body, default=str)}
+
+
+def modeled_error_headers(status: int) -> dict[str, str]:
+    """``X-Amzn-ErrorType`` naming the modelled error shape answered with ``status``; empty for any other status."""
+    error_type = MODELED_ERROR_TYPES.get(status)
+    return {ERROR_TYPE_HEADER: error_type} if error_type else {}
+
+
+def with_modeled_error_type(response: dict[str, Any]) -> dict[str, Any]:
+    """``response`` with ``X-Amzn-ErrorType`` added when its status is a modelled error's and it names none yet."""
+    headers = modeled_error_headers(response.get("statusCode", 0))
+    if not headers or ERROR_TYPE_HEADER in (response.get("headers") or {}):
+        return response
+    return {**response, "headers": {**(response.get("headers") or {}), **headers}}
 
 
 def iso_to_epoch(value: Any) -> int | Any:

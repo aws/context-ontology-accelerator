@@ -60,6 +60,7 @@ def test_duplicate_induction_sets_duplicate_of_on_inmemory_job() -> None:
             ],
         ),
         patch("coa_ontology.induce_catalog.dynamo_store") as mock_dynamo,
+        patch("coa_ontology.induce_catalog.emit_induction_job_metrics"),
     ):
         mock_dynamo.list_proposals.return_value = [existing_accepted]
         mock_dynamo.update_job_status.return_value = None
@@ -143,6 +144,7 @@ def test_fk_into_another_schema_is_not_a_duplicate() -> None:
         ),
         patch("coa_ontology.induce_catalog._catalog_to_tables", return_value=_tables("MARKETING")),
         patch("coa_ontology.induce_catalog.dynamo_store") as mock_dynamo,
+        patch("coa_ontology.induce_catalog.emit_induction_job_metrics"),
     ):
         mock_dynamo.list_proposals.return_value = [
             {

@@ -1,6 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+import { vi } from "vitest";
 import { normalizeResponse } from "./normalize-response";
 
 describe("normalizeResponse", () => {
@@ -72,13 +73,19 @@ describe("normalizeResponse", () => {
       expect(normalized!.result.tier).toBe(0);
     });
 
-    it("fills default confidence when confidence is missing", () => {
+    it("keeps a missing confidence score missing, not 0", () => {
       const normalized = normalizeResponse(minimalRaw);
-      expect(normalized!.result.confidence).toEqual({
-        score: 0,
-        rationale: "",
-      });
+      expect(normalized!.result.confidence).toEqual({ rationale: "" });
+      expect(normalized!.result.confidence.score).toBeUndefined();
     });
+
+    it.each([{ rationale: "No metric" }, { score: "0.9" }, { score: null }])(
+      "keeps a score that is missing or not a number missing: %j",
+      (confidence) => {
+        const normalized = normalizeResponse({ result: { confidence } });
+        expect(normalized!.result.confidence.score).toBeUndefined();
+      },
+    );
 
     it("fills default confidence fields when confidence is partial", () => {
       const normalized = normalizeResponse({
@@ -90,14 +97,11 @@ describe("normalizeResponse", () => {
       });
     });
 
-    it("fills default confidence when confidence is not an object", () => {
+    it("keeps the score missing when confidence is not an object", () => {
       const normalized = normalizeResponse({
         result: { confidence: "high" },
       });
-      expect(normalized!.result.confidence).toEqual({
-        score: 0,
-        rationale: "",
-      });
+      expect(normalized!.result.confidence).toEqual({ rationale: "" });
     });
 
     it("fills default empty trace array when trace is missing", () => {
@@ -119,18 +123,51 @@ describe("normalizeResponse", () => {
   });
 
   describe("preserves valid fields", () => {
-    it("preserves executionMode 'deep-reasoning'", () => {
+    it("preserves synthesizedAnswer", () => {
       const normalized = normalizeResponse({
-        result: { executionMode: "deep-reasoning" },
+        result: { synthesizedAnswer: "The loss ratio is 71.3%" },
       });
-      expect(normalized!.result.executionMode).toBe("deep-reasoning");
+      expect(normalized!.result.synthesizedAnswer).toBe(
+        "The loss ratio is 71.3%",
+      );
     });
 
-    it("preserves executionMode 'standard'", () => {
+    it("preserves resultRows", () => {
+      const rows = [{ claim_id: "CL-001", amount: 1000 }];
       const normalized = normalizeResponse({
-        result: { executionMode: "standard" },
+        result: { resultRows: rows },
       });
-      expect(normalized!.result.executionMode).toBe("standard");
+      expect(normalized!.result.resultRows).toEqual(rows);
+    });
+
+    it("preserves queryUsed", () => {
+      const normalized = normalizeResponse({
+        result: { queryUsed: "SELECT * FROM claims" },
+      });
+      expect(normalized!.result.queryUsed).toBe("SELECT * FROM claims");
+    });
+
+    it("preserves sparqlGenerated", () => {
+      const normalized = normalizeResponse({
+        result: { sparqlGenerated: "SELECT ?x WHERE { ?x rdf:type :Claim }" },
+      });
+      expect(normalized!.result.sparqlGenerated).toBe(
+        "SELECT ?x WHERE { ?x rdf:type :Claim }",
+      );
+    });
+
+    it.each([
+      [
+        "preserves executionMode 'deep-reasoning'",
+        "deep-reasoning",
+        "deep-reasoning",
+      ],
+      ["preserves executionMode 'standard'", "standard", "standard"],
+    ] as const)("%s", (_title, caseExecutionMode, expected) => {
+      const normalized = normalizeResponse({
+        result: { executionMode: caseExecutionMode },
+      });
+      expect(normalized!.result.executionMode).toBe(expected);
     });
 
     it("omits executionMode when absent (Standard falls back to tier labels)", () => {
@@ -233,5 +270,120 @@ describe("normalizeResponse", () => {
         modelId: "claude-3-sonnet",
       });
     });
+  });
+
+  describe("clarification", () => {
+    const base = {
+      tier: 0,
+      confidence: { score: 0, rationale: "" },
+      trace: [],
+    };
+    const option = (id: string) => ({ id, label: `L${id}`, query: `Q${id}` });
+    const clarification = {
+      clarificationId: "clr_1",
+      question: "Which?",
+      options: [option("1"), option("2")],
+    };
+
+    it("keeps a well-formed clarification", () => {
+      const normalized = normalizeResponse({
+        result: { ...base, clarification },
+      });
+      expect(normalized?.result.clarification).toEqual(clarification);
+    });
+
+    it("keeps five options, the contract's maximum", () => {
+      const five = {
+        ...clarification,
+        options: ["1", "2", "3", "4", "5"].map(option),
+      };
+      const normalized = normalizeResponse({
+        result: { ...base, clarification: five },
+      });
+      expect(normalized?.result.clarification?.options).toHaveLength(5);
+    });
+
+    it("keeps only the contract's fields", () => {
+      const normalized = normalizeResponse({
+        result: {
+          ...base,
+          clarification: {
+            ...clarification,
+            extra: "x",
+            options: [{ ...option("1"), extra: 1 }, option("2")],
+          },
+        },
+      });
+      expect(normalized?.result.clarification).toEqual(clarification);
+    });
+
+    it("logs a dropped clarification without its text, and stays quiet when there is none", () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      normalizeResponse({
+        requestId: "req-1",
+        result: {
+          ...base,
+          clarification: { ...clarification, question: "SECRET", options: [] },
+        },
+      });
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0][1]).toEqual({ requestId: "req-1" });
+      expect(JSON.stringify(warn.mock.calls)).not.toContain("SECRET");
+      warn.mockClear();
+      normalizeResponse({ result: { ...base } });
+      normalizeResponse({ result: { ...base, clarification: null } });
+      normalizeResponse({ result: { ...base, clarification } });
+      expect(warn).not.toHaveBeenCalled();
+      warn.mockRestore();
+    });
+
+    it.each([
+      ["one option", { ...clarification, options: [option("1")] }],
+      [
+        "six options",
+        {
+          ...clarification,
+          options: ["1", "2", "3", "4", "5", "6"].map(option),
+        },
+      ],
+      ["no id", { ...clarification, clarificationId: "" }],
+      ["no question", { ...clarification, question: 7 }],
+      [
+        "an option with no query",
+        { ...clarification, options: [option("1"), { id: "2", label: "L" }] },
+      ],
+      ["options not a list", { ...clarification, options: "1,2" }],
+      ["not an object", "clr_1"],
+    ])("drops a clarification with %s", (_name, value) => {
+      const normalized = normalizeResponse({
+        result: { ...base, clarification: value },
+      });
+      expect(normalized?.result).not.toHaveProperty("clarification");
+    });
+  });
+
+  it("keeps well-formed sub-answers and SQL sources for citation markers", () => {
+    const normalized = normalizeResponse({
+      result: {
+        tier: 0,
+        confidence: { score: 1, rationale: "" },
+        synthesizedAnswer: "AK [^sub:1]",
+        subAnswers: [
+          { id: "sq1", question: "Which state?", answer: "AK", tier: 2 },
+          { id: "", question: "no id" },
+          "not an object",
+        ],
+        sqlSources: [
+          { id: "sql:1", kind: "nl_to_sql", query: "SELECT 1" },
+          { query: "no id" },
+        ],
+      },
+    });
+    expect(normalized?.result.subAnswers).toEqual([
+      { id: "sq1", question: "Which state?", answer: "AK" },
+    ]);
+    expect(normalized?.result.sqlSources).toEqual([
+      { id: "sql:1", query: "SELECT 1" },
+    ]);
   });
 });

@@ -77,6 +77,10 @@ class DataSourceLookup:
         """
         return set()
 
+    def get_primary_key(self, data_source_id: str, table_name: str) -> list[str] | None:
+        """The table's known primary-key columns (from the scan), or ``None`` when unknown."""
+        return None
+
     def table_rejection_reason(self, data_source_id: str, table_name: str) -> str | None:
         """Why the last ``table_exists`` call for this name returned False.
 
@@ -419,6 +423,13 @@ class SmusCatalogDataSourceLookup(DataSourceLookup):
         self._ensure_names_loaded(data_source_id)
         return set(self._names_by_source.get(data_source_id, {}))
 
+    def get_primary_key(self, data_source_id: str, table_name: str) -> list[str] | None:
+        """Primary-key columns of the approved table, as recorded by the scan; None if unknown."""
+        table = self._approved_table(data_source_id, table_name)
+        if table is None or not table.primary_key.columns:
+            return None
+        return list(table.primary_key.columns)
+
     def get_table_columns(self, data_source_id: str, table_name: str) -> list[ColumnMetadata] | None:
         """Return the approved column metadata, or None if the source or table is unknown.
 
@@ -446,14 +457,14 @@ class NeptuneOntologyLookup(OntologyLookup):
         from coa_metrics.neptune_client import (
             OWL,
             RDF,
-            _esc,
             _iri,
+            _literal,
             _resolve_graph_base,
             _sparql_query,
         )
 
         self._iri = _iri
-        self._esc = _esc
+        self._literal = _literal
         self._sparql_query = _sparql_query
         self._resolve_graph_base = _resolve_graph_base
         self._OWL = OWL
@@ -470,7 +481,7 @@ class NeptuneOntologyLookup(OntologyLookup):
           GRAPH ?g {{
             {self._iri(class_uri)} {self._iri(self._RDF + "type")} {self._iri(self._OWL + "Class")} .
           }}
-          FILTER(STRSTARTS(STR(?g), "{self._esc(ns_prefix)}"))
+          FILTER(STRSTARTS(STR(?g), {self._literal(ns_prefix)}))
         }}
         """
         try:

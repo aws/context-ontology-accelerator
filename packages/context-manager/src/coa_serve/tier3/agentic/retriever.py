@@ -26,7 +26,7 @@ import contextlib
 import re
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -42,22 +42,25 @@ from ..knowledge_retriever import Tier3Result, _has_document_provenance, _suppor
 from ..synthesizer import _NO_LANGUAGE_TAGS, fit_chunks_to_budget, synth_max_context_chars
 from .budget import BudgetClock
 from .context import AccumulatedContext
-from .controller import PendingSql, insufficiency_reason, take_pending_sql
+from .controller import PendingSql, _apply_shacl_hook, insufficiency_reason, take_pending_sql
 from .models import StopReason, SubQuestion
 from .tools.base import ToolResult
 from .tools.document_tool import DEFAULT_MAX_CHARS, DOCUMENT_CHUNK_PREFIX, rank_source_documents
 from .tools.document_tool import TOOL_NAME as READ_DOCUMENT_TOOL
 from .tools.find_documents_tool import TOOL_NAME as FIND_DOCUMENTS_TOOL
+from .tools.metric_tool import METRIC_LOOKUP_TOOL
 from .tools.ontology_tool import TOOL_NAME as ONTOLOGY_LOOKUP_TOOL
+from .tools.search_documents_tool import TOOL_NAME as SEARCH_DOCUMENTS_TOOL
 from .tools.structured_tool import NL_TO_SPARQL_TOOL, NL_TO_SQL_TOOL
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, no runtime/graphrag import
     from ...clients.base import LLMClient
     from ...trace import TraceCollector
+    from ..graph_traverser import GraphEntity
     from ..synthesizer import SynthesisResult, Synthesizer
     from ..vector_retriever import ChunkResult
     from .budget import AgenticBudgetConfig
-    from .controller import ReasoningController
+    from .controller import ReasoningController, ShaclHook
     from .decompose import DecompositionPlanner
     from .ontology import Ontology
     from .tools.registry import ToolRegistry
@@ -90,11 +93,16 @@ def _last_executed_queries(ctx: AccumulatedContext) -> tuple[str | None, str | N
 # cruder working answer.
 _MIN_SYNTHESIS_TIMEOUT_S = 60.0
 
+# Per-text budget for screening the planner's working answer with the retrieval
+# guardrail before it reaches synthesis or becomes the timeout fallback. Matches
+# the chunk screener's per-chunk budget (chunk_screener._DEFAULT_TIMEOUT_MS).
+_WORKING_ANSWER_SCREEN_TIMEOUT_S = 2.0
+
 # Tools withheld from the planner on a namespace with no structured source. Only
 # the structured (DATABASE-backed) tools belong here — retrieval over document
 # chunks / the graph is always applicable. Kept as a module constant so the gate
 # and the factory agree on exactly which tools are "structured".
-_STRUCTURED_TOOL_NAMES: frozenset[str] = frozenset({NL_TO_SQL_TOOL, NL_TO_SPARQL_TOOL})
+_STRUCTURED_TOOL_NAMES: frozenset[str] = frozenset({NL_TO_SQL_TOOL, NL_TO_SPARQL_TOOL, METRIC_LOOKUP_TOOL})
 
 # Tools withheld on a namespace with no UNSTRUCTURED (DOCUMENTS) source — the
 # mirror of the above. These all read the DOCUMENTS-derived chunk/topic vector
@@ -131,7 +139,8 @@ _UNSTRUCTURED_TOOL_NAMES: frozenset[str] = frozenset(
 # that does not ask for them on exactly the pre-existing tool set and prompt.
 #   • ``read_document`` — opt in with ``options.readDocument = true``.
 #   • ``find_documents`` — opt in with ``options.entityRouting = true``.
-_OPT_IN_TOOL_NAMES: frozenset[str] = frozenset({READ_DOCUMENT_TOOL, FIND_DOCUMENTS_TOOL})
+#   • ``search_documents`` — opt in with ``options.exhaustiveSearch = true``.
+_OPT_IN_TOOL_NAMES: frozenset[str] = frozenset({READ_DOCUMENT_TOOL, FIND_DOCUMENTS_TOOL, SEARCH_DOCUMENTS_TOOL})
 
 # ``options.ontologyLookupMode`` values. ``planner`` (the default, also used for an
 # absent or unrecognized value) leaves ontology_lookup as a planner-selectable tool.
@@ -258,6 +267,9 @@ class AgenticRetriever:
         embed_client: LLMClient | None = None,
         clock_source: Callable[[], float] = time.monotonic,
         final_semantic_search: bool = True,
+        synthesize_working_answer_only: bool = False,
+        synthesize_without_working_answer: bool = False,
+        chunk_screener: Any | None = None,
     ) -> None:
         """Wire the registry, controller, decomposer, synthesizer, budget, and flags."""
         self._registry = registry
@@ -268,6 +280,25 @@ class AgenticRetriever:
         self._embed_client = embed_client
         self._clock_source = clock_source
         self._final_semantic_search = final_semantic_search
+        # Same retrieval-guardrail screener the synthesizer gets. Held here so the
+        # planner's working answer — written from unscreened documents — is screened
+        # with it before synthesis or the timeout fallback (_screen_working_answer).
+        # None (no retrieval guardrail configured) leaves working-answer screening
+        # off, as chunk screening is off then too.
+        self._chunk_screener = chunk_screener
+        # Experiment flag (idea-2 ablation): when True, the final synthesis is
+        # given ONLY the agent's grounded running best-guess (working_answer) and
+        # NONE of the gathered chunks/entities — to measure how good the interim
+        # grounded answer alone is, versus full synthesis over the chunk set. The
+        # reasoning loop still runs identically; only what synthesis SEES changes.
+        self._synthesize_working_answer_only = synthesize_working_answer_only
+        # Experiment flag (idea-2 ablation, complement of the above): when True, the
+        # final synthesis is given the full chunks/entities but NOT the working_answer
+        # (no <agent_preliminary_findings> block). Ideas 3 and 4 — and the working
+        # answer's influence on the reasoning LOOP (it is still computed by assess()
+        # and fed back into the planner each step) — are unchanged. Isolates whether
+        # injecting the interim answer into the FINAL synthesis helps/hurts/no-ops.
+        self._synthesize_without_working_answer = synthesize_without_working_answer
 
     async def resolve(
         self,
@@ -290,6 +321,8 @@ class AgenticRetriever:
         options: dict | None = None,
         model_id: str | None = None,
         schema_visible: bool = False,
+        shacl_hook: ShaclHook | None = None,
+        exhaustive: bool = False,
         **_: Any,
     ) -> Tier3Result:
         """Run one agentic reasoning session and synthesize a best-effort answer.
@@ -299,13 +332,50 @@ class AgenticRetriever:
         (``entity_uris``, ``tier2_sparql_hint``, ``structured_data``,
         ``retriever_strategy``) are accepted for signature parity and ignored.
 
-        Every Tool invocation, Sub_Question and Exploration_Branch is scoped to
-        ``namespace``. ``has_structured_source`` / ``has_unstructured_source`` withhold
-        the structured (SQL/SPARQL) or chunk/topic vector tools from the planner when
-        False, and ``exclude_tools`` withholds more for this request
-        (``options.excludeTools``). ``schema_visible`` (``includeDebugInfo`` plus
-        ``viewSource``, resolved by the orchestrator) is the only way the answer may
-        name the tables and columns behind its numbers.
+        Args:
+            query: The natural-language question to resolve.
+            namespace: The originating request Namespace; every Tool invocation,
+                Sub_Question, and Exploration_Branch in the session is scoped to it
+                (Req 1.5).
+            embedding: Optional pre-computed query embedding (passed through to the
+                planner / tools; the session does not require it).
+            entity_uris: Accepted for ``KnowledgeRetriever.resolve`` signature
+                parity; ignored by the agentic path.
+            tier2_sparql_hint: Accepted for signature parity; ignored.
+            catalog_summary: Optional metric definitions supplied to synthesis.
+            structured_data: Accepted for signature parity; ignored (the agentic
+                path gathers its own structured rows via the structured tools).
+            conversation_history: Optional prior turns supplied to synthesis.
+            on_token: Optional streaming callback for synthesis tokens.
+            trace: The session :class:`TraceCollector`; one is created when absent.
+            retriever_strategy: Accepted for signature parity; ignored.
+            has_structured_source: Whether the namespace has a DATABASE source; when
+                False the structured (SQL/SPARQL) tools are withheld from the planner.
+            has_unstructured_source: Whether the namespace has a DOCUMENTS source;
+                when False the chunk/topic vector tools are withheld from the planner.
+            exclude_tools: Additional tool names to withhold from the planner for
+                this request (per-request ablation via ``options.excludeTools``).
+            profile: Optional authenticated caller profile threaded to the tools
+                out-of-band (e.g. for structured-query authorization).
+            options: Optional per-request options bag threaded to the tools
+                out-of-band.
+            model_id: Optional per-request model id override for synthesis / tools.
+            schema_visible: Whether the caller may see generated SQL (resolved by the
+                orchestrator: ``includeDebugInfo`` plus ``viewSource``). Only then may
+                the answer name the tables and columns behind its numbers.
+            shacl_hook: Optional SHACL validator threaded into the reasoning
+                loop; validates each structured tool's ``(rows, columns)`` against
+                the published shapes (informational), and withholds flagged rows
+                when per-request blocking is on — consistent with Standard mode.
+                ``None`` disables agentic validation.
+            exhaustive: The router's enumeration flag. Diversifies the final
+                synthesis window to one chunk per distinct document.
+
+        Returns:
+            A :class:`Tier3Result` with ``synthesized_answer``,
+            ``supporting_content``, ``graph_context``, ``confidence``,
+            ``guardrail_blocked``, ``degraded_sources``, and ``partial`` populated
+            per Requirements 1.4, 7, 8, and 9.
         """
         if trace is None:
             from ...trace import TraceCollector as _TraceCollector
@@ -336,6 +406,9 @@ class AgenticRetriever:
         # caller who may see the generated SQL itself (includeDebugInfo + viewSource,
         # resolved by the orchestrator). Never read from request options.
         ctx.schema_visible = schema_visible is True
+        # The router flagged an enumeration over a document set: carried to the final
+        # synthesis so it diversifies the screened window to one chunk per document.
+        ctx.exhaustive = exhaustive is True
         # options.singleCallSteps: one model call per loop step (the next-step call
         # also decides when to stop) instead of a step call plus a sufficiency call.
         ctx.single_call_steps = opts.get("singleCallSteps") is True
@@ -379,6 +452,11 @@ class AgenticRetriever:
                 variant = getattr(self._registry.get(READ_DOCUMENT_TOOL), "anchored_variant", None)
                 if callable(variant):
                     overrides[READ_DOCUMENT_TOOL] = variant()
+        # options.exhaustiveSearch: offer the breadth-first, dedup-by-document search
+        # for exhaustive-aggregation questions. Reads the chunk index, so it needs a
+        # DOCUMENTS source; withheld otherwise (stays in option_gated).
+        if opts.get("exhaustiveSearch") is True and has_unstructured_source:
+            option_gated -= {SEARCH_DOCUMENTS_TOOL}
         # options.sqlWithEvidence: nl_to_sql hands the gathered document evidence
         # (read windows, raw mentions, top chunks) to the SQL writer.
         if opts.get("sqlWithEvidence") is True:
@@ -400,8 +478,19 @@ class AgenticRetriever:
             variant = getattr(current, "revision_variant", None)
             if callable(variant):
                 overrides[NL_TO_SQL_TOOL] = variant()
-        if overrides:
-            tools = _RequestTools(self._registry, overrides)
+        # metric_lookup is offered only with a catalogue to name from: the namespace's
+        # governed metrics the caller's grant permits, listed in its description.
+        # Looked up with getattr: the other lookups above run only under an option,
+        # this one on every request, and a registry need not provide get().
+        get_tool = getattr(self._registry, "get", None)
+        metric_tool = get_tool(METRIC_LOOKUP_TOOL) if callable(get_tool) else None
+        # Whether the first pass may fetch the governed metric: a structured source and the
+        # tool not withheld by composition/ablation. NOT conditioned on the catalogue — an
+        # empty catalogue (the caller's grant permits none of the namespace's metrics) must
+        # still run the fetch, so a question that matches a governed metric is denied here
+        # exactly as Tier 1 denies it, instead of being answered by nl_to_sql. The empty
+        # catalogue only hides the tool from the planner (see the override built below).
+        metric_prefetch_allowed = has_structured_source and METRIC_LOOKUP_TOOL not in requested_gated
 
         # options.ontologyLookupMode == "preload": resolve the ontology up front and
         # take the tool away from the planner. Only when the planner could have used
@@ -411,7 +500,6 @@ class AgenticRetriever:
             ontology_tool = self._registry.get(ONTOLOGY_LOOKUP_TOOL)
             if ontology_tool is not None:
                 option_gated |= {ONTOLOGY_LOOKUP_TOOL}
-        excluded_tools = requested_gated | option_gated
 
         # Out-of-band per-request context handed to every Tool invocation, NOT routed
         # through the planner's tool inputs (``validate_inputs`` rejects keys outside a
@@ -459,7 +547,18 @@ class AgenticRetriever:
             else None
         )
 
-        # 1. Decompose the question into >= 1 Sub_Questions. The
+        # Kick the catalogue read off concurrently (it may read Neptune on a cold or stale
+        # namespace). Created here, immediately before the decompose guard that cancels it,
+        # so a synchronous raise in the setup above cannot leak it; it is awaited after
+        # decomposition, below, so its I/O overlaps the concurrent work (decompose, the
+        # final search, the ontology preload) instead of delaying the request.
+        catalogue_task = (
+            asyncio.ensure_future(metric_tool.catalogue(namespace, profile))
+            if metric_tool is not None and metric_prefetch_allowed
+            else None
+        )
+
+        # 1. Decompose the question into >= 1 Sub_Questions (Req 13.1-13.3). The
         # decomposer is best-effort and never raises (it degrades to a single
         # Sub_Question), so no guard is needed here. The same call reports the
         # question's language, resolved once, so the planner and synthesizer are
@@ -475,10 +574,24 @@ class AgenticRetriever:
             else:
                 sub_questions, detected = await self._decomposer.decompose(query, trace), ""
         except BaseException:
-            # A cancelled request must not leave the ontology preload running.
+            # A cancelled request must not leave the preload or the catalogue read running.
             if ontology_preload is not None:
                 ontology_preload.cancel()
+            if catalogue_task is not None:
+                catalogue_task.cancel()
             raise
+        # Finalize the metric tool override now the catalogue read has completed (it ran
+        # concurrently with decomposition above). A non-empty catalogue is listed in the
+        # tool's description so the planner can name from it; an empty one withholds the
+        # tool from the planner — the first-pass fetch still runs and still grant-checks it.
+        metric_catalogue = await catalogue_task if catalogue_task is not None else []
+        if metric_catalogue:
+            overrides[METRIC_LOOKUP_TOOL] = metric_tool.for_request(metric_catalogue)
+        else:
+            option_gated |= {METRIC_LOOKUP_TOOL}
+        if overrides:
+            tools = _RequestTools(self._registry, overrides)
+        excluded_tools = requested_gated | option_gated
         # A tag that names no language (``und`` for a bare "CMP-3?") is not the
         # question's language. Treat it as undetected, as the standard path does, so a
         # follow-up keeps the generic directive and leans on the user's earlier questions.
@@ -546,11 +659,13 @@ class AgenticRetriever:
                     namespace=namespace,
                     tools=tools,
                     sql_allowed=has_structured_source and NL_TO_SQL_TOOL not in excluded_tools,
+                    metric_allowed=metric_prefetch_allowed,
                     read_allowed=has_unstructured_source and READ_DOCUMENT_TOOL not in excluded_tools,
                     tool_context=tool_context,
                     speculate=speculate,
                     speculative=speculative,
                     early_guard=fast_path,
+                    shacl_hook=shacl_hook,
                 )
                 if speculative:
                     trace.record(
@@ -578,10 +693,11 @@ class AgenticRetriever:
                     excluded_tools=excluded_tools,
                     tool_context=tool_context,
                     tools=tools,
+                    shacl_hook=shacl_hook,
                 )
             )
             # options.keepSlowSql: last chance for a late prefetch SQL; then stop waiting.
-            await take_pending_sql(ctx, trace)
+            await take_pending_sql(ctx, trace, shacl_hook=shacl_hook)
         finally:
             if ctx.pending_sql is not None:
                 ctx.pending_sql.cancel()
@@ -664,11 +780,13 @@ class AgenticRetriever:
             return
         ms = int((time.perf_counter() - start) * 1000)
         ctx.add(result)
+        if result.degraded_reason:
+            ctx.record_degraded(FIND_DOCUMENTS_TOOL, result.degraded_reason)
         matches = [i for i in result.items if isinstance(i, dict) and i.get("type") == "document_match"]
         ctx.add_document_matches(matches)
         trace.record(
             "find_documents_preload",
-            "success",
+            "degraded" if result.degraded_reason else "success",
             ms,
             detail=f"terms={terms}; {result.detail}"[:1500],
             tool_used=FIND_DOCUMENTS_TOOL,
@@ -688,29 +806,57 @@ class AgenticRetriever:
         sql_allowed: bool,
         read_allowed: bool,
         tool_context: dict,
+        metric_allowed: bool = False,
         speculate: Callable[[], Awaitable[Tier3Result]] | None = None,
         speculative: list[asyncio.Future] | None = None,
         early_guard: bool = False,
+        shacl_hook: ShaclHook | None = None,
     ) -> bool:
-        """Run the SQL writer on the whole question and read the top documents, concurrently.
+        """Run the SQL writer on the whole question, fetch its governed metric and read the top documents, concurrently.
 
-        Both start from what is already on the context (the routed name matches and
-        the baseline semantic search), outside the step budget. Then one sufficiency
+        All three start from what is already on the context (the routed name matches and
+        the baseline semantic search), outside the step budget. The governed metric is
+        fetched (``metric_lookup``) when Tier 1 would answer the whole question with one
+        metric (exactly one match and nothing the metric cannot express), so the figure
+        comes from its approved definition without spending a step. Then one sufficiency
         check: returns whether the loop should be skipped (the check's working answer
         is kept for synthesis either way). A failed SQL call or read just leaves
-        less evidence; the one exception that propagates is an SQL
-        :class:`AccessDeniedError` (as it does from the loop), after the document
-        reads have been cancelled.
+        less evidence; the one exception that propagates is an
+        :class:`AccessDeniedError` from the SQL or the metric (as it does from the loop),
+        after the other calls have been cancelled.
 
         ``options.fastPathSpeculation``: with ``speculate`` the answer is written
         while the check runs; on a passing check its task is appended to
         ``speculative`` (the caller returns it), otherwise it is cancelled. With
         ``early_guard`` a sufficiency guard that already holds the check back skips
         the check, and the loop starts at once.
+
+        ``shacl_hook``: when set, the prefetched NL→SQL ``(rows, columns)`` are
+        validated BEFORE accumulation — the SAME hook the main loop calls at
+        :meth:`ReasoningController._run_loop`. This closes the Deep-Reasoning
+        fast-path bypass: when the sufficiency check passes the main loop is
+        skipped, so without this call the prefetched rows would reach synthesis
+        without ever hitting SHACL row-validation. Records a ``shacl_validate``
+        trace step (informational, always), withholds flagged rows when per-request
+        blocking is on, and is fail-open — a hook error leaves the rows untouched.
         """
+        # Resolve the governed-metric match once, up front. By Tier 1's rule a matched
+        # metric answers the whole question on its own, so the SQL writer must not also
+        # compute it: its number could differ from the metric's approved figure, which is
+        # the deep-reasoning / standard-mode mismatch this is meant to remove. The metric
+        # fetch still runs and still enforces the grant, so a caller the matched metric's
+        # grant does not permit is denied here, exactly as Tier 1 denies them, rather than
+        # answered by nl_to_sql. A caller filtering through options.dimensions asked for a
+        # slice the metric run as defined does not give; leave that to the SQL writer.
+        metric_tool = tools.get(METRIC_LOOKUP_TOOL) if metric_allowed else None
+        if metric_tool is not None and (tool_context.get("options") or {}).get("dimensions"):
+            metric_tool = None
+        metric_name = await metric_tool.match_question(query, namespace) if metric_tool is not None else ""
 
         async def _sql() -> None:
-            tool = tools.get(NL_TO_SQL_TOOL) if sql_allowed else None
+            # A matched governed metric already answers the whole question (Tier 1's rule);
+            # don't also compute it with nl_to_sql.
+            tool = tools.get(NL_TO_SQL_TOOL) if sql_allowed and not metric_name else None
             if tool is None:
                 return
             start = time.perf_counter()
@@ -748,6 +894,16 @@ class AgenticRetriever:
                 trace.record("prefetch_sql", "error", ms, detail=type(exc).__name__, tool_used=NL_TO_SQL_TOOL)
                 return
             ms = int((time.perf_counter() - start) * 1000)
+            # Validate the prefetched structured rows BEFORE accumulation, the
+            # SAME hook the main loop calls (controller._run_loop). Without this the
+            # Deep-Reasoning fast path (sufficiency check passes → main loop skipped)
+            # would accumulate and synthesize over rows that never hit SHACL
+            # row-validation, silently bypassing a shaclBlocking constraint and
+            # diverging from Standard Tier-2. Records a ``shacl_validate`` step
+            # (informational), withholds flagged rows when per-request blocking is
+            # on, and is fail-open — a hook error leaves the rows untouched. A tool
+            # that returned no rows/columns self-skips (the hook is not called).
+            result = await _apply_shacl_hook(result, shacl_hook, trace, tool=NL_TO_SQL_TOOL, ctx=ctx)
             new_count = ctx.add(result)
             ctx.record_attempt(
                 NL_TO_SQL_TOOL, {"query": query}, new_count, "succeeded", "prefetch on the whole question"
@@ -768,15 +924,58 @@ class AgenticRetriever:
                     tool_context=tool_context,
                 )
 
-        sql_task, read_task = asyncio.ensure_future(_sql()), asyncio.ensure_future(_read())
-        try:
-            await asyncio.gather(sql_task, read_task)
-        except AccessDeniedError:
-            read_task.cancel()
-            await asyncio.gather(read_task, return_exceptions=True)
-            trace.record(
-                "prefetch_sql", "error", clock.elapsed_ms(), detail="AccessDeniedError", tool_used=NL_TO_SQL_TOOL
+        async def _metric() -> None:
+            if metric_tool is None or not metric_name:
+                return
+            name = metric_name
+            start = time.perf_counter()
+            try:
+                result = await asyncio.wait_for(
+                    metric_tool.invoke(namespace=namespace, **tool_context, metric=name),
+                    timeout=clock.tool_deadline_s(self._budget.per_tool_timeout_s),
+                )
+            except AccessDeniedError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - prefetch must never raise (Req 9.1)
+                ms = int((time.perf_counter() - start) * 1000)
+                ctx.record_degraded(METRIC_LOOKUP_TOOL, type(exc).__name__)
+                trace.record("prefetch_metric", "error", ms, detail=type(exc).__name__, tool_used=METRIC_LOOKUP_TOOL)
+                return
+            ms = int((time.perf_counter() - start) * 1000)
+            new_count = ctx.add(result)
+            # The tool reports a failed run as a degraded result, not an exception.
+            status = "degraded" if result.degraded_reason else "succeeded"
+            if result.degraded_reason:
+                ctx.record_degraded(METRIC_LOOKUP_TOOL, result.degraded_reason)
+            ctx.record_attempt(
+                METRIC_LOOKUP_TOOL, {"metric": name}, new_count, status, "prefetch of the matched governed metric"
             )
+            trace.record(
+                "prefetch_metric",
+                status if result.degraded_reason else "success",
+                ms,
+                detail=result.detail,
+                tool_used=METRIC_LOOKUP_TOOL,
+            )
+
+        metric_task = asyncio.ensure_future(_metric())
+        tasks = [asyncio.ensure_future(_sql()), metric_task, asyncio.ensure_future(_read())]
+        try:
+            await asyncio.gather(*tasks)
+        except AccessDeniedError:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            # Named after the call that was denied, the SQL or the governed metric.
+            metric_denied = (
+                metric_task.done()
+                and not metric_task.cancelled()
+                and isinstance(metric_task.exception(), AccessDeniedError)
+            )
+            step, tool_used = (
+                ("prefetch_metric", METRIC_LOOKUP_TOOL) if metric_denied else ("prefetch_sql", NL_TO_SQL_TOOL)
+            )
+            trace.record(step, "error", clock.elapsed_ms(), detail="AccessDeniedError", tool_used=tool_used)
             raise
         early = insufficiency_reason(ctx) if early_guard else ""
         if early:
@@ -811,7 +1010,15 @@ class AgenticRetriever:
                 check_task = None
             problem = (await check_task) if check_task is not None else ""
             if problem and await self._revise_prefetch_sql(
-                problem, query, ctx, clock, trace, namespace=namespace, tools=tools, tool_context=tool_context
+                problem,
+                query,
+                ctx,
+                clock,
+                trace,
+                namespace=namespace,
+                tools=tools,
+                tool_context=tool_context,
+                shacl_hook=shacl_hook,
             ):
                 # The working answer and the speculative answer were written from the
                 # rejected rows.
@@ -852,13 +1059,16 @@ class AgenticRetriever:
         namespace: str,
         tools: Any,
         tool_context: dict,
+        shacl_hook: ShaclHook | None = None,
     ) -> bool:
         """Rewrite the prefetch SQL once for a defect the result check named (options.sqlResultCheck).
 
         The previous SQL, its rows and ``problem`` go to the writer through the
         ``revise`` input (options.sqlRevision). When the new query returns rows they
         REPLACE the rejected ones (and its SQL replaces the rejected SQL in the log);
-        otherwise the old rows stay. Returns whether the rows were replaced. Raises
+        otherwise the old rows stay. The new rows go through ``shacl_hook`` first,
+        as every other SQL result does, so a row that blocking withholds never
+        replaces the checked ones. Returns whether the rows were replaced. Raises
         only an SQL :class:`AccessDeniedError`, as the first prefetch call does.
         """
         # The check's reason was written from the SQL and its rows, and the trace goes back
@@ -887,6 +1097,7 @@ class AgenticRetriever:
             trace.record("sql_result_revise", "error", ms, detail=type(exc).__name__, tool_used=NL_TO_SQL_TOOL)
             return False
         ms = int((time.perf_counter() - start) * 1000)
+        result = await _apply_shacl_hook(result, shacl_hook, trace, tool=NL_TO_SQL_TOOL, ctx=ctx)
         if not result.rows:
             trace.record("sql_result_revise", "success", ms, detail=f"no rows; kept the first result. {result.detail}")
             return False
@@ -971,10 +1182,14 @@ class AgenticRetriever:
             return
 
         async def _read(doc: Any, size: int) -> ToolResult:
+            # Pass BOTH the key and the doc_id when a document carries both: the key
+            # reads it directly in the common case, while the doc_id lets the tool
+            # bind to the right source when the key is shared by two document
+            # sources (an ambiguous bare key is otherwise refused and never read).
             inputs: dict[str, Any] = {"max_chars": size}
             if doc.source_key:
                 inputs["source_key"] = doc.source_key
-            else:
+            if doc.doc_id:
                 inputs["doc_id"] = doc.doc_id
             extra = {"accumulated_context": ctx, "sub_question": query} if anchored else {"offset": 0}
             return await tool.invoke(namespace=namespace, **tool_context, **extra, **inputs)
@@ -997,6 +1212,8 @@ class AgenticRetriever:
         read_keys: list[str] = []
         for (doc, _), result in zip(plan, results, strict=True):
             ref = doc.source_key or doc.doc_id
+            if not isinstance(result, BaseException) and result.degraded_reason:
+                ctx.record_degraded(READ_DOCUMENT_TOOL, result.degraded_reason)
             if isinstance(result, BaseException) or not getattr(result, "chunks", ()):
                 reason = type(result).__name__ if isinstance(result, BaseException) else result.detail
                 outcomes.append(f"{ref[:100]}: not read ({str(reason)[:80]})")
@@ -1081,6 +1298,7 @@ class AgenticRetriever:
         excluded_tools: frozenset[str] = frozenset(),
         tool_context: dict | None = None,
         tools: Any | None = None,
+        shacl_hook: ShaclHook | None = None,
     ) -> StopReason | None:
         """Run the initial Sub_Questions concurrently, merging results back.
 
@@ -1120,6 +1338,7 @@ class AgenticRetriever:
                     tool_context=tool_context,
                     sq_index=sq_index,
                     loop_index=loop_index,
+                    shacl_hook=shacl_hook,
                 )
                 loop_index += 1
             return sub_ctx, last
@@ -1311,10 +1530,222 @@ class AgenticRetriever:
                 "agentic_synthesis_context_capped", kept=len(prompt_chunks), left_out=left_out, total=len(ctx.chunks)
             )
 
+        # With a retrieval guardrail configured the synthesizer screens only the first
+        # `max_screened_chunks` chunks (see Synthesizer._screen_context); any beyond the
+        # cap are dropped unscreened and unrendered. Trace the drop — it is otherwise
+        # silent — mirroring synthesis_context_capped above. The cap is read at the
+        # synthesizer's build time, so use its value, not a fresh env read.
+        screen_cap = getattr(self._synthesizer, "_max_screened_chunks", None)
+        screened_chunks = [] if self._synthesize_working_answer_only else prompt_chunks
+        if self._chunk_screener is not None and screen_cap is not None and len(screened_chunks) > screen_cap:
+            dropped = len(screened_chunks) - screen_cap
+            detail = f"screened first {screen_cap} of {len(screened_chunks)} chunks; {dropped} dropped unscreened"
+            trace.record("synthesis_screen_capped", "capped", clock.elapsed_ms(), detail=detail)
+            logger.warning(
+                "agentic_synthesis_screen_capped", screened=screen_cap, dropped=dropped, total=len(screened_chunks)
+            )
+
+        # Query artifacts the loop executed (#1166): the LAST SQL and LAST SPARQL
+        # the structured tools ran, mirroring Standard mode's single queryUsed /
+        # sparqlGenerated. Empty when no structured tool ran (document/graph-only
+        # answer), leaving both None. Threaded through every _build_result exit
+        # that carries a synthesized answer; the no-source (Req 9.7) and
+        # guardrail-blocked (Req 8.3) exits return an empty answer and so leave
+        # the artifacts unset by design.
+        sql_used, sparql_used = _last_executed_queries(ctx)
+
+        # Req 9.7: every Tool invocation failed AND no context was gathered. Return
+        # a partial result with NO Best_Effort_Answer and indicate that no source
+        # succeeded — do NOT call the Synthesizer (there is nothing to synthesize).
+        if no_context and degraded:
+            trace.record(
+                "llm_synthesize",
+                "skipped",
+                clock.elapsed_ms(),
+                detail="no source succeeded; no context retrieved",
+                tool_used="bedrock",
+            )
+            return self._build_result(
+                synthesized_answer="",
+                confidence=0.0,
+                supporting_content=(),
+                graph_context=(),
+                guardrail_blocked=False,
+                trace=trace,
+                degraded=degraded,
+                partial=True,
+            )
+
+        # The planner's working answer is written from UNSCREENED documents (its
+        # assess view hands the model raw chunk snippets) and is both rendered to
+        # synthesis as system-controlled text and returned verbatim as the fallback
+        # answer on a synthesis timeout. Screen it with the same retrieval guardrail
+        # as the retrieved chunks BEFORE either use, so text a guardrail-blocked
+        # chunk carried cannot reach the answer prompt or become the answer through
+        # it. Fail-closed (see _screen_working_answer): a block, a timeout or a
+        # screener error drops it.
+        working_answer, screen_reason = await self._screen_working_answer(ctx.working_answer, clock, trace)
+        # A timeout or error means the guardrail was unreachable and a legitimate
+        # working answer was dropped fail-closed — a degradation the caller must see
+        # (marks the result partial and explains an empty timeout fallback). An
+        # intervention is a genuine content block, not a degradation.
+        if screen_reason in ("timeout", "error"):
+            degraded.append({"source": "agentic_working_answer", "reason": f"screen_{screen_reason}"})
+
+        # Single guardrailed synthesis over the accumulated context (Req 8.1).
+        # Instrumentation: record the carried grounded best-guess handed to the
+        # synthesizer so it can be compared against the final synthesized answer
+        # (measuring how often synthesis refines/corrects the agent's interim guess).
+        if working_answer:
+            # Written by the planner from rows (and, with sqlRevision, their SQL): for a
+            # caller who may not see the schema the trace keeps only its length, as the
+            # sql_result_check step keeps only "flagged".
+            if ctx.schema_visible or not ctx.rows:
+                detail = working_answer[:2000]
+            else:
+                detail = f"{len(working_answer)} chars (withheld: written from structured rows)"
+            trace.record("agentic_working_answer", "success", clock.elapsed_ms(), detail=detail)
+
+        # Citations to return if synthesis times out or raises below. With no
+        # retrieval guardrail there is nothing to screen, so the fallback can cite
+        # the context the synthesizer was given (``prompt_chunks`` / ``ctx.entities``),
+        # as it did before screening was added — otherwise a synthesis timeout or
+        # error silently dropped every citation. With a screener, synthesis never
+        # produced a screened set on these paths, so returning the pre-screening
+        # context would put back exactly the text the screener removes; cite nothing
+        # (fail-closed).
+        if self._chunk_screener is None:
+            fallback_support = self._supporting_content_with_drops(ctx, prompt_chunks)[0]
+            fallback_graph = self._graph_context_from(ctx.entities)
+        else:
+            fallback_support, fallback_graph = (), ()
+        try:
+            # Bound synthesis by the wall-clock actually left. synthesis_reserve_s
+            # only SHRINKS tool timeouts (budget.tool_deadline_s) — it reserves a
+            # slice but never bounded the synthesis call itself, so a slow LLM ran
+            # unbounded past the Time_Budget and pushed total wall time into the
+            # AgentCore invocation ceiling (~131s), where the endpoint returns HTTP
+            # 200 with an EMPTY envelope and the answer is lost entirely. Measured on
+            # the SEC-10-Q eval: p50 96.9s / p90 117.2s / max 131.8s, with the 131.8s
+            # query coming back empty. Floored so a session that has already overrun
+            # still gets a real attempt rather than an instant timeout.
+            synthesis = await asyncio.wait_for(
+                self._synthesize(
+                    query,
+                    ctx,
+                    prompt_chunks,
+                    working_answer=working_answer,
+                    catalog_summary=catalog_summary,
+                    conversation_history=conversation_history,
+                    on_token=on_token,
+                    synth_max_tokens=synth_max_tokens,
+                ),
+                timeout=max(_MIN_SYNTHESIS_TIMEOUT_S, clock.remaining_s() + self._budget.synthesis_reserve_s),
+            )
+        except TimeoutError:
+            # The loop's grounded working answer is a strictly better degraded result
+            # than an empty string: it is derived from the same retrieved context the
+            # synthesizer would have summarized, and it has already been screened.
+            # Synthesis never produced a screened chunk/entity set; with a screener
+            # configured no citations are returned (returning the pre-screening
+            # context would put back exactly the text the screener keeps out), but
+            # with no screener the gathered context is cited as before (fallback_*).
+            logger.warning(
+                "agentic_synthesis_timeout",
+                elapsed_ms=clock.elapsed_ms(),
+                had_working_answer=bool(working_answer),
+            )
+            trace.record(
+                "llm_synthesize",
+                "error",
+                clock.elapsed_ms(),
+                detail={"error": "TimeoutError", "fallback": "working_answer" if working_answer else "empty"},
+                tool_used="bedrock",
+            )
+            return self._build_result(
+                synthesized_answer=working_answer or "",
+                confidence=0.3 if working_answer else 0.0,
+                supporting_content=fallback_support,
+                graph_context=fallback_graph,
+                guardrail_blocked=False,
+                trace=trace,
+                degraded=degraded,
+                partial=True,
+                query_used=sql_used,
+                sparql_generated=sparql_used,
+            )
+        except Exception as exc:  # noqa: BLE001 - synthesis failure must not raise out
+            # Req 8.6: synthesizer raised → partial, empty answer, confidence 0.0,
+            # trace the failure. As on the timeout exit, citations follow the screener:
+            # none with a screener (no screened set was produced), the gathered
+            # context with no screener (fallback_*).
+            logger.error(
+                "agentic_synthesis_failure",
+                error_type=type(exc).__name__,
+                exc_info=True,
+            )
+            trace.record(
+                "llm_synthesize",
+                "error",
+                clock.elapsed_ms(),
+                detail=client_error_detail(exc),
+                tool_used="bedrock",
+            )
+            return self._build_result(
+                synthesized_answer="",
+                confidence=0.0,
+                supporting_content=fallback_support,
+                graph_context=fallback_graph,
+                guardrail_blocked=False,
+                trace=trace,
+                degraded=degraded,
+                partial=True,
+                query_used=sql_used,
+                sparql_generated=sparql_used,
+            )
+
+        # Deep reasoning can queue dozens of chunks past the per-chunk screen
+        # timeout, so the synthesizer can screen EVERY chunk out and return its
+        # no-context sentinel ("No verified context available for this query.") as a
+        # normal, non-partial answer. When that happens with chunks actually gathered
+        # (and no entities or rows survived to synthesis), a screened working answer
+        # is a strictly better degraded result than the canned text; either way the
+        # result is partial and records why. No citations are returned — nothing
+        # survived screening — which keeps the path fail-closed.
+        if bool(ctx.chunks) and not synthesis.prompt_chunks and not synthesis.graph_entities and not ctx.rows:
+            degraded.append({"source": "agentic_synthesis_context", "reason": "all_chunks_screened_out"})
+            trace.record(
+                "llm_synthesize",
+                "degraded",
+                synthesis.duration_ms,
+                detail=(
+                    "all gathered context screened out; "
+                    + ("fell back to screened working answer" if working_answer else "no working answer")
+                ),
+                tool_used="bedrock",
+            )
+            return self._build_result(
+                synthesized_answer=working_answer or synthesis.answer,
+                confidence=0.3 if working_answer else 0.0,
+                supporting_content=(),
+                graph_context=(),
+                guardrail_blocked=False,
+                trace=trace,
+                degraded=degraded,
+                partial=True,
+                query_used=sql_used,
+                sparql_generated=sparql_used,
+            )
+
+        # Cite exactly what the screener allowed into the prompt, as the standard
+        # path does (knowledge_retriever uses synthesis.prompt_chunks /
+        # synthesis.graph_entities): a chunk or graph statement the retrieval
+        # guardrail dropped is left out of supportingContent and graphContext, not
+        # only out of the prompt.
         supporting_content, graph_only_chunks, anonymous_chunks = self._supporting_content_with_drops(
-            ctx, prompt_chunks
+            ctx, list(synthesis.prompt_chunks)
         )
-        graph_context = self._graph_context(ctx)
+        graph_context = self._graph_context_from(synthesis.graph_entities)
         if graph_only_chunks or anonymous_chunks:
             detail = (
                 f"{len(supporting_content)} document citation(s); "
@@ -1347,121 +1778,7 @@ class AgenticRetriever:
         # Partial on time-budget expiry, any degraded source, or no context gathered.
         partial = clock.expired() or bool(degraded) or no_context
 
-        # Query artifacts the loop executed: the LAST SQL and LAST SPARQL
-        # the structured tools ran, mirroring Standard mode's single queryUsed /
-        # sparqlGenerated. Empty when no structured tool ran (document/graph-only
-        # answer), leaving both None. Threaded through every _build_result exit
-        # that carries a synthesized answer; the no-source and
-        # guardrail-blocked exits return an empty answer and so leave
-        # the artifacts unset by design.
-        sql_used, sparql_used = _last_executed_queries(ctx)
-
-        # Every Tool invocation failed AND no context was gathered. Return
-        # a partial result with NO Best_Effort_Answer and indicate that no source
-        # succeeded — do NOT call the Synthesizer (there is nothing to synthesize).
-        if no_context and degraded:
-            trace.record(
-                "llm_synthesize",
-                "skipped",
-                clock.elapsed_ms(),
-                detail="no source succeeded; no context retrieved",
-                tool_used="bedrock",
-            )
-            return self._build_result(
-                synthesized_answer="",
-                confidence=0.0,
-                supporting_content=supporting_content,
-                graph_context=graph_context,
-                guardrail_blocked=False,
-                trace=trace,
-                degraded=degraded,
-                partial=True,
-            )
-
-        # Single guardrailed synthesis over the accumulated context.
-        if ctx.working_answer:
-            # Written by the planner from rows (and, with sqlRevision, their SQL): for a
-            # caller who may not see the schema the trace keeps only its length, as the
-            # sql_result_check step keeps only "flagged".
-            if ctx.schema_visible or not ctx.rows:
-                detail = ctx.working_answer[:2000]
-            else:
-                detail = f"{len(ctx.working_answer)} chars (withheld: written from structured rows)"
-            trace.record("agentic_working_answer", "success", clock.elapsed_ms(), detail=detail)
-        try:
-            # Bound synthesis by the wall-clock actually left: past the AgentCore
-            # invocation ceiling (~131s) the endpoint returns HTTP 200 with an EMPTY
-            # envelope and the answer is lost. Floored so a session that has already
-            # overrun still gets a real attempt rather than an instant timeout.
-            synthesis = await asyncio.wait_for(
-                self._synthesize(
-                    query,
-                    ctx,
-                    prompt_chunks,
-                    catalog_summary=catalog_summary,
-                    conversation_history=conversation_history,
-                    on_token=on_token,
-                    synth_max_tokens=synth_max_tokens,
-                ),
-                timeout=max(_MIN_SYNTHESIS_TIMEOUT_S, clock.remaining_s() + self._budget.synthesis_reserve_s),
-            )
-        except TimeoutError:
-            # The loop's grounded working answer is a strictly better degraded result
-            # than an empty string: it is derived from the same retrieved context the
-            # synthesizer would have summarized. Mark partial so callers can tell.
-            logger.warning(
-                "agentic_synthesis_timeout",
-                elapsed_ms=clock.elapsed_ms(),
-                had_working_answer=bool(ctx.working_answer),
-            )
-            trace.record(
-                "llm_synthesize",
-                "error",
-                clock.elapsed_ms(),
-                detail={"error": "TimeoutError", "fallback": "working_answer" if ctx.working_answer else "empty"},
-                tool_used="bedrock",
-            )
-            return self._build_result(
-                synthesized_answer=ctx.working_answer or "",
-                confidence=0.3 if ctx.working_answer else 0.0,
-                supporting_content=supporting_content,
-                graph_context=graph_context,
-                guardrail_blocked=False,
-                trace=trace,
-                degraded=degraded,
-                partial=True,
-                query_used=sql_used,
-                sparql_generated=sparql_used,
-            )
-        except Exception as exc:  # noqa: BLE001 - synthesis failure must not raise out
-            # Synthesizer raised → partial, empty answer, confidence 0.0,
-            # trace the failure.
-            logger.error(
-                "agentic_synthesis_failure",
-                error_type=type(exc).__name__,
-                exc_info=True,
-            )
-            trace.record(
-                "llm_synthesize",
-                "error",
-                clock.elapsed_ms(),
-                detail=client_error_detail(exc),
-                tool_used="bedrock",
-            )
-            return self._build_result(
-                synthesized_answer="",
-                confidence=0.0,
-                supporting_content=supporting_content,
-                graph_context=graph_context,
-                guardrail_blocked=False,
-                trace=trace,
-                degraded=degraded,
-                partial=True,
-                query_used=sql_used,
-                sparql_generated=sparql_used,
-            )
-
-        # A guardrail block excludes the blocked content from the answer.
+        # Req 8.3: a guardrail block excludes the blocked content from the answer.
         if synthesis.guardrail_blocked:
             trace.record(
                 "llm_synthesize",
@@ -1516,6 +1833,8 @@ class AgenticRetriever:
             partial=partial,
             query_used=sql_used,
             sparql_generated=sparql_used,
+            could_not_answer=synthesis.could_not_answer,
+            insufficient_context=synthesis.insufficient_context,
         )
 
     async def _synthesize(
@@ -1524,6 +1843,7 @@ class AgenticRetriever:
         ctx: AccumulatedContext,
         prompt_chunks: list[ChunkResult],
         *,
+        working_answer: str,
         catalog_summary: list[dict[str, Any]] | None,
         conversation_history: list[dict[str, str]] | None,
         on_token: OnTokenCallback | None,
@@ -1537,11 +1857,24 @@ class AgenticRetriever:
         which the caller turns into a partial result).
 
         ``prompt_chunks`` is ``ctx.chunks`` fitted to the document-context budget.
-        ``synth_max_tokens`` (``options.tokenCaps.synthesizer``) caps the answer's
-        output tokens; it is passed only when set, so the default call is unchanged.
+        ``working_answer`` is the planner's grounded best-guess ALREADY screened by
+        :meth:`_screen_working_answer` (``""`` when the screener dropped it or there
+        was none). ``synth_max_tokens`` (``options.tokenCaps.synthesizer``) caps the
+        answer's output tokens; it is passed only when set, so the default call is
+        unchanged.
         """
         cap_kw: dict[str, Any] = {"max_tokens": synth_max_tokens} if synth_max_tokens else {}
-        structured_data = ctx.rows or None
+        # idea-2 ablation: feed synthesis ONLY the grounded running best-guess,
+        # withholding the gathered chunks/entities, to isolate the interim answer.
+        chunks = [] if self._synthesize_working_answer_only else prompt_chunks
+        entities = [] if self._synthesize_working_answer_only else ctx.entities
+        # Structured rows (NL→SQL / metric tools) flow to synthesis as
+        # ``structured_data`` — the synthesizer already renders a structured-data
+        # section. Withheld under the working-answer-only ablation, like chunks.
+        structured_data = None if self._synthesize_working_answer_only else (ctx.rows or None)
+        # idea-2 ablation (complement): withhold the (already-screened) working answer
+        # from synthesis while keeping the chunks — isolates idea 2's contribution.
+        working_answer = "" if self._synthesize_without_working_answer else working_answer
         # Only pass the resolved language when there is one, so a synthesizer that
         # predates the parameter keeps working on an unresolved session. A follow-up
         # whose tag is only the namespace fallback is not named either: the directive
@@ -1554,27 +1887,32 @@ class AgenticRetriever:
         if getattr(ctx, "sql_in_answer", False) and getattr(ctx, "sql_log", None) and structured_data:
             synth_kw["structured_queries"] = list(ctx.sql_log)
             synth_kw["schema_visible"] = getattr(ctx, "schema_visible", False)
+        # Enumeration over a document set: tell synthesis to diversify its screened
+        # window to one chunk per distinct document. Only passed when set, so the
+        # default (non-exhaustive) call is unchanged.
+        if getattr(ctx, "exhaustive", False):
+            synth_kw["exhaustive"] = True
         if on_token is not None and hasattr(self._synthesizer, "synthesize_stream"):
             return await self._synthesizer.synthesize_stream(
                 query,
-                prompt_chunks,
-                ctx.entities,
+                chunks,
+                entities,
                 structured_data=structured_data,
                 catalog_summary=catalog_summary,
                 conversation_history=conversation_history,
                 on_token=on_token,
-                working_answer=ctx.working_answer,
+                working_answer=working_answer,
                 **synth_kw,
                 **cap_kw,
             )
         return await self._synthesizer.synthesize(
             query,
-            prompt_chunks,
-            ctx.entities,
+            chunks,
+            entities,
             structured_data=structured_data,
             catalog_summary=catalog_summary,
             conversation_history=conversation_history,
-            working_answer=ctx.working_answer,
+            working_answer=working_answer,
             **synth_kw,
             **cap_kw,
         )
@@ -1613,7 +1951,18 @@ class AgenticRetriever:
 
     @staticmethod
     def _graph_context(ctx: AccumulatedContext) -> tuple[dict, ...]:
-        """Map the accumulated entities to ``graph_context`` (empty when none)."""
+        """Map the accumulated entities to ``graph_context`` (empty when none, Req 8.2)."""
+        return AgenticRetriever._graph_context_from(ctx.entities)
+
+    @staticmethod
+    def _graph_context_from(entities: Sequence[GraphEntity]) -> tuple[dict, ...]:
+        """Map a sequence of graph entities to ``graph_context`` (empty when none).
+
+        Built from the screener's output (``synthesis.graph_entities``) on the
+        answer path, so a supporting statement the retrieval guardrail dropped is
+        gone from the entity's ``properties`` and never surfaces in graphContext,
+        exactly as on the standard path.
+        """
         return tuple(
             {
                 "uri": e.uri,
@@ -1622,8 +1971,57 @@ class AgenticRetriever:
                 "relationships": e.relationships,
                 "properties": getattr(e, "properties", {}),
             }
-            for e in ctx.entities
+            for e in entities
         )
+
+    async def _screen_working_answer(
+        self, working_answer: str, clock: BudgetClock, trace: TraceCollector
+    ) -> tuple[str, str]:
+        """Screen ``working_answer`` with the retrieval guardrail.
+
+        Returns ``(answer, reason)``: the answer is ``working_answer`` when it
+        passes (or when there is nothing to screen / no guardrail configured), else
+        ``""``. ``reason`` is the screening outcome — ``""`` when there was nothing
+        to screen or no guardrail, ``"passed"`` when it passed, or the drop reason
+        (``"intervened"``, ``"timeout"``, ``"error"``). The caller marks the result
+        degraded on ``"timeout"`` / ``"error"`` (the guardrail was unreachable and a
+        legitimate answer was dropped fail-closed), so a caller can tell the answer
+        was written without it, or why a timeout fallback came back empty.
+
+        The planner writes the working answer from documents it read UNSCREENED (its
+        assess view hands the model raw chunk snippets), and the answer step renders
+        it as system-controlled text and falls back to it verbatim on a synthesis
+        timeout. So a prompt-injection payload a guardrail-blocked chunk carried
+        could reach the answer prompt, or become the answer, through it. It is
+        screened here with the same retrieval guardrail as the retrieved chunks,
+        before it is used anywhere.
+
+        Unlike a chunk (fail-open: an unreachable guardrail must not empty every
+        answer), the working answer is fail-closed — an intervention, a screening
+        timeout or a screener error all drop it — because one un-datamarked text
+        that can become the whole answer is not worth letting through unscreened.
+        With no retrieval guardrail configured the text is returned unchanged, as
+        the chunk path is unscreened then too.
+        """
+        if not working_answer or self._chunk_screener is None:
+            return working_answer, ""
+        try:
+            results = await asyncio.wait_for(
+                self._chunk_screener.ascreen_texts([working_answer]),
+                timeout=_WORKING_ANSWER_SCREEN_TIMEOUT_S,
+            )
+            passed = bool(results) and results[0].passed
+            reason = "passed" if passed else "intervened"
+        except TimeoutError:
+            passed, reason = False, "timeout"
+        except Exception as exc:  # noqa: BLE001 - screening must fail closed, never raise out
+            logger.warning("agentic_working_answer_screen_error", error=str(exc), error_type=type(exc).__name__)
+            passed, reason = False, "error"
+        if passed:
+            return working_answer, reason
+        logger.info("agentic_working_answer_screened_out", reason=reason)
+        trace.record("agentic_working_answer", "degraded", clock.elapsed_ms(), detail=f"dropped by screener: {reason}")
+        return "", reason
 
     @staticmethod
     def _build_result(
@@ -1638,6 +2036,8 @@ class AgenticRetriever:
         partial: bool,
         query_used: str | None = None,
         sparql_generated: str | None = None,
+        could_not_answer: bool = False,
+        insufficient_context: bool = False,
     ) -> Tier3Result:
         """Assemble the frozen :class:`Tier3Result` for the session.
 
@@ -1646,6 +2046,9 @@ class AgenticRetriever:
         through unchanged. ``query_used`` / ``sparql_generated``
         carry the structured query artifacts the loop executed; they
         default to ``None`` for paths that ran no structured tool.
+        ``could_not_answer`` is the synthesizer's "no answer in the context" signal,
+        set only on the synthesized-answer exit; every best-effort / empty exit
+        leaves it False.
         """
         trace_steps = tuple(
             {
@@ -1668,4 +2071,6 @@ class AgenticRetriever:
             partial=partial,
             query_used=query_used,
             sparql_generated=sparql_generated,
+            could_not_answer=could_not_answer,
+            insufficient_context=insufficient_context,
         )

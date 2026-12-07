@@ -31,7 +31,7 @@
       share groupId AND artifactId and are told apart only by version, so this property is
       load-bearing: see the README's "Driver licence" section before changing it.
     -->
-    <databricks.jdbc.version>3.4.2</databricks.jdbc.version>
+    <databricks.jdbc.version>3.4.6</databricks.jdbc.version>
     <!--
       AWS's shared JDBC foundation, Apache-2.0, released on the same cadence and at the same
       version as the federation SDK the aggregator pins. Keep the two equal: the published

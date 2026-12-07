@@ -32,6 +32,10 @@ vi.mock("../api-hooks/use-list-sources", () => ({
   }),
 }));
 
+// The SQL builder's column list (E1); these tests do not choose a table.
+vi.mock("../api-hooks/use-get-source-table", () => ({
+  useGetSourceTable: () => ({ data: undefined, isFetching: false }),
+}));
 vi.mock("../api-hooks/use-list-source-tables", () => ({
   useListSourceTables: () => ({
     data: { items: [] },
@@ -44,6 +48,14 @@ const { apiClient } = vi.hoisted(() => ({ apiClient: { get: vi.fn() } }));
 
 vi.mock("@components/ApiClientProvider", () => ({
   useApiClient: () => apiClient,
+}));
+
+// The graph lookups MetricForm makes on its graph-metric routes; idle on these SQL routes.
+vi.mock("../api-hooks/use-graph-definitions", () => ({
+  useStoredGraphMetric: () => ({ stored: undefined, loaded: false }),
+}));
+vi.mock("../api-hooks/use-evaluate-metrics", () => ({
+  useEvaluateCatalog: () => ({ data: undefined }),
 }));
 
 vi.mock("../services/ontology-engine", () => ({

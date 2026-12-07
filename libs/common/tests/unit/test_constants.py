@@ -22,10 +22,12 @@ from coa_common.constants import (
     split_sql_ident_path,
     split_sql_ident_path_raw,
     sql_ident,
+    staged_document_key,
     to_graphrag_tenant_id,
     validate_id,
     validate_namespace_id,
     validate_namespace_name,
+    validate_namespace_scoped_key,
     validate_ontology_uri_prefix,
     validate_principal_id,
     validate_s3_prefix,
@@ -171,6 +173,39 @@ class TestValidateS3Prefix:
     def test_unsafe_prefixes_raise(self, value: str):
         with pytest.raises(ValueError, match="Invalid prefix"):
             validate_s3_prefix(value, "prefix")
+
+
+class TestValidateNamespaceScopedKey:
+    """Closes a cross-tenant read: without this, a steward of namespace A
+    could set a backend-read field to a key under namespace B's prefix and
+    have the backend hand B's object to A's job (see
+    ExtractionConfig.ontologyGuide.ontologyS3Uri)."""
+
+    def test_own_namespace_key_passes(self):
+        validate_namespace_scoped_key("ns1/raw/upload-1/o.ttl", "ns1", "ontologyS3Uri")
+
+    def test_another_namespaces_prefix_raises(self):
+        with pytest.raises(ValueError, match="Invalid ontologyS3Uri"):
+            validate_namespace_scoped_key("ns2/raw/upload-1/o.ttl", "ns1", "ontologyS3Uri")
+
+    def test_full_s3_uri_raises(self):
+        with pytest.raises(ValueError, match="Invalid ontologyS3Uri"):
+            validate_namespace_scoped_key("s3://bucket/ns1/raw/upload-1/o.ttl", "ns1", "ontologyS3Uri")
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "ns1/raw/../ns2/upload-1/o.ttl",
+            "ns1/raw//o.ttl",
+            "ns1/raw/upload-1/sub/o.ttl",
+            "ns1/raw/upload-1/.o.ttl",
+            "ns1/raw/upload 1/o.ttl",
+            "ns1/raw/upload-1/",
+        ],
+    )
+    def test_malformed_key_raises(self, value: str):
+        with pytest.raises(ValueError, match="Invalid ontologyS3Uri"):
+            validate_namespace_scoped_key(value, "ns1", "ontologyS3Uri")
 
 
 class TestValidatePrincipalId:
@@ -576,7 +611,19 @@ class TestNamespaceTagKey:
 
     def test_defaults_to_brand_when_unset(self, monkeypatch):
         monkeypatch.delenv("RESOURCE_TAG_PREFIX", raising=False)
+        monkeypatch.delenv("SSM_PREFIX", raising=False)
         assert namespace_tag_key() == "coa:namespace"
+
+    def test_falls_back_to_the_ssm_prefix(self, monkeypatch):
+        """Serve carries SSM_PREFIX (``/<prefix>``) but not RESOURCE_TAG_PREFIX."""
+        monkeypatch.delenv("RESOURCE_TAG_PREFIX", raising=False)
+        monkeypatch.setenv("SSM_PREFIX", "/scl")
+        assert namespace_tag_key() == "scl:namespace"
+
+    def test_resource_tag_prefix_wins_over_the_ssm_prefix(self, monkeypatch):
+        monkeypatch.setenv("RESOURCE_TAG_PREFIX", "acme")
+        monkeypatch.setenv("SSM_PREFIX", "/scl")
+        assert namespace_tag_key() == "acme:namespace"
 
     def test_uses_deployment_prefix(self, monkeypatch):
         monkeypatch.setenv("RESOURCE_TAG_PREFIX", "scl")
@@ -588,6 +635,7 @@ class TestNamespaceTagKey:
 
     def test_empty_env_falls_back_to_brand(self, monkeypatch):
         monkeypatch.setenv("RESOURCE_TAG_PREFIX", "")
+        monkeypatch.delenv("SSM_PREFIX", raising=False)
         assert namespace_tag_key() == "coa:namespace"
 
     def test_trailing_hyphen_is_stripped(self, monkeypatch):
@@ -800,3 +848,23 @@ def test_the_same_values_without_it_are_accepted() -> None:
     validate_namespace_id(_UUID)
     validate_namespace_name("sales")
     validate_s3_prefix("imports/2026", "prefix")
+
+
+class TestStagedDocumentKey:
+    """The key preprocessing stages a document under, which read_document reads back."""
+
+    @pytest.mark.parametrize(
+        ("source_key", "suffix", "staged"),
+        [
+            ("reports/2024/summary.txt", ".txt", "P/reports/2024/summary.txt"),
+            ("notes.md", ".md", "P/notes.md"),
+            ("reports/2024/doc.pdf", ".md", "P/reports/2024/doc.md"),
+            ("Docs/Notes.TXT", ".txt", "P/Docs/Notes.txt"),
+            ("a//b.txt", ".txt", "P/a/b.txt"),
+            ("a/./b.md", ".md", "P/a/b.md"),
+            ("ns/raw/upload/report.docx", ".metadata.json", "P/ns/raw/upload/report.metadata.json"),
+            ("archive.tar.txt", ".txt", "P/archive.tar.txt"),
+        ],
+    )
+    def test_staged_document_key_directory_stem_and_suffix(self, source_key: str, suffix: str, staged: str) -> None:
+        assert staged_document_key("P/", source_key, suffix) == staged

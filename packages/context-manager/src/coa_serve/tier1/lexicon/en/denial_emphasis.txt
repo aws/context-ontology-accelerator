@@ -1,0 +1,6 @@
+# Words that strengthen a denial without grading it: "aren't into science AT ALL",
+# "don't REALLY use Netflix". Read only under a negation, where they leave the exclusion
+# total. Degree words ("much", "heavily") do not belong here: they narrow a denial.
+at all
+really
+actually

@@ -8,7 +8,12 @@ import { useControlPlaneClient } from "@components/ControlPlaneClientProvider";
 import { useEffect } from "react";
 
 // Active statuses that warrant polling for updates
-const ACTIVE_STATUSES = new Set(["REGISTERED", "SCANNING", "ENRICHING"]);
+const ACTIVE_STATUSES = new Set([
+  "REGISTERED",
+  "SCANNING",
+  "ENRICHING",
+  "STOPPING",
+]);
 const POLL_INTERVAL_MS = 10_000;
 
 export function useListSources(namespaceId: string, sourceType?: SourceType) {

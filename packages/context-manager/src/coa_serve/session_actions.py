@@ -8,15 +8,19 @@ These handle non-streaming session CRUD operations:
 - getSessionHistory: Paginated message history for a session
 - createSession: Create a new empty session
 - listSessions: List sessions for a user/namespace
-- deleteSession: Remove a session
+- deleteSession: Remove a session and its AgentCore Memory events
 
 All actions return a single dict (yielded once by invoke).
 """
 
 from __future__ import annotations
 
+import structlog
+
 from .session import SessionManager
 from .session_metadata import SessionMetadataStore
+
+logger = structlog.get_logger(__name__)
 
 
 async def handle_get_recent_session(
@@ -198,8 +202,13 @@ async def handle_delete_session(
     request_id: str,
     user_id: str,
     session_metadata: SessionMetadataStore,
+    session_manager: SessionManager | None = None,
 ) -> dict:
-    """Delete a session after ownership validation."""
+    """Delete a session after ownership validation: its AgentCore Memory events, then its metadata.
+
+    Events go first, so a failure leaves the metadata in place for a retry. The stored namespace is used,
+    never the payload's.
+    """
     session_id = payload.get("sessionId", "")
     if not user_id or not session_id:
         return {
@@ -217,6 +226,19 @@ async def handle_delete_session(
             "requestId": request_id,
             "statusCode": 404,
         }
+
+    if session_manager is not None:
+        namespace = await session_metadata.get_session_namespace(user_id, session_id) or ""
+        try:
+            await session_manager.delete_session_events(user_id, session_id, namespace_id=namespace)
+        except Exception:
+            logger.exception("session_memory_delete_failed", session_id=session_id)
+            return {
+                "error": "ServiceUnavailableError",
+                "message": "The session could not be deleted; retry later",
+                "requestId": request_id,
+                "statusCode": 503,
+            }
 
     await session_metadata.delete(user_id, session_id)
     return {"action": "sessionDeleted", "sessionId": session_id, "requestId": request_id, "statusCode": 200}

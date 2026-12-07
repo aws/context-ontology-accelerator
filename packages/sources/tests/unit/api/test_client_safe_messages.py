@@ -50,6 +50,15 @@ def test_invalid_review_status_filter_not_echoed() -> None:
     assert _PROBE not in _body(resp)["error"]
 
 
+def test_invalid_upload_filename_not_echoed() -> None:
+    event = {"body": json.dumps({"files": [{"filename": f"{_PROBE}/x.pdf", "contentType": "application/pdf"}]})}
+    with patch(f"{_docr.__name__}._BUCKET_NAME", "bucket"):
+        resp = _docr._handle_upload_urls(event, _NS)
+    assert resp["statusCode"] == 400
+    message = _body(resp)["error"]
+    assert _PROBE not in message and "'/'" in message
+
+
 def test_unsupported_upload_content_type_not_echoed() -> None:
     event = {"body": json.dumps({"files": [{"filename": "a.pdf", "contentType": _PROBE}]})}
     with patch(f"{_docr.__name__}._BUCKET_NAME", "bucket"):

@@ -15,6 +15,7 @@ from dataclasses import asdict
 
 from fastapi import APIRouter
 
+from coa_ontology.catalog.reserved import refuse_reserved
 from coa_ontology.catalog.schemas import (
     EmbeddingBatchCreate,
     EmbeddingCreate,
@@ -53,7 +54,16 @@ def _matches_model(e: dict, model_id: str | None) -> bool:
 
 @router.post("/", response_model=EmbeddingResponse, status_code=201)
 def store_embedding(body: EmbeddingCreate, namespace: str = "default"):
-    """Store a single entity embedding in the namespace's vector store."""
+    """Store a single entity embedding in the namespace's vector store.
+
+    Args:
+        body: The embedding to store.
+        namespace: The namespace to store the embedding under.
+
+    Returns:
+        The stored embedding's metadata.
+    """
+    refuse_reserved(body.ontology_id)
     payload = {**body.model_dump(), "namespace": namespace}
     result = _vec(namespace).store_embedding(payload)
     # store_embedding returns the stored doc; preserve caller-provided dims
@@ -63,7 +73,17 @@ def store_embedding(body: EmbeddingCreate, namespace: str = "default"):
 
 @router.post("/batch", response_model=list[EmbeddingResponse], status_code=201)
 def store_embeddings_batch(body: EmbeddingBatchCreate, namespace: str = "default"):
-    """Store a batch of entity embeddings in the namespace's vector store."""
+    """Store a batch of entity embeddings in the namespace's vector store.
+
+    Args:
+        body: The batch of embeddings to store.
+        namespace: The namespace to store the embeddings under.
+
+    Returns:
+        The stored embeddings' metadata, one per input item.
+    """
+    for e in body.embeddings:  # before any write: one reserved item refuses the whole batch
+        refuse_reserved(e.ontology_id)
     items = [{**e.model_dump(), "namespace": namespace} for e in body.embeddings]
     results = _vec(namespace).store_embeddings_batch(items)
     # Preserve caller-provided dimensions per item (stored doc may omit)
@@ -114,7 +134,21 @@ def list_embeddings_for_ontology(
     limit: int = 100,
     namespace: str = "default",
 ):
-    """List embeddings for an ontology, filtered and paginated."""
+    """List embeddings for an ontology, filtered and paginated.
+
+    Args:
+        ontology_id: The ontology whose embeddings to list.
+        entity_type: Optional filter by entity type (class/property).
+        embedding_type: Optional filter by embedding type (lexical/structural).
+        model_id: Optional filter to embeddings produced by this model.
+        skip: Number of results to skip (pagination offset).
+        limit: Maximum number of results to return.
+        namespace: The namespace to query.
+
+    Returns:
+        The matching embeddings' metadata for the requested page.
+    """
+    refuse_reserved(ontology_id)
     rows = _vec(namespace).list_embeddings_for_ontology(
         ontology_id,
         entity_type=entity_type,
@@ -127,7 +161,16 @@ def list_embeddings_for_ontology(
 
 @router.post("/search", response_model=list[EmbeddingWithVectorResponse])
 def search_nearest(body: EmbeddingQuery, namespace: str = "default"):
-    """Run a k-nearest-neighbor vector search over the namespace's embeddings."""
+    """Run a k-nearest-neighbor vector search over the namespace's embeddings.
+
+    Args:
+        body: The query vector plus embedding/model/entity filters and ``top_k``.
+        namespace: The namespace to search within.
+
+    Returns:
+        The nearest embedding hits, each including its vector.
+    """
+    refuse_reserved(body.ontology_id)
     hits = _vec(namespace).search_nearest(
         vector=body.vector,
         embedding_type=body.embedding_type,

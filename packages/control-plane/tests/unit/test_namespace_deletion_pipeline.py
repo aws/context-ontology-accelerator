@@ -47,6 +47,7 @@ def _lambda_payload(status_code: int, body: dict) -> dict:
     }
 
 
+@pytest.mark.usefixtures("sources_table")
 class TestDeleteSources:
     def test_deletes_all_sources_across_pages(self):
         from coa_control_plane.namespace.deletion_pipeline import delete_sources
@@ -114,6 +115,78 @@ class TestDeleteSources:
 
         with patch.object(delete_sources, "_get_lambda_client", return_value=mock_client), pytest.raises(RuntimeError):
             delete_sources.handler({"namespaceId": "ns-123"}, None)
+
+    def test_deletes_the_namespace_rows_no_source_delete_removes(self, sources_table):
+        from coa_control_plane.namespace.deletion_pipeline import delete_sources
+
+        mock_client = MagicMock()
+        mock_client.invoke.return_value = _lambda_payload(200, {"items": []})
+
+        with patch.object(delete_sources, "_get_lambda_client", return_value=mock_client):
+            delete_sources.handler({"namespaceId": "ns-123"}, None)
+
+        assert _source_table_keys(sources_table) == _OTHER_NAMESPACE_ROWS
+
+    def test_rerun_with_the_namespace_rows_already_gone_succeeds(self, sources_table):
+        from coa_control_plane.namespace.deletion_pipeline import delete_sources
+
+        mock_client = MagicMock()
+        mock_client.invoke.return_value = _lambda_payload(200, {"items": []})
+
+        with patch.object(delete_sources, "_get_lambda_client", return_value=mock_client):
+            delete_sources.handler({"namespaceId": "ns-123"}, None)
+            result = delete_sources.handler({"namespaceId": "ns-123"}, None)
+
+        assert result["sourcesDeleted"] == 0
+        assert _source_table_keys(sources_table) == _OTHER_NAMESPACE_ROWS
+
+    def test_failed_source_delete_keeps_the_namespace_rows(self, sources_table):
+        from coa_control_plane.namespace.deletion_pipeline import delete_sources
+
+        before = _source_table_keys(sources_table)
+        mock_client = MagicMock()
+        mock_client.invoke.side_effect = [
+            _lambda_payload(200, {"items": [{"sourceId": "src-1"}]}),
+            _lambda_payload(500, {"error": "boom"}),
+        ]
+
+        with patch.object(delete_sources, "_get_lambda_client", return_value=mock_client), pytest.raises(RuntimeError):
+            delete_sources.handler({"namespaceId": "ns-123"}, None)
+
+        assert _source_table_keys(sources_table) == before
+
+
+_OTHER_NAMESPACE_ROWS = {
+    ("NS#ns-other", "XSRC_LOCK"),
+    ("SECRETDEST#ns-other", "secret-a"),
+}
+
+
+@pytest.fixture
+def sources_table(monkeypatch):
+    from moto import mock_aws
+
+    monkeypatch.setenv("SOURCES_TABLE", "test-sources")
+    with mock_aws():
+        table = boto3.resource("dynamodb", region_name="us-east-1").create_table(
+            TableName="test-sources",
+            KeySchema=[{"AttributeName": "PK", "KeyType": "HASH"}, {"AttributeName": "SK", "KeyType": "RANGE"}],
+            AttributeDefinitions=[
+                {"AttributeName": "PK", "AttributeType": "S"},
+                {"AttributeName": "SK", "AttributeType": "S"},
+            ],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        rows = {("NS#ns-123", "XSRC_LOCK"), *_OTHER_NAMESPACE_ROWS}
+        # More than one BatchWriteItem's worth of bindings.
+        rows |= {("SECRETDEST#ns-123", f"secret-{i:02d}") for i in range(30)}
+        for pk, sk in rows:
+            table.put_item(Item={"PK": pk, "SK": sk})
+        yield table
+
+
+def _source_table_keys(table) -> set[tuple[str, str]]:
+    return {(item["PK"], item["SK"]) for item in table.scan()["Items"]}
 
 
 class TestDeleteMetrics:
@@ -267,6 +340,10 @@ class TestDeletePlatform:
             aws_access_key_id="testing", aws_secret_access_key="testing", region_name="us-east-1"
         ).client("ecs")
         monkeypatch.setattr(cleanup, "boto3", SimpleNamespace(client=lambda name, **_: ecs))
+        # Role deletion now runs first and builds its own IAM client; it has its
+        # own coverage (test_vkg_lifecycle.TestDeleteVkgTaskRole). This test keeps
+        # its focus on the ECS-service delete being denied.
+        monkeypatch.setattr(cleanup, "_delete_vkg_task_role", lambda *_args, **_kwargs: None)
 
         with (
             Stubber(ecs) as ecs_stub,

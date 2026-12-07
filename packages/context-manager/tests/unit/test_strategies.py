@@ -261,13 +261,23 @@ class TestEngineBuilderConstruction:
         assert kwargs["max_statements"] == 200, f"{strategy} did not pin max_statements=200"
         assert kwargs["derive_subqueries"] is False, f"{strategy} did not pin derive_subqueries=False"
 
+    @pytest.mark.parametrize("strategy", _TRAVERSAL_STRATEGIES)
+    def test_builder_filter_config_reaches_the_engine(self, strategy):
+        """The committed-run filter must reach the toolkit, or uncommitted rows come back."""
+        config = MagicMock(name="filter_config")
+        with patch("graphrag_toolkit.lexical_graph.LexicalGraphQueryEngine") as mock_engine:
+            STRATEGY_REGISTRY[strategy].build_engine(MagicMock(), MagicMock(), tenant_id="t1", filter_config=config)
+
+        _, kwargs = mock_engine.for_traversal_based_search.call_args
+        assert kwargs["filter_config"] is config
+
 
 @pytest.mark.unit
 class TestTopicBeamStrategy:
     """topic_beam is constructed as the engine's retriever directly, with the
     3.20.0-valid subset of the benchmark's topic-beam config."""
 
-    def _build(self):
+    def _build(self, filter_config=None):
         """Build the topic_beam engine with the toolkit boundary mocked.
 
         The store WRAPPERS must be patched too: the builder wraps the stores itself
@@ -290,7 +300,7 @@ class TestTopicBeamStrategy:
                 "graphrag_toolkit.lexical_graph.storage.vector.read_only_vector_store.ReadOnlyVectorStore"
             ) as mock_ro,
         ):
-            spec.build_engine(MagicMock(), MagicMock(), tenant_id="t1")
+            spec.build_engine(MagicMock(), MagicMock(), tenant_id="t1", filter_config=filter_config)
         return mock_engine, mock_tb, mock_mtg, mock_mtv, mock_ro
 
     def test_constructs_engine_directly_with_retriever(self):
@@ -316,6 +326,18 @@ class TestTopicBeamStrategy:
         assert kw["use_same_chunk_neighbors"] is True
         assert kw["use_entity_neighbors"] is True
         assert kw["use_adjacent_chunk_neighbors"] is True
+
+    def test_filter_config_reaches_the_retriever_the_engine_and_the_seed_query(self):
+        """TopicBeamSearch is passed as an instance, so the filter must reach it directly, and
+        its seed query (``filters=None`` in the toolkit) must be replaced."""
+        from coa_serve.lexical.run_filter import filtered_topic_seed_ids
+
+        config = MagicMock(name="filter_config")
+        mock_engine, mock_tb, _mtg, _mtv, _ro = self._build(filter_config=config)
+
+        assert mock_tb.call_args.kwargs["filter_config"] is config
+        assert mock_engine.call_args.kwargs["filter_config"] is config
+        assert mock_tb.return_value.get_start_node_ids.__func__ is filtered_topic_seed_ids
 
     def test_every_passed_kwarg_is_a_named_param_of_installed_topicbeamsearch(self):
         """Guards against the pin bump: every kwarg the builder passes must be a

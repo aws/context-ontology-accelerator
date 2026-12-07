@@ -36,16 +36,13 @@ Members: `CUSTOM_CONNECTOR`, `DATABRICKS_SQL_WAREHOUSE`. Lives in
 `coa_common.constants` and is re-exported here.
 
 A member's Athena catalog is a top-level `LAMBDA` catalog bound to a connector function,
-so the source resolves its own database instead of a Glue-crawled schema. Four behaviours
+so the source resolves its own database instead of being keyed by schema. Three behaviours
 follow, and each has a branch keyed on this set:
 
 - discovery reads the source through Athena SQL, so the metadata-connector registry maps
   every member to `CustomConnector`;
 - the federation step has nothing to provision and only flips `queryable`;
-- teardown is a plain `athena:DeleteDataCatalog`;
-- serve's crawled-table-name rewrite must **not** apply. It strips a `{schema}_` prefix a
-  Glue crawler added, so running it here turns `sales_orders` in schema `sales` into
-  `orders`, a table the connector has never heard of.
+- teardown is a plain `athena:DeleteDataCatalog`.
 
 ### `FEDERATED_TEARDOWN_SUB_TYPES`
 

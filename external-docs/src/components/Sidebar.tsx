@@ -26,9 +26,20 @@ const SECTIONS: NavSection[] = [
   ]},
   { stage: 'Model', items: [
     { id: 'ontologies', label: 'Ontologies' },
+    { id: 'rules', label: 'Rules' },
     { id: 'metrics', label: 'Metrics' },
+    { id: 'coa-native', label: 'COA-Native Files (not yet supported)' },
+    { id: 'ossie-fragment-metrics', label: 'Fragment Metrics in Ossie (not yet supported)' },
   ]},
   { stage: 'Serve', items: [{ id: 'serve', label: 'Serve' }] },
+  { stage: 'Workflow Agents', items: [
+    { id: 'workflow-agents', label: 'Overview' },
+    { id: 'workflow-agents-guide', label: 'Guide' },
+    { id: 'workflow-agents-tutorial', label: 'Tutorial' },
+    { id: 'workflow-agents-cookbook', label: 'Cookbook' },
+    { id: 'workflow-agents-reference', label: 'Tool Reference' },
+    { id: 'workflow-agents-runbook', label: 'Runbook' },
+  ]},
   { stage: 'Developer', items: [
     { id: 'getting-started', label: 'Getting Started' },
     { id: 'package-guide', label: 'Package Guide' },

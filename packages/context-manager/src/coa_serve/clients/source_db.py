@@ -47,11 +47,14 @@ from typing import Any
 import boto3
 import structlog
 from coa_common import resolve_region, sync_boto_config
+from coa_common.secret_binding import check_secret_namespace_binding
 
 from ..tier2.sql_firewall import SQLFirewall
 from .base import QueryResult, instrumented
 from .db_adapters import DBCredentials, EngineAdapter, get_adapter
 from .db_adapters.base import ConnHandle
+from .live_columns import SEARCH_PATH_QUERY, check_live_columns, information_schema_query
+from .sent_text import check_sent_text
 from .sources_registry import SourcesRegistry
 
 logger = structlog.get_logger(__name__)
@@ -63,6 +66,17 @@ MAX_TIMEOUT_SECONDS = 300
 # The value is an opaque handle (a SQLAlchemy engine for asyncpg/aiomysql, resolved
 # credentials for python-tds), so it is a connection cache, not strictly engines.
 MAX_CONN_CACHE_SIZE = 20
+# Max age (seconds) of a cached connection handle before it is re-resolved. A
+# renewal re-runs the namespace→secret binding check in _resolve_credentials, so
+# removing this namespace from the secret's `<prefix>:namespace` tag stops its
+# direct-JDBC queries within this window even in an AgentCore session that had
+# already connected (a cache hit otherwise skips the check until the session
+# ends). A new session re-resolves from the first query, so it is refused at once.
+_CONN_CACHE_TTL_S = float(os.environ.get("SERVE_JDBC_CONN_CACHE_TTL_S", "300") or "300")
+# Engines that read ``alias.name`` as a call on the row when it is not a column.
+_LIVE_COLUMN_ENGINES = frozenset({"POSTGRESQL", "REDSHIFT"})
+
+
 # Thread pool size for running synchronous DB/secrets calls off the async event loop
 _DB_THREAD_POOL_SIZE = 5
 
@@ -166,6 +180,10 @@ class SourceDBQueryExecutor:
         # parse the already-transpiled SQL for firewall re-validation and limit
         # injection with the engine's own dialect.
         self._dialect_cache: dict[str, str] = {}
+        self._source_fingerprint_cache: dict[str, tuple[object, ...]] = {}
+        # Monotonic creation time per cache key (in lockstep with _conn_cache), for
+        # the _CONN_CACHE_TTL_S expiry that forces a binding re-check on renewal.
+        self._conn_created_at: dict[str, float] = {}
         self._cache_lock = asyncio.Lock()
 
     async def close(self) -> None:
@@ -184,6 +202,8 @@ class SourceDBQueryExecutor:
             self._adapter_cache.clear()
             self._schema_cache.clear()
             self._dialect_cache.clear()
+            self._source_fingerprint_cache.clear()
+            self._conn_created_at.clear()
 
     @instrumented("source_db")
     async def execute(
@@ -206,6 +226,53 @@ class SourceDBQueryExecutor:
             ValueError: If ``timeout_seconds`` is out of range or namespace is invalid.
             UnsafeSQLError: If the SQL fails firewall validation.
         """
+        return await self._execute(
+            sql,
+            namespace=namespace,
+            data_source_id=data_source_id,
+            params=params,
+            max_rows=max_rows,
+            timeout_seconds=timeout_seconds,
+        )
+
+    @instrumented("source_db")
+    async def _execute_admitted(
+        self,
+        sql: str,
+        *,
+        namespace: str,
+        data_source_id: str,
+        admitted_source: dict[str, Any],
+        source_fingerprint: tuple[object, ...] | None,
+        params: dict[str, Any] | None = None,
+        max_rows: int = 1000,
+        timeout_seconds: int = 10,
+    ) -> QueryResult:
+        """Execute using the exact source record admitted by the final route check."""
+        return await self._execute(
+            sql,
+            namespace=namespace,
+            data_source_id=data_source_id,
+            admitted_source=admitted_source,
+            source_fingerprint=source_fingerprint,
+            params=params,
+            max_rows=max_rows,
+            timeout_seconds=timeout_seconds,
+        )
+
+    async def _execute(
+        self,
+        sql: str,
+        *,
+        namespace: str,
+        data_source_id: str,
+        admitted_source: dict[str, Any] | None = None,
+        source_fingerprint: tuple[object, ...] | None = None,
+        params: dict[str, Any] | None = None,
+        max_rows: int = 1000,
+        timeout_seconds: int = 10,
+    ) -> QueryResult:
+        """Shared execution body for ordinary and route-sealed JDBC calls."""
         start = time.perf_counter()
 
         if not isinstance(timeout_seconds, int) or timeout_seconds <= 0 or timeout_seconds > MAX_TIMEOUT_SECONDS:
@@ -223,13 +290,49 @@ class SourceDBQueryExecutor:
         # schema/dialect. The SQL arriving here was already transpiled to the
         # engine's dialect by the composite executor, so the deeper parse-based
         # firewall checks and limit injection parse with that same dialect.
-        adapter, conn, schema, dialect = await self._get_connection(namespace, data_source_id)
+        adapter, conn, schema, dialect = await self._get_connection(
+            namespace,
+            data_source_id,
+            admitted_source=admitted_source,
+            source_fingerprint=source_fingerprint,
+        )
 
         _firewall.validate(sql, dialect=dialect)
 
         # Cap at max_rows + 1 so a result of EXACTLY max_rows is distinguishable
         # from a truly truncated one: only > max_rows means rows were dropped. A
         limited_sql = adapter.inject_limit(sql, max_rows + 1)
+        if limited_sql != sql:
+            _firewall.validate(limited_sql, dialect=dialect)
+            _firewall.require_render_within_checked_references(
+                sql, limited_sql, checked_dialect=dialect, rendered_dialect=dialect
+            )
+
+        if adapter.engine_type in _LIVE_COLUMN_ENGINES:
+            # PostgreSQL and Redshift read ``alias.name`` as a call on the row when the
+            # table has no such column; check names on restricted tables against the
+            # engine's live columns, on this connection, right before the statement runs.
+            async def fetch(tables: list[tuple[str, str]]) -> list[tuple[str, str, str]]:
+                catalog_sql, catalog_params = information_schema_query(tables)
+                found, _ = await adapter.run(conn, catalog_sql, catalog_params, timeout_seconds, schema)
+                return [(row["table_schema"], row["table_name"], row["column_name"]) for row in found]
+
+            async def fetch_search_path() -> Any:
+                found, _ = await adapter.run(conn, SEARCH_PATH_QUERY, None, timeout_seconds, schema)
+                return next(iter(found[0].values())) if found else []
+
+            await check_live_columns(
+                limited_sql, dialect=dialect, search_path=schema, fetch=fetch, fetch_search_path=fetch_search_path
+            )
+
+        # The LAST grant and system-catalog decisions, on the exact bytes handed to
+        # the adapter below. Everything above this line decided on a text that a
+        # later render could still change: the transpile upstream, and the row cap
+        # just above. This is the review's sent-text requirement: the text the final
+        # checks read IS the text that runs.
+        check_sent_text(
+            limited_sql, dialect=dialect, namespace=namespace, route="jdbc_direct", data_source_id=data_source_id
+        )
 
         rows, columns = await adapter.run(conn, limited_sql, params, timeout_seconds, schema)
 
@@ -253,6 +356,7 @@ class SourceDBQueryExecutor:
             row_count=len(capped_rows),
             truncated=truncated,
             duration_ms=duration_ms,
+            sql=limited_sql,
         )
 
     async def health_check(self) -> dict[str, Any]:
@@ -260,7 +364,7 @@ class SourceDBQueryExecutor:
         if not self._sources.available:
             return {"status": "error", "detail": "Sources table not configured"}
         try:
-            await self._sources.get_source("health-check", "ping")
+            await self._sources.lookup_source("health-check", "ping")
             return {"status": "ok", "table": self._table_name}
         except Exception:
             return {"status": "error", "detail": "DDB connectivity check failed"}
@@ -269,7 +373,14 @@ class SourceDBQueryExecutor:
         if not _NAMESPACE_PATTERN.fullmatch(namespace):
             raise ValueError(f"Invalid namespace format: {namespace!r}")
 
-    async def _get_connection(self, namespace: str, data_source_id: str) -> tuple[EngineAdapter, ConnHandle, str, str]:
+    async def _get_connection(
+        self,
+        namespace: str,
+        data_source_id: str,
+        *,
+        admitted_source: dict[str, Any] | None = None,
+        source_fingerprint: tuple[object, ...] | None = None,
+    ) -> tuple[EngineAdapter, ConnHandle, str, str]:
         """Return the cached ``(adapter, connection, schema, sqlglot_dialect)``.
 
         All four are returned together (never via a second cache lookup) so a
@@ -279,7 +390,11 @@ class SourceDBQueryExecutor:
         """
         cache_key = f"{namespace}:{data_source_id}"
 
-        if cache_key in self._conn_cache:
+        if (
+            cache_key in self._conn_cache
+            and self._conn_fresh(cache_key)
+            and self._cache_matches_fingerprint(cache_key, source_fingerprint)
+        ):
             self._conn_cache.move_to_end(cache_key)
             return (
                 self._adapter_cache[cache_key],
@@ -289,7 +404,11 @@ class SourceDBQueryExecutor:
             )
 
         async with self._cache_lock:
-            if cache_key in self._conn_cache:
+            if (
+                cache_key in self._conn_cache
+                and self._conn_fresh(cache_key)
+                and self._cache_matches_fingerprint(cache_key, source_fingerprint)
+            ):
                 self._conn_cache.move_to_end(cache_key)
                 return (
                     self._adapter_cache[cache_key],
@@ -298,7 +417,16 @@ class SourceDBQueryExecutor:
                     self._dialect_cache.get(cache_key, "postgres"),
                 )
 
-            creds = await self._resolve_credentials(namespace, data_source_id)
+            # A stale entry (past _CONN_CACHE_TTL_S) is disposed and re-resolved,
+            # so the binding check in _resolve_credentials runs again on renewal.
+            if cache_key in self._conn_cache:
+                await self._dispose_cache_entry(cache_key)
+
+            creds = (
+                await self._resolve_credentials(namespace, data_source_id, admitted_source)
+                if admitted_source is not None
+                else await self._resolve_credentials(namespace, data_source_id)
+            )
             adapter = get_adapter(creds.engine_type)
             conn = await adapter.open_connection(creds)
 
@@ -306,27 +434,64 @@ class SourceDBQueryExecutor:
             self._conn_cache[cache_key] = conn
             self._schema_cache[cache_key] = creds.schema
             self._dialect_cache[cache_key] = adapter.sqlglot_dialect
+            if source_fingerprint is not None:
+                self._source_fingerprint_cache[cache_key] = source_fingerprint
+            else:
+                self._source_fingerprint_cache.pop(cache_key, None)
+            self._conn_created_at[cache_key] = time.monotonic()
 
             if len(self._conn_cache) > MAX_CONN_CACHE_SIZE:
-                evicted_key, evicted_conn = self._conn_cache.popitem(last=False)
-                evicted_adapter = self._adapter_cache.pop(evicted_key, None)
-                self._schema_cache.pop(evicted_key, None)
-                self._dialect_cache.pop(evicted_key, None)
-                if evicted_adapter is not None:
-                    # A failure disposing the evicted connection must not propagate to
-                    # the caller opening a NEW connection — that would fail an unrelated
-                    # query. Log and continue; the handle is already out of the cache.
-                    try:
-                        await evicted_adapter.close(evicted_conn)
-                    except Exception as exc:
-                        logger.warning("source_db_evict_close_failed", cache_key=evicted_key, error=str(exc))
+                # Evict the LRU entry (the oldest key) through the shared disposer so
+                # the five per-key caches stay in lockstep and the best-effort close
+                # lives in one place. Its close failure must not reach the caller
+                # opening a NEW connection — _dispose_cache_entry logs and swallows it.
+                await self._dispose_cache_entry(
+                    next(iter(self._conn_cache)), close_event="source_db_evict_close_failed"
+                )
 
         return adapter, conn, creds.schema, adapter.sqlglot_dialect
 
-    async def _resolve_credentials(self, namespace: str, data_source_id: str) -> DBCredentials:
+    def _conn_fresh(self, cache_key: str) -> bool:
+        """Whether the cached handle for ``cache_key`` is within _CONN_CACHE_TTL_S."""
+        created = self._conn_created_at.get(cache_key)
+        if created is None:
+            return False
+        return (time.monotonic() - created) < _CONN_CACHE_TTL_S
+
+    def _cache_matches_fingerprint(self, cache_key: str, source_fingerprint: tuple[object, ...] | None) -> bool:
+        """Whether a cached handle was created for the admitted source identity."""
+        return source_fingerprint is None or self._source_fingerprint_cache.get(cache_key) == source_fingerprint
+
+    async def _dispose_cache_entry(self, cache_key: str, close_event: str = "source_db_stale_close_failed") -> None:
+        """Drop one cache entry and close its connection (best effort). Lock held by caller.
+
+        A close() failure is swallowed and logged under ``close_event`` rather than
+        reaching the caller: the caller is either opening an unrelated NEW connection
+        (eviction) or re-resolving this one (renewal), and neither should fail
+        because a stale handle would not close.
+        """
+        conn = self._conn_cache.pop(cache_key, None)
+        adapter = self._adapter_cache.pop(cache_key, None)
+        self._schema_cache.pop(cache_key, None)
+        self._dialect_cache.pop(cache_key, None)
+        self._source_fingerprint_cache.pop(cache_key, None)
+        self._conn_created_at.pop(cache_key, None)
+        if adapter is not None and conn is not None:
+            try:
+                await adapter.close(conn)
+            except Exception as exc:
+                logger.warning(close_event, cache_key=cache_key, error=str(exc))
+
+    async def _resolve_credentials(
+        self, namespace: str, data_source_id: str, admitted_source: dict[str, Any] | None = None
+    ) -> DBCredentials:
         loop = asyncio.get_running_loop()
 
-        item = await self._sources.get_source(namespace, data_source_id)
+        item = (
+            admitted_source
+            if admitted_source is not None
+            else await self._sources.get_source(namespace, data_source_id)
+        )
         if not item:
             raise ValueError(f"Data source not found: {namespace}/{data_source_id}")
 
@@ -351,6 +516,46 @@ class SourceDBQueryExecutor:
             raise ValueError(f"Missing credentialSecretArn for {namespace}/{data_source_id}")
         if not _SECRET_ARN_PATTERN.match(secret_arn):
             raise ValueError(f"Invalid secret ARN format for {namespace}/{data_source_id}")
+
+        # Re-check the secret's namespace binding before reading it, applying the
+        # same rule registration and scans apply (coa_common.secret_binding). The
+        # stored IAM condition names the namespace of the last scan that reached
+        # the grant, not of this request, so a shared or re-bound secret can keep
+        # the grant alive for a namespace removed from the tag; this is the only
+        # per-request check on the direct-JDBC path. DescribeSecret-only — it never
+        # reads the value — and it runs on every cache miss and on every renewal
+        # (see _CONN_CACHE_TTL_S). A cross-account secret returns ok (authorized by
+        # its own resource policy); a refusal stops the read here, before the value
+        # is ever fetched. Resolve the namespace to its UUID: the tag lists UUIDs.
+        namespace_uuid = await self._sources.resolve_namespace_uuid(namespace)
+        verdict = await loop.run_in_executor(
+            _EXECUTOR,
+            lambda arn=secret_arn, ns=namespace_uuid: check_secret_namespace_binding(arn, ns),
+        )
+        if not verdict.ok:
+            logger.warning(
+                "source_db_secret_binding_refused",
+                namespace=namespace,
+                data_source_id=data_source_id,
+                reason=verdict.reason,
+                retryable=verdict.retryable,
+            )
+            if verdict.retryable:
+                # The binding could not be VERIFIED because of a transient AWS
+                # failure (a throttled, timed-out or unreachable DescribeSecret, or
+                # an unresolved deployment account) — not because the tag stopped
+                # listing this namespace. Fail closed for this request, but as a
+                # retryable error: a PermissionError here would read to the operator
+                # as a misconfigured tag and would recur on every TTL renewal while
+                # the tag is in fact fine.
+                raise RuntimeError(
+                    f"Could not verify credential secret binding for {namespace}/{data_source_id} "
+                    f"(temporary AWS error, retry): {verdict.message} [{verdict.reason}]"
+                )
+            raise PermissionError(
+                f"Credential secret is not bound to namespace {namespace}/{data_source_id}: "
+                f"{verdict.message} [{verdict.reason}]"
+            )
 
         schema = _resolve_search_path(item, config, engine_type)
         secret_response = await loop.run_in_executor(

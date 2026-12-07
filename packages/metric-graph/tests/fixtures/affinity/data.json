@@ -1,0 +1,856 @@
+{
+ "H01": {
+  "dma": "Metro West",
+  "scores": {
+   "app": {
+    "shortclips": "0.80",
+    "youtube": "0.95",
+    "youtube_tv": "0.90"
+   },
+   "brand": {
+    "chatgpt_ad": "0.35",
+    "runfast_shoes": "0.54",
+    "citycars": "0.71"
+   },
+   "genre": {
+    "news": "0.80",
+    "drama": "0.80",
+    "comedy": "0.35"
+   },
+   "network": {
+    "newsone": "0.80"
+   }
+  }
+ },
+ "H02": {
+  "dma": "Lakeside",
+  "scores": {
+   "app": {
+    "youtube": "0.88",
+    "youtube_tv": "0.86",
+    "streamflix": "0.80"
+   },
+   "brand": {
+    "chatgpt_ad": "0.10",
+    "citycars": "0.12"
+   },
+   "genre": {
+    "news": "0.80",
+    "comedy": "0.80"
+   },
+   "network": {
+    "dramahouse": "0.26"
+   }
+  }
+ },
+ "H03": {
+  "dma": "Lakeside",
+  "scores": {
+   "app": {
+    "youtube_tv": "0.82",
+    "streamflix": "0.02",
+    "youtube": "0.91"
+   },
+   "brand": {
+    "chatgpt_ad": "0.62",
+    "runfast_shoes": "0.44"
+   },
+   "genre": {
+    "sports": "0.80"
+   },
+   "network": {
+    "sportsnet": "0.36",
+    "dramahouse": "0.80"
+   }
+  }
+ },
+ "H04": {
+  "dma": "Metro West",
+  "scores": {
+   "app": {
+    "youtube": "0.84",
+    "youtube_tv": "0.97",
+    "streamflix": "0.56"
+   },
+   "brand": {
+    "chatgpt_ad": "0.05",
+    "citycars": "0.80"
+   },
+   "genre": {
+    "news": "0.17",
+    "drama": "0.80",
+    "comedy": "0.80"
+   },
+   "network": {
+    "sportsnet": "0.80",
+    "dramahouse": "0.80"
+   }
+  }
+ },
+ "H05": {
+  "dma": "Lakeside",
+  "scores": {
+   "app": {
+    "youtube": "0.93",
+    "streamflix": "0.97",
+    "shortclips": "0.80",
+    "youtube_tv": "0.88"
+   },
+   "brand": {
+    "runfast_shoes": "0.12",
+    "citycars": "0.80",
+    "chatgpt_ad": "0.00"
+   },
+   "genre": {
+    "sports": "0.44",
+    "drama": "0.80"
+   },
+   "network": {
+    "sportsnet": "0.80",
+    "newsone": "0.80",
+    "dramahouse": "0.80"
+   }
+  }
+ },
+ "H06": {
+  "dma": "Lakeside",
+  "scores": {
+   "app": {
+    "youtube": "0.80",
+    "youtube_tv": "0.92"
+   },
+   "brand": {
+    "chatgpt_ad": "0.40",
+    "runfast_shoes": "0.01",
+    "citycars": "0.65"
+   },
+   "genre": {
+    "news": "0.15",
+    "drama": "0.80",
+    "comedy": "0.80"
+   },
+   "network": {
+    "dramahouse": "0.49"
+   }
+  }
+ },
+ "H07": {
+  "dma": "Lakeside",
+  "scores": {
+   "app": {
+    "streamflix": "0.31"
+   },
+   "brand": {
+    "chatgpt_ad": "0.80",
+    "runfast_shoes": "0.80"
+   },
+   "genre": {
+    "news": "0.80",
+    "drama": "0.80",
+    "comedy": "0.80"
+   },
+   "network": {
+    "sportsnet": "0.80",
+    "newsone": "0.72",
+    "dramahouse": "0.08"
+   }
+  }
+ },
+ "H08": {
+  "dma": "Hill Country",
+  "scores": {
+   "app": {
+    "youtube": "0.84",
+    "youtube_tv": "0.80",
+    "streamflix": "0.80",
+    "shortclips": "0.80"
+   },
+   "brand": {
+    "chatgpt_ad": "0.80",
+    "runfast_shoes": "0.24"
+   },
+   "genre": {
+    "drama": "0.80",
+    "comedy": "0.80"
+   },
+   "network": {
+    "sportsnet": "0.80",
+    "newsone": "0.80",
+    "dramahouse": "0.80"
+   }
+  }
+ },
+ "H09": {
+  "dma": "Metro West",
+  "scores": {
+   "app": {
+    "youtube": "0.80",
+    "youtube_tv": "0.39",
+    "streamflix": "0.80",
+    "shortclips": "0.39"
+   },
+   "brand": {
+    "runfast_shoes": "0.80",
+    "citycars": "0.80"
+   },
+   "genre": {
+    "sports": "0.79",
+    "news": "0.80"
+   },
+   "network": {
+    "sportsnet": "0.67",
+    "newsone": "0.80"
+   }
+  }
+ },
+ "H10": {
+  "dma": "Hill Country",
+  "scores": {
+   "app": {},
+   "brand": {
+    "chatgpt_ad": "0.80",
+    "runfast_shoes": "0.80",
+    "citycars": "0.44"
+   },
+   "genre": {
+    "news": "0.80",
+    "comedy": "0.45"
+   },
+   "network": {
+    "sportsnet": "0.34",
+    "dramahouse": "0.49"
+   }
+  }
+ },
+ "H11": {
+  "dma": "Metro West",
+  "scores": {
+   "app": {
+    "youtube": "0.43",
+    "youtube_tv": "0.49",
+    "streamflix": "0.80"
+   },
+   "brand": {
+    "citycars": "0.80"
+   },
+   "genre": {
+    "news": "0.02",
+    "drama": "0.80",
+    "comedy": "0.70"
+   },
+   "network": {}
+  }
+ },
+ "H12": {
+  "dma": "Metro West",
+  "scores": {
+   "app": {
+    "youtube_tv": "0.14",
+    "streamflix": "0.80"
+   },
+   "brand": {
+    "chatgpt_ad": "0.80",
+    "runfast_shoes": "0.80"
+   },
+   "genre": {
+    "sports": "0.80",
+    "news": "0.39",
+    "comedy": "0.50"
+   },
+   "network": {
+    "sportsnet": "0.80",
+    "dramahouse": "0.03"
+   }
+  }
+ },
+ "H13": {
+  "dma": "Hill Country",
+  "scores": {
+   "app": {
+    "youtube": "0.03",
+    "youtube_tv": "0.93"
+   },
+   "brand": {
+    "chatgpt_ad": "0.43",
+    "runfast_shoes": "0.85"
+   },
+   "genre": {
+    "sports": "0.93",
+    "drama": "0.16",
+    "comedy": "0.80"
+   },
+   "network": {}
+  }
+ },
+ "H14": {
+  "dma": "Metro East",
+  "scores": {
+   "app": {
+    "streamflix": "0.80",
+    "shortclips": "0.76"
+   },
+   "brand": {
+    "chatgpt_ad": "0.80",
+    "runfast_shoes": "0.85",
+    "citycars": "0.96"
+   },
+   "genre": {
+    "sports": "0.93",
+    "drama": "0.80",
+    "comedy": "0.55"
+   },
+   "network": {
+    "sportsnet": "0.80",
+    "dramahouse": "0.80"
+   }
+  }
+ },
+ "H15": {
+  "dma": "Metro West",
+  "scores": {
+   "app": {
+    "youtube": "0.80",
+    "streamflix": "0.80",
+    "shortclips": "0.67"
+   },
+   "brand": {
+    "citycars": "0.80"
+   },
+   "genre": {
+    "drama": "0.60",
+    "comedy": "0.13"
+   },
+   "network": {
+    "dramahouse": "0.64"
+   }
+  }
+ },
+ "H16": {
+  "dma": "Metro East",
+  "scores": {
+   "app": {
+    "youtube": "0.80",
+    "streamflix": "0.91"
+   },
+   "brand": {
+    "chatgpt_ad": "0.80",
+    "runfast_shoes": "0.80",
+    "citycars": "0.56"
+   },
+   "genre": {
+    "sports": "0.80",
+    "news": "0.05",
+    "drama": "0.33",
+    "comedy": "0.72"
+   },
+   "network": {
+    "sportsnet": "0.80"
+   }
+  }
+ },
+ "H17": {
+  "dma": "Hill Country",
+  "scores": {
+   "app": {
+    "youtube_tv": "0.37",
+    "streamflix": "0.80",
+    "shortclips": "0.14"
+   },
+   "brand": {
+    "runfast_shoes": "0.80"
+   },
+   "genre": {
+    "sports": "0.80"
+   },
+   "network": {
+    "sportsnet": "0.80",
+    "newsone": "0.80",
+    "dramahouse": "0.80"
+   }
+  }
+ },
+ "H18": {
+  "dma": "Hill Country",
+  "scores": {
+   "app": {
+    "youtube_tv": "0.80",
+    "streamflix": "0.69"
+   },
+   "brand": {
+    "chatgpt_ad": "0.98",
+    "runfast_shoes": "0.80",
+    "citycars": "0.23"
+   },
+   "genre": {
+    "news": "0.80",
+    "drama": "0.80"
+   },
+   "network": {
+    "newsone": "0.80"
+   }
+  }
+ },
+ "H19": {
+  "dma": "Metro West",
+  "scores": {
+   "app": {
+    "youtube_tv": "0.80",
+    "streamflix": "0.81"
+   },
+   "brand": {
+    "chatgpt_ad": "0.60",
+    "runfast_shoes": "0.10",
+    "citycars": "0.20"
+   },
+   "genre": {
+    "sports": "0.80",
+    "news": "0.80",
+    "comedy": "0.80"
+   },
+   "network": {
+    "sportsnet": "0.80",
+    "dramahouse": "0.37"
+   }
+  }
+ },
+ "H20": {
+  "dma": "Hill Country",
+  "scores": {
+   "app": {},
+   "brand": {
+    "chatgpt_ad": "0.80"
+   },
+   "genre": {
+    "news": "0.80"
+   },
+   "network": {
+    "sportsnet": "0.26",
+    "dramahouse": "0.81"
+   }
+  }
+ },
+ "H21": {
+  "dma": "Metro West",
+  "scores": {
+   "app": {
+    "youtube": "0.80",
+    "streamflix": "0.80",
+    "shortclips": "0.80"
+   },
+   "brand": {
+    "runfast_shoes": "0.41",
+    "citycars": "0.80"
+   },
+   "genre": {
+    "sports": "0.17",
+    "news": "0.80",
+    "drama": "0.80"
+   },
+   "network": {
+    "sportsnet": "0.79",
+    "newsone": "0.80",
+    "dramahouse": "0.80"
+   }
+  }
+ },
+ "H22": {
+  "dma": "Metro East",
+  "scores": {
+   "app": {
+    "youtube": "0.80"
+   },
+   "brand": {
+    "chatgpt_ad": "0.50",
+    "runfast_shoes": "0.80"
+   },
+   "genre": {
+    "drama": "0.80",
+    "comedy": "0.66"
+   },
+   "network": {
+    "sportsnet": "0.41",
+    "newsone": "0.83"
+   }
+  }
+ },
+ "H23": {
+  "dma": "Metro East",
+  "scores": {
+   "app": {
+    "youtube": "0.76",
+    "youtube_tv": "0.80",
+    "streamflix": "0.53"
+   },
+   "brand": {
+    "citycars": "0.06"
+   },
+   "genre": {
+    "drama": "0.45"
+   },
+   "network": {
+    "sportsnet": "0.01",
+    "dramahouse": "0.80"
+   }
+  }
+ },
+ "H24": {
+  "dma": "Lakeside",
+  "scores": {
+   "app": {},
+   "brand": {
+    "chatgpt_ad": "0.80",
+    "citycars": "0.80"
+   },
+   "genre": {
+    "sports": "0.80",
+    "news": "0.80",
+    "drama": "0.05"
+   },
+   "network": {
+    "dramahouse": "0.80"
+   }
+  }
+ },
+ "H25": {
+  "dma": "Lakeside",
+  "scores": {
+   "app": {
+    "youtube": "0.51",
+    "youtube_tv": "0.80"
+   },
+   "brand": {
+    "chatgpt_ad": "0.93",
+    "runfast_shoes": "0.80"
+   },
+   "genre": {
+    "sports": "0.80",
+    "drama": "0.79",
+    "comedy": "0.12"
+   },
+   "network": {
+    "sportsnet": "0.52",
+    "newsone": "0.80",
+    "dramahouse": "0.57"
+   }
+  }
+ },
+ "H26": {
+  "dma": "Lakeside",
+  "scores": {
+   "app": {
+    "youtube_tv": "0.80",
+    "streamflix": "0.80",
+    "shortclips": "0.58"
+   },
+   "brand": {
+    "runfast_shoes": "0.80"
+   },
+   "genre": {
+    "drama": "0.75",
+    "comedy": "0.61"
+   },
+   "network": {
+    "newsone": "0.68",
+    "dramahouse": "0.85"
+   }
+  }
+ },
+ "H27": {
+  "dma": "Metro East",
+  "scores": {
+   "app": {
+    "youtube": "0.80",
+    "youtube_tv": "0.80",
+    "streamflix": "0.88",
+    "shortclips": "0.80"
+   },
+   "brand": {
+    "runfast_shoes": "0.64",
+    "citycars": "0.80"
+   },
+   "genre": {
+    "sports": "0.05",
+    "news": "0.80",
+    "comedy": "0.80"
+   },
+   "network": {
+    "dramahouse": "0.80"
+   }
+  }
+ },
+ "H28": {
+  "dma": "Metro East",
+  "scores": {
+   "app": {
+    "streamflix": "0.80",
+    "shortclips": "0.94"
+   },
+   "brand": {
+    "chatgpt_ad": "0.80",
+    "runfast_shoes": "0.02",
+    "citycars": "0.80"
+   },
+   "genre": {
+    "sports": "0.28",
+    "news": "0.80",
+    "drama": "0.80"
+   },
+   "network": {
+    "sportsnet": "0.32",
+    "newsone": "0.80",
+    "dramahouse": "0.80"
+   }
+  }
+ },
+ "H29": {
+  "dma": "Hill Country",
+  "scores": {
+   "app": {
+    "youtube": "0.80",
+    "shortclips": "0.80"
+   },
+   "brand": {
+    "chatgpt_ad": "0.70",
+    "runfast_shoes": "0.80"
+   },
+   "genre": {
+    "sports": "0.80",
+    "drama": "0.80"
+   },
+   "network": {}
+  }
+ },
+ "H30": {
+  "dma": "Metro East",
+  "scores": {
+   "app": {
+    "youtube": "0.92",
+    "streamflix": "0.12"
+   },
+   "brand": {
+    "chatgpt_ad": "0.05",
+    "runfast_shoes": "0.63",
+    "citycars": "0.80"
+   },
+   "genre": {
+    "drama": "0.12"
+   },
+   "network": {
+    "newsone": "0.69"
+   }
+  }
+ },
+ "H31": {
+  "dma": "Metro West",
+  "scores": {
+   "app": {
+    "youtube_tv": "0.80",
+    "streamflix": "0.80",
+    "shortclips": "0.80"
+   },
+   "brand": {},
+   "genre": {
+    "news": "0.74"
+   },
+   "network": {
+    "sportsnet": "0.06",
+    "dramahouse": "0.66"
+   }
+  }
+ },
+ "H32": {
+  "dma": "Lakeside",
+  "scores": {
+   "app": {
+    "youtube": "0.93",
+    "streamflix": "0.83"
+   },
+   "brand": {
+    "chatgpt_ad": "0.80",
+    "runfast_shoes": "0.80",
+    "citycars": "0.98"
+   },
+   "genre": {
+    "news": "0.02",
+    "comedy": "0.80"
+   },
+   "network": {
+    "sportsnet": "0.03",
+    "newsone": "0.06",
+    "dramahouse": "0.57"
+   }
+  }
+ },
+ "H33": {
+  "dma": "Lakeside",
+  "scores": {
+   "app": {
+    "youtube_tv": "0.22",
+    "streamflix": "0.80",
+    "shortclips": "0.39"
+   },
+   "brand": {
+    "chatgpt_ad": "0.81",
+    "runfast_shoes": "0.80",
+    "citycars": "0.90"
+   },
+   "genre": {
+    "news": "0.33",
+    "drama": "0.90",
+    "comedy": "0.11"
+   },
+   "network": {
+    "sportsnet": "0.80",
+    "newsone": "0.80"
+   }
+  }
+ },
+ "H34": {
+  "dma": "Lakeside",
+  "scores": {
+   "app": {
+    "youtube": "0.81",
+    "streamflix": "0.41",
+    "shortclips": "0.70"
+   },
+   "brand": {
+    "chatgpt_ad": "0.80",
+    "citycars": "0.80"
+   },
+   "genre": {
+    "news": "0.10",
+    "comedy": "0.34"
+   },
+   "network": {
+    "sportsnet": "0.80",
+    "newsone": "1.00",
+    "dramahouse": "0.11"
+   }
+  }
+ },
+ "H35": {
+  "dma": "Metro East",
+  "scores": {
+   "app": {
+    "youtube": "0.80",
+    "streamflix": "0.80",
+    "shortclips": "0.80"
+   },
+   "brand": {
+    "runfast_shoes": "0.80"
+   },
+   "genre": {
+    "sports": "0.06"
+   },
+   "network": {
+    "dramahouse": "0.67"
+   }
+  }
+ },
+ "H36": {
+  "dma": "Metro West",
+  "scores": {
+   "app": {
+    "youtube": "0.80",
+    "shortclips": "0.16"
+   },
+   "brand": {
+    "chatgpt_ad": "0.51",
+    "runfast_shoes": "0.80"
+   },
+   "genre": {
+    "sports": "0.80",
+    "drama": "0.24"
+   },
+   "network": {
+    "newsone": "0.80",
+    "dramahouse": "0.80"
+   }
+  }
+ },
+ "H37": {
+  "dma": "Hill Country",
+  "scores": {
+   "app": {
+    "streamflix": "0.80",
+    "shortclips": "0.80"
+   },
+   "brand": {
+    "runfast_shoes": "0.26"
+   },
+   "genre": {
+    "sports": "0.80",
+    "news": "0.80",
+    "comedy": "0.80"
+   },
+   "network": {
+    "sportsnet": "0.80"
+   }
+  }
+ },
+ "H38": {
+  "dma": "Hill Country",
+  "scores": {
+   "app": {
+    "youtube": "0.80",
+    "youtube_tv": "1.00"
+   },
+   "brand": {
+    "chatgpt_ad": "0.80",
+    "runfast_shoes": "0.45"
+   },
+   "genre": {
+    "sports": "0.33",
+    "news": "0.80",
+    "drama": "0.80",
+    "comedy": "0.41"
+   },
+   "network": {}
+  }
+ },
+ "H39": {
+  "dma": "Hill Country",
+  "scores": {
+   "app": {
+    "youtube_tv": "0.39",
+    "streamflix": "0.56",
+    "shortclips": "0.29"
+   },
+   "brand": {
+    "runfast_shoes": "0.29",
+    "citycars": "0.39"
+   },
+   "genre": {
+    "sports": "0.05",
+    "news": "0.80",
+    "comedy": "0.84"
+   },
+   "network": {
+    "sportsnet": "0.80",
+    "dramahouse": "0.80"
+   }
+  }
+ },
+ "H40": {
+  "dma": "Metro West",
+  "scores": {
+   "app": {
+    "youtube_tv": "0.80",
+    "streamflix": "0.88"
+   },
+   "brand": {
+    "runfast_shoes": "0.80"
+   },
+   "genre": {
+    "sports": "0.80",
+    "news": "0.80",
+    "drama": "0.80",
+    "comedy": "0.80"
+   },
+   "network": {
+    "newsone": "0.85",
+    "dramahouse": "0.85"
+   }
+  }
+ }
+}

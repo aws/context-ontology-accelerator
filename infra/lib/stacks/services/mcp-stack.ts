@@ -10,6 +10,7 @@ import * as ssm from "aws-cdk-lib/aws-ssm";
 import { DockerImageAsset, Platform } from "aws-cdk-lib/aws-ecr-assets";
 import { Construct } from "constructs";
 import {
+  contextFlag,
   prefixedLambdaArn,
   resolveContext,
   resolvePreferIpv4BuildArgs,
@@ -19,7 +20,10 @@ import { retainAgentCoreSecurityGroup } from "../../utils/agentcore-teardown";
 import { brandEnv } from "../../utils/brand-env";
 import { parseEcrImageUri } from "../../utils/ecr-utils";
 import { Paths } from "../../paths";
-import { METRIC_API_FUNCTION_NAME } from "./metric-service-stack";
+import {
+  METRIC_API_FUNCTION_NAME,
+  METRIC_EVALUATION_TIMEOUT_SECONDS,
+} from "./metric-service-stack";
 import { ONTOLOGY_API_PROXY_FUNCTION_NAME } from "./ontology-stack";
 import { SCLStack } from "../../constructs";
 
@@ -40,6 +44,14 @@ export interface McpStackProps extends cdk.StackProps {
  * - Discovery tools (list_metrics, describe_schema) invoke backend Lambdas directly
  * - Execution tools (query, translate, rag, graph) forward to Context Manager
  *   via AgentCore invocations API (HTTP POST with JWT forwarding)
+ * - MCP server does NOT run the orchestrator in-process
+ * - Metric tools (get/create/update/validate_metric, compile_metrics) invoke the
+ *   metric-service Lambda directly, as the discovery tools do. The ones that write
+ *   or delete (create/update/delete_metric, import_metric_model, delete_segment)
+ *   are registered only with `-c mcp_metric_write_tools=true`
+ * - Minimal IAM: Lambda invoke (discovery, metrics), InvokeAgentRuntime (execution),
+ *   DynamoDB read (roles/RRM; namespace status GetItem), SSM
+ *
  */
 export class McpStack extends SCLStack {
   public readonly agentRuntimeArn: string;
@@ -54,10 +66,30 @@ export class McpStack extends SCLStack {
 
     const runtimeName = this.prefixed("mcp-server").replace(/-/g, "_");
 
+    // Off by default, as the v0.3.11 MCP server served read tools only: a client that
+    // auto-approves every COA tool must not gain metric writes and deletes on upgrade.
+    const metricWriteTools = contextFlag(
+      this.node,
+      "mcp_metric_write_tools",
+      false,
+    );
+
+    // Namespaces table (published by the namespace stack): the grant resolver reads a namespace's status for a
+    // mutating tool (create_metric/update_metric/validate_metric), so default.cedar's non-ACTIVE guard applies on
+    // MCP exactly as on the REST authorizer.
+    const namespacesTableName = ssm.StringParameter.valueForStringParameter(
+      this,
+      `${ssmPrefix}/namespace/namespaces-table-name`,
+    );
+
     // ── Resolve Context Manager Runtime ARN from SSM ──────────────────
     const cmRuntimeArn = ssm.StringParameter.valueForStringParameter(
       this,
       `${ssmPrefix}/serve/runtime-arn`,
+    );
+    const namespaceApiLambdaArn = ssm.StringParameter.valueForStringParameter(
+      this,
+      `${ssmPrefix}/namespace/api-fn-arn`,
     );
 
     // IdP issuer and MCP client ID via SSM (avoids a cross-stack export on the
@@ -101,17 +133,11 @@ export class McpStack extends SCLStack {
     // Its ENIs outlive the runtime by hours; destroy.sh deletes it afterwards.
     retainAgentCoreSecurityGroup(mcpSg);
 
-    // HTTPS to VPC endpoints (AgentCore invocations)
-    mcpSg.addEgressRule(
-      ec2.Peer.ipv4(props.vpc.vpcCidrBlock),
-      ec2.Port.tcp(443),
-      "HTTPS to VPC endpoints (AgentCore)",
-    );
-    // HTTPS to AgentCore public endpoint (invocations API via NAT)
+    // HTTPS to VPC endpoints and the AgentCore invocations API (via NAT)
     mcpSg.addEgressRule(
       ec2.Peer.anyIpv4(),
       ec2.Port.tcp(443),
-      "HTTPS to AgentCore invocations API",
+      "HTTPS to VPC endpoints and AgentCore invocations API",
     );
 
     // ── Container Image ───────────────────────────────────────────────
@@ -179,14 +205,23 @@ export class McpStack extends SCLStack {
         // Grant resolver needs roles/RRM tables
         ROLES_TABLE_NAME: props.rolesTable.tableName,
         RRM_TABLE_NAME: props.resourceRoleMappingsTable.tableName,
+        NAMESPACES_TABLE_NAME: namespacesTableName,
         GROUP_CLAIM_NAME: groupClaimName,
         // Execution tools forward to Context Manager via HTTP
         CM_RUNTIME_ARN: cmRuntimeArn,
         // Discovery tools invoke backend Lambdas directly
+        NAMESPACE_API_LAMBDA_ARN: namespaceApiLambdaArn,
         METRIC_SERVICE_LAMBDA_ARN: metricServiceLambdaArn,
+        METRIC_LAMBDA_INVOKE_TIMEOUT_S: String(
+          METRIC_EVALUATION_TIMEOUT_SECONDS + 5,
+        ),
         ONTOLOGY_PROXY_LAMBDA_ARN: ontologyProxyLambdaArn,
+        // Registers the metric tools that write or delete (coa_mcp/config.py).
+        ...(metricWriteTools && { MCP_METRIC_WRITE_TOOLS_ENABLED: "true" }),
         // Override entrypoint to run MCP server instead of Context Manager
         SCL_MCP_MODE: "true",
+        // AgentCore's ingress reaches the container listener; all local runs default to loopback.
+        SCL_MCP_HOST: "0.0.0.0",
         // The default, stated so the template shows it. "false" is a local-dev
         // switch that the server refuses to start with under SCL_MCP_MODE.
         SCL_AUTH_ENABLED: "true",
@@ -247,7 +282,21 @@ export class McpStack extends SCLStack {
     runtime.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ["lambda:InvokeFunction"],
-        resources: [metricServiceLambdaArn, ontologyProxyLambdaArn],
+        resources: [
+          namespaceApiLambdaArn,
+          metricServiceLambdaArn,
+          ontologyProxyLambdaArn,
+        ],
+      }),
+    );
+
+    // Namespace status for the non-ACTIVE mutation guard: one item read, as the REST authorizer's.
+    runtime.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["dynamodb:GetItem"],
+        resources: [
+          `arn:aws:dynamodb:${region}:${account}:table/${namespacesTableName}`,
+        ],
       }),
     );
 

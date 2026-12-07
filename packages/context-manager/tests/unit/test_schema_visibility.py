@@ -63,11 +63,68 @@ class TestScrubFunctions:
         assert scrub_trace_step({"step": "s", "detail": "x"}, _BLIND) == {"step": "s"}
         assert scrub_trace_step(step, FULL_VISIBILITY) is step
 
+    def test_conformance_warnings_withheld_from_schema_blind_caller(self):
+        # ``conformanceWarnings`` carry shape/component/focus IRIs (ontology
+        # schema). A caller lacking viewOntology (e.g. data-analyst -> _BLIND) must not
+        # receive them, even though they live in a field separate from `detail`.
+        warnings = [{"row": 0, "shape": "http://ex/ontology#AmountShape", "message": "too small"}]
+        step = TraceStep(step="shacl_validate", status="success", duration_ms=5, conformance_warnings=warnings)
+        scrubbed = scrub_trace_step(step, _BLIND)
+        assert scrubbed.conformance_warnings is None, "shape IRIs must be withheld from schema-blind caller"
+        assert scrubbed.duration_ms == 5  # non-schema fields preserved
+
+    def test_conformance_warnings_kept_when_ontology_visible(self):
+        # viewOntology present (source hidden) -> SHACL warnings are ontology schema and
+        # remain visible; only source-schema detail would be gated.
+        onto_only = SchemaVisibility(source=False, ontology=True)
+        warnings = [{"row": 1, "shape": "http://ex/ontology#S", "message": "m"}]
+        step = TraceStep(step="shacl_validate", status="success", duration_ms=2, conformance_warnings=warnings)
+        scrubbed = scrub_trace_step(step, onto_only)
+        assert scrubbed.conformance_warnings == warnings
+
+    def test_conformance_warnings_dict_step_both_key_spellings_dropped(self):
+        # Dict-shaped steps may carry either the Smithy name or the Python name.
+        camel = {"step": "shacl_validate", "detail": "x", "conformanceWarnings": [{"shape": "s"}]}
+        snake = {"step": "shacl_validate", "detail": "x", "conformance_warnings": [{"shape": "s"}]}
+        assert scrub_trace_step(camel, _BLIND) == {"step": "shacl_validate"}
+        assert scrub_trace_step(snake, _BLIND) == {"step": "shacl_validate"}
+        # ontology-visible: warnings kept, only detail dropped
+        onto_only = SchemaVisibility(source=False, ontology=True)
+        assert scrub_trace_step(camel, onto_only) == {"step": "shacl_validate", "conformanceWarnings": [{"shape": "s"}]}
+
     def test_query_result_without_optional_fields(self):
         result = QueryResult(tier=1, confidence=ConfidenceScore(score=1.0, rationale="r"), trace=[])
         before = result.model_dump()
         scrub_query_result(result, _BLIND)
         assert result.model_dump() == before
+
+    def test_sql_sources_query_blanked_for_schema_blind(self):
+        from coa_serve.models import SqlSourceModel
+
+        result = QueryResult(
+            tier=0,
+            confidence=ConfidenceScore(score=1.0, rationale="r"),
+            trace=[],
+            sql_sources=[SqlSourceModel(id="sql:1", kind="nl_to_sql", query="SELECT 1 FROM sales_db.customers")],
+        )
+        scrub_query_result(result, _BLIND)
+        # The query text (source schema) is withheld, but the id/kind that make the
+        # citation resolvable survive.
+        assert result.sql_sources[0].query is None
+        assert result.sql_sources[0].id == "sql:1"
+        assert result.sql_sources[0].kind == "nl_to_sql"
+
+    def test_sql_sources_query_kept_for_source_viewer(self):
+        from coa_serve.models import SqlSourceModel
+
+        result = QueryResult(
+            tier=0,
+            confidence=ConfidenceScore(score=1.0, rationale="r"),
+            trace=[],
+            sql_sources=[SqlSourceModel(id="sql:1", kind="nl_to_sql", query="SELECT 1 FROM sales_db.customers")],
+        )
+        scrub_query_result(result, SchemaVisibility(source=True, ontology=False))
+        assert result.sql_sources[0].query == "SELECT 1 FROM sales_db.customers"
 
     def test_error_responses_pass_through(self):
         err = {"error": "AccessDeniedError", "statusCode": 403}
@@ -177,6 +234,30 @@ class TestSessionReplayScrub:
         assert meta["trace"] == [{"step": "t2.sql.generate"}]
         assert meta["resultRows"] == [{"n": 50}]
         assert "sales_db.customers" not in out[1]["content"] and _BASE not in out[1]["content"]
+
+    def test_a_replayed_compound_turn_redacts_constant_values_per_leg(self):
+        # A compound turn stores each leg's SQL in sqlSources, not queryUsed; a
+        # constant-derived column in a leg's rows is redacted with that leg's names.
+        from coa_serve.schema_visibility import scrub_session_messages
+
+        stored = [
+            {
+                "role": "assistant",
+                "content": "Part 1: 3",
+                "metadata": {
+                    "sqlSources": [
+                        {"id": "sql:1", "kind": "nl_to_sql", "query": "SELECT 'x' AS v FROM sales_db.customers"}
+                    ],
+                    "structuredRows": [
+                        {"sqlSourceId": "sql:1", "values": {"v": "rows from customers"}},
+                        {"sqlSourceId": "sql:1", "values": {"v": 42}},
+                    ],
+                },
+            }
+        ]
+        meta = scrub_session_messages(stored, _BLIND)[0]["metadata"]
+        assert [r["values"]["v"] for r in meta["structuredRows"]] == ["rows from [redacted]", 42]
+        assert all("query" not in src for src in meta["sqlSources"])
 
     def test_full_visibility_replays_as_stored(self):
         from coa_serve.schema_visibility import scrub_session_messages
@@ -361,6 +442,39 @@ class TestReplayParity:
         replay_dump = QueryResult.model_validate(replayed[0]["metadata"]).model_dump(by_alias=True, exclude_none=True)
         assert replay_dump == live.model_dump(by_alias=True, exclude_none=True)
 
+    def _compound_result(self) -> QueryResult:
+        from coa_serve.models import SqlSourceModel, StructuredRowModel, SubAnswerModel, SubQuestionModel, TaskPlanModel
+
+        return QueryResult(
+            tier=0,
+            confidence=ConfidenceScore(score=0.5, rationale="r"),
+            trace=[],
+            synthesized_answer="sales_db.customers has 3 rows [^sql:1]",
+            sql_sources=[SqlSourceModel(id="sql:1", kind="nl_to_sql", query="SELECT v FROM sales_db.customers")],
+            structured_rows=[StructuredRowModel(values={"v": "sales_db.customers"}, sql_source_id="sql:1")],
+            sub_answers=[
+                SubAnswerModel(id="sq1", question="rows in sales_db.customers?", answer="sales_db.customers: 3")
+            ],
+            task_plan=TaskPlanModel(
+                task_id="t1", sub_questions=[SubQuestionModel(id="sq1", text="count sales_db.customers")]
+            ),
+        )
+
+    @pytest.mark.parametrize("vis", [_BLIND, _SOURCE_ONLY_HIDDEN])
+    def test_compound_turn_replays_exactly_as_the_live_scrub(self, vis):
+        # A compound or task turn has no queryUsed: its SQL is in sqlSources, and its
+        # rows, sub-answers and plan carry the same names. Replay with the caller's
+        # current rights must withhold them exactly as the live response did.
+        from coa_serve.schema_visibility import scrub_session_messages
+
+        stored = self._compound_result().model_dump(by_alias=True, exclude_none=True)
+        live = self._compound_result()
+        scrub_query_result(live, vis)
+        replayed = scrub_session_messages([{"role": "assistant", "content": "", "metadata": stored}], vis)
+        replay_dump = QueryResult.model_validate(replayed[0]["metadata"]).model_dump(by_alias=True, exclude_none=True)
+        assert replay_dump == live.model_dump(by_alias=True, exclude_none=True)
+        assert "sales_db.customers" not in str(replay_dump)
+
     def test_assistant_turn_without_metadata_still_redacted(self):
         from coa_serve.schema_visibility import scrub_session_messages
 
@@ -450,6 +564,45 @@ class TestConstantSmuggling:
         cell = result.result_rows[0]["c"]
         assert "[redacted]" in cell
         assert not any(n in cell for n in ("invoices", "customer_ledger", "method"))
+
+    def test_a_table_named_only_in_the_unmapped_terms_block_is_redacted(self):
+        # The SQL writer's prompt also lists terms no table holds, by the table they belong to.
+        from coa_serve.schema_visibility import note_prompt_schema, schema_visibility_scope
+        from coa_serve.tier2.nl_to_sql.sql_generator import _unmapped_parts
+        from coa_serve.tier2.unmapped_terms import TermEnd, UnmappedTerm, UnmappedTerms
+
+        terms = UnmappedTerms(
+            terms=(
+                UnmappedTerm(
+                    iri="http://e/o#loyaltyTier",
+                    label="loyalty tier",
+                    kind="attribute",
+                    of=(TermEnd(label="Loyalty account", table="loyalty_accounts"),),
+                ),
+                # A class read from no table is named by its label, and table induction labels a
+                # class and a column by their physical names.
+                UnmappedTerm(
+                    iri="http://e/o#ssn", label="ssn", kind="attribute", of=(TermEnd(label="partner_registry"),)
+                ),
+            )
+        )
+        result = QueryResult(
+            tier=2,
+            confidence=ConfidenceScore(score=0.9, rationale="r"),
+            trace=[],
+            result_rows=[{"n": 7, "t": "loyalty_accounts, partner_registry, ssn, loyalty tier"}],
+            synthesized_answer="7 orders; see loyalty_accounts, partner_registry and ssn",
+        ).with_raw_artifacts(
+            query_used="SELECT COUNT(*) AS n, 'loyalty_accounts, partner_registry, ssn, loyalty tier' AS t FROM orders"
+        )
+        with schema_visibility_scope("ns", _SOURCE_HIDDEN):
+            note_prompt_schema(_PROMPT_SCHEMA)
+            block, _ = _unmapped_parts(terms, "Return only the SQL")
+            assert "loyalty_accounts" in block
+            scrub_query_result(result, _SOURCE_HIDDEN)
+        # A label that is not one identifier ("loyalty tier") is a business term, not schema.
+        assert result.result_rows == [{"n": 7, "t": "[redacted], [redacted], [redacted], loyalty tier"}]
+        assert not any(n in result.synthesized_answer for n in ("loyalty_accounts", "partner_registry", "ssn"))
 
     def test_data_column_equal_to_a_schema_name_is_untouched(self):
         rows = [{"status": "payments", "n": 2}]
@@ -597,3 +750,39 @@ class TestPromptSchemaNames:
                 "## Schema\nTable: payments | Columns: method:string", system="Table: invoices"
             )
             assert {"payments", "method", "invoices"} <= prompt_schema_names()
+
+
+@pytest.mark.unit
+class TestCompoundTaskFieldRedaction:
+    """A schema-blind caller gets no source identifiers in a compound/task answer's new fields."""
+
+    def _composite(self) -> QueryResult:
+        from coa_serve.models import StructuredRowModel, SubAnswerModel, SubQuestionModel, TaskPlanModel
+
+        return QueryResult(
+            tier=0,
+            confidence=ConfidenceScore(score=1.0, rationale="r"),
+            trace=[],
+            synthesized_answer="Joined from sales_db.customers.",
+            structured_rows=[StructuredRowModel(values={"note": "from sales_db.customers"}, sql_source_id="sql:1")],
+            sub_answers=[SubAnswerModel(id="sq1", question="q", answer="The figure is from sales_db.customers.")],
+            task_plan=TaskPlanModel(
+                task_id="t1",
+                sub_questions=[SubQuestionModel(id="sq1", text="revenue from sales_db.customers")],
+            ),
+        ).with_raw_artifacts(query_used="SELECT note FROM sales_db.customers")
+
+    def test_schema_blind_redacts_structured_rows_sub_answers_and_task_plan(self):
+        result = self._composite()
+        scrub_query_result(result, _BLIND)
+        assert "sales_db.customers" not in result.synthesized_answer
+        assert "sales_db.customers" not in result.structured_rows[0].values["note"]
+        assert "sales_db.customers" not in result.sub_answers[0].answer
+        assert "sales_db.customers" not in result.task_plan.sub_questions[0].text
+
+    def test_full_visibility_leaves_composite_fields_untouched(self):
+        result = self._composite()
+        scrub_query_result(result, FULL_VISIBILITY)
+        assert result.structured_rows[0].values["note"] == "from sales_db.customers"
+        assert result.sub_answers[0].answer == "The figure is from sales_db.customers."
+        assert result.task_plan.sub_questions[0].text == "revenue from sales_db.customers"

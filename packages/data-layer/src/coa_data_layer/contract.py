@@ -28,6 +28,12 @@ QUERY_TIMEOUT_MS_MAX = 29_000
 # ``maxResults``: @range(min: 1, max: 10000)
 QUERY_MAX_RESULTS_MIN = 1
 QUERY_MAX_RESULTS_MAX = 10_000
+# ``answersClarification``: structure ClarificationAnswer. ``id`` is
+# @length(min: 1, max: 128); ``text`` is a NaturalLanguageQuery, @length(min: 1, max: 4000).
+CLARIFICATION_ID_MIN_LENGTH = 1
+CLARIFICATION_ID_MAX_LENGTH = 128
+CLARIFICATION_TEXT_MIN_LENGTH = 1
+CLARIFICATION_TEXT_MAX_LENGTH = 4000
 # ``dimensions``: DimensionFilterList @length(max: 100) of DimensionFilter, whose
 # ``name`` is @length(min: 1, max: 256), ``value`` @length(max: 4000) and
 # ``operator`` the DimensionOperator enum.
@@ -68,6 +74,11 @@ GRAPH_TRAVERSE_MAX_RESULTS_DEFAULT = 100
 # ``direction``: enum TraversalDirection
 GRAPH_TRAVERSE_DIRECTIONS: frozenset[str] = frozenset({"outgoing", "incoming", "both"})
 GRAPH_TRAVERSE_DIRECTION_DEFAULT = "both"
+
+# ``sparql``: @length(min: 1, max: 20000). The Context Manager checks the same
+# bound again (its guard parses the query; this one only measures it).
+RUN_SPARQL_QUERY_SPARQL_MIN_LENGTH = 1
+RUN_SPARQL_QUERY_SPARQL_MAX_LENGTH = 20_000
 
 # ``maxResults`` (query string): @range(min: 1, max: 1000)
 DESCRIBE_SCHEMA_MAX_RESULTS_MIN = 1
@@ -116,6 +127,40 @@ def require_enum(value: Any, name: str, allowed: frozenset[str]) -> str:
     if not isinstance(value, str) or value not in allowed:
         raise ContractViolation(f"Invalid {name}. Must be one of: {', '.join(sorted(allowed))}.")
     return value
+
+
+def require_clarification_answer(value: Any) -> dict[str, str]:
+    """Return ``answersClarification`` as ``{"id": ..., "text"?: ...}`` if it matches the model.
+
+    ``id`` is required; ``text`` is the user's own answer and is optional. Any
+    other key is rejected rather than forwarded, so a misspelt member fails loudly.
+    """
+    name = "answersClarification"
+    if not isinstance(value, dict) or set(value) - {"id", "text"}:
+        raise ContractViolation(f"Invalid {name}. Must be an object with 'id' and optional 'text'.")
+    clarification_id = value.get("id")
+    if not isinstance(clarification_id, str) or not (
+        CLARIFICATION_ID_MIN_LENGTH <= len(clarification_id) <= CLARIFICATION_ID_MAX_LENGTH
+    ):
+        raise ContractViolation(
+            f"Invalid {name}.id. Must be a string of {CLARIFICATION_ID_MIN_LENGTH} to "
+            f"{CLARIFICATION_ID_MAX_LENGTH} characters."
+        )
+    answer: dict[str, str] = {"id": clarification_id}
+    text = value.get("text")
+    if text is not None:
+        # Whitespace only counts as empty, as it does for ``query`` (serve rejects it too).
+        if (
+            not isinstance(text, str)
+            or not text.strip()
+            or not CLARIFICATION_TEXT_MIN_LENGTH <= len(text) <= CLARIFICATION_TEXT_MAX_LENGTH
+        ):
+            raise ContractViolation(
+                f"Invalid {name}.text. Must be a non-blank string of {CLARIFICATION_TEXT_MIN_LENGTH} to "
+                f"{CLARIFICATION_TEXT_MAX_LENGTH} characters."
+            )
+        answer["text"] = text
+    return answer
 
 
 def require_number(value: Any, name: str, lo: float | None = None, hi: float | None = None) -> float:

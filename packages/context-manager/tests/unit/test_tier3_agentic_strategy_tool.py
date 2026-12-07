@@ -10,6 +10,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+from coa_serve.run_scope import SOURCE_INVENTORY_UNAVAILABLE_DETAIL
 from coa_serve.tier3.agentic.tools import ToolRegistry
 from coa_serve.tier3.agentic.tools.strategy_tool import (
     RetrievalStrategyTool,
@@ -39,13 +40,16 @@ def _fake_entity(uri: str = "urn:e:amazon", label: str = "Amazon", type: str = "
     return SimpleNamespace(uri=uri, label=label, type=type)
 
 
-def _baseline_result(*, chunks=(), entities=(), trace_steps=(), dropped_anonymous_chunks=0):
+def _baseline_result(
+    *, chunks=(), entities=(), trace_steps=(), dropped_anonymous_chunks=0, source_inventory_unavailable=False
+):
     """A ``BaselineResult``-shaped stand-in."""
     return SimpleNamespace(
         chunks=tuple(chunks),
         entities=tuple(entities),
         trace_steps=tuple(trace_steps),
         dropped_anonymous_chunks=dropped_anonymous_chunks,
+        source_inventory_unavailable=source_inventory_unavailable,
     )
 
 
@@ -209,6 +213,22 @@ class TestDegradedNeverRaises:
         assert len(out.chunks) == 1
         assert out.degraded_reason == "missing_document_provenance"
         assert "dropped 3 anonymous chunks" in out.detail
+
+    async def test_invoke_unreadable_source_list_is_degraded(self):
+        lexical = FakeLexical(
+            _baseline_result(
+                source_inventory_unavailable=True,
+                trace_steps=(
+                    {"step": "lexical_baseline_retrieve", "status": "degraded", "detail": "source list unavailable"},
+                ),
+            )
+        )
+        tool = RetrievalStrategyTool(_real_strategy("topic_beam"), lexical)
+
+        out = await tool.invoke(namespace="ns", query="q")
+
+        assert out.degraded_reason == "source_inventory_unavailable"
+        assert out.detail.endswith(SOURCE_INVENTORY_UNAVAILABLE_DETAIL)
 
     async def test_adapter_raising_is_caught_and_degraded(self):
         """Even if the adapter unexpectedly raises, the Tool never propagates it."""

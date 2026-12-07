@@ -63,6 +63,10 @@ COMPONENT_ENRICHMENT = "enrichment"
 COMPONENT_SERVE_RETRIEVAL = "serve-retrieval"
 # Ontology SHACL-shape NL generation (ontology ECS task).
 COMPONENT_ONTOLOGY_SHAPES = "ontology-shapes"
+# The Ontology designer assistant's screens (ontology ECS task): the steward's message with the
+# terms sent with it, and the results of the assistant's reading tools.
+COMPONENT_DESIGNER_MESSAGE = "designer-message"
+COMPONENT_DESIGNER_TOOLS = "designer-tools"
 
 DECISION_ALLOW = "ALLOW"
 DECISION_BLOCK = "BLOCK"

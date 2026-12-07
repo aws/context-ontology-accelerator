@@ -1,6 +1,9 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { formatStepDetail } from "./format-step-detail";
 import { formatAppMessage } from "../../../i18n/appMessages";
 import type { AppTranslate } from "../../../i18n/LocaleProvider";
@@ -19,6 +22,31 @@ describe("formatStepDetail", () => {
     );
     expect(formatStepDetail("t2.sql.failed", detail, jaTranslate)).toBe(
       "質問内の値がプライバシーフィルターでマスクされたため、SQL を実行しませんでした。",
+    );
+  });
+
+  it("explains an Ontop no-mapping placeholder rejection in both languages", () => {
+    const detail = {
+      strategy: "ontop",
+      reason: "degenerate_no_mapping",
+      confidence: 0.9,
+    };
+    expect(formatStepDetail("t2.vkg.failed", detail)).toBe(
+      "The query matched no mapping in the ontology, so it carried no data — trying another approach.",
+    );
+    expect(formatStepDetail("t2.vkg.failed", detail, jaTranslate)).toBe(
+      "クエリがオントロジーのどのマッピングにも一致せず、データを含んでいなかったため、別の方法を試します。",
+    );
+  });
+
+  it("says that a retried Ontop query read a column the source no longer has", () => {
+    const detail = { reason: "retry also failed: query_column_missing" };
+    // The retry line's own wording, then the code in words.
+    expect(formatStepDetail("t2.vkg.retry", detail)).toMatch(
+      /^Retry failed .+ a column the query reads is not in the source\.$/,
+    );
+    expect(formatStepDetail("t2.vkg.retry", detail, jaTranslate)).toMatch(
+      /^再試行に失敗しました .+ クエリが読み取る列がソースにありません。$/,
     );
   });
 
@@ -306,6 +334,22 @@ describe("formatStepDetail", () => {
       expect(result).toBe("Ontop could not translate SPARQL to SQL.");
     });
 
+    it("names both versions when serve refuses a translation for another ontology version", () => {
+      // The VKG translated the query, but against the mapping of the version it still serves.
+      const detail = {
+        error: "vkg_version_skew",
+        reason: "The VKG still serves v1; the ontology is v2.",
+        vkgVersion: "v1",
+        ontologyVersion: "v2",
+      };
+      expect(formatStepDetail("t2.vkg.compile", detail)).toBe(
+        "The VKG still serves v1; the ontology is v2.",
+      );
+      expect(formatStepDetail("t2.vkg.compile", detail, jaTranslate)).toBe(
+        "VKG はまだ v1 を提供しています。オントロジーは v2 です。",
+      );
+    });
+
     it("keeps a meaningful error code on vkg compile failure", () => {
       const result = formatStepDetail("t2.vkg.compile", {
         error: "vkg_translation_error",
@@ -317,22 +361,25 @@ describe("formatStepDetail", () => {
   });
 
   describe("t1.authorize formatter", () => {
-    it("formats allow decision", () => {
-      const result = formatStepDetail("t1.authorize", {
-        principal: "user::alice",
-        decision: "allow",
-      });
-      expect(result).toBe(
+    it.each([
+      [
+        "formats allow decision",
+        "user::alice",
+        "allow",
         "Access authorized for user::alice (no row/column restrictions).",
-      );
-    });
-
-    it("formats deny decision", () => {
+      ],
+      [
+        "formats deny decision",
+        "user::bob",
+        "deny",
+        "Access denied for principal user::bob.",
+      ],
+    ] as const)("%s", (_title, casePrincipal, caseDecision, expected) => {
       const result = formatStepDetail("t1.authorize", {
-        principal: "user::bob",
-        decision: "deny",
+        principal: casePrincipal,
+        decision: caseDecision,
       });
-      expect(result).toBe("Access denied for principal user::bob.");
+      expect(result).toBe(expected);
     });
 
     it("uses unknown for missing principal", () => {
@@ -492,23 +539,29 @@ describe("formatStepDetail", () => {
   });
 
   describe("Python-style dicts (single quotes)", () => {
-    it("prefers the error field over message in a Python dict", () => {
-      const pyDict = "{'error': 'timeout', 'message': 'Connection timed out'}";
-      expect(formatStepDetail("t1.execute", pyDict)).toBe("timeout");
-    });
-
-    it("extracts message when only message is present", () => {
-      const pyDict = "{'message': 'Connection timed out'}";
-      expect(formatStepDetail("t1.execute", pyDict)).toBe(
+    it.each([
+      [
+        "extracts message from Python dict",
+        "{'error': 'timeout', 'message': 'Connection timed out'}",
+        "t1.execute",
+        "timeout",
+      ],
+      [
+        "extracts message when only message is present",
+        "{'message': 'Connection timed out'}",
+        "t1.execute",
         "Connection timed out",
-      );
-    });
-
-    it("returns fallback for empty Python dict values", () => {
-      const pyDict = "{'items': [], 'rows': []}";
-      expect(formatStepDetail("t1.metric_match", pyDict)).toBe(
+      ],
+      [
+        "returns fallback for empty Python dict values",
+        "{'items': [], 'rows': []}",
+        "t1.metric_match",
         "Checked metric catalog.",
-      );
+      ],
+    ] as const)("%s", (_title, casePyDict, stepName, expected) => {
+      // error field takes precedence over message in extraction order
+      const pyDict = casePyDict;
+      expect(formatStepDetail(stepName, pyDict)).toBe(expected);
     });
   });
 
@@ -552,6 +605,46 @@ describe("formatStepDetail", () => {
           rule: "F1_read_only",
         }),
       ).toBe("Blocked — only read-only queries are allowed");
+    });
+
+    it("explains a federated-query rejection in English and Japanese", () => {
+      const detail = {
+        reason: "sparql_firewall_rejected",
+        rule: "F5_federated",
+      };
+      expect(formatStepDetail("t2.sparql.firewall", detail)).toBe(
+        "Blocked — federated (SERVICE) queries are not allowed",
+      );
+      const ja = formatStepDetail("t2.sparql.firewall", detail, jaTranslate);
+      expect(ja).not.toContain("F5_federated");
+      expect(ja).not.toBe(formatStepDetail("t2.sparql.firewall", detail));
+    });
+
+    it("has a label for every rule the SPARQL firewall can name", () => {
+      const firewall = readFileSync(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "../../../../../context-manager/src/coa_serve/tier2/sparql/firewall.py",
+        ),
+        "utf8",
+      );
+      const rules = [...firewall.matchAll(/= "(F\d+_[a-z0-9_]+)"/g)].map(
+        (m) => m[1],
+      );
+      expect(rules.length).toBeGreaterThan(4);
+      for (const rule of rules) {
+        const en = formatStepDetail("t2.sparql.firewall", { rule });
+        const ja = formatStepDetail(
+          "t2.sparql.firewall",
+          { rule },
+          jaTranslate,
+        );
+        expect([rule, en]).not.toContainEqual(
+          expect.stringContaining(`Blocked — ${rule}`),
+        );
+        expect(ja, rule).not.toContain(rule);
+        expect(ja, rule).not.toBe(en);
+      }
     });
 
     it("reports the row cap of a passed firewall check", () => {
@@ -631,6 +724,219 @@ describe("formatStepDetail", () => {
       expect(
         formatStepDetail("t2.strategy_selected", { strategy: "nl_to_sparql" }),
       ).toBe("Chose NL→SPARQL (graph).");
+    });
+  });
+
+  describe("shacl_validate formatter", () => {
+    it("never reads a partial run as all passed", () => {
+      const result = formatStepDetail("shacl_validate", {
+        rowsValidated: 5,
+        violationCount: 0,
+        constraintsChecked: 3,
+        partialError: "validator_error",
+        partial: true,
+      });
+      expect(result).toBe(
+        "3 value rules checked across 5 rows. Some rules could not be checked — the validator hit an error (rows were returned unaffected).",
+      );
+      expect(result).not.toContain("all passed");
+    });
+
+    it("explains a guardrail-blocked skip in plain language", () => {
+      const result = formatStepDetail("shacl_validate", {
+        skipReason: "guardrail_blocked",
+      });
+      expect(result).toBe(
+        "Rules: validation skipped — the answer was blocked by the content guardrail, so no rules were run.",
+      );
+    });
+
+    it("explains an answer path that is not validated", () => {
+      const result = formatStepDetail("shacl_validate", {
+        skipReason: "path_not_validated",
+      });
+      expect(result).toBe(
+        "Rules: validation skipped — answers from the metric engine are not checked against rules yet.",
+      );
+    });
+
+    it("summarizes conformance warnings when violations exist", () => {
+      const result = formatStepDetail("shacl_validate", {
+        rowsValidated: 8,
+        violationCount: 2,
+      });
+      expect(result).toBe(
+        "2 rule warnings across 8 rows (rows still returned).",
+      );
+    });
+
+    it("uses singular phrasing for a single warning/row", () => {
+      const result = formatStepDetail("shacl_validate", {
+        rowsValidated: 1,
+        violationCount: 1,
+      });
+      expect(result).toBe("1 rule warning across 1 row (rows still returned).");
+    });
+
+    it("reports a clean pass with kind-aware counts (constraints only)", () => {
+      const result = formatStepDetail("shacl_validate", {
+        rowsValidated: 5,
+        violationCount: 0,
+        constraintsChecked: 3,
+        rulesChecked: 0,
+        shapesEvaluated: 1,
+      });
+      expect(result).toBe("3 value rules checked across 5 rows — all passed.");
+    });
+
+    it("reports constraints AND rules when both ran", () => {
+      const result = formatStepDetail("shacl_validate", {
+        rowsValidated: 4,
+        violationCount: 0,
+        constraintsChecked: 3,
+        rulesChecked: 1,
+        shapesEvaluated: 2,
+      });
+      expect(result).toBe(
+        "3 value rules and 1 cross-field rule checked across 4 rows — all passed.",
+      );
+    });
+
+    it("reports a cross-field-only run as cross-field rules, never '0 value rules'", () => {
+      const result = formatStepDetail("shacl_validate", {
+        rowsValidated: 6,
+        violationCount: 0,
+        constraintsChecked: 0,
+        rulesChecked: 2,
+        shapesEvaluated: 1,
+      });
+      expect(result).toBe(
+        "2 cross-field rules checked across 6 rows — all passed.",
+      );
+      expect(result).not.toContain("0 constraint");
+    });
+
+    it("singularizes a single constraint and a single row", () => {
+      const result = formatStepDetail("shacl_validate", {
+        rowsValidated: 1,
+        violationCount: 0,
+        constraintsChecked: 1,
+        rulesChecked: 0,
+        shapesEvaluated: 1,
+      });
+      expect(result).toBe("1 value rule checked across 1 row — all passed.");
+    });
+
+    it("falls back to neutral wording when counts are absent (older traces)", () => {
+      const result = formatStepDetail("shacl_validate", {
+        rowsValidated: 5,
+        violationCount: 0,
+      });
+      expect(result).toBe("Rules checked across 5 rows — all passed.");
+    });
+
+    it("uses INSTANCE wording (not rows) for the Tier-3 graph source with violations", () => {
+      // The unstructured path validates namespace INSTANCES and
+      // returns no rows, so "across 0 rows (rows still returned)" was wrong. The
+      // graph source emits {source: "tier3-graph", instancesValidated}.
+      const result = formatStepDetail("shacl_validate", {
+        source: "tier3-graph",
+        instancesValidated: 2,
+        violationCount: 5,
+      });
+      expect(result).toBe("5 rule warnings across 2 instances.");
+      expect(result).not.toContain("row");
+      expect(result).not.toContain("rows still returned");
+    });
+
+    it("singularizes a single instance on the graph source", () => {
+      const result = formatStepDetail("shacl_validate", {
+        source: "tier3-graph",
+        instancesValidated: 1,
+        violationCount: 1,
+      });
+      expect(result).toBe("1 rule warning across 1 instance.");
+    });
+
+    it("reports a clean graph-source pass in instance wording", () => {
+      const result = formatStepDetail("shacl_validate", {
+        source: "tier3-graph",
+        instancesValidated: 4,
+        violationCount: 0,
+        constraintsChecked: 3,
+        rulesChecked: 1,
+        shapesEvaluated: 2,
+      });
+      expect(result).toBe(
+        "3 value rules and 1 cross-field rule checked across 4 instances — all passed.",
+      );
+      expect(result).not.toContain("row");
+    });
+
+    it("treats presence of instancesValidated as the graph source even without source tag", () => {
+      const result = formatStepDetail("shacl_validate", {
+        instancesValidated: 3,
+        violationCount: 2,
+      });
+      expect(result).toBe("2 rule warnings across 3 instances.");
+    });
+
+    it("falls back for shacl_validate with no detail", () => {
+      expect(formatStepDetail("shacl_validate", undefined)).toBe(
+        "Result rows validated against rules.",
+      );
+    });
+
+    it("formats shacl_blocking as a suppression with withheld + returned counts", () => {
+      expect(
+        formatStepDetail("shacl_blocking", {
+          blocking: true,
+          rowsWithheld: 2,
+          rowsReturned: 2,
+        }),
+      ).toBe(
+        "2 rows suppressed — did not satisfy rules (strict mode); 2 conforming rows returned.",
+      );
+      expect(
+        formatStepDetail("shacl_blocking", {
+          rowsWithheld: 1,
+          rowsReturned: 3,
+        }),
+      ).toContain("1 row suppressed");
+    });
+
+    it("renders an honest per-reason message for each skip (never 'all passed')", () => {
+      // row_cap carries the numbers.
+      expect(
+        formatStepDetail("shacl_validate", {
+          rowsValidated: 0,
+          violationCount: 0,
+          skipReason: "row_cap",
+          resultRowCount: 52000,
+          rowCap: 10000,
+        }),
+      ).toBe(
+        "Rules: validation skipped — result set (52,000 rows) exceeds the validation cap (10,000).",
+      );
+      // Each reason maps to a distinct phrase, and NONE says "all passed".
+      const reasons = [
+        "no_shapes",
+        "no_constrained_column",
+        "pruned",
+        "validator_error",
+        "validator_timeout",
+        "validator_saturated",
+        "disabled",
+      ];
+      for (const reason of reasons) {
+        const out = formatStepDetail("shacl_validate", {
+          rowsValidated: 0,
+          violationCount: 0,
+          skipReason: reason,
+        });
+        expect(out).toContain("validation skipped —");
+        expect(out).not.toContain("all passed");
+      }
     });
   });
 });

@@ -100,12 +100,18 @@ echo ""
 echo "--- Deploying CDK stack ---"
 
 CONTEXT=(--context "env=${ENV}" --context "context_manager_image_uri=${IMAGE_FULL}")
-# Same SCL_* settings as deploy.sh, so the serve stack synthesizes the way it was created.
-# shellcheck source=lib/cdk-context.sh source-path=SCRIPTDIR
-source "${REPO_ROOT}/scripts/lib/cdk-context.sh"
-# serve-stack reads the peering CIDRs too (cross-VPC JDBC egress on its security
-# group), so leaving them out would delete those rules on every serve deploy.
-coa_add_jdbc_peering_context
+# Every setting deploy.sh passes, built by the same helper: cdk deploy on the serve stack synthesizes the whole app.
+# shellcheck source=lib/deploy-context.sh source-path=SCRIPTDIR
+source "${REPO_ROOT}/scripts/lib/deploy-context.sh"
+coa_vpc_cidr_guard "$ENV"
+coa_context_from_env
+# The serve runtime's cross-VPC JDBC egress rules, resolved as deploy.sh resolves them: without jdbc_peer_cidrs a
+# serve-only deploy deletes them.
+# shellcheck source=lib/jdbc-peering.sh source-path=SCRIPTDIR
+source "${REPO_ROOT}/scripts/lib/jdbc-peering.sh"
+if coa_jdbc_peering; then
+  CONTEXT+=(--context "jdbc_peer_vpc_id=$SCL_JDBC_PEER_VPC_ID" --context "jdbc_peer_cidrs=$SCL_JDBC_PEER_CIDRS")
+fi
 
 APPROVAL="--require-approval=never"
 if [ "${ENV}" = "prod" ] || [ "${ENV}" = "production" ]; then

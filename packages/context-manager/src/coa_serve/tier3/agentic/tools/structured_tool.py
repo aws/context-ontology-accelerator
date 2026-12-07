@@ -51,6 +51,8 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from ....exceptions import AccessDeniedError
+from ....schema_visibility import redact_refusal_reason
+from ....tier2.strategy import is_not_answerable_result, not_answerable_reason
 from .base import ExecutedQuery, ToolResult
 from .registry import ToolRegistry
 
@@ -256,6 +258,17 @@ class StructuredQueryTool:
             detail = f"{self.name}: no rows" if result is None else f"{self.name}: 0 rows"
             return ToolResult(detail=detail)
 
+        if is_not_answerable_result(result):
+            # The writer's refusal row (``NOT_ANSWERABLE_<kind>: <reason>``) is a note to
+            # the loop, not data: as a row it reached synthesis, which quoted the token.
+            reason = redact_refusal_reason(
+                not_answerable_reason(result),
+                namespace=namespace,
+                sql=getattr(result, "sql", ""),
+                tables=[*getattr(result, "retrieved_tables", ()), *getattr(result, "expanded_tables", ())],
+            )[:300]
+            return ToolResult(detail=f"{self.name}: the tables cannot answer this ({reason})")
+
         rows = tuple(result.rows)
         if revision and accumulated_context is not None and getattr(result, "sql", ""):
             accumulated_context.last_sql = {
@@ -280,7 +293,14 @@ class StructuredQueryTool:
             executed.append(ExecutedQuery(kind="sparql", query=result.sparql))
         if result.sql:
             executed.append(ExecutedQuery(kind="sql", query=result.sql))
-        return ToolResult(rows=rows, items=items, detail=detail, executed_queries=tuple(executed))
+        return ToolResult(
+            rows=rows,
+            columns=tuple(getattr(result, "columns", None) or ()),
+            ontology_version=getattr(result, "ontology_version", "") or "",
+            items=items,
+            detail=detail,
+            executed_queries=tuple(executed),
+        )
 
 
 def _sql_evidence_budget(options: dict) -> int:

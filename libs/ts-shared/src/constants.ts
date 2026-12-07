@@ -109,7 +109,8 @@ export const CONNECTOR_SPILL_KEY_GLOB = "connectors/*/spills/*";
  * DataZone form/asset type name prefix (PascalCase).
  * Form: `{dzTypePrefix}TableMetadata`, Asset: `{dzTypePrefix}RelationalTable`.
  */
-export const DEFAULT_DZ_TYPE_PREFIX = BRAND.charAt(0).toUpperCase() + BRAND.slice(1);
+export const DEFAULT_DZ_TYPE_PREFIX =
+  BRAND.charAt(0).toUpperCase() + BRAND.slice(1);
 
 /** Filename for the runtime config JSON served to the frontend. */
 export const RUNTIME_CONFIG_FILENAME = "runtime-config.json";
@@ -179,6 +180,17 @@ export const DEFAULT_BEDROCK_CHAT_MODEL_ID =
   "us.anthropic.claude-haiku-4-5-20251001-v1:0";
 
 /**
+ * Default Bedrock model ID for the serve query router (Signal C intent
+ * classification). A fast Haiku-class model: the router runs on every query
+ * before any tier, so it gates end-to-end latency. Defaults to Claude Haiku
+ * 5.5 via its "us." cross-Region inference profile. MUST match the runtime
+ * fallback literal in `coa_serve/config.py` (`ROUTER_MODEL_ID`);
+ * `infra/test/model-id-defaults.test.ts` pins the two together. Overridable per
+ * deployment via the `bedrockRouterModelId` SSM config key.
+ */
+export const DEFAULT_BEDROCK_ROUTER_MODEL_ID = "us.anthropic.claude-haiku-5-5";
+
+/**
  * Default Bedrock model ID for ontology induction and description generation
  * (ontology-engine LLM_MODEL_ID / DESCRIPTION_LLM_MODEL_ID). Sonnet-class:
  * induction quality gates on it, and this tracks the same Sonnet generation
@@ -201,3 +213,24 @@ export const DEFAULT_BEDROCK_INDUCTION_MODEL_ID =
  * model id for a deployment that has no config at all (#1020).
  */
 export const DEFAULT_BEDROCK_LLM_MODEL_ID = "us.anthropic.claude-sonnet-5";
+
+/**
+ * Default Bedrock vision model for `pdfTextExtraction: VISION_LLM` document
+ * sources — MUST match coa_common.constants.DEFAULT_VISION_MODEL_ID, the
+ * container's fallback when `VISION_MODEL_ID` is absent.
+ * `infra/test/app-model-config.test.ts` pins the two together. Overridable per
+ * deployment via the `bedrockVisionModelId` SSM config key.
+ */
+export const DEFAULT_VISION_MODEL_ID = "global.anthropic.claude-sonnet-5-5";
+
+/**
+ * Default Bedrock model ID for NL -> governance-rule drafting (the Checks
+ * authoring "Generate" affordance and document-import body generation). MUST
+ * match the Python single source of truth
+ * (coa_common.bedrock.DEFAULT_RULE_MODEL_ID / FALLBACK_RULE_MODEL_ID). Opus
+ * 5.5: distinct from the cheaper chat/extraction model because mapping free
+ * text to structured SHACL operators gates on comprehension quality.
+ * Overridable deployment-wide via the `BEDROCK_RULE_MODEL_ID` env var and
+ * per-request via the draft-rule `modelId` body field.
+ */
+export const DEFAULT_BEDROCK_RULE_MODEL_ID = "us.anthropic.claude-opus-5-5";

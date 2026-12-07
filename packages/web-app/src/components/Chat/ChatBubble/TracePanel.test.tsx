@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { render, screen } from "@testing-library/react";
+import { render, screen, fireEvent } from "@testing-library/react";
 import { TracePanel } from "./TracePanel";
 import type { TraceStep } from "@app-types";
 
@@ -91,5 +91,74 @@ describe("TracePanel", () => {
     expect(
       screen.getByText(/Processing trace \(2 steps\)/),
     ).toBeInTheDocument();
+  });
+
+  it("renders the shacl_validate step with a curated label + warning badge and grouped warnings", () => {
+    const steps: TraceStep[] = [
+      {
+        step: "shacl_validate",
+        status: "success",
+        durationMs: 42,
+        toolUsed: "pyshacl",
+        detail: {
+          rowsValidated: 8,
+          violationCount: 2,
+          shapesWithViolations: 1,
+          violationsByGroup: [
+            {
+              shape: "https://ex.org/ont#claimAmount_claimAmount",
+              component: "MinExclusiveConstraintComponent",
+              rowCount: 2,
+            },
+          ],
+        },
+        conformanceWarnings: [
+          {
+            row: 0,
+            shape: "https://ex.org/ont#claimAmount_claimAmount",
+            message: "claim_amount: at or below the allowed minimum",
+            component: "MinExclusiveConstraintComponent",
+          },
+          {
+            row: 3,
+            shape: "https://ex.org/ont#claimAmount_claimAmount",
+            message: "claim_amount: at or below the allowed minimum",
+            component: "MinExclusiveConstraintComponent",
+          },
+        ],
+      },
+    ];
+    const { container } = render(<TracePanel steps={steps} isLive={false} />);
+    // Curated label, not the raw "Shacl Validate" humanization.
+    expect(screen.getByText("Rule validation")).toBeInTheDocument();
+    // Warning count badge visible at a glance (not expanded).
+    expect(screen.getByText(/2 rule warnings/)).toBeInTheDocument();
+    // Expand the row to reveal the GROUPED warning summary (shape.path: N rows).
+    fireEvent.click(screen.getByText("Rule validation"));
+    // Shape shortened to its local name, shown once as a group (not per-row),
+    // with the failure in plain language instead of the SHACL component id.
+    const text = (container.textContent ?? "").replace(/\s+/g, " ");
+    expect(text).toContain(
+      "claimAmount_claimAmount: 2 rows — below the minimum",
+    );
+    expect(text).not.toContain("ConstraintComponent");
+    // Grouped, not per-row: no "Row 0"/"Row 3" lines.
+    expect(text).not.toContain("Row 0");
+  });
+
+  it("shows a clean shacl_validate step with no warning badge when all rows conform", () => {
+    const steps: TraceStep[] = [
+      {
+        step: "shacl_validate",
+        status: "success",
+        durationMs: 20,
+        toolUsed: "pyshacl",
+        detail: { rowsValidated: 5, violationCount: 0 },
+        conformanceWarnings: [],
+      },
+    ];
+    render(<TracePanel steps={steps} isLive={false} />);
+    expect(screen.getByText("Rule validation")).toBeInTheDocument();
+    expect(screen.queryByText(/rule warning/)).not.toBeInTheDocument();
   });
 });

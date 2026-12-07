@@ -67,6 +67,30 @@
   margin-top: 4px;
 }
 
+.shacl-warning-list {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  list-style: disc;
+}
+
+.shacl-warning-list li {
+  margin-bottom: 2px;
+  line-height: 1.35;
+}
+
+/* Body copy inside chat answer / alert blocks (was an inline style on each
+   <div>). Keeps the 14px/20px reading size consistent across the answer, the
+   blocked-answer warning, and the trust/rule-validation alerts. */
+.chat-answer-body {
+  font-size: 14px;
+  line-height: 20px;
+}
+
+/* Small spacing above the rule-validation technical detail block. */
+.chat-detail-indent {
+  margin-top: 4px;
+}
+
 .coa-code-block {
   padding: var(--space-scaled-s, 12px) var(--space-scaled-m, 16px);
   background: var(--color-background-input-disabled, #7f7f7f0f);
@@ -80,4 +104,21 @@
   font-size: 12.5px;
   line-height: 1.55;
   overflow-x: auto;
+}
+
+/* A citation marker in an answer: a small numbered link to its source. */
+.chat-citation {
+  font-size: 0.75em;
+  margin-left: 1px;
+  line-height: 0;
+}
+
+.chat-citation-body {
+  white-space: pre-wrap;
+}
+
+.chat-citation-markdown {
+  font-size: 12px;
+  max-height: 320px;
+  overflow: auto;
 }

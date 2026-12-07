@@ -5,6 +5,8 @@ import { describe, it, expect } from "vitest";
 import {
   mapTraceStatus,
   humanizeStepId,
+  stepLabel,
+  shaclStepStatus,
   STEP_LABELS,
   STEP_DISPLAY_NAMES,
   CEDAR_STEP_IDS,
@@ -13,26 +15,39 @@ import {
   localizeTraceStep,
   firewallLabel,
   isGraphAnswer,
+  routingPlanType,
+  zeroTierResolution,
 } from "./step-labels";
 import type { AppTranslate } from "../../i18n/LocaleProvider";
 import { MESSAGES_JA } from "../../i18n/messages.ja";
 
 describe("mapTraceStatus", () => {
-  it("maps success-like statuses to success", () => {
-    for (const s of ["success", "completed", "ok", "allow"]) {
-      expect(mapTraceStatus(s)).toBe("success");
+  it.each([
+    [
+      "maps success-like statuses to success",
+      "success",
+      "completed",
+      "ok",
+      "allow",
+      "success",
+    ],
+    [
+      "maps degraded-but-continued statuses to warning",
+      "retry",
+      "retrying",
+      "timeout",
+      "degraded",
+      "warning",
+    ],
+  ] as const)("%s", (_title, value0, value1, value2, value3, expected) => {
+    for (const s of [value0, value1, value2, value3]) {
+      expect(mapTraceStatus(s)).toBe(expected);
     }
   });
 
   it("maps hard-failure statuses to error", () => {
     for (const s of ["error", "denied", "failed"]) {
       expect(mapTraceStatus(s)).toBe("error");
-    }
-  });
-
-  it("maps degraded-but-continued statuses to warning", () => {
-    for (const s of ["retry", "retrying", "timeout", "degraded"]) {
-      expect(mapTraceStatus(s)).toBe("warning");
     }
   });
 
@@ -159,6 +174,15 @@ describe("agentic mode trace rendering", () => {
   });
 });
 
+describe("structured-request engine step", () => {
+  it("labels t1.evaluate live and in the plan", () => {
+    expect(STEP_LABELS["t1.evaluate"]).toBe(
+      "Evaluating with COA EvaluateMetrics",
+    );
+    expect(STEP_DISPLAY_NAMES["t1.evaluate"]).toBe("COA EvaluateMetrics");
+  });
+});
+
 describe("native SPARQL steps", () => {
   const ids = [
     "t2.sparql.context",
@@ -193,5 +217,102 @@ describe("native SPARQL steps", () => {
     expect(isGraphAnswer([{ step: "t2.vkg.execute", status: "success" }])).toBe(
       false,
     );
+  });
+});
+
+describe("shacl_validate step", () => {
+  it("has both a live and a display label (no raw fallback)", () => {
+    expect(STEP_LABELS.shacl_validate).toBe("Checking rules");
+    expect(STEP_DISPLAY_NAMES.shacl_validate).toBe("Rule validation");
+    // stepLabel prefers the curated display name over humanizeStepId
+    expect(stepLabel("shacl_validate")).toBe("Rule validation");
+    // guards against the raw "Shacl Validate" fallback
+    expect(stepLabel("shacl_validate")).not.toBe(
+      humanizeStepId("shacl_validate"),
+    );
+  });
+
+  it("shaclStepStatus flags success-with-warnings as amber warning", () => {
+    // success + warnings → warning (rule warnings are visible)
+    expect(shaclStepStatus("success", 3)).toBe("warning");
+    // success + no warnings → green success
+    expect(shaclStepStatus("success", 0)).toBe("success");
+    // skipped (early-exit) → muted stopped regardless
+    expect(shaclStepStatus("skipped", 0)).toBe("stopped");
+    // a hard error stays an error
+    expect(shaclStepStatus("error", 0)).toBe("error");
+  });
+});
+
+describe("routingPlanType", () => {
+  const english: AppTranslate = (message) => message;
+
+  it("reads planType from the top-level routing.select step", () => {
+    expect(
+      routingPlanType([
+        { step: "routing.select", detail: { planType: "task" } },
+        { step: "routing.select", detail: { planType: "single_tier" } },
+      ]),
+    ).toBe("task");
+  });
+
+  it("is undefined when no routing.select step is present", () => {
+    expect(routingPlanType([{ step: "t2.sql.execute" }])).toBeUndefined();
+  });
+
+  it("is undefined when the detail is a string or carries no planType", () => {
+    expect(
+      routingPlanType([{ step: "routing.select", detail: "Intent routed" }]),
+    ).toBeUndefined();
+    expect(
+      routingPlanType([{ step: "routing.select", detail: { tiers: [] } }]),
+    ).toBeUndefined();
+  });
+
+  it("names the four tier-0 plan labels through the shared helper", () => {
+    for (const [planType, label] of [
+      ["task", "Task plan"],
+      ["compound", "Compound answer"],
+      ["clarify", "Follow-up question"],
+      ["no_source", "No matching source"],
+    ] as const) {
+      expect(
+        zeroTierResolution(english, {}, [
+          { step: "routing.select", detail: { planType } },
+        ]),
+      ).toBe(label);
+    }
+  });
+});
+
+describe("zeroTierResolution", () => {
+  const english: AppTranslate = (message) => message;
+
+  it("names a blocked answer before any plan type", () => {
+    expect(
+      zeroTierResolution(english, { guardrailBlocked: true }, [
+        { step: "routing.select", detail: { planType: "task" } },
+      ]),
+    ).toBe("Blocked by guardrail");
+  });
+
+  it("names a clarification from its presence, even without a routing trace", () => {
+    expect(
+      zeroTierResolution(
+        english,
+        { clarification: { question: "which?" } },
+        [],
+      ),
+    ).toBe("Follow-up question");
+  });
+
+  it("falls back to a generic multi-part label when sub-answers exist but no plan type is recorded", () => {
+    expect(
+      zeroTierResolution(english, { subAnswers: [{ id: "sub:1" }] }, []),
+    ).toBe("Multi-part answer");
+  });
+
+  it("returns null when nothing identifies the answer, so the caller can show a neutral label", () => {
+    expect(zeroTierResolution(english, {}, [])).toBeNull();
   });
 });

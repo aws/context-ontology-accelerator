@@ -72,13 +72,16 @@ class TestOomRetry:
         assert isinstance(exc.value, httpx.HTTPStatusError)
         assert len(calls) == ndb._NDB_MAX_RETRIES + 1
 
-    def test_other_500_is_not_retried(self, neptune):
+    def test_other_500_is_not_retried(self, neptune, caplog):
         responses, calls = neptune
-        responses.append(httpx.Response(500, json={"code": "MalformedQueryException"}))
+        responses.append(
+            httpx.Response(500, json={"code": "MalformedQueryException", "detailedMessage": "private-metric-name"})
+        )
         with pytest.raises(httpx.HTTPStatusError) as exc:
-            ndb._sparql_query("SELECT nonsense")
+            ndb._sparql_query("SELECT private-metric-name")
         assert not isinstance(exc.value, NeptuneMemoryLimitError)
         assert len(calls) == 1
+        assert "private-metric-name" not in caplog.text
 
     def test_non_json_error_body_is_not_retried(self, neptune):
         responses, calls = neptune
@@ -108,6 +111,16 @@ class TestOomRetry:
         responses, calls = neptune
         responses += [httpx.Response(500, json=_OOM_BODY), httpx.Response(200, json={})]
         assert ndb._gsp_post_turtle("urn:g", "<urn:s> <urn:p> <urn:o> .")["status"] == "ok"
+        assert len(calls) == 2
+
+    def test_an_update_or_gsp_post_sent_once_is_not_retried(self, neptune):
+        """A caller that must not retry (the designer's draft graph loads and drops) sends once."""
+        responses, calls = neptune
+        responses += [httpx.Response(500, json=_OOM_BODY)] * 2
+        with pytest.raises(NeptuneMemoryLimitError):
+            ndb._sparql_update("MOVE GRAPH <urn:a> TO GRAPH <urn:b>", retry_oom=False)
+        with pytest.raises(NeptuneMemoryLimitError):
+            ndb._gsp_post_turtle("urn:g", "<urn:s> <urn:p> <urn:o> .", retry_oom=False)
         assert len(calls) == 2
 
     def test_gsp_get_retries_oom(self, neptune):

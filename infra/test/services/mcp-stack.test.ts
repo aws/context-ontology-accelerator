@@ -22,6 +22,8 @@ const TEST_CONTEXT = {
   "aws:cdk:bundling-stacks": [],
 };
 
+const RUNTIME = "AWS::BedrockAgentCore::Runtime";
+
 /** Read `key` from a synthesized template node, or undefined, without casts. */
 function field(node: unknown, key: string): unknown {
   return typeof node === "object" && node !== null
@@ -94,6 +96,18 @@ describe("McpStack", () => {
     );
   });
 
+  // The MCP runtime runs the serve image: it must never carry the local-run
+  // switch that lets serve trust a caller named in the request body.
+  it("never sets the ALLOW_BODY_IDENTITY local-run switch", () => {
+    const runtimes = template.findResources("AWS::BedrockAgentCore::Runtime");
+    expect(Object.keys(runtimes).length).toBeGreaterThan(0);
+    for (const runtime of Object.values(runtimes)) {
+      expect(runtime.Properties.EnvironmentVariables).not.toHaveProperty(
+        "ALLOW_BODY_IDENTITY",
+      );
+    }
+  });
+
   it("sets required environment variables (thin proxy)", () => {
     template.hasResourceProperties(
       "AWS::BedrockAgentCore::Runtime",
@@ -102,7 +116,9 @@ describe("McpStack", () => {
           ROLES_TABLE_NAME: Match.anyValue(),
           RRM_TABLE_NAME: Match.anyValue(),
           CM_RUNTIME_ARN: Match.anyValue(),
+          NAMESPACE_API_LAMBDA_ARN: Match.anyValue(),
           SCL_MCP_MODE: "true",
+          SCL_MCP_HOST: "0.0.0.0",
         }),
       }),
     );
@@ -277,6 +293,29 @@ describe("McpStack", () => {
     });
   });
 
+  it("grants only GetItem on the namespaces table, for the metric-tool mutation guard", () => {
+    interface Statement {
+      readonly Action: unknown;
+      readonly Resource: unknown;
+    }
+    const withMetricTools = synth({});
+    const statements: Statement[] = Object.values(
+      withMetricTools.findResources("AWS::IAM::Policy"),
+    ).flatMap((p) => p.Properties.PolicyDocument.Statement);
+    const namespaceReads = statements.filter((st) =>
+      JSON.stringify(st.Resource).includes("namespacestablename"),
+    );
+    expect(namespaceReads).toHaveLength(1);
+    expect(namespaceReads[0].Action).toEqual("dynamodb:GetItem");
+    const params = JSON.stringify(withMetricTools.toJSON().Parameters ?? {});
+    expect(params).toContain("/namespace/namespaces-table-name");
+  });
+
+  it("passes NAMESPACES_TABLE_NAME to the runtime", () => {
+    const runtime = JSON.stringify(synth({}).findResources(RUNTIME));
+    expect(runtime).toContain("NAMESPACES_TABLE_NAME");
+  });
+
   it("does NOT grant Bedrock invoke (delegated to CM)", () => {
     const policies = template.findResources("AWS::IAM::Policy");
     const allStatements = Object.values(policies).flatMap(
@@ -354,6 +393,98 @@ describe("McpStack", () => {
     const params = JSON.stringify(template.toJSON().Parameters ?? {});
     expect(params).not.toContain("/metric/api-fn-arn");
     expect(params).not.toContain("/ontology-engine/api-fn-arn");
+  });
+
+  it("grants namespace discovery invoke only to the published namespace API Lambda", () => {
+    const policies = JSON.stringify(template.findResources("AWS::IAM::Policy"));
+    expect(policies).toContain("lambda:InvokeFunction");
+    expect(policies).toContain("SsmParameterValuecoanamespaceapifnarn");
+    expect(JSON.stringify(template.toJSON().Parameters ?? {})).toContain(
+      "/coa/namespace/api-fn-arn",
+    );
+  });
+});
+
+/** The MCP stack synthesized with `context` added to the test context. */
+function synth(context: Record<string, string>): Template {
+  const app = new cdk.App({ context: { ...TEST_CONTEXT, ...context } });
+  const depStack = new cdk.Stack(app, "DepStack", {
+    env: { account: "123456789012", region: "us-east-1" },
+  });
+  const mkTable = (id: string) =>
+    new dynamodb.Table(depStack, id, {
+      partitionKey: { name: "PK", type: dynamodb.AttributeType.STRING },
+    });
+  const stack = new McpStack(app, "TestMcp", {
+    env: { account: "123456789012", region: "us-east-1" },
+    vpc: new ec2.Vpc(depStack, "Vpc", { maxAzs: 2 }),
+    rolesTable: mkTable("Roles"),
+    resourceRoleMappingsTable: mkTable("RRM"),
+  });
+  return Template.fromStack(stack);
+}
+
+/** The MCP runtime's environment variable `name`, synthesized with `context` added to the test context. */
+function runtimeVar(context: Record<string, string>, name: string): unknown {
+  const [runtime] = Object.values(synth(context).findResources(RUNTIME));
+  const env = field(field(runtime, "Properties"), "EnvironmentVariables");
+  return field(env, name);
+}
+
+type TableAccess = { reads: unknown[]; parameter: boolean };
+
+/** The policy statements on the namespaces table, and whether its name is read from SSM. */
+function namespacesTableAccess(template: Template): TableAccess {
+  const statements: { Resource: unknown }[] = Object.values(
+    template.findResources("AWS::IAM::Policy"),
+  ).flatMap((p) => p.Properties.PolicyDocument.Statement);
+  return {
+    reads: statements.filter((st) =>
+      JSON.stringify(st.Resource).includes("namespacestablename"),
+    ),
+    parameter: JSON.stringify(template.toJSON().Parameters ?? {}).includes(
+      "/namespace/namespaces-table-name",
+    ),
+  };
+}
+
+describe("McpStack - governed-metrics tools", () => {
+  it("grants GetItem on the namespaces table and passes its name", () => {
+    const { reads, parameter } = namespacesTableAccess(synth({}));
+    expect(reads).toHaveLength(1);
+    expect(parameter).toBe(true);
+    expect(runtimeVar({}, "NAMESPACES_TABLE_NAME")).toBeDefined();
+  });
+
+  it("bounds the direct metric Lambda invoke", () => {
+    expect(runtimeVar({}, "METRIC_LAMBDA_INVOKE_TIMEOUT_S")).toBe("125");
+  });
+});
+
+describe("McpStack - metric write tools", () => {
+  it("leaves the write tools unregistered by default", () => {
+    expect(runtimeVar({}, "MCP_METRIC_WRITE_TOOLS_ENABLED")).toBeUndefined();
+  });
+
+  it("registers them only with mcp_metric_write_tools=true", () => {
+    expect(
+      runtimeVar(
+        { mcp_metric_write_tools: "true" },
+        "MCP_METRIC_WRITE_TOOLS_ENABLED",
+      ),
+    ).toBe("true");
+    expect(
+      runtimeVar(
+        { mcp_metric_write_tools: "false" },
+        "MCP_METRIC_WRITE_TOOLS_ENABLED",
+      ),
+    ).toBeUndefined();
+  });
+
+  it("refuses a value that is neither true nor false", () => {
+    expect(() => synth({ mcp_metric_write_tools: "on" })).toThrow(
+      /mcp_metric_write_tools must be true or false/,
+    );
   });
 });
 

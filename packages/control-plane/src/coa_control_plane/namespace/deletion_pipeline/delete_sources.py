@@ -22,6 +22,7 @@ from typing import Any
 
 import boto3
 import structlog
+from coa_common.dao import DynamoDBDAO, QueryParams
 
 from coa_control_plane.namespace.cleanup import delete_graphrag_indexes
 
@@ -29,6 +30,11 @@ logger = structlog.get_logger(__name__)
 
 _MAX_RESULTS = 100
 _MAX_PAGES = 1000
+
+# Key shapes owned by coa_sources (cross_source_orchestrator._LOCK_SK and
+# secret_destination.BINDING_PK_PREFIX); control-plane does not depend on that package.
+_XSRC_LOCK_SK = "XSRC_LOCK"
+_SECRET_BINDING_PK_PREFIX = "SECRETDEST#"
 
 _lambda_client: Any | None = None
 
@@ -92,8 +98,9 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     (see the pipeline construct — this step retries 3x, then the chain goes
     to MarkFailed and the namespace ends in DELETE_FAILED).
 
-    After the last source is gone, drops the namespace-scoped GraphRAG doc-KG
-    vector indexes, which an individual source delete must not remove.
+    After the last source is gone, deletes the namespace's own sources-table rows
+    and drops the namespace-scoped GraphRAG doc-KG vector indexes, which an
+    individual source delete must not remove.
     """
     namespace_id = event["namespaceId"]
     deleted = 0
@@ -113,5 +120,25 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
 
     logger.info("namespace_sources_deleted", namespace_id=namespace_id, count=deleted)
 
+    _delete_namespace_rows(namespace_id)
     graphrag_removed = delete_graphrag_indexes(namespace_id)
     return {"sourcesDeleted": deleted, "graphragIndexesDeleted": graphrag_removed}
+
+
+def _delete_namespace_rows(namespace_id: str) -> None:
+    """Delete the sources-table rows that belong to the namespace rather than to one source.
+
+    No source delete removes them: the cross-source enrichment lock, and the secret
+    bindings, which deliberately outlive their sources.
+    """
+    dao = DynamoDBDAO(os.environ["SOURCES_TABLE"], region=os.environ["AWS_REGION"])
+    dao.delete({"PK": f"NS#{namespace_id}", "SK": _XSRC_LOCK_SK})
+    bindings = dao.query_all(
+        QueryParams(
+            key_condition="PK = :pk",
+            expression_values={":pk": f"{_SECRET_BINDING_PK_PREFIX}{namespace_id}"},
+            consistent_read=True,
+        )
+    )
+    dao.batch_delete([{"PK": item["PK"], "SK": item["SK"]} for item in bindings])
+    logger.info("namespace_source_rows_deleted", namespace_id=namespace_id, secret_bindings=len(bindings))

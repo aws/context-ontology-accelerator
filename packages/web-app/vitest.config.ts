@@ -25,6 +25,9 @@ export default defineConfig({
   },
   test: {
     globals: true,
+    // Form tests that drive several user events take 3-4 s each on hosted CI runners, near the 5 s
+    // default; 20 s keeps them from failing on a slow runner without hiding a hang.
+    testTimeout: 20_000,
     environment: "happy-dom",
     setupFiles: "./vitest-setup.ts",
     css: false,

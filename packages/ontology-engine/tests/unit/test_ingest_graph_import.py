@@ -26,12 +26,15 @@ from coa_ontology.catalog.graph_source_resolver import (
     resolve_graph_sources,
 )
 from coa_ontology.catalog.ingest import (
+    _DATA_SOURCE_NAME,
     IngestMetadata,
     IngestStoreError,
     IngestValidationError,
+    _class_graphsource_map_from_payload,
     ingest_ontology,
 )
 from coa_ontology.stores.neptune_db_graph import NeptuneDBGraphStore
+from rdflib import Graph, Literal, URIRef
 
 pytestmark = pytest.mark.unit
 
@@ -96,11 +99,6 @@ def _ingest(ttl=_GRAPH_ONTOLOGY_TTL, *, resolve=None, graph_store=None, r2rml=No
             r2rml_content=r2rml,
         )
     return result, graph_store, captured, resolver
-
-
-@pytest.fixture
-def graph_sources_on(monkeypatch):
-    monkeypatch.setenv("GRAPH_SOURCES_ENABLED", "true")
 
 
 def _specs(graph_store) -> dict:
@@ -205,7 +203,6 @@ class TestResolveGraphSources:
         resource.assert_not_called()
 
 
-@pytest.mark.usefixtures("graph_sources_on")
 class TestIngestGraphBinding:
     def test_graph_class_is_stored_mapped_with_backend_and_source(self):
         _, graph_store, _, _ = _ingest()
@@ -266,7 +263,6 @@ ex:Forged a owl:Class ; coa:isMapped true ; coa:queryBackend "RDF_SPARQL" ; coa:
         assert "query_backend" not in calls[_UNBACKED]
 
 
-@pytest.mark.usefixtures("graph_sources_on")
 class TestIngestGraphBindingRejections:
     def _rejected(self, ttl=_GRAPH_ONTOLOGY_TTL, **kwargs):
         graph_store = MagicMock()
@@ -345,7 +341,6 @@ _ORDER_R2RML = """
 """
 
 
-@pytest.mark.usefixtures("graph_sources_on")
 class TestIngestCrossImportBackendConflict:
     """A class already answered by one backend in the namespace cannot be bound to the other by a later import."""
 
@@ -376,7 +371,7 @@ class TestIngestCrossImportBackendConflict:
         assert finding.code == "r2rml_conflicts_graph_source"
         assert finding.subject == _ORDER
 
-    def test_a_failed_backend_read_refuses_the_import_while_graph_sources_are_on(self):
+    def test_a_failed_backend_read_refuses_the_import(self):
         graph_store = self._store({})
         graph_store.mapped_class_backends.side_effect = RuntimeError("neptune down")
         with pytest.raises(IngestStoreError, match="existing class backend lookup failed"):
@@ -420,29 +415,9 @@ class TestIngestCrossImportBackendConflict:
         assert _specs(graph_store)[_PERSON]["query_backend"] == "RDF_SPARQL"
 
 
-class TestIngestGraphSourcesSwitchedOff:
-    @pytest.fixture(autouse=True)
-    def _graph_sources_off(self, monkeypatch):
-        monkeypatch.delenv("GRAPH_SOURCES_ENABLED", raising=False)
-
-    def test_a_graph_binding_is_refused_before_the_sources_table_is_read(self):
-        graph_store = MagicMock()
-        resolve = MagicMock(side_effect=_resolved(**_OK))
-        with pytest.raises(IngestValidationError) as exc:
-            _ingest(graph_store=graph_store, resolve=resolve)
-        (finding,) = exc.value.findings
-        assert finding.code == "graph_sources_disabled"
-        assert finding.subject == _PERSON
-        assert "graph_sources" in finding.message
-        assert finding.message in str(exc.value)
-        resolve.assert_not_called()
-        graph_store.mapped_class_backends.assert_not_called()
-        graph_store.create_ontology.assert_not_called()
-        graph_store.store_classes_batch.assert_not_called()
-        graph_store.load_turtle.assert_not_called()
-
-    def test_an_r2rml_mapping_of_a_graph_bound_class_is_still_refused(self):
-        """Classes bound while graph sources were on keep their one backend."""
+class TestIngestSqlMappingOfGraphBoundClasses:
+    def test_an_r2rml_mapping_of_a_graph_bound_class_is_refused(self):
+        """Classes bound to a graph source keep their one backend."""
         graph_store = MagicMock()
         graph_store.mapped_class_backends.return_value = {_ORDER: "RDF_SPARQL"}
         graph_store.mapped_class_graph_sources.return_value = {}
@@ -473,8 +448,8 @@ class TestIngestGraphSourcesSwitchedOff:
         assert [f.code for f in exc.value.findings] == ["r2rml_conflicts_graph_source"]
         graph_store.load_turtle.assert_not_called()
 
-    def test_a_failed_backend_read_refuses_the_import_while_graph_sources_are_off_too(self):
-        """Classes bound while graph sources were on keep one backend even when the check can't run."""
+    def test_a_failed_backend_read_refuses_the_import(self):
+        """Classes bound to a graph source keep one backend even when the check can't run."""
         graph_store = MagicMock()
         graph_store.mapped_class_backends.side_effect = RuntimeError("neptune down")
         with pytest.raises(IngestStoreError, match="existing class backend lookup failed"):
@@ -493,7 +468,6 @@ class TestIngestGraphSourcesSwitchedOff:
             )
         lookups = [r for r in caplog.records if r.getMessage().startswith("ontology_backend_lookup_failed")]
         assert len(lookups) == 1
-        assert "graph_sources_enabled=False" in lookups[0].getMessage()
         assert "cluster.internal" not in lookups[0].getMessage()
 
     def test_an_ontology_without_the_directive_imports_as_before(self):
@@ -503,3 +477,15 @@ class TestIngestGraphSourcesSwitchedOff:
         assert captured["class_to_graphsource"] == {}
         graph_store.load_turtle.assert_called_once()
         assert _ORDER in _specs(graph_store)
+
+
+def test_several_bad_bindings_are_reported_in_one_order_whatever_the_hash_seed():
+    """The findings, and so the 422's first messages, follow the subjects' order, not a set's iteration."""
+    g = Graph()
+    subjects = [URIRef(f"http://e/ont#NotAClass{i}") for i in range(8)]
+    for subject in subjects:
+        g.add((subject, _DATA_SOURCE_NAME, Literal("src")))
+    with pytest.raises(IngestValidationError) as exc:
+        _class_graphsource_map_from_payload(g, set(), "ns", {})
+    order = [next(s for s in map(str, subjects) if s in f.message) for f in exc.value.findings]
+    assert order == sorted(map(str, subjects))

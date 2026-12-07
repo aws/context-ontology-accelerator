@@ -1,0 +1,5 @@
+# Verbs that introduce a group-by ("break down ... by country", "grouped by plan"): scaffolding only as a
+# verb with a group-by word later in the sentence; the nouns ("a running group", "on break") stay content.
+break
+group
+split

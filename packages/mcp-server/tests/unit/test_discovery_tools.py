@@ -13,7 +13,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from coa_mcp.tools.discovery import describe_schema, list_metrics
+from coa_mcp.tools.discovery import describe_schema, list_metrics, list_namespaces
 
 
 @pytest.fixture
@@ -25,6 +25,36 @@ def mock_lambda_client():
 @pytest.mark.unit
 class TestListMetrics:
     """Tests for the list_metrics discovery tool."""
+
+
+@pytest.mark.unit
+class TestListNamespaces:
+    @pytest.mark.asyncio
+    async def test_invokes_authoritative_namespace_lambda(self, mock_lambda_client):
+        mock_lambda_client.invoke_api.return_value = {"namespaces": []}
+        with patch("coa_mcp.tools.discovery.NAMESPACE_API_LAMBDA", "namespace-api"):
+            await list_namespaces(
+                mock_lambda_client,
+                "tok",
+                max_results=25,
+                next_token="cursor",
+                authorizer_context={"userId": "alice@example.com"},
+            )
+        mock_lambda_client.invoke_api.assert_called_once_with(
+            function_name="namespace-api",
+            method="GET",
+            resource="/namespaces",
+            path_params={},
+            query_params={"maxResults": "25", "nextToken": "cursor"},
+            bearer_token="tok",
+            authorizer_context={"userId": "alice@example.com"},
+        )
+
+    @pytest.mark.asyncio
+    async def test_caps_max_results_at_backend_limit(self, mock_lambda_client):
+        mock_lambda_client.invoke_api.return_value = {"namespaces": []}
+        await list_namespaces(mock_lambda_client, "tok", max_results=999)
+        assert mock_lambda_client.invoke_api.call_args.kwargs["query_params"] == {"maxResults": "100"}
 
     @pytest.mark.asyncio
     async def test_invokes_metric_service_lambda(self, mock_lambda_client):
@@ -93,6 +123,21 @@ class TestListMetrics:
         assert call_kwargs["query_params"]["nextToken"] == "opaque-continuation-cursor"
         # The backend does not filter on status, so it must not be forwarded.
         assert "status" not in call_kwargs["query_params"]
+
+    @pytest.mark.asyncio
+    async def test_no_view_lists_every_kind_as_the_route_s_default(self, mock_lambda_client):
+        """No ``view`` is sent by default: the route's default answers every kind, in ``models`` and ``metrics``."""
+        mock_lambda_client.invoke_api.return_value = {"metrics": [], "models": []}
+        await list_metrics(mock_lambda_client, "ns", "tok")
+        assert mock_lambda_client.invoke_api.call_args[1]["query_params"] == {"maxResults": "100"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("view", ["metrics", "models", "model"])
+    async def test_view_forwarded(self, mock_lambda_client, view):
+        """A ``view`` is forwarded as given; the route accepts ``metrics``, ``models`` and the alias ``model``."""
+        mock_lambda_client.invoke_api.return_value = {"models": []}
+        await list_metrics(mock_lambda_client, "ns", "tok", view=view)
+        assert mock_lambda_client.invoke_api.call_args[1]["query_params"] == {"maxResults": "100", "view": view}
 
 
 @pytest.mark.unit
@@ -180,3 +225,19 @@ class TestDescribeSchema:
         mock_lambda_client.invoke_api.return_value = {"classes": []}
         result = await describe_schema(mock_lambda_client, "sales", "tok")
         assert result == {"classes": [], "ontologyVersion": None}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "malformed",
+        [
+            None,
+            [],
+            {},
+            {"classes": None},
+            {"classes": "not-a-list"},
+        ],
+    )
+    async def test_malformed_response_is_not_projected_to_empty(self, mock_lambda_client, malformed):
+        mock_lambda_client.invoke_api.return_value = malformed
+        with pytest.raises(ValueError, match="no classes list"):
+            await describe_schema(mock_lambda_client, "sales", "tok")

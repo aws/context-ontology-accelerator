@@ -19,8 +19,10 @@ from decimal import Decimal
 import structlog
 from bedrock_agentcore.memory import MemorySessionManager
 from bedrock_agentcore.memory.constants import BlobMessage, ConversationalMessage, MessageRole
+from coa_common import resolve_region
 from ulid import ULID
 
+from .clients.bedrock_role import bedrock_session
 from .graph_context import (
     LEGACY_SUPPORTING_STATEMENTS_KEY,
     SUPPORTING_STATEMENTS_KEY,
@@ -34,6 +36,8 @@ logger = structlog.get_logger(__name__)
 
 DEFAULT_HISTORY_WINDOW = 5
 _EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="memory")
+# Bounds the delete rounds of one session (100 events per page).
+_MAX_DELETE_ROUNDS = 1000
 
 # Maximum size for the serialized JSON envelope stored as assistant message text.
 _MAX_ENVELOPE_CHARS = 10_000
@@ -755,10 +759,18 @@ class SessionManager:
     """Manages conversation sessions backed by AgentCore Memory."""
 
     def __init__(self, memory_id: str, region: str | None = None):
-        """Wire up the AgentCore Memory session manager."""
+        """Wire up the AgentCore Memory session manager.
+
+        Args:
+            memory_id: AgentCore Memory resource id backing conversation storage.
+            region: AWS region for the Memory client; uses the default when None.
+        """
+        # AgentCore Memory only through the dedicated role's session.
+        session = bedrock_session(region or resolve_region())
         self._manager = MemorySessionManager(
             memory_id=memory_id,
-            region_name=region,
+            region_name=session.region_name,
+            boto3_session=session,
         )
 
     @staticmethod
@@ -828,6 +840,29 @@ class SessionManager:
             messages=len(history),
         )
         return history
+
+    async def delete_session_events(self, user_id: str, session_id: str, *, namespace_id: str = "") -> int:
+        """Delete every AgentCore Memory event of one session; returns how many were deleted.
+
+        Only that session's actor and id are listed. ListEvents pages, so list and delete repeat until none is left.
+        """
+        actor_id = self._memory_actor(user_id, namespace_id)
+
+        def purge() -> int:
+            deleted = 0
+            for _ in range(_MAX_DELETE_ROUNDS):
+                events = self._manager.list_events(
+                    actor_id=actor_id, session_id=session_id, max_results=100, include_payload=False
+                )
+                if not events:
+                    return deleted
+                for event in events:
+                    self._manager.delete_event(actor_id=actor_id, session_id=session_id, event_id=event["eventId"])
+                deleted += len(events)
+            raise RuntimeError(f"session {session_id!r} still has Memory events after {_MAX_DELETE_ROUNDS} rounds")
+
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(_EXECUTOR, purge)
 
     async def get_rich_history_page(
         self,

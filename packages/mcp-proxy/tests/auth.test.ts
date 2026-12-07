@@ -17,6 +17,7 @@ const {
   discoverEndpoints,
   refreshToken,
   getToken,
+  cacheMatchesScope,
   isSafeBrowserUrl,
   browserOpenCommand,
 } = await import("../src/auth.js");
@@ -40,6 +41,22 @@ describe("loadCache / saveCache", () => {
     expect(loaded?.id_token).toBe("i");
     expect(loaded?.refresh_token).toBe("r");
     expect(typeof loaded?.cached_at).toBe("number");
+  });
+
+  it("round-trips the scope the tokens were granted under", () => {
+    saveCache({ access_token: "a", id_token: "i", refresh_token: "r", scope: "openid email profile groups" });
+    expect(loadCache()?.scope).toBe("openid email profile groups");
+  });
+
+  it("loads a pre-scope cache file (scope absent) without rejecting it", () => {
+    mkdirSync(CACHE_DIR, { recursive: true });
+    writeFileSync(
+      CACHE_FILE,
+      JSON.stringify({ access_token: "a", id_token: "i", refresh_token: "r", cached_at: 1 }),
+    );
+    const loaded = loadCache();
+    expect(loaded?.refresh_token).toBe("r");
+    expect(loaded?.scope).toBeUndefined();
   });
 
   it("returns null AND logs on corrupt cache JSON (file exists but unreadable)", () => {
@@ -105,11 +122,12 @@ describe("refreshToken", () => {
       });
     vi.stubGlobal("fetch", fetchMock);
 
-    const token = await refreshToken("client", "https://idp", "oldr");
+    const token = await refreshToken("client", "https://idp", "oldr", "openid email profile");
 
     expect(token).toBe("idt");
-    // new refresh token persisted to cache
+    // new refresh token persisted to cache, tagged with the scope it was granted under
     expect(loadCache()?.refresh_token).toBe("newr");
+    expect(loadCache()?.scope).toBe("openid email profile");
   });
 
   it("falls back to access_token when id_token is absent", async () => {
@@ -125,7 +143,7 @@ describe("refreshToken", () => {
       });
     vi.stubGlobal("fetch", fetchMock);
 
-    expect(await refreshToken("client", "https://idp", "oldr")).toBe("acc");
+    expect(await refreshToken("client", "https://idp", "oldr", "openid email profile")).toBe("acc");
   });
 
   it("preserves the old refresh token when the response omits a new one", async () => {
@@ -141,7 +159,7 @@ describe("refreshToken", () => {
       });
     vi.stubGlobal("fetch", fetchMock);
 
-    await refreshToken("client", "https://idp", "keepme");
+    await refreshToken("client", "https://idp", "keepme", "openid email profile");
     expect(loadCache()?.refresh_token).toBe("keepme");
   });
 
@@ -155,13 +173,13 @@ describe("refreshToken", () => {
       .mockResolvedValueOnce({ ok: false, status: 401 });
     vi.stubGlobal("fetch", fetchMock);
 
-    expect(await refreshToken("client", "https://idp", "oldr")).toBeNull();
+    expect(await refreshToken("client", "https://idp", "oldr", "openid email profile")).toBeNull();
   });
 
   it("returns null (swallows) when discovery throws, and logs the fallback reason", async () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("network")));
     const errSpy = vi.spyOn(process.stderr, "write").mockReturnValue(true);
-    expect(await refreshToken("client", "https://idp", "oldr")).toBeNull();
+    expect(await refreshToken("client", "https://idp", "oldr", "openid email profile")).toBeNull();
     expect(errSpy).toHaveBeenCalledWith(expect.stringContaining("Token refresh failed"));
   });
 
@@ -175,7 +193,7 @@ describe("refreshToken", () => {
       // 200 OK but the body is not a valid token response (missing access_token)
       .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve({ nonsense: true }) });
     vi.stubGlobal("fetch", fetchMock);
-    expect(await refreshToken("client", "https://idp", "oldr")).toBeNull();
+    expect(await refreshToken("client", "https://idp", "oldr", "openid email profile")).toBeNull();
   });
 });
 
@@ -189,9 +207,51 @@ describe("discoverEndpoints — malformed document", () => {
   });
 });
 
+describe("cacheMatchesScope", () => {
+  it("is false when there is no cache", () => {
+    expect(cacheMatchesScope(null, "openid email profile")).toBe(false);
+  });
+
+  it("is false when the cache has no refresh token", () => {
+    expect(
+      cacheMatchesScope(
+        { access_token: "a", id_token: "i", refresh_token: "", scope: "openid email profile", cached_at: 0 },
+        "openid email profile",
+      ),
+    ).toBe(false);
+  });
+
+  it("is false when the cache predates the scope field (undefined scope)", () => {
+    expect(
+      cacheMatchesScope(
+        { access_token: "a", id_token: "i", refresh_token: "r", cached_at: 0 },
+        "openid email profile",
+      ),
+    ).toBe(false);
+  });
+
+  it("is false when the cached scope differs from the requested one", () => {
+    expect(
+      cacheMatchesScope(
+        { access_token: "a", id_token: "i", refresh_token: "r", scope: "openid email profile", cached_at: 0 },
+        "openid email profile groups",
+      ),
+    ).toBe(false);
+  });
+
+  it("is true when the refresh token's scope matches the requested one", () => {
+    expect(
+      cacheMatchesScope(
+        { access_token: "a", id_token: "i", refresh_token: "r", scope: "openid email profile", cached_at: 0 },
+        "openid email profile",
+      ),
+    ).toBe(true);
+  });
+});
+
 describe("getToken", () => {
   it("uses a cached refresh token and returns the refreshed id_token without a browser flow", async () => {
-    saveCache({ access_token: "a", id_token: "i", refresh_token: "cachedR" });
+    saveCache({ access_token: "a", id_token: "i", refresh_token: "cachedR", scope: "openid email profile" });
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce({
@@ -204,8 +264,28 @@ describe("getToken", () => {
       });
     vi.stubGlobal("fetch", fetchMock);
 
-    const token = await getToken("client", "https://idp");
+    const token = await getToken("client", "https://idp", "openid email profile");
     expect(token).toBe("idt2");
+    // refresh, not a fresh login, so no "re-authenticating" message
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("logs and skips the refresh attempt when the cached scope no longer matches", async () => {
+    saveCache({ access_token: "a", id_token: "i", refresh_token: "cachedR", scope: "openid email profile" });
+    const errSpy = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    // Fail fast inside the interactive-login path (its first step is OIDC
+    // discovery) so the test never opens a real local HTTP server or browser
+    // — that flow is outside this file's unit-test boundary (see the
+    // /* v8 ignore */ block in src/auth.ts around pkceFlow) and is exercised
+    // by a real sign-in, not here. This only proves getToken took the
+    // fresh-login branch instead of reusing the mismatched cached scope.
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("discovery unavailable in test")));
+
+    await expect(getToken("client", "https://idp", "openid email profile groups")).rejects.toThrow(
+      "discovery unavailable in test",
+    );
+
+    expect(errSpy).toHaveBeenCalledWith(expect.stringContaining("Configured scopes changed"));
   });
 });
 

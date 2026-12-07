@@ -2,34 +2,60 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { downloadTextFile } from "./download";
+import { downloadBlob, downloadTextFile } from "./download";
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
-describe("downloadTextFile", () => {
-  it("triggers an anchor click with the given download name and cleans up", () => {
-    const createObjectURL = vi.fn().mockReturnValue("blob:mock");
-    const revokeObjectURL = vi.fn();
-    vi.stubGlobal("URL", { ...URL, createObjectURL, revokeObjectURL });
+/** Stubs the object URL calls and captures the anchor the util clicks. */
+function stubDownload() {
+  const createObjectURL = vi.fn().mockReturnValue("blob:mock");
+  const revokeObjectURL = vi.fn();
+  vi.stubGlobal("URL", { ...URL, createObjectURL, revokeObjectURL });
+  const anchor = document.createElement("a");
+  const click = vi.spyOn(anchor, "click").mockImplementation(() => {});
+  const createElement = vi
+    .spyOn(document, "createElement")
+    .mockReturnValue(anchor);
+  return { createObjectURL, revokeObjectURL, anchor, click, createElement };
+}
 
-    const anchor = document.createElement("a");
-    const clickSpy = vi.spyOn(anchor, "click").mockImplementation(() => {});
-    const createElement = vi
-      .spyOn(document, "createElement")
-      .mockReturnValue(anchor);
+describe("downloadBlob", () => {
+  it("clicks an anchor with the download name and revokes the URL a while later", () => {
+    vi.useFakeTimers();
+    const download = stubDownload();
+    const blob = new Blob(["zip"], { type: "application/zip" });
+
+    downloadBlob("ns-v5.zip", blob);
+
+    expect(download.createElement).toHaveBeenCalledWith("a");
+    expect(download.createObjectURL).toHaveBeenCalledWith(blob);
+    expect(download.anchor.download).toBe("ns-v5.zip");
+    expect(download.anchor.href).toContain("blob:mock");
+    expect(download.click).toHaveBeenCalledTimes(1);
+    expect(document.body.contains(download.anchor)).toBe(false);
+    // Not at once: a browser may still be reading a large blob.
+    expect(download.revokeObjectURL).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(40_000);
+    expect(download.revokeObjectURL).toHaveBeenCalledWith("blob:mock");
+  });
+});
+
+describe("downloadTextFile", () => {
+  it("downloads the text under the given name and cleans up", () => {
+    vi.useFakeTimers();
+    const download = stubDownload();
 
     downloadTextFile("policy.shapes.ttl", "@prefix sh: <> .");
 
-    expect(createElement).toHaveBeenCalledWith("a");
-    expect(anchor.download).toBe("policy.shapes.ttl");
-    expect(anchor.href).toContain("blob:mock");
-    expect(clickSpy).toHaveBeenCalledTimes(1);
-    expect(createObjectURL).toHaveBeenCalledTimes(1);
+    expect(download.anchor.download).toBe("policy.shapes.ttl");
+    expect(download.click).toHaveBeenCalledTimes(1);
+    vi.runAllTimers();
     // Object URL is revoked after the click to avoid leaking blobs.
-    expect(revokeObjectURL).toHaveBeenCalledWith("blob:mock");
+    expect(download.revokeObjectURL).toHaveBeenCalledWith("blob:mock");
   });
 
   it("defaults to the turtle mime type and honors an override", () => {
@@ -44,14 +70,7 @@ describe("downloadTextFile", () => {
         }
       },
     );
-    vi.stubGlobal("URL", {
-      ...URL,
-      createObjectURL: vi.fn().mockReturnValue("blob:mock"),
-      revokeObjectURL: vi.fn(),
-    });
-    vi.spyOn(document, "createElement").mockReturnValue(
-      Object.assign(document.createElement("a"), { click: () => {} }),
-    );
+    stubDownload();
 
     downloadTextFile("a.ttl", "x");
     downloadTextFile("b.json", "y", "application/json");

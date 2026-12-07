@@ -68,6 +68,7 @@ def test_env_var_names_follow_the_contract(monkeypatch):
         "SCL_MCP_HOST": "0.0.0.0",
         "SCL_MCP_PORT": "9000",
         "SCL_RUN_DEADLINE_S": "600",
+        "SCL_REVIEW_DIR": "/srv/reviews",
         "SCL_BEDROCK_MODEL_ID": "model-x",
         "SCL_BEDROCK_TEMPERATURE": "0.5",
         "SCL_GUARDRAIL_ID": "gr-1",
@@ -87,6 +88,7 @@ def test_env_var_names_follow_the_contract(monkeypatch):
     assert (config.bedrock_model_id, config.bedrock_temperature) == ("model-x", 0.5)
     assert (config.guardrail_id, config.guardrail_version) == ("gr-1", "3")
     assert config.allowed_hosts[-1] == "wfa.example.com:*"
+    assert config.review_dir == "/srv/reviews"
 
 
 def test_defaults():
@@ -94,6 +96,7 @@ def test_defaults():
     assert config.aws_region == "us-east-1"
     assert (config.mcp_host, config.mcp_port) == ("127.0.0.1", 8000)
     assert config.run_deadline_s == 3300.0
+    assert config.review_dir == "coa-reviews"
     assert config.log_level == "INFO"
     assert config.group_claim_name == "groups"
     assert (config.bedrock_model_id, config.bedrock_temperature) == ("", None)

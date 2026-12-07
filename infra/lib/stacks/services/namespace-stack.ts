@@ -884,6 +884,7 @@ export class NamespaceStack extends SCLStack {
         resourceRoleMappingsTable: props.resourceRoleMappingsTable,
         rolesTable: props.rolesTable,
         sourcesApiFnName: this.prefixed("sources-api"),
+        sourcesTableName: this.prefixed(TABLE_NAMES.SOURCES),
         metricApiFnName: this.prefixed(METRIC_API_FUNCTION_NAME),
         datazoneDomainId: domain.attrId,
         // DeletePlatform assumes namespaceApiFn's own execution role for

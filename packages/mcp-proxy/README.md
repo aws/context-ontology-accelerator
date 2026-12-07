@@ -13,7 +13,7 @@ IDE (stdio) → mcp-proxy (Streamable HTTP + Bearer JWT) → AgentCore MCP Runti
 1. Auto-discovers runtime config from SSM (`/coa/mcp/runtime-arn`, `/coa/mcp-client-id`, `/coa/issuer`)
 2. Authenticates via Cognito PKCE (opens browser, no stored passwords)
 3. Caches refresh token in `~/.scl/tokens.json` (600 permissions)
-4. Launches `mcp-proxy` to bridge stdio to Streamable HTTP with the JWT
+4. Launches `mcp-proxy` to bridge stdio to Streamable HTTP with the JWT (passed in the child's environment, never on the command line)
 
 ## Setup
 
@@ -67,7 +67,10 @@ Add to `.kiro/settings/mcp.json`:
         "query",
         "translate_sparql",
         "rag_retrieval",
-        "graph_traversal"
+        "graph_traversal",
+        "get_metric",
+        "validate_metric",
+        "compile_metrics"
       ]
     }
   }
@@ -90,6 +93,7 @@ All optional (auto-discovered from SSM if not set):
 | `SCL_ISSUER` | Override Cognito issuer URL | from SSM |
 | `SCL_RUNTIME_ARN` | Override runtime ARN | from SSM |
 | `SCL_RUNTIME_URL` | Override full invocations URL | built from ARN |
+| `SCL_SCOPE` | Override the space-delimited OAuth scopes requested at sign-in. The deploy's `oidcSettings.extraScopes` are picked up automatically via SSM; set this only to override them locally | from SSM (`authentication-scopes`), else `openid email profile` |
 
 ### First Run
 

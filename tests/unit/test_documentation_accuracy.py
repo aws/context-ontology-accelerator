@@ -390,3 +390,86 @@ def test_list_proposals_example_uses_the_keys_the_server_sends() -> None:
     store = (_REPO_ROOT / "packages" / "ontology-engine" / "src" / "coa_ontology" / "dynamo_store.py").read_text()
     for key in keys:
         assert f'"{key}": ' in store, f"the example uses {key}, which the proposal row does not store"
+
+
+def _deploying_section(heading: str) -> str:
+    deploying = (_REPO_ROOT / "external-docs" / "content" / "deploying.md").read_text()
+    match = re.search(rf"^### {re.escape(heading)}\n(.*?)(?=^#{{2,3}} )", deploying, re.MULTILINE | re.DOTALL)
+    assert match, f"deploying.md has no '### {heading}' section"
+    return match.group(1)
+
+
+def test_deploy_env_refusals_point_at_a_section_that_names_what_deploy_allows() -> None:
+    """A person deploy-env.sh refuses is sent to a deploying.md section listing every argument and CDK_ variable
+    it lets through, as the script's own allowlist names them."""
+    script = (_REPO_ROOT / "infra" / "scripts" / "deploy-env.sh").read_text()
+    pointers = set(re.findall(r"see external-docs/content/deploying\.md, '([^']+)'", script))
+    assert len(pointers) == 1, f"deploy-env.sh should point at one deploying.md section, not {sorted(pointers)}"
+    section = _deploying_section(pointers.pop())
+    flags = re.search(r"^\s+(--exclusively \|[^)]*)\) ;;$", script, re.MULTILINE)
+    variables = re.search(r"^\s+(CDK_[A-Z_]+(?: \| CDK_[A-Z_]+)*)\) ;;$", script, re.MULTILINE)
+    assert flags and variables, "precondition: the allowlists are case patterns"
+    allowed = [f.strip() for f in flags.group(1).split("|")] + ["--concurrency", "--progress"]
+    allowed += [v.strip() for v in variables.group(1).split("|")]
+    assert [name for name in allowed if f"`{name}" not in section] == []
+    for refused in ("--app", "--plugin", "--role-arn", "CDK_ROLE_ARN", "~/.cdk.json"):
+        assert refused in section, f"the section never says {refused} is refused"
+
+
+def test_the_llm_matcher_rows_say_what_this_release_does_as_serve_does() -> None:
+    """deploying.md's Tier-1 LLM matcher section says what serve.md says: the reading check isn't in this release,
+    so the switch changes nothing yet. It names no internal work it is waiting for."""
+    section = _markdown_section(_REPO_ROOT / "external-docs" / "content" / "deploying.md", "Tier-1 LLM matcher")
+    serve = (_REPO_ROOT / "external-docs" / "content" / "serve.md").read_text()
+    assert "isn't part of\nthis release" in serve or "isn't part of this release" in serve, "precondition: serve.md"
+    assert "isn't part of this release" in " ".join(section.split())
+    assert "lexicon extensions" not in section, "the deploy guide names internal follow-up work"
+
+
+def test_glue_source_docs_name_the_bucket_setting_for_tables_lake_formation_does_not_govern() -> None:
+    """EvaluateMetrics reads a table Lake Formation does not govern straight from S3, and the metric API's role reads
+    only this environment's buckets and the ones metric_api_data_buckets lists; the Glue onboarding steps say so."""
+    sources = _REPO_ROOT / "external-docs" / "content" / "sources.md"
+    section = _markdown_section(sources, "Registering a Glue Data Catalog Source")
+    assert "`metric_api_glue_databases`" in section
+    assert "`metric_api_data_buckets`" in section, "the Glue prerequisites never name metric_api_data_buckets"
+    assert "`SCL_METRIC_API_DATA_BUCKETS`" in section
+
+
+def _metric_tools(server: str, group: str) -> list[str]:
+    """The tools server.py lists in ``METRIC_<group>_TOOLS``."""
+    listed = re.search(rf"^METRIC_{group}_TOOLS = \((.*?)\n\)", server, re.DOTALL | re.MULTILINE)
+    assert listed, f"precondition: server.py lists METRIC_{group}_TOOLS"
+    return re.findall(r"^\s*(\w+),", listed.group(1), re.MULTILINE)
+
+
+def test_governed_metrics_api_row_names_every_tool_and_effect() -> None:
+    """MCP registers every tool register_metric_tools lists, and the deploying row on what COA deploys names each, the
+    write tools as the opt-in they are, and the governed reads the API, MCP and Serve run."""
+    server = (_REPO_ROOT / "packages" / "mcp-server" / "src" / "coa_mcp" / "server.py").read_text()
+    reads, writes = _metric_tools(server, "READ"), _metric_tools(server, "WRITE")
+    assert len(reads) + len(writes) > 10, "precondition: server.py lists the metric tools"
+    section = _markdown_section(
+        _REPO_ROOT / "external-docs" / "content" / "deploying.md", "Governed metrics API and metric interchange"
+    )
+    row = next(line for line in section.splitlines() if line.startswith("| Governed-metrics API |"))
+    for tool in (*reads, *writes):
+        assert f"`{tool}`" in row, f"the governed-metrics API row never names the MCP tool {tool}"
+    opt_in = row.index("`mcp_metric_write_tools`")
+    for tool in writes:
+        assert row.index(f"`{tool}`") > opt_in, f"the row names the write tool {tool} before its opt-in"
+    for effect in ("Tier 1's fragment path", "`readMetric`", "`?view=models`", "namespaces table"):
+        assert effect in row, f"the governed-metrics API row never names {effect}"
+
+
+def test_serve_evaluate_api_url_row_says_structured_requests_are_not_read_without_the_route() -> None:
+    """Without COA_EVALUATE_API_URL, structured_call does not read structuredRequest, so the body is answered as a
+    question, as serve.md says; the deploying row for the route says the same and not that it answers 503."""
+    serve_src = _REPO_ROOT / "packages" / "context-manager" / "src" / "coa_serve"
+    structured = (serve_src / "structured_request.py").read_text()
+    assert "if not os.environ.get(API_URL_ENV" in structured, "precondition: structured_call checks the route first"
+    deploying = _REPO_ROOT / "external-docs" / "content" / "deploying.md"
+    section = _markdown_section(deploying, "Graph Tier 1 and metric refresh")
+    row = next(line for line in section.splitlines() if line.startswith("| `serve_evaluate_api_url` |"))
+    assert "503" not in row, "the serve_evaluate_api_url row says structured requests answer 503 without the route"
+    assert "`structuredRequest` is not read" in row

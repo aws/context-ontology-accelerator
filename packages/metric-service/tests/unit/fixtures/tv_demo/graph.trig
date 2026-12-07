@@ -1,0 +1,48 @@
+@prefix ex: <https://example.test/tv/schema/> . @prefix id: <https://example.test/tv/id/> . @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+<https://example.test/tv/graph> {
+  id:H1 a ex:Household ; ex:dma "New York" ; ex:hasViewer id:V1 , id:V2 .
+  id:V1 a ex:Viewer .
+  id:V2 a ex:Viewer .
+  id:H2 a ex:Household ; ex:dma "New York" ; ex:hasViewer id:V3 .
+  id:V3 a ex:Viewer .
+  id:H3 a ex:Household ; ex:dma "Los Angeles" ; ex:hasViewer id:V4 , id:V5 .
+  id:V4 a ex:Viewer .
+  id:V5 a ex:Viewer .
+  id:H4 a ex:Household ; ex:dma "Los Angeles" ; ex:hasViewer id:V6 .
+  id:V6 a ex:Viewer .
+  id:H5 a ex:Household ; ex:dma "Chicago" ; ex:hasViewer id:V7 .
+  id:V7 a ex:Viewer .
+  id:H6 a ex:Household ; ex:dma "Chicago" ; ex:hasViewer id:V8 , id:V9 .
+  id:V8 a ex:Viewer .
+  id:V9 a ex:Viewer .
+  id:V1 ex:ageBand "18-34" .
+  id:V2 ex:ageBand "35-54" .
+  id:V3 ex:ageBand "55+" .
+  id:V4 ex:ageBand "18-34" .
+  id:V5 ex:ageBand "35-54" .
+  id:V6 ex:ageBand "55+" .
+  id:V7 ex:ageBand "18-34" .
+  id:V8 ex:ageBand "35-54" .
+  id:V9 ex:ageBand "55+" .
+  id:S1 a ex:Show ; ex:genre <https://example.test/tv/id/genre/cooking> .
+  id:S2 a ex:Show ; ex:genre <https://example.test/tv/id/genre/sports> .
+  id:S3 a ex:Show ; ex:genre <https://example.test/tv/id/genre/drama> .
+  id:H1 ex:watched id:E1 .
+  id:E1 a ex:ViewingEvent ; ex:content id:S2 ; ex:minutes "90"^^xsd:decimal ; ex:startedAt "2026-09-05T20:00:00-04:00"^^xsd:dateTime .
+  id:H1 ex:watched id:E2 .
+  id:E2 a ex:ViewingEvent ; ex:content id:S1 ; ex:minutes "30"^^xsd:decimal ; ex:startedAt "2026-09-12T18:00:00-04:00"^^xsd:dateTime .
+  id:H2 ex:watched id:E3 .
+  id:E3 a ex:ViewingEvent ; ex:content id:S2 ; ex:minutes "150"^^xsd:decimal ; ex:startedAt "2026-09-20T13:00:00-04:00"^^xsd:dateTime .
+  id:H3 ex:watched id:E4 .
+  id:E4 a ex:ViewingEvent ; ex:content id:S2 ; ex:minutes "45"^^xsd:decimal ; ex:startedAt "2026-10-02T20:00:00-07:00"^^xsd:dateTime .
+  id:H3 ex:watched id:E5 .
+  id:E5 a ex:ViewingEvent ; ex:content id:S3 ; ex:minutes "60"^^xsd:decimal ; ex:startedAt "2026-09-15T21:00:00-07:00"^^xsd:dateTime .
+  id:H4 ex:watched id:E6 .
+  id:E6 a ex:ViewingEvent ; ex:content id:S1 ; ex:minutes "20"^^xsd:decimal ; ex:startedAt "2026-08-30T19:00:00-07:00"^^xsd:dateTime .
+  id:H5 ex:watched id:E7 .
+  id:E7 a ex:ViewingEvent ; ex:content id:S2 ; ex:minutes "200"^^xsd:decimal ; ex:startedAt "2026-09-27T12:00:00-05:00"^^xsd:dateTime .
+  id:H5 ex:watched id:E8 .
+  id:E8 a ex:ViewingEvent ; ex:content id:S2 ; ex:minutes "10"^^xsd:decimal ; ex:startedAt "2026-09-30T23:30:00-05:00"^^xsd:dateTime .
+  id:H6 ex:watched id:E9 .
+  id:E9 a ex:ViewingEvent ; ex:content id:S3 ; ex:minutes "120"^^xsd:decimal ; ex:startedAt "2026-09-08T20:00:00-05:00"^^xsd:dateTime .
+}

@@ -120,6 +120,9 @@ class GuardrailScreener:
             static ``guardrail_id``.
         guardrail_version_provider: Optional callable returning the guardrail
             version LIVE; paired with ``guardrail_id_provider``.
+        session_factory: Optional factory of the boto3 session the client is built
+            from, called once on first client use (serve's dedicated Bedrock
+            role). ``None`` keeps the default ``boto3.client`` path.
     """
 
     def __init__(
@@ -132,6 +135,7 @@ class GuardrailScreener:
         *,
         guardrail_id_provider: Callable[[], str] | None = None,
         guardrail_version_provider: Callable[[], str] | None = None,
+        session_factory: Callable[[], boto3.session.Session] | None = None,
     ) -> None:
         """Store guardrail coordinates and defer client creation until first use (see class Args)."""
         self._guardrail_id = guardrail_id
@@ -145,6 +149,7 @@ class GuardrailScreener:
         self._region = region or resolve_region()
         self._component = component
         self._metrics_transport = metrics_transport
+        self._session_factory = session_factory
         self._client: Any = None
 
     def _effective_guardrail_id(self) -> str:
@@ -158,6 +163,10 @@ class GuardrailScreener:
             return self._guardrail_id_provider() or self._guardrail_id
         return self._guardrail_id
 
+    def has_guardrail(self) -> bool:
+        """Whether a guardrail id is configured right now (read live through the provider when wired)."""
+        return bool(self._effective_guardrail_id())
+
     def _effective_guardrail_version(self) -> str:
         """Resolve the guardrail version LIVE via the provider when injected."""
         if self._guardrail_version_provider is not None:
@@ -166,15 +175,10 @@ class GuardrailScreener:
 
     def _get_client(self):
         if self._client is None:
-            self._client = boto3.client(
-                "bedrock-runtime",
-                region_name=self._region,
-                config=BotoConfig(
-                    read_timeout=10,
-                    connect_timeout=5,
-                    retries={"max_attempts": 1},
-                ),
-            )
+            config = BotoConfig(read_timeout=10, connect_timeout=5, retries={"max_attempts": 1})
+            # No fallback to the ambient credentials: a factory error propagates and nothing is cached.
+            create = boto3.client if self._session_factory is None else self._session_factory().client
+            self._client = create("bedrock-runtime", region_name=self._region, config=config)
         return self._client
 
     def screen_texts(self, texts: list[str], *, source: str = "INPUT") -> list[ScreeningResult]:

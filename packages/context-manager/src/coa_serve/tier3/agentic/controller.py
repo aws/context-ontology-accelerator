@@ -19,8 +19,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import math
+import re
 import time
 from collections import deque
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -28,7 +30,7 @@ import structlog
 
 from ...exceptions import AccessDeniedError
 from .models import ExplorationBranch, PlannerDecision, StopReason, StopSignalConfig, SubQuestion
-from .tools.document_tool import DOCUMENT_CHUNK_PREFIX, WINDOW_HEADER_RE
+from .tools.document_tool import match_window_coverage
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, no runtime/graphrag import
     from .budget import BudgetClock
@@ -37,6 +39,23 @@ if TYPE_CHECKING:  # pragma: no cover - typing only, no runtime/graphrag import
     from .tools.registry import ToolRegistry
 
 logger = structlog.get_logger(__name__)
+
+# SHACL validation hook for structured tool results. The orchestrator binds
+# its own ``_run_shacl_validation`` + per-request blocking decision (namespace
+# pre-bound) and threads it through the retriever into the loop; the controller
+# calls it after a structured tool yields ``(rows, columns)`` so the agentic /
+# Deep-Reasoning path gets the SAME rule-validation surface Standard Tier-2 does.
+#
+# Consistency with Standard mode: the hook always validates and
+# records a ``shacl_validate`` trace step (informational), and — when per-request
+# blocking is on — WITHHOLDS the flagged rows, exactly like Tier-2's
+# ``_apply_shacl_blocking``. It returns the KEPT rows when it filtered any, or
+# ``None`` when nothing changed (not blocking, no violations, or skipped); the
+# controller swaps the kept rows into the result BEFORE accumulation so a blocked
+# row can never ground the synthesized answer. Fail-open — a hook error leaves the
+# rows untouched. ``None`` hook (no validator wired) is a no-op.
+#   args: (rows, columns, ontology_version, trace) -> kept_rows | None
+ShaclHook = Callable[[list[dict], list[str], str, Any], Awaitable["list[dict] | None"]]
 
 
 def _cosine_similarity(a: list[float], b: list[float]) -> float:
@@ -145,12 +164,90 @@ class PendingSql:
             self.task.cancel()
 
 
-async def take_pending_sql(ctx: AccumulatedContext, trace: Any, *, wait_s: float = 0.0) -> bool:
+async def _apply_shacl_hook(
+    result: Any, shacl_hook: ShaclHook | None, trace: Any, *, tool: str, ctx: Any = None
+) -> Any:
+    """Run the agentic SHACL hook over a structured result BEFORE accumulation.
+
+    Shared by the normal tool path and the ``options.keepSlowSql`` late-SQL fold
+    A structured tool result carries ``(rows, columns)`` +
+    ``ontology_version``; the hook validates them against the published shapes,
+    records a ``shacl_validate`` trace step (informational, always), and — when
+    per-request blocking is on — returns the KEPT rows so a withheld row never
+    enters the context the synthesizer reasons over. ``None`` means no change.
+    Fail-open: a hook error leaves the result untouched. Document/graph tools
+    leave ``columns`` empty, so the hook self-skips. Returns the (possibly
+    row-filtered) result. With ``ctx``, the rows the SQL tool recorded on
+    ``ctx.last_sql`` are filtered too, and the result's ``detail`` (traced, and
+    shown to the planner) counts only the kept rows.
+    """
+    if shacl_hook is None or not getattr(result, "rows", None) or not getattr(result, "columns", None):
+        return result
+    try:
+        kept_rows = await shacl_hook(
+            list(result.rows),
+            list(result.columns),
+            result.ontology_version,
+            trace,
+        )
+    except Exception as exc:  # noqa: BLE001 - validation is fail-open
+        logger.warning(
+            "agentic_shacl_hook_error",
+            tool=tool,
+            error=str(exc),
+            error_type=type(exc).__name__,
+        )
+        return result
+    # Blocking withheld one or more rows: swap the surviving rows (and their
+    # mirrored ``items``) into the result so neither the accumulated context nor
+    # the final synthesis sees a blocked row.
+    if kept_rows is not None and len(kept_rows) != len(result.rows):
+        total = len(result.rows)
+        result = replace(
+            result,
+            rows=tuple(kept_rows),
+            items=tuple({"type": "row", **row} for row in kept_rows),
+            detail=_ROW_COUNT_IN_DETAIL.sub(f"{len(kept_rows)} rows", str(getattr(result, "detail", "")), count=1),
+        )
+        if ctx is not None:
+            _withhold_from_last_sql(ctx, total, kept_rows)
+    return result
+
+
+_ROW_COUNT_IN_DETAIL = re.compile(r"\b\d+ rows\b")
+
+
+def _withhold_from_last_sql(ctx: Any, total: int, kept_rows: list[dict]) -> None:
+    """Swap the withheld rows out of ``ctx.last_sql`` as well.
+
+    The SQL tool records its first rows on ``ctx.last_sql`` (options.sqlRevision)
+    before the hook runs. The result check and the revise feedback read them from
+    there, so they must only ever see the rows that passed blocking.
+    """
+    last = getattr(ctx, "last_sql", None)
+    if not isinstance(last, dict) or last.get("row_count", total) != total:
+        return
+    ctx.last_sql = {**last, "rows": str(list(kept_rows)[:5])[:1500], "row_count": len(kept_rows)}
+
+
+async def take_pending_sql(
+    ctx: AccumulatedContext,
+    trace: Any,
+    *,
+    wait_s: float = 0.0,
+    shacl_hook: ShaclHook | None = None,
+) -> bool:
     """Fold a finished pending prefetch SQL result into ``ctx``; wait up to ``wait_s`` for it.
 
     Returns True when its result (rows, or an empty result) was taken. A late
     failure is traced and leaves the context unchanged; an
     :class:`AccessDeniedError` propagates, as it does from any SQL call.
+
+    The late-folded slow-SQL result is validated through
+    ``shacl_hook`` BEFORE ``ctx.add`` — exactly as the normal tool path does —
+    so an ``options.keepSlowSql`` row cannot ground the answer unvalidated and
+    skip its ``shacl_validate`` trace step. When no hook is supplied (callers
+    with validation disabled) the behaviour is unchanged.
     """
     pending = getattr(ctx, "pending_sql", None)
     if pending is None or pending.consumed:
@@ -169,6 +266,9 @@ async def take_pending_sql(ctx: AccumulatedContext, trace: Any, *, wait_s: float
         ctx.record_degraded(_NL_TO_SQL_TOOL, type(exc).__name__)
         trace.record("prefetch_sql_late", "error", ms, detail=type(exc).__name__, tool_used=_NL_TO_SQL_TOOL)
         return False
+    # Validate the late slow-SQL rows against the published shapes before
+    # they enter the context, mirroring the normal tool path.
+    result = await _apply_shacl_hook(result, shacl_hook, trace, tool=_NL_TO_SQL_TOOL, ctx=ctx)
     new_count = ctx.add(result)
     ctx.record_attempt(_NL_TO_SQL_TOOL, {"query": pending.query}, new_count, "succeeded", "prefetch SQL, finished late")
     trace.record("prefetch_sql_late", "success", ms, detail=getattr(result, "detail", ""), tool_used=_NL_TO_SQL_TOOL)
@@ -188,19 +288,13 @@ def insufficiency_reason(ctx: AccumulatedContext) -> str:
     pending = getattr(ctx, "pending_sql", None)
     if pending is not None and not pending.consumed and not (getattr(ctx, "rows", None) or []):
         return "the SQL query for the whole question is still running: wait for it before answering"
-    top = [m.get("source_key") for m in (getattr(ctx, "document_matches", None) or [])[:_GUARD_TOP_MATCHES]]
-    covered: dict[str, tuple[int, int]] = {}
-    for chunk in getattr(ctx, "chunks", None) or []:
-        if not (getattr(chunk, "chunk_id", "") or "").startswith(DOCUMENT_CHUNK_PREFIX):
-            continue
-        match = WINDOW_HEADER_RE.match(getattr(chunk, "text", "") or "")
-        if not match or match.group("key") not in top:
-            continue
-        end, total = int(match.group("end")), int(match.group("total"))
-        best = covered.get(match.group("key"), (0, total))
-        covered[match.group("key")] = (max(best[0], end), total)
-    for key, (end, total) in covered.items():
-        if end < total:
+    top = (getattr(ctx, "document_matches", None) or [])[:_GUARD_TOP_MATCHES]
+    chunks = getattr(ctx, "chunks", None) or []
+    for match in top:
+        coverage = match_window_coverage(match, chunks)
+        if coverage is not None and coverage[0] < coverage[1]:
+            end, total = coverage
+            key = match.get("source_key") or ""
             return f"document {key[:120]} was read only to character {end} of {total}: read it from offset {end}"
     return ""
 
@@ -378,13 +472,51 @@ class ReasoningController:
         tool_context: dict | None = None,
         sq_index: int = 0,
         loop_index: int = 0,
+        shacl_hook: ShaclHook | None = None,
     ) -> StopReason | None:
         """Run the Reasoning_Loop for ``sub_question`` until it stops.
 
-        ``queue`` is the session's FIFO queue; opened Exploration_Branches are
-        appended to it. ``loop_index`` is 0 for the sub-question's own loop and ``n``
-        for its n-th exploration branch. Returns the per-Sub_Question stop reason, or
-        ``None`` when the loop ended because no Tool could be selected.
+        Each iteration is one Reasoning_Step: consume a step from the shared clock
+        (Req 4.5/6.4), ask the planner for candidate next steps and select the
+        most-preferred (Req 5), validate its inputs against the Tool contract
+        (Req 2.5), constrain any traversal edge types to the resolved ontology
+        (Req 3.4/3.9), invoke the Tool under the per-Tool timeout (Req 9.1-9.2),
+        incorporate the result before the next selection (Req 4.2), open
+        Exploration_Branches under the fan-out cap (Req 13.4), then stop on no new
+        information (Req 6.3) or a positive Sufficiency_Check (Req 6.1-6.2).
+
+        Args:
+            sub_question: The Sub_Question this loop resolves.
+            ctx: The shared accumulated context (working memory) for the session.
+            registry: The Tool registry the planner selects from.
+            clock: The shared aggregate budget clock.
+            queue: The session's FIFO queue of pending Sub_Questions; opened
+                Exploration_Branches are appended here (Req 13.4).
+            trace: The :class:`TraceCollector` (used structurally via ``record``).
+            namespace: The originating request namespace; every Tool invocation in
+                this loop is scoped to it (Req 1.5).
+            excluded_tools: Tool names withheld from the planner for this request
+                (source-composition gating); ``None`` exposes the full registry.
+            tool_context: Out-of-band per-request context (e.g. profile, options,
+                model_id) merged into every Tool invocation's inputs.
+            sq_index: Index of the sub-question this loop serves (stop-signal telemetry).
+            loop_index: 0 for the sub-question's own loop, ``n`` for its n-th
+                exploration branch (stop-signal telemetry).
+            shacl_hook: Optional SHACL validator. When set, it is called after
+                a structured tool yields ``(rows, columns)`` so the agentic /
+                Deep-Reasoning path gets the same rule-validation surface Standard
+                Tier-2 does: always informational (records a ``shacl_validate``
+                step), and — when per-request blocking is on — returns the kept
+                rows so flagged rows are withheld before synthesis. ``None``
+                disables validation on this loop.
+
+        Returns:
+            The per-Sub_Question stop reason — ``max_steps_reached`` (Req 4.5/6.4),
+            ``time_budget_expired`` (Req 7.4), ``no_new_information`` (Req 6.3),
+            ``sufficiency_satisfied`` (Req 6.1-6.2), or ``answer_stable`` (the
+            single-call answer-stability stop) — or ``None`` when the loop
+            ended because no Tool could be selected (Req 4.7). The session
+            aggregates these into the terminal stop reason.
         """
         state = _LoopSignals(sq=sq_index, loop=loop_index)
         stop: StopReason | None = None
@@ -400,6 +532,7 @@ class ReasoningController:
                 namespace=namespace,
                 excluded_tools=excluded_tools,
                 tool_context=tool_context,
+                shacl_hook=shacl_hook,
             )
             return stop
         finally:
@@ -431,6 +564,7 @@ class ReasoningController:
         namespace: str,
         excluded_tools: frozenset[str] | None,
         tool_context: dict | None,
+        shacl_hook: ShaclHook | None = None,
     ) -> StopReason | None:
         """The body of :meth:`run_one_loop`; ``state`` holds its stop-signal state."""
         trace.record("subquestion_start", "success", clock.elapsed_ms(), detail=sub_question.text[:80])
@@ -464,7 +598,7 @@ class ReasoningController:
                 return StopReason.max_steps_reached
 
             # options.keepSlowSql: a prefetch SQL that finished late joins the context.
-            await take_pending_sql(ctx, trace)
+            await take_pending_sql(ctx, trace, shacl_hook=shacl_hook)
 
             # options.loopFixes: a planner call whose tool could not start is wasted;
             # stop on the time budget before making it.
@@ -670,7 +804,12 @@ class ReasoningController:
             if decision.tool_name == _NL_TO_SQL_TOOL and pending is not None and not pending.consumed:
                 # options.keepSlowSql: wait for the SQL already running for the whole
                 # question instead of writing a new query with even less time to finish.
-                taken = await take_pending_sql(ctx, trace, wait_s=clock.tool_deadline_s(self._per_tool_timeout_s))
+                taken = await take_pending_sql(
+                    ctx,
+                    trace,
+                    wait_s=clock.tool_deadline_s(self._per_tool_timeout_s),
+                    shacl_hook=shacl_hook,
+                )
                 trace.record(
                     "pending_sql_wait",
                     "success" if taken else "timeout",
@@ -698,7 +837,13 @@ class ReasoningController:
 
             assert result is not None  # status == "success" guarantees a result
 
-            # Incorporate the result BEFORE selecting the next step.
+            # Agentic SHACL validation, BEFORE accumulation, so a
+            # withheld row never enters the context the synthesizer reasons over.
+            # Shared with the keepSlowSql late-fold via ``_apply_shacl_hook``.
+            result = await _apply_shacl_hook(result, shacl_hook, trace, tool=decision.tool_name, ctx=ctx)
+
+            # Incorporate the (possibly row-filtered) result BEFORE selecting the
+            # next step (Req 4.2).
             new_count = ctx.add(result)
             result_degraded_reason = result.degraded_reason
             if result_degraded_reason:

@@ -37,7 +37,7 @@ def _binding(expression: str, namespace: str = "insurance", name: str = "open_cl
         "name": name,
         "aiContext": json.dumps({"synonyms": [name.replace("_", " ")]}),
         "expressionDialects": json.dumps([{"dialect": "TRINO", "expression": expression}]),
-        "g": f"https://ontology-workbench.local/{namespace}/urn%3Aont",
+        "g": f"https://ontology-workbench.local/{namespace}/urn%3Acoa%3Avocab%23GovernedMetrics",
     }
 
 
@@ -112,7 +112,7 @@ async def test_neptune_is_read_at_most_once_per_namespace_per_ttl():
     assert neptune.query.await_count == after_start + 2
 
 
-async def test_a_failed_lookup_keeps_serving_the_cache_and_waits_a_ttl_before_retrying():
+async def test_a_failed_lookup_withholds_expired_metrics_and_waits_a_ttl_before_retrying():
     neptune = AsyncMock()
     neptune.query.return_value = [_binding("SELECT COUNT(*) FROM claim")]
     clock = _Clock()
@@ -120,9 +120,9 @@ async def test_a_failed_lookup_keeps_serving_the_cache_and_waits_a_ttl_before_re
 
     neptune.query.side_effect = RuntimeError("throttled")
     clock.now += metric_resolver.LOOKUP_TTL_S + 1
-    assert (await resolver.match(_QUESTION, "insurance")).found
+    assert not (await resolver.match(_QUESTION, "insurance")).found
     calls = neptune.query.await_count
-    assert (await resolver.match(_QUESTION, "insurance")).found
+    assert not (await resolver.match(_QUESTION, "insurance")).found
     assert neptune.query.await_count == calls
 
     neptune.query.side_effect = None
@@ -276,7 +276,7 @@ async def test_a_mis_cased_request_does_not_hold_back_the_namespaces_refresh():
     assert (await resolver.match(_QUESTION, "insurance")).sql_template == "SELECT NEW"
 
 
-async def test_a_slow_read_serves_the_cached_metric_and_refreshes_in_the_background(monkeypatch):
+async def test_a_slow_read_withholds_expired_metrics_while_refreshing_in_the_background(monkeypatch):
     monkeypatch.setattr(metric_resolver, "_INLINE_READ_TIMEOUT_S", 0.01)
     neptune = AsyncMock()
     neptune.query.return_value = [_binding("SELECT OLD")]
@@ -291,7 +291,7 @@ async def test_a_slow_read_serves_the_cached_metric_and_refreshes_in_the_backgro
     neptune.query.side_effect = slow_read
     clock.now += metric_resolver.LOOKUP_TTL_S + 1
 
-    assert (await resolver.match(_QUESTION, "insurance")).sql_template == "SELECT OLD"
+    assert not (await resolver.match(_QUESTION, "insurance")).found
     released.set()
     await asyncio.sleep(0.05)
     assert (await resolver.match(_QUESTION, "insurance")).sql_template == "SELECT NEW"
@@ -444,7 +444,7 @@ async def test_an_older_full_refresh_landing_late_keeps_a_newer_namespace_read()
     assert (await resolver.match(_QUESTION, "insurance")).sql_template == "SELECT V2"
 
 
-async def test_a_failed_index_rebuild_keeps_serving_the_previous_metrics(monkeypatch):
+async def test_a_failed_index_rebuild_withholds_expired_metrics_across_namespace_reads(monkeypatch):
     neptune = AsyncMock()
     neptune.query.return_value = [_binding("SELECT V1")]
     clock = _Clock()
@@ -460,12 +460,12 @@ async def test_a_failed_index_rebuild_keeps_serving_the_previous_metrics(monkeyp
     neptune.query.return_value = [_binding("SELECT V2")]
     clock.now += metric_resolver.LOOKUP_TTL_S + 1
 
-    assert (await resolver.match(_QUESTION, "insurance")).sql_template == "SELECT V1"
+    assert not (await resolver.match(_QUESTION, "insurance")).found
     monkeypatch.setattr(resolver, "_build_indexes", original)
     neptune.query.return_value = [_binding("SELECT SUM(amount) FROM sale", namespace="retail", name="total_sales")]
     assert (await resolver.match("total sales", "retail")).found
 
-    assert (await resolver.match(_QUESTION, "insurance")).sql_template == "SELECT V1"
+    assert not (await resolver.match(_QUESTION, "insurance")).found
 
 
 async def test_a_successful_namespace_read_stops_retrying_a_failed_startup_refresh():

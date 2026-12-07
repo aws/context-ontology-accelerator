@@ -7,10 +7,7 @@ import type {
   GraphContextRelationship,
   LegacyGraphContextRelationship,
 } from "@app-types/playground";
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+import { isRecord } from "./type-guards";
 
 function isGraphContextEntity(value: unknown): value is GraphContextEntity {
   return (

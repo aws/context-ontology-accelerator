@@ -82,27 +82,3 @@ describe("EniWarmStack", () => {
     template.resourceCountIs("AWS::EC2::SecurityGroup", 0);
   });
 });
-
-describe("EniWarmStack without graph sources (no SPARQL egress SG)", () => {
-  test("holds no graph-verify combination, as on main", () => {
-    const app = new cdk.App({ context: TEST_CONTEXT });
-    const depStack = new cdk.Stack(app, "DepStack");
-    const vpc = new ec2.Vpc(depStack, "Vpc");
-    const mkSg = (id: string) => new ec2.SecurityGroup(depStack, id, { vpc });
-    const template = Template.fromStack(
-      new EniWarmStack(app, "TestEniWarm", {
-        vpc,
-        lambdaSecurityGroup: mkSg("LambdaSG"),
-        discoveryOcspSecurityGroup: mkSg("OcspSG"),
-        ecsSecurityGroup: mkSg("EcsSG"),
-        authorizerSecurityGroup: mkSg("AuthorizerSG"),
-      }),
-    );
-    template.resourceCountIs("AWS::Lambda::Function", 4);
-    expect(
-      template.findResources("AWS::Lambda::Function", {
-        Properties: { FunctionName: `${PREFIX}-eni-warm-lambdasparql` },
-      }),
-    ).toEqual({});
-  });
-});

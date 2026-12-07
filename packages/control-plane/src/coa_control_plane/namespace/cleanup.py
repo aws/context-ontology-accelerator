@@ -183,9 +183,13 @@ def _delete_all_by_pk(table_name: str, pk_value: str) -> None:
 
 
 def teardown_vkg_service(namespace_id: str) -> None:
-    """Delete a namespace's VKG ECS service, task definitions, log groups and Cloud Map entry.
+    """Delete a namespace's per-namespace VKG task role, ECS service, task definitions, log groups and Cloud Map entry.
 
-    Steps:
+    The per-namespace task role is deleted first, before the no-cluster early
+    return: the reload Lambda creates it independently of the ECS cluster, so it
+    must not leak when no cluster is configured.
+
+    With a cluster configured:
     1. Delete ECS service (force=True stops running tasks), then confirm it
        is no longer ACTIVE
     2. Deregister the service's task-definition revisions
@@ -194,15 +198,25 @@ def teardown_vkg_service(namespace_id: str) -> None:
 
     Raises on any failure other than "already gone" so the deletion
     pipeline's DeletePlatform step fails retryably instead of orphaning a
-    running service. Safe to re-run after a partial or completed teardown.
-    Steps 2 and 3 only log their failures: neither leftover keeps anything running.
-    Step 3 runs while the service is still DRAINING, so the last lines of tasks
-    that are still stopping can be lost with the log groups.
+    running service or leaking the task role. Safe to re-run after a partial or
+    completed teardown. Steps 2 and 3 only log their failures: neither leftover
+    keeps anything running. Step 3 runs while the service is still DRAINING, so
+    the last lines of tasks that are still stopping can be lost with the log groups.
     """
     region = os.environ.get("AWS_REGION", "us-east-1")
     prefix = os.environ.get("RESOURCE_PREFIX", "").rstrip("-")
     cluster_arn = os.environ.get("VKG_CLUSTER_ARN", "")
     cloud_map_ns_id = os.environ.get("CLOUD_MAP_NAMESPACE_ID", "")
+
+    # The reload Lambda gives each namespace its own task role so a namespace can
+    # read only its own ontology prefix. It is created independently of the ECS
+    # cluster, so delete it first — before the no-cluster early return — named the
+    # same way the reload Lambda built it (_vkg_task_role_name in
+    # lambda/vkg-reload/index.py). A leaked role keeps that ontology-read grant
+    # alive under the shared boundary, so _delete_vkg_task_role raises on a real
+    # failure rather than leaving it behind.
+    role_name = f"{prefix}-vkg-task-{namespace_id}" if prefix else f"vkg-task-{namespace_id}"
+    _delete_vkg_task_role(region, namespace_id, role_name)
 
     if not cluster_arn:
         logger.warning("vkg_teardown_skipped_no_cluster_arn", namespace_id=namespace_id)
@@ -315,6 +329,43 @@ def _deregister_vkg_task_definitions(ecs_client: Any, namespace_id: str, family:
             listed=len(arns),
             error_type=type(e).__name__,
         )
+
+
+def _delete_vkg_task_role(region: str, namespace_id: str, role_name: str) -> None:
+    """Delete the namespace's per-namespace VKG task role. Raises on a real failure (already-gone is OK).
+
+    The reload Lambda writes one inline policy on the role; a role cannot be
+    deleted while it still has inline policies, so every inline policy is deleted
+    first, then the role. Unlike the task-definition and log-group steps, a
+    leaked role is not harmless: it keeps the namespace's ontology-read grant
+    alive under the shared permissions boundary. So any error other than
+    NoSuchEntity (AccessDenied, throttling, a name mismatch) is logged at error
+    level with the role name and re-raised — the same way the ECS-service step
+    does — to fail DeletePlatform retryably instead of reporting success while
+    the role leaks. NoSuchEntity means the role is already gone.
+    """
+    iam_client = boto3.client("iam", region_name=region, config=async_boto_config())
+    try:
+        policy_names: list[str] = [
+            name
+            for page in iam_client.get_paginator("list_role_policies").paginate(RoleName=role_name)
+            for name in page.get("PolicyNames", [])
+        ]
+        for policy_name in policy_names:
+            iam_client.delete_role_policy(RoleName=role_name, PolicyName=policy_name)
+        iam_client.delete_role(RoleName=role_name)
+        logger.info("vkg_task_role_deleted", namespace_id=namespace_id, role_name=role_name)
+    except iam_client.exceptions.NoSuchEntityException:
+        logger.info("vkg_task_role_not_found", namespace_id=namespace_id, role_name=role_name)
+    except Exception as e:
+        logger.error(
+            "vkg_task_role_delete_failed",
+            namespace_id=namespace_id,
+            role_name=role_name,
+            error_type=type(e).__name__,
+            error=str(e),
+        )
+        raise
 
 
 def _delete_vkg_log_group(logs_client: Any, namespace_id: str, log_group: str) -> None:

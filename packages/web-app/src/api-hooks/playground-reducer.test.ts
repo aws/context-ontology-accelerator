@@ -178,6 +178,73 @@ describe("playgroundReducer", () => {
       );
     });
 
+    it("restores a task answer's sub-answers and SQL sources for its citation markers", () => {
+      const state = playgroundReducer(INITIAL_STATE, {
+        type: "RESTORE_HISTORY",
+        messages: [
+          { role: "user", content: "q" },
+          {
+            role: "assistant",
+            content: "AK [^sub:1]",
+            metadata: {
+              subAnswers: [
+                { id: "sq1", question: "Which state?", answer: "AK" },
+                { bad: true },
+              ],
+              sqlSources: [
+                { id: "sql:1", kind: "nl_to_sql", query: "SELECT 1" },
+              ],
+            },
+          },
+        ],
+      });
+      const result = state.messages[1].response!.result;
+      expect(result.subAnswers).toEqual([
+        { id: "sq1", question: "Which state?", answer: "AK" },
+      ]);
+      expect(result.sqlSources).toEqual([{ id: "sql:1", query: "SELECT 1" }]);
+    });
+
+    it("keeps a restored answer's missing confidence score missing", () => {
+      const state = playgroundReducer(INITIAL_STATE, {
+        type: "RESTORE_HISTORY",
+        messages: [
+          { role: "user", content: "q" },
+          { role: "assistant", content: "a", metadata: { tier: 3 } },
+        ],
+      } as PlaygroundAction);
+      expect(
+        state.messages[1].response!.result.confidence.score,
+      ).toBeUndefined();
+    });
+
+    it("restores a well-formed clarification and drops a malformed one", () => {
+      const clarification = {
+        clarificationId: "clr_1",
+        question: "Which?",
+        options: [
+          { id: "1", label: "Net", query: "net?" },
+          { id: "2", label: "Gross", query: "gross?" },
+        ],
+      };
+      const restore = (value: unknown) =>
+        playgroundReducer(INITIAL_STATE, {
+          type: "RESTORE_HISTORY",
+          messages: [
+            { role: "user", content: "q" },
+            {
+              role: "assistant",
+              content: "Which?",
+              metadata: { clarification: value },
+            },
+          ],
+        }).messages[1].response?.result;
+      expect(restore(clarification)?.clarification).toEqual(clarification);
+      expect(
+        restore({ ...clarification, options: [clarification.options[0]] }),
+      ).not.toHaveProperty("clarification");
+    });
+
     it("restores resultRows in response for table rendering", () => {
       const rows = [
         { claim_id: "CL-44201", status: "Open", amount: "$14,200" },
@@ -324,6 +391,37 @@ describe("playgroundReducer", () => {
       expect(msg.stage).toBeUndefined();
     });
 
+    it("keeps a missing confidence score missing on a live answer", () => {
+      const initial: PlaygroundState = {
+        messages: [
+          {
+            id: "assistant-1",
+            role: "assistant",
+            content: "",
+            timestamp: new Date(),
+            isLoading: true,
+            requestId: "req-1",
+          },
+        ],
+      };
+      const response = {
+        result: {
+          tier: 3,
+          synthesizedAnswer: "From related documents.",
+          trace: [],
+          partial: false,
+        },
+      } as unknown as PlaygroundResponse;
+      const state = playgroundReducer(initial, {
+        type: "DONE",
+        requestId: "req-1",
+        response,
+      });
+      expect(
+        state.messages[0].response!.result.confidence.score,
+      ).toBeUndefined();
+    });
+
     it("with null response (normalizer returns null) sets error state", () => {
       const initial: PlaygroundState = {
         messages: [
@@ -430,6 +528,37 @@ describe("playgroundReducer", () => {
 
       const state = playgroundReducer(initial, action);
       expect(state.messages[0].isRestored).toBe(true);
+    });
+  });
+
+  describe("SEND_QUERY for a clarification reply", () => {
+    it("shows the user's words and keeps what was sent for retry", () => {
+      const request = {
+        query: "What was revenue in Q3?",
+        answersClarification: { id: "clr_1", text: "the net one" },
+      };
+      const state = playgroundReducer(INITIAL_STATE, {
+        type: "SEND_QUERY",
+        id: "a1",
+        requestId: "r1",
+        query: "the net one",
+        request,
+      });
+      expect(state.messages[0]).toMatchObject({
+        role: "user",
+        content: "the net one",
+        request,
+      });
+    });
+
+    it("keeps no request for a first question", () => {
+      const state = playgroundReducer(INITIAL_STATE, {
+        type: "SEND_QUERY",
+        id: "a1",
+        requestId: "r1",
+        query: "q",
+      });
+      expect(state.messages[0]).not.toHaveProperty("request");
     });
   });
 });

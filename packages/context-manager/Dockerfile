@@ -61,7 +61,7 @@ RUN pip install --no-cache-dir uv==0.13.4 && \
     sed -i '/\[tool.uv.sources\]/,$ d' /tmp/mcp-server/pyproject.toml && \
     uv pip install --system --python /usr/bin/python3.12 --no-cache --constraint /tmp/constraints.txt . /tmp/mcp-server/ && \
     rm -rf /tmp/mcp-server/ && \
-    pip install --no-cache-dir -c /tmp/constraints.txt --upgrade "setuptools>=78.1.1" && \
+    pip install --no-cache-dir -c /tmp/constraints.txt --upgrade "setuptools>=84.2.1" && \
     pip uninstall -y msgpack && \
     python -c "import os, shutil, spacy; d = os.path.join(os.path.dirname(spacy.__file__), 'tests'); shutil.rmtree(d); assert not os.path.exists(d)" && \
     pip uninstall -y uv && \

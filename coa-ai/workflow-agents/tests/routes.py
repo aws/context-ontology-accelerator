@@ -61,8 +61,18 @@ READ_ONLY_ROUTES: list[tuple[str, str]] = [
     # Metrics
     ("GET", "/namespaces/{ns}/metrics?maxResults=1"),
     ("GET", "/namespaces/{ns}/metrics/{name}"),
+    ("GET", "/namespaces/{ns}/segments?maxResults=1"),
+    ("GET", "/namespaces/{ns}/segments/{id}"),
     ("GET", "/namespaces/{ns}/import-jobs/{id}"),
     ("GET", "/namespaces/{ns}/export-osi?format=inline"),
+    ("GET", "/namespaces/{ns}/export-metrics?documentFormat=metric-records&format=inline"),
+    # Rules
+    ("GET", "/namespaces/{ns}/rules?maxResults=1"),
+    ("GET", "/namespaces/{ns}/rules/{id}"),
+    ("GET", "/namespaces/{ns}/rules/{id}/turtle"),
+    ("GET", "/namespaces/{ns}/rules/infer/jobs/{id}"),
+    ("GET", "/namespaces/{ns}/rules/import/jobs/{id}"),
+    ("GET", "/namespaces/{ns}/rules/dry-run/jobs/{id}"),
 ]
 
 # Probed WITHOUT a token and with dummy ids for every placeholder (``{ns}``
@@ -85,6 +95,7 @@ MUTATING_ROUTES: list[tuple[str, str]] = [
     ("POST", "/namespaces/{ns}/sources/{id}/approve"),
     ("POST", "/namespaces/{ns}/sources/{id}/reject"),
     ("POST", "/namespaces/{ns}/sources/{id}/rescan"),
+    ("POST", "/namespaces/{ns}/sources/{id}/stop"),
     ("PUT", "/namespaces/{ns}/sources/{id}/metadata"),
     ("PUT", "/namespaces/{ns}/sources/{id}/rescan-schedule"),
     ("PUT", "/namespaces/{ns}/sources/{id}/event-rescan"),
@@ -116,7 +127,19 @@ MUTATING_ROUTES: list[tuple[str, str]] = [
     ("POST", "/namespaces/{ns}/metrics/validate"),
     ("PUT", "/namespaces/{ns}/metrics/{name}"),
     ("DELETE", "/namespaces/{ns}/metrics/{name}"),
+    ("DELETE", "/namespaces/{ns}/segments/{id}"),
     ("POST", "/namespaces/{ns}/bulk-delete-metrics"),
     ("POST", "/namespaces/{ns}/import-osi"),
+    ("POST", "/namespaces/{ns}/import-metrics"),
     ("POST", "/namespaces/{ns}/import-osi/upload-url"),
+    # Rules
+    ("POST", "/namespaces/{ns}/rules"),
+    ("POST", "/namespaces/{ns}/rules/draft"),
+    ("PUT", "/namespaces/{ns}/rules/{id}"),
+    ("DELETE", "/namespaces/{ns}/rules/{id}"),
+    ("POST", "/namespaces/{ns}/rules/publish"),
+    ("POST", "/namespaces/{ns}/rules/infer"),
+    ("POST", "/namespaces/{ns}/rules/import/upload-url"),
+    ("POST", "/namespaces/{ns}/rules/import"),
+    ("POST", "/namespaces/{ns}/rules/dry-run"),
 ]

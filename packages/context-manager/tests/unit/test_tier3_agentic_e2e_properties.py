@@ -14,6 +14,7 @@ from __future__ import annotations
 import subprocess
 import sys
 from collections import deque
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -62,6 +63,8 @@ class _Chunk:
         self.label = "L"
         self.relevance_score = 0.9
         self.uri = ""
+        # ChunkResult.display_name, which the synthesizer reads for the document header.
+        self.display_name = self.label
 
 
 class _Entity:
@@ -202,7 +205,9 @@ class FakeSynthesizer:
         working_answer=None,
     ):
         self.calls += 1
-        return self._result
+        # Echo what the real Synthesizer renders (after screening) so the retriever
+        # cites it; with no screener here every input chunk/entity is kept.
+        return replace(self._result, prompt_chunks=tuple(chunks), graph_entities=tuple(entities))
 
 
 def make_retriever(

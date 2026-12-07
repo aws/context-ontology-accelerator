@@ -1,0 +1,27 @@
+{
+ "about": "A governed SQL segment scoped to an SQL_KEY entity (entityId scope, SQL predicate body), with its entity: a shape the catalog admits.",
+ "documents": [
+  {
+   "kind": "entity",
+   "key": "01JENTITYCUSTOMER000000000",
+   "document": {
+    "name": "customer",
+    "identity": {"kind": "SQL_KEY", "dataset": "customers", "key": ["customer_id"]},
+    "dimensions": ["customers.tier", "regions.name"],
+    "matching": {"subject": ["customers"], "numeric": []}
+   }
+  },
+  {
+   "kind": "segment",
+   "key": "01JSEGMENTGOLD000000000000",
+   "document": {
+    "name": "gold_customers",
+    "scope": {"entityId": "01JENTITYCUSTOMER000000000"},
+    "parameters": [],
+    "presets": {},
+    "body": {"sql": {"predicate": {"all": [{"field": "tier", "op": "EQ", "value": {"string": "gold"}}]}}},
+    "absence": "no_row_or_edge"
+   }
+  }
+ ]
+}

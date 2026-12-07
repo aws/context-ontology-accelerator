@@ -54,7 +54,8 @@ class TestBuildSparqlClient:
     def test_every_store_has_a_client(self):
         """A store the API accepts but serve cannot reach would fail every query."""
         for store in SparqlStore:
-            build_sparql_client(_config().model_copy(update={"store": store}))
+            client = build_sparql_client(_config().model_copy(update={"store": store}))
+            assert isinstance(client, NeptuneGraphClient), store
 
 
 def _fake_client():

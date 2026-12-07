@@ -1,0 +1,32 @@
+{
+ "_source": {
+  "derivedFrom": "packages/metric-graph/tests/fixtures/affinity/graph.nt",
+  "sha256": "278632157beb31738e5d669a5b4ca41125c24ea9d138c3fc29825448bebbc2f9",
+  "how": "every object of schema:target in the demo graph, grouped by its IRI path segment (app, brand, genre, network) under the entityClass of the segment parameter it fills: the targets each segment value read must find",
+  "note": "graph.nt types every node: 40 households, 342 affinity records, and each target with the class it is grouped under here and with aff:Target; it has no rdfs:label or skos:prefLabel, and values are still read from each segment pattern, not from ?v a <class>."
+ },
+ "values": {
+  "https://example.test/affinity/schema/App": [
+   "https://example.test/affinity/id/app/shortclips",
+   "https://example.test/affinity/id/app/streamflix",
+   "https://example.test/affinity/id/app/youtube",
+   "https://example.test/affinity/id/app/youtube_tv"
+  ],
+  "https://example.test/affinity/schema/Brand": [
+   "https://example.test/affinity/id/brand/chatgpt_ad",
+   "https://example.test/affinity/id/brand/citycars",
+   "https://example.test/affinity/id/brand/runfast_shoes"
+  ],
+  "https://example.test/affinity/schema/Genre": [
+   "https://example.test/affinity/id/genre/comedy",
+   "https://example.test/affinity/id/genre/drama",
+   "https://example.test/affinity/id/genre/news",
+   "https://example.test/affinity/id/genre/sports"
+  ],
+  "https://example.test/affinity/schema/Network": [
+   "https://example.test/affinity/id/network/dramahouse",
+   "https://example.test/affinity/id/network/newsone",
+   "https://example.test/affinity/id/network/sportsnet"
+  ]
+ }
+}

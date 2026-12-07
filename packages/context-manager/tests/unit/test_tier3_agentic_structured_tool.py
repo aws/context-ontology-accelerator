@@ -37,13 +37,21 @@ def build_nl_to_sql_tool(registry, tier):
 class _FakeStrategyResult:
     """StrategyResult-shaped stand-in (attribute access only)."""
 
-    def __init__(self, rows, *, confidence=0.9, strategy_name="nl_to_sql", sparql=""):
+    def __init__(
+        self, rows, *, confidence=0.9, strategy_name="nl_to_sql", sparql="", columns=None, ontology_version=""
+    ):
         self.sql = "SELECT 1"
         self.rows = rows
         self.confidence = confidence
         self.strategy_name = strategy_name
         # The structured tool reads .sparql to capture query artifacts.
         self.sparql = sparql
+        # StrategyResult.columns / ontology_version are required/standard fields the
+        # structured tool now carries onto ToolResult for the agentic SHACL hook
+        # Default columns to the first row's keys so the stand-in matches the
+        # real result's projection without each test spelling it out.
+        self.columns = columns if columns is not None else (list(rows[0].keys()) if rows else [])
+        self.ontology_version = ontology_version
 
 
 class _FakeTier:
@@ -72,10 +80,31 @@ class TestNlToSqlTool:
         assert result.chunks == () and result.entities == ()
         assert "2 rows" in result.detail
 
+    async def test_a_refusal_row_is_a_note_not_data(self):
+        refusal = _FakeStrategyResult([{"answer": "NOT_ANSWERABLE_FIELD: no travel policy field for expense"}])
+        refusal.sql = "SELECT 'NOT_ANSWERABLE_FIELD: no travel policy field for expense' AS answer"
+        tool = NlToSqlTool(_FakeTier(refusal))
+
+        result = await tool.invoke(namespace="ns", query="what is our travel policy?")
+
+        # Synthesis never sees the sentinel as a row, so it cannot quote the token.
+        assert result.rows == ()
+        assert "NOT_ANSWERABLE" not in result.detail
+        assert "no travel policy field for expense" in result.detail
+
     async def test_rows_mirrored_into_items(self):
         tier = _FakeTier(_FakeStrategyResult([{"a": 1}]))
         result = await NlToSqlTool(tier).invoke(namespace="ns", query="q")
         assert result.items == ({"type": "row", "a": 1},)
+
+    async def test_carries_columns_and_ontology_version_for_shacl_hook(self):
+        """The tool forwards the strategy's columns + ontology_version onto the
+        ToolResult so the agentic SHACL hook can validate the SAME (rows, columns)
+        pair the Standard Tier-2 path does."""
+        tier = _FakeTier(_FakeStrategyResult([{"age": 5, "gpa": 1.0}], columns=["age", "gpa"], ontology_version="v7"))
+        result = await NlToSqlTool(tier).invoke(namespace="ns", query="q")
+        assert result.columns == ("age", "gpa")
+        assert result.ontology_version == "v7"
 
     async def test_captures_sql_query_artifact(self):
         """The tool captures the SQL it executed so Deep Reasoning

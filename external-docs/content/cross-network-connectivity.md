@@ -79,7 +79,7 @@ overrides the default).
 | MariaDB | `MYSQL` | 3306 |
 | Aurora MySQL | `MYSQL` | 3306 |
 | SQL Server | `SQLSERVER` | 1433 |
-| Neptune | `SPARQL` | 8182 |
+| Neptune | none: an `RDF_SPARQL` graph source, not a database engine (see [Sources](sources.md#registering-an-rdfsparql-graph-source)) | 8182 |
 
 !!! note "MariaDB and Aurora use an existing engine value"
     COA has no separate `MARIADB` or `AURORA` engine. MariaDB speaks the MySQL
@@ -334,7 +334,7 @@ database's account/VPC, which COA does not manage.
 - [ ] Route from COA connector subnets → DB CIDR, on **every** such route table
 - [ ] Route from DB subnets → COA CIDR, on **every** such route table
 - [ ] DB security group allows the engine port from `{prefix}-lambda-sg` (and `{prefix}-connector-sg` for federated queries)
-- [ ] Datasource `host`/`port`/`engine` match the table in [Engine ports](#engine-ports) (Aurora → cluster endpoint; MariaDB → `MYSQL`)
+- [ ] Datasource `host`/`port`/`engine` match the table in [Engine ports](#engine-ports) (Aurora → cluster endpoint; MariaDB → `MYSQL`; Neptune is registered as an `RDF_SPARQL` graph source, with no `engine`)
 
 ---
 

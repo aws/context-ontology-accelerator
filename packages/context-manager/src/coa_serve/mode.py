@@ -45,6 +45,14 @@ public request field (REST, MCP, benchmark drivers, notebooks), so dropping the 
 spelling would 400 every caller pinned to it. Remove once those callers are updated.
 """
 
+ACCEPTED_REQUEST_MODES = frozenset({Mode.STANDARD.value, Mode.DEEP_REASONING.value, *LEGACY_MODE_ALIASES})
+"""The mode strings accepted on ``options.mode``.
+
+Single-sourced here so the request model (:meth:`InvokeRequest._validate_mode`)
+and the preflight pin check cannot drift. :attr:`Mode.AUTO` is deliberately
+excluded: ``resolve_mode`` parses it but it is not a wire value until the router
+wiring adds it to the API contract, at which point it is added here once."""
+
 
 def resolve_mode(
     request_mode: str | None,

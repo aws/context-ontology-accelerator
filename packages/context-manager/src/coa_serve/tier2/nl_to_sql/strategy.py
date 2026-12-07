@@ -36,12 +36,15 @@ from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import TYPE_CHECKING, Literal
 
+import sqlglot.errors
 import structlog
 from coa_common import ontology_vector_index_name
 from coa_common.constants import StructuredBackend
 
-from ...clients.base import GraphClient, QueryExecutor
-from ...exceptions import AccessDeniedError, AmbiguousReferenceError
+from ...clients.base import GraphClient, QueryExecutor, QueryResult
+from ...clients.composite_executor import CompositeQueryExecutor, PreparedQueryPlan, SourceRouteError
+from ...clients.sources_registry import SourceRegistryUnavailableError
+from ...exceptions import AccessDeniedError, AmbiguousReferenceError, NamespaceScopeDeniedError
 from ...identity import display_principal
 from ...query_utils import (
     SPARQL_PREFIXES,
@@ -52,17 +55,31 @@ from ...query_utils import (
 )
 from ...request_caps import SQL_WRITER_EFFORT_LEVELS, token_cap
 from ...step_ids import StepId
+from ...tier1.metric_types import GRAPH_MATCH_SOURCE
+from ...trace import TraceCollector
 from ..guardrail_placeholders import masked_literal_in_sql
-from ..sql_firewall import FirewallResult, SQLFirewall, UnsafeSQLError, tables_visible_to
+from ..sql_firewall import FirewallResult, NamespaceSQLScopeError, SQLFirewall, UnsafeSQLError, tables_visible_to
 from ..strategy import (
     EMPTY_RESULT_CONFIDENCE_FLOOR,
     StrategyContext,
+    StrategyDeclined,
     StrategyOption,
     StrategyResult,
     capped_max_rows,
+    classify_engine_error,
 )
-from ..table_qualifier import PreparedSQL, SourceLookup, prepare_execution_sql
+from ..table_qualifier import (
+    MetricSourceLookup,
+    PreparedSQL,
+    QualificationError,
+    SourceLookup,
+    metric_authorization_sql,
+    prepare_execution_sql,
+    prepare_metric_tables,
+    revalidate_metric_tables,
+)
 from ..tools import OntologyGraphTool
+from ..unmapped_terms import CANNOT_ANSWER, DECLINED
 from .sql_generator import (
     DEFAULT_EVIDENCE_PROMPT_CHARS,
     NLtoSQLResult,
@@ -70,6 +87,14 @@ from .sql_generator import (
     WriterOptions,
     sql_table_routing,
     table_sources_need_preparation,
+)
+from .zero_row_probe import (
+    FilterLiteral,
+    build_domain_probe_sql,
+    filtered_string_literals,
+    format_domain_feedback,
+    has_unchecked_filters,
+    is_zero_aggregate_result,
 )
 
 if TYPE_CHECKING:
@@ -130,8 +155,8 @@ def _governed_metric_block(declined: DeclinedMetricContext | None, resolved_sour
     When the resolved source is unknown the block is forwarded best-effort; the
     firewall and executor still enforce scope.
     """
-    if declined is None:
-        return ""
+    if declined is None or declined.match_source == GRAPH_MATCH_SOURCE:
+        return ""  # a graph segment's SPARQL pattern is not a SQL formula to extend
     block = declined.prompt_block
     if not block:
         return ""
@@ -177,6 +202,25 @@ _MIN_EXEC_TIMEOUT_S = 5.0
 # serialization AFTER the shot returns, so we do not approve a shot that finishes
 # with no time left to actually deliver its result.
 _CORRECTION_MARGIN_S = 2.0
+
+# Enum-domain probe (zero/zero-aggregate correction feedback). A column whose
+# full distinct set fits within this ceiling is an enum whose stored codes can be
+# offered to the correction shot and whose user-named value may be remapped to a
+# stored code without being treated as "dropped". A column with more distinct
+# values is high-cardinality (entity names, free text): it is never probed for
+# remapping, so a user value on it stays protected. Mirrors the ingest enum gate
+# (sources MAX_ENUM_DISTINCT).
+_ENUM_DOMAIN_CEILING = 25
+# At most this many distinct filtered columns are probed per empty result, and at
+# most this many stored values per column reach the correction prompt — one extra
+# bounded shot, as the finding requires.
+_MAX_PROBE_COLUMNS = 3
+_PROBE_FEEDBACK_VALUES = 15
+# Estimated cost (seconds) of the whole probe, used to skip it when the request
+# deadline cannot absorb the extra round-trips before the correction shot. The
+# probes run concurrently, each bounded by _PROBE_TIMEOUT_S.
+_PROBE_COST_S = 1.5
+_PROBE_TIMEOUT_S = 3
 
 
 _TRUTHY = ("1", "true", "on", "yes")
@@ -229,11 +273,25 @@ _VOTE_UNANIMOUS_CONFIDENCE = 0.6
 _VOTE_MAJORITY_CONFIDENCE = 0.35
 _NULL_SENTINEL = "\x00null"
 _ZERO_ROW_FEEDBACK = (
-    "The query executed successfully but returned ZERO rows, and no value from the "
-    "user's question was used as a filter. The JOINs or non-value filters may be "
-    "over-restrictive or incorrect — reconsider the JOINs and structural filters and "
-    "produce a corrected query. Do NOT invent or alter a specific entity/identifier value."
+    "The query executed successfully but returned ZERO rows. The JOINs, or a filter "
+    "whose value was not taken from the user's question, may be over-restrictive or "
+    "incorrect: a category value may be stored differently in the data, or the filter "
+    "may not be needed at all. Reconsider those and produce a corrected query. Keep "
+    "every value taken from the user's question exactly as it is. Do NOT invent or "
+    "alter a specific entity/identifier value."
 )
+
+
+def _result_empty(rows: list | None, row_count: int | None, sql: str, dialect: str) -> bool:
+    """True when a result is literally zero rows or the aggregate form of empty.
+
+    An aggregate-only result whose aggregates mean "nothing matched" (a COUNT of 0,
+    or an all-NULL aggregate row) is the aggregate equivalent of zero rows, so it
+    gets the same one-shot correction — otherwise a label the model guessed comes
+    back as a confident 0 and is never corrected. Shared by the seed path and the
+    correction loop so both detect emptiness the same way.
+    """
+    return row_count == 0 or is_zero_aggregate_result(rows or [], sql, dialect)
 
 
 def _resolve_vote_k(options: dict | None) -> int:
@@ -254,6 +312,7 @@ class _Candidate:
     index: int
     sql: str
     self_confidence: float
+    feedback_sql: str = ""
     exec_sql: str = ""
     rows: list[dict] | None = None
     columns: list[str] | None = None
@@ -341,7 +400,7 @@ def _vote_confidence(votes: int, k: int) -> float:
 
 
 def _user_supplied_literal_in_sql(sql: str, query: str) -> bool:
-    """True if a string literal filtered on in ``sql`` came from the user's ``query``.
+    """True if the string literals filtered on in ``sql`` all came from the user's ``query``.
 
     Used to decide, on a ZERO-row result, whether the filter value was taken
     straight from the user's question. If so, an empty result is the correct
@@ -351,18 +410,37 @@ def _user_supplied_literal_in_sql(sql: str, query: str) -> bool:
     result may be a genuinely wrong query (bad JOIN, over-restrictive derived
     filter) that still warrants correction.
 
-    Scope: single-quoted STRING literals only (proper-noun / categorical entity
-    values); numeric literals are not protected. Match is case-insensitive
-    substring, since the model may re-case a value (e.g. user "acme" → SQL 'ACME').
+    A literal the model derived rather than took from the question (a category
+    spelled the way the model guessed, such as ``'Accident'`` for data stored as
+    ``ACC``) can be what emptied the result, so a derived literal next to a user
+    value still allows the correction shot, whose feedback keeps the user's
+    values as they are. A literal counts as the user's only as whole words of the
+    question, so ``'Accident'`` is not taken from "accidents".
+
+    Scope: single-quoted STRING literals only — the reported failure is
+    proper-noun / categorical entity values. Numeric literals are intentionally
+    not protected (they are far more likely to be incidental and rarely cause a
+    fabricated-entity substitution). Matching is case-insensitive, since the
+    model may re-case a value (e.g. user "acme" → SQL 'ACME').
     """
     if not sql or not query:
         return False
-    q = query.lower()
-    for raw in _SQL_STRING_LITERAL.findall(sql):
-        value = raw.replace("''", "'").strip()
-        if len(value) >= _MIN_USER_LITERAL_LEN and value.lower() in q:
-            return True
-    return False
+    values = _filter_literals(sql)
+    user = _user_literals(sql, query)
+    # Every literal is the user's (a derived one may be what returned no rows).
+    return bool(user) and len(user) == len(values)
+
+
+def _filter_literals(sql: str) -> set[str]:
+    """The string literals ``sql`` filters on, lower-cased, skipping 1-character ones."""
+    values = (raw.replace("''", "'").strip().lower() for raw in _SQL_STRING_LITERAL.findall(sql or ""))
+    return {v for v in values if len(v) >= _MIN_USER_LITERAL_LEN}
+
+
+def _user_literals(sql: str, query: str) -> set[str]:
+    """The literals of ``sql`` that appear in ``query`` as whole words, lower-cased."""
+    q = (query or "").lower()
+    return {v for v in _filter_literals(sql) if re.search(rf"(?<!\w){re.escape(v)}(?!\w)", q)}
 
 
 # Written by ontology-engine ingest on each ontology node (NeptuneDBGraphStore.
@@ -481,7 +559,18 @@ class NLtoSQLStrategy:
             return True
         return context.deadline.remaining_s() >= (estimated_shot_cost_s + _CORRECTION_MARGIN_S)
 
-    async def resolve(self, query: str, namespace: str, context: StrategyContext) -> StrategyResult | None:
+    async def _writer_dialect(self, namespace: str, data_source_id: str) -> str:
+        """Use the target dialect when the executor can resolve it."""
+        if self._query_executor and hasattr(self._query_executor, "resolve_target_dialect"):
+            try:
+                return await self._query_executor.resolve_target_dialect(namespace, data_source_id)
+            except Exception as e:
+                logger.warning("dialect_resolution_failed", error=str(e), fallback="athena")
+        return "athena"
+
+    async def resolve(
+        self, query: str, namespace: str, context: StrategyContext
+    ) -> StrategyResult | StrategyDeclined | None:
         """Generate SQL from the query, enforce the firewall, and execute it.
 
         Args:
@@ -490,8 +579,10 @@ class NLtoSQLStrategy:
             context: Shared strategy context (embedding, profile, options, trace).
 
         Returns:
-            A StrategyResult on success, or None when this strategy should be
-            skipped so the next strategy can try.
+            A StrategyResult on success, a StrategyDeclined when the writer replied
+            that the schema cannot answer the question (on its first shot, or on a
+            correction with no clean empty result to keep), or None when this
+            strategy should be skipped so the next strategy can try.
 
         Raises:
             AccessDeniedError: If the firewall denies the generated SQL (terminal).
@@ -506,17 +597,8 @@ class NLtoSQLStrategy:
             ontology_vector_index_name(self._oss_ontology_index, namespace) if self._oss_ontology_index else None
         )
 
-        # Resolve the target SQL dialect from the namespace's sources so the LLM
-        # generates SQL in the correct dialect for the target engine. This avoids
-        # generating Trino SQL for a PostgreSQL-only source, which would fail or
-        # produce incorrect results after transpilation.
-        dialect = "athena"
         data_source_id = options.get("dataSourceId", "")
-        if self._query_executor and hasattr(self._query_executor, "resolve_target_dialect"):
-            try:
-                dialect = await self._query_executor.resolve_target_dialect(namespace, data_source_id)
-            except Exception as e:
-                logger.warning("dialect_resolution_failed", error=str(e), fallback="athena")
+        dialect = await self._writer_dialect(namespace, data_source_id)
 
         evidence_limit = _evidence_prompt_chars(options)
         writer = writer_options(options)
@@ -565,6 +647,9 @@ class NLtoSQLStrategy:
         # unpinned, so pre-retrieval we forward best-effort). Empty on every
         # non-declining path, keeping the prompt byte-identical to the baseline.
         governed_metric = _governed_metric_block(context.declined_metric, data_source_id)
+        # Corrections also see the failed statement, so a governed attempt stays
+        # governed even if the metric text is later suppressed for a source mismatch.
+        governed_execution = bool(governed_metric)
         vote_k = _resolve_vote_k(options)
         nl_to_sql_result = await self._sql_generator.generate(
             query,
@@ -584,6 +669,12 @@ class NLtoSQLStrategy:
         )
 
         t_ms = int((time.perf_counter() - t_start) * 1000)
+
+        if nl_to_sql_result.error == DECLINED:
+            # The question asks about a term no table holds: no SQL was written.
+            trace.record(StepId.T2_SQL_GENERATE, "skipped", t_ms, detail=DECLINED, tool_used="bedrock")
+            logger.info("nl_to_sql_declined", namespace=namespace, duration_ms=t_ms)
+            return StrategyDeclined(self.name)
 
         if nl_to_sql_result.error or not nl_to_sql_result.sql:
             # A retrieval-backend failure or a namespace with no SQL-backed class
@@ -638,8 +729,11 @@ class NLtoSQLStrategy:
 
         # Best clean-but-empty result seen so far. A zero-row result is NEVER
         # downgraded to a miss: if a correction shot also comes back empty (or
-        # fails), we return this instead of None.
+        # fails, or declines), we return this instead of None.
         empty_fallback: StrategyResult | None = None
+        # The user's values an empty shot filtered on: a correction's rows count only
+        # if its SQL still filters on every one, so it cannot answer for another entity.
+        required_user_values: set[str] = set()
         first_shot = 1
 
         if vote_k > 1:
@@ -679,12 +773,35 @@ class NLtoSQLStrategy:
                         expanded_tables=nl_to_sql_result.expanded_tables,
                         data_source_id=nl_to_sql_result.data_source_id or "",
                     )
-                    if seed.row_count or self._max_shots <= 1 or _user_supplied_literal_in_sql(seed.exec_sql, query):
+                    # An aggregate-only result whose aggregates are all 0/NULL
+                    # (COUNT(*) = 0) is the aggregate form of "no rows" and must
+                    # trigger the correction the same way zero rows do — otherwise
+                    # a guessed label returns a confident 0. The user-literal guard
+                    # still protects a 0 whose filters are all the user's own words.
+                    feedback_sql = seed.feedback_sql
+                    seed_empty = _result_empty(seed.rows, seed.row_count, feedback_sql, dialect)
+                    if not seed_empty or self._max_shots <= 1 or _user_supplied_literal_in_sql(feedback_sql, query):
                         return result
                     empty_fallback = result
-                    last_error = _ZERO_ROW_FEEDBACK
+                    probe_start = time.perf_counter()
+                    last_error = await self._zero_row_correction_feedback(
+                        feedback_sql,
+                        query,
+                        nl_to_sql_result,
+                        namespace,
+                        context,
+                        data_source_id,
+                        dialect,
+                        required_user_values,
+                        governed=governed_execution,
+                    )
+                    probe_s = time.perf_counter() - probe_start
+                    if last_error is None:
+                        # Every filter value is stored: the empty result is the answer.
+                        return result
                 else:
                     last_error = seed.error
+                    probe_s = 0.0
                 corrected = None
                 if self._max_shots > 1:
                     corrected = await self._correction_shot(
@@ -692,7 +809,8 @@ class NLtoSQLStrategy:
                         context,
                         nl_to_sql_result,
                         shot=1,
-                        shot_cost_s=time.perf_counter() - vote_start,
+                        # The probe's time is not the shot's: the correction is one generation.
+                        shot_cost_s=time.perf_counter() - vote_start - probe_s,
                         failed_sql=seed.exec_sql,
                         last_error=last_error,
                         evidence=evidence,
@@ -700,13 +818,18 @@ class NLtoSQLStrategy:
                         writer=writer,
                         data_source_id=data_source_id,
                     )
+                if isinstance(corrected, StrategyDeclined):
+                    # As after the loop's correction shot: a clean empty result stays the answer.
+                    return empty_fallback or corrected
                 if corrected is None:
                     return empty_fallback
-                sql, confidence = corrected
+                sql, confidence, correction_forwarded = corrected
+                governed_execution |= correction_forwarded
                 first_shot = 2
 
         for shot in range(first_shot, self._max_shots + 1):
             shot_start = time.perf_counter()
+            probe_s = 0.0
             # Gate + firewall (masked literal or unsafe → abandon, keeping an earlier
             # clean empty result; denied → 403). Re-run per shot because each shot
             # produces distinct SQL that must be authorized.
@@ -716,31 +839,16 @@ class NLtoSQLStrategy:
                 # a clean empty result from an earlier shot as the answer.
                 return empty_fallback
 
-            # Cross-source qualification, per shot: a corrected statement may
-            # reference a different set of tables than the first one. Runs AFTER
-            # the firewall for the same reason as the VKG path — Cedar sees
-            # extract_tables() output verbatim (see ..table_qualifier). A
-            # single-source statement is returned untouched, so the direct-JDBC
-            # fast path is unaffected.
-            prepared = await self._prepare_sql(fw_result.authorized_sql, nl_to_sql_result, namespace)
-            if prepared.error:
-                # A reference that cannot be attributed to ONE physical table: refuse
-                # with a client-visible ambiguity error (None would read as a miss).
-                # Never retried or executed.
-                trace.record(StepId.T2_SQL_EXECUTE, "error", 0, detail=prepared.error)
-                logger.warning("nl_to_sql_ambiguous_reference", namespace=namespace, error=prepared.error)
-                raise AmbiguousReferenceError(prepared.error)
+            prepared = await self._prepare_shot(
+                fw_result.authorized_sql, nl_to_sql_result, namespace, context, data_source_id, governed_execution
+            )
+            if prepared is None:
+                return empty_fallback
             exec_sql = prepared.sql
 
             exec_start = time.perf_counter()
             try:
-                exec_result = await self._query_executor.execute(
-                    exec_sql,
-                    namespace=namespace,
-                    data_source_id=data_source_id,
-                    max_rows=capped_max_rows(options),
-                    timeout_seconds=self._exec_timeout_seconds(context),
-                )
+                exec_result = await self._execute_shot(prepared, namespace, context, data_source_id)
                 exec_ms = int((time.perf_counter() - exec_start) * 1000)
                 result = StrategyResult(
                     # The SQL that actually ran (qualified when cross-source).
@@ -760,12 +868,34 @@ class NLtoSQLStrategy:
                 # different ones than the first), grant-filtered like the generate step.
                 tables = tables_visible_to(SQLFirewall.referenced_tables(fw_result.authorized_sql), profile)
 
-                # Zero rows filtering on a user-supplied literal is a final answer
-                # (see _user_supplied_literal_in_sql); a non-empty result is final.
-                user_value_filter = exec_result.row_count == 0 and _user_supplied_literal_in_sql(
-                    fw_result.authorized_sql, query
+                # Decide whether a ZERO-row (or all-zero aggregate) result is a
+                # legitimate, deterministic answer or a signal worth one corrective
+                # regeneration. A non-empty result is always final. An aggregate-only
+                # result whose aggregates are all 0/NULL (e.g. COUNT(*) = 0) is the
+                # aggregate form of "no rows" and is treated the same way: otherwise
+                # a label the model guessed (stored differently in the data) comes
+                # back as a confident 0 and never gets corrected. For an empty result
+                # the question is WHERE the filter value came from: if every WHERE
+                # literal was taken straight from the user's question, the empty
+                # result is the CORRECT "no such entity" answer — coaxing the model
+                # to loosen/re-case it only fabricates rows for a DIFFERENT, real
+                # value. If a literal the model derived is involved, an empty result
+                # may be a wrong query (bad JOIN / over-restrictive or mis-cased
+                # derived filter), which still gets the one correction shot.
+                effective_empty = _result_empty(
+                    exec_result.rows, exec_result.row_count, fw_result.authorized_sql, dialect
                 )
-                final_empty = exec_result.row_count == 0 and (user_value_filter or shot >= self._max_shots)
+                user_value_filter = effective_empty and _user_supplied_literal_in_sql(fw_result.authorized_sql, query)
+                final_empty = effective_empty and (user_value_filter or shot >= self._max_shots)
+                # A correction that dropped or changed a value the user named answers
+                # for a different entity: its rows are discarded for the empty answer.
+                # A user value remapped to its stored code on a bounded enum column is
+                # NOT a drop — that user word was excluded from required_user_values.
+                dropped_user_value = (
+                    not effective_empty
+                    and bool(required_user_values)
+                    and not required_user_values <= _filter_literals(fw_result.authorized_sql)
+                )
                 trace.record(
                     StepId.T2_SQL_EXECUTE,
                     "success",
@@ -780,27 +910,58 @@ class NLtoSQLStrategy:
                         # A verified-empty result returned AS the answer (not a
                         # retry trigger) — surfaced so the decision is observable.
                         "deterministicEmpty": final_empty,
+                        # An all-zero aggregate treated as empty (vs. literally no rows).
+                        "zeroAggregate": effective_empty and exec_result.row_count > 0,
                         # Empty result protected because a WHERE literal came from
                         # the user's question (vs. simply out of correction shots).
                         "userValueFilter": user_value_filter,
+                        # A correction's rows discarded: it no longer filtered on a user value.
+                        "userValueDropped": dropped_user_value,
                     },
                 )
-                if exec_result.row_count > 0 or final_empty:
-                    return result if exec_result.row_count > 0 else (empty_fallback or result)
-                # Zero rows, no user-supplied literal, a shot remains: keep the
-                # clean empty result as a fallback (never downgraded to a miss) and
-                # ask for ONE correction — steered at JOINs/structure, explicitly
-                # NOT at inventing or altering a specific entity value.
+                if dropped_user_value:
+                    logger.warning("nl_to_sql_correction_dropped_user_value", namespace=namespace, shot=shot)
+                    return empty_fallback
+                if not effective_empty or final_empty:
+                    return result if not effective_empty else (empty_fallback or result)
+                # Empty (or all-zero aggregate), a derived literal involved, a shot
+                # remains: keep the clean result as a fallback (never downgraded to a
+                # miss) and ask for ONE correction. Probe the filtered columns for
+                # their actual stored values — through the same firewall/Cedar/executor
+                # — so the feedback names the stored codes, letting the model map the
+                # user's term to how the data stores it without inventing an entity.
                 empty_fallback = empty_fallback or result
-                last_error = _ZERO_ROW_FEEDBACK
+                probe_start = time.perf_counter()
+                last_error = await self._zero_row_correction_feedback(
+                    fw_result.authorized_sql,
+                    query,
+                    nl_to_sql_result,
+                    namespace,
+                    context,
+                    data_source_id,
+                    dialect,
+                    required_user_values,
+                    governed=governed_execution,
+                )
+                probe_s = time.perf_counter() - probe_start
+                if last_error is None:
+                    # Every filter value is stored: the empty result is the answer.
+                    return empty_fallback
+            except AmbiguousReferenceError:
+                raise
             except Exception as e:
                 exec_ms = int((time.perf_counter() - exec_start) * 1000)
                 last_error = f"{type(e).__name__}: {e}"
+                exec_detail: dict[str, object] = {"error": type(e).__name__, "shot": shot}
+                category = classify_engine_error(e)
+                if category is not None:
+                    exec_detail["failureCategory"] = category
+                    context.last_failure_category = category
                 trace.record(
                     StepId.T2_SQL_EXECUTE,
                     "error",
                     exec_ms,
-                    detail={"error": type(e).__name__, "shot": shot},
+                    detail=exec_detail,
                 )
                 logger.warning(
                     "nl_to_sql_execute_failed",
@@ -817,7 +978,7 @@ class NLtoSQLStrategy:
                 context,
                 nl_to_sql_result,
                 shot=shot,
-                shot_cost_s=time.perf_counter() - shot_start,
+                shot_cost_s=time.perf_counter() - shot_start - probe_s,
                 failed_sql=exec_sql,
                 last_error=last_error,
                 evidence=evidence,
@@ -825,14 +986,213 @@ class NLtoSQLStrategy:
                 writer=writer,
                 data_source_id=data_source_id,
             )
+            if isinstance(corrected, StrategyDeclined):
+                # After a clean empty shot the decline answers the zero-row feedback, not the
+                # question: that empty result stays the answer. After an execution error there
+                # is no result, and the writer says the schema cannot answer the question.
+                return empty_fallback or corrected
             if corrected is None:
                 break
-            sql, confidence = corrected
+            sql, confidence, correction_forwarded = corrected
+            governed_execution |= correction_forwarded
 
         # Every remaining shot ended in an execution ERROR (a clean result — rows,
         # or a verified/exhausted empty — returns inside the loop). Return any
         # clean empty result we saw; otherwise None so the next strategy can try.
         return empty_fallback
+
+    async def _zero_row_correction_feedback(
+        self,
+        sql: str,
+        query: str,
+        nl_result: NLtoSQLResult,
+        namespace: str,
+        context: StrategyContext,
+        data_source_id: str,
+        dialect: str,
+        required_user_values: set[str],
+        *,
+        governed: bool,
+    ) -> str | None:
+        """Probe an empty result's filtered columns and build the one-shot correction feedback.
+
+        Returns None when every probed filter value is already one of its column's
+        stored values: the filters are right, so the empty result is the real answer
+        and no correction runs.
+
+        Shared by the seed path and the correction loop. Probes each filtered string
+        column for its stored values (through the same firewall/Cedar/executor), adds
+        the user's own words that do NOT sit on a bounded enum to
+        ``required_user_values`` (updated in place, so a value remapped to its stored
+        code is not later treated as dropped), and returns the base feedback with the
+        stored values appended.
+
+        Best-effort: any probe failure — including a probe-SQL build error — is logged
+        and swallowed so the correction still runs on the base feedback rather than
+        raising out of the strategy, matching the loop path's broad handling.
+        """
+        try:
+            domains, enum_user_literals, all_stored = await self._probe_enum_domains(
+                sql, query, nl_result, namespace, context, data_source_id, dialect, governed=governed
+            )
+        except Exception as exc:  # noqa: BLE001 — a probe failure must not abort the correction
+            logger.warning("nl_to_sql_enum_probe_failed", namespace=namespace, error_type=type(exc).__name__)
+            domains, enum_user_literals, all_stored = {}, set(), False
+        if all_stored:
+            logger.info("nl_to_sql_empty_result_filters_stored", namespace=namespace)
+            return None
+        required_user_values.update(_user_literals(sql, query) - enum_user_literals)
+        return format_domain_feedback(_ZERO_ROW_FEEDBACK, domains)
+
+    async def _probe_enum_domains(
+        self,
+        failed_sql: str,
+        query: str,
+        nl_result: NLtoSQLResult,
+        namespace: str,
+        context: StrategyContext,
+        data_source_id: str,
+        dialect: str,
+        *,
+        governed: bool,
+    ) -> tuple[dict[str, list[str]], set[str], bool]:
+        """Fetch the stored values of the string columns an empty result filtered on.
+
+        For each ``column = 'value'`` / ``column IN (...)`` filter in ``failed_sql``,
+        run ``SELECT DISTINCT column ... LIMIT ceiling+1`` through the SAME firewall
+        + Cedar + executor the main query uses, so the probe can read nothing the
+        caller is not already authorized to read. A column whose full distinct set
+        fits the enum ceiling is returned as concrete correction feedback; a
+        high-cardinality column is skipped (not offered for remapping).
+
+        Returns ``(domains, enum_user_literals, all_stored)``: ``domains`` maps each
+        probed enum column, labelled ``table.column``, to its stored values (for the
+        correction prompt); ``enum_user_literals`` is the set of the user's own words
+        that sit on a probed enum column and are NOT among its stored values — only
+        those may be remapped to a stored code, so the caller does not protect them
+        as required values; ``all_stored`` is True only when every filter in the
+        statement is a string ``=``/``IN`` that was probed and its value found among
+        its column's stored values (a dropped or unprobed filter makes it False). Best-effort: any failure leaves
+        the column out, never raising, so the correction still runs on the base
+        feedback. Skipped entirely when the deadline cannot absorb the extra work.
+        """
+        if self._query_executor is None or not self._fits_deadline(context, _PROBE_COST_S):
+            return {}, set(), False
+        try:
+            all_literals = filtered_string_literals(failed_sql, dialect)
+            unchecked_filters = has_unchecked_filters(failed_sql, dialect)
+        except Exception:
+            return {}, set(), False
+        literals = [lit for lit in all_literals if lit.table and lit.column and lit.table_expr is not None]
+        if not literals:
+            return {}, set(), False
+        # The "every filter value is stored" verdict needs EVERY filter checked: a
+        # string filter that could not be tied to one real table (an unqualified
+        # column in a join, a CTE or subquery column) is dropped above and never
+        # probed, and a range, pattern or non-string equality is never probed at
+        # all. Either could be what emptied the result.
+
+        # One probe per distinct (table, column), at most _MAX_PROBE_COLUMNS, run
+        # concurrently so their cost is one round-trip, each bounded by a short timeout.
+        columns: dict[tuple[str, str], FilterLiteral] = {}
+        for literal in literals:
+            key = (literal.table.lower(), literal.column.lower())
+            if key not in columns and len(columns) < _MAX_PROBE_COLUMNS:
+                columns[key] = literal
+        results = await asyncio.gather(
+            *(
+                self._probe_one_column(lit, namespace, nl_result, data_source_id, context, dialect, governed=governed)
+                for lit in columns.values()
+            )
+        )
+        stored: dict[tuple[str, str], list[str]] = {
+            key: values for key, values in zip(columns, results, strict=True) if values is not None
+        }
+
+        user_values = _user_literals(failed_sql, query)
+        domains: dict[str, list[str]] = {}
+        enum_user_literals: set[str] = set()
+        all_stored = len(literals) == len(all_literals) and not unchecked_filters
+        for literal in literals:
+            key = (literal.table.lower(), literal.column.lower())
+            values = stored.get(key)
+            if values is None:
+                # Not probed, high-cardinality or failed: nothing proves this filter right.
+                all_stored = False
+                continue
+            domains[f"{literal.table}.{literal.column}"] = values[:_PROBE_FEEDBACK_VALUES]
+            if literal.value in values:
+                # Already a stored value, exactly: the filter is right, and a user's
+                # value stays protected (it is not remapped to anything else). The match
+                # is case-sensitive because the engines compare strings that way: a
+                # literal that differs only in case matched nothing, so the result is not
+                # proved right and the correction runs (its feedback shows the stored form).
+                continue
+            all_stored = False
+            if literal.value.lower() in user_values:
+                enum_user_literals.add(literal.value.lower())
+
+        return domains, enum_user_literals, all_stored
+
+    async def _probe_one_column(
+        self,
+        literal: FilterLiteral,
+        namespace: str,
+        nl_result: NLtoSQLResult,
+        data_source_id: str,
+        context: StrategyContext,
+        dialect: str,
+        *,
+        governed: bool,
+    ) -> list[str] | None:
+        """Distinct values of ``table.column`` when it is a bounded enum, else None.
+
+        Authorized and executed exactly like a main statement. Uses a throwaway
+        trace so the probe's firewall/authorize/execute steps do not appear in the
+        request trace. Returns None on a high-cardinality column (more distinct
+        values than the enum ceiling) or on any error.
+        """
+        column = literal.column
+        scratch = TraceCollector()
+        probe_sql = build_domain_probe_sql(
+            literal.table_expr or literal.table,
+            column,
+            dialect,
+            limit=_ENUM_DOMAIN_CEILING + 1,
+            column_quoted=literal.column_quoted,
+        )
+        try:
+            fw_result = self._gate_statement(probe_sql, context.profile, namespace, scratch)
+        except AccessDeniedError:
+            return None
+        if fw_result is None:
+            return None
+        probe_context = replace(
+            context, trace=scratch, options={**context.options, "maxResults": _ENUM_DOMAIN_CEILING + 1}
+        )
+        try:
+            prepared = await self._prepare_shot(
+                fw_result.authorized_sql, nl_result, namespace, probe_context, data_source_id, governed
+            )
+            if prepared is None:
+                return None
+            exec_result = await self._execute_shot(
+                prepared,
+                namespace,
+                probe_context,
+                data_source_id,
+                timeout_seconds=min(_PROBE_TIMEOUT_S, self._exec_timeout_seconds(context)),
+            )
+        except Exception as e:
+            logger.info("nl_to_sql_enum_probe_failed", column=column, error=type(e).__name__)
+            return None
+        values = [str(next(iter(row.values()))) if isinstance(row, dict) else str(row[0]) for row in exec_result.rows]
+        values = [v for v in values if v]
+        if len(values) > _ENUM_DOMAIN_CEILING:
+            # High-cardinality: not an enum, so not safe to offer for remapping.
+            return None
+        logger.info("nl_to_sql_enum_probe", column=column, distinct=len(values))
+        return values
 
     async def _correction_shot(
         self,
@@ -848,8 +1208,13 @@ class NLtoSQLStrategy:
         evidence_limit: int,
         writer: WriterOptions,
         data_source_id: str,
-    ) -> tuple[str, float] | None:
-        """Regenerate the SQL from ``last_error`` when the deadline fits; None means stop."""
+    ) -> tuple[str, float, bool] | StrategyDeclined | None:
+        """Regenerate the SQL from ``last_error`` when the deadline fits; None means stop.
+
+        A :class:`StrategyDeclined` means the writer, told the terms no table holds
+        (``nl_result.unmapped_terms``), replied that the schema cannot answer the question.
+        A successful result also records whether the writer received the governed metric.
+        """
         trace = context.trace
         # A shot remains: ask the LLM to correct the SQL from ``last_error``,
         # reusing the already-retrieved schema context. Skip the correction when
@@ -877,6 +1242,7 @@ class NLtoSQLStrategy:
             # first-shot result (never a miss), or None after an execution error.
             return None
 
+        governed_metric = _governed_metric_block(context.declined_metric, data_source_id)
         correct_start = time.perf_counter()
         try:
             sql, confidence = await self._sql_generator.correct(
@@ -895,9 +1261,23 @@ class NLtoSQLStrategy:
                 # pin), so the mismatch suppression actually bites: a formula
                 # authored against a different source is dropped rather than
                 # fed into the correction, which would otherwise burn the shot.
-                governed_metric=_governed_metric_block(context.declined_metric, data_source_id),
+                governed_metric=governed_metric,
+                # The terms with no table the first shot was told of: without them a
+                # correction drops the condition on one and answers a broader question.
+                unmapped_terms=nl_result.unmapped_terms,
             )
             correct_ms = int((time.perf_counter() - correct_start) * 1000)
+            # Only a correction told the terms was offered the word.
+            if nl_result.unmapped_terms and sql == CANNOT_ANSWER:
+                trace.record(
+                    StepId.T2_SQL_GENERATE,
+                    "skipped",
+                    correct_ms,
+                    detail={"correction_shot": shot + 1, "error": DECLINED},
+                    tool_used="bedrock",
+                )
+                logger.info("nl_to_sql_declined", shot=shot + 1)
+                return StrategyDeclined(self.name)
             if not sql:
                 logger.warning("nl_to_sql_correction_empty", shot=shot)
                 trace.record(
@@ -926,7 +1306,7 @@ class NLtoSQLStrategy:
                 tool_used="bedrock",
             )
             return None
-        return sql, confidence
+        return sql, confidence, bool(governed_metric)
 
     async def _vote_first_shot(
         self,
@@ -961,8 +1341,13 @@ class NLtoSQLStrategy:
                     # candidates written under one prompt.
                     evidence_max_chars=evidence_limit,
                     writer=writer,
+                    unmapped_terms=nl_result.unmapped_terms,
                 )
-                failure = None if sql else "empty SQL returned"
+                if nl_result.unmapped_terms and sql == CANNOT_ANSWER:
+                    # Candidate 0 wrote SQL: a candidate that declines only shrinks the vote.
+                    failure = DECLINED
+                else:
+                    failure = None if sql else "empty SQL returned"
             except Exception as e:
                 # One failed extra candidate only shrinks the vote, like a failed
                 # correction shot; log it so a broken vote path is not silent.
@@ -974,7 +1359,8 @@ class NLtoSQLStrategy:
             if failure:
                 trace.record(
                     StepId.T2_SQL_GENERATE,
-                    "error",
+                    # A decline wrote no SQL by choice, as a declined first shot is recorded.
+                    "skipped" if failure == DECLINED else "error",
                     ms,
                     detail={"candidate": index, "error": failure},
                     tool_used="bedrock",
@@ -1005,62 +1391,10 @@ class NLtoSQLStrategy:
             settled.extend(replace(c, status="refused", refusal=error) for c in group)
 
         async def run(group: list[_Candidate], authorized_sql: str) -> None:
-            lead = group[0].index
-            prepared = await self._prepare_sql(authorized_sql, nl_result, namespace)
-            if prepared.error:
-                trace.record(StepId.T2_SQL_EXECUTE, "error", 0, detail=prepared.error)
-                logger.warning("nl_to_sql_ambiguous_reference", namespace=namespace, error=prepared.error)
-                refuse(group, AmbiguousReferenceError(prepared.error))
-                return
-            exec_start = time.perf_counter()
-            try:
-                exec_result = await self._query_executor.execute(
-                    prepared.sql,
-                    namespace=namespace,
-                    data_source_id=data_source_id,
-                    max_rows=capped_max_rows(context.options),
-                    timeout_seconds=self._exec_timeout_seconds(context),
-                )
-            except Exception as e:
-                exec_ms = int((time.perf_counter() - exec_start) * 1000)
-                trace.record(
-                    StepId.T2_SQL_EXECUTE,
-                    "error",
-                    exec_ms,
-                    detail={"error": type(e).__name__, "shot": 1, "candidate": lead},
-                )
-                logger.warning("nl_to_sql_execute_failed", error=type(e).__name__, duration_ms=exec_ms, candidate=lead)
-                # The full message, as the single-shot loop keeps it: the correction
-                # shot is fed this error instead of re-running the statement.
-                error = f"{type(e).__name__}: {e}"
-                settled.extend(replace(c, exec_sql=prepared.sql, status="exec_error", error=error) for c in group)
-                return
-            exec_ms = int((time.perf_counter() - exec_start) * 1000)
-            truncated = getattr(exec_result, "truncated", False)
-            trace.record(
-                StepId.T2_SQL_EXECUTE,
-                "success",
-                exec_ms,
-                detail={
-                    "rowCount": exec_result.row_count,
-                    "tables": tables_visible_to(SQLFirewall.referenced_tables(authorized_sql), profile),
-                    "truncated": truncated,
-                    "shot": 1,
-                    "engine": getattr(exec_result, "engine", "") or "unknown",
-                    "candidate": lead,
-                },
-            )
             settled.extend(
-                replace(
-                    c,
-                    exec_sql=prepared.sql,
-                    rows=exec_result.rows,
-                    columns=exec_result.columns,
-                    row_count=exec_result.row_count,
-                    truncated=truncated,
-                    status="executed",
+                await self._execute_vote_group(
+                    group, authorized_sql, nl_result, namespace, context, data_source_id, bool(governed_metric)
                 )
-                for c in group
             )
 
         runs = []
@@ -1105,6 +1439,171 @@ class NLtoSQLStrategy:
             raise min(refused, key=lambda c: c.index).refusal
         return outcome
 
+    async def _execute_vote_group(
+        self,
+        group: list[_Candidate],
+        authorized_sql: str,
+        nl_result: NLtoSQLResult,
+        namespace: str,
+        context: StrategyContext,
+        data_source_id: str,
+        governed: bool,
+    ) -> list[_Candidate]:
+        trace = context.trace
+        profile = context.profile
+        lead = group[0].index
+        try:
+            prepared = await self._prepare_shot(authorized_sql, nl_result, namespace, context, data_source_id, governed)
+        except (AccessDeniedError, AmbiguousReferenceError) as e:
+            return [replace(c, status="refused", refusal=e) for c in group]
+        if prepared is None:
+            return [replace(c, status="refused") for c in group]
+        exec_start = time.perf_counter()
+        try:
+            exec_result = await self._execute_shot(prepared, namespace, context, data_source_id)
+        except AmbiguousReferenceError as e:
+            return [replace(c, status="refused", refusal=e) for c in group]
+        except Exception as e:
+            exec_ms = int((time.perf_counter() - exec_start) * 1000)
+            trace.record(
+                StepId.T2_SQL_EXECUTE,
+                "error",
+                exec_ms,
+                detail={"error": type(e).__name__, "shot": 1, "candidate": lead},
+            )
+            logger.warning("nl_to_sql_execute_failed", error=type(e).__name__, duration_ms=exec_ms, candidate=lead)
+            # The full message, as the single-shot loop keeps it: the correction
+            # shot is fed this error instead of re-running the statement.
+            error = f"{type(e).__name__}: {e}"
+            return [replace(c, exec_sql=prepared.sql, status="exec_error", error=error) for c in group]
+        exec_ms = int((time.perf_counter() - exec_start) * 1000)
+        truncated = getattr(exec_result, "truncated", False)
+        trace.record(
+            StepId.T2_SQL_EXECUTE,
+            "success",
+            exec_ms,
+            detail={
+                "rowCount": exec_result.row_count,
+                "tables": tables_visible_to(SQLFirewall.referenced_tables(authorized_sql), profile),
+                "truncated": truncated,
+                "shot": 1,
+                "engine": getattr(exec_result, "engine", "") or "unknown",
+                "candidate": lead,
+            },
+        )
+        return [
+            replace(
+                c,
+                feedback_sql=authorized_sql if governed else prepared.sql,
+                exec_sql=prepared.sql,
+                rows=exec_result.rows,
+                columns=exec_result.columns,
+                row_count=exec_result.row_count,
+                truncated=truncated,
+                status="executed",
+            )
+            for c in group
+        ]
+
+    @staticmethod
+    def _route_refusal(namespace: str, trace: TraceCollector, reason: str) -> AmbiguousReferenceError:
+        trace.record(StepId.T2_SQL_EXECUTE, "error", 0, detail=reason)
+        logger.warning("nl_to_sql_ambiguous_reference", namespace=namespace, error=reason)
+        return AmbiguousReferenceError(reason)
+
+    async def _prepare_shot(
+        self,
+        sql: str,
+        nl_result: NLtoSQLResult,
+        namespace: str,
+        context: StrategyContext,
+        data_source_id: str,
+        governed: bool,
+    ) -> PreparedSQL | PreparedQueryPlan | None:
+        if governed:
+            return await self._prepare_governed_shot(sql, nl_result, namespace, context, data_source_id)
+        prepared = await self._prepare_sql(sql, nl_result, namespace)
+        if prepared.error:
+            raise self._route_refusal(namespace, context.trace, prepared.error)
+        return prepared
+
+    async def _prepare_governed_shot(
+        self, sql: str, nl_result: NLtoSQLResult, namespace: str, context: StrategyContext, data_source_id: str
+    ) -> PreparedQueryPlan | None:
+        executor = self._query_executor
+        trace = context.trace
+        if not isinstance(executor, CompositeQueryExecutor):
+            trace.record(StepId.T2_SQL_EXECUTE, "skipped", 0, detail="metric executor cannot seal the final SQL")
+            return None
+        sources = self._sources if isinstance(self._sources, MetricSourceLookup) else None
+        try:
+            routing = sql_table_routing(sql, nl_result.table_sources, nl_result.table_candidates)
+            table_plan = await prepare_metric_tables(
+                sql, routing, sources, namespace=namespace, explicit_source=data_source_id
+            )
+            plan = await executor.prepare_metric_query(
+                table_plan.sql,
+                namespace=namespace,
+                data_source_id=table_plan.data_source_id,
+                max_rows=capped_max_rows(context.options),
+                athena_sql=table_plan.athena_sql,
+            )
+            self._firewall.validate(plan.sql, dialect=plan.dialect)
+            if plan.data_source_id != table_plan.data_source_id:
+                raise QualificationError("Final metric SQL selected a different datasource")
+            authorization_sql = metric_authorization_sql(
+                plan.sql, plan.dialect, table_plan.tables, require_catalog=plan.route != "jdbc"
+            )
+            checked = self._gate_statement(authorization_sql, context.profile, namespace, trace, dialect=plan.dialect)
+            if checked is None:
+                return None
+            if checked.authorized_sql != authorization_sql:
+                raise QualificationError("Final metric authorization changed the sealed SQL")
+            await revalidate_metric_tables(table_plan.tables, sources, namespace=namespace)
+        except NamespaceSQLScopeError as error:
+            raise NamespaceScopeDeniedError(
+                "Access denied: SQL reference is outside the requested namespace"
+            ) from error
+        except UnsafeSQLError:
+            trace.record(StepId.T2_SQL_FIREWALL, "error", 0, detail={"error": "unsafe_sql"}, tool_used="sql-firewall")
+            return None
+        except (QualificationError, SourceRouteError) as error:
+            raise self._route_refusal(namespace, trace, str(error)) from error
+        except (SourceRegistryUnavailableError, sqlglot.errors.SqlglotError) as error:
+            raise self._route_refusal(namespace, trace, "Final metric routing could not be verified") from error
+        return plan
+
+    async def _execute_shot(
+        self,
+        prepared: PreparedSQL | PreparedQueryPlan,
+        namespace: str,
+        context: StrategyContext,
+        data_source_id: str,
+        *,
+        timeout_seconds: int | None = None,
+    ) -> QueryResult:
+        executor = self._query_executor
+        if executor is None:
+            raise RuntimeError("query executor is unavailable")
+        max_rows = capped_max_rows(context.options)
+        timeout_seconds = self._exec_timeout_seconds(context) if timeout_seconds is None else timeout_seconds
+        if isinstance(prepared, PreparedQueryPlan):
+            if not isinstance(executor, CompositeQueryExecutor):
+                raise RuntimeError("sealed query plan requires the composite executor")
+            try:
+                return await executor.execute_metric_plan(
+                    prepared, namespace=namespace, max_rows=max_rows, timeout_seconds=timeout_seconds
+                )
+            except SourceRouteError as error:
+                raise self._route_refusal(namespace, context.trace, str(error)) from error
+        return await executor.execute(
+            prepared.sql,
+            namespace=namespace,
+            data_source_id=data_source_id,
+            max_rows=max_rows,
+            timeout_seconds=timeout_seconds,
+        )
+
     async def _prepare_sql(self, sql: str, nl_result: NLtoSQLResult, namespace: str) -> PreparedSQL:
         """Make ``sql`` executable, qualifying to ``catalog.schema.table`` if cross-source.
 
@@ -1128,7 +1627,9 @@ class NLtoSQLStrategy:
         routing = sql_table_routing(sql, nl_result.table_sources, nl_result.table_candidates)
         return await prepare_execution_sql(sql, routing, self._sources, namespace=namespace)
 
-    def _gate_statement(self, sql: str, profile: dict, namespace: str, trace) -> FirewallResult | None:
+    def _gate_statement(
+        self, sql: str, profile: dict, namespace: str, trace: TraceCollector, *, dialect: str | None = None
+    ) -> FirewallResult | None:
         """Refuse SQL that filters on a guardrail-masked value, then run the firewall.
 
         A question naming a value the guardrail anonymized reaches the writer as
@@ -1147,9 +1648,17 @@ class NLtoSQLStrategy:
             )
             logger.warning("nl_to_sql_guardrail_masked_literal", namespace=namespace)
             return None
-        return self._firewall_check(sql, profile, namespace, trace)
+        return self._firewall_check(sql, profile, namespace, trace, dialect=dialect)
 
-    def _firewall_check(self, sql: str, profile: dict, namespace: str, trace) -> FirewallResult | None:
+    def _firewall_check(
+        self,
+        sql: str,
+        profile: dict,
+        namespace: str,
+        trace: TraceCollector,
+        *,
+        dialect: str | None = None,
+    ) -> FirewallResult | None:
         """Run the SQL firewall + Cedar gate for one candidate statement.
 
         Returns the FirewallResult on allow. Returns None (caller abandons the
@@ -1158,10 +1667,12 @@ class NLtoSQLStrategy:
         """
         fw_start = time.perf_counter()
         try:
-            # Default (Trino) read-dialect on purpose, not the writer's target
-            # dialect: every executor parses this SQL as Trino before running or
-            # transpiling it, so that is the statement to authorize.
-            fw_result = self._firewall.evaluate(sql, profile, namespace=namespace)
+            # Generated SQL is read as Trino. A sealed metric already carries
+            # the target engine's dialect.
+            if dialect is None:
+                fw_result = self._firewall.evaluate(sql, profile, namespace=namespace)
+            else:
+                fw_result = self._firewall.evaluate(sql, profile, namespace=namespace, dialect=dialect)
         except UnsafeSQLError as e:
             fw_ms = int((time.perf_counter() - fw_start) * 1000)
             trace.record(

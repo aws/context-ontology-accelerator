@@ -1,0 +1,6 @@
+# Temporal/ordinal words before a value of an ordered dimension ("signed up before 2022").
+# word<TAB>operator
+before	lt
+after	gt
+since	gte
+until	lte

@@ -107,6 +107,7 @@ describe("useNamespace", () => {
     const { result } = renderHook(() => useNamespace("ns-a"));
 
     expect(result.current.canAccess).toBe(false);
+    expect(result.current.error?.message).toBe("AccessDeniedError");
   });
 
   it("denies access for an empty or undefined namespace id", () => {

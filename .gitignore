@@ -254,3 +254,9 @@ terraform/**/.terraform/
 *.tfstate
 *.tfstate.*
 *.tfplan
+
+# A deployment's own deploy context (infra/scripts/deploy-env.sh); infra/contexts/example.json shows its keys
+infra/contexts/local/
+
+# Review files the workflow-agents server writes to its working directory, wherever it is started from
+coa-reviews/

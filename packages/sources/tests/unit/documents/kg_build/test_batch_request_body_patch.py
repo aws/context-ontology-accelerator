@@ -168,6 +168,25 @@ class TestBatchWorkerInit:
         topic = importlib.import_module(_EXTRACTOR_MODULES[0])
         assert getattr(topic.get_request_body, "_coa_no_temp_wrapped", False)
 
+    def test_worker_init_forwards_extra_positional_args(self, restore_toolkit_bindings):
+        """_batch_worker_init must forward every positional arg the executor passes,
+        not just config_snapshot. graphrag-lexical-graph 3.20.0 widened
+        _init_worker(config_snapshot) to _init_worker(config_snapshot, logging_config),
+        and a fixed 1-arg signature here raised TypeError in every spawn worker
+        (BrokenProcessPool) until *args forwarding was added. A single-argument call
+        (as in test_worker_init_delegates_to_toolkit_init_and_applies_patch above)
+        would still pass with a reverted fixed signature, so this pins the fix with
+        two arguments."""
+        batch_patches = restore_toolkit_bindings
+        calls = []
+        batch_patches._graphrag_worker_init_patched = False
+        batch_patches._patch_graphrag_worker_init()
+        batch_patches._toolkit_init_worker = lambda snapshot, logging_config: calls.append((snapshot, logging_config))
+
+        batch_patches._batch_worker_init({"sentinel": 1}, "logging-config-sentinel")
+
+        assert calls == [({"sentinel": 1}, "logging-config-sentinel")]
+
     def test_patch_applies_inside_a_spawned_worker(self, restore_toolkit_bindings):
         """A spawn worker re-imports the toolkit fresh, so the patch must take hold
         there too. The ``_coa_no_temp_wrapped`` marker, not the absence of temperature,

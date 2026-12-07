@@ -1,0 +1,4 @@
+# How a sentence (and every lexicon/trigger phrase) is split into words.
+#   whitespace: split on spaces — keeps "k-pop", "r&b", "30+" whole (spaced scripts)
+#   model:      the spaCy model's tokenizer — required for unspaced scripts (ja, zh, th)
+whitespace

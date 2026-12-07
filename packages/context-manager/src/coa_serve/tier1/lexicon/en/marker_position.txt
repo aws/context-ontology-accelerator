@@ -1,0 +1,6 @@
+# Where a scoping marker sits relative to what it scopes (exclusion, negation, group-by,
+# numeric bounds):
+#   before: "excluding X", "not X", "by region", "over 30"   (en, nb, de, es, ...)
+#   after:  "X を除く", "X ない", "地域 別", "30 以上"       (ja, ko, tr, ...) — matching for
+#           these markers is not implemented yet, so questions using them decline to Tier 2.
+before

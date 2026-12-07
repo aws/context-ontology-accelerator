@@ -140,8 +140,16 @@ def test_failed_provisioning_records_partial_namespaces_for_teardown(tmp_path: P
             return None
 
         @staticmethod
+        def _provision_doc_mixed_ns(endpoint, headers):
+            return None
+
+        @staticmethod
         def _provision_shared(endpoint, headers):
             raise RuntimeError("scan never reached a terminal state")
+
+        @staticmethod
+        def _provision_shacl_ns(endpoint, headers):
+            return None
 
     monkeypatch.setattr(_cli, "_load_conftest", lambda: _FakeConftest)
     with pytest.raises(RuntimeError, match="scan never reached"):
@@ -165,10 +173,122 @@ def test_skip_from_a_provisioning_helper_is_fatal(tmp_path: Path, monkeypatch) -
             return None
 
         @staticmethod
+        def _provision_doc_mixed_ns(endpoint, headers):
+            return None
+
+        @staticmethod
         def _provision_shared(endpoint, headers):
             pytest.skip("test databases not deployed")
+
+        @staticmethod
+        def _provision_shacl_ns(endpoint, headers):
+            return None
 
     monkeypatch.setattr(_cli, "_load_conftest", lambda: _FakeConftest)
     with pytest.raises(SystemExit) as excinfo:
         _cli._provision(tmp_path / "integ.env")
     assert excinfo.value.code == 1
+
+
+def test_provisions_the_shacl_namespace_alongside_the_shared_one(tmp_path: Path, monkeypatch) -> None:
+    """The SHACL suite's namespace is provisioned by the same job and exported.
+
+    Without it every test in test_shacl_validation_integ.py skips and the module's
+    all-skipped guard fails integ-test-context-manager.
+    """
+    env_file = tmp_path / "integ.env"
+    monkeypatch.delenv("INTEG_SHACL_NAMESPACE_ID", raising=False)
+    monkeypatch.delenv("INTEG_SHACL_QUERY", raising=False)
+    monkeypatch.setenv("INTEG_DOC_NAMESPACE", "")
+    monkeypatch.setenv("INTEG_MIXED_NAMESPACE", "caller-ns")
+    called: list[str] = []
+
+    class _FakeConftest:
+        _PROVISIONED_NAMESPACES: list[str] = []
+
+        @staticmethod
+        def _http_headers_for_provisioning():
+            return "https://api.example.com", {"Authorization": "Bearer x"}
+
+        @staticmethod
+        def _reap_orphaned_namespaces(endpoint, headers):
+            return None
+
+        @staticmethod
+        def _provision_doc_mixed_ns(endpoint, headers):
+            called.append("doc")
+            monkeypatch.setenv("INTEG_DOC_NAMESPACE", "fixture-ns")
+
+        @staticmethod
+        def _provision_shared(endpoint, headers):
+            called.append("shared")
+
+        @staticmethod
+        def _provision_shacl_ns(endpoint, headers):
+            called.append("shacl")
+            monkeypatch.setenv("INTEG_SHACL_NAMESPACE_ID", "ns-shacl")
+            monkeypatch.setenv("INTEG_SHACL_QUERY", "list every order")
+
+    monkeypatch.setattr(_cli, "_load_conftest", lambda: _FakeConftest)
+    assert _cli._provision(env_file) == 0
+    assert sorted(called) == ["doc", "shacl", "shared"]
+    lines = env_file.read_text().splitlines()
+    assert "INTEG_SHACL_NAMESPACE_ID=ns-shacl" in lines
+    assert "INTEG_SHACL_QUERY=list every order" in lines
+    assert "INTEG_DOC_NAMESPACE=fixture-ns" in lines
+    assert "INTEG_MIXED_NAMESPACE=caller-ns" in lines
+
+
+def test_caller_supplied_shacl_namespace_is_not_reprovisioned(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("INTEG_DOC_NAMESPACE", "caller-doc")
+    monkeypatch.setenv("INTEG_MIXED_NAMESPACE", "caller-mixed")
+    monkeypatch.setenv("INTEG_SHACL_NAMESPACE_ID", "ns-preset")
+
+    class _FakeConftest:
+        _PROVISIONED_NAMESPACES: list[str] = []
+
+        @staticmethod
+        def _http_headers_for_provisioning():
+            return "https://api.example.com", {"Authorization": "Bearer x"}
+
+        @staticmethod
+        def _reap_orphaned_namespaces(endpoint, headers):
+            return None
+
+        @staticmethod
+        def _provision_doc_mixed_ns(endpoint, headers):
+            raise AssertionError("caller-supplied namespaces must be preserved")
+
+        @staticmethod
+        def _provision_shared(endpoint, headers):
+            return None
+
+        @staticmethod
+        def _provision_shacl_ns(endpoint, headers):  # pragma: no cover - must never run
+            raise AssertionError("re-provisioned a caller-supplied SHACL namespace")
+
+    monkeypatch.setattr(_cli, "_load_conftest", lambda: _FakeConftest)
+    assert _cli._provision(tmp_path / "integ.env") == 0
+
+
+def test_doc_mixed_requires_both_sources_before_export(monkeypatch) -> None:
+    from unittest.mock import Mock
+
+    config = _cli._load_conftest()
+    monkeypatch.setenv("INTEG_DOC_NAMESPACE", "")
+    monkeypatch.setenv("INTEG_MIXED_NAMESPACE", "caller-mixed")
+    monkeypatch.setattr(config, "_find_or_create_namespace", Mock(return_value="new-ns"))
+    monkeypatch.setattr(config, "_upload_insurance_documents", Mock(return_value="documents"))
+    monkeypatch.setattr(config, "_resolve_catalog_id", Mock(return_value="catalog"))
+    monkeypatch.setattr(config, "_provision_approved_source", Mock(return_value="structured"))
+    monkeypatch.setattr(config, "_induce_and_accept_ontology", Mock())
+    monkeypatch.setattr(config, "_wait_for_document_ingest", Mock())
+    monkeypatch.setattr(config, "_wait_for_tier_resolvable", Mock())
+    config._provision_doc_mixed_ns("api", {})
+    config._wait_for_document_ingest.assert_called_once_with("api", {}, "new-ns", "documents")
+    config._induce_and_accept_ontology.assert_called_once_with(
+        "api", {}, "new-ns", source_id="structured", uri_suffix="docmix"
+    )
+    assert config.os.environ["INTEG_DOC_NAMESPACE"] == "new-ns"
+    assert config.os.environ["INTEG_MIXED_NAMESPACE"] == "caller-mixed"
+    assert config._PROVISIONED_NAMESPACES == ["new-ns"]

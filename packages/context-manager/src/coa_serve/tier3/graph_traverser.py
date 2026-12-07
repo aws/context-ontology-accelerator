@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from urllib.parse import quote
 
 import structlog
-from coa_common.constants import GOVERNED_METRICS_ONTOLOGY_ID
+from coa_common.constants import GOVERNED_METRICS_ONTOLOGY_ID, WORKBENCH_DEFINED_BY
 
 from ..clients.base import GraphClient
 from ..deadline import Deadline
@@ -100,10 +100,12 @@ _MAX_API_RELATIONSHIPS = 5_000
 # Label and type rows read for the returned entities and predicates.
 _MAX_METADATA_ROWS = 10_000
 # Followed by default: every predicate except these. ``rdf:type`` would link every
-# instance to its class, and ``rdfs:label`` objects are literals.
+# instance to its class, ``rdfs:label`` objects are literals, and the ontology
+# engine writes ``definedBy`` from every class and property to the one ontology node.
 _NON_RELATIONSHIP_PREDICATES = (
     "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
     "http://www.w3.org/2000/01/rdf-schema#label",
+    WORKBENCH_DEFINED_BY,
 )
 # Vocabulary terms are never traversed to. The inducer writes ``rdfs:range xsd:*``
 # for every column, so following ``xsd:string`` would join every string column of
@@ -273,8 +275,8 @@ class GraphTraverser:
             max_hops: Depth, 1 to 5.
             direction: ``outgoing``, ``incoming`` or ``both``.
             relationship_filter: Predicate IRIs to follow, or empty for all but
-                ``rdf:type`` and ``rdfs:label``. A filter with no usable IRI
-                returns nothing.
+                ``rdf:type``, ``rdfs:label`` and ``definedBy``. A filter with no
+                usable IRI returns nothing.
             max_results: Most entities to discover.
             hide_governed: Leave the governed-metrics graph out.
 

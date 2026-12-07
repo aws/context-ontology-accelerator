@@ -2,7 +2,7 @@
 name = "coa"
 # Single source of truth is the repo-root VERSION file. Do not edit by hand —
 # bump VERSION and run `make version` (verified by `make lint`).
-version = "0.3.11"
+version = "0.4.0"
 description = "Context Ontology Accelerator for AWS"
 requires-python = ">=3.12"
 license = {text = "Apache-2.0"}
@@ -13,6 +13,8 @@ dev = [
     "pytest-asyncio>=0.23",
     "pytest-cov>=6.0",
     "pytest-xdist>=3.0",
+    "pytest-timeout>=2.3",  # integ jobs: end a hung test before the runner cap kills the job
+    "pyoxigraph==0.5.13",  # in-process SPARQL integration tests and local benchmarks
     "ruff>=0.8",
     "mypy==1.20.1",
     "types-requests>=2.32.0",
@@ -25,6 +27,11 @@ dev = [
 ]
 
 [tool.uv]
+# Install packages as copies, not hardlinks into uv's cache. NLTK 3.10's path hardening refuses a data
+# file with more than one link (pathsec.open, CWE-59), so a hardlinked install (uv's default where the
+# cache shares the filesystem, as on GitHub runners) fails every code path that loads NLTK's stopwords,
+# including document chunking.
+link-mode = "copy"
 # uv < 0.13.4 embeds roots that trust the compromised eMudhra/emSign intermediates
 # (GHSA-hq85-5cpj-mr62); refuse to run with an older uv instead of fetching wheels with it.
 required-version = ">=0.13.4"
@@ -71,6 +78,7 @@ members = [
     "packages/data-layer",
     "packages/ontology-engine",
     "packages/metric-service",
+    "packages/metric-graph",
     "packages/vkg",
     "packages/mcp-server",
     "packages/sources",
@@ -88,11 +96,14 @@ markers = [
     "integ: Integration tests",
     "security: Security integration tests (authentication, authorization, input validation, SQL firewall)",
     "slow: Billable load-test rungs (500+) — manual only",
+    "llm: Runs a language-model turn (an Ontology designer assistant turn); deselect with -m 'not llm'",
     # Also registered in packages/sources/pyproject.toml, which is the rootdir nx
     # uses. Declared here too so running the trees together (a common local
     # invocation) does not warn about an unknown mark.
     "real_glue_ownership: Opt out of the sources conftest's Glue ownership stub and exercise the real check",
-    "batch_inference: Runs a real Bedrock batch job; CI runs it in its own jobs, integ-test-sources-batch and integ-test-beta-batch",
+    "batch_inference: Runs a real Bedrock batch job; CI excludes it from integ-test-sources and runs it in the nightly submit/verify jobs",
+    "batch_inference_submit: Submit phase of the split batch test — registers the source and records its identity, does not wait",
+    "batch_inference_verify: Verify phase of the split batch test — polls the night-old source to COMPLETED, asserts, and cleans up",
 ]
 
 [tool.mypy]

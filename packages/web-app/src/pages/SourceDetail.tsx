@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import React, { useContext, useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { useBreadcrumbTrail } from "@api-hooks/use-breadcrumb-trail";
 import { useNamespace } from "@api-hooks/use-namespace";
@@ -18,6 +18,7 @@ import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
 import Link from "@cloudscape-design/components/link";
 import Modal from "@cloudscape-design/components/modal";
 import Pagination from "@cloudscape-design/components/pagination";
+import Popover from "@cloudscape-design/components/popover";
 import ProgressBar from "@cloudscape-design/components/progress-bar";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import Spinner from "@cloudscape-design/components/spinner";
@@ -35,6 +36,7 @@ import {
   useGetSource,
   useDeleteSource,
   useRescanSource,
+  useStopIngestion,
   useListSourceTables,
   useApproveSource,
   useRejectSource,
@@ -52,18 +54,20 @@ import {
 } from "@coa/control-plane-client";
 import type {
   EventRescanConfig,
+  PdfTextExtraction,
   RescanSchedule,
   ScanJobEntry,
   TableSummary,
 } from "@coa/control-plane-client";
 import { useControlPlaneClient } from "@components/ControlPlaneClientProvider";
 import { ButtonWithHint } from "@components/ButtonWithHint";
-import { RuntimeConfigContext } from "@components/RuntimeContext";
 import { sourceStatusType, sourceStatusLabel } from "@utils/source-status";
+import { extractErrorCode, extractErrorMessage } from "@utils/errors";
 import { formatTimestamp } from "@utils/helpers";
 import { tableDetailPath } from "@utils/routes";
 import { useAppI18n, type AppTranslate } from "../i18n/LocaleProvider";
 import type { AppMessage } from "../i18n/appMessages";
+import { isRecord } from "@utils/type-guards";
 
 const TABLES_PAGE_SIZE = 25;
 const METADATA_FRESHNESS_THRESHOLD_DAYS = 30;
@@ -79,7 +83,27 @@ const ACTIVE_STATUSES = new Set([
   "DELETING",
   "APPROVING",
   "REJECTING",
+  // The stopped run's rows may remain until cleanup verifies them gone, so
+  // Delete waits, as the API's own active-status check does.
+  "STOPPING",
 ]);
+
+// Document statuses the API accepts a stop from (StopSourceIngestion). From
+// STOPPING and STOP_FAILED a stop of the same run restarts the removal of the
+// stopped run's data; a removal that is still running is not started twice.
+const STOPPABLE_STATUSES = new Set([
+  "REGISTERED",
+  "SCANNING",
+  "SCANNING_ENTITY_EXTRACTION",
+  "SCANNING_KG_BUILD",
+  "STOPPING",
+  "STOP_FAILED",
+]);
+
+interface StopTarget {
+  expectedRunId: string;
+  expectedGeneration: number;
+}
 
 // Human labels for the DATABASE sub-types. A lookup rather than a ternary so a
 // sub-type without an entry shows its own name instead of being mislabelled as
@@ -105,6 +129,9 @@ const SOURCE_STATUS_MESSAGES: Record<string, AppMessage> = {
   APPROVAL_FAILED: "Approval failed",
   REJECTION_FAILED: "Rejection failed",
   SCAN_FAILED: "Scan failed",
+  STOPPING: "Stopping",
+  SCAN_STOPPED: "Stopped",
+  STOP_FAILED: "Stop failed",
   DELETE_FAILED: "Delete failed",
   DELETING: "Deleting",
   DELETED: "Deleted",
@@ -129,10 +156,6 @@ function localizedSourceStatus(
 interface DegradedScan {
   tablesFailed: number;
   failedTables: string[];
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 // A filter that looked like a regular expression and matched nothing — filters
@@ -176,6 +199,21 @@ function readScanProgress(scanJob: unknown): ScanProgress | undefined {
   return { processed, total, percent: Math.round((processed / total) * 100) };
 }
 
+// Same wording as the picker in ConnectSource, so the detail page and the form
+// describe the setting identically. A source created before the option existed
+// has no value stored; that is the text-layer default rather than "unknown".
+// Keyed by the generated enum type, so a mode added in Smithy without a label
+// here fails the type check instead of showing its raw value. (A type-only
+// import: the page tests mock the client package's values.)
+const PDF_TEXT_EXTRACTION_LABELS: Record<PdfTextExtraction, AppMessage> = {
+  embedded_text: "Text layer only",
+  vision_llm: "LLM reads every page (billed per page)",
+};
+
+const isPdfTextExtraction = (value: unknown): value is PdfTextExtraction =>
+  typeof value === "string" &&
+  Object.prototype.hasOwnProperty.call(PDF_TEXT_EXTRACTION_LABELS, value);
+
 const ValueWithLabel: React.FC<{
   label: string;
   children: React.ReactNode;
@@ -199,8 +237,6 @@ function chunkTokens(value: unknown): number | undefined {
 
 export const SourceDetail: React.FC = () => {
   const { t } = useAppI18n();
-  const graphSourcesEnabled =
-    useContext(RuntimeConfigContext)?.graphSourcesEnabled === true;
   const { namespaceId, sourceId } = useParams<{
     namespaceId: string;
     sourceId: string;
@@ -210,6 +246,13 @@ export const SourceDetail: React.FC = () => {
   // Shown instead of starting the re-scan when a re-scan review is already
   // open, since starting a new one discards that review's decisions and edits.
   const [showRescanConfirm, setShowRescanConfirm] = useState(false);
+  // The run the steward chose to stop and the status they saw, captured when
+  // they click Stop so the dialog and the confirmed request stay on that run
+  // even if a poll lands meanwhile.
+  const [stopTarget, setStopTarget] = useState<{
+    request: StopTarget;
+    status: string;
+  } | null>(null);
   const [flash, setFlash] = useState<
     { id: string; type: "success" | "error"; content: string }[]
   >([]);
@@ -255,6 +298,30 @@ export const SourceDetail: React.FC = () => {
       refetch();
     },
   });
+
+  const {
+    mutate: stopIngestion,
+    isPending: isStopping,
+    error: stopError,
+    reset: resetStopError,
+  } = useStopIngestion(namespaceId ?? "", sourceId ?? "", {
+    // The hook refetches the source, which is now STOPPING and polled until
+    // the cleanup ends.
+    onSuccess: () => {
+      setFlash([
+        {
+          id: String(Date.now()),
+          type: "success",
+          content: t(
+            "Stop accepted. The data this run wrote is being removed.",
+          ),
+        },
+      ]);
+    },
+  });
+  // A late stop names a run that is no longer current; the API refuses it
+  // rather than stopping a newer run, and a refetch shows the current one.
+  const stopRunChanged = extractErrorCode(stopError) === "RUN_CHANGED";
 
   const source = data?.body;
   const isDatabase = source?.sourceType === "DATABASE";
@@ -390,15 +457,10 @@ export const SourceDetail: React.FC = () => {
   const isDocuments = source.sourceType === "DOCUMENTS";
   const isActive = ACTIVE_STATUSES.has(source.status ?? "");
   const status = source.status ?? "";
-  // With graph sources off no verify will ever move a waiting graph source on, and
-  // the backend lets it be deleted (sources_handler._handle_delete).
-  const strandedGraphSource =
-    isGraph && !graphSourcesEnabled && status === SourceStatus.REGISTERED;
-  // With them on, the backend re-verifies a graph source left REGISTERED longer
-  // than any verify can take (sources_handler._waits_for_a_lost_verify).
+  // The backend re-verifies a graph source left REGISTERED longer than any
+  // verify can take (sources_handler._waits_for_a_lost_verify).
   const graphVerifyLost =
     isGraph &&
-    graphSourcesEnabled &&
     status === SourceStatus.REGISTERED &&
     source.updatedAt !== undefined &&
     Date.now() - new Date(source.updatedAt).getTime() >
@@ -406,9 +468,10 @@ export const SourceDetail: React.FC = () => {
 
   // Re-scan entry points mirror the backend's allowed statuses (RescanSource):
   // DATABASE from SCAN_FAILED (recovery), APPROVED / RESCAN_REVIEW (schema-drift
-  // re-scan of a live source); DOCUMENTS from COMPLETED (re-ingest) or
-  // SCAN_FAILED (retry). Enabling APPROVED is what makes the drift re-scan
-  // review flow reachable from the UI.
+  // re-scan of a live source); DOCUMENTS from COMPLETED (re-ingest),
+  // SCAN_FAILED (retry) or SCAN_STOPPED (start again after a stop). STOPPING and
+  // STOP_FAILED are left out: the stopped run's rows may still exist. Enabling
+  // APPROVED is what makes the drift re-scan review flow reachable from the UI.
   // A graph source re-runs its reachability check from APPROVED or SCAN_FAILED,
   // or after its verify was lost; it never has a re-scan review open.
   const canRescan = isGraph
@@ -421,11 +484,29 @@ export const SourceDetail: React.FC = () => {
         status === SourceStatus.RESCAN_REVIEW
       : isDocuments
         ? status === SourceStatus.COMPLETED ||
-          status === SourceStatus.SCAN_FAILED
+          status === SourceStatus.SCAN_FAILED ||
+          status === SourceStatus.SCAN_STOPPED
         : status === SourceStatus.SCAN_FAILED;
 
   const dbDetails = source.databaseDetails;
   const docDetails = source.documentDetails;
+
+  // Stop needs the exact run identity from this read; without it there is no
+  // run the request could name.
+  const runId = docDetails?.currentRunId;
+  const runGeneration = docDetails?.ingestionGeneration;
+  const stopRequest: StopTarget | null =
+    isDocuments &&
+    STOPPABLE_STATUSES.has(status) &&
+    runId &&
+    typeof runGeneration === "number"
+      ? { expectedRunId: runId, expectedGeneration: runGeneration }
+      : null;
+  const isStopFailed = status === SourceStatus.STOP_FAILED;
+  const isStopRetry = isStopFailed || status === SourceStatus.STOPPING;
+  const isDialogStopFailed = stopTarget?.status === SourceStatus.STOP_FAILED;
+  const isDialogStopRetry =
+    isDialogStopFailed || stopTarget?.status === SourceStatus.STOPPING;
 
   // Present only when the last scan succeeded but lost individual tables.
   const degradedScan = readDegradedScan(scanJobData);
@@ -439,6 +520,10 @@ export const SourceDetail: React.FC = () => {
     ? docDetails.preprocessingIssues
     : [];
   const extractionConfig = docDetails?.extractionConfig;
+  const pdfTextExtraction =
+    typeof extractionConfig?.pdfTextExtraction === "string"
+      ? extractionConfig.pdfTextExtraction
+      : undefined;
 
   const handleApproveAll = () => {
     approveMutation.mutate(
@@ -666,27 +751,38 @@ export const SourceDetail: React.FC = () => {
             )}
             <Button
               onClick={() => setShowDeleteModal(true)}
-              disabled={isActive && !strandedGraphSource}
+              disabled={isActive}
             >
               {t("Delete")}
             </Button>
-            {(!isGraph || graphSourcesEnabled) && (
+            {/* Shown while there is a run to stop. In STOPPING and STOP_FAILED
+                it restarts the removal: the way out of a removal that failed,
+                or that never reported back. */}
+            {stopRequest && (
               <Button
-                onClick={() => {
-                  // An open re-scan review is the only state a re-scan destroys
-                  // work in, so it is the only one that asks first.
-                  if (status === SourceStatus.RESCAN_REVIEW) {
-                    setShowRescanConfirm(true);
-                    return;
-                  }
-                  rescan({});
-                }}
-                loading={isRescanning}
-                disabled={!canRescan}
+                onClick={() => setStopTarget({ request: stopRequest, status })}
+                loading={isStopping}
               >
-                {isGraph ? t("Re-verify") : t("Re-scan")}
+                {isStopRetry ? t("Retry stop") : t("Stop")}
               </Button>
             )}
+
+            <Button
+              onClick={() => {
+                // An open re-scan review is the only state a re-scan destroys
+                // work in, so it is the only one that asks first.
+                if (status === SourceStatus.RESCAN_REVIEW) {
+                  setShowRescanConfirm(true);
+                  return;
+                }
+                rescan({});
+              }}
+              loading={isRescanning}
+              disabled={!canRescan}
+            >
+              {isGraph ? t("Re-verify") : t("Re-scan")}
+            </Button>
+
             <Button
               onClick={() => navigate(`/namespaces/${namespaceId}/sources`)}
             >
@@ -701,6 +797,40 @@ export const SourceDetail: React.FC = () => {
       {rescanError && (
         <Alert type="error" header={t("Failed to start re-scan")}>
           {rescanError.message}
+        </Alert>
+      )}
+
+      {stopError &&
+        (stopRunChanged ? (
+          <Alert
+            type="error"
+            header={t("The ingestion changed since this page loaded")}
+            action={
+              <Button
+                onClick={() => {
+                  resetStopError();
+                  refetch();
+                }}
+              >
+                {t("Refresh source")}
+              </Button>
+            }
+          >
+            {t(
+              "The ingestion you asked to stop is no longer the current one, so nothing was stopped. Refresh the source to see its current status, then stop again if it is still running.",
+            )}
+          </Alert>
+        ) : (
+          <Alert type="error" header={t("Failed to stop ingestion")}>
+            {extractErrorMessage(stopError)}
+          </Alert>
+        ))}
+
+      {status === SourceStatus.STOPPING && (
+        <Alert type="info" header={t("Stopping ingestion")}>
+          {t(
+            "The ingestion was stopped and the data the stopped run wrote is being removed. Answers do not use its passages. This page will update automatically. If it stays like this for more than an hour, use Retry stop.",
+          )}
         </Alert>
       )}
 
@@ -733,24 +863,19 @@ export const SourceDetail: React.FC = () => {
       )}
 
       {docDetails?.errorMessage && (
-        <Alert type="error" header={t("Error")}>
+        <Alert
+          type="error"
+          header={isStopFailed ? t("Stop failed") : t("Error")}
+        >
           {docDetails.errorMessage}
         </Alert>
       )}
 
-      {isGraph && status === SourceStatus.APPROVED && graphSourcesEnabled && (
+      {isGraph && status === SourceStatus.APPROVED && (
         <Alert type="info" header={t("Endpoint verified")}>
           {t(
             'The graph endpoint is reachable. Questions are answered from it once an imported ontology names this source on its classes with coa_import:dataSourceName "{name}".',
             { name: source.name ?? "" },
-          )}
-        </Alert>
-      )}
-
-      {isGraph && !graphSourcesEnabled && (
-        <Alert type="warning" header={t("Graph sources are off")}>
-          {t(
-            "Graph sources are turned off in this deployment, so questions are not answered from this source. You can still view or delete it.",
           )}
         </Alert>
       )}
@@ -1108,6 +1233,18 @@ export const SourceDetail: React.FC = () => {
                                             },
                                           )}
                                         </Badge>
+                                      )}
+                                      {item.queryWarning && (
+                                        <Popover
+                                          header={t("Not queryable")}
+                                          content={item.queryWarning}
+                                          triggerType="custom"
+                                          dismissButton={false}
+                                        >
+                                          <Badge color="red">
+                                            {t("Not queryable")}
+                                          </Badge>
+                                        </Popover>
                                       )}
                                     </SpaceBetween>
                                   );
@@ -1495,7 +1632,7 @@ export const SourceDetail: React.FC = () => {
       {isDocuments && (
         <>
           <Container header={<Header variant="h2">{t("Overview")}</Header>}>
-            <ColumnLayout columns={3} variant="text-grid">
+            <ColumnLayout columns={2} variant="text-grid">
               <ValueWithLabel label={t("Status")}>
                 <StatusIndicator type={sourceStatusType(status)}>
                   {localizedSourceStatus(status, t)}
@@ -1606,7 +1743,24 @@ export const SourceDetail: React.FC = () => {
             <Container
               header={<Header variant="h2">{t("Advanced options")}</Header>}
             >
-              <ColumnLayout columns={2} variant="text-grid">
+              <ColumnLayout columns={3} variant="text-grid">
+                {/* Shown because the choice has a cost: the vision mode is billed
+                    per page. A run that read hundreds of pages with a model has to
+                    be distinguishable afterwards from one that read the text layer
+                    for free — the setting is chosen once at creation and is
+                    otherwise invisible.
+
+                    The model id is deliberately NOT shown. It is deployment
+                    config, not a property of this source, so displaying it here
+                    would suggest the source pinned a model it did not choose. */}
+                <ValueWithLabel label={t("PDF text extraction")}>
+                  {(() => {
+                    if (isPdfTextExtraction(pdfTextExtraction)) {
+                      return t(PDF_TEXT_EXTRACTION_LABELS[pdfTextExtraction]);
+                    }
+                    return pdfTextExtraction ?? t("Text layer only");
+                  })()}
+                </ValueWithLabel>
                 <ValueWithLabel label={t("Versioning")}>
                   {(extractionConfig.enableVersioning as boolean)
                     ? t("Enabled")
@@ -1725,6 +1879,79 @@ export const SourceDetail: React.FC = () => {
                 "Your approved tables and columns are not affected. To keep the decisions you have made in this review instead, cancel and finish reviewing it first.",
               )}
             </Alert>
+          </SpaceBetween>
+        </Modal>
+      )}
+
+      {stopTarget && (
+        <Modal
+          visible
+          onDismiss={() => setStopTarget(null)}
+          header={
+            isDialogStopFailed
+              ? t("Retry the stop?")
+              : isDialogStopRetry
+                ? t("Restart the removal?")
+                : t("Stop this ingestion?")
+          }
+          footer={
+            <Box float="right">
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button variant="link" onClick={() => setStopTarget(null)}>
+                  {t("Cancel")}
+                </Button>
+                <Button
+                  variant="primary"
+                  loading={isStopping}
+                  onClick={() => {
+                    const target = stopTarget;
+                    setStopTarget(null);
+                    stopIngestion({
+                      ...target.request,
+                      // A fresh token per confirmed click: reusing one is only
+                      // for retrying the same request, and a token reused
+                      // against another run is refused.
+                      clientRequestToken: crypto.randomUUID(),
+                    });
+                  }}
+                >
+                  {isDialogStopRetry ? t("Retry stop") : t("Stop ingestion")}
+                </Button>
+              </SpaceBetween>
+            </Box>
+          }
+        >
+          <SpaceBetween size="m">
+            <Box>
+              {isDialogStopFailed
+                ? t(
+                    "The partial data of the stopped ingestion of {name} could not be removed. Retrying removes it again.",
+                    { name: source.name ?? "" },
+                  )
+                : isDialogStopRetry
+                  ? t(
+                      "The partial data of the stopped ingestion of {name} is still being removed. Restarting is safe: a removal that is still running is not started twice, and one that ended without reporting back is started again.",
+                      { name: source.name ?? "" },
+                    )
+                  : t(
+                      "Stop the running ingestion of {name}? The partial data this run has written so far is removed.",
+                      { name: source.name ?? "" },
+                    )}
+            </Box>
+            <Alert type="info">
+              {t(
+                "Data from earlier completed ingestions is kept. To ingest again after the stop finishes, use Re-scan, which starts from the beginning.",
+              )}
+            </Alert>
+            {!isDialogStopRetry &&
+              Boolean(extractionConfig?.enableVersioning) &&
+              Boolean(extractionConfig?.deletePrevVersions) && (
+                <Alert type="warning">
+                  {t(
+                    "This source deletes its previous versions near the end of each ingestion. A stop that lands during that delete can leave some documents of the last completed ingestion missing; re-scan to rebuild them.",
+                  )}
+                </Alert>
+              )}
           </SpaceBetween>
         </Modal>
       )}

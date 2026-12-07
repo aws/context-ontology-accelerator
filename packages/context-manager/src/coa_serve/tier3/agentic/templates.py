@@ -164,13 +164,21 @@ EDGE_TYPED_TRAVERSAL: str = (
 # ``DISTINCT`` is required because the match runs through facts: a statement that
 # supports several facts of the same entity would otherwise come back once per
 # fact, spend the row limit on duplicates, and report a cap that was never reached.
+#
+# ``visible_source`` is empty, or :func:`connected_text_source_filter`.
 CONNECTED_TEXT_RETRIEVAL: str = (
     "MATCH (connected:{entity_label})-[:`__SUBJECT__`|`__OBJECT__`]->()-[:`__SUPPORTS__`]->"
     "(st:{statement_label})\n"
     "WHERE id(connected) IN $connected_ids\n"
+    "{visible_source}"
     "RETURN DISTINCT id(connected) AS connectedUri, st.value AS connectedText\n"
     "LIMIT {limit}"
 )
+
+
+def connected_text_source_filter(predicate: str) -> str:
+    """Keep statements mentioned in a chunk whose ``source`` matches ``predicate``."""
+    return f"MATCH (st)-[:`__MENTIONED_IN__`]->()-[:`__EXTRACTED_FROM__`]->(source)\nWHERE {predicate}\n"
 
 
 # ``uris`` mode: expand one hop over any ``__RELATION__`` edge from the given
@@ -269,15 +277,27 @@ KEYWORD_ENTITY_SEARCH_WITH_CONTAINERS: str = (
 # ``__Source__`` shape, and a mandatory ``MATCH`` would turn that into an empty
 # success. With ``OPTIONAL MATCH`` ``sourceDocumentId`` arrives null, which the tool
 # counts as ``missing_document_provenance``; such rows are never cited.
+#
+# ``visible_source`` is empty, or :func:`chunk_window_source_filter`.
 CHUNK_WINDOW_EXPANSION: str = (
     "MATCH (c:{chunk_label})\n"
     "WHERE id(c) IN $chunk_ids\n"
     "MATCH (c)-[:`__NEXT__`|`__PREVIOUS__`*1..{hops}]-(adj:{chunk_label})\n"
     "WHERE NOT id(adj) IN $chunk_ids\n"
     "OPTIONAL MATCH (adj)-[:`__EXTRACTED_FROM__`]->(source:{source_label})\n"
+    "{visible_source}"
     "RETURN DISTINCT id(adj) AS chunkId, adj.value AS text,\n"
     "       id(source) AS sourceDocumentId,\n"
     "       source.source_s3_key AS sourceS3Key,\n"
     "       source.filename AS sourceFilename\n"
     "LIMIT {limit}"
 )
+
+
+def chunk_window_source_filter(predicate: str) -> str:
+    """Drop neighbours whose ``source`` fails ``predicate``.
+
+    A row without a source stays, so the tool still reports the missing
+    ``__Source__`` shape; such a row is never cited.
+    """
+    return f"WITH adj, source\nWHERE source IS NULL OR {predicate}\n"

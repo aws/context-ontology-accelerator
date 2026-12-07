@@ -15,6 +15,16 @@ pnpm dev        # http://localhost:5175
 pnpm build      # outputs to dist/
 ```
 
+## Images
+
+Put a page's images in `public/images/<page>/`, for example
+`public/images/ontologies/`, and link them with a relative path:
+`![What the screenshot shows](images/ontologies/versions-tab.png)`. Without a
+leading slash the path resolves against the site's own URL, so it works in
+`pnpm dev` and under the base path of the built site (`VITE_BASE`). Crop a
+screenshot to the part that matters, cover account ids, hostnames and email
+addresses, and keep the PNG small (ideally under 300 KB).
+
 ## Generate PDF
 
 Requires [Pandoc](https://pandoc.org/) and LuaLaTeX:
@@ -37,11 +47,18 @@ pandoc \
   content/namespaces.md \
   content/sources.md \
   content/ontologies.md \
+  content/rules.md \
   content/metrics.md \
   content/serve.md \
   content/authentication-setup.md \
   content/role-permission-management.md \
   content/agent-access.md \
+  content/workflow-agents/index.md \
+  content/workflow-agents/guide.md \
+  content/workflow-agents/tutorial.md \
+  content/workflow-agents/cookbook.md \
+  content/workflow-agents/reference.md \
+  content/workflow-agents/runbook.md \
   content/cedar-policy-authoring.md \
   content/cross-account-sources.md \
   content/cross-network-connectivity.md \

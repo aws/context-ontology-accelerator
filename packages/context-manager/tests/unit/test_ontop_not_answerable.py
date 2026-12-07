@@ -43,6 +43,13 @@ def _context() -> StrategyContext:
     )
 
 
+def _vkg() -> AsyncMock:
+    """A stand-in for the VKG translator with no version skew kept (``known_skew`` is synchronous)."""
+    vkg = AsyncMock()
+    vkg.known_skew = MagicMock(return_value=None)
+    return vkg
+
+
 @pytest.mark.parametrize(
     "sparql, expected",
     [
@@ -65,7 +72,7 @@ def test_sentinel_is_recognised_only_as_the_bare_refusal_query(sparql, expected)
 
 @pytest.mark.asyncio
 async def test_refusal_sparql_becomes_the_refusal_row_without_running_the_vkg():
-    nl_to_sparql, vkg = AsyncMock(), AsyncMock()
+    nl_to_sparql, vkg = AsyncMock(), _vkg()
     nl_to_sparql.translate.return_value = _translation(REFUSAL_SPARQL)
     strategy = OntopStrategy(nl_to_sparql=nl_to_sparql, vkg_translator=vkg)
 
@@ -85,7 +92,7 @@ async def test_reason_with_a_quote_keeps_the_sql_a_single_literal():
     sparql = 'SELECT ?answer WHERE { BIND("NOT_ANSWERABLE_RANGE: the plan\'s year is outside the data" AS ?answer) }'
     nl_to_sparql = AsyncMock()
     nl_to_sparql.translate.return_value = _translation(sparql)
-    strategy = OntopStrategy(nl_to_sparql=nl_to_sparql, vkg_translator=AsyncMock())
+    strategy = OntopStrategy(nl_to_sparql=nl_to_sparql, vkg_translator=_vkg())
 
     result = await strategy.resolve("q", "ns", _context())
 
@@ -96,7 +103,7 @@ async def test_reason_with_a_quote_keeps_the_sql_a_single_literal():
 
 @pytest.mark.asyncio
 async def test_ordinary_sparql_still_goes_through_the_vkg():
-    nl_to_sparql, vkg = AsyncMock(), AsyncMock()
+    nl_to_sparql, vkg = AsyncMock(), _vkg()
     nl_to_sparql.translate.return_value = _translation("SELECT ?x WHERE { ?x a :Foo }")
     strategy = OntopStrategy(nl_to_sparql=nl_to_sparql, vkg_translator=vkg)
     strategy._resolve_with_retry = AsyncMock(return_value=None)

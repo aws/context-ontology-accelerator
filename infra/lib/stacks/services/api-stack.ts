@@ -20,7 +20,13 @@ import { SCLStack } from "../../constructs/scl-stack";
 import { SclMonitoring } from "../../constructs";
 import type { IAlarmActionStrategy } from "cdk-monitoring-constructs/lib/common/alarm/action";
 import { CustomDomainConfig } from "../../types";
-import { resolveContext } from "../../context";
+import { QUERY_INTEGRATION_PATHS } from "../../api-routes";
+import {
+  DEFAULT_QUERY_INTEGRATION_TIMEOUT_S,
+  prefixedLambdaArn,
+  resolveContext,
+  resolveQueryIntegration,
+} from "../../context";
 import {
   DEFAULT_THROTTLE_RATE_LIMIT,
   DEFAULT_THROTTLE_BURST_LIMIT,
@@ -34,6 +40,8 @@ import { bundlePython } from "../../utils/python-bundling";
 import {
   readOpenApiSpec,
   mergeOpenApiPaths,
+  stripOpenApiDescriptions,
+  stripOpenApiExamples,
   injectLambdaProxyIntegrations,
   fillAuthorizerParameters,
   PathLambdaMap,
@@ -92,6 +100,13 @@ export interface ApiStackProps extends cdk.StackProps {
    * Multiple paths can point to the same SSM parameter.
    */
   readonly ssmPathHandlers?: Record<string, string>;
+
+  /**
+   * Paths this deployment deliberately leaves on the 501 stub, in addition to
+   * INTENTIONALLY_STUBBED (e.g. the data-layer routes when the Playground
+   * stacks are not deployed).
+   */
+  readonly extraStubbedPaths?: readonly string[];
 
   /** VPC for Lambda authorizer placement. */
   readonly vpc: ec2.IVpc;
@@ -152,6 +167,7 @@ export class ApiStack extends SCLStack {
     // Resolve the Namespaces table name from SSM (avoids a cross-stack export).
     // The authorizer reads namespace status to enforce the ARCHIVED mutation guard.
     const { ssmPrefix } = resolveContext(this.node);
+    const queryIntegration = resolveQueryIntegration(this.node);
     const region = cdk.Stack.of(this).region;
     const account = cdk.Stack.of(this).account;
 
@@ -362,18 +378,27 @@ export class ApiStack extends SCLStack {
 
     // Resolve Lambda ARNs from SSM (avoids cross-stack CF exports)
     const handlers: PathLambdaMap = { ...(props.pathHandlers ?? {}) };
+    // These consumers deploy after the identity producers. API Gateway can bind a named
+    // Lambda integration before the function exists when it assumes an invocation role.
+    const identityConsumerNames = new Map([
+      [`${ssmPrefix}/metric/api-fn-arn`, "metric-api"],
+      [`${ssmPrefix}/data-layer/api-fn-arn`, "data-layer-api"],
+    ]);
+    const identityConsumerArns = new Set<string>();
     const resolvedSsmArns = new Map<string, string>();
     for (const [apiPath, ssmPath] of Object.entries(
       props.ssmPathHandlers ?? {},
     )) {
       if (!resolvedSsmArns.has(ssmPath)) {
-        resolvedSsmArns.set(
-          ssmPath,
-          new cdk.CfnDynamicReference(
-            cdk.CfnDynamicReferenceService.SSM,
-            ssmPath,
-          ).toString(),
-        );
+        const consumer = identityConsumerNames.get(ssmPath);
+        const arn = consumer
+          ? prefixedLambdaArn(this, consumer)
+          : new cdk.CfnDynamicReference(
+              cdk.CfnDynamicReferenceService.SSM,
+              ssmPath,
+            ).toString();
+        resolvedSsmArns.set(ssmPath, arn);
+        if (consumer) identityConsumerArns.add(arn);
       }
       handlers[apiPath] = resolvedSsmArns.get(ssmPath)!;
     }
@@ -400,9 +425,34 @@ export class ApiStack extends SCLStack {
     const wiringSupplied =
       Object.keys(props.ssmPathHandlers ?? {}).length > 0 ||
       Object.keys(props.pathHandlers ?? {}).length > 0;
+    const extraStubbed = new Set(props.extraStubbedPaths ?? []);
     const unexpected = wiringSupplied
-      ? stubbed.filter((p) => !INTENTIONALLY_STUBBED.has(p))
+      ? stubbed.filter(
+          (p) => !INTENTIONALLY_STUBBED.has(p) && !extraStubbed.has(p),
+        )
       : [];
+    // The mirror of the 501 guard: API Gateway resources come only from the
+    // spec's paths, so a handler or stub entry for a path the spec lacks was
+    // ignored and a stale spec or a dropped Smithy operation shipped the API
+    // without the route.
+    const specPathSet = new Set(Object.keys(spec.paths ?? {}));
+    const notInSpec = [...Object.keys(handlers), ...extraStubbed].filter(
+      (p) => !specPathSet.has(p),
+    );
+    if (notInSpec.length > 0) {
+      throw new Error(
+        `API handler or stub paths are not in the OpenAPI spec: ${[...new Set(notInSpec)].join(", ")}. ` +
+          "Regenerate smithy-generated/ (scripts/smithy-generate.sh) or drop the entry.",
+      );
+    }
+    const wiredButDeclaredStubbed = Object.keys(handlers).filter((p) =>
+      extraStubbed.has(p),
+    );
+    if (wiredButDeclaredStubbed.length > 0) {
+      throw new Error(
+        `API paths are wired to a handler but declared stubbed in extraStubbedPaths: ${wiredButDeclaredStubbed.join(", ")}.`,
+      );
+    }
     if (unexpected.length > 0) {
       throw new Error(
         `API paths would fall through to the 501 stub: ${unexpected.join(", ")}. ` +
@@ -417,10 +467,37 @@ export class ApiStack extends SCLStack {
       );
     }
 
+    const invocationCredentials = new Map<string, string>();
+    if (identityConsumerArns.size) {
+      const integrationRole = new iam.Role(this, "MetricGrantIntegrationRole", {
+        assumedBy: new iam.ServicePrincipal("apigateway.amazonaws.com"),
+        inlinePolicies: {
+          InvokeHandlers: new iam.PolicyDocument({
+            statements: [
+              new iam.PolicyStatement({
+                actions: ["lambda:InvokeFunction"],
+                resources: [...identityConsumerArns],
+              }),
+            ],
+          }),
+        },
+      });
+      for (const arn of identityConsumerArns)
+        invocationCredentials.set(arn, integrationRole.roleArn);
+    }
     injectLambdaProxyIntegrations(spec, {
+      invocationCredentials,
       pathLambdaMap,
       region: this.region,
     });
+
+    if (queryIntegration.timeoutSeconds > DEFAULT_QUERY_INTEGRATION_TIMEOUT_S) {
+      for (const path of QUERY_INTEGRATION_PATHS) {
+        spec.paths[path].post[
+          "x-amazon-apigateway-integration"
+        ].timeoutInMillis = queryIntegration.timeoutSeconds * 1000;
+      }
+    }
 
     // GET /health: answered by API Gateway itself (mock integration). HealthCheck is
     // @optionalAuth in the Smithy model and the sole entry in ``unsecuredPaths`` below.
@@ -513,10 +590,18 @@ export class ApiStack extends SCLStack {
       };
     }
 
+    // Documentation-only examples and the operation and schema descriptions are
+    // dropped so the inlined spec stays well inside the 1 MB CloudFormation
+    // template limit.
+    stripOpenApiExamples(spec);
+    stripOpenApiDescriptions(spec);
     this.api = new apigw.SpecRestApi(this, "RestApi", {
       restApiName: this.prefixed("api"),
       description: "Context Ontology Accelerator REST API",
       apiDefinition: apigw.ApiDefinition.fromInline(spec),
+      ...(queryIntegration.endpointType === "REGIONAL" && {
+        endpointTypes: [apigw.EndpointType.REGIONAL],
+      }),
       // This role is the region's account-wide API Gateway logging role, so it
       // repoints every REST API in the region. Set api_gateway_cloudwatch_role=false
       // to keep a role that is already configured; stage logging needs one.
@@ -610,7 +695,10 @@ export class ApiStack extends SCLStack {
     for (const arn of allArns) {
       if (grantedArns.has(arn)) continue;
       grantedArns.add(arn);
-      new lambda.CfnPermission(this, `ApiGwInvoke${permIdx++}`, {
+      // Preserve the logical IDs of all unrelated resource-based permissions on upgrade.
+      const permissionId = `ApiGwInvoke${permIdx++}`;
+      if (identityConsumerArns.has(arn)) continue;
+      new lambda.CfnPermission(this, permissionId, {
         action: "lambda:InvokeFunction",
         functionName: arn,
         principal: "apigateway.amazonaws.com",
@@ -621,6 +709,10 @@ export class ApiStack extends SCLStack {
     // ── Gateway responses with security headers ────────────────────
     const gatewayResponseHeaders = {
       "gatewayresponse.header.Access-Control-Allow-Origin": `'${props.allowedOrigin}'`,
+      // Lets a browser read API Gateway's own x-amzn-ErrorType, as on the Lambdas' answers (libs/common response.py).
+      // Like its neighbours, the key is prefixed twice here; web-stack's CORS patch puts the effective one.
+      "gatewayresponse.header.Access-Control-Expose-Headers":
+        "'x-amzn-ErrorType'",
       "gatewayresponse.header.Strict-Transport-Security":
         "'max-age=63072000; includeSubDomains; preload'",
       "gatewayresponse.header.X-Content-Type-Options": "'nosniff'",

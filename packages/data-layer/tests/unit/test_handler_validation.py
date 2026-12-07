@@ -13,7 +13,6 @@ from urllib.error import HTTPError, URLError
 
 import pytest
 from botocore.exceptions import ClientError
-from coa_common.sparql_config import GRAPH_SOURCES_ENV
 
 # The handler module reads env vars at import time.
 with patch.dict(
@@ -245,7 +244,7 @@ class TestQuerySuccess:
             event = _api_event(
                 "POST", "/namespaces/{namespaceId}/query", body=body, namespace="11111111-1111-4111-8111-111111111111"
             )
-            event["requestContext"]["authorizer"]["groups"] = "g1, g2"
+            event["requestContext"]["authorizer"].update(groups="g1,g2,g3", groupsJson='["g1,g2","g3"]')
             event["requestContext"]["authorizer"]["globalRoles"] = "admin"
             result = handler(event, None)
 
@@ -262,9 +261,82 @@ class TestQuerySuccess:
         assert payload["options"]["includeSupporting"] is True
         assert payload["options"]["maxResults"] == 5
         assert payload["options"]["includeLlmUsage"] is True
-        assert payload["profile"]["groups"] == ["g1", "g2"]
+        assert payload["profile"]["groups"] == ["g1,g2", "g3"]
         assert payload["profile"]["globalRoles"] == ["admin"]
         assert captured["token"] == "test-token"
+
+    def test_ambiguous_legacy_groups_are_refused_before_invocation(self):
+        event = _api_event("POST", "/namespaces/{namespaceId}/query", body={"query": "hello"})
+        event["requestContext"]["authorizer"]["groups"] = "g1,g2"
+        with patch.object(handler_module, "_invoke_context_manager") as invoke:
+            assert handler(event, None)["statusCode"] == 403
+        invoke.assert_not_called()
+
+    def test_query_forwards_clarification_members(self):
+        captured: dict = {}
+
+        def _fake_invoke(payload: dict, token: str) -> dict:
+            captured["payload"] = payload
+            return {"statusCode": 200, "result": {}}
+
+        body = {
+            "query": "What was revenue in Q3?",
+            "allowClarification": False,
+            "answersClarification": {"id": "clar-1", "text": "net revenue"},
+        }
+        with patch.object(handler_module, "_invoke_context_manager", side_effect=_fake_invoke):
+            result = handler(_api_event("POST", "/namespaces/{namespaceId}/query", body=body), None)
+
+        assert result["statusCode"] == 200
+        options = captured["payload"]["options"]
+        assert options["allowClarification"] is False
+        assert options["answersClarification"] == {"id": "clar-1", "text": "net revenue"}
+
+    def test_query_accepts_clarification_text_at_the_length_limit(self):
+        body = {"query": "q", "answersClarification": {"id": "clar-1", "text": "x" * 4000}}
+        with patch.object(handler_module, "_invoke_context_manager", return_value={"statusCode": 200, "result": {}}):
+            result = handler(_api_event("POST", "/namespaces/{namespaceId}/query", body=body), None)
+        assert result["statusCode"] == 200
+
+    def test_query_forwards_clarification_reply_without_text(self):
+        captured: dict = {}
+
+        def _fake_invoke(payload: dict, token: str) -> dict:
+            captured["payload"] = payload
+            return {"statusCode": 200, "result": {}}
+
+        body = {"query": "What was net revenue in Q3?", "answersClarification": {"id": "clar-1"}}
+        with patch.object(handler_module, "_invoke_context_manager", side_effect=_fake_invoke):
+            result = handler(_api_event("POST", "/namespaces/{namespaceId}/query", body=body), None)
+
+        assert result["statusCode"] == 200
+        assert captured["payload"]["options"]["answersClarification"] == {"id": "clar-1"}
+        assert "allowClarification" not in captured["payload"]["options"]
+
+    @pytest.mark.parametrize(
+        ("member", "value"),
+        [
+            ("allowClarification", "false"),
+            ("allowClarification", 0),
+            ("answersClarification", "clar-1"),
+            ("answersClarification", {}),
+            ("answersClarification", {"id": ""}),
+            ("answersClarification", {"id": "x" * 129}),
+            ("answersClarification", {"id": "clar-1", "text": ""}),
+            ("answersClarification", {"id": "clar-1", "text": "   "}),  # blank, as serve and query treat it
+            ("answersClarification", {"id": "clar-1", "text": 5}),
+            ("answersClarification", {"id": "clar-1", "text": "x" * 4001}),  # over the 4000-character limit
+            ("answersClarification", {"id": "clar-1", "extra": "y"}),
+        ],
+    )
+    def test_query_rejects_invalid_clarification_members_with_400(self, member, value):
+        body = {"query": "q", member: value}
+        with patch.object(handler_module, "_invoke_context_manager") as mock_invoke:
+            result = handler(_api_event("POST", "/namespaces/{namespaceId}/query", body=body), None)
+
+        assert result["statusCode"] == 400
+        assert member in json.loads(result["body"])["message"]
+        mock_invoke.assert_not_called()
 
     @pytest.mark.parametrize("bad_timeout", [0, -5, "abc", 1.5, True, 29_001])
     def test_query_rejects_invalid_timeout_ms_with_400(self, bad_timeout):
@@ -372,16 +444,7 @@ class TestQuerySuccess:
             )
             return handler(event, None), captured
 
-    def test_nl_to_sparql_is_rejected_with_400_while_graph_sources_are_off(self, monkeypatch):
-        """The request is rejected with 400 and never reaches the Context Manager."""
-        monkeypatch.delenv(GRAPH_SOURCES_ENV, raising=False)
-        result, captured = self._query_with_strategy("nl_to_sparql")
-        assert result["statusCode"] == 400, result
-        assert "nl_to_sparql" not in json.loads(result["body"])["message"]
-        assert captured == {}
-
-    def test_nl_to_sparql_is_forwarded_while_graph_sources_are_on(self, monkeypatch):
-        monkeypatch.setenv(GRAPH_SOURCES_ENV, "on")
+    def test_nl_to_sparql_is_forwarded(self):
         result, captured = self._query_with_strategy("nl_to_sparql")
         assert result["statusCode"] == 200, result
         assert captured["payload"]["options"]["strategy"] == "nl_to_sparql"
@@ -434,6 +497,80 @@ class TestQuerySuccess:
         # Bounded: the message is the fixed valid-values list, not a function of input.
         assert len(result["body"]) < 500, f"response grew to {len(result['body'])} bytes"
 
+    @pytest.mark.parametrize("value", [True, False])
+    def test_query_forwards_shacl_flags_to_context_manager(self, value):
+        """``shaclBlocking`` / ``explainViolations`` reach CM's ``options`` verbatim.
+
+        CM's ``Orchestrator._resolve_blocking`` / ``_resolve_explain`` read both from
+        ``options``; dropped here, a REST caller could never opt in (or out) of SHACL
+        blocking or denial explanations. ``False`` is forwarded too — it is an explicit
+        override of a blocking service default, not the same as "unset".
+        """
+        captured: dict = {}
+
+        def _fake_invoke(payload: dict, token: str) -> dict:
+            captured["payload"] = payload
+            return {"statusCode": 200, "result": {}}
+
+        body = {"query": "q", "shaclBlocking": value, "explainViolations": value}
+        with patch.object(handler_module, "_invoke_context_manager", side_effect=_fake_invoke):
+            event = _api_event(
+                "POST", "/namespaces/{namespaceId}/query", body=body, namespace="11111111-1111-4111-8111-111111111111"
+            )
+            result = handler(event, None)
+
+        assert result["statusCode"] == 200, result
+        assert captured["payload"]["options"]["shaclBlocking"] is value
+        assert captured["payload"]["options"]["explainViolations"] is value
+
+    def test_query_omits_shacl_flags_when_not_supplied(self):
+        """Unset flags must not appear, so CM falls back to the service default."""
+        captured: dict = {}
+
+        def _fake_invoke(payload: dict, token: str) -> dict:
+            captured["payload"] = payload
+            return {"statusCode": 200, "result": {}}
+
+        with patch.object(handler_module, "_invoke_context_manager", side_effect=_fake_invoke):
+            event = _api_event(
+                "POST",
+                "/namespaces/{namespaceId}/query",
+                body={"query": "q"},
+                namespace="11111111-1111-4111-8111-111111111111",
+            )
+            result = handler(event, None)
+
+        assert result["statusCode"] == 200, result
+        assert "shaclBlocking" not in captured["payload"]["options"]
+        assert "explainViolations" not in captured["payload"]["options"]
+
+    @pytest.mark.parametrize("flag", ["shaclBlocking", "explainViolations"])
+    @pytest.mark.parametrize("value", ["false", "true", 0, 1, ["x"], {"a": 1}])
+    def test_query_rejects_non_boolean_shacl_flag_with_400(self, flag, value):
+        """A non-boolean flag must 400 before reaching CM.
+
+        CM coerces with ``bool()``, so forwarding ``"false"`` would silently turn
+        blocking ON (withholding rows) or trigger a Bedrock explanation call.
+        """
+        called = {"n": 0}
+
+        def _fake_invoke(payload: dict, token: str) -> dict:
+            called["n"] += 1
+            return {"statusCode": 200, "result": {}}
+
+        with patch.object(handler_module, "_invoke_context_manager", side_effect=_fake_invoke):
+            event = _api_event(
+                "POST",
+                "/namespaces/{namespaceId}/query",
+                body={"query": "q", flag: value},
+                namespace="11111111-1111-4111-8111-111111111111",
+            )
+            result = handler(event, None)
+
+        assert result["statusCode"] == 400, result
+        assert flag in result["body"]
+        assert called["n"] == 0
+
     def test_query_upstream_error_status_is_propagated(self):
         with patch.object(
             handler_module,
@@ -466,6 +603,65 @@ class TestTranslateSuccess:
         assert body["sparqlQuery"] == "SELECT ?s WHERE {}"
         assert body["confidence"] == {"score": 0.9}
         assert body["ontologyVersion"] == "v2"
+
+
+@pytest.mark.unit
+class TestSparqlQuery:
+    """The VKG SPARQL route of the Ontology designer query console (RunSparqlQuery)."""
+
+    RESOURCE = "/namespaces/{namespaceId}/sparql"
+
+    @pytest.mark.parametrize("body", [None, {"sparql": ""}, {"sparql": "   "}, {"sparql": 3}, {"query": "SELECT"}])
+    def test_a_missing_or_blank_query_is_400_without_a_backend_call(self, body):
+        with patch.object(handler_module, "_invoke_context_manager") as invoke:
+            result = handler(_api_event("POST", self.RESOURCE, body=body), None)
+        assert result["statusCode"] == 400 and "sparql" in result["body"]
+        invoke.assert_not_called()
+
+    def test_an_oversized_query_is_400(self):
+        body = {
+            "sparql": "SELECT * WHERE { ?s ?p ?o }" + " " * handler_module.contract.RUN_SPARQL_QUERY_SPARQL_MAX_LENGTH
+        }
+        with patch.object(handler_module, "_invoke_context_manager") as invoke:
+            assert handler(_api_event("POST", self.RESOURCE, body=body), None)["statusCode"] == 400
+        invoke.assert_not_called()
+
+    def test_the_query_goes_to_serve_with_the_caller_and_the_rows_come_back(self):
+        upstream = {
+            "statusCode": 200,
+            "form": "SELECT",
+            "columns": ["p"],
+            "rows": [["http://e/p/1"]],
+            "rowCount": 1,
+            "truncated": False,
+            "executedSql": "SELECT p FROM patients",
+            "requestId": "r-1",
+        }
+        sparql = "SELECT ?p WHERE { ?p a <http://e/o#Patient> }"
+        with patch.object(handler_module, "_invoke_context_manager", return_value=upstream) as invoke:
+            result = handler(_api_event("POST", self.RESOURCE, body={"sparql": sparql}), None)
+        assert result["statusCode"] == 200
+        assert json.loads(result["body"]) == {
+            "columns": ["p"],
+            "rows": [["http://e/p/1"]],
+            "rowCount": 1,
+            "truncated": False,
+            "executedSql": "SELECT p FROM patients",
+        }
+        payload, token = invoke.call_args.args
+        assert (
+            payload["action"] == "sparqlQuery"
+            and payload["sparql"] == sparql
+            and payload["namespace"] == "22222222-2222-4222-8222-222222222222"
+        )
+        assert payload["profile"]["userId"] == "user@example.com" and token == "test-token"
+
+    def test_a_serve_error_keeps_its_status_and_type(self):
+        upstream = {"statusCode": 400, "error": "ValidationError", "message": "GRAPH is not allowed"}
+        with patch.object(handler_module, "_invoke_context_manager", return_value=upstream):
+            result = handler(_api_event("POST", self.RESOURCE, body={"sparql": "SELECT * { GRAPH ?g {} }"}), None)
+        assert result["statusCode"] == 400
+        assert json.loads(result["body"]) == {"message": "GRAPH is not allowed", "error": "ValidationError"}
 
 
 @pytest.mark.unit
@@ -584,6 +780,15 @@ class TestUpstreamErrorHandling:
             event = _api_event("POST", "/namespaces/{namespaceId}/query", body={"query": "hi"})
             return handler(event, None)
 
+    def test_http_error_keeps_the_rejection_code(self):
+        body = json.dumps({"message": "not a question", "error": "QueryRejectedError", "rejectionCode": "GIBBERISH"})
+        result = self._http_error(400, body.encode("utf-8"))
+        assert json.loads(result["body"]) == {
+            "message": "not a question",
+            "error": "QueryRejectedError",
+            "rejectionCode": "GIBBERISH",
+        }
+
     def test_http_error_non_json_body_is_not_forwarded(self):
         result = self._http_error(500, b"plain text failure at 10.0.3.7")
         assert result["statusCode"] == 500
@@ -636,6 +841,17 @@ class TestUpstreamErrorHandling:
         assert body["error"] == "rest_deadline_exceeded"
         assert body["limitMs"] == handler_module.REST_TIMEOUT_MS
         assert "streaming" in body["message"].lower()
+
+    def test_rest_timeout_carries_the_gateway_request_id(self):
+        # Serve's own requestId never comes back when the call is cut, so the 504
+        # names API Gateway's request id, which the access and Lambda logs carry.
+        timeout_err = URLError(TimeoutError("timed out"))
+        with patch.object(handler_module, "_invoke_context_manager", side_effect=timeout_err):
+            event = _api_event("POST", "/namespaces/{namespaceId}/query", body={"query": "hi"})
+            event["requestContext"]["requestId"] = "gw-req-123"
+            body = json.loads(handler(event, None)["body"])
+        assert body["error"] == "rest_deadline_exceeded"
+        assert body["requestId"] == "gw-req-123"
 
     def test_connectivity_url_error_still_502_not_504(self):
         # Negative control for the 504 branch: a genuine connectivity failure
@@ -735,6 +951,32 @@ class TestDescribeSchema:
             handler(event, None)
         forwarded = json.loads(mock_client.invoke.call_args.kwargs["Payload"].decode())
         assert forwarded["headers"]["Authorization"] == "Bearer forwarded-token"
+
+    def test_the_caller_s_authorizer_context_is_forwarded(self):
+        """The proxy reads the caller's metric grant from it: without it the data layer's DescribeSchema
+        would be the one schema read past a restricted caller's grant."""
+        mock_client = MagicMock()
+        mock_client.invoke.return_value = self._fake_proxy_response({"classes": [], "ontologyVersion": ""})
+        with patch.object(handler_module, "_get_lambda_client", return_value=mock_client):
+            event = _api_event("GET", "/namespaces/{namespaceId}/schema", body=None)
+            event["requestContext"]["apiId"] = "a1b2c3"
+            handler(event, None)
+        forwarded = json.loads(mock_client.invoke.call_args.kwargs["Payload"].decode())
+        assert forwarded["requestContext"] == {
+            "stage": "data-layer",
+            "authorizer": event["requestContext"]["authorizer"],
+        }
+
+    def test_without_an_authorizer_context_none_is_forwarded(self):
+        """A key with no value would read as an identity the proxy refuses; without one the invoke stays direct."""
+        mock_client = MagicMock()
+        mock_client.invoke.return_value = self._fake_proxy_response({"classes": [], "ontologyVersion": ""})
+        with patch.object(handler_module, "_get_lambda_client", return_value=mock_client):
+            event = _api_event("GET", "/namespaces/{namespaceId}/schema", body=None)
+            event["requestContext"] = {}
+            handler(event, None)
+        forwarded = json.loads(mock_client.invoke.call_args.kwargs["Payload"].decode())
+        assert forwarded["requestContext"] == {"stage": "data-layer"}
 
     def test_proxy_error_status_propagates(self):
         proxy_body = {"message": "namespace not found"}
@@ -913,3 +1155,105 @@ def test_query_without_include_llm_usage_does_not_forward_it():
         handler(_api_event("POST", "/namespaces/{namespaceId}/query", body={"query": "q"}), None)
 
     assert "includeLlmUsage" not in captured["payload"]["options"]
+
+
+_QUERY = "/namespaces/{namespaceId}/query"
+
+
+def _smithy_error_shapes() -> set[str]:
+    """Names of the ``@error`` structures in the serve and common Smithy models."""
+    import re
+    from pathlib import Path
+
+    models = Path(__file__).resolve().parents[4] / "models" / "src" / "main" / "smithy"
+    names: set[str] = set()
+    for name in ("serve.smithy", "common.smithy"):
+        text = (models / name).read_text()
+        names.update(re.findall(r"@error\(\"(?:client|server)\"\)\s*(?:@\w+(?:\([^)]*\))?\s*)*structure (\w+)", text))
+    return names
+
+
+@pytest.mark.unit
+class TestErrorTypeHeader:
+    """Error responses name their contract error shape in ``X-Amzn-ErrorType``."""
+
+    def test_every_typed_error_is_a_contract_error_shape(self):
+        assert handler_module._MODELED_ERROR_TYPES.issubset(_smithy_error_shapes())
+
+    def test_cors_exposes_the_error_type_header(self):
+        result = handler(_api_event("POST", _QUERY, body={"query": ""}), None)
+        assert result["headers"]["Access-Control-Expose-Headers"] == "x-amzn-ErrorType"
+
+    def test_local_validation_failure_is_a_validation_error(self):
+        result = handler(_api_event("POST", _QUERY, body={"query": "   "}), None)
+        assert result["statusCode"] == 400
+        assert result["headers"]["X-Amzn-ErrorType"] == "ValidationError"
+        assert json.loads(result["body"])["error"] == "ValidationError"
+
+    def test_invalid_pin_is_a_validation_error(self):
+        result = handler(_api_event("POST", _QUERY, body={"query": "q", "tierOverride": 9}), None)
+        assert result["statusCode"] == 400
+        assert result["headers"]["X-Amzn-ErrorType"] == "ValidationError"
+
+    @pytest.mark.parametrize(
+        ("error", "status"),
+        [("QueryRejectedError", 400), ("NamespaceNotFoundError", 404), ("QueryTranslationError", 400)],
+    )
+    def test_upstream_result_error_keeps_its_type(self, error, status):
+        upstream = {"statusCode": status, "error": error, "message": "rejected"}
+        with patch.object(handler_module, "_invoke_context_manager", return_value=upstream):
+            result = handler(_api_event("POST", _QUERY, body={"query": "q"}), None)
+        assert result["statusCode"] == status
+        assert result["headers"]["X-Amzn-ErrorType"] == error
+
+    @pytest.mark.parametrize(
+        ("error", "status", "code"),
+        [("QueryRejectedError", 400, "GIBBERISH"), ("NamespaceNotFoundError", 404, "UNKNOWN_NAMESPACE")],
+    )
+    def test_upstream_rejection_code_is_kept(self, error, status, code):
+        upstream = {"statusCode": status, "error": error, "message": "rejected", "rejectionCode": code}
+        with patch.object(handler_module, "_invoke_context_manager", return_value=upstream):
+            result = handler(_api_event("POST", _QUERY, body={"query": "q"}), None)
+        assert json.loads(result["body"])["rejectionCode"] == code
+
+    @pytest.mark.parametrize(
+        ("error", "code"),
+        [
+            ("QueryRejectedError", "UNKNOWN_NAMESPACE"),  # a code of another type
+            ("QueryRejectedError", "arn:aws:iam::123:role/Leak"),  # not a contract value
+            ("QueryTranslationError", "GIBBERISH"),  # a type that carries no code
+        ],
+    )
+    def test_upstream_rejection_code_outside_the_contract_is_dropped(self, error, code):
+        upstream = {"statusCode": 400, "error": error, "message": "rejected", "rejectionCode": code}
+        with patch.object(handler_module, "_invoke_context_manager", return_value=upstream):
+            result = handler(_api_event("POST", _QUERY, body={"query": "q"}), None)
+        assert "rejectionCode" not in json.loads(result["body"])
+
+    def test_upstream_type_outside_the_allowlist_is_not_forwarded(self):
+        upstream = {"statusCode": 400, "error": "arn:aws:iam::123:role/Leak", "message": "x"}
+        with patch.object(handler_module, "_invoke_context_manager", return_value=upstream):
+            result = handler(_api_event("POST", _QUERY, body={"query": "q"}), None)
+        assert "X-Amzn-ErrorType" not in result["headers"]
+        assert "error" not in json.loads(result["body"])
+
+    def test_unmodeled_upstream_type_stays_in_body_but_not_header(self):
+        upstream = {"statusCode": 504, "error": "TimeoutError", "message": "slow"}
+        with patch.object(handler_module, "_invoke_context_manager", return_value=upstream):
+            result = handler(_api_event("POST", _QUERY, body={"query": "q"}), None)
+        assert "X-Amzn-ErrorType" not in result["headers"]
+        assert json.loads(result["body"])["error"] == "TimeoutError"
+
+    def test_http_error_path_sends_the_type_header(self):
+        body = json.dumps({"error": "NamespaceNotFoundError", "message": "Namespace not found"}).encode()
+        err = HTTPError("https://x", 404, "Not Found", {}, io.BytesIO(body))
+        with patch.object(handler_module, "_invoke_context_manager", side_effect=err):
+            result = handler(_api_event("POST", _QUERY, body={"query": "q"}), None)
+        assert result["statusCode"] == 404
+        assert result["headers"]["X-Amzn-ErrorType"] == "NamespaceNotFoundError"
+
+    def test_unreachable_backend_stays_untyped(self):
+        with patch.object(handler_module, "_invoke_context_manager", side_effect=URLError("refused")):
+            result = handler(_api_event("POST", _QUERY, body={"query": "q"}), None)
+        assert result["statusCode"] == 502
+        assert "X-Amzn-ErrorType" not in result["headers"]

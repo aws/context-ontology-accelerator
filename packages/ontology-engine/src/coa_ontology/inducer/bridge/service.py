@@ -731,6 +731,7 @@ def run_bridge(
     on_progress: Callable[[str], None] | None = None,
     namespace_language: str = DEFAULT_LANGUAGE,
     max_seconds: float | None = None,
+    ontology_turtle: str | None = None,
 ) -> dict[str, Any]:
     """Plan the bridge on the accepted ontology ``ontology_id``; returns the report.
 
@@ -739,7 +740,8 @@ def run_bridge(
     as a pending proposal that the normal accept writes. ``namespace_language`` is
     the namespace's language tag: the definitions are written in it and tagged with
     it (see :func:`.planner.delta_graph`). ``max_seconds`` bounds the reading and
-    LLM work (``None`` = no bound).
+    LLM work (``None`` = no bound). ``ontology_turtle`` is the ontology to plan on,
+    the one ``r2rml_turtle`` maps; without it the graph store's copy is read.
     """
     from coa_ontology.catalog.ingest import _class_datasource_map_from_r2rml
 
@@ -747,7 +749,7 @@ def run_bridge(
     options = BridgeSettings.of(options)
     progress = on_progress or (lambda _msg: None)
     progress("reading ontology")
-    turtle = deps.graph_store.get_graph_turtle(ontology_id)
+    turtle = ontology_turtle if ontology_turtle is not None else deps.graph_store.get_graph_turtle(ontology_id)
     if not turtle:
         raise ValueError(f"ontology {ontology_id!r} has no graph in namespace {namespace!r}")
     g = Graph()
@@ -805,7 +807,12 @@ def run_bridge_for_namespace(
     namespace_language: str = DEFAULT_LANGUAGE,
     max_seconds: float | None = None,
 ) -> dict[str, Any]:
-    """Build the deployed stores/clients and plan the bridge (see :func:`run_bridge`)."""
+    """Build the deployed stores/clients and plan the bridge (see :func:`run_bridge`).
+
+    It plans on what an accept of its proposal publishes onto
+    (:func:`~coa_ontology.versions.publish.publish_base`), not on the served graph,
+    so the tables the proposal carries whole match the version they are merged onto.
+    """
     from coa_common import DEFAULT_EMBED_MODEL_ID
     from coa_common.bedrock import FALLBACK_CHAT_MODEL_ID
 
@@ -813,11 +820,12 @@ def run_bridge_for_namespace(
     from coa_ontology.inducer.routers.induce_unstructured import _build_lexical_store
     from coa_ontology.inducer.services.embedding_generator import EmbeddingGeneratorClient
     from coa_ontology.inducer.services.grounding import GroundingService
-    from coa_ontology.proposals import _accumulated_r2rml
     from coa_ontology.stores import build_stores
     from coa_ontology.stores.adapters import StoreOntologyCatalogAdapter
+    from coa_ontology.versions.publish import publish_base
 
     cfg = config if config is not None else app_config()
+    ontology_turtle, r2rml_turtle = publish_base(namespace, ontology_id) or ("", "")
     graph_store, vector_store = build_stores(namespace=namespace)
     lexical_store = None
     lexical_note = ""
@@ -855,12 +863,13 @@ def run_bridge_for_namespace(
     report = run_bridge(
         namespace=namespace,
         ontology_id=ontology_id,
-        r2rml_turtle=_accumulated_r2rml(ontology_id, namespace),
+        r2rml_turtle=r2rml_turtle,
         options=options,
         deps=deps,
         on_progress=on_progress,
         namespace_language=namespace_language,
         max_seconds=max_seconds,
+        ontology_turtle=ontology_turtle,
     )
     if lexical_note:
         report["notes"] = sorted({*report.get("notes", []), lexical_note})

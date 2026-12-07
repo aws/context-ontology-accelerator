@@ -29,17 +29,29 @@ def _failed(logical: str, physical: str, rtype: str, reason: str) -> str:
 
 _SG = _failed("McpSGB45EC69C", "sg-mcp", "AWS::EC2::SecurityGroup", "resource sg-mcp has a dependent object")
 _RUNTIME = _failed("McpRuntimeC9F015E5", "coa_dev_mcp_server-BBB", "AWS::BedrockAgentCore::Runtime", "Access denied")
+_ACCOUNT = "123456789012"
+_STORAGE_LOGS = f"coa-dev-storage-logs-{_ACCOUNT}"
+_BUCKET = _failed("AccessLogsBucketCD784A59", _STORAGE_LOGS, "AWS::S3::Bucket", "The bucket is not empty")
 _MCP_FAILURES = {
     "pinned": _SG,
     "wait": _SG,
     "runtime": _RUNTIME,
     "rerun": _RUNTIME,
     "rerundeleting": _RUNTIME,
-    "bucket": _failed(
-        "SourcesAccessLogsBucket1E4BB12D", "coa-dev-sources-logs", "AWS::S3::Bucket", "The bucket is not empty"
-    ),
     "unknown": _failed("SomeRole", "role", "AWS::IAM::Role", "Internal failure"),
     "rtfailed": _RUNTIME,
+}
+# The storage stack's refilled access-log bucket (bucket* scenarios).
+_STORAGE_FAILURES = {
+    "bucket": _BUCKET,
+    "bucketdeny": _BUCKET,
+    "bucketflaky": _BUCKET,
+    "bucketstack": _BUCKET,  # the stack is in another account
+    "bucketlookup": _BUCKET,  # the stack's account cannot be read
+    # the sources stack's bucket name, failing in the storage stack
+    "bucketname": _failed(
+        "AccessLogsBucketCD784A59", f"coa-dev-sources-logs-{_ACCOUNT}", "AWS::S3::Bucket", "The bucket is not empty"
+    ),
 }
 _SUBNET = _failed("Subnet1", "subnet-1", "AWS::EC2::Subnet", "The subnet has dependencies and cannot be deleted.")
 _NAMESPACE = _failed("Ns", "ns-1", "AWS::ServiceDiscovery::PrivateDnsNamespace", "Namespace has services")
@@ -180,7 +192,7 @@ _FAKE_AWS = textwrap.dedent(
         esac ;;
       *"configure get region"*) echo us-east-1 ;;
       *"sts get-caller-identity"*"--query Arn"*) echo arn:aws:sts::123456789012:assumed-role/Admin/me ;;
-      *"sts get-caller-identity"*) echo 123456789012 ;;
+      *"sts get-caller-identity"*) if [ "$S" = stsgarbage ]; then echo None; else echo 123456789012; fi ;;
       *"iam get-role --role-name Admin"*) echo arn:aws:iam::123456789012:role/Admin ;;
       *"ssm get-parameter"*"/serve/runtime-arn"*)
         [[ "$S" == rerun* ]] && exit 255
@@ -404,6 +416,12 @@ _FAKE_AWS = textwrap.dedent(
         for s in ${stacks:-}; do  # only the states --stack-status-filter asks for
           [[ "$a" == *" ${s#*:} "* ]] && printf '%s\t%s\n' "${s%%:*}" "${s#*:}"
         done ;;
+      *"describe-stack-events"*"coa-dev-storage"*)  # the refused bucket's own event, for the closing report
+        if [ "$S" = bucketname ]; then
+          echo '[{"LogicalResourceId":"AccessLogsBucketCD784A59",
+            "PhysicalResourceId":"coa-dev-sources-logs-123456789012",
+            "ResourceStatusReason":"The bucket you tried to delete is not empty"}]'
+        else echo "[]"; fi ;;
       *"describe-stack-events"*) echo "[]" ;;
       *"describe-stacks"*"-coa-connector"*)
         if [ "$S" = connretry ] && [ ! -f "$ST/conn-redeleted" ]; then echo DELETE_FAILED
@@ -430,10 +448,16 @@ _FAKE_AWS = textwrap.dedent(
         esac ;;
       *"describe-stacks"*"coa-dev-namespace"*)
         case "$S" in domainerror|domainmismatch) echo CREATE_COMPLETE ;; *) gone coa-dev-namespace ;; esac ;;
+      *"describe-stacks"*"coa-dev-storage"*"StackId"*)  # the account the stack is in
+        [ "$S" = bucketlookup ] && { echo "An error occurred (Throttling): Rate exceeded" >&2; exit 254; }
+        acct=123456789012; [ "$S" = bucketstack ] && acct=999999999999
+        echo "arn:aws:cloudformation:us-east-1:$acct:stack/coa-dev-storage/00000000-0000-0000-0000-000000000001" ;;
       *"describe-stacks"*"coa-dev-storage"*)
         [ "$S" = throttle ] && { echo "An error occurred (Throttling): Rate exceeded" >&2; exit 254; }
         [ "$S" = review ] && { echo REVIEW_IN_PROGRESS; exit 0; }
+        if [ -f "$ST/storage-failed" ] && [ ! -f "$ST/storage-fixed" ]; then echo DELETE_FAILED; exit 0; fi
         gone coa-dev-storage ;;
+      *"list-stack-resources"*"coa-dev-storage"*) echo "{\"StackResourceSummaries\":[$FAKE_STORAGE_FAILURE]}" ;;
       *"describe-stacks"*) gone other ;;
       *"list-stack-resources"*"coa-dev-mcp"*)
         if [ "$S" = retry ]; then
@@ -461,7 +485,7 @@ _FAKE_AWS = textwrap.dedent(
         if [ "$S" = retry ] && [ ! -f "$ST/retain1" ]; then touch "$ST/retain1"; else touch "$ST/mcp-fixed"; fi ;;
       *"delete-stack"*"coa-dev-network"*)
         case "$S" in
-          clean|bucket|rerun|rerundeleting|onefail|sgnotfound|imported|sibling|connretry|conninprogress|listfail|enideny|foreign)
+          clean|bucket|bucketflaky|rerun|rerundeleting|onefail|sgnotfound|imported|sibling|connretry|conninprogress|listfail|enideny|foreign)
             touch "$ST/network-gone" ;;
           ownerlive|throttle|orphan|rerunsgfail|review|sgretry|otherenv|ourdomain|sgfailonce|connbusy)
             touch "$ST/network-gone" ;;
@@ -479,7 +503,23 @@ _FAKE_AWS = textwrap.dedent(
             else touch "$ST/network-gone"; fi ;;
           *) touch "$ST/network-deleting" ;;
         esac ;;
-      *"s3 rm"*) touch "$ST/mcp-fixed" ;;
+      *"s3api list-object-versions"*)  # the refilled log bucket: a version and a delete marker, then none
+        if [ -f "$ST/versions-deleted" ]; then
+          echo '{"IsTruncated":false,"KeyMarker":"","VersionIdMarker":"",
+            "Name":"coa-dev-storage-logs-123456789012","Prefix":"","MaxKeys":1000}'
+        else
+          echo '{"IsTruncated":false,"KeyMarker":"","VersionIdMarker":"",
+            "Name":"coa-dev-storage-logs-123456789012","Prefix":"","MaxKeys":1000,
+            "Versions":[{"Key":"a.log","VersionId":"v1","IsLatest":false}],
+            "DeleteMarkers":[{"Key":"a.log","VersionId":"m1","IsLatest":true}]}'
+        fi ;;
+      *"s3api delete-objects"*)  # the batch comes in on stdin; a quiet delete with no errors prints nothing
+        cat >> "$ST/deleted.log"
+        n=$(cat "$ST/deletes" 2>/dev/null || echo 0); echo $((n + 1)) > "$ST/deletes"
+        if [ "$S" = bucketdeny ]; then echo '{"Errors":[{"Key":"a.log","VersionId":"v1","Code":"AccessDenied"}]}'
+        elif [ "$S" = bucketflaky ] && [ "$n" -eq 0 ]; then
+          echo '{"Errors":[{"Key":"a.log","VersionId":"v1","Code":"InternalError"}]}'
+        else touch "$ST/versions-deleted" "$ST/storage-fixed"; fi ;;
       *) echo "UNHANDLED aws $a" >> "$ST/unhandled.log" ;;
     esac
     exit 0
@@ -504,6 +544,7 @@ _FAKE_PNPM = textwrap.dedent(
     if [[ "$a" == *"cdk destroy"* ]]; then
       [[ "$a" == *"coa-dev-network"* ]] && { echo "network must wait for step 8" >&2; exit 9; }
       case "$FAKE_SCENARIO" in
+        bucket*) [ -f "$ST/storage-fixed" ] && exit 0; touch "$ST/storage-failed"; exit 1 ;;
         clean|lambda|imported|netfail|netpinned|heldnetfail|sgnotfound|natleft|refused|enideny|foreign) exit 0 ;;
         listfail|sibling|connretry|conninprogress|onefail|ownerlive|throttle) exit 0 ;;
         orphan|rerunsgfail|review|sgretry|netsgpinned|lambdapinned|released|otherenv|ourdomain) exit 0 ;;
@@ -556,12 +597,14 @@ def _run(tmp_path: Path, scenario: str, **extra_env: str) -> tuple[int, str, str
             "FAKE_SCENARIO": scenario,
             "FAKE_STATE": str(state),
             "FAKE_MCP_FAILURE": _MCP_FAILURES.get(scenario, ""),
+            "FAKE_STORAGE_FAILURE": _STORAGE_FAILURES.get(scenario, ""),
             "FAKE_NETWORK_FAILURE": _NETWORK_FAILURES.get(scenario, _SUBNET),
             "FAKE_SG_FAILURE": _SG,
             "FAKE_NETWORK_SG_FAILURE": _NETWORK_SG,
             "FAKE_SIBLING_STATUS": "UPDATE_COMPLETE",
             "FAKE_RUNTIME_FAILURE": _RUNTIME,
             "SCL_DESTROY_YES": "1",
+            "SCL_DESTROY_ACCOUNT": _ACCOUNT,
             "AWS_REGION": "us-east-1",
             **extra_env,
         }
@@ -570,6 +613,7 @@ def _run(tmp_path: Path, scenario: str, **extra_env: str) -> tuple[int, str, str
         ["bash", str(_SCRIPT), "dev"],
         cwd=_REPO,
         env=env,
+        stdin=subprocess.DEVNULL,  # no terminal: the run must not stop at the prompt
         capture_output=True,
         text=True,
         timeout=120,
@@ -715,8 +759,31 @@ def test_a_failed_stack_with_nothing_to_fix_stops_after_one_pass(tmp_path: Path)
 def test_refilled_access_log_bucket_is_emptied_and_retried(tmp_path: Path) -> None:
     code, output, calls = _run(tmp_path, "bucket")
     assert code == 0, output
-    assert "s3 rm s3://coa-dev-sources-logs --recursive" in calls
+    # The bucket is versioned: every version and delete marker goes, until a page lists none. Both
+    # calls name the approved account as the bucket's owner, so a same-named bucket elsewhere fails.
+    owner = f"--bucket {_STORAGE_LOGS} --region us-east-1 --expected-bucket-owner {_ACCOUNT}"
+    assert calls.count(f"s3api list-object-versions {owner}") == 2
+    assert calls.count(f"s3api delete-objects {owner}") == 1
+    deleted = (tmp_path / "state" / "deleted.log").read_text()
+    assert '{"Key": "a.log", "VersionId": "v1"}, {"Key": "a.log", "VersionId": "m1"}' in deleted
+    assert "s3 rm" not in calls
     assert "--retain-resources" not in calls
+
+
+def test_a_delete_error_that_clears_is_tried_again(tmp_path: Path) -> None:
+    code, output, calls = _run(tmp_path, "bucketflaky")
+    assert code == 0, output
+    assert calls.count("s3api delete-objects") == 2
+
+
+def test_a_version_the_log_bucket_keeps_stops_the_teardown(tmp_path: Path) -> None:
+    code, output, calls = _run(tmp_path, "bucketdeny")
+    assert code == 1, output
+    assert f"Could not delete every version in {_STORAGE_LOGS}" in output
+    assert "AccessDenied" in output
+    # Tried three times, then given up rather than looping on the key S3 keeps refusing.
+    assert calls.count("s3api delete-objects") == 3
+    assert "delete-stack --stack-name coa-dev-network" not in calls
 
 
 def test_unknown_failure_stops_without_retaining(tmp_path: Path) -> None:
@@ -1482,3 +1549,65 @@ def test_a_failed_listing_ends_with_the_warning_not_the_success_line(tmp_path: P
     assert "1 VKG task-definition listing(s) or deregistration(s) failed" in output
     assert "Deregistered 0 VKG task definition(s)" not in output
     assert "ecs deregister-task-definition" not in calls
+
+
+def test_a_bucket_name_the_stack_does_not_own_is_never_emptied(tmp_path: Path) -> None:
+    code, output, calls = _run(tmp_path, "bucketname")
+    assert code == 1, output
+    assert f"not emptying coa-dev-sources-logs-{_ACCOUNT}: not one of this stack's access-log buckets" in output
+    assert "s3api" not in calls
+    assert "delete-stack --stack-name coa-dev-network" not in calls
+
+
+def test_a_stack_in_another_account_gets_no_bucket_emptied(tmp_path: Path) -> None:
+    code, output, calls = _run(tmp_path, "bucketstack")
+    assert code == 1, output
+    assert "the stack is in account '999999999999', not 123456789012" in output
+    assert "s3api" not in calls
+
+
+_NO_PROMPT = "Destroying without the prompt needs SCL_DESTROY_YES=1 and SCL_DESTROY_ACCOUNT=123456789012"
+
+
+@pytest.mark.parametrize(
+    ("approval", "message"),
+    [
+        pytest.param({"SCL_DESTROY_YES": ""}, _NO_PROMPT, id="no SCL_DESTROY_YES"),
+        pytest.param({"SCL_DESTROY_ACCOUNT": ""}, _NO_PROMPT, id="no SCL_DESTROY_ACCOUNT"),
+        pytest.param(
+            {"SCL_DESTROY_ACCOUNT": "999999999999"},
+            "SCL_DESTROY_ACCOUNT is 999999999999, but the credentials are for account 123456789012",
+            id="another account",
+        ),
+    ],
+)
+def test_a_run_without_the_prompt_needs_yes_and_the_account(
+    tmp_path: Path, approval: dict[str, str], message: str
+) -> None:
+    code, output, calls = _run(tmp_path, "clean", **approval)
+    assert code == 1, output
+    assert message in output
+    # It stops before the first deletion, and before the synth too.
+    assert calls.strip(), "expected the identity lookup"
+    assert all(line.startswith("aws sts get-caller-identity") for line in calls.splitlines()), calls
+
+
+def test_a_bucket_it_refused_gets_no_manual_fix_in_the_report(tmp_path: Path) -> None:
+    code, output, _ = _run(tmp_path, "bucketname")
+    assert code == 1, output
+    assert f"NOT EMPTIED: coa-dev-storage/AccessLogsBucketCD784A59 — coa-dev-sources-logs-{_ACCOUNT}" in output
+    assert "delete-objects --bucket coa-dev-sources-logs" not in output
+
+
+def test_an_unreadable_stack_account_is_reported_as_a_lookup_failure(tmp_path: Path) -> None:
+    code, output, calls = _run(tmp_path, "bucketlookup")
+    assert code == 1, output
+    assert "could not read the stack's account: An error occurred (Throttling)" in output
+    assert "s3api" not in calls
+
+
+def test_credentials_without_a_readable_account_stop_the_run(tmp_path: Path) -> None:
+    code, output, calls = _run(tmp_path, "stsgarbage")
+    assert code == 1, output
+    assert "Could not read the account of the credentials (got 'None')" in output
+    assert all(line.startswith("aws sts get-caller-identity") for line in calls.splitlines()), calls

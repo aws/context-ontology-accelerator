@@ -68,6 +68,8 @@ trap 'rm -rf "$TMP"' EXIT
 # which artifacts get hashed into the lock.
 compile() {
   local pkg="$1" platform="$2" out="$3"
+  # The Lambda runtime constraints (botocore's bounds, see the file) apply at lock
+  # time: a hash-locked install cannot take range constraints.
   "${UV[@]}" pip compile "$pkg/requirements.txt" \
     --constraint infra/lib/utils/lambda-runtime-constraints.txt \
     --python-platform "$platform" --python-version 3.12 \

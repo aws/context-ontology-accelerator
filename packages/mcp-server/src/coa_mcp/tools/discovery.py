@@ -10,9 +10,12 @@ from typing import Any
 
 import structlog
 from coa_common.constants import (
+    DEFAULT_PAGE_SIZE,
     DESCRIBE_SCHEMA_RESOURCE,
     LIST_METRICS_RESOURCE,
+    MAX_PAGE_SIZE,
     METRIC_SERVICE_LAMBDA_ARN_ENV,
+    NAMESPACE_API_LAMBDA_ARN_ENV,
     ONTOLOGY_PROXY_LAMBDA_ARN_ENV,
 )
 
@@ -21,7 +24,31 @@ from ..clients.lambda_client import LambdaClient
 logger = structlog.get_logger(__name__)
 
 METRIC_SERVICE_LAMBDA = os.environ.get(METRIC_SERVICE_LAMBDA_ARN_ENV, "")
+NAMESPACE_API_LAMBDA = os.environ.get(NAMESPACE_API_LAMBDA_ARN_ENV, "")
 ONTOLOGY_PROXY_LAMBDA = os.environ.get(ONTOLOGY_PROXY_LAMBDA_ARN_ENV, "")
+
+
+async def list_namespaces(
+    lambda_client: LambdaClient,
+    bearer_token: str,
+    *,
+    max_results: int = DEFAULT_PAGE_SIZE,
+    next_token: str | None = None,
+    authorizer_context: dict | None = None,
+) -> dict[str, Any]:
+    """List namespaces through the authoritative namespace API handler."""
+    query_params: dict[str, str] = {"maxResults": str(min(max_results, MAX_PAGE_SIZE))}
+    if next_token:
+        query_params["nextToken"] = next_token
+    return await lambda_client.invoke_api(
+        function_name=NAMESPACE_API_LAMBDA,
+        method="GET",
+        resource="/namespaces",
+        path_params={},
+        query_params=query_params,
+        bearer_token=bearer_token,
+        authorizer_context=authorizer_context,
+    )
 
 
 async def list_metrics(
@@ -31,6 +58,7 @@ async def list_metrics(
     *,
     max_results: int = 100,
     next_token: str | None = None,
+    view: str | None = None,
     authorizer_context: dict | None = None,
 ) -> dict[str, Any]:
     """List governed metric definitions via Lambda invocation.
@@ -39,11 +67,14 @@ async def list_metrics(
     omitted rather than forwarded as a no-op that would make the response look
     filtered when it is not.
 
-    ``max_results`` is capped at 200 (the ListMetrics page size).
+    ``max_results`` is capped at 200 (the ListMetrics page size). No ``view`` lists every kind in ``models`` and the raw
+    SQL metrics among them in ``metrics``; ``view`` (``metrics`` or ``models``) is forwarded as given.
     """
     query_params: dict[str, str] = {"maxResults": str(min(max_results, 200))}
     if next_token:
         query_params["nextToken"] = next_token
+    if view is not None:
+        query_params["view"] = view
 
     return await lambda_client.invoke_api(
         function_name=METRIC_SERVICE_LAMBDA,
@@ -86,8 +117,10 @@ async def describe_schema(
         bearer_token=bearer_token,
         authorizer_context=authorizer_context,
     )
+    if not isinstance(raw, dict) or not isinstance(raw.get("classes"), list):
+        raise ValueError("describe_schema backend response has no classes list")
     # Project to the Smithy DescribeSchema shape; the backend adds a namespace echo.
     return {
-        "classes": raw.get("classes", []) if isinstance(raw, dict) else [],
-        "ontologyVersion": raw.get("ontologyVersion") if isinstance(raw, dict) else None,
+        "classes": raw["classes"],
+        "ontologyVersion": raw.get("ontologyVersion"),
     }

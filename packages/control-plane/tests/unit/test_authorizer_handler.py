@@ -107,6 +107,7 @@ class TestHandler:
         assert result["policyDocument"]["Statement"][0]["Effect"] == "Allow"
         assert result["context"]["userId"] == "alice@example.com"
         assert result["context"]["sub"] == "user-123"
+        assert result["context"]["groupsJson"] == '["Admins"]'
         assert result["context"]["tokenType"] == "JWT"
 
     @patch("coa_control_plane.authorization.handler._check_cache_version")
@@ -122,12 +123,13 @@ class TestHandler:
 
         assert result["policyDocument"]["Statement"][0]["Effect"] == "Deny"
 
+    @pytest.mark.parametrize("principal", ["", "   ", "\t\n"], ids=["empty", "spaces", "whitespace"])
     @patch("coa_control_plane.authorization.handler._check_cache_version")
-    def test_deny_on_empty_principal(self, mock_cache_check, env_vars, apigw_event):
+    def test_deny_on_empty_principal(self, mock_cache_check, env_vars, apigw_event, principal):
         from coa_control_plane.authorization.handler import handler
 
         empty_result = TokenValidationResult(
-            principal_id="",
+            principal_id=principal,
             sub="",
             email="",
             groups=[],
@@ -151,7 +153,7 @@ class TestCacheInvalidation:
         import coa_control_plane.authorization.handler as h
         from coa_control_plane.authorization.handler import _check_cache_version, _roles_cache
 
-        _roles_cache["some-key"] = (time.monotonic() + 60, ["ADMIN"], [])
+        _roles_cache[("some-key", ())] = (time.monotonic() + 60, ["ADMIN"], [])
         h._local_cache_version = 1
 
         mock_dao = MagicMock()
@@ -169,7 +171,7 @@ class TestCacheInvalidation:
         import coa_control_plane.authorization.handler as h
         from coa_control_plane.authorization.handler import _check_cache_version, _roles_cache
 
-        _roles_cache["some-key"] = (time.monotonic() + 60, ["ADMIN"], [])
+        _roles_cache[("some-key", ())] = (time.monotonic() + 60, ["ADMIN"], [])
         h._local_cache_version = 5
 
         mock_dao = MagicMock()
@@ -251,7 +253,7 @@ class TestRolesCaching:
 
         assert global_roles == ["ADMIN"]
         assert resource_roles == [{"role": "data-steward", "resourceUID": "ns-123"}]
-        cache_key = "user@example.com:Admins"
+        cache_key = ("user@example.com", ("Admins",))
         assert cache_key in _roles_cache
         _, cached_global, cached_resource = _roles_cache[cache_key]
         assert cached_global == ["ADMIN"]
@@ -274,7 +276,7 @@ class TestRolesCaching:
     def test_cache_hit_skips_ddb_query(self, env_vars):
         from coa_control_plane.authorization.handler import _resolve_roles, _roles_cache
 
-        cache_key = "cached-user@example.com:GroupA"
+        cache_key = ("cached-user@example.com", ("GroupA",))
         _roles_cache[cache_key] = (
             time.monotonic() + 60,
             ["VIEWER"],
@@ -296,7 +298,7 @@ class TestRolesCaching:
         """
         from coa_control_plane.authorization.handler import _resolve_roles, _roles_cache
 
-        cache_key = "stale-user@example.com:GroupA"
+        cache_key = ("stale-user@example.com", ("GroupA",))
         _roles_cache[cache_key] = (time.monotonic() - 1, ["ADMIN"], [])
 
         mock_dao = MagicMock()
@@ -317,7 +319,9 @@ class TestRolesCaching:
 
         _resolve_roles("user@example.com", ["GroupB", "GroupA"], mock_dao)
 
-        assert "user@example.com:GroupA,GroupB" in _roles_cache
+        assert ("user@example.com", ("GroupA", "GroupB")) in _roles_cache
+        _resolve_roles("user@example.com", ["GroupA,GroupB"], mock_dao)
+        assert ("user@example.com", ("GroupA,GroupB",)) in _roles_cache
 
     def test_cap_evicts_oldest_entries_not_whole_cache(self, env_vars):
         """At the size cap, only the oldest slice is evicted — not a full flush.
@@ -330,7 +334,7 @@ class TestRolesCaching:
 
         future = time.monotonic() + 3600
         for i in range(h._ROLES_CACHE_MAX_ENTRIES):
-            _roles_cache[f"user{i}@example.com:"] = (future, ["VIEWER"], [])
+            _roles_cache[(f"user{i}@example.com", ())] = (future, ["VIEWER"], [])
         assert len(_roles_cache) == h._ROLES_CACHE_MAX_ENTRIES
 
         mock_dao = MagicMock()
@@ -340,9 +344,9 @@ class TestRolesCaching:
 
         evicted = max(1, h._ROLES_CACHE_MAX_ENTRIES // 10)
         assert len(_roles_cache) == h._ROLES_CACHE_MAX_ENTRIES - evicted + 1
-        assert "user0@example.com:" not in _roles_cache
-        assert f"user{h._ROLES_CACHE_MAX_ENTRIES - 1}@example.com:" in _roles_cache
-        assert "new-user@example.com:GroupA" in _roles_cache
+        assert ("user0@example.com", ()) not in _roles_cache
+        assert (f"user{h._ROLES_CACHE_MAX_ENTRIES - 1}@example.com", ()) in _roles_cache
+        assert ("new-user@example.com", ("GroupA",)) in _roles_cache
 
 
 class TestParseTtlSeconds:
@@ -580,6 +584,7 @@ CONTROL_PLANE_ROUTES: list[tuple[str, str, str]] = [
     ("POST", "/namespaces/{namespaceId}/sources/upload-urls", "manageSource"),
     ("DELETE", "/namespaces/{namespaceId}/sources/{sourceId}", "manageSource"),
     ("POST", "/namespaces/{namespaceId}/sources/{sourceId}/rescan", "manageSource"),
+    ("POST", "/namespaces/{namespaceId}/sources/{sourceId}/stop", "manageSource"),
     ("PUT", "/namespaces/{namespaceId}/sources/{sourceId}/rescan-schedule", "manageSource"),
     ("PUT", "/namespaces/{namespaceId}/sources/{sourceId}/event-rescan", "manageSource"),
     ("PUT", "/namespaces/{namespaceId}/sources/{sourceId}/metadata", "manageSource"),
@@ -602,6 +607,7 @@ CONTROL_PLANE_ROUTES: list[tuple[str, str, str]] = [
     ("GET", "/namespaces/{namespaceId}/metrics", "readMetric"),
     ("GET", "/namespaces/{namespaceId}/metrics/{name}", "readMetric"),
     ("GET", "/namespaces/{namespaceId}/export-osi", "viewSource"),
+    ("GET", "/namespaces/{namespaceId}/export-metrics", "viewSource"),
     ("GET", "/namespaces/{namespaceId}/import-jobs/{jobId}", "viewSource"),
     # Metric service — authoring / writes
     ("POST", "/namespaces/{namespaceId}/metrics", "manageMetric"),
@@ -611,6 +617,14 @@ CONTROL_PLANE_ROUTES: list[tuple[str, str, str]] = [
     ("POST", "/namespaces/{namespaceId}/bulk-delete-metrics", "manageMetric"),
     ("POST", "/namespaces/{namespaceId}/import-osi", "manageMetric"),
     ("POST", "/namespaces/{namespaceId}/import-osi/upload-url", "manageMetric"),
+    ("POST", "/namespaces/{namespaceId}/import-metrics", "manageMetric"),
+    # Metric service — EvaluateMetrics and its discovery reads; the governed-model import writes
+    ("POST", "/namespaces/{namespaceId}/evaluate-metrics", "readMetric"),
+    ("POST", "/namespaces/{namespaceId}/evaluate-metrics/compile", "readMetric"),
+    ("GET", "/namespaces/{namespaceId}/evaluate-metrics/catalog", "readMetric"),
+    ("GET", "/namespaces/{namespaceId}/segments", "readMetric"),
+    ("GET", "/namespaces/{namespaceId}/segments/{segmentId}", "readMetric"),
+    ("DELETE", "/namespaces/{namespaceId}/segments/{segmentId}", "manageMetric"),  # authoring
     # Ontology induction
     ("POST", "/namespaces/{namespaceId}/induce", "manageOntology"),
     ("GET", "/namespaces/{namespaceId}/induce/jobs", "viewOntology"),
@@ -624,6 +638,49 @@ CONTROL_PLANE_ROUTES: list[tuple[str, str, str]] = [
     ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/validate/jobs/{jobId}", "viewOntology"),
     ("POST", "/namespaces/{namespaceId}/proposals/update", "manageOntology"),
     ("POST", "/namespaces/{namespaceId}/proposals/reject", "manageOntology"),
+    # Ontology designer (a draft is the proposal's ontology: reads → viewOntology, edits → manageOntology)
+    ("POST", "/namespaces/{namespaceId}/proposals/{proposalId}/studio", "manageOntology"),
+    ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/studio", "viewOntology"),
+    ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/graph", "viewOntology"),
+    ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/term", "viewOntology"),
+    ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/terms", "viewOntology"),
+    ("POST", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/changes", "manageOntology"),
+    ("POST", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/undo", "manageOntology"),
+    ("POST", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/redo", "manageOntology"),
+    ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/history", "viewOntology"),
+    ("POST", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/rebase", "manageOntology"),
+    ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/accept-preview", "viewOntology"),
+    # Ontology designer assistant
+    ("POST", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/messages", "manageOntology"),
+    ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/events", "viewOntology"),
+    ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/changesets", "viewOntology"),
+    (
+        "GET",
+        "/namespaces/{namespaceId}/proposals/{proposalId}/studio/changesets/{changeSetId}/preview",
+        "viewOntology",
+    ),
+    (
+        "POST",
+        "/namespaces/{namespaceId}/proposals/{proposalId}/studio/changesets/{changeSetId}/apply",
+        "manageOntology",
+    ),
+    (
+        "POST",
+        "/namespaces/{namespaceId}/proposals/{proposalId}/studio/changesets/{changeSetId}/discard",
+        "manageOntology",
+    ),
+    # Ontology designer checks, queries and questions; both query consoles are ontology tools
+    ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/checks", "viewOntology"),
+    ("POST", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/queries", "viewOntology"),
+    (
+        "POST",
+        "/namespaces/{namespaceId}/proposals/{proposalId}/studio/questions/{questionId}/check",
+        "manageOntology",
+    ),
+    ("GET", "/namespaces/{namespaceId}/studio/questions", "viewOntology"),
+    ("PUT", "/namespaces/{namespaceId}/studio/questions/{questionId}", "manageOntology"),
+    ("DELETE", "/namespaces/{namespaceId}/studio/questions/{questionId}", "manageOntology"),
+    ("POST", "/namespaces/{namespaceId}/sparql", "viewOntology"),
     # Ontology graph + catalog (ontology schema: class/property names → viewOntology)
     ("GET", "/namespaces/{namespaceId}/ontologies", "viewOntology"),
     ("DELETE", "/namespaces/{namespaceId}/ontologies", "manageOntology"),
@@ -639,6 +696,11 @@ CONTROL_PLANE_ROUTES: list[tuple[str, str, str]] = [
     ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/infer-constraints/jobs/{jobId}", "viewOntology"),
     # DescribeSchema is an ontology-vocabulary dump → hard-denied to a schema-blind role
     ("GET", "/namespaces/{namespaceId}/schema", "viewOntology"),
+    # Ontology versions (reads of the ontology → viewOntology)
+    ("GET", "/namespaces/{namespaceId}/ontology/versions", "viewOntology"),
+    ("GET", "/namespaces/{namespaceId}/ontology/versions/{version}", "viewOntology"),
+    ("POST", "/namespaces/{namespaceId}/ontology/versions/{version}/deploy", "manageOntology"),
+    ("GET", "/namespaces/{namespaceId}/ontology/deployments/{deploymentId}", "viewOntology"),
 ]
 
 
@@ -681,6 +743,14 @@ _ANALYST_REACHABLE_GETS = {
     "/grants",
     "/namespaces/{namespaceId}/metrics",
     "/namespaces/{namespaceId}/metrics/{name}",
+    # The catalog returns stored bodies, which it withholds from schema-blind callers
+    # (evaluate_catalog.py, withhold_catalog_schema); the route stays with POST evaluate-metrics, see
+    # test_authorizer_route_parity.py.
+    "/namespaces/{namespaceId}/evaluate-metrics/catalog",
+    # Segment descriptions carry no body; they return entityClass (a class IRI): if class IRIs count as
+    # ontology schema, move these to viewOntology.
+    "/namespaces/{namespaceId}/segments",
+    "/namespaces/{namespaceId}/segments/{segmentId}",
     "/system-health",
 }
 
@@ -688,45 +758,123 @@ _ANALYST_REACHABLE_GETS = {
 class TestMapRequestToCedar:
     """Covers _map_request_to_cedar for the live ControlPlaneService routes."""
 
-    def test_namespace_status_patch(self):
+    @pytest.mark.parametrize(
+        ("value_0", "value_1", "value_2", "namespace_id", "expected", "case_expected"),
+        [
+            pytest.param(
+                "PATCH",
+                "/namespaces/{namespaceId}/status",
+                "namespaceId",
+                "ns-1",
+                "setNamespaceStatus",
+                "ns-1",
+                id="namespace_status_patch",
+            ),
+            pytest.param(
+                "GET",
+                "/namespaces/{namespaceId}/roles",
+                "namespaceId",
+                "ns-1",
+                "viewNamespace",
+                "ns-1",
+                id="namespace_roles_get",
+            ),
+            pytest.param(
+                "POST",
+                "/namespaces/{namespaceId}/grants",
+                "namespaceId",
+                "ns-1",
+                "grantPermissions",
+                "ns-1",
+                id="namespace_grants_post",
+            ),
+            pytest.param(
+                "GET",
+                "/principals/{principalId}/grants",
+                "principalId",
+                "user-1",
+                "list",
+                "*",
+                id="principal_grants_get",
+            ),
+        ],
+    )
+    def test_namespace_status_patch_cases(self, value_0, value_1, value_2, namespace_id, expected, case_expected):
         from coa_control_plane.authorization.handler import _map_request_to_cedar
 
-        action, rtype, rid = _map_request_to_cedar("PATCH", "/namespaces/{namespaceId}/status", {"namespaceId": "ns-1"})
+        action, rtype, rid = _map_request_to_cedar(value_0, value_1, {value_2: namespace_id})
         # Status changes use a dedicated action (distinct from manageNamespace)
         # so the ARCHIVED mutation guard can still permit reactivation.
-        assert (action, rtype, rid) == ("setNamespaceStatus", "Namespace", "ns-1")
+        assert (action, rtype, rid) == (expected, "Namespace", case_expected)
 
-    def test_namespace_roles_get(self):
+    @pytest.mark.parametrize(
+        ("value_1", "expected"),
+        [
+            pytest.param("/roles", "list", id="global_roles_get"),
+            # Unmapped routes fall through to ``denyAll`` so a new endpoint that
+            pytest.param("/unknown/route", "denyAll", id="unmapped_route_defaults_to_deny"),
+        ],
+    )
+    def test_global_roles_get_cases(self, value_1, expected):
         from coa_control_plane.authorization.handler import _map_request_to_cedar
 
-        action, rtype, rid = _map_request_to_cedar("GET", "/namespaces/{namespaceId}/roles", {"namespaceId": "ns-1"})
-        assert (action, rtype, rid) == ("viewNamespace", "Namespace", "ns-1")
+        action, rtype, rid = _map_request_to_cedar("GET", value_1, {})
+        assert (action, rtype, rid) == (expected, "Namespace", "*")
 
-    def test_namespace_grants_post(self):
+    def test_rules_read_maps_to_view_ontology(self):
+        # /rules reads expose ontology SCHEMA (shape IRIs, rule
+        # bodies, property paths), so they require viewOntology — a schema-blind
+        # role (data-analyst) lacks it and is denied, consistent with the
+        # response-level scrub of conformance warnings (scrub_trace_step).
         from coa_control_plane.authorization.handler import _map_request_to_cedar
 
-        action, rtype, rid = _map_request_to_cedar("POST", "/namespaces/{namespaceId}/grants", {"namespaceId": "ns-1"})
-        assert (action, rtype, rid) == ("grantPermissions", "Namespace", "ns-1")
+        for method, path in [
+            ("GET", "/namespaces/{namespaceId}/rules"),
+            ("GET", "/namespaces/{namespaceId}/rules/{ruleId}"),
+            ("GET", "/namespaces/{namespaceId}/rules/{ruleId}/turtle"),
+            ("GET", "/namespaces/{namespaceId}/rules/infer/jobs/{jobId}"),
+            ("GET", "/namespaces/{namespaceId}/rules/import/jobs/{jobId}"),
+            ("GET", "/namespaces/{namespaceId}/rules/dry-run/jobs/{jobId}"),
+        ]:
+            action, rtype, _ = _map_request_to_cedar(method, path, {"namespaceId": "ns-1"})
+            assert (action, rtype) == ("viewOntology", "Ontology"), f"{method} {path}"
 
-    def test_global_roles_get(self):
-        from coa_control_plane.authorization.handler import _map_request_to_cedar
+    def test_every_rules_operation_in_the_model_is_schema_gated(self):
+        """Derive the /rules operations from the Smithy model so a new or moved
+        route cannot fall back to a schema-blind action: every read needs
+        viewOntology (which a data analyst does not hold) and every write needs
+        manageOntology."""
+        from coa_control_plane.authorization.handler import _PATH_MAPPING
 
-        action, rtype, rid = _map_request_to_cedar("GET", "/roles", {})
-        assert (action, rtype, rid) == ("list", "Namespace", "*")
+        smithy = Path(__file__).resolve().parents[4] / "models" / "src" / "main" / "smithy" / "rules.smithy"
+        ops = re.findall(r'@http\(method: "(\w+)", uri: "(/namespaces/\{namespaceId\}/rules[^"]*)"', smithy.read_text())
+        assert len(ops) == 15, f"parsed {len(ops)} /rules operations; parser or model changed"
+        analyst_held = _analyst_held_actions()
+        for method, path in ops:
+            pair = _PATH_MAPPING.get(path, {}).get(method)
+            assert pair is not None, f"{method} {path} is unmapped"
+            expected = ("viewOntology", "Ontology") if method == "GET" else ("manageOntology", "Ontology")
+            assert pair == expected, f"{method} {path} maps to {pair}"
+            assert pair not in analyst_held, f"{method} {path} is reachable by a data analyst"
 
-    def test_principal_grants_get(self):
-        from coa_control_plane.authorization.handler import _map_request_to_cedar
+    def test_rules_write_maps_to_manage_ontology(self):
+        # /rules writes require manageOntology — which is also in
+        # _MUTATING_ACTIONS, so the ARCHIVED-namespace guard covers them for free.
+        from coa_control_plane.authorization.handler import _MUTATING_ACTIONS, _map_request_to_cedar
 
-        action, rtype, rid = _map_request_to_cedar("GET", "/principals/{principalId}/grants", {"principalId": "user-1"})
-        assert (action, rtype, rid) == ("list", "Namespace", "*")
-
-    def test_unmapped_route_defaults_to_deny(self):
-        """Unmapped routes fall through to ``denyAll`` so a new endpoint that
-        hasn't been registered fails closed instead of inheriting read access."""
-        from coa_control_plane.authorization.handler import _map_request_to_cedar
-
-        action, rtype, rid = _map_request_to_cedar("GET", "/unknown/route", {})
-        assert (action, rtype, rid) == ("denyAll", "Namespace", "*")
+        for method, path in [
+            ("POST", "/namespaces/{namespaceId}/rules"),
+            ("PUT", "/namespaces/{namespaceId}/rules/{ruleId}"),
+            ("DELETE", "/namespaces/{namespaceId}/rules/{ruleId}"),
+            ("POST", "/namespaces/{namespaceId}/rules/draft"),
+            ("POST", "/namespaces/{namespaceId}/rules/publish"),
+            ("POST", "/namespaces/{namespaceId}/rules/infer"),
+            ("POST", "/namespaces/{namespaceId}/rules/import/upload-url"),
+            ("POST", "/namespaces/{namespaceId}/rules/import"),
+        ]:
+            action, rtype, _ = _map_request_to_cedar(method, path, {"namespaceId": "ns-1"})
+            assert (action, rtype) == ("manageOntology", "Ontology"), f"{method} {path}"
+            assert action in _MUTATING_ACTIONS, f"{method} {path} must inherit the ARCHIVED guard"
 
     @pytest.mark.parametrize("route", ["rescan-schedule", "event-rescan"])
     def test_automated_rescan_triggers_are_mutating_source_writes(self, route):
@@ -744,6 +892,22 @@ class TestMapRequestToCedar:
         assert mapped[0] in _MUTATING_ACTIONS
 
     @pytest.mark.parametrize(
+        ("value_1", "expected"),
+        [
+            # Regression: source writes must map to a Cedar action that exists in
+            pytest.param(
+                "/namespaces/{namespaceId}/sources", "manageSource", id="source_create_is_manage_not_edit_namespace"
+            ),
+            pytest.param("/namespaces/{namespaceId}/metrics", "manageMetric", id="metric_create_mapped"),
+        ],
+    )
+    def test_source_create_is_manage_not_edit_namespace_cases(self, value_1, expected):
+        from coa_control_plane.authorization.handler import _map_request_to_cedar
+
+        action, _rtype, _rid = _map_request_to_cedar("POST", value_1, {"namespaceId": "ns-1"})
+        assert action == expected
+
+    @pytest.mark.parametrize(
         ("method", "path", "expected_type"),
         [
             ("GET", "/namespaces/{namespaceId}", "Namespace"),
@@ -754,11 +918,25 @@ class TestMapRequestToCedar:
             ("PUT", "/namespaces/{namespaceId}/sources/{sourceId}/tables/{tableId}/review", "Source"),
             ("POST", "/namespaces/{namespaceId}/metrics", "Metric"),
             ("GET", "/namespaces/{namespaceId}/metrics/{name}", "Metric"),
+            ("POST", "/namespaces/{namespaceId}/evaluate-metrics", "Metric"),
+            ("POST", "/namespaces/{namespaceId}/evaluate-metrics/compile", "Metric"),
+            ("GET", "/namespaces/{namespaceId}/segments/{segmentId}", "Metric"),
+            ("POST", "/namespaces/{namespaceId}/import-metrics", "Metric"),
+            ("GET", "/namespaces/{namespaceId}/export-metrics", "Metric"),
             ("POST", "/namespaces/{namespaceId}/proposals/{proposalId}/accept", "OntologyProposal"),
             ("GET", "/namespaces/{namespaceId}/proposals", "OntologyProposal"),
+            ("POST", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/changes", "OntologyProposal"),
+            ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/graph", "OntologyProposal"),
+            ("POST", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/messages", "OntologyProposal"),
+            (
+                "POST",
+                "/namespaces/{namespaceId}/proposals/{proposalId}/studio/changesets/{changeSetId}/apply",
+                "OntologyProposal",
+            ),
             ("POST", "/namespaces/{namespaceId}/induce", "Ontology"),
             ("GET", "/namespaces/{namespaceId}/graph/search", "Ontology"),
             ("GET", "/namespaces/{namespaceId}/ontologies", "Ontology"),
+            ("POST", "/namespaces/{namespaceId}/ontology/versions/{version}/deploy", "Ontology"),
         ],
     )
     def test_routes_use_typed_resources(self, method: str, path: str, expected_type: str):
@@ -781,6 +959,20 @@ class TestMapRequestToCedar:
         action, _rtype, _rid = _map_request_to_cedar(method, path, path_params)
         assert action != "denyAll", f"{method} {path} fell through to denyAll"
         assert action == expected_action, f"{method} {path} mapped to {action}, expected {expected_action}"
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/namespaces/{namespaceId}/export-osi",
+            "/namespaces/{namespaceId}/export-metrics",
+        ],
+    )
+    def test_a_schema_blind_analyst_is_denied_every_metric_export(self, path):
+        """An export dumps metric definitions (SQL, source tables, graph definitions), so it needs viewSource,
+        which the data-analyst seed policy does not hold."""
+        from coa_control_plane.authorization.handler import _PATH_MAPPING
+
+        assert _PATH_MAPPING[path]["GET"] not in _analyst_held_actions()
 
     def test_analyst_reachable_reads_are_inventoried(self):
         """Schema-blind guard: the set of GET routes admitted by an action the
@@ -944,35 +1136,27 @@ class TestEvaluateCedarResourceNamespace:
             resource_roles=resource_roles,
         )
 
-    def test_steward_can_manage_data_source_in_own_namespace(self):
-        roles = [{"role": "data-steward", "resourceUID": self.NS}]
-        assert self._eval("manageSource", self.NS, resource_roles=roles) is True
-
-    def test_steward_can_manage_metric_in_own_namespace(self):
-        roles = [{"role": "data-steward", "resourceUID": self.NS}]
-        assert self._eval("manageMetric", self.NS, resource_roles=roles) is True
-
-    def test_analyst_can_read_metric_in_own_namespace(self):
-        roles = [{"role": "data-analyst", "resourceUID": self.NS}]
-        assert self._eval("readMetric", self.NS, resource_roles=roles) is True
-
-    def test_analyst_cannot_manage_data_source(self):
-        roles = [{"role": "data-analyst", "resourceUID": self.NS}]
-        assert self._eval("manageSource", self.NS, resource_roles=roles) is False
-
-    def test_steward_can_manage_ontology_in_own_namespace(self):
-        # DELETE /ontologies maps to manageOntology, which data-steward holds.
-        roles = [{"role": "data-steward", "resourceUID": self.NS}]
-        assert self._eval("manageOntology", self.NS, resource_roles=roles) is True
-
-    def test_analyst_cannot_manage_ontology(self):
-        # data-analyst is read/query only — deleting an ontology stays denied.
-        roles = [{"role": "data-analyst", "resourceUID": self.NS}]
-        assert self._eval("manageOntology", self.NS, resource_roles=roles) is False
-
-    def test_owner_can_manage_ontology(self):
-        roles = [{"role": "namespace-owner", "resourceUID": self.NS}]
-        assert self._eval("manageOntology", self.NS, resource_roles=roles) is True
+    @pytest.mark.parametrize(
+        ("role", "value_3", "expected"),
+        [
+            pytest.param("data-steward", "manageSource", True, id="steward_can_manage_data_source_in_own_namespace"),
+            pytest.param("data-steward", "manageMetric", True, id="steward_can_manage_metric_in_own_namespace"),
+            pytest.param("data-analyst", "readMetric", True, id="analyst_can_read_metric_in_own_namespace"),
+            pytest.param("data-analyst", "manageSource", False, id="analyst_cannot_manage_data_source"),
+            # DELETE /ontologies maps to manageOntology; data-steward holds it, so
+            # deleting an ontology must be permitted. Regression for the missing
+            # DELETE route mapping that formerly fell through to denyAll and blocked
+            # the steward.
+            pytest.param("data-steward", "manageOntology", True, id="steward_can_manage_ontology_in_own_namespace"),
+            # data-analyst is read/query only — deleting an ontology stays denied.
+            pytest.param("data-analyst", "manageOntology", False, id="analyst_cannot_manage_ontology"),
+            pytest.param("namespace-owner", "manageOntology", True, id="owner_can_manage_ontology"),
+            pytest.param("namespace-owner", "manageSource", True, id="owner_can_manage_data_source"),
+        ],
+    )
+    def test_steward_can_manage_data_source_in_own_namespace_cases(self, role, value_3, expected):
+        roles = [{"role": role, "resourceUID": self.NS}]
+        assert self._eval(value_3, self.NS, resource_roles=roles) is expected
 
     def test_platform_admin_can_manage_ontology(self):
         assert self._eval("manageOntology", self.NS, global_roles=["platform-admin"]) is True
@@ -980,10 +1164,6 @@ class TestEvaluateCedarResourceNamespace:
     def test_steward_cannot_manage_other_namespace(self):
         roles = [{"role": "data-steward", "resourceUID": self.NS}]
         assert self._eval("manageSource", self.OTHER_NS, resource_roles=roles) is False
-
-    def test_owner_can_manage_data_source(self):
-        roles = [{"role": "namespace-owner", "resourceUID": self.NS}]
-        assert self._eval("manageSource", self.NS, resource_roles=roles) is True
 
     def test_platform_admin_can_manage_metric(self):
         assert self._eval("manageMetric", self.NS, global_roles=["platform-admin"]) is True
@@ -1092,19 +1272,24 @@ class TestAuthorizerMetrics:
 
         mock_emit.assert_called_once_with(reason="token_validation_error")
 
+    @pytest.mark.parametrize("principal", ["", "   "], ids=["empty", "blank"])
     @patch(f"{_H}._check_cache_version")
     @patch(f"{_H}.emit_authorizer_error")
-    def test_empty_principal_emits_authorizer_error(self, mock_emit, mock_cache_check, env_vars, apigw_event):
+    def test_empty_principal_emits_authorizer_error(
+        self, mock_emit, mock_cache_check, env_vars, apigw_event, principal
+    ):
+        """A blank principal is no principal: the API proxy would forward no X-Coa-Principal for it."""
         from coa_control_plane.authorization.handler import handler
 
         empty_result = TokenValidationResult(
-            principal_id="", sub="", email="", groups=[], token_type=TokenType.JWT, claims={}
+            principal_id=principal, sub="", email="", groups=[], token_type=TokenType.JWT, claims={}
         )
         with patch(f"{_H}._get_token_authorizer") as mock_get_auth:
             mock_get_auth.return_value.validate.return_value = empty_result
-            handler(apigw_event, None)
+            result = handler(apigw_event, None)
 
         mock_emit.assert_called_once_with(reason="no_principal")
+        assert result["principalId"] == "" and result["policyDocument"]["Statement"][0]["Effect"] == "Deny"
 
     @patch(f"{_H}._check_cache_version")
     @patch(f"{_H}.emit_authorizer_error")
@@ -1488,6 +1673,36 @@ class TestMetricSchemaVisibilityContext:
         checks = mock_batch.call_args.args[2]
         assert checks == [("viewSource", "Source", _NS), ("viewOntology", "Ontology", _NS)]
 
+    @pytest.mark.parametrize(
+        ("method", "resource", "params"),
+        [
+            ("GET", "/namespaces/{namespaceId}/export-osi", {"namespaceId": _NS}),
+            ("GET", "/namespaces/{namespaceId}/export-metrics", {"namespaceId": _NS}),
+            ("GET", "/namespaces/{namespaceId}/import-jobs/{jobId}", {"namespaceId": _NS, "jobId": "j1"}),
+            ("PUT", "/namespaces/{namespaceId}/metrics/{name}", {"namespaceId": _NS, "name": "m"}),
+            ("POST", "/namespaces/{namespaceId}/metrics/validate", {"namespaceId": _NS}),
+        ],
+    )
+    @patch(f"{_H}._check_cache_version")
+    @patch(f"{_H}._evaluate_cedar", return_value=True)
+    @patch(f"{_H}._resolve_roles", return_value=([], [{"role": "r", "resourceUID": _NS}]))
+    @patch(f"{_H}.DynamoDBDAO")
+    def test_every_metric_route_carries_both_flags(
+        self, mock_dao, mock_resolve, mock_cedar, mock_cache, method, resource, params, env_vars, valid_result
+    ):
+        """Missing flags would read as full rights, so viewSource without viewOntology is sent on every route."""
+        from coa_control_plane.authorization.handler import handler
+
+        with (
+            patch(f"{_H}.evaluate_batch", side_effect=_batch({"viewSource"})),
+            patch(f"{_H}._get_token_authorizer") as mock_auth,
+        ):
+            mock_auth.return_value.validate.return_value = valid_result
+            result = handler(_archived_event(method, resource, params), None)
+
+        assert result["policyDocument"]["Statement"][0]["Effect"] == "Allow"
+        assert (result["context"].get("canViewSource"), result["context"].get("canViewOntology")) == ("true", "false")
+
     @patch(f"{_H}._check_cache_version")
     @patch(f"{_H}._evaluate_cedar", return_value=True)
     @patch(f"{_H}._resolve_roles", return_value=([], [{"role": "r", "resourceUID": _NS}]))
@@ -1706,3 +1921,95 @@ class TestGrantListingSchemaVisibilityContext:
             result = handler(event, None)
         assert result["policyDocument"]["Statement"][0]["Effect"] == "Allow"
         assert result["context"]["viewSourceNamespaces"] == ""
+
+
+# Every read of the Ontology designer and of what it opens onto (the draft, the
+# assistant's chat and change sets, checks, competency questions, versions and
+# deployments) and both SPARQL consoles. Each returns ontology
+# schema, so each is gated on viewOntology.
+_ONTOLOGY_DESIGNER_READS: list[tuple[str, str]] = [
+    ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/studio"),
+    ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/graph"),
+    ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/term"),
+    ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/terms"),
+    ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/history"),
+    ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/accept-preview"),
+    ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/events"),
+    ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/changesets"),
+    ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/changesets/{changeSetId}/preview"),
+    ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/checks"),
+    ("POST", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/queries"),
+    ("GET", "/namespaces/{namespaceId}/studio/questions"),
+    ("POST", "/namespaces/{namespaceId}/sparql"),
+    ("GET", "/namespaces/{namespaceId}/ontology/versions"),
+    ("GET", "/namespaces/{namespaceId}/ontology/versions/{version}"),
+    ("GET", "/namespaces/{namespaceId}/ontology/deployments/{deploymentId}"),
+]
+
+
+@pytest.mark.usefixtures("real_policy_loading")
+class TestOntologyDesignerReadsNeedViewOntology:
+    """Run through the real handler and seed policies, a schema-blind data-analyst
+    is denied every designer, version, deployment and
+    competency-question read and both SPARQL consoles, while a data-steward and a
+    platform-viewer, who hold viewOntology, are allowed them (ADR:
+    decompose-viewnamespace-schema-visibility)."""
+
+    @staticmethod
+    def _effect(method: str, resource: str, valid_result, *, global_roles=None, resource_roles=None) -> str:
+        from coa_control_plane.authorization.handler import handler
+
+        event = _archived_event(method, resource, {"namespaceId": _NS})
+        with (
+            patch(f"{_H}._check_cache_version"),
+            patch(f"{_H}._resolve_roles", return_value=(global_roles or [], resource_roles or [])),
+            patch(f"{_H}.DynamoDBDAO", return_value=_FakeRolesDao()),
+            patch(f"{_H}._get_token_authorizer") as mock_auth,
+        ):
+            mock_auth.return_value.validate.return_value = valid_result
+            result = handler(event, None)
+        return result["policyDocument"]["Statement"][0]["Effect"]
+
+    @pytest.mark.parametrize(("method", "resource"), _ONTOLOGY_DESIGNER_READS)
+    def test_data_analyst_is_denied(self, method: str, resource: str, env_vars, valid_result):
+        roles = [{"role": "data-analyst", "resourceUID": _NS}]
+        assert self._effect(method, resource, valid_result, resource_roles=roles) == "Deny"
+
+    @pytest.mark.parametrize(("method", "resource"), _ONTOLOGY_DESIGNER_READS)
+    def test_data_steward_is_allowed(self, method: str, resource: str, env_vars, valid_result):
+        roles = [{"role": "data-steward", "resourceUID": _NS}]
+        assert self._effect(method, resource, valid_result, resource_roles=roles) == "Allow"
+
+    @pytest.mark.parametrize(("method", "resource"), _ONTOLOGY_DESIGNER_READS)
+    def test_platform_viewer_is_allowed(self, method: str, resource: str, env_vars, valid_result):
+        assert self._effect(method, resource, valid_result, global_roles=["platform-viewer"]) == "Allow"
+
+    def test_the_analyst_keeps_the_namespace_and_its_queries(self, env_vars, valid_result):
+        # Positive control: the denials above are specific to ontology schema, not a
+        # broken grant -- the same analyst still reads the namespace and runs a query.
+        roles = [{"role": "data-analyst", "resourceUID": _NS}]
+        assert self._effect("GET", "/namespaces/{namespaceId}", valid_result, resource_roles=roles) == "Allow"
+        assert self._effect("POST", "/namespaces/{namespaceId}/query", valid_result, resource_roles=roles) == "Allow"
+
+    def test_every_designer_read_is_listed(self):
+        """A designer, version, deployment or console route that is not a
+        manageOntology write must be listed above, so a new read is checked too."""
+        from coa_control_plane.authorization.handler import _PATH_MAPPING
+
+        designer = ("/studio", "/ontology/versions", "/ontology/deployments", "/sparql")
+        reads = {
+            (method, path)
+            for path, methods in _PATH_MAPPING.items()
+            if any(part in path for part in designer)
+            for method, (action, _rtype) in methods.items()
+            if action != "manageOntology"
+        }
+        assert reads == set(_ONTOLOGY_DESIGNER_READS)
+
+
+@pytest.mark.unit
+def test_mutating_actions_are_shared_with_mcp() -> None:
+    from coa_authorization.namespace_lifecycle import MUTATING_ACTIONS
+    from coa_control_plane.authorization import handler
+
+    assert handler._MUTATING_ACTIONS is MUTATING_ACTIONS

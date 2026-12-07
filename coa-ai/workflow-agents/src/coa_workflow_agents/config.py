@@ -19,6 +19,9 @@ from pydantic_settings import BaseSettings
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
+# Where the review files are written (``SCL_REVIEW_DIR``), relative to the working directory unless absolute.
+DEFAULT_REVIEW_DIR = "coa-reviews"
+
 _LOOPBACK_NETLOCS = ("127.0.0.1", "localhost", "[::1]")
 # Host headers the server always accepts (FastMCP's ``host:*`` means any port).
 LOOPBACK_HOSTS = tuple(f"{host}:*" for host in _LOOPBACK_NETLOCS)
@@ -80,6 +83,11 @@ class WorkflowAgentsConfig(BaseSettings):
     mcp_allowed_hosts: str = ""
     # Case-insensitive; WARN and FATAL mean WARNING and CRITICAL.
     log_level: LogLevel = Field(default="INFO", validation_alias="LOG_LEVEL")
+
+    # ── Review files ─────────────────────────────────────────────────
+    # The directory the review tools write to and read from, created on first use with mode 0700. The tools
+    # never take a path, so nothing outside it is touched.
+    review_dir: str = DEFAULT_REVIEW_DIR
 
     # ── Run limits ───────────────────────────────────────────────────
     # The run's deadline for polls; the call's backstop fires BACKSTOP_GRACE_S later (server.py).

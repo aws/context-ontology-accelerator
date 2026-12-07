@@ -11,6 +11,7 @@ import {
   ApiStack,
   INTENTIONALLY_STUBBED,
 } from "../../lib/stacks/services/api-stack";
+import { apiSsmPathHandlers, DATA_LAYER_PATHS } from "../../lib/api-routes";
 import { DEFAULT_RESOURCE_PREFIX, DEFAULT_ENV } from "../../lib/constants";
 import { Paths } from "../../lib/paths";
 import { readOpenApiSpec } from "../../lib/utils/api-utils";
@@ -115,6 +116,39 @@ describe("ApiStack authorizer — ARCHIVED guard wiring", () => {
   });
 });
 
+describe("ApiStack gateway responses", () => {
+  it("let a browser read API Gateway's own x-amzn-ErrorType on DEFAULT_4XX and DEFAULT_5XX", () => {
+    const app = new cdk.App({ context: TEST_CONTEXT });
+    const depStack = new cdk.Stack(app, "DepStack", {
+      env: { account: "123456789012", region: "us-east-1" },
+    });
+    const vpc = new ec2.Vpc(depStack, "Vpc");
+    const template = Template.fromStack(
+      new ApiStack(app, "TestApi", {
+        env: { account: "123456789012", region: "us-east-1" },
+        allowedOrigin: "*",
+        vpc,
+        ...mkTestSgs(depStack, vpc),
+        rolesTable: mkTestTable(depStack, "Roles"),
+        resourceRoleMappingsTable: mkTestTable(depStack, "RRM"),
+        cacheInvalidationTable: mkTestTable(depStack, "Cache"),
+      }),
+    );
+    const responses = Object.values(
+      template.findResources("AWS::ApiGateway::GatewayResponse"),
+    );
+    expect(
+      responses.map((r) => r.Properties.ResponseType as string).sort(),
+    ).toEqual(["DEFAULT_4XX", "DEFAULT_5XX"]);
+    for (const response of responses) {
+      const exposed = Object.entries(
+        response.Properties.ResponseParameters as Record<string, string>,
+      ).filter(([key]) => key.endsWith(".Access-Control-Expose-Headers"));
+      expect(exposed.map(([, value]) => value)).toEqual(["'x-amzn-ErrorType'"]);
+    }
+  });
+});
+
 describe("ApiStack OE monitoring", () => {
   let template: Template;
 
@@ -212,6 +246,61 @@ describe("ApiStack WAF WebACL", () => {
     // headroom before a deploy is rejected outright.
     const size = Buffer.byteLength(JSON.stringify(mkApi().toJSON()));
     expect(size).toBeLessThan(900 * 1024);
+  });
+
+  it("inlines the spec without modelled examples or operation and schema descriptions", () => {
+    // Examples and the operation and schema descriptions are left out to keep
+    // the template under its size budget; API Gateway uses none of them for
+    // routing or validation, and the generated openapi.json (the API
+    // reference) keeps them all.
+    const body = Object.values(
+      mkApi().findResources("AWS::ApiGateway::RestApi"),
+    )[0].Properties.Body;
+    const operations = Object.values<Record<string, Record<string, unknown>>>(
+      body.paths,
+    ).flatMap((methods) => Object.values(methods));
+    const parameters = operations.flatMap(
+      (op) => (op.parameters as Record<string, unknown>[] | undefined) ?? [],
+    );
+    const mediaTypes = operations.flatMap((op) => {
+      const contents = [
+        (
+          op.requestBody as
+            | { content?: Record<string, Record<string, unknown>> }
+            | undefined
+        )?.content,
+        ...Object.values(
+          (op.responses as
+            | Record<
+                string,
+                { content?: Record<string, Record<string, unknown>> }
+              >
+            | undefined) ?? {},
+        ).map((r) => r.content),
+      ];
+      return contents.flatMap((c) =>
+        Object.values<Record<string, unknown>>(c ?? {}),
+      );
+    });
+    expect(parameters.length).toBeGreaterThan(0);
+    expect(mediaTypes.length).toBeGreaterThan(0);
+    for (const holder of [...parameters, ...mediaTypes]) {
+      expect("examples" in holder || "example" in holder).toBe(false);
+    }
+    expect(operations.some((op) => "description" in op)).toBe(false);
+    const schemas = Object.values<Record<string, unknown>>(
+      body.components.schemas,
+    );
+    expect(schemas.length).toBeGreaterThan(0);
+    expect(schemas.some((schema) => "description" in schema)).toBe(false);
+    // The API reference keeps them.
+    const reference = readOpenApiSpec(Paths.controlPlaneOpenApiSpec, {});
+    const referenced = Object.values<Record<string, Record<string, unknown>>>(
+      reference.paths,
+    ).flatMap((methods) => Object.values(methods));
+    expect(referenced.some((op) => typeof op.description === "string")).toBe(
+      true,
+    );
   });
 
   it("auto-creates a REGIONAL WebACL with the Common Rule Set when no ARN is given", () => {
@@ -317,6 +406,82 @@ describe("ApiStack request throttling", () => {
         Match.objectLike({
           HttpMethod: "POST",
           ResourcePath: "/~1namespaces~1{namespaceId}~1induce",
+          ThrottlingRateLimit: 5,
+          ThrottlingBurstLimit: 10,
+        }),
+      ]),
+    });
+  });
+
+  describe("ontology version routes", () => {
+    // A version deploy starts a graph swap and an embedding rebuild. Asserted on
+    // the stage, not the constant: a route missing from the served spec is
+    // skipped without a throttle.
+    let template: Template;
+    beforeAll(() => {
+      template = mkApi();
+    });
+
+    it.each([
+      ["POST", "/namespaces/{namespaceId}/ontology/versions/{version}/deploy"],
+    ])("applies the per-method throttle to %s %s", (method, route) => {
+      template.hasResourceProperties("AWS::ApiGateway::Stage", {
+        MethodSettings: Match.arrayWith([
+          Match.objectLike({
+            HttpMethod: method,
+            ResourcePath: `/${route.replaceAll("/", "~1")}`,
+            ThrottlingRateLimit: 5,
+            ThrottlingBurstLimit: 10,
+          }),
+        ]),
+      });
+    });
+  });
+
+  it("applies the per-method throttle to POST /evaluate-metrics", () => {
+    // Each call runs composed SQL on the customer's warehouse within the
+    // request (more than one statement for members and grouped reads), so it
+    // gets the expensive-operation ceiling, not only the stage-wide one.
+    const template = mkApi();
+    template.hasResourceProperties("AWS::ApiGateway::Stage", {
+      MethodSettings: Match.arrayWith([
+        Match.objectLike({
+          HttpMethod: "POST",
+          ResourcePath: "/~1namespaces~1{namespaceId}~1evaluate-metrics",
+          ThrottlingRateLimit: 5,
+          ThrottlingBurstLimit: 10,
+        }),
+      ]),
+    });
+  });
+
+  it.each(["import-metrics"])(
+    "applies the per-method throttle to the synchronous import POST /%s",
+    (route) => {
+      // Each parses and writes a whole uploaded file inside one API call, as
+      // import-osi does, so it gets the same low ceiling.
+      const template = mkApi();
+      template.hasResourceProperties("AWS::ApiGateway::Stage", {
+        MethodSettings: Match.arrayWith([
+          Match.objectLike({
+            HttpMethod: "POST",
+            ResourcePath: `/~1namespaces~1{namespaceId}~1${route.replaceAll("/", "~1")}`,
+            ThrottlingRateLimit: 5,
+            ThrottlingBurstLimit: 10,
+          }),
+        ]),
+      });
+    },
+  );
+
+  it("throttles GET /export-metrics per method (whole-namespace read)", () => {
+    // It reads and serializes every readable object of the namespace in one call.
+    const template = mkApi();
+    template.hasResourceProperties("AWS::ApiGateway::Stage", {
+      MethodSettings: Match.arrayWith([
+        Match.objectLike({
+          HttpMethod: "GET",
+          ResourcePath: "/~1namespaces~1{namespaceId}~1export-metrics",
           ThrottlingRateLimit: 5,
           ThrottlingBurstLimit: 10,
         }),
@@ -461,12 +626,15 @@ describe("ApiStack cache invalidation stream handler", () => {
   });
 });
 
-describe("ApiStack GET /health", () => {
+describe("ApiStack REST integrations", () => {
   // The stack passes no ssmPathHandlers here, so every spec path except
   // /health resolves to the 501 stub. That is exactly the "before" state this
   // block asserts /health has been lifted out of.
-  const mkStack = (allowedOrigin = "https://app.example.com") => {
-    const app = new cdk.App({ context: TEST_CONTEXT });
+  const mkStack = (
+    allowedOrigin = "https://app.example.com",
+    context: Record<string, unknown> = {},
+  ) => {
+    const app = new cdk.App({ context: { ...TEST_CONTEXT, ...context } });
     const depStack = new cdk.Stack(app, "DepStack", {
       env: { account: "123456789012", region: "us-east-1" },
     });
@@ -493,6 +661,81 @@ describe("ApiStack GET /health", () => {
 
   const healthGet = (stack: ApiStack): Record<string, any> =>
     specBody(stack).paths["/health"].get;
+
+  it.each([
+    [{}, undefined, undefined],
+    [
+      { api_endpoint_type: "REGIONAL", query_integration_timeout_s: "120" },
+      ["REGIONAL"],
+      120000,
+    ],
+  ])(
+    "configures the endpoint and the two metric integrations for %j",
+    (context, types, timeout) => {
+      const template = Template.fromStack(
+        mkStack(undefined, context as Record<string, unknown>),
+      );
+      const [api] = Object.values(
+        template.findResources("AWS::ApiGateway::RestApi"),
+      );
+      expect(api.Properties.EndpointConfiguration?.Types).toEqual(types);
+      const selected = ["evaluate-metrics", "evaluate-metrics/compile"].map(
+        (suffix) => `/namespaces/{namespaceId}/${suffix}`,
+      );
+      for (const path of selected) {
+        expect(
+          api.Properties.Body.paths[path].post[
+            "x-amazon-apigateway-integration"
+          ].timeoutInMillis,
+        ).toBe(timeout);
+      }
+      for (const [path, operations] of Object.entries<any>(
+        api.Properties.Body.paths,
+      )) {
+        for (const [method, operation] of Object.entries<any>(operations)) {
+          if (method !== "post" || !selected.includes(path)) {
+            expect(
+              operation["x-amazon-apigateway-integration"]?.timeoutInMillis,
+            ).toBeUndefined();
+          }
+        }
+      }
+    },
+  );
+
+  it("creates a new stage deployment for a changed query timeout", () => {
+    const stageDeployment = (seconds: number) => {
+      const template = Template.fromStack(
+        mkStack(undefined, {
+          api_endpoint_type: "REGIONAL",
+          query_integration_timeout_s: seconds,
+        }),
+      );
+      const [id] = Object.keys(
+        template.findResources("AWS::ApiGateway::Deployment"),
+      );
+      template.hasResourceProperties("AWS::ApiGateway::Stage", {
+        DeploymentId: { Ref: id },
+      });
+      return id;
+    };
+    expect(stageDeployment(29)).not.toBe(stageDeployment(120));
+  });
+
+  it.each([
+    { query_integration_timeout_s: "30" },
+    { api_endpoint_type: "EDGE", query_integration_timeout_s: "120" },
+    { api_endpoint_type: "REGIONAL", query_integration_timeout_s: "121" },
+    { api_endpoint_type: "REGIONAL", query_integration_timeout_s: "29.5" },
+    { query_integration_timeout_s: "28" },
+    { api_endpoint_type: "REGIONAL", query_integration_timeout_s: [60] },
+    { api_endpoint_type: ["REGIONAL"] },
+    { api_endpoint_type: "unknown" },
+  ])("rejects incompatible API integration configuration %j", (context) => {
+    expect(() => mkStack(undefined, context)).toThrow(
+      /api_endpoint_type|query_integration_timeout_s/,
+    );
+  });
 
   it("answers from a mock, not the 501 stub Lambda", () => {
     const integration = healthGet(mkStack())["x-amazon-apigateway-integration"];
@@ -655,6 +898,19 @@ describe("Data-layer API authentication", () => {
     expect(unsecured).toEqual(["GET /health"]);
     expect(operations).toBeGreaterThan(50);
   });
+
+  it("answers a CORS preflight on every path, the data layer's too", () => {
+    // The Ontology designer's Query tab calls POST /namespaces/{namespaceId}/sparql
+    // from the browser; without OPTIONS the preflight got API Gateway's 403.
+    const paths = deployed().paths as Record<string, any>;
+    const missing = Object.keys(paths).filter((p) => !paths[p].options);
+    expect(missing).toEqual([]);
+    expect(
+      paths["/namespaces/{namespaceId}/sparql"].options[
+        "x-amazon-apigateway-integration"
+      ].type,
+    ).toBe("mock");
+  });
 });
 
 describe("ApiStack 501-stub guard", () => {
@@ -683,7 +939,10 @@ describe("ApiStack 501-stub guard", () => {
     ];
   };
 
-  const synth = (ssmPathHandlers?: Record<string, string>) => {
+  const synth = (
+    ssmPathHandlers?: Record<string, string>,
+    extraStubbedPaths?: readonly string[],
+  ) => {
     const app = new cdk.App({ context: TEST_CONTEXT });
     const depStack = new cdk.Stack(app, "DepStack", {
       env: { account: "123456789012", region: "us-east-1" },
@@ -700,6 +959,7 @@ describe("ApiStack 501-stub guard", () => {
         resourceRoleMappingsTable: mkTable("RRM"),
         cacheInvalidationTable: mkTable("Cache"),
         ssmPathHandlers,
+        extraStubbedPaths,
       });
   };
 
@@ -751,11 +1011,127 @@ describe("ApiStack 501-stub guard", () => {
     );
   });
 
+  it("accepts the app's own wiring", () => {
+    expect(synth(apiSsmPathHandlers("coa"))).not.toThrow();
+  });
+
+  it("accepts the app's wiring without the Playground when its paths are declared stubbed", () => {
+    expect(
+      synth(apiSsmPathHandlers("coa", { playground: false }), DATA_LAYER_PATHS),
+    ).not.toThrow();
+  });
+
+  it("still fails synth on an unwired path that is not declared stubbed", () => {
+    const sourcesPath = "/namespaces/{namespaceId}/sources";
+    expect(
+      synth(fullWiring([sourcesPath, ...DATA_LAYER_PATHS]), DATA_LAYER_PATHS),
+    ).toThrow(/would fall through to the 501 stub.*\/sources(?!\/)/s);
+  });
+
+  it("fails synth when a declared-stubbed path is wired", () => {
+    const schemaPath = "/namespaces/{namespaceId}/schema";
+    expect(synth(fullWiring(), [schemaPath])).toThrow(
+      /declared stubbed.*namespaces\/\{namespaceId\}\/schema/s,
+    );
+  });
+
+  it("fails synth when a handler names a path the spec does not have", () => {
+    // Such a key was ignored, so a stale spec or a
+    // dropped Smithy operation shipped the API without the route.
+    const missing = "/namespaces/{namespaceId}/no-such-route";
+    expect(specPaths()).not.toContain(missing);
+    expect(
+      synth({ ...fullWiring(), [missing]: "/coa/dev/some/api-fn-arn" }),
+    ).toThrow(/not in the OpenAPI spec.*no-such-route/s);
+  });
+
+  it("fails synth when a declared-stubbed path is not in the spec", () => {
+    const missing = "/namespaces/{namespaceId}/no-such-route";
+    expect(synth(fullWiring(), [missing])).toThrow(
+      /not in the OpenAPI spec.*no-such-route/s,
+    );
+  });
+
+  it("names only spec paths in the app's route map, with and without the Playground", () => {
+    const spec = new Set(specPaths());
+    for (const playground of [true, false]) {
+      const unknown = Object.keys(
+        apiSsmPathHandlers("coa", { playground }),
+      ).filter((p) => !spec.has(p));
+      expect([playground, unknown]).toEqual([playground, []]);
+    }
+  });
+
   it("stays quiet when no wiring was supplied at all", () => {
     // Most tests in this file construct the stack to assert on the authorizer or
     // the WAF and pass no handlers. For them every path stubs, which is correct.
     expect(synth()).not.toThrow();
   });
+});
+
+describe("ApiStack EvaluateMetrics routes", () => {
+  const METRIC_PATHS = [
+    "/namespaces/{namespaceId}/evaluate-metrics",
+    "/namespaces/{namespaceId}/evaluate-metrics/catalog",
+    "/namespaces/{namespaceId}/evaluate-metrics/compile",
+    "/namespaces/{namespaceId}/segments",
+    "/namespaces/{namespaceId}/segments/{segmentId}",
+    "/namespaces/{namespaceId}/import-metrics",
+  ];
+
+  let body: { paths: Record<string, Record<string, unknown>> };
+
+  beforeAll(() => {
+    const app = new cdk.App({ context: TEST_CONTEXT });
+    const depStack = new cdk.Stack(app, "DepStack", {
+      env: { account: "123456789012", region: "us-west-2" },
+    });
+    const vpc = new ec2.Vpc(depStack, "Vpc");
+    const mkTable = (id: string) => mkTestTable(depStack, id);
+    const template = Template.fromStack(
+      new ApiStack(app, "TestApiMetricRoutes", {
+        env: { account: "123456789012", region: "us-west-2" },
+        allowedOrigin: "*",
+        vpc,
+        ...mkTestSgs(depStack, vpc),
+        rolesTable: mkTable("Roles"),
+        resourceRoleMappingsTable: mkTable("RRM"),
+        cacheInvalidationTable: mkTable("Cache"),
+        ssmPathHandlers: apiSsmPathHandlers("coa", { playground: false }),
+        extraStubbedPaths: DATA_LAYER_PATHS,
+      }),
+    );
+    const [api] = Object.values(
+      template.findResources("AWS::ApiGateway::RestApi"),
+    );
+    body = api.Properties.Body;
+  });
+
+  it.each(METRIC_PATHS)("the deployed API has %s", (apiPath) => {
+    expect(Object.keys(body.paths)).toContain(apiPath);
+  });
+
+  it.each(METRIC_PATHS)(
+    "%s uses the named metric Lambda and its invocation role",
+    (apiPath) => {
+      const methods = Object.entries(body.paths[apiPath]).filter(
+        ([m]) => m !== "options",
+      );
+      expect(methods.length).toBeGreaterThan(0);
+      for (const [method, operation] of methods) {
+        const integration = JSON.stringify(
+          (operation as Record<string, unknown>)[
+            "x-amazon-apigateway-integration"
+          ],
+        );
+        expect([
+          method,
+          integration.includes("-metric-api"),
+          integration.includes("MetricGrantIntegrationRole"),
+        ]).toEqual([method, true, true]);
+      }
+    },
+  );
 });
 
 describe("ApiStack access log format", () => {

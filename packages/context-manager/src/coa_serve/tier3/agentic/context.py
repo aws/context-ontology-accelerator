@@ -381,6 +381,10 @@ class AccumulatedContext:
     sql_in_answer: bool = False
     # Whether the answer step may name the tables and columns behind the rows.
     schema_visible: bool = False
+    # The router flagged an enumeration over a document set ("for each X give its Y",
+    # "list every Z"). Carried to the final synthesis so it diversifies the screened
+    # window to one chunk per distinct document (Synthesizer._screen_context).
+    exhaustive: bool = False
 
     def _record_relationship_cap(self, dropped_in_merge: int) -> None:
         """Record the first relationship-cap event for this request context."""
@@ -449,19 +453,26 @@ class AccumulatedContext:
         return self.add(result)
 
     def add_document_matches(self, matches: list[dict]) -> None:
-        """Merge ``matches`` into :attr:`document_matches` by key, keeping the better entry.
+        """Merge ``matches`` into :attr:`document_matches` by source and key, keeping the better entry.
 
-        Entries are compared by their ``rank_key`` (higher is better); the merged
-        list stays sorted best first.
+        Two sources can hold the same key; their documents stay apart. Entries are
+        compared by their ``rank_key`` (higher is better); the merged list stays
+        sorted best first.
         """
-        by_key = {m.get("source_key"): m for m in self.document_matches if m.get("source_key")}
+
+        def identity(match: dict) -> tuple[str, str]:
+            # Mirrors document_tool.document_identity: (source_id, source_key). A
+            # local copy keeps this module free of the tool imports (Req 12.3).
+            return (match.get("source_id") or "", match.get("source_key") or "")
+
+        by_key = {identity(m): m for m in self.document_matches if m.get("source_key")}
         for match in matches:
-            key = match.get("source_key")
-            if not key:
+            if not match.get("source_key"):
                 continue
-            old = by_key.get(key)
+            ident = identity(match)
+            old = by_key.get(ident)
             if old is None or tuple(match.get("rank_key", ())) > tuple(old.get("rank_key", ())):
-                by_key[key] = match
+                by_key[ident] = match
         self.document_matches = sorted(by_key.values(), key=lambda m: tuple(m.get("rank_key", ())), reverse=True)
 
     def add(self, result: ToolResult) -> int:
@@ -545,6 +556,7 @@ class AccumulatedContext:
             sql_log=self.sql_log,
             sql_in_answer=self.sql_in_answer,
             schema_visible=self.schema_visible,
+            exhaustive=self.exhaustive,
         )
 
     def merge(self, other: AccumulatedContext) -> int:
@@ -617,9 +629,9 @@ class AccumulatedContext:
         """Append a compact record of one Reasoning_Step to :attr:`attempt_history`.
 
         Captures the tool, a summarized view of its inputs, how many genuinely new
-        results it produced, its status (``"succeeded"``, ``"timeout"``, ``"error"``,
-        ``"invalid_input"``, ``"unknown_tool"``), and the planner's own short
-        ``reasoning`` for the step: carrying the *why* — not just the
+        results it produced, its status (``"succeeded"``, ``"degraded"``, ``"timeout"``,
+        ``"error"``, ``"invalid_input"``, ``"unknown_tool"``), and the planner's own short
+        ``reasoning`` for the step (E-cheap): carrying the *why* — not just the
         what+count — lets the next planner step build on its prior intent rather
         than re-deriving it from a lossy summary. Empty reasoning is
         omitted so the record stays compact.

@@ -15,13 +15,22 @@ from functools import cache
 from typing import Any
 
 import structlog
+from coa_common.fragment_contract import body_shape_error, structural_errors
 from coa_common.sql_safety import (
+    SQLStatementCountError,
+    allowed_sql_functions,
+    blocked_function_name,
     contains_mysql_executable_comment,
     dangerous_sql_ast_reason,
     dangerous_sql_functions,
     executable_select_shape_error,
+    function_allowlist_enforced,
+    function_not_in_allowlist,
+    is_relation_source_node,
     is_trino_dialect,
+    parse_sql_for_validation,
     select_tier1_sql_expression,
+    single_sql_statement,
     table_source_reason,
 )
 
@@ -294,9 +303,8 @@ def check_select_shape(sql: str, dialect: str = "") -> str | None:
 
     resolved_dialect = _resolve_dialect(dialect)
     try:
-        parsed = sqlglot.parse_one(sql, read=resolved_dialect)
-    except (sqlglot.errors.SqlglotError, RecursionError) as exc:
-        # Same exception set as check_data_modifying.
+        parsed = single_sql_statement(parse_sql_for_validation(sqlglot, sql, resolved_dialect))
+    except (SQLStatementCountError, sqlglot.errors.SqlglotError, RecursionError) as exc:
         return f"SQL expression could not be parsed ({dialect}): {exc}"
 
     if not isinstance(parsed, safe_statement_types):
@@ -307,7 +315,7 @@ def check_select_shape(sql: str, dialect: str = "") -> str | None:
             f"'SELECT {sql.strip()} FROM <source_table>'."
         )
 
-    shape_error = executable_select_shape_error(parsed)
+    shape_error = executable_select_shape_error(parsed, dialect=resolved_dialect or dialect)
     if shape_error:
         return shape_error
 
@@ -337,11 +345,30 @@ def check_select_shape(sql: str, dialect: str = "") -> str | None:
             )
 
     blocked_functions = dangerous_sql_functions(resolved_dialect or dialect)
+    allowed_functions = allowed_sql_functions(resolved_dialect or dialect)
+    enforce_allowlist = function_allowlist_enforced()
     for func in parsed.find_all(sqlglot.exp.Anonymous, sqlglot.exp.Func):
-        func_name = getattr(func, "name", "").lower()
-        if func_name in blocked_functions:
+        blocked = blocked_function_name(func, blocked_functions)
+        if blocked:
             return (
-                f"Expression uses forbidden function '{func_name}' — the serve-time SQL firewall rejects this function."
+                f"Expression uses forbidden function '{blocked}' — the serve-time SQL firewall rejects this function."
+            )
+        # Relation-source calls (row generators, TSQL legacy FROM-hints) are
+        # governed by the table-source rules above, not the function allowlist.
+        if is_relation_source_node(func):
+            continue
+        unlisted = function_not_in_allowlist(func, allowed_functions)
+        if unlisted is not None:
+            if enforce_allowlist:
+                return (
+                    f"Expression uses function '{unlisted}' which is not in the SQL function allowlist — "
+                    f"the serve-time SQL firewall rejects functions it does not recognise."
+                )
+            logger.warning(
+                "metric_sql_function_not_in_allowlist",
+                function=unlisted,
+                dialect=resolved_dialect or dialect,
+                policy="log",
             )
 
     return None
@@ -365,6 +392,53 @@ def check_tier1_execution_shape(dialects: list[dict[str, Any]]) -> str | None:
     return None
 
 
+def _check_expression_xor_fragment(has_expression: bool, has_fragment: bool) -> ValidationCheck:
+    """A metric must be exactly one of a full-statement expression or a typed fragment."""
+    error = body_shape_error(has_expression, has_fragment)
+    if error is not None:
+        return ValidationCheck(check="metric_body", severity=Severity.ERROR, passed=False, message=error)
+    return ValidationCheck(check="metric_body", severity=Severity.ERROR, passed=True, message="Metric body shape valid")
+
+
+def _check_member_grain(
+    fragment: dict[str, Any], data_source_id: str, source_table: str, lookup: DataSourceLookup
+) -> list[ValidationCheck]:
+    """Warn when the member table is not keyed on the member key (members span several rows).
+
+    Conditions are evaluated per member (any of its rows), so answers stay correct — but
+    the author should know that, e.g., "customers in sao paulo" then means "has SOME row in
+    sao paulo". Uses the primary key the scan recorded; silent when it is unknown.
+    """
+    member_col = str(fragment.get("memberKey", "")).split(".", 1)[-1]
+    pk = lookup.get_primary_key(data_source_id, source_table)
+    if not member_col or not pk or [c.lower() for c in pk] == [member_col.lower()]:
+        return []
+    return [
+        ValidationCheck(
+            check="member_grain",
+            severity=Severity.WARNING,
+            passed=False,
+            message=(
+                f"Table {source_table!r} is keyed on {', '.join(pk)}, not the member key {member_col!r}: "
+                f"one member can span several rows. Conditions are evaluated per member (any of its "
+                f"rows), so member attributes mean 'has some row with that value'."
+            ),
+        )
+    ]
+
+
+def _check_fragment(fragment: dict[str, Any]) -> list[ValidationCheck]:
+    """Structural checks on a typed fragment body (all ERROR), from the shared contract.
+
+    The rules live in ``coa_common.fragment_contract`` so the write path, the validator and
+    the compute side all agree; this just wraps each message as a typed check.
+    """
+    errors = structural_errors(fragment)
+    if not errors:
+        return [ValidationCheck(check="fragment", severity=Severity.ERROR, passed=True, message="Fragment body valid")]
+    return [ValidationCheck(check="fragment", severity=Severity.ERROR, passed=False, message=m) for m in errors]
+
+
 def validate_metric(
     metric_body: dict[str, Any],
     data_sources_lookup: DataSourceLookup | None = None,
@@ -375,18 +449,52 @@ def validate_metric(
 
     Returns a ValidationResult with errors (block creation) and warnings (non-blocking).
     """
-    import sqlglot
-    from sqlglot.errors import ParseError
-
     checks: list[ValidationCheck] = []
 
     data_source_id = metric_body.get("dataSourceId", "")
     source_table = metric_body.get("sourceTable", "")
-    expression = metric_body.get("expression", {})
-    dialects = expression.get("dialects", [])
+    expression_obj = metric_body.get("expression")
+    dialects = expression_obj.get("dialects", []) if isinstance(expression_obj, dict) else []
+    fragment = metric_body.get("fragment")
     ontology_concepts = metric_body.get("ontologyConcepts", [])
 
-    # Each entry: (dialect_name, list of parsed statements)
+    # ── Check 0: a metric is EITHER an expression OR a fragment ──────────
+    # "Has an expression" means a NON-EMPTY dialects list — the same rule create uses, so an
+    # empty `expression` wrapper next to a fragment is a fragment metric to both (create's
+    # soft validation passes exactly that shape), and with no fragment it is "neither".
+    checks.append(_check_expression_xor_fragment(bool(dialects), fragment is not None))
+
+    # ── Fragment structural checks (ERROR) ──────────────────────────────
+    if fragment is not None:
+        checks.extend(_check_fragment(fragment))
+
+    # ── Parse SQL once — reuse ASTs across all checks ───────────────────
+    syntax_checks, parsed_dialects = _check_sql_syntax(dialects)
+    checks.extend(syntax_checks)
+
+    tier1_check = _check_tier1_selected_expression(dialects)
+    if tier1_check is not None:
+        checks.append(tier1_check)
+
+    checks.extend(_check_catalog_metadata(fragment, parsed_dialects, data_source_id, source_table, data_sources_lookup))
+
+    # ── Check 6: Ontology class linkage (WARNING) ───────────────────────
+    if ontology_lookup and ontology_concepts:
+        checks.extend(_check_ontology_linkage(ontology_concepts, ontology_lookup, namespace))
+
+    return ValidationResult.from_checks(checks)
+
+
+# ── Checks 1/1b: SQL syntax and statement shape ─────────────────────────
+
+
+def _check_sql_syntax(dialects: list[dict[str, Any]]) -> tuple[list[ValidationCheck], list[tuple[str, list[Any]]]]:
+    """Checks 1/1b for every dialect entry with an expression.
+
+    Returns the checks and, per successfully parsed dialect, its parsed statements
+    (dialect_name, list of parsed statements) for reuse by the metadata checks.
+    """
+    checks: list[ValidationCheck] = []
     parsed_dialects: list[tuple[str, list[Any]]] = []
 
     for i, dialect_entry in enumerate(dialects):
@@ -395,84 +503,124 @@ def validate_metric(
         if not sql_expr:
             continue
 
-        sqlglot_dialect = _resolve_dialect(dialect)
-        try:
-            stmts = sqlglot.parse(sql_expr, dialect=sqlglot_dialect)
-            if not stmts or all(s is None for s in stmts):
-                checks.append(
-                    ValidationCheck(
-                        check="sql_syntax",
-                        severity=Severity.ERROR,
-                        passed=False,
-                        message=f"SQL expression is empty or unparseable ({dialect})",
-                        details={"dialect": dialect, "index": i},
-                    )
-                )
-            else:
-                checks.append(
-                    ValidationCheck(
-                        check="sql_syntax",
-                        severity=Severity.ERROR,
-                        passed=True,
-                        message=f"SQL syntax valid ({dialect})",
-                        details={"dialect": dialect, "index": i},
-                    )
-                )
-                parsed_dialects.append((dialect, [s for s in stmts if s is not None]))
+        dialect_checks, stmts = _check_dialect_sql(i, dialect, sql_expr)
+        checks.extend(dialect_checks)
+        if stmts is not None:
+            parsed_dialects.append((dialect, stmts))
+    return checks, parsed_dialects
 
-                # A syntactically-valid fragment (e.g. COUNT(*)) is rejected by
-                # the serve-time SQL firewall, so flag it here too.
-                shape_error = check_select_shape(sql_expr, dialect)
-                checks.append(
-                    ValidationCheck(
-                        check="sql_shape",
-                        severity=Severity.ERROR,
-                        passed=shape_error is None,
-                        message=shape_error or f"Expression is a full SELECT statement ({dialect})",
-                        details={"dialect": dialect, "index": i},
-                    )
-                )
-        except ParseError as exc:
+
+def _check_dialect_sql(i: int, dialect: str, sql_expr: str) -> tuple[list[ValidationCheck], list[Any] | None]:
+    """Checks 1/1b for one dialect entry, plus its parsed statements (None unless the syntax is valid)."""
+    import sqlglot
+    from sqlglot.errors import ParseError
+
+    checks: list[ValidationCheck] = []
+    parsed: list[Any] | None = None
+    sqlglot_dialect = _resolve_dialect(dialect)
+    try:
+        stmts = sqlglot.parse(sql_expr, dialect=sqlglot_dialect)
+        if not stmts or all(s is None for s in stmts):
             checks.append(
                 ValidationCheck(
                     check="sql_syntax",
                     severity=Severity.ERROR,
                     passed=False,
-                    message=f"SQL syntax error ({dialect}): {exc}",
-                    details={"dialect": dialect, "index": i, "error": str(exc)},
+                    message=f"SQL expression is empty or unparseable ({dialect})",
+                    details={"dialect": dialect, "index": i},
                 )
             )
-        except Exception as exc:
-            logger.warning("sqlglot_unexpected_error", error=str(exc), dialect=dialect)
+        else:
             checks.append(
                 ValidationCheck(
                     check="sql_syntax",
                     severity=Severity.ERROR,
-                    passed=False,
-                    message=f"Could not parse SQL expression ({dialect}): {exc}",
-                    details={"dialect": dialect, "index": i, "error": str(exc)},
+                    passed=True,
+                    message=f"SQL syntax valid ({dialect})",
+                    details={"dialect": dialect, "index": i},
                 )
             )
+            parsed = [s for s in stmts if s is not None]
 
-    # Tier 1 selects TRINO when present, otherwise the first list entry, and
-    # always sends that selected expression through the Trino execution path.
-    # Declared-dialect validity alone therefore cannot predict runtime success.
+            # ── Check 1b: statement shape (serve-firewall parity, #617) ─
+            # A syntactically-valid fragment (e.g. COUNT(*)) is rejected by
+            # the serve-time SQL firewall — flag it here so validation
+            # predicts serve-time acceptance.
+            shape_error = check_select_shape(sql_expr, dialect)
+            checks.append(
+                ValidationCheck(
+                    check="sql_shape",
+                    severity=Severity.ERROR,
+                    passed=shape_error is None,
+                    message=shape_error or f"Expression is a full SELECT statement ({dialect})",
+                    details={"dialect": dialect, "index": i},
+                )
+            )
+    except ParseError as exc:
+        checks.append(
+            ValidationCheck(
+                check="sql_syntax",
+                severity=Severity.ERROR,
+                passed=False,
+                message=f"SQL syntax error ({dialect}): {exc}",
+                details={"dialect": dialect, "index": i, "error": str(exc)},
+            )
+        )
+    except Exception as exc:
+        logger.warning("sqlglot_unexpected_error", error=str(exc), dialect=dialect)
+        checks.append(
+            ValidationCheck(
+                check="sql_syntax",
+                severity=Severity.ERROR,
+                passed=False,
+                message=f"Could not parse SQL expression ({dialect}): {exc}",
+                details={"dialect": dialect, "index": i, "error": str(exc)},
+            )
+        )
+    return checks, parsed
+
+
+def _check_tier1_selected_expression(dialects: list[dict[str, Any]]) -> ValidationCheck | None:
+    """Check 1b for the expression Tier 1 executes, unless a TRINO entry was already checked.
+
+    Tier 1 selects TRINO when present, otherwise the first list entry, and
+    always sends that selected expression through the Trino execution path.
+    Declared-dialect validity alone therefore cannot predict runtime success.
+    """
     trino_expression_already_checked = any(
         is_trino_dialect(entry.get("dialect", "")) and bool(entry.get("expression")) for entry in dialects
     )
-    if not trino_expression_already_checked:
-        tier1_error = check_tier1_execution_shape(dialects)
-        checks.append(
-            ValidationCheck(
-                check="sql_shape",
-                severity=Severity.ERROR,
-                passed=tier1_error is None,
-                message=tier1_error or "Tier 1 selected expression is executable as TRINO SQL",
-                details={"dialect": "TRINO", "executionPath": "tier1"},
-            )
-        )
+    if not dialects or trino_expression_already_checked:  # a fragment has no SQL to execute
+        return None
+    tier1_error = check_tier1_execution_shape(dialects)
+    return ValidationCheck(
+        check="sql_shape",
+        severity=Severity.ERROR,
+        passed=tier1_error is None,
+        message=tier1_error or "Tier 1 selected expression is executable as TRINO SQL",
+        details={"dialect": "TRINO", "executionPath": "tier1"},
+    )
 
-    # Metadata checks need a lookup and at least one parsed SQL expression.
+
+# ── Member grain + Checks 2-5: catalog metadata ─────────────────────────
+
+
+def _check_catalog_metadata(
+    fragment: Any,
+    parsed_dialects: list[tuple[str, list[Any]]],
+    data_source_id: str,
+    source_table: str,
+    data_sources_lookup: DataSourceLookup | None,
+) -> list[ValidationCheck]:
+    """Member grain and Checks 2-5 against the catalog, or the "not verified" advisory without one."""
+    checks: list[ValidationCheck] = []
+
+    # ── Member grain (WARNING): is the member table one row per member? ──
+    if data_sources_lookup and data_source_id and fragment is not None:
+        checks.extend(_check_member_grain(fragment, data_source_id, source_table, data_sources_lookup))
+
+    # ── Checks 2-5: OMS metadata validation (WARNING) ───────────────────
+    # Only run if we have a lookup AND at least one successfully parsed SQL.
     if data_sources_lookup and data_source_id and parsed_dialects:
         checks.extend(_check_table_references(parsed_dialects, data_source_id, source_table, data_sources_lookup))
         checks.extend(_check_column_references(parsed_dialects, data_source_id, source_table, data_sources_lookup))
@@ -495,11 +643,7 @@ def validate_metric(
                 details={"table": source_table, "dataSourceId": data_source_id, "verification": "unavailable"},
             )
         )
-
-    if ontology_lookup and ontology_concepts:
-        checks.extend(_check_ontology_linkage(ontology_concepts, ontology_lookup, namespace))
-
-    return ValidationResult.from_checks(checks)
+    return checks
 
 
 def _check_table_references(

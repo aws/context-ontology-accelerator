@@ -1,6 +1,6 @@
 [project]
 name = "coa-ontology"
-version = "0.3.11"
+version = "0.4.0"
 description = "Ontology Engine — induction of OWL 2 ontologies from relational schemas and documents"
 requires-python = ">=3.12"
 
@@ -13,10 +13,12 @@ dependencies = [
     "boto3>=1.35",
     "rdflib>=7.0",
     "owlready2>=0.46",
-    "pyshacl>=0.26",
-    "pydantic>=2.13.4",
+    "pyshacl==0.40.2",
+    "pypdf>=7.1.1",
+    "pydantic>=2.14.2",
     "python-multipart>=0.0.32",
     "pyyaml>=6.0",
+    "structlog>=24.0",
     "opensearch-py>=2.5",
     "aiosqlite>=0.20",
     "sqlalchemy>=2.0",
@@ -26,6 +28,7 @@ dependencies = [
     # 2026.10.19 is the first certifi bundle without the roots behind the compromised
     # emSign intermediates. botocore also uses certifi's bundle over its own when installed.
     "certifi>=2026.10.19",
+    "strands-agents>=1.48.0",
     "botocore>=1.35",
     "starlette>=1.4.1",
 ]

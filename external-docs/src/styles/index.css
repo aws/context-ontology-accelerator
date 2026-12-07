@@ -207,3 +207,11 @@
   font-weight: 600;
   color: var(--color-ink);
 }
+
+/* Foldable doc sections: the heading sits in the summary, so keep it on one line with the marker. */
+.doc-section > summary { cursor: pointer; }
+.doc-section > summary > h2,
+.doc-section > summary > h3 { display: inline-block; margin-top: 0.5rem; margin-bottom: 0.5rem; }
+.doc-section .doc-section { margin-left: 1rem; }
+.doc-section-controls { font-size: 0.875rem; }
+.doc-section-controls button { text-decoration: underline; cursor: pointer; }

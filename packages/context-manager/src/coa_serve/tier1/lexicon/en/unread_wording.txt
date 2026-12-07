@@ -1,0 +1,98 @@
+# Words that change what a fact means in a way no Tier 1 condition expresses: how often or how
+# much ("hardly", "twice"), when or whether it still holds ("stopped", "no longer", "recently"),
+# modality ("might", "want to"), and scoping words read as "in" ("outside", "apart from", "just").
+# A question holding one declines finally, so it goes to Tier 2 with no second Tier 1 guess.
+# A metric's own trigger or preset word is never declined. List base forms; phrases match as written.
+hardly
+barely
+scarcely
+rarely
+seldom
+sometimes
+occasionally
+often
+frequently
+usually
+always
+almost
+nearly
+daily
+weekly
+monthly
+twice
+thrice
+recently
+lately
+anymore
+longer
+stop
+quit
+start
+might
+could
+would
+want
+wish
+hope
+intend
+nobody
+not just
+outside
+apart
+used to
+other than
+# when the fact held, or how often
+previously
+formerly
+once subscribed
+once used
+once had
+once was
+once were
+once did
+once watched
+once owned
+once lived
+originally
+initially
+ago
+every day
+every week
+every month
+every year
+every night
+every weekend
+every morning
+every evening
+each day
+each week
+each month
+each year
+each night
+each weekend
+each morning
+each evening
+per day
+per week
+per month
+per year
+per night
+per weekend
+per morning
+per evening
+last day
+last week
+last month
+last year
+last night
+last weekend
+last morning
+last evening
+past day
+past week
+past month
+past year
+past night
+past weekend
+past morning
+past evening

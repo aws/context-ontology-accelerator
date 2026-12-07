@@ -17,6 +17,7 @@ call is sent once.
 
 from __future__ import annotations
 
+import json
 import re
 import time
 from dataclasses import dataclass, field
@@ -26,15 +27,40 @@ from urllib.parse import quote, urlencode
 import requests
 import structlog
 from coa_control_plane_server.models.create_grant_request import CreateGrantRequest
+from coa_control_plane_server.models.create_metric_request_content import CreateMetricRequestContent
 from coa_control_plane_server.models.create_namespace_request_content import CreateNamespaceRequestContent
 from coa_control_plane_server.models.create_platform_grant_request import CreatePlatformGrantRequest
+from coa_control_plane_server.models.create_rule_request_content import CreateRuleRequestContent
 from coa_control_plane_server.models.create_source_input import CreateSourceInput
+from coa_control_plane_server.models.draft_rule_request_content import DraftRuleRequestContent
+from coa_control_plane_server.models.dry_run_rules_request_content import DryRunRulesRequestContent
 from coa_control_plane_server.models.export_format import ExportFormat
+from coa_control_plane_server.models.export_serialization import ExportSerialization
+from coa_control_plane_server.models.governed_object_kind import GovernedObjectKind
+from coa_control_plane_server.models.import_metrics_request_content import ImportMetricsRequestContent
+from coa_control_plane_server.models.import_osi_request_content import ImportOsiRequestContent
+from coa_control_plane_server.models.import_rules_request_content import ImportRulesRequestContent
+from coa_control_plane_server.models.metric_document_format import MetricDocumentFormat
 from coa_control_plane_server.models.put_source_rescan_schedule_request_content import (
     PutSourceRescanScheduleRequestContent,
 )
+from coa_control_plane_server.models.review_source_column_request_content import ReviewSourceColumnRequestContent
+from coa_control_plane_server.models.review_source_table_request_content import ReviewSourceTableRequestContent
 from coa_control_plane_server.models.start_induction_request_content import StartInductionRequestContent
+from coa_control_plane_server.models.stop_source_ingestion_request_content import StopSourceIngestionRequestContent
+from coa_control_plane_server.models.update_metric_request_content import UpdateMetricRequestContent
+from coa_control_plane_server.models.update_rule_request_content import UpdateRuleRequestContent
+from coa_control_plane_server.models.update_source_column_metadata_request_content import (
+    UpdateSourceColumnMetadataRequestContent,
+)
 from coa_control_plane_server.models.update_source_metadata_request_content import UpdateSourceMetadataRequestContent
+from coa_control_plane_server.models.update_source_table_keys_request_content import (
+    UpdateSourceTableKeysRequestContent,
+)
+from coa_control_plane_server.models.update_source_table_metadata_request_content import (
+    UpdateSourceTableMetadataRequestContent,
+)
+from coa_control_plane_server.models.validate_metric_request_content import ValidateMetricRequestContent
 from pydantic import BaseModel
 
 logger = structlog.get_logger(__name__)
@@ -42,7 +68,7 @@ logger = structlog.get_logger(__name__)
 _DEFAULT_HTTP_TIMEOUT_S = 30.0
 
 # Path segments of the three GetGraph* routes (graph/{kind}).
-_GRAPH_VERTEX_ROUTES = frozenset({"class", "object-property", "datatype-property"})
+GRAPH_VERTEX_ROUTES = frozenset({"class", "object-property", "datatype-property"})
 
 # The literal words of this client's request paths (plus the graph vertex kinds).
 # A logged route keeps only these. A unit test derives the set from this module's
@@ -58,17 +84,23 @@ _ROUTE_WORDS = (
             "compile-constraints",
             "datasources",
             "download",
+            "draft",
+            "dry-run",
             "event-rescan",
+            "export-metrics",
             "export-osi",
             "fetch",
             "foundational",
             "grants",
             "graph",
             "health",
+            "import",
             "import-jobs",
+            "import-metrics",
             "import-osi",
             "induce",
             "induced",
+            "infer",
             "infer-constraints",
             "ingest-from-s3",
             "ingest-status",
@@ -85,26 +117,31 @@ _ROUTE_WORDS = (
             "ontology-overview",
             "principals",
             "proposals",
+            "publish",
             "reject",
             "repair-datatypes",
             "rescan",
             "rescan-schedule",
             "review",
             "roles",
+            "rules",
             "scan",
             "schema",
             "search",
+            "segments",
             "sources",
             "status",
+            "stop",
             "system-health",
             "tables",
+            "turtle",
             "update",
             "upload-url",
             "upload-urls",
             "validate",
         }
     )
-    | _GRAPH_VERTEX_ROUTES
+    | GRAPH_VERTEX_ROUTES
 )
 
 
@@ -142,6 +179,9 @@ LIST_PROPOSALS_MAX_RESULTS = 200
 LIST_INDUCED_DATASOURCES_MAX_RESULTS = 1000
 LIST_ONTOLOGIES_MAX_RESULTS = 1000
 LIST_METRICS_MAX_RESULTS = 200
+# The server's own default page (its maximum is 1000): a page carries each rule's full spec and Turtle.
+LIST_RULES_MAX_RESULTS = 200
+LIST_SEGMENTS_MAX_RESULTS = 200
 LIST_NAMESPACES_MAX_RESULTS = 100
 LIST_PRINCIPAL_GRANTS_MAX_RESULTS = 1000
 LIST_GRANTS_MAX_RESULTS = 100
@@ -168,6 +208,11 @@ def _seg(value: str) -> str:
     if value in ("", ".", ".."):
         raise ValueError(f"invalid COA path segment {value!r}")
     return quote(value, safe="")
+
+
+def check_path_segment(value: str) -> None:
+    """Raise ``ValueError`` if ``value`` cannot be one COA path segment (see ``_seg``)."""
+    _seg(value)
 
 
 def _query_string(params: dict[str, Any]) -> str:
@@ -207,6 +252,32 @@ def is_client_token_conflict(exc: Exception) -> bool:
     return isinstance(exc, CoaApiError) and exc.status_code == 409 and "clientToken" in exc.body
 
 
+def conflict_code(exc: Exception) -> str | None:
+    """The machine-readable ``code`` of a COA 409 (``in_use`` for a governed delete), or None."""
+    if not isinstance(exc, CoaApiError) or exc.status_code != 409:
+        return None
+    try:
+        code = json.loads(exc.body).get("code")
+    except (ValueError, AttributeError):
+        return None
+    return code if isinstance(code, str) else None
+
+
+# A route a deployment has not wired answers 403 from API Gateway itself (no handler runs), with one
+# of these bodies, or 501 from COA's stub: an older deployment without the route.
+_ROUTE_ABSENT_TEXTS = ("missing authentication token", "invalid key=value pair")
+
+
+def route_unavailable(exc: Exception) -> bool:
+    """True when ``exc`` says the deployment does not expose the route."""
+    if not isinstance(exc, CoaApiError):
+        return False
+    body = exc.body.lower()
+    return (exc.status_code == 501 and "not implemented" in body) or (
+        exc.status_code == 403 and any(t in body for t in _ROUTE_ABSENT_TEXTS)
+    )
+
+
 class CoaApiError(RuntimeError):
     """An HTTP error (>= 400) or non-JSON success body from COA, or a failed presigned transfer.
 
@@ -220,6 +291,29 @@ class CoaApiError(RuntimeError):
         self.status_code = status_code
         self.body = body
         super().__init__(f"{method} {path} -> HTTP {status_code}: {body[:1000]}")
+
+
+# In API Gateway's 403 body when COA's authorizer returns Deny. A WAF block, an unknown
+# route ("Missing Authentication Token") or a handler's own 403 does not carry it.
+_AUTHORIZER_DENY_TEXT = "explicit deny"
+
+
+class CoaPermissionError(CoaApiError):
+    """A 403 from COA's authorizer, most often because the caller's COA role does not allow the operation.
+
+    Its text is what the agent sees, so it names the likely cause. API Gateway's own body
+    ("explicit deny in an identity-based policy") reads like an IAM or gate problem.
+    """
+
+    def __str__(self) -> str:
+        """The refusal's likely cause, then the request and COA's body."""
+        return (
+            "COA's authorizer refused this operation, most often because the caller's COA role on this "
+            "namespace does not allow it. It also refuses changes to a namespace that is not ACTIVE, and "
+            "any call when it cannot check the role, so retry later if the role should allow it. "
+            "This refusal is COA's own, not the workflow server's mutation gate. "
+            f"{super().__str__()}"
+        )
 
 
 # Frozen: a client is bound to one caller's forwarded token for its lifetime.
@@ -276,14 +370,16 @@ class CoaApiClient:
             headers_out.clear()
             headers_out.update({k.lower(): v for k, v in resp.headers.items()})
         if resp.status_code >= 400:
+            refused = resp.status_code == 403 and _AUTHORIZER_DENY_TEXT in resp.text.lower()
             logger.warning(
                 "coa_api_error",
                 method=method,
                 route=sanitized_route(path),
                 status_code=resp.status_code,
-                error_type="",
+                error_type="permission_refused" if refused else "",
             )
-            raise CoaApiError(method, path, resp.status_code, resp.text)
+            error = CoaPermissionError if refused else CoaApiError
+            raise error(method, path, resp.status_code, resp.text)
         if not resp.content:
             return {}
         try:
@@ -302,16 +398,22 @@ class CoaApiClient:
         return self._as_object(self._request("POST", path, json_body=body or {}))
 
     def post_idempotent(
-        self, path: str, body: dict[str, Any], client_token: str, *, headers_out: dict[str, str] | None = None
+        self,
+        path: str,
+        body: dict[str, Any],
+        client_token: str,
+        *,
+        headers_out: dict[str, str] | None = None,
+        token_field: str = _CLIENT_TOKEN_FIELD,
     ) -> dict[str, Any]:
-        """POST with ``clientToken``, retrying transient failures with the same token.
+        """POST with the token in ``token_field`` (``clientToken``), retrying transient failures with it.
 
         Up to ``_IDEMPOTENT_RETRY_ATTEMPTS`` timeouts, connection errors or 503s (linear
         backoff), and up to ``_IN_PROGRESS_MAX_RETRIES`` "still in progress" 409s every
         ``_IN_PROGRESS_RETRY_WAIT_S``. Anything else raises at once. ``headers_out``
         receives the final response's headers, keys lower-cased.
         """
-        payload = {**body, _CLIENT_TOKEN_FIELD: client_token}
+        payload = {**body, token_field: client_token}
         transient_failures = 0
         in_progress_conflicts = 0
         while True:
@@ -472,46 +574,46 @@ class CoaApiClient:
         """``GetSourceTable`` — GET .../sources/{sourceId}/tables/{tableId}."""
         return self.get(f"/namespaces/{_seg(namespace_id)}/sources/{_seg(source_id)}/tables/{_seg(table_id)}")
 
-    def review_source_table(self, namespace_id: str, source_id: str, table_id: str, decision: str) -> dict[str, Any]:
-        """``ReviewSourceTable`` — PUT .../tables/{tableId}/review. decision: APPROVED|REJECTED."""
+    def review_source_table(
+        self, namespace_id: str, source_id: str, table_id: str, request: ReviewSourceTableRequestContent
+    ) -> dict[str, Any]:
+        """``ReviewSourceTable`` — PUT .../tables/{tableId}/review (APPROVED or REJECTED)."""
         return self.put(
             f"/namespaces/{_seg(namespace_id)}/sources/{_seg(source_id)}/tables/{_seg(table_id)}/review",
-            {"decision": decision},
+            _wire_body(request),
         )
 
     def review_source_column(
-        self, namespace_id: str, source_id: str, table_id: str, column_name: str, decision: str
-    ) -> dict[str, Any]:
-        """``ReviewSourceColumn`` — PUT .../tables/{tableId}/columns/{columnName}/review."""
-        return self.put(
-            f"/namespaces/{_seg(namespace_id)}/sources/{_seg(source_id)}/tables/{_seg(table_id)}/columns/{_seg(column_name)}/review",
-            {"decision": decision},
-        )
-
-    def update_source_table_keys(
         self,
         namespace_id: str,
         source_id: str,
         table_id: str,
-        body: dict[str, Any],
+        column_name: str,
+        request: ReviewSourceColumnRequestContent,
+    ) -> dict[str, Any]:
+        """``ReviewSourceColumn`` — PUT .../tables/{tableId}/columns/{columnName}/review."""
+        return self.put(
+            f"/namespaces/{_seg(namespace_id)}/sources/{_seg(source_id)}/tables/{_seg(table_id)}"
+            f"/columns/{_seg(column_name)}/review",
+            _wire_body(request),
+        )
+
+    def update_source_table_keys(
+        self, namespace_id: str, source_id: str, table_id: str, request: UpdateSourceTableKeysRequestContent
     ) -> dict[str, Any]:
         """``UpdateSourceTableKeys`` — PATCH .../tables/{tableId}/keys (an empty list clears a key)."""
         return self.patch(
             f"/namespaces/{_seg(namespace_id)}/sources/{_seg(source_id)}/tables/{_seg(table_id)}/keys",
-            body,
+            _wire_body(request),
         )
 
     def update_source_table_metadata(
-        self,
-        namespace_id: str,
-        source_id: str,
-        table_id: str,
-        overrides: dict[str, Any],
+        self, namespace_id: str, source_id: str, table_id: str, request: UpdateSourceTableMetadataRequestContent
     ) -> dict[str, Any]:
         """``UpdateSourceTableMetadata`` — PATCH .../tables/{tableId}/metadata (partial override)."""
         return self.patch(
             f"/namespaces/{_seg(namespace_id)}/sources/{_seg(source_id)}/tables/{_seg(table_id)}/metadata",
-            {"overrides": overrides},
+            _wire_body(request),
         )
 
     def update_source_column_metadata(
@@ -520,12 +622,13 @@ class CoaApiClient:
         source_id: str,
         table_id: str,
         column_name: str,
-        overrides: dict[str, Any],
+        request: UpdateSourceColumnMetadataRequestContent,
     ) -> dict[str, Any]:
         """``UpdateSourceColumnMetadata`` — PATCH .../columns/{columnName}/metadata (partial override)."""
         return self.patch(
-            f"/namespaces/{_seg(namespace_id)}/sources/{_seg(source_id)}/tables/{_seg(table_id)}/columns/{_seg(column_name)}/metadata",
-            {"overrides": overrides},
+            f"/namespaces/{_seg(namespace_id)}/sources/{_seg(source_id)}/tables/{_seg(table_id)}"
+            f"/columns/{_seg(column_name)}/metadata",
+            _wire_body(request),
         )
 
     def delete_source(self, namespace_id: str, source_id: str) -> dict[str, Any]:
@@ -561,6 +664,21 @@ class CoaApiClient:
         )
         return self._post_maybe_idempotent(
             f"/namespaces/{_seg(namespace_id)}/sources/{_seg(source_id)}/rescan", body, client_token
+        )
+
+    def stop_source_ingestion(
+        self, namespace_id: str, source_id: str, request: StopSourceIngestionRequestContent
+    ) -> dict[str, Any]:
+        """``StopSourceIngestion`` — POST .../sources/{sourceId}/stop (202 ``{status: STOPPING}``; retry-safe).
+
+        The request names the run read from ``GetSource``. Its ``clientRequestToken`` is the retry token.
+        A 409 carries a ``code``: ``RUN_CHANGED``, ``EXECUTION_NOT_READY`` (retry) or none (nothing to stop).
+        """
+        return self.post_idempotent(
+            f"/namespaces/{_seg(namespace_id)}/sources/{_seg(source_id)}/stop",
+            _wire_body(request),
+            request.client_request_token,
+            token_field="clientRequestToken",
         )
 
     def get_source_upload_urls(self, namespace_id: str, files: list[dict[str, str]]) -> dict[str, Any]:
@@ -768,10 +886,12 @@ class CoaApiClient:
     def delete_ontology(self, namespace_id: str, ontology_id: str) -> dict[str, Any]:
         """``DeleteOntology`` — DELETE .../ontologies?ontology_id=<IRI> (202).
 
-        A blank id is refused: without ``ontology_id`` the route deletes every ontology in the namespace.
+        409 while a deployment, another delete or a version publish runs in the namespace. A blank id is
+        refused before the call. COA refuses a request without ``ontology_id`` too (400 from the API, 422
+        from the engine): the engine's route without it is the namespace teardown's wipe of every ontology.
         """
         if not isinstance(ontology_id, str) or not ontology_id.strip():
-            raise ValueError("delete_ontology needs a non-blank ontology_id (a blank one would wipe the namespace)")
+            raise ValueError("delete_ontology needs a non-blank ontology_id: each request deletes one named ontology")
         q = _query_string({"ontology_id": ontology_id})
         return self.delete(f"/namespaces/{_seg(namespace_id)}/ontologies{q}")
 
@@ -921,8 +1041,8 @@ class CoaApiClient:
 
     def get_graph_vertex(self, namespace_id: str, kind: str, uri: str) -> dict[str, Any]:
         """``GetGraph{Class,ObjectProperty,DatatypeProperty}`` — GET .../graph/{kind}?uri=."""
-        if kind not in _GRAPH_VERTEX_ROUTES:
-            raise ValueError(f"unknown graph vertex kind {kind!r}; expected one of {sorted(_GRAPH_VERTEX_ROUTES)}")
+        if kind not in GRAPH_VERTEX_ROUTES:
+            raise ValueError(f"unknown graph vertex kind {kind!r}; expected one of {sorted(GRAPH_VERTEX_ROUTES)}")
         return self.get(f"/namespaces/{_seg(namespace_id)}/graph/{kind}{_query_string({'uri': uri})}")
 
     def get_ontology_overview(
@@ -1055,12 +1175,14 @@ class CoaApiClient:
     # A metric is identified by (namespaceId, name); COA never returns metricId.
     # ------------------------------------------------------------------
 
-    def create_metric(self, namespace_id: str, body: dict[str, Any], *, client_token: str) -> dict[str, Any]:
+    def create_metric(
+        self, namespace_id: str, request: CreateMetricRequestContent, *, client_token: str
+    ) -> dict[str, Any]:
         """``CreateMetric`` — POST .../metrics (201; retry-safe with ``client_token``) → ``{metric, warnings?}``."""
-        return self.post_idempotent(f"/namespaces/{_seg(namespace_id)}/metrics", body, client_token)
+        return self.post_idempotent(f"/namespaces/{_seg(namespace_id)}/metrics", _wire_body(request), client_token)
 
     def get_metric(self, namespace_id: str, name: str) -> dict[str, Any]:
-        """``GetMetric`` — GET .../metrics/{name} → ``{metric}``."""
+        """``GetMetric`` — GET .../metrics/{name} → ``{model, metric?}`` (``metric`` for raw SQL only)."""
         return self.get(f"/namespaces/{_seg(namespace_id)}/metrics/{_seg(name)}")
 
     def list_metrics(
@@ -1072,7 +1194,7 @@ class CoaApiClient:
         next_token: str | None = None,
         max_results: int = LIST_METRICS_MAX_RESULTS,
     ) -> dict[str, Any]:
-        """``ListMetrics`` — GET .../metrics → ``{metrics, nextToken?}`` (COA's order, by metric IRI)."""
+        """``ListMetrics`` — GET .../metrics → ``{models, metrics, nextToken?}``: every kind in ``models``, by name."""
         q = _query_string(
             {
                 "maxResults": max_results,
@@ -1083,17 +1205,20 @@ class CoaApiClient:
         )
         return self.get(f"/namespaces/{_seg(namespace_id)}/metrics{q}")
 
-    def update_metric(self, namespace_id: str, name: str, body: dict[str, Any]) -> dict[str, Any]:
-        """``UpdateMetric`` — PUT .../metrics/{name}: a FULL replace (an omitted optional field is cleared)."""
-        return self.put(f"/namespaces/{_seg(namespace_id)}/metrics/{_seg(name)}", body)
+    def update_metric(self, namespace_id: str, name: str, request: UpdateMetricRequestContent) -> dict[str, Any]:
+        """``UpdateMetric`` — PUT .../metrics/{name}: a FULL replace.
+
+        An omitted optional field is cleared, except ``ontologyConcepts``: only ``[]`` clears it.
+        """
+        return self.put(f"/namespaces/{_seg(namespace_id)}/metrics/{_seg(name)}", _wire_body(request))
 
     def delete_metric(self, namespace_id: str, name: str) -> dict[str, Any]:
-        """``DeleteMetric`` — DELETE .../metrics/{name} (204; a repeat is a 404)."""
+        """``DeleteMetric`` — DELETE .../metrics/{name}, any kind (204; a repeat is a 404)."""
         return self.delete(f"/namespaces/{_seg(namespace_id)}/metrics/{_seg(name)}")
 
-    def validate_metric(self, namespace_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    def validate_metric(self, namespace_id: str, request: ValidateMetricRequestContent) -> dict[str, Any]:
         """``ValidateMetric`` — POST .../metrics/validate → ``{warnings}`` (persists nothing)."""
-        return self.post(f"/namespaces/{_seg(namespace_id)}/metrics/validate", body)
+        return self.post(f"/namespaces/{_seg(namespace_id)}/metrics/validate", _wire_body(request))
 
     def bulk_delete_metrics_by_name(self, namespace_id: str, names: list[str]) -> dict[str, Any]:
         """``BulkDeleteMetrics`` with ``names`` — POST .../bulk-delete-metrics → ``{deleted, notFound?}``."""
@@ -1112,22 +1237,157 @@ class CoaApiClient:
         body: dict[str, Any] = {"filter": criteria} if criteria is not None else {"deleteAll": True}
         return self.post(f"/namespaces/{_seg(namespace_id)}/bulk-delete-metrics", body)
 
+    def list_segments(
+        self, namespace_id: str, *, next_token: str | None = None, max_results: int = LIST_SEGMENTS_MAX_RESULTS
+    ) -> dict[str, Any]:
+        """``ListSegments`` — GET .../segments → ``{segments, nextToken?}`` (ordered by id)."""
+        q = _query_string({"maxResults": max_results, "nextToken": next_token})
+        return self.get(f"/namespaces/{_seg(namespace_id)}/segments{q}")
+
+    def get_segment(self, namespace_id: str, segment_id: str) -> dict[str, Any]:
+        """``GetSegment`` — GET .../segments/{segmentId} → ``{segment}``."""
+        return self.get(f"/namespaces/{_seg(namespace_id)}/segments/{_seg(segment_id)}")
+
+    def delete_segment(self, namespace_id: str, segment_id: str) -> dict[str, Any]:
+        """``DeleteSegment`` — DELETE .../segments/{segmentId} (204; 409 ``in_use`` while something references it)."""
+        return self.delete(f"/namespaces/{_seg(namespace_id)}/segments/{_seg(segment_id)}")
+
     def get_osi_upload_url(self, namespace_id: str, filename: str) -> dict[str, Any]:
         """``GetOsiUploadUrl`` — POST .../import-osi/upload-url. ``uploadUrl`` is a bearer credential."""
         return self.post(f"/namespaces/{_seg(namespace_id)}/import-osi/upload-url", {"filename": filename})
 
-    def import_osi(self, namespace_id: str, body: dict[str, Any], *, client_token: str) -> dict[str, Any]:
+    def import_osi(self, namespace_id: str, request: ImportOsiRequestContent, *, client_token: str) -> dict[str, Any]:
         """``ImportOsi`` — POST .../import-osi (``content`` XOR ``s3Key``; 202 ``{jobId}`` when deployed)."""
-        return self.post_idempotent(f"/namespaces/{_seg(namespace_id)}/import-osi", body, client_token)
+        return self.post_idempotent(f"/namespaces/{_seg(namespace_id)}/import-osi", _wire_body(request), client_token)
 
     def get_import_job(self, namespace_id: str, job_id: str) -> dict[str, Any]:
         """``GetImportJob`` — GET .../import-jobs/{jobId}."""
         return self.get(f"/namespaces/{_seg(namespace_id)}/import-jobs/{_seg(job_id)}")
 
+    def import_metrics(self, namespace_id: str, request: ImportMetricsRequestContent) -> dict[str, Any]:
+        """``ImportMetrics`` — POST .../import-metrics (200 → ``{documentFormat, result}``; one write or none)."""
+        return self.post(f"/namespaces/{_seg(namespace_id)}/import-metrics", _wire_body(request))
+
+    def export_metrics(
+        self,
+        namespace_id: str,
+        *,
+        document_format: MetricDocumentFormat,
+        serialization: ExportSerialization | None = None,
+        fragment_metrics: bool = False,
+        kind: GovernedObjectKind | None = None,
+        key: str | None = None,
+        name: str | None = None,
+        data_source_id: str | None = None,
+    ) -> dict[str, Any]:
+        """``ExportMetrics`` — GET .../export-metrics?documentFormat=...&format=inline → ``{content, losses?, ...}``."""
+        q = _query_string(
+            {
+                "documentFormat": document_format.value,
+                "format": ExportFormat.INLINE.value,
+                "as": serialization.value if serialization else None,
+                "fragmentMetrics": "true" if fragment_metrics else None,
+                "kind": kind.value if kind else None,
+                "key": key,
+                "name": name,
+                "dataSourceId": data_source_id,
+            }
+        )
+        return self.get(f"/namespaces/{_seg(namespace_id)}/export-metrics{q}")
+
     def export_osi(self, namespace_id: str, *, names: list[str] | None = None) -> dict[str, Any]:
         """``ExportOsi`` — GET .../export-osi?format=inline[&names=...] → ``{content}`` (OSI YAML)."""
         q = urlencode([("format", ExportFormat.INLINE.value), *(("names", n) for n in names or [])])
         return self.get(f"/namespaces/{_seg(namespace_id)}/export-osi?{q}")
+
+    # ------------------------------------------------------------------
+    # Rules (rules.smithy). Bodies and responses are camelCase. A rule is identified by its server-assigned ruleId.
+    # ------------------------------------------------------------------
+
+    def list_rules(
+        self,
+        namespace_id: str,
+        *,
+        kind: str | None = None,
+        status: str | None = None,
+        next_token: str | None = None,
+        max_results: int = LIST_RULES_MAX_RESULTS,
+    ) -> dict[str, Any]:
+        """``ListRules`` — GET .../rules → ``{rules, nextToken?}`` (each with its full ``spec`` and ``turtle``)."""
+        q = _query_string({"maxResults": max_results, "nextToken": next_token, "kind": kind, "status": status})
+        return self.get(f"/namespaces/{_seg(namespace_id)}/rules{q}")
+
+    def get_rule(self, namespace_id: str, rule_id: str) -> dict[str, Any]:
+        """``GetRule`` — GET .../rules/{ruleId} → ``{rule}``."""
+        return self.get(f"/namespaces/{_seg(namespace_id)}/rules/{_seg(rule_id)}")
+
+    def get_rule_turtle(self, namespace_id: str, rule_id: str) -> dict[str, Any]:
+        """``GetRuleTurtle`` — GET .../rules/{ruleId}/turtle → ``{turtle}`` (compiled on demand, nothing stored)."""
+        return self.get(f"/namespaces/{_seg(namespace_id)}/rules/{_seg(rule_id)}/turtle")
+
+    def create_rule(self, namespace_id: str, request: CreateRuleRequestContent, *, client_token: str) -> dict[str, Any]:
+        """``CreateRule`` — POST .../rules (201; retry-safe with ``client_token``) → ``{rule, warnings?}``."""
+        return self.post_idempotent(f"/namespaces/{_seg(namespace_id)}/rules", _wire_body(request), client_token)
+
+    def draft_rule(self, namespace_id: str, request: DraftRuleRequestContent) -> dict[str, Any]:
+        """``DraftRule`` — POST .../rules/draft → ``{turtle, spec, enforceable, modelId, warnings}``; stores nothing."""
+        return self.post(f"/namespaces/{_seg(namespace_id)}/rules/draft", _wire_body(request))
+
+    def update_rule(self, namespace_id: str, rule_id: str, request: UpdateRuleRequestContent) -> dict[str, Any]:
+        """``UpdateRule`` — PUT .../rules/{ruleId}: a PATCH; an omitted field is unchanged. → ``{rule, warnings?}``."""
+        return self.put(f"/namespaces/{_seg(namespace_id)}/rules/{_seg(rule_id)}", _wire_body(request))
+
+    def delete_rule(self, namespace_id: str, rule_id: str) -> dict[str, Any]:
+        """``DeleteRule`` — DELETE .../rules/{ruleId} (204; a repeat is a 404)."""
+        return self.delete(f"/namespaces/{_seg(namespace_id)}/rules/{_seg(rule_id)}")
+
+    def publish_rules(self, namespace_id: str, *, client_token: str, confirm_empty: bool = False) -> dict[str, Any]:
+        """``PublishRules`` — POST .../rules/publish (retry-safe with ``client_token``).
+
+        → ``{constraintsPublished, rulesPublished, warnings?}``. 409 when another publish ran meanwhile. With no
+        Active rule the publish removes every applied rule, and COA refuses it (422) unless ``confirm_empty``
+        sends ``confirmEmpty: true``.
+        """
+        body: dict[str, Any] = {"confirmEmpty": True} if confirm_empty else {}
+        return self.post_idempotent(f"/namespaces/{_seg(namespace_id)}/rules/publish", body, client_token)
+
+    def infer_rules(self, namespace_id: str, *, client_token: str) -> dict[str, Any]:
+        """``InferRules`` — POST .../rules/infer (202; retry-safe) → ``{jobId, status}``. 409 while one is running."""
+        return self.post_idempotent(f"/namespaces/{_seg(namespace_id)}/rules/infer", {}, client_token)
+
+    def get_infer_rules_job(self, namespace_id: str, job_id: str) -> dict[str, Any]:
+        """``GetInferRulesJob`` — GET .../rules/infer/jobs/{jobId}."""
+        return self.get(f"/namespaces/{_seg(namespace_id)}/rules/infer/jobs/{_seg(job_id)}")
+
+    def get_rule_upload_url(self, namespace_id: str, filename: str) -> dict[str, Any]:
+        """``GetRuleUploadUrl`` — POST .../rules/import/upload-url. ``uploadUrl`` is a bearer credential."""
+        return self.post(f"/namespaces/{_seg(namespace_id)}/rules/import/upload-url", {"filename": filename})
+
+    def import_rules(
+        self, namespace_id: str, request: ImportRulesRequestContent, *, client_token: str
+    ) -> dict[str, Any]:
+        """``ImportRules`` — POST .../rules/import (retry-safe) → ``{jobId, status, importedCount?}``.
+
+        The status is ``IN_PROGRESS`` for a document job and ``COMPLETED`` (with counts) for a CSV or Turtle
+        file parsed inside the call.
+        """
+        return self.post_idempotent(f"/namespaces/{_seg(namespace_id)}/rules/import", _wire_body(request), client_token)
+
+    def get_rule_import_job(self, namespace_id: str, job_id: str) -> dict[str, Any]:
+        """``GetRuleImportJob`` — GET .../rules/import/jobs/{jobId}."""
+        return self.get(f"/namespaces/{_seg(namespace_id)}/rules/import/jobs/{_seg(job_id)}")
+
+    def dry_run_rules(
+        self, namespace_id: str, request: DryRunRulesRequestContent, *, client_token: str
+    ) -> dict[str, Any]:
+        """``DryRunRules`` — POST .../rules/dry-run (202; retry-safe) → ``{jobId, status}``. Writes no rule."""
+        return self.post_idempotent(
+            f"/namespaces/{_seg(namespace_id)}/rules/dry-run", _wire_body(request), client_token
+        )
+
+    def get_dry_run_rules_job(self, namespace_id: str, job_id: str) -> dict[str, Any]:
+        """``GetDryRunRulesJob`` — GET .../rules/dry-run/jobs/{jobId} → ``{jobId, status, results?, warnings?}``."""
+        return self.get(f"/namespaces/{_seg(namespace_id)}/rules/dry-run/jobs/{_seg(job_id)}")
 
 
 def _no_auth(request: Any) -> Any:

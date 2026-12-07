@@ -6,15 +6,13 @@
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 from coa_common.sparql_config import (
-    GRAPH_SOURCES_DISABLED_MESSAGE,
-    GRAPH_SOURCES_ENV,
     SparqlAuthMode,
     SparqlConfigurationError,
     SparqlStore,
-    graph_sources_enabled,
     parse_sparql_configuration,
 )
 
@@ -160,38 +158,35 @@ class TestNeptuneConfinement:
             parse_sparql_configuration({"dataEndpoint": _HOST, "region": "us-west-2"})
 
 
+_PREDICATE = "https://example.test/p"
+
+
 @pytest.mark.parametrize(
-    ("member", "value"),
+    ("extra", "refusal"),
     [
-        ("dataNamedGraph", "https://example.test/g\n"),
-        ("region", "us-east-1\n"),
-        ("dataEndpoint", _HOST + "\n"),
+        ({"dataNamedGraph": "https://example.test/g\n"}, "dataNamedGraph must be an absolute http(s) IRI"),
+        ({"region": "us-east-1\n"}, "region must be an AWS region code"),
+        ({"dataEndpoint": _HOST + "\n"}, "dataEndpoint must be a host or an https:// URL"),
+        ({"allowedPredicates": [_PREDICATE + "\n"]}, "allowedPredicates must be a nonempty list of absolute IRIs"),
+        (
+            {
+                "allowedPredicates": [_PREDICATE],
+                "predicatePolicy": {_PREDICATE: {"datatypes": ["http://www.w3.org/2001/XMLSchema#decimal\n"]}},
+            },
+            "datatypes must be absolute IRIs",
+        ),
+        (
+            {"credentialSecretArn": "arn:aws:secretsmanager:us-east-1:123456789012:secret:coa-x\n"},
+            "credentialSecretArn must be a Secrets Manager secret ARN",
+        ),
     ],
 )
-def test_a_value_with_a_trailing_newline_is_refused(member, value):
-    """``^...$`` with ``match`` lets one trailing newline through; each value must be the whole match."""
-    config = {"dataEndpoint": _HOST, member: value}
-    with pytest.raises(SparqlConfigurationError, match=member):
+def test_a_value_with_a_trailing_newline_is_refused_by_its_own_check(extra, refusal):
+    """``^...$`` with ``match`` lets one trailing newline through; each value must be the whole match.
+
+    The refusal is the field's own message, so a later check that happens to name the field (the host-region
+    cross-check, the store's credential rule) can't stand in for it.
+    """
+    config = {"dataEndpoint": _HOST, "region": "us-east-1", **extra}
+    with pytest.raises(SparqlConfigurationError, match=re.escape(refusal)):
         parse_sparql_configuration(config)
-
-
-class TestGraphSourcesSwitch:
-    """One deploy-time switch, off unless the deployment turns it on."""
-
-    def test_off_when_unset(self, monkeypatch):
-        monkeypatch.delenv(GRAPH_SOURCES_ENV, raising=False)
-        assert graph_sources_enabled() is False
-
-    @pytest.mark.parametrize("value", ["", "0", "false", "off", "no", "anything"])
-    def test_off_unless_explicitly_on(self, monkeypatch, value):
-        monkeypatch.setenv(GRAPH_SOURCES_ENV, value)
-        assert graph_sources_enabled() is False
-
-    @pytest.mark.parametrize("value", ["1", "true", "TRUE", " on ", "yes"])
-    def test_on_for_the_truthy_spellings(self, monkeypatch, value):
-        monkeypatch.setenv(GRAPH_SOURCES_ENV, value)
-        assert graph_sources_enabled() is True
-
-    def test_the_variable_and_the_message_name_the_deploy_switch(self):
-        assert GRAPH_SOURCES_ENV == "GRAPH_SOURCES_ENABLED"
-        assert "graph_sources" in GRAPH_SOURCES_DISABLED_MESSAGE

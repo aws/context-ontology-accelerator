@@ -5,14 +5,22 @@
 
 from __future__ import annotations
 
+import io
 import json
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 from botocore.exceptions import ClientError
+from coa_metrics.api import import_osi
+from coa_metrics.api.import_s3_key import upload_key
 from coa_metrics.source_status import PERMISSIVE_ENV
 
 pytestmark = pytest.mark.unit
+
+UPLOAD_ID = "0b6a4a9e-2f0e-4a59-9d7c-2b1f4f0d7a11"
+FILE_KEY = upload_key("test-ns", "test@example.com", UPLOAD_ID, "file.yaml")
+MISSING_KEY = upload_key("test-ns", "test@example.com", UPLOAD_ID, "missing.yaml")
 
 
 class TestGetOsiUploadUrl:
@@ -174,14 +182,14 @@ class TestImportFromS3:
         # (which would fail closed with a 503 since DATA_SOURCES_TABLE is unset).
         env = {"OSI_BUCKET_NAME": "test-bucket", PERMISSIVE_ENV: "true"}
         with patch.dict("os.environ", env):
-            resp = handler(self._make_event(body={"s3Key": "test-ns/imports/abc/file.yaml"}), None)
+            resp = handler(self._make_event(body={"s3Key": FILE_KEY}), None)
 
         assert resp["statusCode"] == 200
         body = json.loads(resp["body"])
         assert body["metricsCreated"] == 1
         mock_s3.return_value.get_object.assert_called_once_with(
             Bucket="test-bucket",
-            Key="test-ns/imports/abc/file.yaml",
+            Key=FILE_KEY,
         )
 
     @patch("coa_metrics.api.import_osi._read_from_s3")
@@ -242,7 +250,7 @@ class TestImportFromS3:
         )
 
         with patch.dict("os.environ", {"OSI_BUCKET_NAME": "test-bucket"}):
-            resp = handler(self._make_event(body={"s3Key": "test-ns/imports/abc/missing.yaml"}), None)
+            resp = handler(self._make_event(body={"s3Key": MISSING_KEY}), None)
 
         assert resp["statusCode"] == 404
 
@@ -255,7 +263,7 @@ class TestImportFromS3:
         )
 
         with patch.dict("os.environ", {"OSI_BUCKET_NAME": "test-bucket"}):
-            resp = handler(self._make_event(body={"s3Key": "test-ns/imports/abc/file.yaml"}), None)
+            resp = handler(self._make_event(body={"s3Key": FILE_KEY}), None)
 
         assert resp["statusCode"] == 503
 
@@ -266,7 +274,8 @@ class TestImportFromS3:
         resp = handler(self._make_event(body={"content": large_content}), None)
 
         assert resp["statusCode"] == 413
-        assert "5MB" in json.loads(resp["body"])["message"]
+        assert "5 MiB" in json.loads(resp["body"])["message"]
+        assert "GetOsiUploadUrl" not in json.loads(resp["body"])["message"]
 
 
 class TestExportToS3:
@@ -337,3 +346,39 @@ class TestExportToS3:
 
         assert resp["statusCode"] == 400
         assert "format" in json.loads(resp["body"])["message"].lower()
+
+
+class TestUploadSizeCap:
+    """An import reads at most 3 MiB of an upload, independently of its presigned upload URL.
+
+    Every import parses the file inside the metric API Lambda (512 MB, 30 s, about 0.3 vCPU) before it queues it.
+    Measured on one core: a 3 MB OSI file peaks at about 225 MB and parses in about 6 s, a 5 MB one at about 340 MB
+    and 11 s; so a file past 3 MiB would run the Lambda out of time.
+    """
+
+    CAP = 3 * 1024 * 1024
+
+    @staticmethod
+    def _read(monkeypatch: pytest.MonkeyPatch, stored: dict[str, Any]) -> str:
+        s3 = MagicMock()
+        s3.get_object.return_value = stored
+        monkeypatch.setenv("OSI_BUCKET_NAME", "bucket")
+        monkeypatch.setattr(import_osi, "_get_s3_client", lambda: s3)
+        return import_osi._read_from_s3("ns/imports/abc/file.yaml")
+
+    def test_an_upload_one_byte_over_the_cap_is_refused_unread_naming_its_size_and_the_limit(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        body = MagicMock()
+        with pytest.raises(import_osi.UploadTooLargeError, match=f"is {self.CAP + 1} bytes.*{self.CAP} bytes"):
+            self._read(monkeypatch, {"ContentLength": self.CAP + 1, "Body": body})
+        body.read.assert_not_called()
+        body.close.assert_called_once_with()
+
+    def test_an_upload_without_a_length_is_refused_past_the_cap(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        with pytest.raises(import_osi.UploadTooLargeError, match=f"larger than {self.CAP} bytes"):
+            self._read(monkeypatch, {"Body": io.BytesIO(b"a" * (self.CAP + 1))})
+
+    def test_an_upload_at_the_cap_is_read(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        text = self._read(monkeypatch, {"ContentLength": self.CAP, "Body": io.BytesIO(b"a" * self.CAP)})
+        assert len(text) == self.CAP

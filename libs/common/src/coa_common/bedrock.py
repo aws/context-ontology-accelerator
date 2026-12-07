@@ -31,6 +31,7 @@ if TYPE_CHECKING:
         ContentBlockOutputTypeDef,
         ContentBlockTypeDef,
         ConverseRequestTypeDef,
+        InferenceConfigurationTypeDef,
     )
 
 logger = logging.getLogger(__name__)
@@ -55,6 +56,29 @@ def resolve_chat_model_id(default: str = FALLBACK_CHAT_MODEL_ID) -> str:
 
 
 DEFAULT_MODEL_ID = resolve_chat_model_id()
+
+
+# Model used specifically for NL -> governance-rule drafting (translate_rule and
+# document-import body generation). Intentionally DISTINCT from the shared chat
+# model: rule authoring maps free text to structured operators where comprehension
+# quality matters, so it defaults to the strongest available model (Opus 5.5) and
+# is independently configurable via BEDROCK_RULE_MODEL_ID without perturbing the
+# cheaper chat/extraction paths. Must stay invocable from the deploy region (the
+# ``us.`` inference profile is US-only).
+FALLBACK_RULE_MODEL_ID = "us.anthropic.claude-opus-5-5"
+
+
+def resolve_rule_model_id(default: str = FALLBACK_RULE_MODEL_ID) -> str:
+    """Resolve the NL->rule drafting model id from the environment.
+
+    Reads ``BEDROCK_RULE_MODEL_ID``, falling back to ``default`` (Opus 5.5).
+    Accepts geographic inference profiles (``us.``/``eu.``/``jp.``/``global.``)
+    and bare in-region model ids, same as ``resolve_chat_model_id``.
+    """
+    return os.environ.get("BEDROCK_RULE_MODEL_ID") or default
+
+
+DEFAULT_RULE_MODEL_ID = resolve_rule_model_id()
 _DEFAULT_READ_TIMEOUT = 90
 _DEFAULT_GUARDRAIL_VERSION = "DRAFT"
 
@@ -153,6 +177,35 @@ class BedrockInvocationResult:
     latency_ms: float
 
 
+#: botocore's own ``max_pool_connections`` default.
+_MIN_POOL_CONNECTIONS = 10
+
+
+def make_bedrock_runtime_client(
+    *,
+    read_timeout: int,
+    max_attempts: int,
+    region: str | None = None,
+    pool_size: int = _MIN_POOL_CONNECTIONS,
+) -> Any:
+    """Build a ``bedrock-runtime`` client with adaptive retries.
+
+    ``pool_size`` must cover the caller's concurrent calls: a thread past the
+    connection pool blocks on a connection, so the pool, not the thread count,
+    becomes the real concurrency. It is never set below botocore's default.
+    ``region`` defaults to :func:`coa_common.config.resolve_region`.
+    """
+    return boto3.client(
+        "bedrock-runtime",
+        region_name=region or resolve_region(),
+        config=Config(
+            max_pool_connections=max(pool_size, _MIN_POOL_CONNECTIONS),
+            read_timeout=read_timeout,
+            retries={"max_attempts": max_attempts, "mode": "adaptive"},
+        ),
+    )
+
+
 class BedrockClient:
     """Invokes Bedrock models for metadata enrichment via the Converse API.
 
@@ -185,13 +238,10 @@ class BedrockClient:
         self._guardrail_version = guardrail_version or _DEFAULT_GUARDRAIL_VERSION
         self._max_input_chars = max_input_chars
         self._component = component
-        self._client = boto3.client(
-            "bedrock-runtime",
-            region_name=self._region,
-            config=Config(
-                retries={"mode": "adaptive", "max_attempts": 3},
-                read_timeout=read_timeout,
-            ),
+        self._client = make_bedrock_runtime_client(
+            region=self._region,
+            read_timeout=read_timeout,
+            max_attempts=3,
         )
 
     @staticmethod
@@ -242,13 +292,22 @@ class BedrockClient:
         return blocks
 
     def invoke(
-        self, system_prompt: str, user_prompt: str | Sequence[PromptSegment], max_tokens: int = 4096
+        self,
+        system_prompt: str,
+        user_prompt: str | Sequence[PromptSegment],
+        max_tokens: int = 4096,
+        temperature: float | None = None,
     ) -> BedrockInvocationResult:
         """Call Bedrock via Converse API, parse JSON response, and return result with token usage + latency.
 
-        ``user_prompt`` is either a plain string (the guardrail screens all of it)
-        or an ordered list of :class:`PromptSegment` (the guardrail screens only
-        the guarded segments). The model sees the segments concatenated in order.
+        Args:
+            system_prompt: System prompt.
+            user_prompt: Either a plain string (the guardrail screens all of it) or an
+                ordered list of :class:`PromptSegment` (the guardrail screens only the
+                guarded segments). The model sees the segments concatenated in order.
+            max_tokens: Maximum output tokens.
+            temperature: Sampling temperature. Left out of the request when ``None``,
+                so the model's default applies.
         """
         input_chars = len(system_prompt) + len(prompt_text(user_prompt))
         if input_chars > self._max_input_chars:
@@ -257,11 +316,14 @@ class BedrockClient:
                 f"Combined prompt is {input_chars} chars, exceeds limit of {self._max_input_chars}"
             )
         start = time.monotonic()
+        inference: InferenceConfigurationTypeDef = {"maxTokens": max_tokens}
+        if temperature is not None:
+            inference["temperature"] = temperature
         kwargs: ConverseRequestTypeDef = {
             "modelId": self._model_id,
             "messages": [{"role": "user", "content": self._user_content(user_prompt)}],
             "system": [{"text": system_prompt}],
-            "inferenceConfig": {"maxTokens": max_tokens},
+            "inferenceConfig": inference,
         }
         if self._guardrail_id:
             kwargs["guardrailConfig"] = {

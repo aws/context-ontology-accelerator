@@ -14,6 +14,10 @@ export interface NamespaceInfo {
   canAccess: boolean;
   /** Whether the underlying `GetNamespace` request is still in flight. */
   isLoading: boolean;
+  /** Why `GetNamespace(id)` failed, e.g. a 404 for a deleted namespace; `null` otherwise. */
+  error: Error | null;
+  /** `true` once the namespace has loaded and is archived (read-only). */
+  archived: boolean;
 }
 
 /**
@@ -25,7 +29,9 @@ export interface NamespaceInfo {
  * any error `canAccess` is `false`.
  */
 export function useNamespace(namespaceId: string | undefined): NamespaceInfo {
-  const { data, isSuccess, isLoading } = useGetNamespace(namespaceId ?? "");
+  const { data, isSuccess, isLoading, error } = useGetNamespace(
+    namespaceId ?? "",
+  );
 
   return {
     name:
@@ -35,5 +41,7 @@ export function useNamespace(namespaceId: string | undefined): NamespaceInfo {
       "",
     canAccess: !!namespaceId && isSuccess,
     isLoading,
+    error,
+    archived: data?.namespace?.status === "ARCHIVED",
   };
 }

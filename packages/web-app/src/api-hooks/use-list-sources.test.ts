@@ -4,7 +4,7 @@
 import { renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import React from "react";
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { SourceType } from "@coa/control-plane-client";
 import { useListSources } from "./use-list-sources";
 
@@ -138,4 +138,41 @@ describe("useListSources", () => {
     // Both hooks fetched independently
     expect(mockSend).toHaveBeenCalledTimes(2);
   });
+});
+
+describe("useListSources polling", () => {
+  beforeEach(() => {
+    mockSend.mockReset();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function callsAfterOneInterval(status: string) {
+    mockSend.mockResolvedValue({
+      items: [{ sourceId: "src-001", status }],
+      nextToken: undefined,
+    });
+    const { result } = renderHook(() => useListSources(NS_ID), {
+      wrapper: makeWrapper(),
+    });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    await vi.advanceTimersByTimeAsync(10_000);
+    return mockSend.mock.calls.length;
+  }
+
+  it.each(["SCANNING", "STOPPING"])("polls while a source is %s", async (s) => {
+    // STOPPING lasts while the stopped run's data is removed; the list has to
+    // keep polling to show SCAN_STOPPED or STOP_FAILED on its own.
+    expect(await callsAfterOneInterval(s)).toBe(2);
+  });
+
+  it.each(["COMPLETED", "SCAN_STOPPED", "STOP_FAILED"])(
+    "stops polling once the source is %s",
+    async (s) => {
+      expect(await callsAfterOneInterval(s)).toBe(1);
+    },
+  );
 });

@@ -61,13 +61,13 @@ from __future__ import annotations
 import asyncio
 import re
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
 import sqlglot
 import sqlglot.errors
 import sqlglot.expressions as exp
 import structlog
-from coa_common.constants import split_sql_ident_path
+from coa_common.constants import is_source_leaving, split_sql_ident_path
 
 logger = structlog.get_logger(__name__)
 
@@ -128,6 +128,45 @@ class PreparedSQL:
 
     sql: str
     error: str | None = None
+
+
+@runtime_checkable
+class MetricSourceLookup(Protocol):
+    """Strong source reads for governed metric continuation admission."""
+
+    async def admission_source(self, namespace: str, data_source_id: str) -> dict[str, Any]:
+        """Strongly read a source in the requested namespace."""
+        ...
+
+
+@dataclass(frozen=True)
+class MetricTableRoute:
+    """A logical grant identity bound to its physical source table."""
+
+    logical_catalog: str
+    logical_schema: str
+    table: str
+    source_id: str
+    catalog: str
+    schema: str
+
+
+@dataclass(frozen=True)
+class MetricTablePlan:
+    """Qualified input SQL and the fully pinned alternative for Athena."""
+
+    sql: str
+    athena_sql: str
+    data_source_id: str
+    tables: tuple[MetricTableRoute, ...]
+
+
+@dataclass(frozen=True)
+class _SourceSnapshot:
+    records: dict[str, dict[str, Any]]
+
+    async def get_source(self, namespace: str, data_source_id: str) -> dict[str, Any]:
+        return self.records[data_source_id]
 
 
 def ambiguous_reference(
@@ -372,7 +411,7 @@ def identifiers_bind_everywhere(name: exp.Identifier, ref: exp.Identifier) -> bo
     return bool(name.quoted) == bool(ref.quoted) or ref.this == ref.this.lower()
 
 
-def real_tables(parsed: exp.Expression) -> list[exp.Table]:
+def real_tables(parsed: exp.Expr) -> list[exp.Table]:
     """Return the table nodes in ``parsed`` that name real tables, not CTEs."""
     return [t for t in parsed.find_all(exp.Table) if t.name and not resolves_to_cte(t)]
 
@@ -384,7 +423,7 @@ def _names_bind_somewhere(cte: exp.CTE, ref: exp.Identifier) -> bool:
     return isinstance(name, exp.Identifier) and name.this.lower() == ref.this.lower()
 
 
-def qualifier_tables(parsed: exp.Expression) -> list[exp.Table]:
+def qualifier_tables(parsed: exp.Expr) -> list[exp.Table]:
     """:func:`real_tables` for the table qualifier, refusing a reference it would misread.
 
     The firewall's CTE rule is strict on purpose: a bare reference whose spelling
@@ -567,6 +606,133 @@ async def prepare_execution_sql(
             )
             return PreparedSQL(sql=sql, error=_REFERENCE_DRIFT_ERROR)
     return PreparedSQL(sql=qualified)
+
+
+async def prepare_metric_tables(
+    sql: str,
+    routing: dict[str, dict[str, str]],
+    sources: MetricSourceLookup | None,
+    *,
+    namespace: str,
+    explicit_source: str,
+) -> MetricTablePlan:
+    """Prove routed metric tables and prepare the existing qualification and Athena routes."""
+    ambiguity = ambiguous_reference(sql, routing)
+    if ambiguity:
+        raise QualificationError(ambiguity)
+    parsed = sqlglot.parse_one(sql, read="trino")
+    tables = qualifier_tables(parsed)
+    if not tables:
+        return MetricTablePlan(sql, sql, "" if explicit_source == "default" else explicit_source, ())
+    lookup, ambiguous_bare = _routing_index(routing)
+    entries = [_match_routing(table, lookup, ambiguous_bare) or {} for table in tables]
+    source_ids = {entry.get("datasourceId", "") for entry in entries}
+    if "" in source_ids:
+        raise QualificationError("Metric SQL has a table without datasource routing metadata")
+    if explicit_source not in ("", "default") and source_ids != {explicit_source}:
+        raise QualificationError("Explicit source does not equal the sole routed metric source")
+    records = await _metric_source_snapshot(sources, namespace, source_ids)
+    routes = tuple(
+        _metric_table_route(table, entry, records[entry["datasourceId"]], namespace)
+        for table, entry in zip(tables, entries, strict=True)
+    )
+    prepared = await prepare_execution_sql(sql, routing, _SourceSnapshot(records), namespace=namespace)
+    if prepared.error:
+        raise QualificationError(prepared.error)
+    # Athena must carry the source identity in the statement itself so an
+    # execution-context lookup cannot change which physical tables it reads.
+    for table, route in zip(tables, routes, strict=True):
+        table.set("db", exp.to_identifier(route.schema, quoted=True))
+        table.set("catalog", exp.to_identifier(route.catalog, quoted=True))
+    athena_sql = parsed.sql(dialect="trino")
+    original_refs = _reference_signature(sql, "trino")
+    if original_refs is None or original_refs != _reference_signature(athena_sql, "trino"):
+        raise QualificationError(_REFERENCE_DRIFT_ERROR)
+    source_id = next(iter(source_ids)) if len(source_ids) == 1 else ""
+    return MetricTablePlan(prepared.sql, athena_sql, source_id, routes)
+
+
+async def revalidate_metric_tables(
+    routes: tuple[MetricTableRoute, ...], sources: MetricSourceLookup | None, *, namespace: str
+) -> None:
+    """Re-prove the exact source identities after policy evaluation."""
+    if not routes:
+        return
+    records = await _metric_source_snapshot(sources, namespace, {route.source_id for route in routes})
+    for route in routes:
+        catalog, schema = _metric_source_identity(records[route.source_id], route.source_id, namespace, route.schema)
+        if (catalog, schema) != (route.catalog, route.schema):
+            raise QualificationError("Metric datasource changed catalog or schema before submission")
+
+
+def metric_authorization_sql(
+    sql: str, dialect: str, routes: tuple[MetricTableRoute, ...], *, require_catalog: bool
+) -> str:
+    """Project the final AST back to the grant identities proved by its sources."""
+    parsed = sqlglot.parse_one(sql, read=dialect)
+    tables = qualifier_tables(parsed)
+    if len(tables) != len(routes):
+        raise QualificationError("Final metric SQL did not preserve every routed table")
+    for table, route in zip(tables, routes, strict=True):
+        _validate_final_metric_table(table, route, require_catalog)
+        table.set("catalog", exp.to_identifier(route.logical_catalog, quoted=True) if route.logical_catalog else None)
+        table.set("db", exp.to_identifier(route.logical_schema, quoted=True) if route.logical_schema else None)
+    return parsed.sql(dialect=dialect) if routes else sql
+
+
+def _validate_final_metric_table(table: exp.Table, route: MetricTableRoute, require_catalog: bool) -> None:
+    catalog_matches = table.catalog.lower() == route.catalog.lower()
+    if (
+        table.name.lower() != route.table
+        or table.db.lower() != route.schema.lower()
+        or ((require_catalog or table.catalog) and not catalog_matches)
+    ):
+        raise QualificationError("Final metric SQL changed a routed table identity")
+
+
+async def _metric_source_snapshot(
+    sources: MetricSourceLookup | None, namespace: str, source_ids: set[str]
+) -> dict[str, dict[str, Any]]:
+    if sources is None:
+        raise QualificationError("The metric sources registry is unavailable")
+    ordered_ids = sorted(source_ids)
+    rows = await asyncio.gather(*(sources.admission_source(namespace, source_id) for source_id in ordered_ids))
+    return dict(zip(ordered_ids, rows, strict=True))
+
+
+def _metric_table_route(
+    table: exp.Table, entry: dict[str, str], source: dict[str, Any], namespace: str
+) -> MetricTableRoute:
+    source_id = entry["datasourceId"]
+    schema_hint = entry.get("sourceSchema") or table.db
+    catalog, schema = _metric_source_identity(source, source_id, namespace, schema_hint)
+    if table.catalog and table.catalog.lower() != catalog.lower():
+        raise QualificationError("Metric SQL names a different catalog than its routed source")
+    return MetricTableRoute(table.catalog, table.db, table.name.lower(), source_id, catalog, schema)
+
+
+def _metric_source_identity(
+    source: dict[str, Any], source_id: str, namespace: str, schema_hint: str
+) -> tuple[str, str]:
+    record_id = str(source.get("sourceId") or str(source.get("SK") or "").removeprefix("SRC#"))
+    recorded_namespace = str(source.get("namespace") or source.get("namespaceName") or namespace)
+    if record_id != source_id or recorded_namespace != namespace:
+        raise QualificationError("Metric datasource did not resolve in the requested namespace")
+    if source.get("queryable") is not True or is_source_leaving(source):
+        raise QualificationError("Metric datasource is not queryable")
+    catalog = catalog_for_source(source)
+    schemas = {str(schema).lower(): str(schema) for schema in source.get("discoveredSchemas") or []}
+    fallback = schema_for_source(source)
+    if fallback and (not schema_hint or not schemas):
+        schemas.setdefault(fallback.lower(), fallback)
+    schema = schemas.get(schema_hint.lower(), "") if schema_hint else _sole_metric_schema(schemas)
+    if not _IDENTIFIER_PATTERN.fullmatch(catalog) or not _IDENTIFIER_PATTERN.fullmatch(schema):
+        raise QualificationError("Metric datasource does not prove the routed catalog and schema")
+    return catalog, schema
+
+
+def _sole_metric_schema(schemas: dict[str, str]) -> str:
+    return next(iter(schemas.values())) if len(schemas) == 1 else ""
 
 
 _REFERENCE_DRIFT_ERROR = "the rewritten SQL no longer references the same tables and columns that were authorized"

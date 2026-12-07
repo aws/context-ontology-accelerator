@@ -470,6 +470,27 @@ class TestTier2Calibration:
         assert "empty result" in result.confidence.rationale.lower()
         assert 0.0 <= result.confidence.score <= 1.0
 
+    def test_all_rows_withheld_by_blocking_is_not_penalized_as_empty(self, assembler, trace):
+        # Strict-mode SHACL blocking can suppress ALL rows -> row_count=0.
+        # That is a POLICY SUPPRESSION, not an executed-empty result, so the
+        # empty-result penalty must NOT apply and the rationale must say so.
+        result = assembler.assemble_tier2(
+            rows=[],
+            columns=["id"],
+            sql_used="SELECT id FROM t",
+            sparql="SELECT ?x WHERE { ?x a :T }",
+            confidence=0.9,
+            ontology_version="v2",
+            data_sources=["table_a"],
+            trace=trace,
+            namespace="demo",
+            row_count=0,
+            withheld_count=3,
+        )
+        assert result.confidence.score == 0.9, "suppression must not incur the empty-result penalty"
+        assert "empty result" not in result.confidence.rationale.lower()
+        assert "withheld by rules" in result.confidence.rationale.lower()
+
     def test_non_empty_non_truncated_preserves_base_score(self, assembler, trace):
         result = assembler.assemble_tier2(
             rows=[{"id": "1"}, {"id": "2"}],

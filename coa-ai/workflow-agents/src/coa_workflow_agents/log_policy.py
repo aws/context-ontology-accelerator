@@ -82,6 +82,8 @@ EVENT_FIELDS: Mapping[str, frozenset[str]] = {
     "mutating_tool_denied": frozenset({"tool_name"}),
     "progress_send_failed": frozenset({"error_type"}),
     "progress_sink_loop_closed": frozenset({"sent"}),
+    # tools/grants
+    "grant_write_busy": frozenset({"tool_name"}),
     # clients/coa_api_client
     "coa_api_error": frozenset({"method", "route", "status_code", "error_type"}),
     "coa_api_client.idempotent_post_retry": frozenset(
@@ -95,6 +97,12 @@ EVENT_FIELDS: Mapping[str, frozenset[str]] = {
     "run_deadline_reached": frozenset({"operation", "timeout_s"}),
     # tools/onboarding
     "create_source_replay_resent": frozenset({"attempt"}),
+    # tools/table_review
+    "review_apply_finished": frozenset({"tool", "applied_count", "namespace_id", "source_id"}),
+    "review_apply_partial": frozenset({"tool", "applied_count", "namespace_id", "source_id"}),
+    "review_apply_refused": frozenset({"tool", "reason", "namespace_id", "source_id"}),
+    # tools/acceptance
+    "presigned_fetch_failed": frozenset({"error_type"}),
     # tools/_shared
     "collect_pages.non_string_next_token_ignored": frozenset({"token_type"}),
     "collect_pages.repeated_next_token_stopped": frozenset({"pages"}),

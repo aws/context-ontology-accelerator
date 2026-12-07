@@ -547,6 +547,19 @@ write. What it matches, and what this stack emits so that it matches:
 Invoke is scoped on the **tag**, not the function name. The `-coa-connector` suffix is a naming
 convention that grants nothing.
 
+**One more binding is added at onboarding, not here: the `{prefix}:namespace` tag.** COA invokes
+every connector with the *same* deployment-wide serve and discovery roles, so naming a connector in
+a source request does not show the connector was meant for that namespace. A connector is bound to a
+namespace by a `{prefix}:namespace` tag on its own function, read with `lambda:ListTags`; an untagged
+connector is refused at source create and set non-queryable at its next scan. The CDK construct does
+**not** emit this tag — its value is per namespace and known only at onboarding, and a connector may
+serve several namespaces — so you apply it yourself. A **cross-account** connector must also grant
+`lambda:ListTags` to the three COA roles that read the tag: the sources-API role (at create) and the
+discovery and federation-provisioner roles (every scan); serve never reads it. A same-account
+connector needs no resource policy for this. The full procedure, with the SSM parameters that
+publish the three role ARNs, is in
+[Custom Connector Sources](../external-docs/content/custom-connector-sources.md#bind-the-connector-to-your-namespace).
+
 The spill grant is matchable per connector — `connectors/example/spills/*` — so onboarding one
 can be an explicit grant rather than something a wildcard already permitted. It is bounded by that
 key prefix and by nothing else, so it spans every account including COA's own — see constraint 11.
@@ -679,6 +692,27 @@ aws lambda add-permission --function-name example-coa-connector \
 aws lambda add-permission --function-name example-coa-connector \
   --statement-id COA-discovery-invoke --action lambda:InvokeFunction \
   --principal <COA discovery role arn>
+
+# 4b. Bind the connector to the namespace(s) that may use it. Without this tag, source
+#     create is refused with a 403 and a scanned source drops to not-queryable. The value
+#     is a single space-separated list of namespace ids; APPEND to it rather than
+#     overwrite, or you unbind the namespaces already listed.
+aws lambda tag-resource \
+  --resource arn:aws:lambda:<region>:<acct>:function:example-coa-connector \
+  --tags '<prefix>:namespace=<namespace id>'
+
+# 4c. CROSS-ACCOUNT ONLY: let COA read that tag. Three principals, three statement ids;
+#     serve is NOT one of them (it gates on the stored queryable flag). Same-account
+#     connectors skip this — the roles' identity policy already allows the read.
+aws lambda add-permission --function-name example-coa-connector \
+  --statement-id COA-sources-api-listtags --action lambda:ListTags \
+  --principal <COA sources-API role arn>
+aws lambda add-permission --function-name example-coa-connector \
+  --statement-id COA-discovery-listtags --action lambda:ListTags \
+  --principal <COA discovery role arn>
+aws lambda add-permission --function-name example-coa-connector \
+  --statement-id COA-federation-listtags --action lambda:ListTags \
+  --principal <COA federation-provisioner role arn>
 
 # 5. Let the connector WRITE its spill (an identity policy on <lambda-exec-role-arn>).
 #    Without this the connector cannot spill at all, and a query over 6 MB has been observed

@@ -23,6 +23,7 @@ import json
 import os
 import re
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import unquote
@@ -30,15 +31,14 @@ from urllib.parse import unquote
 import boto3
 import structlog
 from botocore.exceptions import BotoCoreError, ClientError
-from coa_common.dao import QueryParams
+from coa_common.dao import QueryPageCapExceededError, QueryParams
 from coa_common.domain_models import Table
 from coa_common.metadata_store import AssetResult, SMUSClient
 from coa_common.response import api_response, iso_to_epoch
 from coa_common.s3 import get_s3_client, read_file_bytes, upload_json
 from coa_common.sparql_config import (
-    GRAPH_SOURCES_DISABLED_MESSAGE,
     SparqlConfigurationError,
-    graph_sources_enabled,
+    SparqlSourceConfig,
     parse_sparql_configuration,
 )
 from coa_control_plane_server.models.custom_connector_configuration import CustomConnectorConfiguration
@@ -51,9 +51,16 @@ from coa_control_plane_server.models.scan_trigger import ScanTrigger
 from coa_control_plane_server.models.source_status import SourceStatus
 from coa_control_plane_server.models.source_sub_type import SourceSubType
 from coa_control_plane_server.models.source_type import SourceType
+from coa_control_plane_server.models.sparql_configuration import SparqlConfiguration
+from pydantic import BaseModel
 from pydantic import ValidationError as PydanticValidationError
 
 from coa_sources.client_errors import CLIENT_SAFE_FLAG, redact
+from coa_sources.database.connector_binding import (
+    arn_region,
+    check_connector_namespace_binding,
+    unqualified_function_arn,
+)
 from coa_sources.database.connectors.athena_catalog import (
     AthenaCatalogConflictError,
     AthenaCatalogError,
@@ -61,6 +68,7 @@ from coa_sources.database.connectors.athena_catalog import (
     derive_catalog_name,
     register_lambda_catalog,
 )
+from coa_sources.database.connectors.filters import athena_federation_addressable
 from coa_sources.database.connectors.jdbc import DIRECT_QUERY_ENGINES
 from coa_sources.database.databricks import (
     DatabricksConfigError,
@@ -90,6 +98,17 @@ from coa_sources.database.graph_verify import REACHABILITY_SCAN_TYPE, verify_mes
 from coa_sources.database.metrics import emit_metric
 from coa_sources.database.rescan_backup import S3_ABSENT_CODES, backup_s3_key
 from coa_sources.database.secret_binding import check_secret_namespace_binding
+from coa_sources.database.secret_destination import (
+    BINDING_PK_PREFIX,
+    JdbcDestination,
+    SecretBinding,
+    SecretRef,
+    binding_from_record,
+    binding_of_source,
+    binding_record,
+    find_conflict,
+    stored_configuration,
+)
 
 from .contract import (
     LIST_SOURCE_SCAN_JOBS_MAX_RESULTS,
@@ -110,6 +129,7 @@ from .sources_handler import (
     _get_ns_dao,
     _get_scan_dao,
     _get_sqs,
+    _is_condition_failure,
     _now_iso,
 )
 
@@ -236,6 +256,248 @@ def _validate_credential_secret_binding(jdbc_config: Any, namespace_id: str) -> 
     return api_response(503 if verdict.retryable else 400, {"error": verdict.message})
 
 
+def _secret_destination_conflict(conflict: SecretBinding) -> dict[str, Any]:
+    logger.warning("jdbc_secret_reused_for_other_destination", existing_source_id=conflict.source_id)
+    return api_response(
+        400,
+        {
+            "error": (
+                "jdbcConfiguration.credentialSecretArn is bound in this namespace to the server of "
+                f"source '{conflict.source_name}' ({conflict.source_id}), which has a different host, "
+                "port or engine. A credential secret can be shared only by sources on the same host, "
+                "port and engine, and the binding stays after that source is deleted. Store the "
+                "credentials for this database in their own secret."
+            )
+        },
+    )
+
+
+_SECRET_DESTINATION_UNAVAILABLE = "Could not verify credentialSecretArn against this namespace's sources; retry."
+_SECRET_DESTINATION_TOO_MANY = (
+    "This namespace holds too many sources for credentialSecretArn to be checked against them, "
+    "so the request was refused and the same request will be refused again. Contact your administrator."
+)
+
+
+class _BindingVanishedError(RuntimeError):
+    """A conditional write found a binding that could not then be read: retryable, never a pass."""
+
+
+def _namespace_secret_bindings(namespace_id: str) -> list[SecretBinding]:
+    """Every binding in the namespace: live sources' secrets plus the recorded bindings.
+
+    Raises ``ClientError`` / ``BotoCoreError`` on a failed read, and
+    ``QueryPageCapExceededError`` when ``query_all`` hits its page cap.
+    """
+    return [*_live_secret_bindings(namespace_id), *_recorded_secret_bindings(namespace_id)]
+
+
+def _live_secret_bindings(namespace_id: str) -> list[SecretBinding]:
+    """The bindings the namespace's source rows hold."""
+    source_items = _get_dao().query_all(
+        QueryParams(
+            key_condition="PK = :pk AND begins_with(SK, :sk)",
+            expression_values={":pk": f"NS#{namespace_id}", ":sk": "SRC#"},
+            consistent_read=True,
+        )
+    )
+    return [b for b in (binding_of_source(item) for item in source_items) if b is not None]
+
+
+def _binding_record_items(namespace_id: str) -> list[dict[str, Any]]:
+    return _get_dao().query_all(
+        QueryParams(
+            key_condition="PK = :pk",
+            expression_values={":pk": f"{BINDING_PK_PREFIX}{namespace_id}"},
+            consistent_read=True,
+        )
+    )
+
+
+def _recorded_secret_bindings(namespace_id: str) -> list[SecretBinding]:
+    """The bindings recorded for the namespace, including those of deleted sources."""
+    return [b for b in (binding_from_record(item) for item in _binding_record_items(namespace_id)) if b is not None]
+
+
+def _record_secret_binding(namespace_id: str, binding: SecretBinding) -> SecretBinding | None:
+    """Write ``binding`` unless this spelling of the secret is already bound; return the existing one.
+
+    Raises ``ClientError`` other than a failed condition, and :class:`_BindingVanishedError`
+    when the condition failed but the record that failed it cannot be read back.
+    """
+    record = binding_record(namespace_id, binding)
+    try:
+        _get_dao().put(record, condition="attribute_not_exists(PK)", auto_timestamp=True)
+    except ClientError as exc:
+        if not _is_condition_failure(exc):
+            raise
+        existing = _get_dao().get({"PK": record["PK"], "SK": record["SK"]}, consistent_read=True)
+        recorded = binding_from_record(existing) if existing else None
+        if recorded is None:
+            raise _BindingVanishedError(
+                f"binding record {record['SK']!r} failed its condition but is unreadable"
+            ) from exc
+        return recorded
+    return None
+
+
+def _release_secret_bindings(namespace_id: str, source_id: str) -> None:
+    """Remove the bindings a create recorded for ``source_id`` when that create is undone.
+
+    Only for a source the caller never got (its row was never written, or was rolled
+    back): a binding it recorded describes a server nothing uses. A binding whose secret a
+    live source still holds is kept. Best-effort, because a surviving binding only refuses
+    later reuse of the secret elsewhere.
+
+    A same-server create that relied on the released record while its own row was not yet
+    written records the binding again once its row exists (``_reassert_secret_binding``).
+    """
+    try:
+        live = [b for b in _live_secret_bindings(namespace_id) if b.source_id != source_id]
+        for record in _binding_record_items(namespace_id):
+            owned = binding_from_record(record)
+            if record.get("sourceId") != source_id or owned is None:
+                continue
+            if any(b.secret.same_secret(owned.secret) for b in live):
+                continue
+            _get_dao().delete({"PK": record["PK"], "SK": record["SK"]})
+    except (ClientError, BotoCoreError, RuntimeError):
+        logger.warning("jdbc_secret_binding_release_failed", source_id=source_id, exc_info=True)
+
+
+def _reassert_secret_binding(jdbc_config: Any, namespace_id: str, *, source_id: str, source_name: str) -> None:
+    """Record the binding again once a created source's row exists.
+
+    Covers a same-server create whose check relied on another create's record that was
+    released (rolled back) before this row was written. Best-effort and logged: the row
+    is already stored, and losing this race to another server is reported, not undone.
+    """
+    secret = SecretRef.parse(getattr(jdbc_config, "credential_secret_arn", None) if jdbc_config is not None else None)
+    if secret is None:
+        return
+    binding = SecretBinding(
+        secret=secret,
+        destination=JdbcDestination.of(jdbc_config.host, jdbc_config.port, jdbc_config.engine),
+        source_id=source_id,
+        source_name=source_name,
+    )
+    try:
+        existing = _record_secret_binding(namespace_id, binding)
+    except (ClientError, BotoCoreError, RuntimeError):
+        logger.warning("jdbc_secret_binding_reassert_failed", source_id=source_id, exc_info=True)
+        return
+    if existing is not None and existing.conflicts_with(secret, binding.destination):
+        logger.error("jdbc_secret_binding_race_lost", source_id=source_id, bound_source_id=existing.source_id)
+
+
+def _bind_secret_destination(
+    jdbc_config: Any,
+    namespace_id: str,
+    *,
+    source_id: str,
+    source_name: str,
+    updating_source_id: str = "",
+) -> dict[str, Any] | None:
+    """Bind a JDBC source's secret to its server, refusing a secret already bound to another one.
+
+    The create-time counterpart of ``_JDBC_IMMUTABLE_FIELDS``: a source cannot be
+    re-pointed after creation, so no other source may take the same credential somewhere
+    else either. Reuse for the same host, port and engine is allowed. An update passes
+    ``updating_source_id`` so the source is not compared with its own stored row.
+
+    Returns an error response, or ``None`` once the binding is recorded. A failed read or
+    write is a 503: the check cannot be skipped. A namespace too large to read in full is a
+    500 that does not invite a retry.
+    """
+    secret = SecretRef.parse(getattr(jdbc_config, "credential_secret_arn", None))
+    if secret is None:
+        return None
+    candidate = SecretBinding(
+        secret=secret,
+        destination=JdbcDestination.of(jdbc_config.host, jdbc_config.port, jdbc_config.engine),
+        source_id=source_id,
+        source_name=source_name,
+    )
+    try:
+        bindings = [
+            b
+            for b in _namespace_secret_bindings(namespace_id)
+            if not updating_source_id or b.source_id != updating_source_id
+        ]
+        conflict = find_conflict(bindings, secret, candidate.destination)
+        if conflict is None:
+            raced = _record_secret_binding(namespace_id, candidate)
+            if raced is not None and raced.conflicts_with(secret, candidate.destination):
+                conflict = raced
+    except QueryPageCapExceededError:
+        logger.exception("jdbc_secret_destination_namespace_too_large", namespace_id=namespace_id)
+        return api_response(500, {"error": _SECRET_DESTINATION_TOO_MANY})
+    except (ClientError, BotoCoreError, RuntimeError):
+        logger.exception("jdbc_secret_destination_check_failed", namespace_id=namespace_id)
+        return api_response(503, {"error": _SECRET_DESTINATION_UNAVAILABLE})
+    return _secret_destination_conflict(conflict) if conflict else None
+
+
+def _remember_secret_binding(item: dict[str, Any], namespace_id: str) -> dict[str, Any] | None:
+    """Record the binding a source row holds before the row stops holding it.
+
+    Called before a delete and before an update clears the secret, so a source created
+    before bindings were recorded still leaves its binding behind. A binding already
+    recorded for that spelling of the secret is kept. Returns a 503 response if the
+    record cannot be written. Only JDBC rows (and legacy rows with no sub-type) leave a
+    binding; another sub-type's secret blocks JDBC reuse only while its row exists.
+    """
+    if item.get("sourceSubType") not in (SourceSubType.JDBC_DATABASE.value, None, ""):
+        return None
+    binding = binding_of_source(item)
+    # A row that never named a server never sent the credential anywhere; recording an
+    # empty server would refuse every later source that uses the secret.
+    if binding is None or not binding.destination.host:
+        return None
+    try:
+        _record_secret_binding(namespace_id, binding)
+    except (ClientError, BotoCoreError, _BindingVanishedError):
+        logger.exception("jdbc_secret_binding_record_failed", source_id=binding.source_id)
+        return api_response(503, {"error": "Could not record this source's credential binding; retry."})
+    return None
+
+
+def _guard_jdbc_secret_change(
+    item: dict[str, Any], new_config: Any, namespace_id: str, source_id: str
+) -> dict[str, Any] | None:
+    """Keep the secret binding intact across a JDBC configuration update.
+
+    An update that keeps the stored secret and server changes nothing here. One that clears
+    the secret records the binding first, so the secret stays tied to this server. One that
+    gives a source a secret it did not have, or a server its row never stored (a legacy row
+    with no host, port or engine, which the immutability check cannot compare), is held to
+    the create rule.
+    """
+    stored = binding_of_source(item)
+    new_secret = SecretRef.parse(getattr(new_config, "credential_secret_arn", None))
+    new_destination = JdbcDestination.of(
+        getattr(new_config, "host", None), getattr(new_config, "port", None), getattr(new_config, "engine", None)
+    )
+    if (
+        stored is not None
+        and new_secret is not None
+        and stored.secret.same_secret(new_secret)
+        and stored.destination == new_destination
+    ):
+        return None
+    if stored is not None and new_secret is None:
+        error = _remember_secret_binding(item, namespace_id)
+        if error:
+            return error
+    return _bind_secret_destination(
+        new_config,
+        namespace_id,
+        source_id=source_id,
+        source_name=str(item.get("name") or ""),
+        updating_source_id=source_id,
+    )
+
+
 # Fields a JDBC source cannot re-point after creation: each decides which host
 # receives the source's database credentials, so allowing edits would let
 # `manageSource` redirect them to an attacker-controlled host. Delete and
@@ -256,12 +518,7 @@ def _apply_jdbc_configuration_update(
 
     Returns an error response, or ``None`` when the update may proceed.
     """
-    try:
-        stored = json.loads(item.get("configuration") or "{}")
-    except (json.JSONDecodeError, TypeError):
-        stored = {}
-    if not isinstance(stored, dict):
-        stored = {}
+    stored = stored_configuration(item)
 
     for field in _JDBC_IMMUTABLE_FIELDS:
         stored_value = stored.get(field)
@@ -525,6 +782,7 @@ def _mark_source_scan_failed(namespace_id: str, source_id: str, message: str) ->
                 "errorMessage": message,
                 "updatedAt": _now_iso(),
             },
+            condition="attribute_exists(PK)",
         )
 
 
@@ -602,6 +860,7 @@ def _rollback_unscanned_source(
             "Source creation failed before the scan started; delete and re-create it.",
         )
         return False
+    _release_secret_bindings(namespace_id, source_id)
     return True
 
 
@@ -634,6 +893,14 @@ def _strip_external_id(config_dict: dict[str, Any], existing_config: Any = None)
     return config_dict
 
 
+def _parse_sparql_source_configuration(requested: dict[str, Any]) -> SparqlSourceConfig:
+    """The create/update contract, including this deployment's signing region."""
+    config = parse_sparql_configuration({"region": _AWS_REGION, **requested})
+    if config.signing_region(_AWS_REGION) != _AWS_REGION:
+        raise SparqlConfigurationError(f"the cluster must be in this deployment's region {_AWS_REGION}")
+    return config
+
+
 def _create_sparql_source(sparql_config: Any, name: str, namespace_id: str) -> dict[str, Any]:
     """Create an RDF_SPARQL (graph) source and enqueue its reachability verify.
 
@@ -646,22 +913,12 @@ def _create_sparql_source(sparql_config: Any, name: str, namespace_id: str) -> d
     The stored ``configuration`` is the normalised ``SparqlSourceConfig`` contract
     (:class:`coa_common.sparql_config.SparqlSourceConfig`), with the store, auth mode
     and signing region defaults filled in, so serve and the verify Lambda never have
-    to re-derive them. Refused before anything is written while graph sources are off.
+    to re-derive them.
     """
-    if not graph_sources_enabled():
-        return api_response(400, {"error": GRAPH_SOURCES_DISABLED_MESSAGE})
-    requested = sparql_config.to_dict()
-    requested.setdefault("region", _AWS_REGION)
     try:
-        config = parse_sparql_configuration(requested)
+        config = _parse_sparql_source_configuration(sparql_config.to_dict())
     except SparqlConfigurationError as exc:
         return api_response(400, {"error": f"Invalid sparqlConfiguration: {exc}"})
-    # The verify probe reaches only clusters of this deployment's region.
-    if config.signing_region(_AWS_REGION) != _AWS_REGION:
-        return api_response(
-            400,
-            {"error": f"Invalid sparqlConfiguration: the cluster must be in this deployment's region {_AWS_REGION}"},
-        )
 
     source_id = str(uuid.uuid4())
     now = _now_iso()
@@ -796,6 +1053,25 @@ def _create_database_source(db_req: Any, namespace_id: str, *, namespace_languag
         error = _validate_custom_connector_configuration(custom_connector_config)
         if error:
             return error
+        # Bind the connector Lambda to this namespace before anything is stored or
+        # any Athena data catalog is registered. The function must carry a
+        # `<prefix>:namespace` tag listing this namespace (the same tag and parser
+        # that bind a credential secret and a Glue database). An unbound ARN never
+        # reaches the sources table, so neither discovery nor serve can invoke it;
+        # the scan-time re-checks in the pipeline handlers catch a row written
+        # before the rule or a connector whose tag changed since. The message names
+        # the tag and the namespace, not the ARN's account.
+        verdict = check_connector_namespace_binding(custom_connector_config.connector_function_arn, namespace_id)
+        if not verdict.ok:
+            _arn = (custom_connector_config.connector_function_arn or "").strip()
+            logger.warning(
+                "custom_connector_binding_denied",
+                namespace_id=namespace_id,
+                reason=verdict.reason,
+                function_name=unqualified_function_arn(_arn).rsplit(":", 1)[-1],
+                region=arn_region(_arn),
+            )
+            return api_response(403, {"error": verdict.message})
 
     # Bind a JDBC source's credential secret to this namespace before persisting.
     # An ARN not bound to this namespace never reaches the sources table, so
@@ -862,7 +1138,12 @@ def _create_database_source(db_req: Any, namespace_id: str, *, namespace_languag
     else:
         sub_type = SourceSubType.GLUE_DATABASE
     source_id = str(uuid.uuid4())
+    run_id = str(uuid.uuid4())
     now = _now_iso()
+
+    error = _bind_secret_destination(jdbc_config, namespace_id, source_id=source_id, source_name=name)
+    if error:
+        return error
 
     # Everything a Databricks source can be refused for is decided here, before the
     # record exists.
@@ -915,6 +1196,7 @@ def _create_database_source(db_req: Any, namespace_id: str, *, namespace_languag
         "sourceType": SourceType.DATABASE,
         "sourceSubType": sub_type,
         "status": SourceStatus.REGISTERED,
+        "currentRunId": run_id,
         "configuration": json.dumps(config_dict),
         # A custom connector's catalog is a top-level Lambda-backed catalog, so it
         # names itself; Glue catalogs resolve from catalogId and JDBC federated
@@ -982,7 +1264,9 @@ def _create_database_source(db_req: Any, namespace_id: str, *, namespace_languag
         _get_dao().put(item)
     except ClientError:
         logger.exception("ddb_put_failed", source_id=source_id)
+        _release_secret_bindings(namespace_id, source_id)
         return api_response(500, {"error": "Internal server error"})
+    _reassert_secret_binding(jdbc_config, namespace_id, source_id=source_id, source_name=name)
 
     # Record which namespace owns the catalog this source is about to be given, so
     # that no OTHER namespace can later name it as a Glue source's catalogId and
@@ -1156,6 +1440,7 @@ def _create_database_source(db_req: Any, namespace_id: str, *, namespace_languag
                     {
                         "datasourceId": f"DS#{source_id}",
                         "sourceId": source_id,
+                        "runId": run_id,
                         "scanJobId": f"SCAN#{str(uuid.uuid4())}",
                         "scanJobPK": f"SRC#{source_id}",
                         "scanJobSK": scan_job_sk,
@@ -1342,7 +1627,9 @@ def _rescan_table_diff(namespace_id: str, source_id: str, table_id: str, current
     change = diff.modified[0] if diff.modified else None
 
     def _fc(fc: FieldChange) -> dict[str, Any]:
-        return RescanFieldChange(field=fc.field, kind=fc.kind.value, old=fc.old or None, new=fc.new or None).to_dict()
+        return RescanFieldChange(
+            var_field=fc.field, kind=fc.kind.value, old=fc.old or None, new=fc.new or None
+        ).to_dict()
 
     table_fields = [_fc(fc) for fc in change.table_fields] if change else []
     columns = (
@@ -1472,6 +1759,57 @@ _MSG_LIST_SOURCE_TABLES_MAX_RESULTS = (
 )
 
 
+def _source_uses_athena_federation(namespace_id: str, source_id: str) -> bool:
+    """True when the source serves queries through Athena federation.
+
+    Only JDBC sources whose resolved ``queryEngine`` is ``ATHENA`` (Snowflake,
+    Oracle, and the other engines without a direct driver, see
+    ``_resolve_query_engine``) route through the federation connectors that
+    cannot address non-ASCII or punctuated identifiers. Direct-driver JDBC
+    engines quote identifiers themselves, and Glue-native tables are addressed
+    through Athena's own catalog, so neither is flagged.
+    """
+    try:
+        item = _get_dao().get(
+            {"PK": f"NS#{namespace_id}", "SK": f"SRC#{source_id}"},
+            projection=["sourceSubType", "queryEngine"],
+        )
+    except (ClientError, BotoCoreError):
+        # Display enrichment only: a failed read must not break the table
+        # view, so degrade to "no warning".
+        logger.warning("federation_probe_failed", source_id=source_id, exc_info=True)
+        return False
+    if not item or item.get("sourceSubType") != SourceSubType.JDBC_DATABASE:
+        return False
+    # A JDBC row with no queryEngine is served through Athena (serve defaults a
+    # missing value to ATHENA in governed_model/sources.py), so flag it too.
+    query_engine = item.get("queryEngine")
+    return query_engine is None or query_engine == QueryEngine.ATHENA
+
+
+def _federation_query_warning(table_name: str, column_names: list[str]) -> str | None:
+    """Warning for a table whose name or a column is not federation-addressable.
+
+    Returns ``None`` when the table and every column are addressable. Callers
+    apply it only to Athena-federated sources.
+    """
+    if table_name and not athena_federation_addressable(table_name):
+        return (
+            "This table cannot be queried. Its name contains characters this "
+            "source's query engine (Athena federation) cannot address. Discovery "
+            "and review still work, but queries that reference it will fail."
+        )
+    bad_columns = [c for c in column_names if c and not athena_federation_addressable(c)]
+    if not bad_columns:
+        return None
+    shown = ", ".join(bad_columns[:5])
+    more = f" (and {len(bad_columns) - 5} more)" if len(bad_columns) > 5 else ""
+    return (
+        f"Some columns cannot be queried through this source's query engine "
+        f"(Athena federation): {shown}{more}. Queries that reference them will fail."
+    )
+
+
 def _handle_list_tables(event: dict[str, Any], namespace_id: str, source_id: str) -> dict[str, Any]:
     """GET /namespaces/{namespaceId}/sources/{sourceId}/tables."""
     from coa_common.datazone_forms import FORM_TYPE_NAME
@@ -1510,6 +1848,9 @@ def _handle_list_tables(event: dict[str, Any], namespace_id: str, source_id: str
 
     client = _get_smus_client()
     removed_tables, removed_columns, added_tables = _removed_sets(namespace_id, source_id)
+    # The engine probe is a DynamoDB read; run it at most once, and only when
+    # some name is actually unaddressable, so clean sources pay nothing.
+    federated: bool | None = None
     ds_key = f"DS#{source_id}"
     try:
         result = client.search_assets(
@@ -1630,8 +1971,17 @@ def _handle_list_tables(event: dict[str, Any], namespace_id: str, source_id: str
         pending_relationships = sum(
             1 for fk in fks_raw if isinstance(fk, dict) and fk.get("review_status") == ReviewStatus.PENDING_REVIEW
         )
+        query_warning = _federation_query_warning(
+            payload.get("tableName", ""),
+            [c.get("name", "") for c in columns_raw if isinstance(c, dict)],
+        )
+        if query_warning is not None:
+            if federated is None:
+                federated = _source_uses_athena_federation(namespace_id, source_id)
+            if not federated:
+                query_warning = None
         summary = TableSummary(
-            tableId=table_id,
+            table_id=table_id,
             name=payload.get("tableName", ""),
             database=payload.get("databaseName", ""),
             columnCount=len(columns_raw),
@@ -1642,13 +1992,14 @@ def _handle_list_tables(event: dict[str, Any], namespace_id: str, source_id: str
             # its old status (often APPROVED); report it as PENDING_REVIEW so it
             # shows in the pending filter/count. A column-losing table already
             # reads PENDING_REVIEW (the merge reset it).
-            reviewStatus=_effective_review_status(
+            review_status=_effective_review_status(
                 payload.get("reviewStatus"), pending_deletion=table_id in removed_tables
             )
             or ReviewStatus.PENDING_REVIEW,
             enrichmentSource=payload.get("enrichmentSource"),
             pendingDeletion=(table_id in removed_tables) or None,
             added=(table_id in added_tables) or None,
+            queryWarning=query_warning,
         )
         if review_status_filter and summary.review_status != review_status_filter:
             continue
@@ -1763,7 +2114,7 @@ def _handle_get_table(namespace_id: str, source_id: str, table_id: str) -> dict[
             columns.append(
                 ColumnMetadata(
                     name=col.name,
-                    dataType=col.data_type,
+                    data_type=col.data_type,
                     nullable=col.nullable,
                     isPartitionKey=col.is_partition_key or None,
                     description=col.business_metadata.description or None,
@@ -1783,6 +2134,9 @@ def _handle_get_table(namespace_id: str, source_id: str, table_id: str) -> dict[
         # "new table" note instead of the before/after panel.
         table_added = table_id in added_tables
         effective_status = _effective_review_status(biz.review_status, pending_deletion=table_removed)
+        query_warning = _federation_query_warning(table.name, [c.name for c in table.columns])
+        if query_warning is not None and not _source_uses_athena_federation(namespace_id, source_id):
+            query_warning = None
         return api_response(
             200,
             {
@@ -1805,6 +2159,7 @@ def _handle_get_table(namespace_id: str, source_id: str, table_id: str) -> dict[
                 "pendingDeletion": table_removed or None,
                 "rescanDiff": rescan_diff,
                 "added": table_added or None,
+                "queryWarning": query_warning,
             },
         )
 
@@ -2558,10 +2913,10 @@ def _handle_update_table_keys(
                         # so validate both its source membership and target schema now.
                         if existing.target_datasource_id:
                             target_source_id = existing.target_datasource_id.removeprefix("DS#")
-                            target_source = _get_dao().get(
+                            stored_target_source = _get_dao().get(
                                 {"PK": f"NS#{namespace_id}", "SK": f"SRC#{target_source_id}"}
                             )
-                            if target_source is None:
+                            if stored_target_source is None:
                                 return api_response(
                                     400,
                                     {
@@ -2571,6 +2926,7 @@ def _handle_update_table_keys(
                                         )
                                     },
                                 )
+                            target_source = stored_target_source
                         target_err = _target_validation_error(target_source_id, target_source, target, tcol)
                         if target_err:
                             return target_err
@@ -2921,6 +3277,7 @@ def _handle_bulk_review(
             _get_dao().update(
                 {"PK": f"NS#{namespace_id}", "SK": f"SRC#{source_id}"},
                 {"status": failed},
+                condition="attribute_exists(PK)",
                 raise_on_error=False,
             )
         except Exception:
@@ -3147,6 +3504,74 @@ def _get_scheduler():
     return _scheduler
 
 
+# A trigger armed on a source in these statuses outlives it: the delete has
+# already run its trigger teardown.
+_DYING_STATUSES = frozenset({SourceStatus.DELETING, SourceStatus.DELETE_FAILED})
+# The trigger PUTs' record write re-checks the status, so a source that started
+# dying after the read takes the rollback path instead of keeping its trigger.
+_LIVE_SOURCE_GUARD: dict[str, Any] = {
+    "condition": "attribute_exists(PK) AND NOT (#status IN (:deleting, :delete_failed))",
+    "condition_names": {"#status": "status"},
+    "condition_values": {":deleting": SourceStatus.DELETING, ":delete_failed": SourceStatus.DELETE_FAILED},
+}
+
+
+# Log events of a trigger PUT's record write, per trigger field: lost to a
+# delete, failed, and the just-armed trigger rolled back.
+_TRIGGER_WRITE_EVENTS: dict[str, tuple[str, str, str]] = {
+    "rescanSchedule": (
+        "rescan_schedule_put_lost_to_delete",
+        "ddb_update_schedule_failed",
+        "rescan_schedule_rolled_back",
+    ),
+    "eventRescan": ("event_rescan_put_lost_to_delete", "ddb_update_event_rescan_failed", "event_rule_rolled_back"),
+}
+
+
+def _being_deleted(source_id: str) -> dict[str, Any]:
+    return api_response(409, {"error": f"Source '{source_id}' is being deleted"})
+
+
+def _write_trigger_record(
+    namespace_id: str,
+    source_id: str,
+    field: str,
+    value: dict[str, Any],
+    remove_trigger: Callable[[str], bool],
+) -> dict[str, Any] | None:
+    """Store a trigger PUT's ``value`` on the source row: the error response, or None once written.
+
+    When the write fails, a trigger the PUT just armed is removed. Left live, it
+    would fire while the record and the console both read OFF, and only source
+    deletion would reap it.
+    """
+    lost_event, failed_event, rolled_back_event = _TRIGGER_WRITE_EVENTS[field]
+    key = {"PK": f"NS#{namespace_id}", "SK": f"SRC#{source_id}"}
+    try:
+        _get_dao().update(key, {field: value, "updatedAt": _now_iso()}, **_LIVE_SOURCE_GUARD)
+        return None
+    except ClientError as exc:
+        lost = exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
+        if lost:
+            logger.warning(lost_event, source_id=source_id)
+        else:
+            logger.exception(failed_event, source_id=source_id)
+    if value.get("enabled"):
+        logger.warning(rolled_back_event, source_id=source_id)
+        remove_trigger(source_id)
+    if not lost:
+        return api_response(500, {"error": "Internal server error"})
+    # The guard fails on a missing row as well as a dying one.
+    try:
+        gone = _get_dao().get(key, consistent_read=True) is None
+    except ClientError:
+        logger.warning("trigger_put_source_reread_failed", source_id=source_id, exc_info=True)
+        gone = False
+    if gone:
+        return api_response(404, {"error": f"Source '{source_id}' not found"})
+    return _being_deleted(source_id)
+
+
 def _schedule_name(source_id: str) -> str:
     """Deterministic EventBridge schedule name for a source (<=64 chars)."""
     return f"rescan-{source_id}"[:64]
@@ -3229,6 +3654,9 @@ def _delete_rescan_schedule(source_id: str) -> bool:
         return True
     try:
         _get_scheduler().delete_schedule(Name=_schedule_name(source_id), GroupName=_RESCAN_SCHEDULE_GROUP)
+    except BotoCoreError:
+        logger.warning("rescan_schedule_delete_failed", source_id=source_id, exc_info=True)
+        return False
     except ClientError as exc:
         if exc.response.get("Error", {}).get("Code") != "ResourceNotFoundException":
             logger.warning("rescan_schedule_delete_failed", source_id=source_id, exc_info=True)
@@ -3261,6 +3689,8 @@ def _handle_put_rescan_schedule(event: dict[str, Any], namespace_id: str, source
         return api_response(404, {"error": f"Source '{source_id}' not found"})
     if item.get("sourceType") != SourceType.DATABASE:
         return api_response(400, {"error": "Rescan schedules are only supported for DATABASE sources"})
+    if item.get("status") in _DYING_STATUSES:
+        return _being_deleted(source_id)
 
     if enabled:
         if not expression:
@@ -3293,22 +3723,9 @@ def _handle_put_rescan_schedule(event: dict[str, Any], namespace_id: str, source
             return api_response(500, {"error": "Failed to remove schedule"})
         schedule = {"enabled": False}
 
-    try:
-        _get_dao().update(
-            {"PK": f"NS#{namespace_id}", "SK": f"SRC#{source_id}"},
-            {"rescanSchedule": schedule, "updatedAt": _now_iso()},
-            condition="attribute_exists(PK)",
-        )
-    except ClientError:
-        logger.exception("ddb_update_schedule_failed", source_id=source_id)
-        if enabled:
-            # The schedule is already live. Leaving it would re-scan the source on
-            # a cadence its record does not carry, so nothing would show it in the
-            # console and only source deletion would reap it.
-            logger.warning("rescan_schedule_rolled_back", source_id=source_id)
-            _delete_rescan_schedule(source_id)
-        return api_response(500, {"error": "Internal server error"})
-
+    failed = _write_trigger_record(namespace_id, source_id, "rescanSchedule", schedule, _delete_rescan_schedule)
+    if failed:
+        return failed
     return api_response(200, {"sourceId": source_id, "rescanSchedule": schedule})
 
 
@@ -3456,6 +3873,9 @@ def _disable_event_rule(source_id: str) -> bool:
     name = _event_rule_name(source_id)
     try:
         resp = events.remove_targets(Rule=name, Ids=["glue-event-queue"])
+    except BotoCoreError:
+        logger.warning("event_rule_target_remove_failed", source_id=source_id, exc_info=True)
+        return False
     except ClientError as exc:
         if exc.response.get("Error", {}).get("Code") != "ResourceNotFoundException":
             logger.warning("event_rule_target_remove_failed", source_id=source_id, exc_info=True)
@@ -3471,6 +3891,9 @@ def _disable_event_rule(source_id: str) -> bool:
             return False
     try:
         events.delete_rule(Name=name)
+    except BotoCoreError:
+        logger.warning("event_rule_delete_failed", source_id=source_id, exc_info=True)
+        return False
     except ClientError as exc:
         if exc.response.get("Error", {}).get("Code") != "ResourceNotFoundException":
             logger.warning("event_rule_delete_failed", source_id=source_id, exc_info=True)
@@ -3504,6 +3927,8 @@ def _handle_put_event_rescan(event: dict[str, Any], namespace_id: str, source_id
     if item.get("sourceSubType") != SourceSubType.GLUE_DATABASE:
         # JDBC engines have no upstream change-event feed.
         return api_response(400, {"error": "Event-driven rescans are only supported for Glue Data Catalog sources"})
+    if item.get("status") in _DYING_STATUSES:
+        return _being_deleted(source_id)
 
     if enabled:
         if not _event_config_ready():
@@ -3529,21 +3954,9 @@ def _handle_put_event_rescan(event: dict[str, Any], namespace_id: str, source_id
             return api_response(500, {"error": "Failed to remove event-driven rescans"})
         config = {"enabled": False}
 
-    try:
-        _get_dao().update(
-            {"PK": f"NS#{namespace_id}", "SK": f"SRC#{source_id}"},
-            {"eventRescan": config, "updatedAt": _now_iso()},
-            condition="attribute_exists(PK)",
-        )
-    except ClientError:
-        logger.exception("ddb_update_event_rescan_failed", source_id=source_id)
-        if enabled:
-            # The rule is live by now, so leaving it means it keeps firing while
-            # the record and the console both read OFF.
-            logger.warning("event_rule_rolled_back", source_id=source_id)
-            _disable_event_rule(source_id)
-        return api_response(500, {"error": "Internal server error"})
-
+    failed = _write_trigger_record(namespace_id, source_id, "eventRescan", config, _disable_event_rule)
+    if failed:
+        return failed
     return api_response(200, {"sourceId": source_id, "eventRescan": config})
 
 
@@ -3556,10 +3969,11 @@ def _validate_configuration_blob(config_key: str, blob: Any) -> dict[str, Any] |
     """
     # `databricksSqlWarehouseConfiguration` is absent deliberately — see
     # `config_key_for_sub_type` in `_handle_update_metadata`, where the 400 comes from.
-    models = {
+    models: dict[str, type[BaseModel]] = {
         "glueConfiguration": GlueConfiguration,
         "jdbcConfiguration": JdbcConfiguration,
         "customConnectorConfiguration": CustomConnectorConfiguration,
+        "sparqlConfiguration": SparqlConfiguration,
     }
     model = models.get(config_key)
     if model is None:
@@ -3683,6 +4097,77 @@ def _apply_glue_configuration_update(
     return None
 
 
+def _update_sparql_policy(
+    item: dict[str, Any],
+    requested: dict[str, Any],
+    update_fields: dict[str, Any],
+    namespace_id: str,
+    source_id: str,
+) -> dict[str, Any] | None:
+    """Edit policy without moving a bound source to a different connection or graph."""
+    try:
+        config = _parse_sparql_source_configuration(requested)
+        previous = parse_sparql_configuration(item.get("configuration"))
+    except SparqlConfigurationError as exc:
+        return api_response(400, {"error": f"Invalid sparqlConfiguration: {exc}"})
+
+    def connection(value: SparqlSourceConfig) -> tuple[Any, ...]:
+        return (
+            value.store,
+            value.query_url,
+            value.signing_region(_AWS_REGION),
+            value.auth_mode,
+            value.credential_secret_arn,
+            value.data_named_graph,
+        )
+
+    if connection(config) != connection(previous):
+        return api_response(
+            400,
+            {"error": "RDF_SPARQL connection fields and dataNamedGraph cannot change; register a new source."},
+        )
+    if (config.allowed_predicates, config.predicate_policy) == (
+        previous.allowed_predicates,
+        previous.predicate_policy,
+    ):
+        # Keep the original connection representation; a semantic echo needs no verify.
+        if update_fields:
+            return None
+        return api_response(
+            200,
+            {"sourceId": source_id, "status": item["status"], "updatedAt": iso_to_epoch(item.get("updatedAt"))},
+        )
+    current_status = item.get("status", "")
+    if current_status not in (SourceStatus.APPROVED, SourceStatus.SCAN_FAILED):
+        return api_response(409, {"error": f"Source '{source_id}' is already being verified."})
+
+    # Imported here because sources_handler dispatches into this module.
+    from .sources_handler import GraphPolicyUpdate, _reverify_graph_source
+
+    response = _reverify_graph_source(
+        namespace_id,
+        source_id,
+        current_status,
+        ScanTrigger.MANUAL,
+        _now_iso(),
+        policy_update=GraphPolicyUpdate(
+            previous=item,
+            fields={**update_fields, "configuration": json.dumps(config.to_record())},
+        ),
+    )
+    if response["statusCode"] != 202:
+        return response
+    updated = _get_dao().get({"PK": f"NS#{namespace_id}", "SK": f"SRC#{source_id}"})
+    return api_response(
+        200,
+        {
+            "sourceId": source_id,
+            "status": (updated or item).get("status"),
+            "updatedAt": iso_to_epoch((updated or item).get("updatedAt")),
+        },
+    )
+
+
 def _handle_update_metadata(event: dict[str, Any], namespace_id: str, source_id: str) -> dict[str, Any]:
     """PUT /namespaces/{namespaceId}/sources/{sourceId}/metadata.
 
@@ -3730,10 +4215,13 @@ def _handle_update_metadata(event: dict[str, Any], namespace_id: str, source_id:
         SourceSubType.GLUE_DATABASE.value: "glueConfiguration",
         SourceSubType.JDBC_DATABASE.value: "jdbcConfiguration",
         SourceSubType.CUSTOM_CONNECTOR.value: "customConnectorConfiguration",
+        SourceSubType.RDF_SPARQL.value: "sparqlConfiguration",
     }
     # ALL the create-input members, not just the mapped ones: a body carrying an unmapped
     # member would otherwise fall through this block and return 200 while changing nothing.
-    supplied_config_keys = [k for k in _CONFIG_MEMBERS if body.get(k)]
+    supplied_config_keys = [
+        k for k in _CONFIG_MEMBERS if body.get(k) or (k == "sparqlConfiguration" and body.get(k) is not None)
+    ]
     if len(supplied_config_keys) > 1:
         return api_response(
             400,
@@ -3770,6 +4258,11 @@ def _handle_update_metadata(event: dict[str, Any], namespace_id: str, source_id:
         error = _validate_configuration_blob(supplied_key, body[supplied_key])
         if error:
             return error
+        if supplied_key == "sparqlConfiguration":
+            response = _update_sparql_policy(item, body[supplied_key], update_fields, namespace_id, source_id)
+            if response is not None:
+                return response
+            # An unchanged policy may accompany a name/enrichment edit below.
         # Re-run the namespace binding on an update, so a JDBC source's
         # credentialSecretArn cannot be repointed at a secret bound to a
         # different namespace after creation (the create-time check alone would
@@ -3786,6 +4279,13 @@ def _handle_update_metadata(event: dict[str, Any], namespace_id: str, source_id:
             error = _apply_jdbc_configuration_update(item, body[supplied_key])
             if error:
                 return error
+            # The comparison above skips a value that is empty on either side, so a
+            # secret this source gains or drops is checked against the namespace's bindings.
+            error = _guard_jdbc_secret_change(
+                item, JdbcConfiguration.model_validate(body[supplied_key]), namespace_id, source_id
+            )
+            if error:
+                return error
         if supplied_key == "customConnectorConfiguration":
             error = _apply_custom_connector_configuration_update(item, body[supplied_key], update_fields)
             if error:
@@ -3794,7 +4294,10 @@ def _handle_update_metadata(event: dict[str, Any], namespace_id: str, source_id:
             error = _apply_glue_configuration_update(item, body[supplied_key])
             if error:
                 return error
-        update_fields["configuration"] = json.dumps(_strip_external_id(body[supplied_key], item.get("configuration")))
+        if supplied_key != "sparqlConfiguration":
+            update_fields["configuration"] = json.dumps(
+                _strip_external_id(body[supplied_key], item.get("configuration"))
+            )
 
     if not update_fields:
         return api_response(400, {"error": "No updatable fields provided"})
@@ -3803,8 +4306,12 @@ def _handle_update_metadata(event: dict[str, Any], namespace_id: str, source_id:
         _get_dao().update(
             {"PK": f"NS#{namespace_id}", "SK": f"SRC#{source_id}"},
             update_fields,
+            condition="attribute_exists(PK)",
         )
-    except ClientError:
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            logger.info("update_metadata_source_gone", source_id=source_id)
+            return api_response(404, {"error": f"Source '{source_id}' not found"})
         logger.exception("ddb_update_failed", source_id=source_id)
         return api_response(500, {"error": "Internal server error"})
 

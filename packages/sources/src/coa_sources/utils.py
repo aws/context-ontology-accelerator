@@ -7,9 +7,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from coa_common.constants import EXTRACTION_DEFAULTS, MAX_VOCABULARY_ENTRIES, ExtractionMode
+from coa_common.constants import EXTRACTION_DEFAULTS, MAX_VOCABULARY_ENTRIES, ExtractionMode, PdfTextExtraction
 
 _VALID_EXTRACTION_MODES: frozenset[str] = frozenset(ExtractionMode)
+_VALID_PDF_TEXT_EXTRACTION: frozenset[str] = frozenset(PdfTextExtraction)
 
 
 def _clean_vocabulary(values: list[Any], *, field: str) -> list[str]:
@@ -58,9 +59,9 @@ def merge_extraction_config(config: object) -> dict[str, Any]:
     Returns a snake_case dict suitable for SQS message bodies and DDB storage.
 
     Raises:
-        ValueError: for an unrecognised ``extraction_mode``, or for a
-            ``preferred_entity_classifications`` / ``preferred_topics`` list that
-            is malformed, duplicated, or over-long.
+        ValueError: for an unrecognised ``extraction_mode`` or PDF-reading mode,
+            or for a ``preferred_entity_classifications`` / ``preferred_topics``
+            list that is malformed, duplicated, or over-long.
     """
     result: dict[str, Any] = dict(EXTRACTION_DEFAULTS)
     if config is None:
@@ -73,6 +74,9 @@ def merge_extraction_config(config: object) -> dict[str, Any]:
         return result
     if "extraction_mode" in overrides and overrides["extraction_mode"] not in _VALID_EXTRACTION_MODES:
         raise ValueError(f"Invalid extractionMode: must be one of: {', '.join(sorted(_VALID_EXTRACTION_MODES))}.")
+    # Reject rather than fall back, so a typo cannot quietly mean the text layer.
+    if "pdf_text_extraction" in overrides and overrides["pdf_text_extraction"] not in _VALID_PDF_TEXT_EXTRACTION:
+        raise ValueError(f"Invalid pdfTextExtraction: must be one of: {', '.join(sorted(_VALID_PDF_TEXT_EXTRACTION))}.")
     # Both lists get identical treatment: the toolkit imposes no format on either.
     if "preferred_entity_classifications" in overrides:
         overrides["preferred_entity_classifications"] = _clean_vocabulary(

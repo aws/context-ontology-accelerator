@@ -8,7 +8,7 @@
  * Auto-discovers config from SSM. Caches tokens for 30 days.
  */
 
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -34,13 +34,31 @@ export function findUvx(): string | null {
  * `mcp>=1.30.0,<2` itself (the v2 SDK removed the `request_ctx` API it uses),
  * so the SDK version is resolved by mcp-proxy and not pinned here.
  */
-export function buildProxyArgs(token: string, runtimeUrl: string): string[] {
-  return [
-    "mcp-proxy==0.13.3",
-    "--transport", "streamablehttp",
-    "--headers", "Authorization", `Bearer ${token}`,
-    runtimeUrl,
-  ];
+export function buildProxyArgs(runtimeUrl: string): string[] {
+  return ["mcp-proxy==0.13.3", "--transport", "streamablehttp", runtimeUrl];
+}
+
+/**
+ * The token goes to mcp-proxy in its env, not argv, which any local user can read.
+ * The mcp-proxy version pinned in buildProxyArgs sends `Authorization: Bearer $API_ACCESS_TOKEN`
+ * when the variable is set; re-check this when bumping the pin.
+ */
+export function buildChildEnv(
+  token: string,
+  base: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  return { ...base, API_ACCESS_TOKEN: token };
+}
+
+export function launchProxy(
+  uvxPath: string,
+  token: string,
+  runtimeUrl: string,
+): ChildProcess {
+  return spawn(uvxPath, buildProxyArgs(runtimeUrl), {
+    stdio: "inherit",
+    env: buildChildEnv(token),
+  });
 }
 
 export function buildPath(): string {
@@ -61,7 +79,7 @@ export function buildPath(): string {
 
 /* v8 ignore start -- stdio bridge: spawns the uvx child, wires process signals
    and exit codes; exercised end-to-end at runtime, not unit-testable without a
-   real child process. The pure helpers (findUvx/buildPath) above are covered. */
+   real child process. The helpers above are covered. */
 async function main(): Promise<void> {
   // Enrich PATH for child processes (uvx, credential helpers)
   process.env.PATH = buildPath();
@@ -69,7 +87,7 @@ async function main(): Promise<void> {
   const config = await resolveConfig();
 
   process.stderr.write("Authenticating...\n");
-  const token = await getToken(config.clientId, config.issuer);
+  const token = await getToken(config.clientId, config.issuer, config.scope);
   process.stderr.write("Authenticated.\n");
 
   const uvxPath = findUvx();
@@ -78,9 +96,7 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const child = spawn(uvxPath, buildProxyArgs(token, config.runtimeUrl), {
-    stdio: "inherit",
-  });
+  const child = launchProxy(uvxPath, token, config.runtimeUrl);
 
   child.on("exit", (code) => process.exit(code ?? 1));
   child.on("error", (err) => {

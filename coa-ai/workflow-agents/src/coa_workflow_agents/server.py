@@ -229,10 +229,14 @@ async def run_workflow(
     """Ask the COA Workflow supervisor about one COA namespace, in natural language.
 
     It answers status questions (every source, induction job and proposal in the namespace,
-    correlated by datasource), onboards data sources (registers them, follows the scan, then
+    correlated by datasource), onboards data sources (registers them, follows the scan, reviews their tables, then
     approves, re-scans or deletes them) and runs ontology induction over approved sources, waiting
-    for each job to finish. It cannot review a source table by table or accept proposals yet; it
-    says so when asked.
+    for each job to finish, reviews, validates and accepts the resulting proposal, and manages the
+    namespace's ontologies (list, search the graph, download, upload, load, delete) and its raw-SQL
+    metrics (list, read, validate, create, update, delete, import, export) and its rules (draft, create,
+    review, check against a sample of data, publish), and administers the
+    namespace and who can access it (show, update, archive, reactivate, delete, create another, grants and
+    roles, platform grants, COA's health).
 
     Every call works in ONE namespace, ``namespace_id``, with YOUR COA rights there: your own
     token is forwarded on every COA call, and COA denies what your role does not permit.
@@ -256,7 +260,12 @@ async def run_workflow(
         instruction: What you want done. Used as the task prompt only.
         namespace_id: The COA namespace (a lowercase UUID v4). The instruction cannot switch it.
         confirm_mutations: Mutating tool names you authorize for this run, or ``["*"]`` for
-            all. Omit to run read-only. An unknown name is rejected with ``ValueError``.
+            all. ``["*"]`` includes granting roles (namespace and platform), deleting the
+            namespace and publishing rules, so a run that reads untrusted content (source data,
+            comments, documents) should name the tools it needs instead. Omit to make no COA writes (the
+            review-file dumps, ``download_ontology``, ``export_metrics_osi`` and ``export_metrics``
+            with ``output_path`` still write files in the working directory).
+            An unknown name is rejected with ``ValueError``.
 
     Returns:
         ``Namespace: <id>`` on the first line, then the supervisor's reply.

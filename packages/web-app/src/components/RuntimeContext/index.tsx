@@ -16,6 +16,8 @@ export interface RuntimeContext {
   readonly region: string;
   readonly authority: string;
   readonly clientId: string;
+  /** Configured IdP group claim name; when set, the UI reads the user's groups from this token claim. */
+  readonly groupClaim?: string;
   readonly apiEndpoint?: string;
   /** AgentCore Runtime ARN. Frontend builds the invocations URL from this + region. */
   readonly serveRuntimeArn?: string;
@@ -23,10 +25,14 @@ export interface RuntimeContext {
   readonly mcpRuntimeArn?: string;
   /** Monorepo version (from VERSION), rendered as a badge in the UI. */
   readonly version?: string;
-  /** True only when the deployment turns on graph sources; absent means off. */
-  readonly graphSourcesEnabled?: boolean;
+  /** Show the Evaluate page; hidden unless runtime-config.json sets this to true. */
+  readonly evaluatePanel?: boolean;
   readonly oidcConfig: OidcConfig;
 }
+
+/** Whether the Evaluate page is turned on (only by `"evaluatePanel": true`). */
+export const evaluatePanelEnabled = (config: RuntimeContext | undefined) =>
+  config?.evaluatePanel === true;
 
 export const RuntimeConfigContext = createContext<RuntimeContext | undefined>(
   undefined,
@@ -65,6 +71,7 @@ export const RuntimeContextProvider: React.FC<PropsWithChildren> = ({
         const oidcConfig: OidcConfig = {
           authority: config.authority,
           clientId: config.clientId,
+          scope: config.scope,
         };
         setRuntimeContext({
           ...config,

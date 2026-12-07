@@ -76,10 +76,9 @@ class TestTablesVisibleTo:
             assert tables_visible_to(["orders"], {"tableAllowlist": allowlist}) == []
         assert [e["event"] for e in logs if e["log_level"] == "warning"] == ["trace_table_filter_malformed_allowlist"]
 
-    @pytest.mark.parametrize("name", ["", ".", "db.", '""', "`[]"])
-    def test_tables_visible_to_name_that_normalizes_to_empty_never_matches(self, name):
-        # An empty-string entry in the allowlist must not let a nameless table through.
-        assert tables_visible_to([name, "orders"], {"tableAllowlist": ["", "orders"]}) == ["orders"]
+    @pytest.mark.parametrize("entry", ["", "   ", ".", "db.", '""', "`[]"])
+    def test_tables_visible_to_malformed_allowlist_member_fails_closed(self, entry):
+        assert tables_visible_to(["orders"], {"tableAllowlist": [entry, "orders"]}) == []
 
     def test_tables_visible_to_none_tables_returns_empty_list(self):
         assert tables_visible_to(None, ALLOWLIST_PROFILE) == []

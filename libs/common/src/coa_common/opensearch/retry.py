@@ -114,18 +114,18 @@ def retry_call[T](
             attempt += 1
 
 
-def oss_retry[T](op: str, fn: Callable[[], T]) -> T:
+def oss_retry[T](op: str, fn: Callable[[], T], *, max_retries: int | None = None) -> T:
     """Run an AOSS operation with capped exponential backoff on transient faults.
 
     Retries 429/5xx (TransportError) and connection errors/timeouts up to
-    :data:`OSS_MAX_RETRIES`; on exhaustion re-raises the real error. Non-transient
+    ``max_retries`` (default :data:`OSS_MAX_RETRIES`); on exhaustion re-raises the real error. Non-transient
     errors (400/404/409, RequestError, auth) propagate immediately.
     """
     return retry_call(
         op,
         fn,
         is_transient=is_transient,
-        max_retries=OSS_MAX_RETRIES,
+        max_retries=OSS_MAX_RETRIES if max_retries is None else max_retries,
         max_backoff_s=OSS_MAX_BACKOFF_S,
     )
 

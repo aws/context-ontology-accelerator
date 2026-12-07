@@ -1,6 +1,6 @@
 [project]
 name = "coa-serve"
-version = "0.3.11"
+version = "0.4.0"
 description = "Serve layer Context Manager — query orchestration"
 requires-python = ">=3.12"
 
@@ -14,7 +14,7 @@ dependencies = [
     "boto3>=1.35",
     "python-ulid>=3.0.0",
     "structlog>=24.0",
-    "pydantic>=2.13.4",
+    "pydantic>=2.14.2",
     "PyJWT>=2.15.1",
     "strands-agents>=1.48.0",
     "opensearch-py>=2.5",
@@ -27,15 +27,29 @@ dependencies = [
     # mirrors the discovery-side SqlServerDialect).
     "aiomysql>=0.2",
     "python-tds>=1.15",
-    "sqlglot>=25.0",
+    "sqlglot>=30.26.0",  # Parse LIMIT after ROLLUP, CUBE and GROUPING SETS on the JDBC path.
     "botocore>=1.43.117",
     "rdflib>=7.0",
+    # Tier-1 metric matcher: spaCy POS/dependency tagging drives the universal-grammar
+    # layer (filler, prepositions, negation, superlatives) instead of hand-maintained
+    # word lists. The trained English model must be bundled into the serve runtime.
+    "spacy>=3.8,<3.9",
+    # Direct reference, not a uv "sources" entry: the serve Dockerfile strips
+    # the uv sources table before `uv pip install`, so a source there vanishes in the image.
+    "en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl#sha256=1932429db727d4bff3deed6b34cfc05df17794f4a52eeb26cf8928f7c1a0fb85",
+    # Runtime SHACL validation of Tier-1/Tier-2 result rows against
+    # published property-based shapes. Same engine induction uses for T-Box
+    # validation (ontology-engine validation/validators/tier1.py), pure-Python
+    # so it installs in the arm64 AgentCore serve container.
+    "pyshacl==0.40.2",
     # real Cedar policy engine for serve-path namespace authorization
     # (same engine the control-plane authorizer uses). arm64 manylinux wheel
     # exists for cp312, so it installs in the AgentCore serve container.
     "cedarpy>=4.8.0",
     # graphrag-lexical-graph — required for the lexical-baseline Tier 3 strategy.
-    "graphrag-lexical-graph==3.20.0",
+    "graphrag-lexical-graph==3.21.0",
+    # The run filter sets the toolkit retriever's embeddings as numpy arrays.
+    "numpy>=2.0",
     # Serve reads its BEDROCK_NO_TEMP_MODELS to omit temperature/top_p, and the toolkit's
     # response LLM is a BedrockConverse. 0.15.4 is the first release that lists all
     # three Claude 5.5 models, which reject both.
@@ -59,6 +73,11 @@ dependencies = [
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+# en-core-web-sm is a direct URL dependency (see dependencies); hatchling refuses those
+# unless explicitly allowed.
+[tool.hatch.metadata]
+allow-direct-references = true
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/coa_serve"]
 # ship the vendored Cedar schema + seed policy files (non-.py data) so
@@ -78,9 +97,10 @@ markers = [
     # Mutates authorization state that is AMBIENT to the whole suite — the integ
     # user's grants — rather than state scoped to the test. Such a test cannot
     # run concurrently with any test that queries the same namespace, so the CI
-    # job runs these serially in a second phase. See ci/mainline.yml
-    # (integ-test-context-manager) and tests/unit/test_integ_parallel_safety.py.
+    # runs these serially in a second job after the fan-out. See ci/mainline.yml
+    # (integ-test-context-manager-serial) and tests/unit/test_integ_parallel_safety.py.
     "mutates_ambient_authz: Serialize — mutates the integ user's grants",
+    "nightly_only: Too long for the per-commit integ job; CI runs it alone in integ-test-context-manager-nightly",
 ]
 
 [tool.uv.sources]

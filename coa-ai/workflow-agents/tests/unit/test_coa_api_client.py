@@ -8,38 +8,78 @@ from __future__ import annotations
 import ast
 import dataclasses
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 import requests
 from coa_control_plane_server.models.create_grant_request import CreateGrantRequest
+from coa_control_plane_server.models.create_metric_request_content import CreateMetricRequestContent
 from coa_control_plane_server.models.create_namespace_request_content import CreateNamespaceRequestContent
 from coa_control_plane_server.models.create_platform_grant_request import CreatePlatformGrantRequest
+from coa_control_plane_server.models.create_rule_request_content import CreateRuleRequestContent
 from coa_control_plane_server.models.create_source_input import CreateSourceInput
+from coa_control_plane_server.models.draft_rule_request_content import DraftRuleRequestContent
+from coa_control_plane_server.models.dry_run_rules_request_content import DryRunRulesRequestContent
+from coa_control_plane_server.models.export_serialization import ExportSerialization
+from coa_control_plane_server.models.foreign_key_input import ForeignKeyInput
+from coa_control_plane_server.models.governed_object_kind import GovernedObjectKind
 from coa_control_plane_server.models.grounding_mode import GroundingMode
+from coa_control_plane_server.models.import_metrics_request_content import ImportMetricsRequestContent
+from coa_control_plane_server.models.import_osi_request_content import ImportOsiRequestContent
+from coa_control_plane_server.models.import_rules_request_content import ImportRulesRequestContent
 from coa_control_plane_server.models.induction_strategy import InductionStrategy
+from coa_control_plane_server.models.metadata_overrides import MetadataOverrides
+from coa_control_plane_server.models.metric_document_format import MetricDocumentFormat
 from coa_control_plane_server.models.principal_type import PrincipalType
 from coa_control_plane_server.models.put_source_rescan_schedule_request_content import (
     PutSourceRescanScheduleRequestContent,
 )
+from coa_control_plane_server.models.review_source_column_request_content import ReviewSourceColumnRequestContent
+from coa_control_plane_server.models.review_source_table_request_content import ReviewSourceTableRequestContent
+from coa_control_plane_server.models.rule_kind import RuleKind
 from coa_control_plane_server.models.source_type import SourceType
 from coa_control_plane_server.models.start_induction_request_content import StartInductionRequestContent
+from coa_control_plane_server.models.stop_source_ingestion_request_content import StopSourceIngestionRequestContent
+from coa_control_plane_server.models.update_metric_request_content import UpdateMetricRequestContent
+from coa_control_plane_server.models.update_rule_request_content import UpdateRuleRequestContent
+from coa_control_plane_server.models.update_source_column_metadata_request_content import (
+    UpdateSourceColumnMetadataRequestContent,
+)
 from coa_control_plane_server.models.update_source_metadata_request_content import UpdateSourceMetadataRequestContent
+from coa_control_plane_server.models.update_source_table_keys_request_content import (
+    UpdateSourceTableKeysRequestContent,
+)
+from coa_control_plane_server.models.update_source_table_metadata_request_content import (
+    UpdateSourceTableMetadataRequestContent,
+)
+from coa_control_plane_server.models.validate_metric_request_content import ValidateMetricRequestContent
 from coa_workflow_agents.clients import coa_api_client
 from coa_workflow_agents.clients.coa_api_client import (
     CoaApiClient,
     CoaApiError,
+    CoaPermissionError,
     _no_auth,
     _query_string,
     _s3_error_code,
     build_request,
+    conflict_code,
     is_client_token_conflict,
+    route_unavailable,
     sanitized_route,
 )
+from structlog.testing import capture_logs
 
 pytestmark = pytest.mark.unit
 
 _SOURCE_REQUEST = CreateSourceInput(source_type=SourceType.DATABASE)
+_RULE_UUID = "11111111-1111-4111-8111-111111111111"
+_METRIC_FIELDS: dict[str, Any] = {
+    "description": "d",
+    "expression": {"dialects": [{"dialect": "TRINO", "expression": "SELECT 1"}]},
+    "dataSourceId": "ds1",
+    "sourceTable": "t",
+}
 
 _INDUCTION = build_request(
     StartInductionRequestContent,
@@ -141,6 +181,66 @@ def test_non_2xx_response_raises_coa_api_error_with_status_and_body(status_code,
     # The gate (polling.py's _is_retryable_fetch_error) depends on this
     # attribute existing and being the real HTTP status.
     assert exc_info.value.status_code == status_code
+
+
+# API Gateway's body when COA's authorizer denies the caller's role the operation.
+_EXPLICIT_DENY = (
+    '{"Message":"User is not authorized to access this resource with an explicit deny in an identity-based policy"}'
+)
+
+
+def test_an_authorizer_deny_raises_a_permission_error_that_names_the_role_not_the_gate(coa_client):
+    with patch.object(coa_client._session, "request") as mock_request:
+        resp = _fake_response(403, content=_EXPLICIT_DENY.encode())
+        mock_request.return_value = resp
+        with pytest.raises(CoaPermissionError) as exc_info:
+            coa_client.post("/namespaces/ns1/sources", {"name": "x"})
+
+    assert exc_info.value.status_code == 403
+    assert exc_info.value.body == _EXPLICIT_DENY
+    text = str(exc_info.value)
+    assert "caller's COA role on this namespace does not allow it" in text
+    assert "retry later" in text
+    assert "explicit deny" in text
+    assert "confirm_mutations" not in text
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "",
+        "<html><head><title>403 Forbidden</title></head></html>",
+        '{"message":"Missing Authentication Token"}',
+        '{"message":"Access denied"}',
+    ],
+    ids=["waf-empty", "waf-html", "unknown-route", "handler-403"],
+)
+def test_a_403_without_the_authorizer_deny_is_a_plain_coa_api_error(body, coa_client):
+    """A WAF block, an unknown route or a handler's own 403 is not a role refusal."""
+    with patch.object(coa_client._session, "request") as mock_request:
+        mock_request.return_value = _fake_response(403, content=body.encode())
+        with capture_logs() as logs, pytest.raises(CoaApiError) as exc_info:
+            coa_client.post("/namespaces/ns1/sources", {"name": "x"})
+    assert not isinstance(exc_info.value, CoaPermissionError)
+    assert "COA role" not in str(exc_info.value)
+    assert [e["error_type"] for e in logs if e["event"] == "coa_api_error"] == [""]
+
+
+def test_an_authorizer_deny_is_logged_as_permission_refused(coa_client):
+    with patch.object(coa_client._session, "request") as mock_request:
+        mock_request.return_value = _fake_response(403, content=_EXPLICIT_DENY.encode())
+        with capture_logs() as logs, pytest.raises(CoaPermissionError):
+            coa_client.get("/namespaces/ns1/sources")
+    assert [e["error_type"] for e in logs if e["event"] == "coa_api_error"] == ["permission_refused"]
+
+
+@pytest.mark.parametrize("status_code", [400, 401, 404, 409, 500])
+def test_other_error_statuses_are_not_permission_errors(status_code, coa_client):
+    with patch.object(coa_client._session, "request") as mock_request:
+        mock_request.return_value = _fake_response(status_code)
+        with pytest.raises(CoaApiError) as exc_info:
+            coa_client.get("/namespaces/ns1/sources")
+    assert not isinstance(exc_info.value, CoaPermissionError)
 
 
 def test_coa_api_error_message_truncates_a_very_long_body(coa_client):
@@ -346,12 +446,16 @@ _PROPOSALS_PY = Path(__file__).resolve().parents[4] / "packages/ontology-engine/
 
 
 def _handler_model_fields(class_name: str) -> set[str]:
-    """Field names of a pydantic model in ``proposals.py``; fails on an alias (the client sends field names)."""
+    """Field names of a pydantic model in ``proposals.py``; fails on a required alias (the client sends field names)."""
     tree = ast.parse(_PROPOSALS_PY.read_text())
     model = next((n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == class_name), None)
     assert model is not None, f"{class_name} not found in {_PROPOSALS_PY}: the request-body contract moved"
     fields = {n.target.id for n in model.body if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name)}
-    assert "alias" not in ast.unparse(model), f"{class_name} now has an alias: send the alias instead"
+    text = ast.unparse(model)
+    # An alias is fine when the model also accepts field names (populate_by_name=True).
+    assert "alias" not in text or "populate_by_name=True" in text, (
+        f"{class_name} now has an alias: send the alias instead"
+    )
     return fields
 
 
@@ -423,29 +527,47 @@ def test_list_induction_jobs_with_a_malicious_looking_status_value_is_safely_enc
             "/namespaces/ns1/sources/src1/tables/tbl1",
         ),
         (
-            lambda c: c.review_source_table("ns1", "src1", "tbl1", "APPROVED"),
+            lambda c: c.review_source_table(
+                "ns1", "src1", "tbl1", ReviewSourceTableRequestContent(decision="APPROVED")
+            ),
             "PUT",
             "/namespaces/ns1/sources/src1/tables/tbl1/review",
         ),
         (
-            lambda c: c.review_source_column("ns1", "src1", "tbl1", "col1", "APPROVED"),
+            lambda c: c.review_source_column(
+                "ns1", "src1", "tbl1", "col1", ReviewSourceColumnRequestContent(decision="APPROVED")
+            ),
             "PUT",
             "/namespaces/ns1/sources/src1/tables/tbl1/columns/col1/review",
         ),
         (
             lambda c: c.update_source_table_keys(
-                "ns1", "src1", "tbl1", {"foreignKeys": [{"column": "a", "targetTable": "t"}]}
+                "ns1",
+                "src1",
+                "tbl1",
+                UpdateSourceTableKeysRequestContent(foreignKeys=[ForeignKeyInput(column="a", targetTable="t")]),
             ),
             "PATCH",
             "/namespaces/ns1/sources/src1/tables/tbl1/keys",
         ),
         (
-            lambda c: c.update_source_table_metadata("ns1", "src1", "tbl1", {"description": "d"}),
+            lambda c: c.update_source_table_metadata(
+                "ns1",
+                "src1",
+                "tbl1",
+                UpdateSourceTableMetadataRequestContent(overrides=MetadataOverrides(description="d")),
+            ),
             "PATCH",
             "/namespaces/ns1/sources/src1/tables/tbl1/metadata",
         ),
         (
-            lambda c: c.update_source_column_metadata("ns1", "src1", "tbl1", "col1", {"description": "d"}),
+            lambda c: c.update_source_column_metadata(
+                "ns1",
+                "src1",
+                "tbl1",
+                "col1",
+                UpdateSourceColumnMetadataRequestContent(overrides=MetadataOverrides(description="d")),
+            ),
             "PATCH",
             "/namespaces/ns1/sources/src1/tables/tbl1/columns/col1/metadata",
         ),
@@ -498,11 +620,55 @@ def test_list_induction_jobs_with_a_malicious_looking_status_value_is_safely_enc
         (lambda c: c.delete_platform_grant("g1"), "DELETE", "/grants/g1"),
         (lambda c: c.get_metric("ns1", "churn"), "GET", "/namespaces/ns1/metrics/churn"),
         (lambda c: c.list_metrics("ns1"), "GET", "/namespaces/ns1/metrics?maxResults=200"),
-        (lambda c: c.update_metric("ns1", "churn", {}), "PUT", "/namespaces/ns1/metrics/churn"),
+        (
+            lambda c: c.update_metric("ns1", "churn", UpdateMetricRequestContent(**_METRIC_FIELDS)),
+            "PUT",
+            "/namespaces/ns1/metrics/churn",
+        ),
         (lambda c: c.delete_metric("ns1", "churn"), "DELETE", "/namespaces/ns1/metrics/churn"),
-        (lambda c: c.validate_metric("ns1", {}), "POST", "/namespaces/ns1/metrics/validate"),
+        (
+            lambda c: c.validate_metric("ns1", ValidateMetricRequestContent(name="churn", **_METRIC_FIELDS)),
+            "POST",
+            "/namespaces/ns1/metrics/validate",
+        ),
+        (lambda c: c.list_segments("ns1"), "GET", "/namespaces/ns1/segments?maxResults=200"),
+        (lambda c: c.get_segment("ns1", "seg_1"), "GET", "/namespaces/ns1/segments/seg_1"),
+        (lambda c: c.delete_segment("ns1", "seg_1"), "DELETE", "/namespaces/ns1/segments/seg_1"),
         (lambda c: c.get_import_job("ns1", "j1"), "GET", "/namespaces/ns1/import-jobs/j1"),
+        (
+            lambda c: c.export_metrics("ns1", document_format=MetricDocumentFormat.METRIC_MINUS_RECORDS),
+            "GET",
+            "/namespaces/ns1/export-metrics?documentFormat=metric-records&format=inline",
+        ),
+        (
+            lambda c: c.export_metrics(
+                "ns1",
+                document_format=MetricDocumentFormat.COA_MINUS_NATIVE,
+                serialization=ExportSerialization.YAML,
+                kind=GovernedObjectKind.SEGMENT,
+                key="s 1",
+            ),
+            "GET",
+            "/namespaces/ns1/export-metrics?documentFormat=coa-native&format=inline&as=yaml&kind=segment&key=s+1",
+        ),
+        (
+            lambda c: c.export_metrics("ns1", document_format=MetricDocumentFormat.OSSIE, fragment_metrics=True),
+            "GET",
+            "/namespaces/ns1/export-metrics?documentFormat=ossie&format=inline&fragmentMetrics=true",
+        ),
         (lambda c: c.export_osi("ns1", names=["a"]), "GET", "/namespaces/ns1/export-osi?format=inline&names=a"),
+        (lambda c: c.list_rules("ns1"), "GET", "/namespaces/ns1/rules?maxResults=200"),
+        (
+            lambda c: c.list_rules("ns1", kind="value", status="active", next_token="t1", max_results=5),
+            "GET",
+            "/namespaces/ns1/rules?maxResults=5&nextToken=t1&kind=value&status=active",
+        ),
+        (lambda c: c.get_rule("ns1", "r1"), "GET", "/namespaces/ns1/rules/r1"),
+        (lambda c: c.get_rule_turtle("ns1", "r1"), "GET", "/namespaces/ns1/rules/r1/turtle"),
+        (lambda c: c.delete_rule("ns1", "r1"), "DELETE", "/namespaces/ns1/rules/r1"),
+        (lambda c: c.get_infer_rules_job("ns1", "j1"), "GET", "/namespaces/ns1/rules/infer/jobs/j1"),
+        (lambda c: c.get_rule_import_job("ns1", "j1"), "GET", "/namespaces/ns1/rules/import/jobs/j1"),
+        (lambda c: c.get_dry_run_rules_job("ns1", "j1"), "GET", "/namespaces/ns1/rules/dry-run/jobs/j1"),
     ],
 )
 def test_client_method_builds_the_expected_method_and_path(call, expected_method, expected_path, coa_client):
@@ -523,7 +689,13 @@ def test_path_segments_are_url_encoded_not_interpolated_raw(coa_client):
     client = coa_client
     with patch.object(client._session, "request") as mock_request:
         mock_request.return_value = _fake_response(202, {})
-        client.update_source_column_metadata("ns1", "src1", "tbl1", "weird/col#x", {"description": "d"})
+        client.update_source_column_metadata(
+            "ns1",
+            "src1",
+            "tbl1",
+            "weird/col#x",
+            UpdateSourceColumnMetadataRequestContent(overrides=MetadataOverrides(description="d")),
+        )
 
     args, _ = mock_request.call_args
     url = args[1]
@@ -655,14 +827,42 @@ def _error_response(status_code: int):
             {"principalType": "User", "principalId": "a@x.com", "role": "pv", "clientToken": "tok"},
         ),
         (
-            lambda c: c.create_metric("ns1", {"name": "churn"}, client_token="tok"),
+            lambda c: c.create_metric(
+                "ns1", CreateMetricRequestContent(name="churn", **_METRIC_FIELDS), client_token="tok"
+            ),
             "/namespaces/ns1/metrics",
-            {"name": "churn", "clientToken": "tok"},
+            {"name": "churn", **_METRIC_FIELDS, "clientToken": "tok"},
         ),
         (
-            lambda c: c.import_osi("ns1", {"s3Key": "k"}, client_token="tok"),
+            lambda c: c.import_osi("ns1", ImportOsiRequestContent(s3Key="k"), client_token="tok"),
             "/namespaces/ns1/import-osi",
             {"s3Key": "k", "clientToken": "tok"},
+        ),
+        (
+            lambda c: c.create_rule(
+                "ns1", build_request(CreateRuleRequestContent, name="n", kind=RuleKind.VALUE), client_token="tok"
+            ),
+            "/namespaces/ns1/rules",
+            {"name": "n", "kind": "value", "clientToken": "tok"},
+        ),
+        (lambda c: c.publish_rules("ns1", client_token="tok"), "/namespaces/ns1/rules/publish", {"clientToken": "tok"}),
+        (
+            lambda c: c.publish_rules("ns1", client_token="tok", confirm_empty=True),
+            "/namespaces/ns1/rules/publish",
+            {"confirmEmpty": True, "clientToken": "tok"},
+        ),
+        (lambda c: c.infer_rules("ns1", client_token="tok"), "/namespaces/ns1/rules/infer", {"clientToken": "tok"}),
+        (
+            lambda c: c.import_rules("ns1", ImportRulesRequestContent(s3Key="k"), client_token="tok"),
+            "/namespaces/ns1/rules/import",
+            {"s3Key": "k", "clientToken": "tok"},
+        ),
+        (
+            lambda c: c.dry_run_rules(
+                "ns1", build_request(DryRunRulesRequestContent, rule_id=_RULE_UUID, sample_limit=7), client_token="tok"
+            ),
+            "/namespaces/ns1/rules/dry-run",
+            {"ruleId": _RULE_UUID, "sampleLimit": 7, "clientToken": "tok"},
         ),
     ],
 )
@@ -674,7 +874,7 @@ def test_client_token_is_added_to_the_full_body_of_each_retry_safe_post(call, pa
         call(client)
 
     args, kwargs = mock_request.call_args
-    assert args[1].endswith(path)
+    assert args[0] == "POST" and args[1].endswith(path)
     assert kwargs["json"] == expected_body
 
 
@@ -812,6 +1012,15 @@ def test_list_proposals_sends_paging_and_filter_params(coa_client):
     assert url.endswith("/namespaces/ns1/proposals?maxResults=200&status=pending&nextToken=t+2")
 
 
+def test_list_proposals_sends_the_source_and_proposal_type_filters_under_the_smithy_query_names(coa_client):
+    with patch.object(coa_client._session, "request") as mock_request:
+        mock_request.return_value = _fake_response(200, {"items": []})
+        coa_client.list_proposals("ns1", source_type="UNSTRUCTURED", proposal_type="induction")
+
+    url = mock_request.call_args.args[1]
+    assert "source_type=UNSTRUCTURED" in url and "type=induction" in url
+
+
 # ── delete / cancel / ontology routes ───────────────────────────────────
 
 
@@ -855,6 +1064,13 @@ def test_list_proposals_sends_paging_and_filter_params(coa_client):
             "POST",
             "/namespaces/ns1/ontology/foundational/schema-org/load",
         ),
+        (lambda c: c.update_proposal("ns1", {"proposalId": "p1"}), "POST", "/namespaces/ns1/proposals/update"),
+        (lambda c: c.get_proposal_upload_urls("ns1", "p1"), "POST", "/namespaces/ns1/proposals/p1/upload-url"),
+        (
+            lambda c: c.get_infer_constraints_job("ns1", "p1", "j1"),
+            "GET",
+            "/namespaces/ns1/proposals/p1/infer-constraints/jobs/j1",
+        ),
     ],
 )
 def test_ontology_and_delete_routes(call, method, path, coa_client):
@@ -869,7 +1085,7 @@ def test_ontology_and_delete_routes(call, method, path, coa_client):
 
 @pytest.mark.parametrize("blank", ["", "  ", None])
 def test_delete_ontology_never_sends_a_request_without_an_id(blank, coa_client):
-    """COA's DELETE /ontologies WITHOUT ontology_id wipes the whole namespace."""
+    """The engine's DELETE /ontologies WITHOUT ontology_id is the namespace teardown's wipe; COA refuses it to us."""
     client = coa_client
     with patch.object(client._session, "request") as mock_request, pytest.raises(ValueError, match="non-blank"):
         client.delete_ontology("ns1", blank)  # type: ignore[arg-type]
@@ -891,6 +1107,14 @@ def test_put_presigned_sends_no_bearer_token_and_redacts_the_url_on_failure(coa_
     assert kwargs["headers"] == {"Content-Type": "text/turtle"}
     assert "secret" not in str(exc_info.value)
     assert client.token_provider.calls == 0
+    # A presigned URL's 403 is S3's, not a COA role refusal.
+    assert not isinstance(exc_info.value, CoaPermissionError)
+
+
+def test_put_presigned_sends_the_extra_signed_headers(coa_client):
+    with patch.object(coa_client._session, "put", return_value=_fake_response(200)) as mock_put:
+        coa_client.put_presigned(_SIGNED_URL, b"d", "text/turtle", extra_headers={"If-None-Match": "*"})
+    assert mock_put.call_args.kwargs["headers"] == {"Content-Type": "text/turtle", "If-None-Match": "*"}
 
 
 def test_presigned_transfers_refuse_a_non_https_url(coa_client):
@@ -966,6 +1190,8 @@ def test_presigned_failures_report_only_the_s3_error_code(coa_client):
             lambda c: c.load_foundational_ontology("ns1", "schema-org", client_token="tok"),
             "/namespaces/ns1/ontology/foundational/schema-org/load",
         ),
+        (lambda c: c.publish_rules("ns1", client_token="tok"), "/namespaces/ns1/rules/publish"),
+        (lambda c: c.infer_rules("ns1", client_token="tok"), "/namespaces/ns1/rules/infer"),
     ],
 )
 def test_new_token_operations_retry_a_503_with_the_same_token(call, path, no_backoff, coa_client):
@@ -1006,6 +1232,24 @@ def test_new_token_operations_retry_a_503_with_the_same_token(call, path, no_bac
             None,
         ),
         (lambda c: c.list_foundational_ontologies("ns1"), "GET", "/namespaces/ns1/ontology/foundational", None),
+        (
+            lambda c: c.draft_rule("ns1", build_request(DraftRuleRequestContent, description="d", class_uri="urn:c")),
+            "POST",
+            "/namespaces/ns1/rules/draft",
+            {"description": "d", "classUri": "urn:c"},
+        ),
+        (
+            lambda c: c.update_rule("ns1", "r1", build_request(UpdateRuleRequestContent, name="n2")),
+            "PUT",
+            "/namespaces/ns1/rules/r1",
+            {"name": "n2"},
+        ),
+        (
+            lambda c: c.get_rule_upload_url("ns1", "r.csv"),
+            "POST",
+            "/namespaces/ns1/rules/import/upload-url",
+            {"filename": "r.csv"},
+        ),
         (
             lambda c: c.graph_search("ns1", "order", kind="class", limit=5, offset=0),
             "GET",
@@ -1194,6 +1438,12 @@ def test_repair_proposal_datatypes_sends_dry_run_snake_case(coa_client):
     assert _sent_body(coa_client, lambda c: c.repair_proposal_datatypes("ns1", "p1", dry_run=True)) == {"dry_run": True}
 
 
+def test_compile_constraints_sends_its_fields_snake_case(coa_client):
+    config = {"classes": []}
+    body = _sent_body(coa_client, lambda c: c.compile_constraints("ns1", "p1", config, "T"))
+    assert body == {"constraint_config": config, "custom_turtle": "T"}
+
+
 def test_validate_proposal_sends_its_optional_fields_snake_case(coa_client):
     body = _sent_body(
         coa_client,
@@ -1221,6 +1471,7 @@ def test_bulk_delete_metrics_sends_exactly_one_selector(call, expected, coa_clie
     [
         lambda c: c.bulk_delete_metrics_by_name("ns1", []),
         lambda c: c.bulk_delete_metrics_by_name("ns1", ["a", ""]),
+        lambda c: c.bulk_delete_metrics_by_name("ns1", ["a", None]),
         lambda c: c.bulk_delete_metrics("ns1"),
         lambda c: c.bulk_delete_metrics("ns1", criteria={"sourceTable": "t"}, delete_all=True),
         lambda c: c.bulk_delete_metrics("ns1", criteria={"sourceTable": ""}),
@@ -1231,6 +1482,49 @@ def test_bulk_delete_metrics_refuses_an_ambiguous_selection_before_sending(call,
     with patch.object(client._session, "request") as mock_request, pytest.raises(ValueError):
         call(client)
     mock_request.assert_not_called()
+
+
+def test_import_metrics_posts_the_wire_body_without_a_token(coa_client):
+    request = ImportMetricsRequestContent(
+        documentFormat=MetricDocumentFormat.GOVERNED_MINUS_DOCUMENTS, content="{}", dataSourceId="ds1", dryRun=True
+    )
+    assert _sent_body(coa_client, lambda c: c.import_metrics("ns1", request)) == {
+        "documentFormat": "governed-documents",
+        "content": "{}",
+        "dataSourceId": "ds1",
+        "dryRun": True,
+    }
+
+
+def test_stop_source_ingestion_posts_the_run_and_its_own_token_field(coa_client):
+    token = "a70350a4-abf1-4d52-9ed4-1452b04be539"
+    request = StopSourceIngestionRequestContent(
+        expectedRunId="4a7c45c7-a837-4d4d-85c9-e2edc4c52f03", expectedGeneration=3, clientRequestToken=token
+    )
+    sent = _sent_body(coa_client, lambda c: c.stop_source_ingestion("ns1", "src1", request))
+    assert sent == {
+        "expectedRunId": "4a7c45c7-a837-4d4d-85c9-e2edc4c52f03",
+        "expectedGeneration": 3,
+        "clientRequestToken": token,
+    }
+
+
+def test_conflict_code_reads_the_code_of_a_409_only():
+    assert conflict_code(CoaApiError("DELETE", "/x", 409, '{"message": "m", "code": "in_use"}')) == "in_use"
+    assert conflict_code(CoaApiError("DELETE", "/x", 409, '{"message": "m"}')) is None
+    assert conflict_code(CoaApiError("DELETE", "/x", 409, "not json")) is None
+    assert conflict_code(CoaApiError("DELETE", "/x", 400, '{"code": "in_use"}')) is None
+    assert conflict_code(ValueError("x")) is None
+
+
+def test_route_unavailable_matches_an_unwired_route_only():
+    assert route_unavailable(CoaApiError("GET", "/x", 403, '{"message":"Missing Authentication Token"}'))
+    assert route_unavailable(CoaApiError("GET", "/x", 403, '{"message":"Invalid key=value pair (missing equal-sign)"}'))
+    assert route_unavailable(CoaApiError("POST", "/x", 501, '{"message": "Not implemented"}'))
+    assert not route_unavailable(CoaApiError("GET", "/x", 403, '{"message":"explicit deny in a policy"}'))
+    assert not route_unavailable(CoaApiError("GET", "/x", 501, "other"))
+    assert not route_unavailable(CoaApiError("GET", "/x", 404, "Missing Authentication Token"))
+    assert not route_unavailable(RuntimeError("Missing Authentication Token"))
 
 
 def test_is_client_token_conflict_matches_only_the_token_409():
@@ -1281,7 +1575,7 @@ def _client_path_words() -> set[str]:
 
 def test_route_words_match_client_path_literals_exactly():
     """Both ways: a missing word would log as ``{id}``, a word no path uses could keep an id."""
-    assert _client_path_words() | coa_api_client._GRAPH_VERTEX_ROUTES == coa_api_client._ROUTE_WORDS
+    assert _client_path_words() | coa_api_client.GRAPH_VERTEX_ROUTES == coa_api_client._ROUTE_WORDS
 
 
 # ── Ranged presigned reads ───────────────────────────────────────────────

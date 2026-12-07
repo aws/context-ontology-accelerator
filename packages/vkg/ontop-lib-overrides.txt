@@ -3,7 +3,9 @@
 # Ontop 5.5.0's bundled Tomcat, Spring Framework, Thymeleaf, Jackson,
 # commons-beanutils and Guava carry Critical/High CVEs. These versions mirror what
 # Ontop's own `version5` branch pins on the same Spring Boot 2.7.18 line, so they
-# are drop-in for the endpoint we run. Guava goes past upstream's 32.0.1 to 33.7.2
+# are drop-in for the endpoint we run. Jackson goes to 2.18.12, the first 2.18
+# release fixing CVE-2026-110879 (a PolymorphicTypeValidator bypass, critical with
+# Spring on the classpath). Guava goes past upstream's 32.0.1 to 33.7.2
 # for CVE-2026-102554; it is API-compatible and brings its failureaccess 1.0.3
 # runtime dependency. Thymeleaf 3.1 needs attoparser 2.0.7 and absorbed
 # thymeleaf-extras-java8time, which is removed.
@@ -41,13 +43,13 @@
 org/apache/tomcat/embed/tomcat-embed-core/9.0.122/tomcat-embed-core-9.0.122.jar d89e48fc2835102846988d3cdb9d833f61e1934e5e46440697b6f0cc24923455
 org/apache/tomcat/embed/tomcat-embed-el/9.0.122/tomcat-embed-el-9.0.122.jar cd9fd2b078ec8129134669a9a6bd71c87d87b5e3d4f39dbc328e85342b90bfc6
 org/apache/tomcat/embed/tomcat-embed-websocket/9.0.122/tomcat-embed-websocket-9.0.122.jar e15e6fae2eb07536d545e2d38a8ff71522d91c136be71a55d70f7397a780ad98
-com/fasterxml/jackson/core/jackson-annotations/2.18.11/jackson-annotations-2.18.11.jar 9eab0d36da981645392427eedcb087e13be542488e37f935723dc0be50d18a53
-com/fasterxml/jackson/core/jackson-core/2.18.11/jackson-core-2.18.11.jar 825fa72dfb9e2f8a642322f1390dbac22c30d15ebd6dc6b3772158821ee124eb
-com/fasterxml/jackson/core/jackson-databind/2.18.11/jackson-databind-2.18.11.jar 075ad94a76c3edf83e1972dc26f476361eb6b9d0e260d93fc11105509bc79cab
-com/fasterxml/jackson/datatype/jackson-datatype-guava/2.18.11/jackson-datatype-guava-2.18.11.jar 3eed4eefff6a765f87b5280cb3d6335bbc97fd12930ab39703bcc8f781c80c05
-com/fasterxml/jackson/datatype/jackson-datatype-jdk8/2.18.11/jackson-datatype-jdk8-2.18.11.jar efb0704bc8c9ff1eab7f1f8d0aabe3365d601b875b6dfc2a89ff750f9e0a8d2f
-com/fasterxml/jackson/datatype/jackson-datatype-jsr310/2.18.11/jackson-datatype-jsr310-2.18.11.jar b2bab3e2c34f7b0b7f83bdb4de4c869c884466f756d76ed661ab3d2d9f35d1d3
-com/fasterxml/jackson/module/jackson-module-parameter-names/2.18.11/jackson-module-parameter-names-2.18.11.jar 98175757cb61856bed6e880bd272c455ee296f8f15bfa0e691422c416557fe42
+com/fasterxml/jackson/core/jackson-annotations/2.18.12/jackson-annotations-2.18.12.jar 143b94dd8caa3d5eb4417672f7d00472cec33626cbcb0fd35f0616de0dbccabf
+com/fasterxml/jackson/core/jackson-core/2.18.12/jackson-core-2.18.12.jar 367afb4be3efa8a1636200b5faefb67d7d0a1b730f64ec55a971229cb673bc23
+com/fasterxml/jackson/core/jackson-databind/2.18.12/jackson-databind-2.18.12.jar 02b62d64819bc1dbad7f1195c805f950ab3dceef1a479d0e9c55d99b7a04c255
+com/fasterxml/jackson/datatype/jackson-datatype-guava/2.18.12/jackson-datatype-guava-2.18.12.jar 53fcfa12b10a0cfa2628c4b956a3455cab81f1e0f46d5d736ab4f09073da7c0b
+com/fasterxml/jackson/datatype/jackson-datatype-jdk8/2.18.12/jackson-datatype-jdk8-2.18.12.jar e1dbd54f793aaf73bdb9e8f4f44a56f90dc3156977b6cb8974ad70d554b0d4e1
+com/fasterxml/jackson/datatype/jackson-datatype-jsr310/2.18.12/jackson-datatype-jsr310-2.18.12.jar bfea00e5943be62b8d126fa679fb607f3ae2c0e0c6495477c866a715bb54a04e
+com/fasterxml/jackson/module/jackson-module-parameter-names/2.18.12/jackson-module-parameter-names-2.18.12.jar 0a19c3a10fc1b714c11c5d6ba2d23392259b6798fb418fc5e288ca495d79f10b
 org/springframework/spring-aop/5.3.39/spring-aop-5.3.39.jar aa706e4f749982c0bae5fa637433c44c24f0fff5d16dc41deea6d30c3dfa7c85
 org/springframework/spring-beans/5.3.39/spring-beans-5.3.39.jar b6697a5d8facb81aa75e5a46d959d4256da9ce3b40d33f3b5bbd42a8b1ed5722
 org/springframework/spring-context/5.3.39/spring-context-5.3.39.jar 9e644fc33bece9a9cb82538167a1b9640ae7b7d80252e893d89b8926a2f81633

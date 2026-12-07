@@ -14,28 +14,136 @@ import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
 import * as ec2 from "aws-cdk-lib/aws-ec2";
 import * as iam from "aws-cdk-lib/aws-iam";
 import * as lambda from "aws-cdk-lib/aws-lambda";
+import * as cloudwatch from "aws-cdk-lib/aws-cloudwatch";
 import * as lambdaEventSources from "aws-cdk-lib/aws-lambda-event-sources";
+import * as logs from "aws-cdk-lib/aws-logs";
 import * as opensearchserverless from "aws-cdk-lib/aws-opensearchserverless";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import * as sqs from "aws-cdk-lib/aws-sqs";
 import * as ssm from "aws-cdk-lib/aws-ssm";
+import { importDrainGuard } from "../../utils/metric-grant-upgrade";
 import { Construct } from "constructs";
+import { metricApiGraphNeptuneEndpoint } from "../../utils/metric-graph-endpoint";
+import { graphSourceNeptuneClusters } from "../../utils/graph-source-clusters";
 import { SCLStack } from "../../constructs/scl-stack";
 import { AccessLogsBucket, SclMonitoring } from "../../constructs";
 import { Paths, fromRoot } from "../../paths";
 import type { IAlarmActionStrategy } from "cdk-monitoring-constructs/lib/common/alarm/action";
-import { resolveContext } from "../../context";
+import {
+  contextFlag,
+  resolveContext,
+  resolveQueryIntegration,
+} from "../../context";
 import {
   DEFAULT_EVENT_BUS_NAME,
   DEFAULT_BEDROCK_MODEL_ID,
   DEFAULT_GRAPH_URI_BASE,
 } from "../../constants";
-import { bundlePython } from "../../utils/python-bundling";
+import {
+  bundlePython,
+  PythonBundlingOptions,
+} from "../../utils/python-bundling";
 import { grantIdempotencyTable } from "../../utils/idempotency";
 import { bedrockModelArn } from "../../utils/bedrock-utils";
 
+/**
+ * How metric reads apply the caller's `allowedMetrics` grant. `strict` (the default) answers a denied metric as a
+ * missing one; `report` serves as for an unrestricted caller and logs what strict would hide, for a short window.
+ */
+export type MetricGrantMode = "strict" | "report";
+
+/** A plain S3 bucket name: 3 to 63 lower-case letters, digits, dots and hyphens, starting and ending alphanumeric. */
+const BUCKET_NAME = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
+
+/**
+ * The `metric_api_data_buckets` context value: buckets outside `{prefix}-{env}-*` whose S3-backed Glue tables the
+ * metric API reads (comma-separated names, none by default). Each must be a plain bucket name; synth refuses a
+ * pattern such as `coa-*`.
+ */
+export function metricApiDataBuckets(scope: Construct): string[] {
+  const value = scope.node.tryGetContext("metric_api_data_buckets");
+  if (value === undefined || value === null) return [];
+  const names = String(value)
+    .split(",")
+    .map((name) => name.trim())
+    .filter((name) => name !== "");
+  const invalid = names.filter((name) => !BUCKET_NAME.test(name));
+  if (invalid.length > 0) {
+    throw new Error(
+      `metric_api_data_buckets must be comma-separated S3 bucket names, not patterns: ${invalid.join(", ")}`,
+    );
+  }
+  return names;
+}
+
+const GLUE_DATABASE_NAME = /^[a-z0-9_]+$/;
+
+/**
+ * The `metric_grant_report_until` context value: when report mode ends, as YYYY-MM-DD (read as 00:00Z) or
+ * YYYY-MM-DDTHH:MM:SSZ, passed to the metric API unchanged as METRIC_GRANT_REPORT_UNTIL. Report mode requires it;
+ * synth refuses report mode without a valid one, so the window is always stated, never derived from the synth clock.
+ */
+export function metricGrantReportUntil(scope: Construct): string {
+  const value = scope.node.tryGetContext("metric_grant_report_until");
+  const until = typeof value === "string" ? value : "";
+  const instant = /^\d{4}-\d{2}-\d{2}$/.test(until)
+    ? `${until}T00:00:00Z`
+    : /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(until)
+      ? until
+      : undefined;
+  const parsed = instant ? new Date(instant) : undefined;
+  if (
+    !parsed ||
+    Number.isNaN(parsed.getTime()) ||
+    parsed.toISOString().replace(".000Z", "Z") !== instant
+  ) {
+    throw new Error(
+      `metricGrantMode "report" needs metric_grant_report_until, when report mode ends ` +
+        `(YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ), got ` +
+        `${JSON.stringify(value ?? null)}; see the 'Metric grants' section of external-docs/content/deploying.md`,
+    );
+  }
+  return until;
+}
+
+/**
+ * The `metric_api_glue_databases` context value: Glue databases outside `{prefix}_{env}_*` (a `-` in the prefix or
+ * env reads as `_`) whose tables the metric API reads (comma-separated names, none by default). Each must be a plain
+ * database name; synth refuses a pattern such as `coa_*`.
+ */
+export function metricApiGlueDatabases(scope: Construct): string[] {
+  const value = scope.node.tryGetContext("metric_api_glue_databases");
+  if (value === undefined || value === null) return [];
+  const names = String(value)
+    .split(",")
+    .map((name) => name.trim())
+    .filter((name) => name !== "");
+  const invalid = names.filter((name) => !GLUE_DATABASE_NAME.test(name));
+  if (invalid.length > 0) {
+    throw new Error(
+      `metric_api_glue_databases must be comma-separated Glue database names, not patterns: ${invalid.join(", ")}`,
+    );
+  }
+  return names;
+}
+
 /** Name (without the `{prefix}-{env}-` prefix) of the metric API Lambda. */
 export const METRIC_API_FUNCTION_NAME = "metric-api";
+export const METRIC_EVALUATION_TIMEOUT_SECONDS = 120;
+
+/** The metric Lambdas' code: the sources and requirements bundled into one asset. */
+export const METRIC_LAMBDA_BUNDLE: PythonBundlingOptions = {
+  srcDirs: [
+    fromRoot("packages/metric-service/src"),
+    Paths.commonLib,
+    Paths.smithyGeneratedControlPlanePythonServer,
+    // coa_serve: EvaluateMetrics runs through its tier1 seam and executors.
+    fromRoot("packages/context-manager/src"),
+    // coa_metric_graph: neptune's deployed graph entry point, as it is.
+    fromRoot("packages/metric-graph/src"),
+  ],
+  requirementsFile: fromRoot("packages/metric-service/requirements.lock.txt"),
+};
 
 export interface MetricServiceStackProps extends cdk.StackProps {
   /** VPC for Lambda placement. */
@@ -64,6 +172,22 @@ export interface MetricServiceStackProps extends cdk.StackProps {
 
   /** OE alarm action strategy (optional, for monitoring alarms). */
   readonly alarmAction?: IAlarmActionStrategy;
+
+  /** S3 bucket for Athena query results (EvaluateMetrics' SQL route). */
+  readonly athenaResultsBucketName?: string;
+
+  /**
+   * Publish the metric API role as the consumer query role the sources pipeline grants on Glue sources
+   * (`/{prefix}/{env}/serve/runtime-role-arn`). For an app without the serve stack, which otherwise writes it.
+   */
+  readonly publishQueryConsumerRole?: boolean;
+
+  /** ResourceRoleMappings — metric reads look up the caller's `allowedMetrics` grant. */
+  readonly resourceRoleMappingsTable: dynamodb.ITable;
+  readonly rolesTable: dynamodb.ITable;
+
+  /** @default "strict" */
+  readonly metricGrantMode?: MetricGrantMode;
 }
 
 export class MetricServiceStack extends SCLStack {
@@ -71,10 +195,25 @@ export class MetricServiceStack extends SCLStack {
 
   constructor(scope: Construct, id: string, props: MetricServiceStackProps) {
     super(scope, id, props);
+    const graphEndpoint = metricApiGraphNeptuneEndpoint(this);
+    const graphClusters = graphSourceNeptuneClusters(this);
+    const graphClusterArns = graphClusters.map(
+      (id) =>
+        `arn:${cdk.Aws.PARTITION}:neptune-db:${this.region}:${this.account}:${id}/*`,
+    );
 
     const { ssmPrefix } = resolveContext(this.node);
+    const { timeoutSeconds } = resolveQueryIntegration(this.node);
     const eventBusName = props.eventBusName ?? DEFAULT_EVENT_BUS_NAME;
     const bedrockModelId = props.bedrockModelId ?? DEFAULT_BEDROCK_MODEL_ID;
+    const metricGrantMode = props.metricGrantMode ?? "strict";
+    if (metricGrantMode !== "strict" && metricGrantMode !== "report") {
+      throw new Error(
+        `metricGrantMode must be "strict" or "report", got ${JSON.stringify(metricGrantMode)}`,
+      );
+    }
+    const reportUntil =
+      metricGrantMode === "report" ? metricGrantReportUntil(this) : undefined;
 
     // ── OpenSearch config via SSM ──────────────────────────────────────
     const opensearchEndpoint = ssm.StringParameter.valueForStringParameter(
@@ -112,16 +251,7 @@ export class MetricServiceStack extends SCLStack {
     );
 
     // ── Lambda code bundle ─────────────────────────────────────────
-    const lambdaCode = bundlePython({
-      srcDirs: [
-        fromRoot("packages/metric-service/src"),
-        Paths.commonLib,
-        Paths.smithyGeneratedControlPlanePythonServer,
-      ],
-      requirementsFile: fromRoot(
-        "packages/metric-service/requirements.lock.txt",
-      ),
-    });
+    const lambdaCode = bundlePython(METRIC_LAMBDA_BUNDLE);
 
     // ── S3 Bucket — OSI import/export staging ────────────────────────
     const osiAccessLogs = new AccessLogsBucket(this, "OsiAccessLogs", {
@@ -163,12 +293,16 @@ export class MetricServiceStack extends SCLStack {
       runtime: lambda.Runtime.PYTHON_3_12,
       handler: "coa_metrics.api.metric_api_handler.handler",
       code: lambdaCode,
-      timeout: cdk.Duration.seconds(30),
+      // Direct MCP evaluations have a separate work budget. Leave time after the REST integration to exit.
+      timeout: cdk.Duration.seconds(
+        Math.max(METRIC_EVALUATION_TIMEOUT_SECONDS, timeoutSeconds + 1),
+      ),
       memorySize: 512,
       vpc: props.vpc,
       vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
       securityGroups: [props.lambdaSecurityGroup],
       environment: {
+        QUERY_INTEGRATION_TIMEOUT_S: String(timeoutSeconds),
         NEPTUNE_ENDPOINT: `https://${props.neptuneEndpoint}:8182`,
         NDB_GRAPH_URI_BASE: DEFAULT_GRAPH_URI_BASE,
         OPENSEARCH_ENDPOINT: opensearchEndpoint,
@@ -183,6 +317,18 @@ export class MetricServiceStack extends SCLStack {
         NAMESPACES_TABLE: namespacesTableName,
         SMUS_DOMAIN_ID: smusDomainId,
         PROJECT_ACCESS_ROLE_ARN: projectAccessRoleArn,
+        ...(props.athenaResultsBucketName && {
+          ATHENA_OUTPUT_S3: `s3://${props.athenaResultsBucketName}/`,
+        }),
+        ...(graphEndpoint && {
+          COA_GRAPH_NEPTUNE_ENDPOINT: `https://${graphEndpoint}:8182`,
+        }),
+        COA_GRAPH_NEPTUNE_CLUSTERS: graphClusters.join(","),
+        RRM_TABLE_NAME: props.resourceRoleMappingsTable.tableName,
+        METRIC_GRANT_MODE: metricGrantMode,
+        ...(reportUntil && { METRIC_GRANT_REPORT_UNTIL: reportUntil }),
+        // A namespace with no recorded workgroup queries in `{prefix}-{env}-{namespace}`, as namespace creation names it.
+        ATHENA_WORKGROUP_PREFIX: this.prefixed(""),
       },
     });
 
@@ -197,6 +343,17 @@ export class MetricServiceStack extends SCLStack {
       }),
     );
 
+    // ── IAM: ResourceRoleMappings (the caller's allowedMetrics grant) ──
+    // The grant is read through the PrincipalIndex GSI only.
+    this.metricApiFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["dynamodb:Query"],
+        resources: [
+          `${props.resourceRoleMappingsTable.tableArn}/index/PrincipalIndex`,
+        ],
+      }),
+    );
+
     // ── IAM: Neptune (SPARQL read/write/delete) ──────────────────
     this.metricApiFn.addToRolePolicy(
       new iam.PolicyStatement({
@@ -208,6 +365,28 @@ export class MetricServiceStack extends SCLStack {
         resources: [props.neptuneClusterArn],
       }),
     );
+    if (graphClusterArns.length > 0) {
+      this.metricApiFn.addToRolePolicy(
+        new iam.PolicyStatement({
+          actions: ["neptune-db:ReadDataViaQuery"],
+          resources: graphClusterArns,
+          conditions: {
+            StringEquals: { "neptune-db:QueryLanguage": "Sparql" },
+          },
+        }),
+      );
+      // Resolve a registered source's host to its actual resource id before selecting a graph executor.
+      // These describe actions authorize cluster/endpoint ARNs, not Neptune data-access resource ids.
+      this.metricApiFn.addToRolePolicy(
+        new iam.PolicyStatement({
+          actions: ["rds:DescribeDBClusters", "rds:DescribeDBClusterEndpoints"],
+          resources: [
+            `arn:${cdk.Aws.PARTITION}:rds:${this.region}:${this.account}:cluster:*`,
+            `arn:${cdk.Aws.PARTITION}:rds:${this.region}:${this.account}:cluster-endpoint:*`,
+          ],
+        }),
+      );
+    }
 
     // ── IAM: OpenSearch Serverless ─────────────────────────────────
     this.metricApiFn.addToRolePolicy(
@@ -244,6 +423,95 @@ export class MetricServiceStack extends SCLStack {
       }),
     );
 
+    // ── IAM: EvaluateMetrics SQL route on Athena (as the serve runtime) ──
+    const athenaResultsBucket =
+      props.athenaResultsBucketName ?? this.prefixed("athena-results");
+    this.metricApiFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: [
+          "s3:GetObject",
+          "s3:ListBucket",
+          "s3:PutObject",
+          "s3:GetBucketLocation",
+          "s3:AbortMultipartUpload",
+          "s3:ListMultipartUploadParts",
+          "s3:DeleteObject",
+        ],
+        resources: [
+          `arn:aws:s3:::${athenaResultsBucket}`,
+          `arn:aws:s3:::${athenaResultsBucket}/*`,
+        ],
+      }),
+    );
+    // Non-Lake-Formation Glue tables need direct S3 reads on their data buckets: this environment's, and the
+    // ones the deployment names in metric_api_data_buckets.
+    const dataBuckets = [this.prefixed("*"), ...metricApiDataBuckets(this)];
+    const federatedCatalogs =
+      this.prefixed("")
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, "") + "ds_*";
+    this.metricApiFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:GetObject", "s3:ListBucket", "s3:GetBucketLocation"],
+        resources: dataBuckets.flatMap((bucket) => [
+          `arn:aws:s3:::${bucket}`,
+          `arn:aws:s3:::${bucket}/*`,
+        ]),
+      }),
+    );
+    this.metricApiFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: [
+          "athena:StartQueryExecution",
+          "athena:StopQueryExecution",
+          "athena:GetQueryExecution",
+          "athena:GetQueryResults",
+          "athena:GetWorkGroup",
+          "athena:GetDataCatalog",
+        ],
+        resources: [
+          `arn:aws:athena:${this.region}:${this.account}:workgroup/${this.prefixed("*")}`,
+          `arn:aws:athena:${this.region}:${this.account}:datacatalog/*`,
+        ],
+      }),
+    );
+    this.metricApiFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: [
+          "glue:GetCatalog",
+          "glue:GetDatabase",
+          "glue:GetTable",
+          "glue:GetTables",
+          "glue:GetPartitions",
+          "glue:GetUnfilteredTableMetadata",
+          "glue:GetUnfilteredPartitionMetadata",
+        ],
+        // This environment's databases ({prefix}_{env}_*), the ones metric_api_glue_databases names, `default`,
+        // which Athena may resolve (the database only, none of its tables), and this deployment's federated
+        // catalogs, which the federation provisioner names {prefix}{env}ds_* (serve's grant reads them the same way).
+        resources: [
+          `arn:aws:glue:${this.region}:${this.account}:catalog`,
+          `arn:aws:glue:${this.region}:${this.account}:database/default`,
+          `arn:aws:glue:${this.region}:${this.account}:catalog/${federatedCatalogs}`,
+          `arn:aws:glue:${this.region}:${this.account}:database/${federatedCatalogs}/*`,
+          `arn:aws:glue:${this.region}:${this.account}:table/${federatedCatalogs}/*/*`,
+          ...[
+            this.prefixed("*").replace(/-/g, "_"),
+            ...metricApiGlueDatabases(this),
+          ].flatMap((db) => [
+            `arn:aws:glue:${this.region}:${this.account}:database/${db}`,
+            `arn:aws:glue:${this.region}:${this.account}:table/${db}/*`,
+          ]),
+        ],
+      }),
+    );
+    this.metricApiFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["lakeformation:GetDataAccess"],
+        resources: ["*"],
+      }),
+    );
+
     // ── IAM: SMUS catalog access (metric validation Checks 2-5) ───
     const sourcesTable = dynamodb.Table.fromTableName(
       this,
@@ -274,6 +542,13 @@ export class MetricServiceStack extends SCLStack {
       "Allow HTTPS from metric Lambda to AOSS VPC endpoint",
     );
 
+    if (props.publishQueryConsumerRole) {
+      const { envName } = resolveContext(this.node);
+      new ssm.StringParameter(this, "SsmQueryConsumerRoleArn", {
+        parameterName: `${ssmPrefix}/${envName}/serve/runtime-role-arn`,
+        stringValue: this.metricApiFn.role!.roleArn,
+      });
+    }
     // ── Publish Lambda ARN to SSM ──────────────────────────────────
     new ssm.StringParameter(this, "SsmMetricApiFnArn", {
       parameterName: `${ssmPrefix}/metric/api-fn-arn`,
@@ -335,6 +610,8 @@ export class MetricServiceStack extends SCLStack {
         OSI_BUCKET_NAME: osiBucket.bucketName,
         IMPORT_QUEUE_URL: importQueue.queueUrl,
         IMPORT_JOBS_TABLE: importJobsTable.tableName,
+        ROLES_TABLE_NAME: props.rolesTable.tableName,
+        RRM_TABLE_NAME: props.resourceRoleMappingsTable.tableName,
         // Longer than the 15-minute worker timeout, so a timed-out owner
         // cannot overlap Neptune writes with a retrying delivery.
         IMPORT_OFFSET_LEASE_SECONDS: "960",
@@ -345,8 +622,15 @@ export class MetricServiceStack extends SCLStack {
         NAMESPACES_TABLE: namespacesTableName,
         SMUS_DOMAIN_ID: smusDomainId,
         PROJECT_ACCESS_ROLE_ARN: projectAccessRoleArn,
+        // The job's grant is enforced as the metric API enforces it, report window included.
+        METRIC_GRANT_MODE: metricGrantMode,
+        ...(reportUntil && { METRIC_GRANT_REPORT_UNTIL: reportUntil }),
       },
     });
+
+    const drain = importDrainGuard(this, importJobsTable);
+    this.metricApiFn.node.addDependency(drain);
+    importWorkerFn.node.addDependency(drain);
 
     // Worker triggered by SQS (batch size 1 — each message is one chunk)
     importWorkerFn.addEventSource(
@@ -382,7 +666,17 @@ export class MetricServiceStack extends SCLStack {
 
     // ── IAM: Worker permissions ────────────────────────────────────
     importJobsTable.grantReadWriteData(importWorkerFn);
+    props.rolesTable.grant(importWorkerFn, "dynamodb:GetItem");
     importQueue.grantSendMessages(importWorkerFn);
+    // Re-read the trusted job owner's grant through the PrincipalIndex only.
+    importWorkerFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["dynamodb:Query"],
+        resources: [
+          `${props.resourceRoleMappingsTable.tableArn}/index/PrincipalIndex`,
+        ],
+      }),
+    );
     // Read only namespace-scoped import sources and checkpoints. The broader
     // imports prefix is retained for in-flight legacy jobs whose source keys
     // predate the dedicated imports/jobs sub-prefix.
@@ -509,6 +803,98 @@ export class MetricServiceStack extends SCLStack {
       .monitorLambda(importDlqRecoveryFn)
       .monitorQueueWithDlq(importQueue, importDlq)
       .monitorTable(importJobsTable);
+
+    // A failed grant read answers 503 in every mode; report mode relaxes only
+    // enforcement of a grant that was read. The API's 5xx metrics do not say why,
+    // so it is counted from the log.
+    const grantReadFailures = new logs.MetricFilter(
+      this,
+      "MetricGrantReadFailedFilter",
+      {
+        logGroup: this.metricApiFn.logGroup,
+        filterPattern: logs.FilterPattern.stringValue(
+          "$.event",
+          "=",
+          "metric_grant_read_failed",
+        ),
+        metricNamespace: "COA/MetricService",
+        metricName: "MetricGrantReadFailed",
+        metricValue: "1",
+      },
+    ).metric({ statistic: "Sum", period: cdk.Duration.minutes(5) });
+    // Both transports log the same event and contribute to this dimensionless metric.
+    new logs.MetricFilter(this, "ImportWorkerMetricGrantReadFailedFilter", {
+      logGroup: importWorkerFn.logGroup,
+      filterPattern: logs.FilterPattern.stringValue(
+        "$.event",
+        "=",
+        "metric_grant_read_failed",
+      ),
+      metricNamespace: "COA/MetricService",
+      metricName: "MetricGrantReadFailed",
+      metricValue: "1",
+    });
+    const grantReadFailedAlarm = new cloudwatch.Alarm(
+      this,
+      "MetricGrantReadFailedAlarm",
+      {
+        alarmName: this.prefixed("metric-service-grant-read-failed"),
+        alarmDescription:
+          "The metric API or import worker could not read a caller's allowedMetrics grant (ResourceRoleMappings). " +
+          "A failed grant read answers 503 in every mode; report mode relaxes only enforcement of a grant that was read. " +
+          "Counts metric_grant_read_failed in the MetricApiFn and ImportWorkerFn logs. " +
+          "serve logs the same event and emits this metric as an EMF line on its AgentCore runtime log; that " +
+          "reaches this alarm only if CloudWatch extracts EMF from that log group, which is not shown, so also " +
+          "search serve's runtime log: it counts a failed grant read in three places, logged as metric_grant_read_failed " +
+          "(the grant could not be read), as namespace_authz_resolve_failed (the grant lookup failed), and in " +
+          "_resolve_unscoped_profile (no namespace gate ran; the error is raised to its caller). " +
+          "The MCP server also emits this metric as an EMF line when it refuses a caller whose grant it could not " +
+          "read, logged as grant_resolution_failed, with the same caveat.",
+        metric: grantReadFailures,
+        threshold: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        evaluationPeriods: 1,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+      },
+    );
+    props.alarmAction?.addAlarmActions({
+      alarm: grantReadFailedAlarm,
+      action: props.alarmAction,
+    });
+
+    // Report mode serves every metric and only counts what strict mode would hide; it is meant to end. While it
+    // is on, any request it serves (MetricGrantReportMode) and any metric it would have hidden alarm.
+    if (reportUntil) {
+      for (const [metricName, what] of [
+        ["MetricGrantReportMode", "served a request in report mode"],
+        ["MetricGrantWouldHide", "served a metric strict mode would hide"],
+      ]) {
+        const alarm = new cloudwatch.Alarm(this, `${metricName}Alarm`, {
+          alarmName: this.prefixed(
+            `metric-service-${metricName.replace(/([a-z])([A-Z])/g, "$1-$2").toLowerCase()}`,
+          ),
+          alarmDescription:
+            `The metric API ${what} (report mode, until ${reportUntil}). Switch metricGrantMode to strict, ` +
+            "or end report mode by the date it names.",
+          metric: new cloudwatch.Metric({
+            namespace: "COA/MetricService",
+            metricName,
+            statistic: "Sum",
+            period: cdk.Duration.minutes(5),
+          }),
+          threshold: 1,
+          comparisonOperator:
+            cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+          evaluationPeriods: 1,
+          treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        });
+        props.alarmAction?.addAlarmActions({
+          alarm,
+          action: props.alarmAction,
+        });
+      }
+    }
 
     // ── Outputs ────────────────────────────────────────────────────
     new cdk.CfnOutput(this, "MetricApiFnArn", {

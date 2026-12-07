@@ -111,7 +111,15 @@ class _Tier:
 
     async def resolve(self, query, namespace, context, option=None):
         self.contexts.append(context)
-        return SimpleNamespace(rows=[{"n": 3}], sql="", sparql="", strategy_name="nl_to_sql", confidence=0.9)
+        return SimpleNamespace(
+            rows=[{"n": 3}],
+            sql="",
+            sparql="",
+            strategy_name="nl_to_sql",
+            confidence=0.9,
+            columns=["n"],
+            ontology_version="v1",
+        )
 
 
 def _base():
@@ -147,7 +155,13 @@ class TestEvidenceVariant:
             async def resolve(self, query, namespace, context, option=None):
                 self.contexts.append(context)
                 return SimpleNamespace(
-                    rows=[{"n": 3}], sql="SELECT 3 AS n", sparql="", strategy_name="nl_to_sql", confidence=0.9
+                    rows=[{"n": 3}],
+                    sql="SELECT 3 AS n",
+                    sparql="",
+                    strategy_name="nl_to_sql",
+                    confidence=0.9,
+                    columns=["n"],
+                    ontology_version="v1",
                 )
 
         tool = StructuredQueryTool(_SqlTier(), name="nl_to_sql", description="d", option="nl_to_sql").evidence_variant()
@@ -300,6 +314,42 @@ class _Dec:
 class _Synth:
     async def synthesize(self, query, chunks, entities, **_):
         return SynthesisResult(answer="ok", confidence=0.8, duration_ms=1)
+
+
+class _CapturingSynth:
+    """Records the keyword arguments of the final synthesize call."""
+
+    def __init__(self) -> None:
+        self.kwargs: dict = {}
+
+    async def synthesize(self, query, chunks, entities, **kw):
+        self.kwargs = kw
+        return SynthesisResult(answer="ok", confidence=0.8, duration_ms=1)
+
+
+class TestExhaustivePlumbing:
+    """``resolve(exhaustive=...)`` reaches the final synthesis so it diversifies the window."""
+
+    def _retriever(self, synth):
+        reg = ToolRegistry()
+        reg.register(_base())
+        return AgenticRetriever(
+            reg, _Ctl(), _Dec(), synth, AgenticBudgetConfig(max_steps=2), final_semantic_search=False
+        )
+
+    @pytest.mark.asyncio
+    async def test_exhaustive_is_passed_to_synthesis(self):
+        synth = _CapturingSynth()
+        await self._retriever(synth).resolve("For each X, give its Y", NS, exhaustive=True)
+        assert synth.kwargs.get("exhaustive") is True
+
+    @pytest.mark.asyncio
+    async def test_default_resolve_does_not_set_exhaustive(self):
+        # Fails before the fix only in the sense that there is nothing to leak; the
+        # default (non-exhaustive) call keeps plain rank order, so no flag is sent.
+        synth = _CapturingSynth()
+        await self._retriever(synth).resolve("q", NS)
+        assert "exhaustive" not in synth.kwargs
 
 
 class TestWiring:

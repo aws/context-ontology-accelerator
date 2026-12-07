@@ -35,6 +35,7 @@ import os
 import random
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -185,6 +186,15 @@ def _env_read_timeout() -> int:
         return _DEFAULT_EMBED_READ_TIMEOUT
 
 
+def _bedrock_config(max_workers: int, timeout: float, retries: int | None) -> Config:
+    config = Config(max_pool_connections=max(max_workers, 10), read_timeout=timeout)
+    if retries is None:
+        return config.merge(Config(retries={"max_attempts": 5, "mode": "adaptive"}))
+    return config.merge(
+        Config(connect_timeout=timeout, retries={"total_max_attempts": retries + 1, "mode": "standard"})
+    )
+
+
 class BedrockEmbedder:
     """Provider-agnostic Bedrock text embedder.
 
@@ -201,9 +211,15 @@ class BedrockEmbedder:
         batch_size: Cohere v4 texts-per-``InvokeModel`` (clamped to [1,96]).
             Defaults to ``BEDROCK_EMBED_BATCH_SIZE`` then 96. ``=1`` is a
             per-instance batch kill-switch.
+        retries: Retries per Bedrock call, botocore's and this class's own, for a caller with a deadline. ``None``
+            keeps the defaults (botocore adaptive, 5 attempts; app-level timeout retries; halving a batch that
+            times out). Set, it also sets the connect timeout to ``read_timeout`` and never halves a batch.
         cost_tracker: Optional per-job Bedrock usage accumulator. When present,
             every successful embed call records input tokens under the "embed"
             stage; when ``None`` the embedder behaves exactly as before.
+        session_factory: Optional factory of the boto3 session the client is built
+            from, called once on first client use (serve's dedicated
+            Bedrock role). ``None`` keeps the default ``boto3.client`` path.
     """
 
     def __init__(
@@ -212,9 +228,11 @@ class BedrockEmbedder:
         dimensions: int = DEFAULT_EMBED_DIMENSIONS,
         region: str | None = None,
         max_workers: int = 10,
-        read_timeout: int | None = None,
+        read_timeout: float | None = None,
         batch_size: int | None = None,
         cost_tracker: CostTracker | None = None,
+        session_factory: Callable[[], boto3.session.Session] | None = None,
+        retries: int | None = None,
     ) -> None:
         """Resolve model/region/timeout config and clamp the batch size (see class Args)."""
         self.model_id = model_id or os.environ.get("BEDROCK_EMBED_MODEL_ID", DEFAULT_EMBED_MODEL_ID)
@@ -222,8 +240,10 @@ class BedrockEmbedder:
         self._region = region or os.environ.get("BEDROCK_REGION", resolve_region())
         self._max_workers = max_workers
         self._read_timeout = read_timeout if read_timeout is not None else _env_read_timeout()
+        self._retries = retries
         self._batch_size = max(1, min(96, batch_size if batch_size is not None else _env_batch_size()))
         self._cost_tracker = cost_tracker
+        self._session_factory = session_factory
         self._client: Any = None
         self._client_lock = threading.Lock()
 
@@ -235,15 +255,9 @@ class BedrockEmbedder:
         if self._client is None:
             with self._client_lock:
                 if self._client is None:
-                    self._client = boto3.client(
-                        "bedrock-runtime",
-                        region_name=self._region,
-                        config=Config(
-                            max_pool_connections=max(self._max_workers, 10),
-                            read_timeout=self._read_timeout,
-                            retries={"max_attempts": 5, "mode": "adaptive"},
-                        ),
-                    )
+                    config = _bedrock_config(self._max_workers, self._read_timeout, self._retries)
+                    sdk = boto3 if self._session_factory is None else self._session_factory()
+                    self._client = sdk.client("bedrock-runtime", region_name=self._region, config=config)
         return self._client
 
     def set_cost_tracker(self, cost_tracker: CostTracker | None) -> None:
@@ -347,7 +361,8 @@ class BedrockEmbedder:
                 resp = self.client.invoke_model(modelId=self.model_id, body=body)
                 return json.loads(resp["body"].read())
             except ClientError as exc:
-                if not (retry_timeouts and _is_retryable(exc)) or attempt >= _EMBED_MAX_RETRIES:
+                limit = _EMBED_MAX_RETRIES if self._retries is None else self._retries
+                if not (retry_timeouts and _is_retryable(exc)) or attempt >= limit:
                     raise
                 self._emit("EmbedRetries")
                 time.sleep(_embed_backoff(attempt))
@@ -391,7 +406,7 @@ class BedrockEmbedder:
         except _SUBDIVIDE_ON as exc:
             if isinstance(exc, (ReadTimeoutError, ConnectTimeoutError)):
                 self._emit("EmbedReadTimeouts", input_type=input_type)
-            if len(chunk) == 1 or not _is_subdividable(exc):
+            if len(chunk) == 1 or not _is_subdividable(exc) or self._retries is not None:
                 raise _fatal_if_validation(exc, chunk) from exc
             self._emit("EmbedChunkSubdivisions", input_type=input_type)
             mid = len(chunk) // 2

@@ -10,7 +10,9 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-from coa_metrics.api.import_osi import _osi_metric_to_definition, handler
+from botocore.exceptions import EndpointConnectionError
+from coa_metrics.api.import_osi import MAX_IMPORT_PARSE_BYTES, _osi_metric_to_definition, handler
+from coa_metrics.api.import_s3_key import upload_key
 from coa_metrics.osi_parser import (
     MAX_SQL_EXPRESSION_LENGTH,
     OsiAiContext,
@@ -23,6 +25,8 @@ from coa_metrics.osi_parser import (
 from coa_metrics.source_status import PERMISSIVE_ENV
 
 pytestmark = pytest.mark.unit
+
+UPLOAD_ID = "0b6a4a9e-2f0e-4a59-9d7c-2b1f4f0d7a11"
 
 
 @pytest.fixture(autouse=True)
@@ -230,57 +234,51 @@ class TestOsiMetricToDefinition:
         assert result.source_table == "orders"
         assert result.defined_by == "user@test.com"
 
-    def test_converts_snowflake_dialect(self) -> None:
+    @pytest.mark.parametrize(
+        ("name", "description", "dialect", "expression", "expected"),
+        [
+            pytest.param(
+                "count", "Count", "SNOWFLAKE", "SELECT COUNT(*) FROM t", "SNOWFLAKE", id="converts_snowflake_dialect"
+            ),
+            # #140: a real dialect named directly is kept, not collapsed/lowercased.
+            pytest.param(
+                "rs",
+                "Redshift metric",
+                "REDSHIFT",
+                "SELECT SUM(x) FROM t",
+                "REDSHIFT",
+                id="passes_through_real_dialect_redshift",
+            ),
+            # #140: a mis-cased real dialect is normalized, never stored lowercase.
+            pytest.param(
+                "rs2", "lower redshift", "redshift", "SELECT 1 FROM t", "REDSHIFT", id="normalizes_lowercase_dialect"
+            ),
+            # An unknown dialect is still imported via the lenient try/except and used
+            # as-is (lowercased). Real dialects (#140) never reach this path — they
+            # pass through osi_dialect_to_internal — so this only covers genuinely
+            # unknown values.
+            pytest.param(
+                "odd-dialect",
+                "unknown dialect",
+                "BigQuery",
+                "SELECT 1 FROM t",
+                "bigquery",
+                id="unknown_dialect_falls_back_lowercased",
+            ),
+        ],
+    )
+    def test_converts_snowflake_dialect_cases(self, name, description, dialect, expression, expected) -> None:
         osi_metric = OsiMetric(
-            name="count",
-            description="Count",
-            expression=[OsiDialectExpression(dialect="SNOWFLAKE", expression="SELECT COUNT(*) FROM t")],
+            name=name,
+            description=description,
+            expression=[OsiDialectExpression(dialect=dialect, expression=expression)],
             custom_extensions=OsiCustomExtension(data_source_id="ds-1", source_table="t"),
         )
         doc = OsiDocument(metrics=[osi_metric])
 
         result = _osi_metric_to_definition(osi_metric, doc, "user")
 
-        assert result.expression_dialects[0].dialect == "SNOWFLAKE"
-
-    def test_passes_through_real_dialect_redshift(self) -> None:
-        osi_metric = OsiMetric(
-            name="rs",
-            description="Redshift metric",
-            expression=[OsiDialectExpression(dialect="REDSHIFT", expression="SELECT SUM(x) FROM t")],
-            custom_extensions=OsiCustomExtension(data_source_id="ds-1", source_table="t"),
-        )
-        doc = OsiDocument(metrics=[osi_metric])
-
-        result = _osi_metric_to_definition(osi_metric, doc, "user")
-
-        assert result.expression_dialects[0].dialect == "REDSHIFT"
-
-    def test_normalizes_lowercase_dialect(self) -> None:
-        osi_metric = OsiMetric(
-            name="rs2",
-            description="lower redshift",
-            expression=[OsiDialectExpression(dialect="redshift", expression="SELECT 1 FROM t")],
-            custom_extensions=OsiCustomExtension(data_source_id="ds-1", source_table="t"),
-        )
-        doc = OsiDocument(metrics=[osi_metric])
-
-        result = _osi_metric_to_definition(osi_metric, doc, "user")
-
-        assert result.expression_dialects[0].dialect == "REDSHIFT"
-
-    def test_unknown_dialect_falls_back_lowercased(self) -> None:
-        osi_metric = OsiMetric(
-            name="odd-dialect",
-            description="unknown dialect",
-            expression=[OsiDialectExpression(dialect="BigQuery", expression="SELECT 1 FROM t")],
-            custom_extensions=OsiCustomExtension(data_source_id="ds-1", source_table="t"),
-        )
-        doc = OsiDocument(metrics=[osi_metric])
-
-        result = _osi_metric_to_definition(osi_metric, doc, "user")
-
-        assert result.expression_dialects[0].dialect == "bigquery"
+        assert result.expression_dialects[0].dialect == expected
 
     def test_sqlglot_supported_external_dialect_uses_its_real_parser(self) -> None:
         """Lenient OSI dialect preservation must not imply generic SQL parsing.
@@ -844,9 +842,22 @@ class TestImportOsiFailureTextIsClientSafe:
     @patch("coa_metrics.api.import_osi._get_neptune")
     def test_indexing_failure_warning_names_metric_without_exception(self, mock_neptune, mock_opensearch) -> None:
         mock_neptune.return_value.get_metric.return_value = None
-        mock_opensearch.return_value.embed_metric.side_effect = RuntimeError(_INTERNAL_DETAIL)
+        mock_opensearch.return_value.embed_metrics.return_value = ["simple_count"]
         warnings = self._assert_safe(handler(_make_event(MINIMAL_OSI_CONTENT), None))
         assert any(w.startswith("Metric 'simple_count': search indexing delayed") for w in warnings)
+
+    @patch("coa_metrics.api.import_osi._get_opensearch")
+    @patch("coa_metrics.api.import_osi._get_neptune")
+    def test_a_skipped_metric_s_reason_is_bounded(self, mock_neptune, mock_opensearch) -> None:
+        """A conversion refusal names its reason, cut to a bound: a reason may quote most of the file."""
+        with (
+            patch("coa_metrics.api.import_osi._osi_metric_to_definition", side_effect=ValueError("x" * 10_000)),
+            patch("coa_metrics.api.import_osi.logger") as logger,
+        ):
+            warnings = self._assert_safe(handler(_make_event(MINIMAL_OSI_CONTENT), None))
+        (skipped,) = [w for w in warnings if w.startswith("Metric 'simple_count': skipped — ")]
+        assert len(skipped) < 300 and skipped.endswith("…"), skipped
+        logger.info.assert_any_call("osi_metric_skipped", metric="simple_count", error="ValueError")
 
     def test_lookup_init_error_message_omits_cause(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from coa_metrics.api import import_osi
@@ -867,7 +878,43 @@ class TestImportOsiFailureTextIsClientSafe:
 
         mock_read.side_effect = ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
         event = _make_event("")
-        event["body"] = json.dumps({"s3Key": "test-ns/imports/<script>.yaml"})
+        event["body"] = json.dumps({"s3Key": upload_key("test-ns", "test@example.com", UPLOAD_ID, "<script>.yaml")})
         resp = handler(event, None)
         assert resp["statusCode"] == 404
         assert "<script>" not in resp["body"]
+
+
+class TestUploadSizeIsCheckedBeforeReading:
+    """A file larger than a synchronous import reads (the size the upload URL advertises) is refused from the size S3
+    reports, before its body is read or decoded."""
+
+    @patch("coa_metrics.api.import_osi._get_bucket", return_value="bucket")
+    @patch("coa_metrics.api.import_osi._get_s3_client")
+    def test_an_oversized_upload_is_refused_without_reading_it(self, s3: MagicMock, bucket: MagicMock) -> None:
+        body = MagicMock()
+        body.read.return_value = b'osi_spec_version: "1.0"\nmetrics: []\n'
+        s3.return_value.get_object.return_value = {"ContentLength": 200_000_001, "Body": body}
+        event = {
+            "httpMethod": "POST",
+            "pathParameters": {"namespaceId": "test-ns"},
+            "body": json.dumps({"s3Key": upload_key("test-ns", "test@example.com", UPLOAD_ID, "big.yaml")}),
+            "requestContext": {"authorizer": {"email": "test@example.com"}},
+        }
+        response = handler(event, None)
+        assert response["statusCode"] == 400, response
+        assert f"larger than {MAX_IMPORT_PARSE_BYTES} bytes" in response["body"], response
+        body.read.assert_not_called()
+
+
+@patch("coa_metrics.api.import_osi._read_from_s3")
+def test_an_upload_s3_cannot_reach_answers_503_like_the_other_imports(read: MagicMock) -> None:
+    read.side_effect = EndpointConnectionError(endpoint_url="https://s3.us-west-2.amazonaws.com")
+    event = {
+        "httpMethod": "POST",
+        "pathParameters": {"namespaceId": "test-ns"},
+        "body": json.dumps({"s3Key": upload_key("test-ns", "test@example.com", UPLOAD_ID, "file.yaml")}),
+        "requestContext": {"authorizer": {"email": "test@example.com"}},
+    }
+    response = handler(event, None)
+    assert response["statusCode"] == 503, response
+    assert "retry later" in json.loads(response["body"])["message"]

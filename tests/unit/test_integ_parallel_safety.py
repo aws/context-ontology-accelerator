@@ -45,16 +45,21 @@ def _job_script(job: str) -> str:
     return match.group(0)
 
 
-def _phases() -> list[str]:
-    """The `-m "..."` selection expression of each pytest phase, in order."""
-    return re.findall(r'-m "([^"]+)"', _job_script("integ-test-context-manager"))
+# The fan-out and the serial phase run as two jobs, each with its own runner cap.
+_PHASE_JOBS = ("integ-test-context-manager", "integ-test-context-manager-serial")
+
+
+def _phases(*jobs: str) -> list[str]:
+    """The `-m "..."` selection expression of each pytest phase of *jobs*, in order."""
+    return [m for job in jobs or _PHASE_JOBS for m in re.findall(r'-m "([^"]+)"', _job_script(job))]
 
 
 def test_every_excluded_marker_has_a_phase_that_runs_it() -> None:
     """A `-m "... and not X"` phase must be matched by a phase that selects X.
 
     Otherwise the deselected tests are silently dropped and the job goes green
-    having never run them.
+    having never run them. The nightly job's phase counts: it is where the
+    tests too long for the per-commit job run.
     """
     phases = _phases()
     assert phases, "no -m selection found — integ-test-context-manager was restructured"
@@ -62,27 +67,49 @@ def test_every_excluded_marker_has_a_phase_that_runs_it() -> None:
     excluded = {m for phase in phases for m in re.findall(r"not\s+(\w+)", phase)}
     assert excluded, f"expected the parallel phase to exclude a serial marker, got {phases}"
 
+    runners = phases + _phases("integ-test-context-manager-nightly")
     for marker in sorted(excluded):
-        assert any(re.search(rf"\band {marker}\b", p) for p in phases), (
-            f"'{marker}' is excluded from a phase but no phase selects it, so those tests never run. Phases: {phases}"
+        assert any(re.search(rf"\band {marker}\b", p) for p in runners), (
+            f"'{marker}' is excluded from a phase but no phase selects it, so those tests never run. Phases: {runners}"
         )
 
 
 def test_only_the_marker_excluding_phase_runs_in_parallel() -> None:
     """The serial phase must not carry `-n`, or the split achieves nothing."""
-    script = _job_script("integ-test-context-manager")
+    script = "".join(_job_script(job) for job in _PHASE_JOBS)
     # Split into per-invocation chunks so each `-m` is paired with its own flags.
     invocations = [c for c in re.split(r"uv run pytest", script)[1:]]
     assert len(invocations) >= 2, "expected a parallel phase and a serial phase"
 
+    serial_phases = 0
     for chunk in invocations:
         selection = re.search(r'-m "([^"]+)"', chunk)
         assert selection, f"pytest invocation without a -m selection: {chunk[:120]}"
         parallel = re.search(r"-n\s+\d+", chunk) is not None
-        serial_phase = "not " not in selection.group(1)
+        serial_phase = re.search(rf"\band {_MARKER}\b", selection.group(1)) is not None
+        serial_phases += serial_phase
         assert not (serial_phase and parallel), (
             f"the phase selecting '{selection.group(1)}' runs with -n; it exists "
             "precisely because those tests cannot run concurrently"
+        )
+    assert serial_phases == 1, f"expected exactly one phase selecting '{_MARKER}', found {serial_phases}"
+
+
+# Files that write grants only for per-run users on a namespace they create for themselves, so
+# no other worker queries it. They run in the fan-out: the direct-JDBC firewall suite (~22 min)
+# in the serial phase pushed it past the runners' 1h cap (job 27289059).
+_OWN_NAMESPACE_GRANT_FILES = frozenset({"test_direct_jdbc_function_firewall_integ.py"})
+
+
+def test_own_namespace_grant_files_still_grant_only_on_their_own_namespace() -> None:
+    """An exception holds only while the file creates a fresh namespace and grants on nothing else."""
+    for name in sorted(_OWN_NAMESPACE_GRANT_FILES):
+        source = (_INTEG_DIR / name).read_text()
+        assert re.search(r"find_or_create_namespace\([^)]*uuid\.uuid4\(\)", source, re.DOTALL), (
+            f"{name} no longer creates a per-run namespace, so its grants are ambient: mark it {_MARKER}"
+        )
+        assert "knowledge_namespace" not in source and "_KNOWLEDGE_NAMESPACE" not in source, (
+            f"{name} now touches the shared knowledge namespace: mark it {_MARKER}"
         )
 
 
@@ -96,7 +123,7 @@ def test_grant_mutating_integ_tests_are_marked_serial() -> None:
     for path in sorted(_INTEG_DIR.glob("test_*.py")):
         source = path.read_text()
         writes_grants = "/grants" in source and ("requests.post" in source or "tableAllowlist" in source)
-        if writes_grants and _MARKER not in source:
+        if writes_grants and _MARKER not in source and path.name not in _OWN_NAMESPACE_GRANT_FILES:
             unmarked.append(path.name)
 
     assert not unmarked, (

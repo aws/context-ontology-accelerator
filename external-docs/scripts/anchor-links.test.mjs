@@ -3,7 +3,7 @@
 
 /**
  * Guards the contract between two things that must agree but live apart: the
- * `](#fragment)` links authored in `content/*.md` (MkDocs slug format) and the
+ * `](#fragment)` links authored in `content/` pages, subfolders included (MkDocs slug format) and the
  * heading ids `MarkdownPage` generates via `slugify`.
  *
  * If they drift, in-page links silently fall through the app's hash router to
@@ -18,11 +18,10 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { contentDir, pagesUnder } from "./pages-under.mjs";
 
-const contentDir = join(dirname(fileURLToPath(import.meta.url)), "..", "content");
 
 /** Mirror of `src/utils/slugify.ts`. */
 function slugify(text) {
@@ -46,7 +45,7 @@ test("slugify matches the MkDocs fragments used in the docs", () => {
 test("every in-page anchor link in content/ resolves to a heading", () => {
   const broken = [];
 
-  for (const file of readdirSync(contentDir).filter((f) => f.endsWith(".md"))) {
+  for (const file of pagesUnder()) {
     const md = readFileSync(join(contentDir, file), "utf8");
 
     // Headings this page defines. Only h2-h4 get ids in MarkdownPage, matching

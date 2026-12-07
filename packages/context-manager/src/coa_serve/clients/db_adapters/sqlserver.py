@@ -26,8 +26,11 @@ from __future__ import annotations
 import asyncio
 from typing import Any, ClassVar
 
+import sqlglot
+import sqlglot.errors
 import structlog
 
+from ...tier2.table_qualifier import real_tables
 from .base import ConnHandle, DBCredentials, EngineAdapter
 
 logger = structlog.get_logger(__name__)
@@ -35,6 +38,39 @@ logger = structlog.get_logger(__name__)
 # Bounded connect/login timeout (seconds) so an unreachable SQL Server host can't
 # hang the connect indefinitely and leak a threadpool worker.
 _LOGIN_TIMEOUT_S = 15
+
+
+def _reject_unqualified_tables(sql: str) -> None:
+    """Refuse a statement that still names a schema-less, non-CTE table.
+
+    SQL Server has no ``search_path``: a bare table resolves through the login's
+    default schema and then ``dbo``, which can land outside the onboarded schemas
+    if a source filter left that schema out. The composite executor qualifies bare
+    names to the onboarded schema before dispatch; this is the adapter's own
+    backstop, so the "SQL reaching here is fully qualified" contract in the module
+    docstring is enforced where the query actually runs.
+
+    A statement sqlglot cannot parse (or that parses to nothing) is logged and
+    left to the driver rather than masked here: the composite re-parses and
+    refuses an unparseable rewrite upstream, so the backstop refuses only the
+    statements it can read. The skip leaves a log event so it is not silent.
+
+    CTE references (``resolves_to_cte``, applied by ``real_tables``) are not stored
+    tables and are left alone.
+
+    Raises:
+        ValueError: if any real (non-CTE) table reference carries no schema.
+    """
+    try:
+        parsed = sqlglot.parse_one(sql, read="tsql")
+    except (sqlglot.errors.SqlglotError, RecursionError) as exc:
+        logger.warning("sqlserver_unqualified_check_parse_failed", error_type=type(exc).__name__, sql_len=len(sql))
+        return
+    if parsed is None:
+        logger.warning("sqlserver_unqualified_check_parse_empty", sql_len=len(sql))
+        return
+    if any(not table.db and not table.catalog for table in real_tables(parsed)):
+        raise ValueError("SQL Server statements must reference schema-qualified tables")
 
 
 class SqlServerAdapter(EngineAdapter):
@@ -66,6 +102,7 @@ class SqlServerAdapter(EngineAdapter):
             raise ValueError(
                 "SqlServerAdapter does not support bind params (pytds paramstyle differs); pass literal SQL"
             )
+        _reject_unqualified_tables(sql)
         creds: DBCredentials = conn
 
         def _connect_execute() -> tuple[list[dict[str, Any]], list[str]]:

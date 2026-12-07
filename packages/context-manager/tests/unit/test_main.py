@@ -17,7 +17,7 @@ from coa_serve.config import ServiceConfig
 from coa_serve.main import _authorize_namespace_access as _REAL_ADMISSION_GATE
 from coa_serve.models import ConfidenceScore, InvokeRequest, InvokeResponse, QueryResult, TraceStep
 from coa_serve.orchestrator import Orchestrator
-from coa_serve.schema_visibility import SchemaVisibility
+from coa_serve.schema_visibility import FULL_VISIBILITY, SchemaVisibility
 
 pytestmark = pytest.mark.unit
 
@@ -69,6 +69,7 @@ def config():
         neptune_endpoint="",
         opensearch_endpoint="",
         bedrock_model_id="test-model",
+        router_model_id="test-router-model",
         bedrock_region="us-east-1",
         data_sources_table="",
         metric_definitions_table="",
@@ -285,9 +286,35 @@ class TestInvokeFunction:
 
         assert result["statusCode"] == 400
         assert result["error"] == "ValidationError"
-        assert result["message"] == "Invalid request payload"
+        assert result["message"].startswith("Invalid request payload: ")
         assert "details" in result
         assert "requestId" in result
+
+    @pytest.mark.parametrize(
+        ("options", "field"),
+        [({"mode": "fast"}, "options.mode"), ({"allowClarification": "false"}, "options.allowClarification")],
+    )
+    @patch("coa_serve.main._ensure_initialized")
+    async def test_an_invalid_option_is_named_without_its_value(self, mock_init, config, options, field):
+        mock_init.return_value = None
+        import coa_serve.main as main_mod
+
+        main_mod._orchestrator = MagicMock()
+        result = await _invoke_collect({"query": "q", "namespace": "ns", "options": options})
+        assert result["statusCode"] == 400
+        assert result["message"] == f"Invalid request payload: {field}"
+        assert "fast" not in result["message"] and "'false'" not in result["message"]
+
+    @pytest.mark.parametrize("session_id", ["x" * 129, "a/b", "", "-lead", 42])
+    @patch("coa_serve.main._ensure_initialized")
+    async def test_a_malformed_session_id_is_a_400(self, mock_init, config, session_id):
+        mock_init.return_value = None
+        import coa_serve.main as main_mod
+
+        main_mod._orchestrator = MagicMock()
+        result = await _invoke_collect({"query": "q", "namespace": "ns", "sessionId": session_id})
+        assert result["statusCode"] == 400
+        assert result["details"] == [{"field": "sessionId", "type": "pattern_mismatch"}]
 
     @pytest.mark.parametrize("action", [None, "translate", "kbSearch"])
     @pytest.mark.parametrize("query", [42, "x" * 4001])
@@ -744,9 +771,12 @@ class TestStreamingSSEMode:
 
         result = await _invoke_collect({"query": "", "namespace": "", "stream": True})
 
+        # A typed error event, like every other stream event, naming the field.
         assert isinstance(result, dict)
-        assert result["error"] == "ValidationError"
-        assert result["statusCode"] == 400
+        assert result["type"] == "error"
+        assert result["payload"]["error"] == "ValidationError"
+        assert result["payload"]["statusCode"] == 400
+        assert result["payload"]["message"] == "Invalid request payload: query"
 
     @patch("coa_serve.main._ensure_initialized")
     async def test_non_streaming_yields_single_result(self, mock_init):
@@ -757,6 +787,91 @@ class TestStreamingSSEMode:
         assert isinstance(result, dict)
         assert "requestId" in result
         assert result.get("result", {}).get("tier") == 2
+
+
+@agentcore_required
+@pytest.mark.asyncio
+class TestStreamingSSETermination:
+    """A streaming request always ends with a terminal SSE event (done/error).
+
+    Regression guards for the silent stream cut observed on Tier-3 connection
+    drops during the benchmark runs: the client (web app / harness) must receive a
+    terminal error event rather than a truncated stream it cannot distinguish
+    from an empty success.
+    """
+
+    @pytest.fixture(autouse=True)
+    def stub(self, config):
+        import coa_serve.main as main_mod
+
+        main_mod._config = config
+        mock_orch = MagicMock()
+        main_mod._orchestrator = mock_orch
+        main_mod._session_manager = None
+        main_mod._session_metadata = None
+        yield mock_orch
+        main_mod._config = None
+        main_mod._orchestrator = None
+
+    @staticmethod
+    def _events(results):
+        return results if isinstance(results, list) else [results]
+
+    @patch("coa_serve.main._ensure_initialized")
+    async def test_session_setup_failure_yields_terminal_error(self, mock_init):
+        """A transient drop while creating/resuming the session (before any event
+        is emitted) must yield a terminal error event, not escape the generator."""
+        mock_init.return_value = None
+
+        with patch(
+            "coa_serve.main._setup_streaming_session",
+            AsyncMock(side_effect=RuntimeError("Connection was closed before we received a valid response")),
+        ):
+            results = await _invoke_collect({"query": "q", "namespace": "demo", "stream": True})
+
+        error_events = [e for e in self._events(results) if isinstance(e, dict) and e.get("type") == "error"]
+        assert len(error_events) == 1
+        assert error_events[0]["payload"]["statusCode"] == 500
+
+    @patch("coa_serve.main._ensure_initialized")
+    async def test_resolve_error_and_failing_trace_flush_still_terminate(self, mock_init, stub):
+        """The core silent-cut cause: resolve raises a transient drop AND the
+        error-path ``trace.flush()`` also fails. The emitter sentinel must still be
+        queued (the ``finally`` in ``_run_resolve``) so the drain loop ends and a
+        terminal error event is emitted — instead of awaiting a sentinel that never
+        arrives and hanging until the transport idle-times out."""
+        import asyncio
+
+        mock_init.return_value = None
+        stub.resolve = AsyncMock(side_effect=RuntimeError("Connection was closed"))
+
+        with patch("coa_serve.trace.TraceCollector.flush", AsyncMock(side_effect=RuntimeError("flush boom"))):
+            # Wrapped in a timeout so a regression to the hang fails the test
+            # fast rather than blocking the suite.
+            results = await asyncio.wait_for(
+                _invoke_collect({"query": "q", "namespace": "demo", "stream": True}), timeout=5
+            )
+
+        error_events = [e for e in self._events(results) if isinstance(e, dict) and e.get("type") == "error"]
+        assert len(error_events) == 1
+        assert error_events[0]["payload"]["statusCode"] == 500
+
+    @patch("coa_serve.main._ensure_initialized")
+    async def test_unforeseen_stream_escape_yields_terminal_error(self, mock_init):
+        """Defense in depth: any exception escaping the streaming generator is
+        turned into a terminal error event at the invoke boundary."""
+        mock_init.return_value = None
+
+        async def _boom(*_a, **_k):
+            raise RuntimeError("unforeseen escape")
+            yield  # pragma: no cover — makes this an async generator
+
+        with patch("coa_serve.main._handle_streaming_query", _boom):
+            results = await _invoke_collect({"query": "q", "namespace": "demo", "stream": True})
+
+        error_events = [e for e in self._events(results) if isinstance(e, dict) and e.get("type") == "error"]
+        assert len(error_events) == 1
+        assert error_events[0]["payload"]["statusCode"] == 500
 
 
 class TestRequestIdLogContext:
@@ -877,8 +992,9 @@ class TestResolveUserIdPriority:
         mock_metadata.get_recent_for_namespace.assert_called_once_with("jwt-fallback", "ns1")
 
     @patch("coa_serve.main._ensure_initialized")
-    async def test_no_identity_returns_400(self, mock_init):
-        """No profile.userId and no JWT should return validation error."""
+    async def test_no_identity_under_the_local_switch_returns_400(self, mock_init):
+        """A local run (ALLOW_BODY_IDENTITY on, the unit-test default) with no profile.userId and no JWT
+        gets a validation error; with the switch off the entrypoint refuses it first (test_body_identity.py)."""
         mock_init.return_value = None
 
         result = await _invoke_collect(
@@ -955,6 +1071,41 @@ class TestHandleTranslate:
                 {"query": "test query", "namespace": "test-ns"},
                 "req-456",
             )
+
+    @pytest.mark.parametrize("empty_sparql", [None, ""])
+    async def test_handle_translate_without_sparql_is_an_empty_result_not_a_rejection(self, empty_sparql):
+        """A valid question the translator cannot turn into SPARQL (e.g. the
+        namespace maps no ontology class the query can reach) is a successful,
+        empty translation — not an HTTP 400.
+
+        Serve used to raise ``QueryTranslationError`` here, which the MCP server
+        maps to the ``INVALID_REQUEST`` semantic code, telling the caller their
+        well-formed request was malformed. It must return a 200 with an empty
+        ``sparqlQuery``, the same "ran, found nothing" shape ``kbSearch`` and
+        ``graphTraverse`` use for an empty result.
+        """
+        from coa_serve.main import _handle_translate
+        from coa_serve.tier2.ontop.nl_to_sparql import TranslationResult
+
+        # A real failed-attempt trace: the handler must still surface these
+        # diagnostic steps so the caller can see why the result came back empty.
+        trace_steps = [{"step": "validation", "status": "error", "durationMs": 1, "detail": "no reachable class"}]
+        mock_nl_to_sparql = AsyncMock()
+        mock_nl_to_sparql.translate.return_value = TranslationResult(
+            sparql=empty_sparql, confidence=0.0, valid=False, tbox_context=None, trace_steps=trace_steps
+        )
+
+        with patch("coa_serve.main._nl_to_sparql", mock_nl_to_sparql):
+            result = await _handle_translate(
+                {"query": "Show all classes in the ontology", "namespace": "test-ns"},
+                "req-empty",
+            )
+
+        assert result["statusCode"] == 200
+        assert result["sparqlQuery"] == ""
+        assert result["confidence"]["score"] == 0.0
+        assert result["trace"], "diagnostic trace must survive an empty translation"
+        mock_nl_to_sparql.translate.assert_called_once_with("Show all classes in the ontology", "test-ns")
 
 
 class TestHandleKbSearch:
@@ -1223,7 +1374,7 @@ class TestNamespaceAdmissionGate:
 
     @patch("coa_serve.main._ensure_initialized")
     @patch("coa_serve.main.resolve_profile")
-    async def test_streaming_grant_lookup_failure_is_a_typed_502_event(self, mock_resolve, mock_init):
+    async def test_streaming_grant_lookup_failure_is_a_typed_503_event(self, mock_resolve, mock_init):
         """The other arm of the name mapping: a non-deny admission error keeps its own
         name and status, still as a typed event, and still before any orchestration."""
         import coa_serve.main as main_mod
@@ -1236,8 +1387,8 @@ class TestNamespaceAdmissionGate:
         result = await _invoke_collect({"query": "hello", "namespace": "mine", "stream": True})
 
         assert result["type"] == "error"
-        assert result["payload"]["statusCode"] == 502
-        assert result["payload"]["error"] == "DataSourceUnavailableError"
+        assert result["payload"]["statusCode"] == 503
+        assert result["payload"]["error"] == "GrantUnreadableError"
         assert "dynamodb" not in str(result).lower()
         orch.resolve.assert_not_called()
 
@@ -1325,9 +1476,7 @@ class TestNamespaceAdmissionGate:
     @patch("coa_serve.main._ensure_initialized")
     @patch("coa_serve.main.resolve_profile")
     async def test_grant_lookup_failure_fails_closed_as_retryable(self, mock_resolve, mock_init):
-        """A DynamoDB fault must reject the request, but as a retryable 502 — not a
-        403, which would make a transient outage look like mass access revocation.
-        """
+        """A DynamoDB fault rejects the request with a retryable 503 before any authorization decision."""
         import coa_serve.main as main_mod
 
         mock_init.return_value = None
@@ -1337,7 +1486,7 @@ class TestNamespaceAdmissionGate:
 
         result = await _invoke_collect({"query": "hello", "namespace": "mine"})
 
-        assert result["statusCode"] == 502
+        assert result["statusCode"] == 503
         # Rejected before any authorization decision or orchestration.
         orch.authorize_namespace.assert_not_called()
         orch.resolve.assert_not_called()
@@ -1385,7 +1534,8 @@ class TestResolvePrincipal:
         assert uid == "jwt-sub"
         assert groups == []
 
-    def test_profile_fallback_only_without_jwt(self):
+    def test_profile_fallback_only_without_jwt_under_the_local_switch(self):
+        """ALLOW_BODY_IDENTITY is on in unit tests; test_body_identity.py covers it off."""
         from coa_serve.identity import resolve_principal
 
         uid, groups = resolve_principal({"userId": "u1", "groups": ["g1"]}, "", "", [])
@@ -1449,6 +1599,64 @@ class TestTier2QualifierWiring:
                 f"(table_qualifier needs the "
                 f"registry to resolve each table's Athena catalog). Got kwargs={sorted(kwargs)}."
             )
+
+
+class TestServedVersionWiring:
+    """Every reader of the ontology version Neptune serves gets the one reader ``main`` builds.
+
+    ``served_versions`` is optional wherever it is taken, and its absence is silent:
+    without it the VKG skew guard compares nothing (stale-mapping Ontop answers after a
+    deploy come back), and the deep-reasoning ontology lookup falls back to a cache of
+    its own, which switches to a new version at another moment. Asserted statically,
+    like the sources-registry wiring above.
+    """
+
+    @pytest.mark.parametrize("callee", ["VKGTranslator", "build_agentic_retriever"])
+    def test_every_consumer_is_given_the_reader(self, callee):
+        calls = TestTier2QualifierWiring._kwargs_per_call(callee)
+        assert calls, f"{callee} is no longer called in coa_serve.main; move this wiring assertion with it."
+        for kwargs in calls:
+            assert "served_versions" in kwargs, (
+                f"{callee}(...) in coa_serve.main omits served_versions. Got kwargs={sorted(kwargs)}."
+            )
+
+    def test_one_reader_is_built(self):
+        assert len(TestTier2QualifierWiring._kwargs_per_call("ServedVersionReader")) == 1
+
+
+class TestEvidenceScreenerWiring:
+    """The deep-reasoning retriever screens its SQL writer's document evidence like Standard mode's chunks.
+
+    ``chunk_screener`` is optional on ``build_agentic_retriever`` and its absence is
+    silent: the evidence (``sqlWithEvidence``) reaches the writer unscreened. The
+    retriever is built on the query path (``build_query_path``), so the wiring is
+    asserted statically, like the sources-registry wiring above.
+    """
+
+    def test_the_deep_reasoning_retriever_is_given_the_screener(self):
+        calls = TestTier2QualifierWiring._kwargs_per_call("build_agentic_retriever")
+        assert calls, "build_agentic_retriever is no longer called in coa_serve.main; move this assertion with it."
+        for kwargs in calls:
+            assert "chunk_screener" in kwargs, f"build_agentic_retriever(...) omits chunk_screener: {sorted(kwargs)}"
+
+
+class TestUnmappedTermsWiring:
+    """Both Tier 2 writers get the one reader of the terms no table maps that ``main`` builds.
+
+    ``unmapped_terms`` is optional on both and its absence is silent: that writer is
+    told nothing and answers a question about such a term with a stand-in, as before.
+    Asserted statically, like the sources-registry wiring above.
+    """
+
+    @pytest.mark.parametrize("callee", ["NLtoSPARQL", "SQLGenerator"])
+    def test_both_writers_are_given_the_reader(self, callee):
+        calls = TestTier2QualifierWiring._kwargs_per_call(callee)
+        assert calls, f"{callee} is no longer called in coa_serve.main; move this wiring assertion with it."
+        for kwargs in calls:
+            assert "unmapped_terms" in kwargs, f"{callee}(...) in coa_serve.main omits unmapped_terms: {sorted(kwargs)}"
+
+    def test_one_reader_is_built(self):
+        assert len(TestTier2QualifierWiring._kwargs_per_call("UnmappedTermsReader")) == 1
 
 
 class TestHandleGraphTraverseOptions:
@@ -1896,7 +2104,7 @@ class TestSchemaBlindEntrypointGuards:
         history = {"sessionId": "s1", "messages": stored, "statusCode": 200}
         with (
             patch("coa_serve.main.handle_get_session_history", AsyncMock(return_value=history)),
-            patch("coa_serve.main._replay_visibility", AsyncMock(return_value=_sb_vis(False, False))) as mock_vis,
+            patch("coa_serve.main._replay_access", AsyncMock(return_value=(_sb_vis(False, False), False))) as mock_vis,
         ):
             out = await _invoke_collect({"action": "getSessionHistory", "sessionId": "s1", "namespace": "demo"})
         mock_vis.assert_awaited_once()
@@ -1909,6 +2117,70 @@ class TestSchemaBlindEntrypointGuards:
         assert await _replay_visibility({}, "", "u", None, []) == _sb_vis(False, False)
         with patch("coa_serve.main.resolve_profile", side_effect=RuntimeError("ddb down")):
             assert await _replay_visibility({}, "demo", "u", None, []) == _sb_vis(False, False)
+
+
+class TestBlockingSession:
+    """A blocking request with ``sessionId`` (an MCP follow-up) continues that session."""
+
+    @patch("coa_serve.main._ensure_initialized")
+    async def test_blocking_request_with_session_id_loads_history_returns_and_persists_it(self, mock_init):
+        import coa_serve.main as main_mod
+
+        mock_init.return_value = None
+        orch = MagicMock()
+        orch.schema_visibility = MagicMock(return_value=FULL_VISIBILITY)
+        orch.resolve = AsyncMock(return_value=InvokeResponse(result=_sb_query_result()))
+        main_mod._orchestrator = orch
+        main_mod._session_manager = MagicMock()
+        main_mod._session_metadata = None
+        history = [{"role": "user", "content": "How many schools in Alameda?"}]
+        with (
+            patch("coa_serve.main._setup_streaming_session", AsyncMock(return_value=("s1", history))) as setup,
+            patch("coa_serve.main._persist_streamed_turn", AsyncMock()) as persist,
+            patch("coa_serve.main.resolve_principal", return_value=("u1", [])),
+            patch("coa_serve.main.resolve_profile", return_value=_analyst_resolved_profile()),
+        ):
+            out = await _invoke_collect({"query": "What about Fresno County?", "namespace": "demo", "sessionId": "s1"})
+        setup.assert_awaited_once()
+        assert orch.resolve.call_args.kwargs["conversation_history"] == history
+        assert out["sessionId"] == "s1"
+        persist.assert_awaited_once()
+
+    @patch("coa_serve.main._ensure_initialized")
+    async def test_blocking_request_asking_for_a_session_gets_a_new_session_id(self, mock_init):
+        import coa_serve.main as main_mod
+
+        mock_init.return_value = None
+        orch = MagicMock()
+        orch.schema_visibility = MagicMock(return_value=FULL_VISIBILITY)
+        orch.resolve = AsyncMock(return_value=InvokeResponse(result=_sb_query_result()))
+        main_mod._orchestrator = orch
+        main_mod._session_manager = MagicMock()
+        with (
+            patch("coa_serve.main._setup_streaming_session", AsyncMock(return_value=("new-1", None))),
+            patch("coa_serve.main._persist_streamed_turn", AsyncMock()) as persist,
+            patch("coa_serve.main.resolve_principal", return_value=("u1", [])),
+            patch("coa_serve.main.resolve_profile", return_value=_analyst_resolved_profile()),
+        ):
+            out = await _invoke_collect({"query": "total?", "namespace": "demo", "startSession": True})
+        assert out["sessionId"] == "new-1"
+        persist.assert_awaited_once()
+
+    @patch("coa_serve.main._ensure_initialized")
+    async def test_blocking_request_without_session_id_starts_no_session(self, mock_init):
+        import coa_serve.main as main_mod
+
+        mock_init.return_value = None
+        orch = MagicMock()
+        orch.schema_visibility = MagicMock(return_value=FULL_VISIBILITY)
+        orch.resolve = AsyncMock(return_value=InvokeResponse(result=_sb_query_result()))
+        main_mod._orchestrator = orch
+        main_mod._session_manager = MagicMock()
+        with patch("coa_serve.main._setup_streaming_session", AsyncMock()) as setup:
+            out = await _invoke_collect({"query": "total?", "namespace": "demo"})
+        setup.assert_not_called()
+        assert orch.resolve.call_args.kwargs["conversation_history"] is None
+        assert "sessionId" not in out
 
 
 _SPOOFED_PROFILE = {"userId": "x", "globalRoles": ["platform-admin"]}
@@ -2085,7 +2357,7 @@ class TestReplayVisibilityAndSessionActions:
         recent = {"sessionId": "s1", "namespace": "demo", "messages": self._stored_turn(), "statusCode": 200}
         with (
             patch("coa_serve.main.handle_get_recent_session", AsyncMock(return_value=recent)),
-            patch("coa_serve.main._replay_visibility", AsyncMock(return_value=_sb_vis(False, False))) as mock_vis,
+            patch("coa_serve.main._replay_access", AsyncMock(return_value=(_sb_vis(False, False), False))) as mock_vis,
         ):
             out = await _invoke_collect({"action": "getRecentSession", "profile": {"userId": "u"}})
         assert mock_vis.await_args[0][1] == "demo"
@@ -2104,7 +2376,7 @@ class TestReplayVisibilityAndSessionActions:
         recent = {"sessionId": "s1", "namespace": "demo", "messages": self._stored_turn(), "statusCode": 200}
         with (
             patch("coa_serve.main.handle_get_recent_session", AsyncMock(return_value=recent)),
-            patch("coa_serve.main._replay_visibility", AsyncMock(return_value=_sb_vis(True, True))),
+            patch("coa_serve.main._replay_access", AsyncMock(return_value=(_sb_vis(True, True), False))),
         ):
             out = await _invoke_collect({"action": "getRecentSession", "profile": {"userId": "u"}})
         assert set(_sb_leaks(out)) == {_SB_TABLE, _SB_CLASS}
@@ -2121,10 +2393,39 @@ class TestReplayVisibilityAndSessionActions:
         history = {"sessionId": "s1", "messages": self._stored_turn(), "statusCode": 200}
         with (
             patch("coa_serve.main.handle_get_session_history", AsyncMock(return_value=history)),
-            patch("coa_serve.main._replay_visibility", AsyncMock(return_value=_sb_vis(False, False))) as mock_vis,
+            patch("coa_serve.main._replay_access", AsyncMock(return_value=(_sb_vis(False, False), False))) as mock_vis,
         ):
             out = await _invoke_collect({"action": "getSessionHistory", "sessionId": "s1", "profile": {"userId": "u"}})
         main_mod._session_metadata.get_session_namespace.assert_awaited_once()
         assert main_mod._session_metadata.get_session_namespace.await_args[0][1] == "s1"
         assert mock_vis.await_args[0][1] == "stored-ns"
         assert _sb_leaks(out) == []
+
+
+@pytest.mark.unit
+class TestHandleKbSearchCommittedRuns:
+    """KBSearch returns only committed runs and fails rather than guess."""
+
+    @pytest.mark.asyncio
+    async def test_handle_kb_search_unreadable_source_list_raises_502(self):
+        from coa_serve.exceptions import DataSourceUnavailableError
+        from coa_serve.main import _handle_kb_search
+        from coa_serve.tier3.vector_retriever import ChunkSearchResults
+
+        vector_retriever = AsyncMock()
+        vector_retriever.search.return_value = ChunkSearchResults([], source_inventory_unavailable=True)
+        bedrock_client = AsyncMock()
+        bedrock_client.embed.return_value = [0.1, 0.2]
+        mock_orchestrator = MagicMock()
+        mock_orchestrator._knowledge_retriever._vector = vector_retriever
+        mock_orchestrator._bedrock_client = bedrock_client
+
+        with (
+            patch("coa_serve.main._orchestrator", mock_orchestrator),
+            pytest.raises(
+                DataSourceUnavailableError, match="Document sources for this namespace are unavailable"
+            ) as raised,
+        ):
+            await _handle_kb_search({"query": "evidence", "namespace": "test-ns"}, "req-1")
+
+        assert raised.value.status_code == 502

@@ -18,19 +18,34 @@ describe("OntologyDeleteWarning", () => {
     ).toBeInTheDocument();
     expect(screen.getByText("FIBO")).toBeInTheDocument();
     expect(screen.getByText(/re-load it from the catalog/)).toBeInTheDocument();
+    expect(screen.queryByText(/versions/)).not.toBeInTheDocument();
   });
 
-  it("warns that an induced ontology takes its proposals with it", () => {
+  it("warns that an induced ontology takes its proposals and their designer drafts with it", () => {
     render(<OntologyDeleteWarning ontologyType="induced" name="hcp360" />);
     expect(
       screen.getByText(/This action cannot be undone/),
     ).toBeInTheDocument();
     expect(screen.getByText("hcp360")).toBeInTheDocument();
-    // The induced-only half: deleting also removes the proposals tied to it.
+    // The induced-only half: deleting also removes the proposals tied to it,
+    // with their drafts.
     expect(
-      screen.getByText(/deletes the proposals tied to it/),
+      screen.getByText(
+        "It also deletes the proposals tied to it, both those that produced it and any grounded against it, with their Ontology designer drafts. This is generated content and cannot be recovered; re-creating it means re-running induction.",
+      ),
     ).toBeInTheDocument();
-    expect(screen.getByText(/re-running induction/)).toBeInTheDocument();
+  });
+
+  it("says what deleting an induced ontology does to its versions, to serving and to other open drafts", () => {
+    render(<OntologyDeleteWarning ontologyType="induced" name="hcp360" />);
+    // As the engine's delete does it: the versions are kept but retired,
+    // nothing is served, the next accept starts without a parent and is
+    // numbered on, and a kept proposal's draft needs an update to be accepted.
+    expect(
+      screen.getByText(
+        "Deleting the ontology retires all its versions. They stay in the list but can't be deployed. Nothing is served until a new proposal is accepted and deployed. The next proposal you accept starts a new history, numbered on from the newest version. Any other open Ontology designer draft has to be updated before you can accept it.",
+      ),
+    ).toBeInTheDocument();
   });
 
   it("treats an uploaded ontology as unrecoverable user content", () => {
@@ -39,8 +54,10 @@ describe("OntologyDeleteWarning", () => {
       screen.getByText(/This action cannot be undone/),
     ).toBeInTheDocument();
     expect(screen.getByText(/registry entry/)).toBeInTheDocument();
-    // Induced-specific copy must not leak into the uploaded case.
+    // Induced-specific copy must not leak into the uploaded case: an uploaded
+    // ontology has no versions and is never what the namespace serves.
     expect(screen.queryByText(/re-running induction/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/versions/)).not.toBeInTheDocument();
   });
 
   it("falls back to the unrecoverable wording for an unknown type", () => {

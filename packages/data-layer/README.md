@@ -8,6 +8,7 @@ REST API for programmatic query/retrieval. Thin Lambda adapter that forwards req
 |--------|------|-------------|
 | POST | `/namespaces/{namespaceId}/query` | Unified NL query (tiered resolution) |
 | POST | `/namespaces/{namespaceId}/translate` | NL-to-SPARQL translation only |
+| POST | `/namespaces/{namespaceId}/sparql` | The caller's own SPARQL `SELECT`/`ASK` over the VKG (the Ontology designer's query console): serve's `sparqlQuery` translates it, applies the caller's grants and runs the SQL |
 | POST | `/namespaces/{namespaceId}/kb/search` | Vector search (OpenSearch) |
 | POST | `/namespaces/{namespaceId}/graph/traverse` | Graph traversal (Neptune) |
 | GET  | `/namespaces/{namespaceId}/schema` | Schema discovery, returns queryable classes and properties |
@@ -24,7 +25,7 @@ The Lambda validates input, forwards the caller's access token to AgentCore via 
 
 Use a Cognito **access token** (not ID token) — AgentCore validates `client_id`.
 
-Cedar actions: `query` (query/translate/traverse), `searchDocuments` (kb/search), `viewNamespace` (schema).
+Cedar actions (control-plane authorizer): `query` (query), `translateQuery` (translate), `traverseGraph` (graph/traverse), `searchDocuments` (kb/search), `viewOntology` (schema, sparql). Serve's namespace admission gate then evaluates `query` on every route it serves (all but schema), and sparql returns `executedSql` only to a caller who also holds `viewSource`.
 
 ## Errors
 

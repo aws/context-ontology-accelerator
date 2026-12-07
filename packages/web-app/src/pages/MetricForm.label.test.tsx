@@ -11,6 +11,7 @@
  */
 import { fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Mock } from "vitest";
 import { MetricForm } from "./MetricForm";
@@ -62,6 +63,10 @@ vi.mock("@api-hooks/use-list-source-tables", () => ({
 }));
 
 const { apiClient } = vi.hoisted(() => ({ apiClient: { get: vi.fn() } }));
+// The SQL builder's column list; these tests choose no table.
+vi.mock("../api-hooks/use-get-source-table", () => ({
+  useGetSourceTable: () => ({ data: undefined, isFetching: false }),
+}));
 
 vi.mock("@components/ApiClientProvider", () => ({
   useApiClient: () => apiClient,
@@ -86,16 +91,18 @@ function storedMetric(extra: Record<string, unknown> = {}) {
 
 function renderEditForm() {
   return render(
-    <MemoryRouter
-      initialEntries={["/namespaces/ns/metrics/revenue_total/edit"]}
-    >
-      <Routes>
-        <Route
-          path="/namespaces/:namespaceId/metrics/:metricName/edit"
-          element={<MetricForm />}
-        />
-      </Routes>
-    </MemoryRouter>,
+    <QueryClientProvider client={new QueryClient()}>
+      <MemoryRouter
+        initialEntries={["/namespaces/ns/metrics/revenue_total/edit"]}
+      >
+        <Routes>
+          <Route
+            path="/namespaces/:namespaceId/metrics/:metricName/edit"
+            element={<MetricForm />}
+          />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
   );
 }
 
@@ -216,16 +223,19 @@ describe("MetricForm Display label field", () => {
   });
 });
 
+// The create tests write their SQL in Raw SQL, which the Aggregation builder's switch offers.
 function renderCreateForm() {
   return render(
-    <MemoryRouter initialEntries={["/namespaces/ns/metrics/create"]}>
-      <Routes>
-        <Route
-          path="/namespaces/:namespaceId/metrics/:metricName"
-          element={<MetricForm />}
-        />
-      </Routes>
-    </MemoryRouter>,
+    <QueryClientProvider client={new QueryClient()}>
+      <MemoryRouter initialEntries={["/namespaces/ns/metrics/create"]}>
+        <Routes>
+          <Route
+            path="/namespaces/:namespaceId/metrics/:metricName"
+            element={<MetricForm />}
+          />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
   );
 }
 
@@ -252,8 +262,10 @@ async function fillRequiredCreateFields() {
   );
   await pick("Select a data source", /Orders DB/);
   await pick("Select a table", /^orders$/);
-  fireEvent.change(screen.getByPlaceholderText("SUM(orders.total_amount)"), {
-    target: { value: "SUM(orders.amount)" },
+  // The form: Aggregation is the default, and Raw SQL takes a full SELECT.
+  fireEvent.click(screen.getByText("Raw SQL"));
+  fireEvent.change(screen.getByLabelText("SQL Expression"), {
+    target: { value: "SELECT SUM(o.amount) AS value FROM orders o" },
   });
 }
 

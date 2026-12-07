@@ -7,6 +7,38 @@
  */
 
 import type { AppMessage } from "../i18n/appMessages";
+import type { OntologyRecord } from "../services/ontology-engine";
+
+/**
+ * Ingest lifecycle of a registered (loaded) reference ontology, derived from
+ * its ``parse_status`` (async parse/embed worker) with a legacy fallback for
+ * rows persisted before ``parse_status`` existed.
+ */
+export type OntologyIngestState = "ingesting" | "ready" | "failed";
+
+/** Terminal ingest states — polling stops once every registered row is here. */
+export const ONTOLOGY_INGEST_TERMINAL: ReadonlySet<OntologyIngestState> =
+  new Set(["ready", "failed"]);
+
+/** StatusIndicator presentation per ingest state. */
+export const ONTOLOGY_INGEST_STATUS: Record<
+  OntologyIngestState,
+  { type: "success" | "error" | "in-progress"; label: AppMessage }
+> = {
+  ready: { type: "success", label: "Ready" },
+  failed: { type: "error", label: "Parse failed" },
+  ingesting: { type: "in-progress", label: "Ingesting" },
+};
+
+/** Derive the ingest state of a registered ontology row: parse_error, then
+ *  positive embeddings, then parse_status ok, else ingesting. Embeddings outrank
+ *  parse_status because the foundational-load path can leave it stuck at "pending". */
+export function ontologyIngestState(row: OntologyRecord): OntologyIngestState {
+  if (row.parseStatus === "parse_error") return "failed";
+  if ((row.embeddingCount ?? 0) > 0) return "ready";
+  if (row.parseStatus === "ok") return "ready";
+  return "ingesting";
+}
 
 const ONTOLOGY_TYPE_DISPLAY: Record<
   string,

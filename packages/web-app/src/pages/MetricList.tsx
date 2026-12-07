@@ -5,12 +5,14 @@ import React, { useMemo, useState } from "react";
 import { useNavigate, useParams, useLocation } from "react-router-dom";
 import { useBreadcrumbTrail } from "@api-hooks/use-breadcrumb-trail";
 import { useNamespace } from "@api-hooks/use-namespace";
+import { useMayAuthor } from "@api-hooks/use-authoring-access";
 import { useCollection } from "@cloudscape-design/collection-hooks";
 import Table from "@cloudscape-design/components/table";
 import Header from "@cloudscape-design/components/header";
 import Button from "@cloudscape-design/components/button";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import Box from "@cloudscape-design/components/box";
+import Container from "@cloudscape-design/components/container";
 import PropertyFilter from "@cloudscape-design/components/property-filter";
 import type { PropertyFilterProps } from "@cloudscape-design/components/property-filter";
 import Pagination from "@cloudscape-design/components/pagination";
@@ -18,9 +20,8 @@ import CollectionPreferences from "@cloudscape-design/components/collection-pref
 import Alert from "@cloudscape-design/components/alert";
 import Modal from "@cloudscape-design/components/modal";
 import RadioGroup from "@cloudscape-design/components/radio-group";
-import FileUpload from "@cloudscape-design/components/file-upload";
-import FormField from "@cloudscape-design/components/form-field";
 import Link from "@cloudscape-design/components/link";
+import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import type { CollectionPreferencesProps } from "@cloudscape-design/components/collection-preferences";
 import {
   useListMetrics,
@@ -31,7 +32,14 @@ import {
 } from "../api-hooks/use-metrics";
 import type { MetricDefinition } from "../api-hooks/use-metrics";
 import { useSourceNameById } from "../api-hooks/use-source-name-by-id";
-import { isForbiddenError } from "@utils";
+import { isForbiddenError, isInUseError, isNotFoundError } from "@utils";
+import { GovernedMetricsSection } from "./GovernedMetricsSection";
+import { useEvaluateCatalog } from "../api-hooks/use-evaluate-metrics";
+import { isSqlMetric } from "@utils/metric-kind";
+import { useListSources } from "../api-hooks/use-list-sources";
+import { GraphMetricsSection } from "./GraphMetricsSection";
+import { describeFilter } from "./metric-filter-text";
+import { MetricImportModal, useInterchangeExport } from "./MetricInterchange";
 import { useAppI18n } from "../i18n/LocaleProvider";
 import type { AppMessage } from "../i18n/appMessages";
 
@@ -83,7 +91,7 @@ export const MetricList: React.FC = () => {
   const navigate = useNavigate();
   const location = useLocation();
 
-  const { name: nsName } = useNamespace(namespaceId);
+  const { name: nsName, error: namespaceError } = useNamespace(namespaceId);
   useBreadcrumbTrail([
     { text: nsName, href: `/namespaces/${namespaceId}`, namespaceId },
     { text: t("Ontology") },
@@ -91,11 +99,12 @@ export const MetricList: React.FC = () => {
   ]);
 
   const sourceNameById = useSourceNameById(namespaceId ?? "");
+  // Export needs no manageMetric, so it is offered to every reader.
+  const mayAuthor = useMayAuthor(namespaceId ?? "", "manageMetric");
   const [importModalVisible, setImportModalVisible] = useState(false);
-  const [importFiles, setImportFiles] = useState<File[]>([]);
   const [queryErrorDismissed, setQueryErrorDismissed] = useState(false);
   const [importResult, setImportResult] = useState<{
-    type: "success" | "error";
+    type: "success" | "warning" | "error";
     message: string;
   } | null>(() => {
     const state = location.state as {
@@ -172,6 +181,10 @@ export const MetricList: React.FC = () => {
   } = useListMetrics(namespaceId ?? "");
   const importMutation = useImportOsiFile(namespaceId ?? "");
   const exportMutation = useExportOsi(namespaceId ?? "");
+  const interchangeExport = useInterchangeExport(
+    namespaceId ?? "",
+    setImportResult,
+  );
   const bulkDeleteMutation = useBulkDeleteMetrics(namespaceId ?? "");
 
   const [selectedMetrics, setSelectedMetrics] = useState<
@@ -189,6 +202,11 @@ export const MetricList: React.FC = () => {
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [exportMode, setExportMode] = useState<"all" | "selected" | "filtered">(
     "all",
+  );
+  // Export's format: OSI 1.0 for the chosen metrics, or the whole
+  // workspace as Ossie 0.2 and COA-native files, one per type.
+  const [exportFormat, setExportFormat] = useState<"osi" | "interchange">(
+    "osi",
   );
 
   // Track async import job (persisted in localStorage to survive page reload)
@@ -238,6 +256,29 @@ export const MetricList: React.FC = () => {
       })),
     [allMetricsRaw, sourceNameById],
   );
+  const sqlEmptyAdvice =
+    "No SQL metrics have been defined yet. Create a metric, or import an OSI or Ossie 0.2 file.";
+  // A store with no metrics is one line under its header (the page's actions), not an empty table.
+  const storeEmpty = !isLoading && !hasNextPage && allMetrics.length === 0;
+  const {
+    data: catalog,
+    error: catalogError,
+    refetch: refetchCatalog,
+    isFetching: catalogFetching,
+  } = useEvaluateCatalog(namespaceId ?? "");
+  const { data: sourcePages } = useListSources(namespaceId ?? "");
+  // A graph namespace shows its governed-model sections even when empty; an empty one goes after the other.
+  const graphWorkspace = (sourcePages?.pages ?? []).some((p) =>
+    (p.items ?? []).some(
+      (src) => (src.sourceSubType as string | undefined) === "RDF_SPARQL",
+    ),
+  );
+  const graphCount = (catalog?.segments ?? []).filter(
+    (g) => g.body?.sparql || g.bodyKind === "sparql",
+  ).length;
+  const governedFirst =
+    graphCount === 0 &&
+    (catalog?.metrics ?? []).some((metric) => !isSqlMetric(metric));
 
   // Prune the selection to rows still present so a stale count cannot linger,
   // without clearing a still-valid selection.
@@ -265,12 +306,10 @@ export const MetricList: React.FC = () => {
         <Box textAlign="center" color="inherit">
           <b>{t("No metrics")}</b>
           <Box padding={{ bottom: "s" }} variant="p" color="inherit">
-            {t(
-              "No metrics have been defined yet. Import an OSI file to get started.",
-            )}
+            {t(sqlEmptyAdvice)}
           </Box>
           <Button onClick={() => setImportModalVisible(true)}>
-            {t("Import OSI")}
+            {t("Import")}
           </Button>
         </Box>
       ),
@@ -314,8 +353,19 @@ export const MetricList: React.FC = () => {
     null | "export" | "delete"
   >(null);
 
+  // Discard the confirmation before effects can complete its pending delete.
+  if (
+    !mayAuthor &&
+    (bulkDeleteModalVisible || pendingFilteredOp === "delete")
+  ) {
+    setBulkDeleteModalVisible(false);
+    if (pendingFilteredOp === "delete") setPendingFilteredOp(null);
+  }
+
   const isDeleteMode = (value: string): value is "selected" | "filtered" =>
     value === "selected" || value === "filtered";
+  const isExportFormat = (value: string): value is "osi" | "interchange" =>
+    value === "osi" || value === "interchange";
   const isExportMode = (
     value: string,
   ): value is "all" | "selected" | "filtered" =>
@@ -349,66 +399,77 @@ export const MetricList: React.FC = () => {
   );
 
   const openImportModal = () => {
-    setImportFiles([]);
     importMutation.reset();
     setImportModalVisible(true);
   };
 
   const closeImportModal = () => {
     setImportModalVisible(false);
-    setImportFiles([]);
     importMutation.reset();
   };
 
-  const handleImport = async () => {
-    if (importFiles.length === 0) return;
+  // The one Import hands an OSI 1.0 file here: the OSI import, with its background job.
+  const handleImportOsi = (file: File) => {
+    try {
+      importMutation.mutate(file, {
+        onSuccess: (result) => {
+          setImportModalVisible(false);
 
-    const file = importFiles[0];
-
-    importMutation.mutate(file, {
-      onSuccess: (result) => {
-        setImportModalVisible(false);
-        setImportFiles([]);
-
-        if (result.status === "IN_PROGRESS" && result.jobId) {
-          startJobPolling(result.jobId);
-          setImportResult({
-            type: "success",
-            message: t("Import started. Processing in the background…"),
-          });
-        } else {
-          const parts: string[] = [];
-          if (result.metricsCreated > 0)
-            parts.push(t("{count} created", { count: result.metricsCreated }));
-          if (result.metricsUpdated > 0)
-            parts.push(t("{count} updated", { count: result.metricsUpdated }));
-          if (result.datasetsResolved > 0)
-            parts.push(
-              t("{count} datasets resolved", {
-                count: result.datasetsResolved,
+          if (result.status === "IN_PROGRESS" && result.jobId) {
+            // Async — start polling
+            startJobPolling(result.jobId);
+            setImportResult({
+              type: "success",
+              message: t("Import started. Processing in the background…"),
+            });
+          } else {
+            // Sync — completed immediately
+            const parts: string[] = [];
+            if (result.metricsCreated > 0)
+              parts.push(
+                t("{count} created", { count: result.metricsCreated }),
+              );
+            if (result.metricsUpdated > 0)
+              parts.push(
+                t("{count} updated", { count: result.metricsUpdated }),
+              );
+            if (result.datasetsResolved > 0)
+              parts.push(
+                t("{count} datasets resolved", {
+                  count: result.datasetsResolved,
+                }),
+              );
+            setImportResult({
+              type: "success",
+              message: t("Import successful: {result}.{warnings}", {
+                result: parts.join(", "),
+                warnings: result.warnings?.length
+                  ? t(" Warnings: {warnings}", {
+                      warnings: result.warnings.join("; "),
+                    })
+                  : "",
               }),
-            );
+            });
+          }
+        },
+        onError: (err) => {
           setImportResult({
-            type: "success",
-            message: t("Import successful: {result}.{warnings}", {
-              result: parts.join(", "),
-              warnings: result.warnings?.length
-                ? t(" Warnings: {warnings}", {
-                    warnings: result.warnings.join("; "),
-                  })
-                : "",
-            }),
+            type: "error",
+            message: t("Import failed: {message}", { message: err.message }),
           });
-        }
-      },
-      onError: (err) => {
-        setImportResult({
-          type: "error",
-          message: t("Import failed: {message}", { message: err.message }),
-        });
-      },
-    });
+        },
+      });
+    } catch (err) {
+      setImportResult({
+        type: "error",
+        message: t("Failed to read file: {message}", {
+          message: err instanceof Error ? err.message : t("Unknown error"),
+        }),
+      });
+    }
   };
+
+  // ── Export handler ──────────────────────────────────────────────────
 
   const openExportModal = () => {
     // Default to a scoped mode when one is available, mirroring the
@@ -420,6 +481,7 @@ export const MetricList: React.FC = () => {
     } else {
       setExportMode("all");
     }
+    setExportFormat(allMetrics.length > 0 ? "osi" : "interchange");
     setDownloadError(null);
     setExportModalVisible(true);
   };
@@ -454,6 +516,16 @@ export const MetricList: React.FC = () => {
     });
   };
 
+  // One wording for a refused bulk delete, in its dialog and on the page.
+  const bulkDeleteFailure = (err: Error | null): string =>
+    isInUseError(err)
+      ? t(
+          "Nothing was deleted: other metric definitions use some of these metrics. Remove them from those definitions first.",
+        )
+      : t("Bulk delete failed: {message}", {
+          message: err?.message ?? t("Delete failed"),
+        });
+
   const runBulkDelete = (names: string[]) => {
     bulkDeleteMutation.mutate(
       { names },
@@ -476,9 +548,7 @@ export const MetricList: React.FC = () => {
         onError: (err) => {
           setImportResult({
             type: "error",
-            message: t("Bulk delete failed: {message}", {
-              message: err.message,
-            }),
+            message: bulkDeleteFailure(err),
           });
         },
       },
@@ -486,6 +556,10 @@ export const MetricList: React.FC = () => {
   };
 
   const handleConfirmExport = () => {
+    if (exportFormat === "interchange") {
+      interchangeExport.run(() => setExportModalVisible(false));
+      return;
+    }
     if (exportMode === "all") {
       runExport(undefined);
       return;
@@ -553,6 +627,93 @@ export const MetricList: React.FC = () => {
     filteredNamesComplete,
   ]);
 
+  const filterText = describeFilter(
+    propertyFilterProps.query.tokens,
+    filteringProperties,
+    t,
+    propertyFilterProps.query.operation,
+  );
+  const oneMatching = filteredItemsCount === 1 && !hasNextPage;
+  const matchingCount = `${filteredItemsCount ?? 0}${hasNextPage ? "+" : ""}`;
+  const oneSelected = selectedMetrics.length === 1;
+
+  const storeHeader = (
+    <Header
+      variant="h1"
+      counter={`(${allMetrics.length}${hasNextPage ? "+" : ""})`}
+      description={t(
+        "SQL metrics: each one a SELECT over a source table, built in Aggregation, written as raw SQL, or parameterized.",
+      )}
+      actions={
+        <SpaceBetween direction="horizontal" size="xs">
+          <Button
+            iconName="refresh"
+            ariaLabel={t("Refresh")}
+            loading={isFetching || catalogFetching}
+            onClick={() => {
+              void refetch();
+              void refetchCatalog();
+            }}
+          />
+          {mayAuthor && (
+            <Button
+              disabled={selectedMetrics.length === 0}
+              onClick={() => setBulkDeleteModalVisible(true)}
+            >
+              {selectedMetrics.length > 0
+                ? t("Delete {count} selected", {
+                    count: selectedMetrics.length,
+                  })
+                : t("Delete")}
+            </Button>
+          )}
+          {mayAuthor && (
+            <Button iconName="upload" onClick={openImportModal}>
+              {t("Import")}
+            </Button>
+          )}
+          <Button
+            iconName="download"
+            onClick={openExportModal}
+            loading={exportMutation.isPending || interchangeExport.isPending}
+          >
+            {t("Export")}
+          </Button>
+          {mayAuthor && (
+            <Button
+              variant="primary"
+              onClick={() =>
+                navigate(`/namespaces/${namespaceId}/metrics/create`)
+              }
+            >
+              {t("Create metric")}
+            </Button>
+          )}
+        </SpaceBetween>
+      }
+    >
+      {t("SQL metrics")}
+    </Header>
+  );
+
+  // A deleted namespace still answers an empty metric list, so its own read decides.
+  if (namespaceError)
+    return (
+      <Box textAlign="center" padding="xxl">
+        {isNotFoundError(namespaceError) ? (
+          <StatusIndicator type="warning">
+            {t("Namespace not found")}
+          </StatusIndicator>
+        ) : (
+          <StatusIndicator type="error">
+            {t("Failed to load namespace: {message}", {
+              message: namespaceError.message,
+            })}
+          </StatusIndicator>
+        )}
+      </Box>
+    );
+
   return (
     <SpaceBetween size="l">
       {importResult && (
@@ -562,6 +723,15 @@ export const MetricList: React.FC = () => {
           onDismiss={() => setImportResult(null)}
         >
           {importResult.message}
+        </Alert>
+      )}
+
+      {graphWorkspace && catalogError && (
+        <Alert type="error" data-testid="metric-catalog-error">
+          {t(
+            "The graph metrics could not be read: {message}. Only the SQL metrics are listed.",
+            { message: catalogError.message },
+          )}
         </Alert>
       )}
 
@@ -619,295 +789,298 @@ export const MetricList: React.FC = () => {
         </Alert>
       )}
 
-      <Table
-        {...collectionProps}
-        loading={isLoading}
-        loadingText={t("Loading metrics")}
-        items={items}
-        selectionType="multi"
-        selectedItems={selectedMetrics}
-        onSelectionChange={({ detail }) =>
-          setSelectedMetrics(detail.selectedItems)
-        }
-        trackBy="name"
-        resizableColumns
-        stickyHeader
-        wrapLines={preferences.wrapLines}
-        stripedRows={preferences.stripedRows}
-        contentDensity={preferences.contentDensity}
-        columnDisplay={preferences.contentDisplay}
-        columnDefinitions={[
-          {
-            id: "name",
-            header: t("Name"),
-            // The display label, when the metric has one, with the name it is
-            // addressed by underneath.
-            cell: (item: MetricDefinition) => (
-              <>
-                <Link
-                  href={`/namespaces/${namespaceId}/metrics/${item.name}`}
-                  onFollow={(e) => {
-                    e.preventDefault();
-                    navigate(`/namespaces/${namespaceId}/metrics/${item.name}`);
-                  }}
-                >
-                  {item.label || item.name}
-                </Link>
-                {item.label && (
-                  <Box
-                    variant="small"
-                    display="block"
-                    color="text-body-secondary"
-                  >
-                    {item.name}
-                  </Box>
-                )}
-              </>
-            ),
-            sortingComparator: byShownName,
-            minWidth: 180,
-          },
-          {
-            id: "description",
-            header: t("Description"),
-            cell: (item: MetricDefinition) => item.description,
-          },
-          {
-            id: "dataSourceId",
-            header: t("Data source"),
-            cell: (item: MetricDefinition) =>
-              item.dataSourceId
-                ? (sourceNameById.get(item.dataSourceId) ?? item.dataSourceId)
-                : "—",
-          },
-          {
-            id: "sourceTable",
-            header: t("Table"),
-            cell: (item: MetricDefinition) => item.sourceTable,
-          },
-          {
-            id: "dialects",
-            header: t("Dialects"),
-            cell: (item: MetricDefinition) =>
-              (item.expression?.dialects ?? [])
-                .map((d: { dialect?: string }) => d.dialect ?? "")
-                .join(", "),
-          },
-          {
-            id: "defaultTimeGrain",
-            header: t("Time grain"),
-            cell: (item: MetricDefinition) => item.defaultTimeGrain ?? "—",
-            sortingField: "defaultTimeGrain",
-          },
-          {
-            id: "unit",
-            header: t("Unit"),
-            cell: (item: MetricDefinition) => item.unit ?? "—",
-          },
-          {
-            id: "definedBy",
-            header: t("Defined by"),
-            cell: (item: MetricDefinition) => item.definedBy ?? "—",
-            sortingField: "definedBy",
-          },
-        ]}
-        header={
-          <Header
-            variant="h1"
-            counter={`(${allMetrics.length}${hasNextPage ? "+" : ""})`}
-            description={t(
-              "Governed business metrics with pre-compiled SQL expressions.",
+      {storeEmpty ? (
+        <Container header={storeHeader}>
+          <SpaceBetween direction="horizontal" size="s" alignItems="center">
+            <Box color="text-body-secondary">{t(sqlEmptyAdvice)}</Box>
+            {mayAuthor && (
+              <Button onClick={() => setImportModalVisible(true)}>
+                {t("Import")}
+              </Button>
             )}
-            actions={
+          </SpaceBetween>
+        </Container>
+      ) : (
+        <Table
+          {...collectionProps}
+          loading={isLoading}
+          loadingText={t("Loading metrics")}
+          items={items}
+          selectionType="multi"
+          selectedItems={selectedMetrics}
+          onSelectionChange={({ detail }) =>
+            setSelectedMetrics(detail.selectedItems)
+          }
+          trackBy="name"
+          resizableColumns
+          stickyHeader
+          wrapLines={preferences.wrapLines}
+          stripedRows={preferences.stripedRows}
+          contentDensity={preferences.contentDensity}
+          columnDisplay={preferences.contentDisplay}
+          columnDefinitions={[
+            {
+              id: "name",
+              header: t("Name"),
+              // The display label, when the metric has one, with the name it is
+              // addressed by underneath.
+              cell: (item: MetricDefinition) => (
+                <>
+                  <Link
+                    href={`/namespaces/${namespaceId}/metrics/${item.name}`}
+                    onFollow={(e) => {
+                      e.preventDefault();
+                      navigate(
+                        `/namespaces/${namespaceId}/metrics/${item.name}`,
+                      );
+                    }}
+                  >
+                    {item.label || item.name}
+                  </Link>
+                  {item.label && (
+                    <Box
+                      variant="small"
+                      display="block"
+                      color="text-body-secondary"
+                    >
+                      {item.name}
+                    </Box>
+                  )}
+                </>
+              ),
+              sortingComparator: byShownName,
+              minWidth: 180,
+            },
+            {
+              id: "description",
+              header: t("Description"),
+              cell: (item: MetricDefinition) => item.description,
+            },
+            {
+              id: "dataSourceId",
+              header: t("Data source"),
+              cell: (item: MetricDefinition) =>
+                item.dataSourceId
+                  ? (sourceNameById.get(item.dataSourceId) ?? item.dataSourceId)
+                  : "—",
+            },
+            {
+              id: "sourceTable",
+              header: t("Table"),
+              cell: (item: MetricDefinition) => item.sourceTable,
+            },
+            {
+              id: "dialects",
+              header: t("Dialects"),
+              cell: (item: MetricDefinition) =>
+                (item.expression?.dialects ?? [])
+                  .map((d: { dialect?: string }) => d.dialect ?? "")
+                  .join(", "),
+            },
+            {
+              id: "defaultTimeGrain",
+              header: t("Time grain"),
+              cell: (item: MetricDefinition) => item.defaultTimeGrain ?? "—",
+              sortingField: "defaultTimeGrain",
+            },
+            {
+              id: "unit",
+              header: t("Unit"),
+              cell: (item: MetricDefinition) => item.unit ?? "—",
+            },
+            {
+              id: "definedBy",
+              header: t("Defined by"),
+              cell: (item: MetricDefinition) => item.definedBy ?? "—",
+              sortingField: "definedBy",
+            },
+          ]}
+          header={storeHeader}
+          filter={
+            <PropertyFilter
+              {...propertyFilterProps}
+              filteringAriaLabel={t("Filter metrics")}
+              filteringPlaceholder={t("Find metrics")}
+              i18nStrings={{
+                // App copy the Cloudscape bundle does not carry (the free-text
+                // token offer); everything else comes from the I18nProvider.
+                enteredTextLabel: (text) =>
+                  t('Use: "{value}"', { value: text }),
+              }}
+              countText={t("{count} matches", {
+                count: filteredItemsCount ?? 0,
+              })}
+              expandToViewport
+            />
+          }
+          pagination={<Pagination {...paginationProps} openEnd={hasNextPage} />}
+          preferences={
+            <CollectionPreferences
+              title={t("Preferences")}
+              confirmLabel={t("Confirm")}
+              cancelLabel={t("Cancel")}
+              preferences={preferences}
+              onConfirm={({ detail }) => setPreferences(detail)}
+              pageSizePreference={{
+                title: t("Page size"),
+                options: pageSizeOptions,
+              }}
+              wrapLinesPreference={{
+                label: t("Wrap lines"),
+                description: t("Wrap long text to multiple lines."),
+              }}
+              stripedRowsPreference={{
+                label: t("Striped rows"),
+                description: t("Alternate row background."),
+              }}
+              contentDensityPreference={{
+                label: t("Density"),
+                description: t("Use compact density for scanning."),
+              }}
+              contentDisplayPreference={{
+                title: t("Column preferences"),
+                description: t("Customize column visibility and order."),
+                options: COLUMNS.map((c) => ({
+                  id: c.id,
+                  label: t(c.label),
+                  alwaysVisible: c.alwaysVisible,
+                })),
+              }}
+            />
+          }
+        />
+      )}
+
+      {governedFirst ? (
+        <>
+          <GovernedMetricsSection
+            namespaceId={namespaceId ?? ""}
+            showEmpty={graphWorkspace}
+          />
+          <GraphMetricsSection
+            namespaceId={namespaceId ?? ""}
+            showEmpty={graphWorkspace}
+          />
+        </>
+      ) : (
+        <>
+          <GraphMetricsSection
+            namespaceId={namespaceId ?? ""}
+            showEmpty={graphWorkspace}
+          />
+          <GovernedMetricsSection
+            namespaceId={namespaceId ?? ""}
+            showEmpty={graphWorkspace}
+          />
+        </>
+      )}
+
+      {bulkDeleteModalVisible && mayAuthor && (
+        <Modal
+          visible
+          onDismiss={() => {
+            // Closing the modal is a cancel — a filtered delete pending on the
+            // page drain must NOT execute after the user dismissed it.
+            setBulkDeleteModalVisible(false);
+            setPendingFilteredOp(null);
+          }}
+          header={t("Delete metrics")}
+          footer={
+            <Box float="right">
               <SpaceBetween direction="horizontal" size="xs">
                 <Button
-                  iconName="refresh"
-                  loading={isFetching}
-                  onClick={() => refetch()}
-                />
-                <Button
-                  disabled={selectedMetrics.length === 0}
-                  onClick={() => setBulkDeleteModalVisible(true)}
+                  variant="link"
+                  onClick={() => {
+                    setBulkDeleteModalVisible(false);
+                    setPendingFilteredOp(null);
+                  }}
                 >
-                  {selectedMetrics.length > 0
-                    ? t("Delete {count} selected", {
-                        count: selectedMetrics.length,
-                      })
-                    : t("Delete")}
-                </Button>
-                <Button iconName="upload" onClick={openImportModal}>
-                  {t("Import OSI")}
-                </Button>
-                <Button
-                  iconName="download"
-                  onClick={openExportModal}
-                  loading={exportMutation.isPending}
-                  disabled={allMetrics.length === 0}
-                >
-                  {t("Export OSI")}
+                  {t("Cancel")}
                 </Button>
                 <Button
                   variant="primary"
-                  onClick={() =>
-                    navigate(`/namespaces/${namespaceId}/metrics/create`)
-                  }
-                >
-                  {t("Create metric")}
-                </Button>
-              </SpaceBetween>
-            }
-          >
-            {t("Metrics")}
-          </Header>
-        }
-        filter={
-          <PropertyFilter
-            {...propertyFilterProps}
-            filteringAriaLabel={t("Filter metrics")}
-            filteringPlaceholder={t("Find metrics")}
-            i18nStrings={{
-              // App copy the Cloudscape bundle does not carry (the free-text
-              // token offer); everything else comes from the I18nProvider.
-              enteredTextLabel: (text) => t('Use: "{value}"', { value: text }),
-            }}
-            countText={t("{count} matches", {
-              count: filteredItemsCount ?? 0,
-            })}
-            expandToViewport
-          />
-        }
-        pagination={<Pagination {...paginationProps} openEnd={hasNextPage} />}
-        preferences={
-          <CollectionPreferences
-            title={t("Preferences")}
-            confirmLabel={t("Confirm")}
-            cancelLabel={t("Cancel")}
-            preferences={preferences}
-            onConfirm={({ detail }) => setPreferences(detail)}
-            pageSizePreference={{
-              title: t("Page size"),
-              options: pageSizeOptions,
-            }}
-            wrapLinesPreference={{
-              label: t("Wrap lines"),
-              description: t("Wrap long text to multiple lines."),
-            }}
-            stripedRowsPreference={{
-              label: t("Striped rows"),
-              description: t("Alternate row background."),
-            }}
-            contentDensityPreference={{
-              label: t("Density"),
-              description: t("Use compact density for scanning."),
-            }}
-            contentDisplayPreference={{
-              title: t("Column preferences"),
-              description: t("Customize column visibility and order."),
-              options: COLUMNS.map((c) => ({
-                id: c.id,
-                label: t(c.label),
-                alwaysVisible: c.alwaysVisible,
-              })),
-            }}
-          />
-        }
-      />
-
-      <Modal
-        visible={bulkDeleteModalVisible}
-        onDismiss={() => {
-          // Closing the modal is a cancel — a filtered delete pending on the
-          // page drain must NOT execute after the user dismissed it.
-          setBulkDeleteModalVisible(false);
-          setPendingFilteredOp(null);
-        }}
-        header={t("Delete metrics")}
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button
-                variant="link"
-                onClick={() => {
-                  setBulkDeleteModalVisible(false);
-                  setPendingFilteredOp(null);
-                }}
-              >
-                {t("Cancel")}
-              </Button>
-              <Button
-                variant="primary"
-                onClick={() => {
-                  if (deleteMode === "filtered") {
-                    if (hasNextPage || isFetchingNextPage) {
-                      setPendingFilteredOp("delete");
+                  onClick={() => {
+                    if (deleteMode === "filtered") {
+                      if (hasNextPage || isFetchingNextPage) {
+                        setPendingFilteredOp("delete");
+                        return;
+                      }
+                      runBulkDelete(filteredNamesComplete);
                       return;
                     }
-                    runBulkDelete(filteredNamesComplete);
-                    return;
+                    runBulkDelete(
+                      selectedMetrics
+                        .map((m) => m.name)
+                        .filter((name): name is string => Boolean(name)),
+                    );
+                  }}
+                  loading={
+                    bulkDeleteMutation.isPending ||
+                    pendingFilteredOp === "delete"
                   }
-                  runBulkDelete(
-                    selectedMetrics
-                      .map((m) => m.name)
-                      .filter((name): name is string => Boolean(name)),
-                  );
-                }}
-                loading={
-                  bulkDeleteMutation.isPending || pendingFilteredOp === "delete"
-                }
-              >
-                {t("Delete")}
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          {propertyFilterProps.query.tokens.length > 0 &&
-          selectedMetrics.length > 0 ? (
-            <RadioGroup
-              value={deleteMode}
-              onChange={({ detail }) => {
-                if (isDeleteMode(detail.value)) setDeleteMode(detail.value);
-              }}
-              items={[
-                {
-                  value: "selected",
-                  label: t("Delete {count} selected metrics", {
-                    count: selectedMetrics.length,
-                  }),
-                },
-                {
-                  value: "filtered",
-                  label: t("Delete all {count} metrics matching: {filter}", {
-                    count: `${filteredItemsCount ?? 0}${hasNextPage ? "+" : ""}`,
-                    filter: propertyFilterProps.query.tokens
-                      .map(
-                        (token) =>
-                          `${token.propertyKey} ${token.operator} ${token.value}`,
-                      )
-                      .join(", "),
-                  }),
-                },
-              ]}
-            />
-          ) : (
-            <Box>
-              {t(
-                "Permanently delete {count} selected metrics? This action cannot be undone.",
-                { count: selectedMetrics.length },
-              )}
+                >
+                  {t("Delete")}
+                </Button>
+              </SpaceBetween>
             </Box>
-          )}
-          <Box color="text-body-secondary">
-            {t("This action cannot be undone.")}
-          </Box>
-          {bulkDeleteMutation.isError && (
-            <Alert type="error">
-              {bulkDeleteMutation.error?.message ?? "Delete failed"}
-            </Alert>
-          )}
-        </SpaceBetween>
-      </Modal>
+          }
+        >
+          <SpaceBetween size="m">
+            {propertyFilterProps.query.tokens.length > 0 &&
+            selectedMetrics.length > 0 ? (
+              <RadioGroup
+                value={deleteMode}
+                onChange={({ detail }) => {
+                  if (isDeleteMode(detail.value)) setDeleteMode(detail.value);
+                }}
+                items={[
+                  {
+                    value: "selected",
+                    label: oneSelected
+                      ? t("Delete 1 selected metric")
+                      : t("Delete {count} selected metrics", {
+                          count: selectedMetrics.length,
+                        }),
+                  },
+                  {
+                    value: "filtered",
+                    label: oneMatching
+                      ? t("Delete the 1 metric matching: {filter}", {
+                          filter: filterText,
+                        })
+                      : t("Delete all {count} metrics matching: {filter}", {
+                          count: matchingCount,
+                          filter: filterText,
+                        }),
+                  },
+                ]}
+              />
+            ) : (
+              <Box>
+                {oneSelected
+                  ? t(
+                      "Permanently delete 1 selected metric? This action cannot be undone.",
+                    )
+                  : t(
+                      "Permanently delete {count} selected metrics? This action cannot be undone.",
+                      { count: selectedMetrics.length },
+                    )}
+              </Box>
+            )}
+            {propertyFilterProps.query.tokens.length > 0 &&
+              selectedMetrics.length > 0 && (
+                <Box color="text-body-secondary">
+                  {t("This action cannot be undone.")}
+                </Box>
+              )}
+            {bulkDeleteMutation.isError && (
+              <Alert type="error">
+                {bulkDeleteFailure(bulkDeleteMutation.error)}
+              </Alert>
+            )}
+          </SpaceBetween>
+        </Modal>
+      )}
 
       <Modal
         visible={exportModalVisible}
@@ -917,7 +1090,7 @@ export const MetricList: React.FC = () => {
           setExportModalVisible(false);
           setPendingFilteredOp(null);
         }}
-        header={t("Export OSI metrics")}
+        header={t("Export metrics")}
         footer={
           <Box float="right">
             <SpaceBetween direction="horizontal" size="xs">
@@ -934,7 +1107,9 @@ export const MetricList: React.FC = () => {
                 variant="primary"
                 onClick={handleConfirmExport}
                 loading={
-                  exportMutation.isPending || pendingFilteredOp === "export"
+                  exportMutation.isPending ||
+                  interchangeExport.isPending ||
+                  pendingFilteredOp === "export"
                 }
               >
                 {t("Export")}
@@ -945,42 +1120,68 @@ export const MetricList: React.FC = () => {
       >
         <SpaceBetween size="m">
           <RadioGroup
-            value={exportMode}
+            ariaLabel={t("Format")}
+            value={exportFormat}
             onChange={({ detail }) => {
-              if (isExportMode(detail.value)) setExportMode(detail.value);
+              if (isExportFormat(detail.value)) setExportFormat(detail.value);
             }}
             items={[
               {
-                value: "all",
-                label: t("Export all {count} metrics in this namespace", {
-                  count: allMetrics.length,
-                }),
+                value: "osi",
+                label: t("OSI 1.0 (YAML)"),
+                description: t("The metrics you choose below."),
+                disabled: allMetrics.length === 0,
               },
               {
-                value: "selected",
-                label: t("Export {count} selected metrics", {
-                  count: selectedMetrics.length,
-                }),
-                disabled: selectedMetrics.length === 0,
-              },
-              {
-                value: "filtered",
-                label:
-                  propertyFilterProps.query.tokens.length > 0
-                    ? t("Export all {count} metrics matching: {filter}", {
-                        count: `${filteredItemsCount ?? 0}${hasNextPage ? "+" : ""}`,
-                        filter: propertyFilterProps.query.tokens
-                          .map(
-                            (token) =>
-                              `${token.propertyKey} ${token.operator} ${token.value}`,
-                          )
-                          .join(", "),
-                      })
-                    : t("Export filtered metrics (no filter applied)"),
-                disabled: propertyFilterProps.query.tokens.length === 0,
+                value: "interchange",
+                label: t("All metric definitions (JSON)"),
+                description: t(
+                  "SQL metrics are exported in Ossie 0.2 format and graph metrics in COA-native format. You get one file for each kind this namespace holds.",
+                ),
               },
             ]}
           />
+
+          {exportFormat === "osi" && (
+            <RadioGroup
+              value={exportMode}
+              onChange={({ detail }) => {
+                if (isExportMode(detail.value)) setExportMode(detail.value);
+              }}
+              items={[
+                {
+                  value: "all",
+                  label: t("Export all {count} metrics in this namespace", {
+                    count: allMetrics.length,
+                  }),
+                },
+                {
+                  value: "selected",
+                  label: oneSelected
+                    ? t("Export 1 selected metric")
+                    : t("Export {count} selected metrics", {
+                        count: selectedMetrics.length,
+                      }),
+                  disabled: selectedMetrics.length === 0,
+                },
+                {
+                  value: "filtered",
+                  label:
+                    propertyFilterProps.query.tokens.length > 0
+                      ? oneMatching
+                        ? t("Export the 1 metric matching: {filter}", {
+                            filter: filterText,
+                          })
+                        : t("Export all {count} metrics matching: {filter}", {
+                            count: matchingCount,
+                            filter: filterText,
+                          })
+                      : t("Export filtered metrics (no filter applied)"),
+                  disabled: propertyFilterProps.query.tokens.length === 0,
+                },
+              ]}
+            />
+          )}
           {exportMutation.isError &&
             (isForbiddenError(exportMutation.error) ? (
               // Export carries source schema, so a schema-blind role is
@@ -999,49 +1200,22 @@ export const MetricList: React.FC = () => {
         </SpaceBetween>
       </Modal>
 
-      <Modal
-        visible={importModalVisible}
-        onDismiss={closeImportModal}
-        header={t("Import OSI metrics")}
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button variant="link" onClick={closeImportModal}>
-                {t("Cancel")}
-              </Button>
-              <Button
-                variant="primary"
-                onClick={handleImport}
-                loading={importMutation.isPending}
-                disabled={importFiles.length === 0}
-              >
-                {t("Import")}
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <FormField
-            label={t("OSI YAML file")}
-            description={t(
-              "Select an OSI v1.0 YAML file containing metric definitions.",
-            )}
-          >
-            <FileUpload
-              value={importFiles}
-              onChange={({ detail }) => setImportFiles(detail.value)}
-              accept=".yaml,.yml"
-              constraintText={t("Accepted format: .yaml, .yml (OSI v1.0)")}
-            />
-          </FormField>
-          {importMutation.isError && (
-            <Alert type="error">
-              {importMutation.error?.message ?? t("Import failed")}
-            </Alert>
-          )}
-        </SpaceBetween>
-      </Modal>
+      {/* Mounted only while open: it reads the workspace's sources, and each opening starts empty. */}
+      {importModalVisible && (
+        <MetricImportModal
+          namespaceId={namespaceId ?? ""}
+          visible={importModalVisible}
+          onDismiss={closeImportModal}
+          onResult={setImportResult}
+          onImportOsi={handleImportOsi}
+          osiPending={importMutation.isPending}
+          osiError={
+            importMutation.isError
+              ? (importMutation.error?.message ?? t("Import failed"))
+              : undefined
+          }
+        />
+      )}
     </SpaceBetween>
   );
 };

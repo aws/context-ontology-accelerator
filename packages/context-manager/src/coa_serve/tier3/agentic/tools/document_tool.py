@@ -24,7 +24,10 @@ one of the ``s3Prefixes`` of a DOCUMENTS source registered to the REQUEST
 namespace (looked up through the shared :class:`SourcesRegistry`). Anything else —
 a key outside every registered prefix, a bucket that is not a registered source
 bucket, a namespace whose source inventory cannot be read completely — is REFUSED
-without touching S3. The tool never accepts an arbitrary bucket/key pair.
+without touching S3. The tool never accepts an arbitrary bucket/key pair. A bare
+key that two DOCUMENTS sources hold on different buckets is ambiguous: rather than
+silently read one, the tool REFUSES and asks for the document's ``doc_id`` (which
+binds to its own source) or an ``s3://bucket/key`` reference naming the bucket.
 
 Windowing. The tool returns at most ``max_chars`` characters starting at
 ``offset`` and reports the next offset when more text remains, so the planner can
@@ -48,18 +51,30 @@ dependency-free ``.base`` contract, the ``ChunkResult`` data class and
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import time
 from collections import OrderedDict
+from collections.abc import Iterator
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 import structlog
+from coa_common.constants import (
+    RUN_TAG_RUN_ID,
+    STAGED_TEXT_EXTENSIONS,
+    run_staging_prefix,
+    source_staging_prefix,
+    staged_document_key,
+)
+from coa_common.run_visibility import RunVisibility
 
 from ...vector_retriever import ChunkResult
 from .base import ToolResult
 from .document_anchor import choose_center
+from .run_view import committed_run_view
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .registry import ToolRegistry
@@ -103,6 +118,9 @@ _MAX_OBJECT_BYTES = 2 * 1024 * 1024
 _CACHE_MAX_ENTRIES = 64
 _CACHE_MAX_CHARS = 16 * 1024 * 1024
 _CACHE_TTL_S = 300.0
+
+# ``degraded_reason`` when a visible document's staged text cannot be read.
+_COMMITTED_TEXT_UNAVAILABLE = "committed_text_unavailable"
 
 # S3's own maximum object-key length; anything longer is not a key.
 _MAX_KEY_LENGTH = 1024
@@ -217,6 +235,96 @@ def document_topic(chunk: Any) -> str:
     return match.group(1) if match else ""
 
 
+# ── document identity (shared across context / planner / controller / reader) ──
+#
+# A key two DOCUMENTS sources hold on different buckets is TWO documents. The one
+# identity they are told apart by is the ingest source id — equivalently, the
+# toolkit ``doc_id`` a read is bound to (find_documents reports that id as a
+# match's ``source_id``, and a window records the id it was read under in its
+# chunk id). These helpers are the single place that identity is read, so the
+# dedup, the planner "already read" marker, the sufficiency guard and the anchor
+# pool never disagree about which document a window belongs to.
+
+
+def document_identity(source: str, key: str) -> tuple[str, str]:
+    """The ``(source, key)`` identity of one source document.
+
+    ``source`` is the ingest source id (a find_documents match's ``source_id`` or
+    the ``doc_id`` a window was read under); ``""`` collapses to a key-only
+    identity, used when no source is known.
+    """
+    return (source or "", key or "")
+
+
+def window_source(chunk: Any) -> str:
+    """The source a document-window chunk was read under (its ``doc_id``, else bucket).
+
+    Recovered from the window chunk id :meth:`ReadDocumentTool._window` writes
+    (``{prefix}{source}/{key}@{start}``; ``source`` never contains ``/``). ``""``
+    for a chunk that is not a document window.
+    """
+    chunk_id = getattr(chunk, "chunk_id", "") or ""
+    if not chunk_id.startswith(DOCUMENT_CHUNK_PREFIX):
+        return ""
+    return chunk_id[len(DOCUMENT_CHUNK_PREFIX) :].split("/", 1)[0]
+
+
+def window_identity(chunk: Any) -> tuple[str, str]:
+    """The ``(source, key)`` identity of a document-window chunk (``("", "")`` if not one)."""
+    if not (getattr(chunk, "chunk_id", "") or "").startswith(DOCUMENT_CHUNK_PREFIX):
+        return ("", "")
+    return document_identity(window_source(chunk), getattr(chunk, "source_doc", "") or "")
+
+
+def _match_windows(match: dict, chunks: list) -> list:
+    """The document-window chunks in ``chunks`` that belong to ``match``.
+
+    A SOURCED match matches only windows read under one of its sources, so reading
+    one of two documents that share a key does not claim the other. A match's
+    sources are its ``source_id`` (the doc_id a read by id records its window
+    under) and its ``bucket`` (the single owning bucket a read by ``source_key``
+    records its window under); a read made by either reference is recognised. An
+    UNSOURCED match — no id and no bucket (a bare key, or a key held by more than
+    one source) — cannot be told apart from a key-sharing sibling, so it matches
+    any window of its key (the pre-shared-key behaviour).
+    """
+    key = match.get("source_key") or ""
+    if not key:
+        return []
+    sources = {s for s in (match.get("source_id"), match.get("bucket")) if s}
+    out = []
+    for chunk in chunks:
+        if not (getattr(chunk, "chunk_id", "") or "").startswith(DOCUMENT_CHUNK_PREFIX):
+            continue
+        if (getattr(chunk, "source_doc", "") or "") != key:
+            continue
+        if sources and window_source(chunk) not in sources:
+            continue
+        out.append(chunk)
+    return out
+
+
+def match_already_read(match: dict, chunks: list) -> bool:
+    """Whether ``match``'s document has a window in ``chunks`` (same identity rule)."""
+    return bool(_match_windows(match, chunks))
+
+
+def match_window_coverage(match: dict, chunks: list) -> tuple[int, int] | None:
+    """``(furthest character read, document length)`` of ``match``'s windows, or ``None``.
+
+    ``None`` when none of the match's windows has been read; otherwise the guard
+    compares the two to tell a partly-read document from a fully-read one.
+    """
+    end_seen, total = 0, 0
+    for chunk in _match_windows(match, chunks):
+        header = WINDOW_HEADER_RE.match(getattr(chunk, "text", "") or "")
+        if not header:
+            continue
+        end_seen = max(end_seen, int(header.group("end")))
+        total = int(header.group("total"))
+    return (end_seen, total) if total else None
+
+
 def _is_upload_source(item: dict) -> bool:
     """Whether a DOCUMENTS source record is an upload source (files in the platform bucket)."""
     return item.get("docSourceType") == "upload" or item.get("sourceSubType") == "LOCAL_UPLOAD"
@@ -238,6 +346,23 @@ def _bucket_from_source(item: dict) -> str:
     if _is_upload_source(item):
         return os.environ.get("SOURCES_DATA_BUCKET", "").strip()
     return ""
+
+
+def _source_id_from_source(item: dict) -> str:
+    """The DOCUMENTS source record's own id, matching a chunk's ingest ``doc_source_id``.
+
+    This is the identity a chunk carries in its ingest metadata, so it uniquely
+    names ONE source document even when two sources on different buckets hold the
+    same key. Delegates to the sources-registry helper so read-side scoping and
+    the registry never drift on the rule (its ``sourceId``, else its ``SRC#<id>``
+    sort key). ``""`` when the record names no id (as a bare test fixture may) —
+    then only the bucket/prefix test applies.
+    """
+    # Imported at call time, not module load: this module stays import-light
+    # (stdlib + .base + ChunkResult + structlog), while the registry pulls boto3.
+    from ....clients.sources_registry import source_id_of
+
+    return source_id_of(item)
 
 
 def _prefixes_from_source(item: dict) -> list[str]:
@@ -287,6 +412,43 @@ def _is_text_key(key: str) -> bool:
     return "." + name.rsplit(".", 1)[-1].lower() in _TEXT_EXTENSIONS
 
 
+def _selected(view: RunVisibility, item: dict) -> bool:
+    """Whether the view shows the source record ``item``."""
+    source_id = item.get("sourceId")
+    return isinstance(source_id, str) and (
+        source_id in view.legacy_source_ids or view.committed_run_of(source_id) is not None
+    )
+
+
+def _visible_buckets(
+    view: RunVisibility, sources: list[dict], ref_bucket: str, key: str, doc_source_id: str
+) -> list[str]:
+    """Distinct buckets of the sources the view shows that own ``key``; empty when the view cannot tell."""
+    try:
+        shown = [item for item in sources if _selected(view, item)]
+    except ValueError:  # a view not built from source items; _committed_location refuses it
+        return []
+    return ReadDocumentTool.owning_buckets(shown, ref_bucket, key, doc_source_id=doc_source_id)
+
+
+def _is_missing_object(exc: Exception) -> bool:
+    """Whether an S3 GetObject failed because the object does not exist."""
+    response = getattr(exc, "response", None)
+    error = response.get("Error") if isinstance(response, dict) else None
+    return isinstance(error, dict) and error.get("Code") == "NoSuchKey"
+
+
+def _sidecar(text: str) -> dict | None:
+    """The staged sidecar as a dict naming its original key; ``None`` when it is not one."""
+    try:
+        sidecar = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(sidecar, dict) or not isinstance(sidecar.get("source_s3_key"), str):
+        return None
+    return sidecar
+
+
 def _coerce_int(value: Any, default: int) -> int:
     """Best-effort int coercion (planner inputs are already type-checked)."""
     if isinstance(value, bool):
@@ -329,9 +491,10 @@ def rank_source_documents(chunks: list[Any]) -> list[RankedDocument]:
     NUMBER of retrieved chunks (a document several independent retrievals keep
     returning is more likely the one the question is about), then the best
     single-chunk relevance score, then the earliest rank at which it surfaced. No
-    corpus-specific signal is used. Chunks are attributed by their source header
-    key, else by the toolkit document id; full-document windows mark their document
-    as read but cast no vote.
+    corpus-specific signal is used. Chunks are attributed by their ``(source header
+    key, toolkit document id)`` identity, so two documents that share a key but not
+    an id stay apart (each is then readable from its own source); full-document
+    windows mark their document as read but cast no vote.
     """
     order: list[tuple[str, str]] = []
     stats: dict[tuple[str, str], list[float]] = {}  # count, best score, first rank
@@ -342,7 +505,7 @@ def rank_source_documents(chunks: list[Any]) -> list[RankedDocument]:
             read.add(getattr(chunk, "source_doc", "") or "")
             continue
         key = document_ref(chunk)
-        ident = (key, "") if key else ("", document_id(chunk))
+        ident = (key, document_id(chunk))
         if not any(ident):
             continue
         score = float(getattr(chunk, "relevance_score", 0.0) or 0.0)
@@ -375,8 +538,10 @@ class ReadDocumentTool:
             namespace may read from.
         s3_client: Optional pre-built S3 client (tests inject a fake). Defaults to
             a lazily-built ``boto3`` client.
-        source_key_resolver: Optional ``async (namespace, doc_id) -> key`` used to
-            resolve a ``doc_id`` input; without it ``doc_id`` is refused.
+        source_key_resolver: Optional ``async (namespace, doc_id) -> key`` (or
+            ``(key, doc_source_id)``) used to resolve a ``doc_id`` input; the
+            ``doc_source_id`` binds the read to the exact source when a key is
+            shared. Without it ``doc_id`` is refused.
         default_max_chars: Window size when neither the planner nor the request
             options name one.
         clock: Monotonic time source for the document cache TTL (injectable).
@@ -444,25 +609,38 @@ class ReadDocumentTool:
         loaded = await self._resolve_and_load(namespace, source_key, doc_id)
         if isinstance(loaded, ToolResult):
             return loaded
-        bucket, key, text, truncated = loaded
-        return self._window(bucket, key, text, truncated, offset, self.window_size(max_chars, options))
+        bucket, key, source, text, truncated = loaded
+        return self._window(bucket, key, source, text, truncated, offset, self.window_size(max_chars, options))
 
     async def _resolve_and_load(
         self, namespace: str, source_key: Any, doc_id: Any
-    ) -> ToolResult | tuple[str, str, str, bool]:
+    ) -> ToolResult | tuple[str, str, str, str, bool]:
         """Resolve, authorize and load a document; a :class:`ToolResult` on refusal/failure.
 
-        Returns ``(bucket, key, text, truncated)`` once the key is shown to belong to
-        one of the namespace's DOCUMENTS sources and the object was read.
+        Returns ``(bucket, key, source, text, truncated)`` once the key is shown to
+        belong to one of the namespace's DOCUMENTS sources and the text was read.
+        ``bucket`` is the original bucket, used for citation. With a request view the
+        text comes from the committed run's staged copy (see :meth:`_committed_location`).
+        ``source`` is the identity the window is tracked under: the ``doc_id`` the read
+        was bound to (which equals a find_documents match's ``source_id``), else the
+        cited bucket, so two sources' same-key windows stay distinct. Refuses when the
+        source list is unavailable, no document source is visible, or the file is not
+        part of the committed ingestion.
         """
+        view = await committed_run_view(self.name, namespace)
+        if isinstance(view, ToolResult):
+            return view
+        doc_source_id = ""
+        used_doc_id = ""
         if (not isinstance(source_key, str) or not source_key.strip()) and isinstance(doc_id, str) and doc_id:
-            resolved = await self._key_for_doc_id(namespace, doc_id.strip())
+            used_doc_id = doc_id.strip()
+            resolved = await self._key_for_doc_id(namespace, used_doc_id)
             if isinstance(resolved, Exception):
                 return ToolResult(
                     detail=f"{self.name} error: {type(resolved).__name__} resolving doc_id {doc_id[:80]}; "
                     "retry, or pass source_key"
                 )
-            source_key = resolved
+            source_key, doc_source_id = resolved
             if not source_key:
                 return ToolResult(detail=f"{self.name}: no readable source key found for doc_id {doc_id[:80]}")
         if not isinstance(source_key, str) or not source_key.strip():
@@ -488,22 +666,47 @@ class ReadDocumentTool:
             logger.warning("read_document_refused", namespace=namespace, reason="source_inventory_unavailable")
             return ToolResult(detail=f"{self.name} refused: document sources for this namespace are unavailable")
 
-        bucket = self.authorize(sources, ref_bucket, key)
-        if not bucket:
-            logger.warning(
-                "read_document_refused",
-                namespace=namespace,
-                reason="key_outside_namespace_sources",
-                key=key[:200],
-            )
-            return ToolResult(detail=f"{self.name} refused: {key[:120]} is not a document of this namespace")
+        # Compute the owning buckets ONCE here, then branch on the count, so the
+        # ambiguity rule lives in one place (not split between authorize and a
+        # second scan on the refusal path).
+        buckets = self.owning_buckets(sources, ref_bucket, key, doc_source_id=doc_source_id)
+        if len(buckets) != 1 and not used_doc_id and not doc_source_id and isinstance(doc_id, str) and doc_id.strip():
+            # The bare key did not resolve to one bucket, but a doc_id was supplied
+            # alongside it (a retrieval-surfaced document carries both the key and
+            # its toolkit id). Bind to the doc_id's own source so its bucket is
+            # chosen. The single-owner path is untouched: this runs only when the
+            # key alone was ambiguous, so an unshared key never incurs the lookup.
+            resolved = await self._key_for_doc_id(namespace, doc_id.strip())
+            if not isinstance(resolved, Exception) and resolved[1]:
+                used_doc_id = doc_id.strip()
+                doc_source_id = resolved[1]
+                buckets = self.owning_buckets(sources, ref_bucket, key, doc_source_id=doc_source_id)
+        if len(buckets) > 1 and view is not None:
+            # A source the committed-run view hides holds no text answers may use,
+            # so it does not make the key ambiguous.
+            visible = _visible_buckets(view, sources, ref_bucket, key, doc_source_id)
+            if len(visible) == 1:
+                buckets = visible
+        if len(buckets) != 1:
+            return self._refuse_unresolved(namespace, sources, ref_bucket, key, doc_source_id, buckets)
+        bucket = buckets[0]
 
         if not _is_text_key(key):
             return ToolResult(detail=f"{self.name}: {key[:120]} is not a plain-text document; read its chunks instead")
 
+        location = await self._committed_location(
+            namespace, view, sources, ref_bucket, key, bucket, doc_source_id=doc_source_id
+        )
+        if isinstance(location, ToolResult):
+            return location
+        cited_bucket, read_bucket, read_key = location
         try:
-            text, truncated = await self._load(bucket, key)
+            text, truncated = await self._load(read_bucket, read_key)
         except Exception as exc:  # noqa: BLE001 - a Tool must never raise
+            if view is not None:
+                return self._committed_text_unavailable(
+                    namespace, key, reason="staged_text_read_failed", error_type=type(exc).__name__
+                )
             logger.warning(
                 "read_document_s3_error",
                 namespace=namespace,
@@ -513,20 +716,169 @@ class ReadDocumentTool:
             )
             return ToolResult(detail=f"{self.name} error: {type(exc).__name__} reading {key[:120]}")
 
-        return bucket, key, text, truncated
+        return cited_bucket, key, used_doc_id or cited_bucket, text, truncated
 
-    async def _key_for_doc_id(self, namespace: str, doc_id: str) -> str | Exception:
-        """Resolve a toolkit document id to its source key.
+    async def _committed_location(
+        self,
+        namespace: str,
+        view: RunVisibility | None,
+        sources: list[dict],
+        ref_bucket: str,
+        key: str,
+        bucket: str,
+        *,
+        doc_source_id: str = "",
+    ) -> tuple[str, str, str] | ToolResult:
+        """``(cited bucket, bucket, key)`` of the text answers may use; a :class:`ToolResult` on refusal.
 
-        ``""`` when the id has no known key; the exception (returned, not raised)
-        when the lookup itself failed, so the caller can tell a backend failure
-        from a real miss.
+        The original object can be newer than what the graph holds, so a source is
+        read from its staged copy: the committed run's prefix, or the flat pre-run
+        prefix for a source without a committed run (whose untagged rows were built
+        from it). Preprocessing copies a ``.txt`` or ``.md`` file to the key
+        ``staged_document_key`` derives (same relative path, extension lowercased)
+        and converts or skips every other type, so no other key has committed text.
+        Two originals can stage to one key (``a.pdf`` and ``a.txt``), and a flat
+        prefix also holds every run's folder, so the copy is used only when its
+        sidecar names this key and the source's committed run, or no run for a
+        source without one. Each visible source that owns the key is tried in turn,
+        and the answer cites the bucket of the source whose copy was read. A staged
+        copy that cannot be located or read is reported degraded. Without a request
+        scope the original is read.
+        """
+        if view is None:
+            return bucket, bucket, key
+        try:
+            owners = [
+                (item, view.committed_run_of(item["sourceId"]))
+                for item in self.owning_sources(sources, ref_bucket, key, doc_source_id=doc_source_id)
+                if _selected(view, item)
+            ]
+        except ValueError:  # a view not built from source items; it cannot say which run is whose
+            return self._committed_text_unavailable(namespace, key, reason="view_without_source_runs")
+        if not owners:
+            logger.warning("read_document_refused", namespace=namespace, reason="source_not_visible", key=key[:200])
+            return ToolResult(detail=f"{self.name} refused: {key[:120]} is not a document of a visible source")
+        not_committed = ToolResult(detail=f"{self.name}: {key[:120]} is not part of the committed ingestion")
+        suffix = PurePosixPath(key).suffix.lower()
+        if suffix not in STAGED_TEXT_EXTENSIONS:
+            return not_committed
+        staging_bucket = os.environ.get("SOURCES_DATA_BUCKET", "").strip()
+        for item, run_id in owners:
+            source_id = item["sourceId"]
+            namespace_id = item.get("namespaceId")
+            if not staging_bucket or not isinstance(namespace_id, str) or not namespace_id:
+                missing = "SOURCES_DATA_BUCKET" if not staging_bucket else "namespaceId"
+                return self._committed_text_unavailable(
+                    namespace, key, reason="committed_text_location_unknown", source_id=source_id, missing=missing
+                )
+            prefix = (
+                run_staging_prefix(namespace_id, source_id, run_id)
+                if run_id is not None
+                else source_staging_prefix(namespace_id, source_id)
+            )
+            sidecar_key = staged_document_key(prefix, key, ".metadata.json")
+            try:
+                sidecar_text, _ = await self._load(staging_bucket, sidecar_key)
+            except Exception as exc:  # noqa: BLE001 - a Tool must never raise (Req 9.1)
+                if _is_missing_object(exc):
+                    continue  # this source did not stage the file
+                return self._committed_text_unavailable(
+                    namespace, key, reason="sidecar_read_failed", source_id=source_id, error_type=type(exc).__name__
+                )
+            sidecar = _sidecar(sidecar_text)
+            if sidecar is None:
+                return self._committed_text_unavailable(
+                    namespace, key, reason="unreadable_sidecar", source_id=source_id, sidecar_key=sidecar_key[:300]
+                )
+            # shortcut: a.md and a.txt in one folder share the sidecar a.metadata.json, so
+            # preprocessing keeps only the later one's and the other reads as not committed.
+            # Upgrade when preprocessing gives each original a sidecar of its own.
+            if sidecar["source_s3_key"] != key or (sidecar.get(RUN_TAG_RUN_ID) or None) != run_id:
+                logger.info(
+                    "read_document_staged_copy_of_another_file",
+                    namespace=namespace,
+                    key=key[:200],
+                    source_id=source_id,
+                    staged_for=sidecar["source_s3_key"][:200],
+                )
+                continue
+            return _bucket_from_source(item), staging_bucket, staged_document_key(prefix, key, suffix)
+        # Not a failure: the committed ingestion does not contain this file (added after the commit).
+        logger.info("read_document_not_committed", namespace=namespace, key=key[:200])
+        return not_committed
+
+    def _committed_text_unavailable(self, namespace: str, key: str, *, reason: str, **fields: str) -> ToolResult:
+        """Refuse a visible document whose committed text cannot be located or read; reported degraded."""
+        logger.warning("read_document_refused", namespace=namespace, reason=reason, key=key[:200], **fields)
+        return ToolResult(
+            detail=f"{self.name} refused: the committed text of {key[:120]} cannot be located or read",
+            degraded_reason=_COMMITTED_TEXT_UNAVAILABLE,
+        )
+
+    def _refuse_unresolved(
+        self,
+        namespace: str,
+        sources: list[dict],
+        ref_bucket: str,
+        key: str,
+        doc_source_id: str,
+        buckets: list[str],
+    ) -> ToolResult:
+        """Refuse a read the owning-bucket scan did not resolve to exactly one bucket.
+
+        Three distinct, separately-logged cases: a bare key several sources hold
+        (ambiguous — re-read by doc_id or a bucket reference); a ``doc_source_id``
+        bound to a source that no longer owns the key though another registered
+        source does (the source was deleted or re-registered); and a key no
+        registered source owns at all. Never touches S3.
+        """
+        if not doc_source_id and len(buckets) > 1:
+            logger.warning(
+                "read_document_refused",
+                namespace=namespace,
+                reason="key_held_by_multiple_sources",
+                key=key[:200],
+            )
+            return ToolResult(
+                detail=f"{self.name} refused: {key[:120]} is a document of more than one source in this "
+                "namespace; re-read it by its doc_id, or as s3://<bucket>/<key> naming the intended source bucket"
+            )
+        if doc_source_id and self.owning_buckets(sources, ref_bucket, key):
+            # The key IS owned by a registered source, just not by the one the
+            # chunk's doc_source_id names: that source was deleted or re-registered.
+            logger.warning(
+                "read_document_refused",
+                namespace=namespace,
+                reason="doc_source_id_not_registered",
+                doc_source_id=doc_source_id,
+                key=key[:200],
+            )
+            return ToolResult(
+                detail=f"{self.name} refused: {key[:120]}'s source is no longer registered in this namespace"
+            )
+        logger.warning(
+            "read_document_refused",
+            namespace=namespace,
+            reason="key_outside_namespace_sources",
+            doc_source_id=doc_source_id or None,
+            key=key[:200],
+        )
+        return ToolResult(detail=f"{self.name} refused: {key[:120]} is not a document of this namespace")
+
+    async def _key_for_doc_id(self, namespace: str, doc_id: str) -> tuple[str, str] | Exception:
+        """Resolve a toolkit document id to its ``(source key, ingest doc_source_id)``.
+
+        ``("", "")`` when the id has no known key; the exception (returned, not
+        raised) when the lookup itself failed, so the caller can tell a backend
+        failure from a real miss. The ingest ``doc_source_id`` lets the caller bind
+        the read to the EXACT source even when its key is shared by another source;
+        it is ``""`` when the resolver reports only a key.
         """
         if self._resolve_key is None:
-            return ""
+            return "", ""
         try:
-            return await self._resolve_key(namespace, doc_id) or ""
-        except Exception as exc:  # noqa: BLE001 - a Tool must never raise
+            resolved = await self._resolve_key(namespace, doc_id)
+        except Exception as exc:  # noqa: BLE001 - a Tool must never raise (Req 9.1)
             logger.warning(
                 "read_document_doc_id_lookup_failed",
                 namespace=namespace,
@@ -535,31 +887,93 @@ class ReadDocumentTool:
                 error_type=type(exc).__name__,
             )
             return exc
+        return self._normalize_resolution(resolved)
+
+    @staticmethod
+    def _normalize_resolution(resolved: Any) -> tuple[str, str]:
+        """Accept a resolver returning a key string or a ``(key, doc_source_id)`` tuple.
+
+        A ``None`` or ``("", "")`` is a normal miss. Any other shape (a dict, a
+        list, a tuple whose key is not a string) breaks the resolver contract: it
+        is logged as ``read_document_doc_id_resolution_malformed`` and treated as a
+        miss, so a future resolver change that returns, say, a row dict surfaces in
+        the logs instead of looking like a missing document.
+        """
+        if resolved is None:
+            return "", ""
+        if isinstance(resolved, str):
+            return resolved, ""
+        if isinstance(resolved, tuple):
+            if resolved and not isinstance(resolved[0], str):
+                logger.warning(
+                    "read_document_doc_id_resolution_malformed", resolved_type=f"tuple({type(resolved[0]).__name__})"
+                )
+                return "", ""
+            key = resolved[0] if resolved else ""
+            doc_source_id = resolved[1] if len(resolved) >= 2 and isinstance(resolved[1], str) else ""
+            return key, doc_source_id
+        logger.warning("read_document_doc_id_resolution_malformed", resolved_type=type(resolved).__name__)
+        return "", ""
 
     # ── authorization ──────────────────────────────────────────────────
 
     @staticmethod
-    def authorize(sources: list[dict], ref_bucket: str, key: str) -> str:
-        """Return the bucket ``key`` may be read from, or ``""`` when it is not owned.
+    def authorize(sources: list[dict], ref_bucket: str, key: str, *, doc_source_id: str = "") -> str:
+        """Return the SINGLE bucket ``key`` may be read from, or ``""`` when not uniquely owned.
 
         The key must start with one of a DOCUMENTS source's ``s3Prefixes`` (a
         source with no prefixes, or an empty one, ingested its whole bucket). This
         is a plain string-prefix test, the same one S3 ``ListObjects`` applied when
         the source was ingested: a prefix without a trailing ``/`` (``reports``)
         also covers sibling keys such as ``reports-private/x.txt``, exactly the
-        objects ingestion read from it. When the planner named
-        a bucket (``s3://bucket/key``) it must be that source's bucket.
+        objects ingestion read from it. When the planner named a bucket
+        (``s3://bucket/key``) it must be that source's bucket.
+
+        Returns ``""`` both when NO source owns the key and when it is owned by
+        more than one DISTINCT bucket — a key two document sources hold is
+        ambiguous and must never be read from a silently-picked one. Passing the
+        chunk's ingest ``doc_source_id`` binds the lookup to the ONE source that
+        emitted the passage, resolving that ambiguity to its own bucket.
+        """
+        buckets = ReadDocumentTool.owning_buckets(sources, ref_bucket, key, doc_source_id=doc_source_id)
+        return buckets[0] if len(buckets) == 1 else ""
+
+    @staticmethod
+    def owning_buckets(sources: list[dict], ref_bucket: str, key: str, *, doc_source_id: str = "") -> list[str]:
+        """Distinct buckets whose DOCUMENTS source covers ``key`` (see :meth:`authorize`).
+
+        The shared ownership contract both read_document and find_documents rely
+        on. Buckets are de-duplicated: two sources on the SAME bucket name one
+        object, not an ambiguity. ``len() > 1`` is the ambiguous case; ``len() == 0``
+        is not-owned.
+        """
+        buckets: list[str] = []
+        for item in ReadDocumentTool.owning_sources(sources, ref_bucket, key, doc_source_id=doc_source_id):
+            bucket = _bucket_from_source(item)
+            if bucket not in buckets:
+                buckets.append(bucket)
+        return buckets
+
+    @staticmethod
+    def owning_sources(sources: list[dict], ref_bucket: str, key: str, *, doc_source_id: str = "") -> Iterator[dict]:
+        """Every DOCUMENTS source record that owns ``key``, in registry order.
+
+        A source matches when its bucket is known, equals ``ref_bucket`` if one was
+        named, its source id (see :func:`_source_id_from_source`) equals
+        ``doc_source_id`` if one was given, and one of its prefixes (or no prefix =
+        whole bucket) covers ``key``.
         """
         for item in sources:
             bucket = _bucket_from_source(item)
             if not bucket or (ref_bucket and ref_bucket != bucket):
                 continue
+            if doc_source_id and _source_id_from_source(item) != doc_source_id:
+                continue
             prefixes = _prefixes_from_source(item)
             if not prefixes and _is_upload_source(item):
                 continue  # a shared bucket is never readable whole
             if not prefixes or any(key.startswith(p.lstrip("/")) for p in prefixes):
-                return bucket
-        return ""
+                yield item
 
     # ── reading ────────────────────────────────────────────────────────
 
@@ -603,6 +1017,7 @@ class ReadDocumentTool:
         self,
         bucket: str,
         key: str,
+        source: str,
         text: str,
         truncated: bool,
         offset: Any,
@@ -614,6 +1029,10 @@ class ReadDocumentTool:
     ) -> ToolResult:
         """Slice one window out of ``text`` and wrap it as a document-window chunk.
 
+        ``source`` (the ``doc_id`` the read was bound to, else the bucket) is woven
+        into the chunk id so two sources' windows of the same key stay distinct in
+        the accumulated context — otherwise the second would de-duplicate against
+        the first and its text would be dropped. ``source`` never contains ``/``.
         ``anchor_note`` / ``show_previous`` / ``extra_item`` are used only by the
         anchored variant (to say where the window was centred and where the text
         before it starts); the plain tool never sets them.
@@ -636,7 +1055,7 @@ class ReadDocumentTool:
             header += "; the document is longer than the readable limit"
         header += "]"
         chunk = ChunkResult(
-            chunk_id=f"{DOCUMENT_CHUNK_PREFIX}{key}@{start}",
+            chunk_id=f"{DOCUMENT_CHUNK_PREFIX}{source}/{key}@{start}",
             text=f"{header}\n{text[start:end]}",
             source_doc=key,
             relevance_score=1.0,
@@ -707,7 +1126,15 @@ class AnchoredReadDocumentTool(ReadDocumentTool):
         loaded = await self._resolve_and_load(namespace, source_key, doc_id)
         if isinstance(loaded, ToolResult):
             return loaded
-        bucket, key, text, truncated = loaded
+        bucket, key, read_source, text, truncated = loaded
+        # Whether this read is bound to one source through a doc_id (the key came
+        # from resolving it): the anchor pool is then restricted to that source.
+        via_doc_id = (
+            not (isinstance(source_key, str) and source_key.strip())
+            and isinstance(doc_id, str)
+            and bool(doc_id.strip())
+        )
+        bound_doc_id = doc_id.strip() if via_doc_id else ""
         size = self.window_size(max_chars, options)
 
         chunks = list(getattr(accumulated_context, "chunks", None) or [])
@@ -730,26 +1157,43 @@ class AnchoredReadDocumentTool(ReadDocumentTool):
                 if texts:
                     anchors, source = texts[:1], "anchor_chunk_id"
         start_offset = _coerce_int(offset, 0) if offset is not None else 0
-        if not anchors and start_offset == 0 and not self._already_read(chunks, key):
-            anchors = [
-                getattr(c, "text", "") or ""
-                for c in chunks
-                if not (getattr(c, "chunk_id", "") or "").startswith(DOCUMENT_CHUNK_PREFIX)
-                and (document_ref(c) == key or (doc_id and (getattr(c, "source_doc", "") or "") == doc_id))
-            ]
-            # Mentions find_documents located in this document (shared across
-            # sub-questions) anchor the first read too.
-            anchors += [
-                snip.get("text", "")
-                for m in getattr(accumulated_context, "document_matches", None) or []
-                if m.get("source_key") == key
-                for snip in m.get("snippets", [])
-                if snip.get("text")
-            ]
+        if not anchors and start_offset == 0 and not self._already_read(chunks, read_source, key):
+            # Bound to one source: anchor only on THAT source's passages (chunks
+            # whose toolkit id is this doc_id, and matches with this source id), so
+            # a doc_id read of one of two same-key documents is not centred on the
+            # other's text. Unbound: fall back to key, the pre-shared-key behaviour.
+            if bound_doc_id:
+                anchors = [
+                    getattr(c, "text", "") or ""
+                    for c in chunks
+                    if not (getattr(c, "chunk_id", "") or "").startswith(DOCUMENT_CHUNK_PREFIX)
+                    and (getattr(c, "source_doc", "") or "") == bound_doc_id
+                ]
+                anchors += [
+                    snip.get("text", "")
+                    for m in getattr(accumulated_context, "document_matches", None) or []
+                    if (m.get("source_id") or "") == bound_doc_id
+                    for snip in m.get("snippets", [])
+                    if snip.get("text")
+                ]
+            else:
+                anchors = [
+                    getattr(c, "text", "") or ""
+                    for c in chunks
+                    if not (getattr(c, "chunk_id", "") or "").startswith(DOCUMENT_CHUNK_PREFIX)
+                    and document_ref(c) == key
+                ]
+                anchors += [
+                    snip.get("text", "")
+                    for m in getattr(accumulated_context, "document_matches", None) or []
+                    if m.get("source_key") == key
+                    for snip in m.get("snippets", [])
+                    if snip.get("text")
+                ]
             source = "retrieved_chunks" if anchors else ""
 
         if not anchors:
-            return self._window(bucket, key, text, truncated, start_offset, size, show_previous=True)
+            return self._window(bucket, key, read_source, text, truncated, start_offset, size, show_previous=True)
 
         # The anchor search is pure-Python string work over up to 2 MiB of text; run
         # it off the event loop so other requests (and the per-tool timeout) proceed.
@@ -759,6 +1203,7 @@ class AnchoredReadDocumentTool(ReadDocumentTool):
             return self._window(
                 bucket,
                 key,
+                read_source,
                 text,
                 truncated,
                 start_offset,
@@ -780,6 +1225,7 @@ class AnchoredReadDocumentTool(ReadDocumentTool):
         return self._window(
             bucket,
             key,
+            read_source,
             text,
             truncated,
             start,
@@ -796,9 +1242,19 @@ class AnchoredReadDocumentTool(ReadDocumentTool):
         )
 
     @staticmethod
-    def _already_read(chunks: list, key: str) -> bool:
-        """Whether a window of ``key`` was already read this request (then offset 0 pages)."""
-        return any((getattr(c, "chunk_id", "") or "").startswith(f"{DOCUMENT_CHUNK_PREFIX}{key}@") for c in chunks)
+    def _already_read(chunks: list, source: str, key: str) -> bool:
+        """Whether a window of this document was already read this request (then offset 0 pages).
+
+        Keyed by ``(source, key)`` — the SAME identity the window chunk id carries
+        — so reading one of two same-key documents does not make the anchored first
+        read of the other page from the start instead of anchoring.
+        """
+        target = document_identity(source, key)
+        return any(
+            window_identity(c) == target
+            for c in chunks
+            if (getattr(c, "chunk_id", "") or "").startswith(DOCUMENT_CHUNK_PREFIX)
+        )
 
 
 def build_document_tool(

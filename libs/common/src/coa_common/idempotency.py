@@ -336,9 +336,16 @@ def record_key(*, operation: str, principal: str, scope: str, token: str) -> str
     return hashlib.sha256(_canonical([operation, principal, scope, token]).encode("utf-8")).hexdigest()
 
 
-def request_fingerprint(body: dict[str, Any], path_parameters: dict[str, Any] | None) -> str:
-    """sha256 of the canonical token-free body plus the path parameters."""
+def request_fingerprint(
+    body: dict[str, Any], path_parameters: dict[str, Any] | None, *, replay_context: Any = None
+) -> str:
+    """Hash the canonical token-free body, path parameters, and optional replay context.
+
+    A None replay context preserves the fingerprint used by earlier releases.
+    """
     payload = {"body": body, "pathParameters": path_parameters or {}}
+    if replay_context is not None:
+        payload["replayContext"] = replay_context
     return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
 
 
@@ -350,6 +357,7 @@ def idempotent_create(
     error_field: str = "message",
     headers: HeadersFn | None = None,
     store: IdempotencyStore | None = None,
+    replay_context: Any = None,
 ) -> ProxyResponse:
     """Run ``create(event)`` at most once per caller-supplied ``clientToken``.
 
@@ -365,6 +373,8 @@ def idempotent_create(
             used on errors and replays. Defaults to the shared
             :func:`coa_common.response.api_response` headers.
         store: Injected store (tests); otherwise built from ``IDEMPOTENCY_TABLE``.
+        replay_context: Current authority included in the fingerprint. A changed restriction cannot replay an older
+            response. None preserves the existing fingerprint for operations without a restriction.
 
     Returns:
         The proxy response: the create's own response, a replay of it, or an
@@ -397,7 +407,7 @@ def idempotent_create(
     path_params = event.get("pathParameters") or {}
     scope = path_params.get("namespaceId") or PLATFORM_SCOPE
     key = record_key(operation=operation, principal=principal, scope=scope, token=token)
-    fingerprint = request_fingerprint(parsed.body, path_params)
+    fingerprint = request_fingerprint(parsed.body, path_params, replay_context=replay_context)
     log: FilteringBoundLogger = logger.bind(operation=operation, idempotency_key=key)
 
     resolved = _resolve_store(store, log)
@@ -431,6 +441,7 @@ def idempotent(
     operation: str,
     error_field: str = "message",
     headers: HeadersFn | None = None,
+    replay_context: Callable[[dict[str, Any]], Any] | None = None,
 ) -> Callable[[LambdaHandler], LambdaHandler]:
     """Decorator form of :func:`idempotent_create` for a Lambda ``handler(event, context)``.
 
@@ -452,6 +463,7 @@ def idempotent(
                 operation=operation,
                 error_field=error_field,
                 headers=headers,
+                replay_context=replay_context(event) if replay_context is not None else None,
             )
 
         return wrapper

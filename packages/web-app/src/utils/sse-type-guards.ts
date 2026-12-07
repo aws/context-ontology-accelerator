@@ -1,12 +1,15 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-/** Type guards for validating SSE response payloads from AgentCore. */
+/**
+ * Type guards for validating SSE response payloads from AgentCore.
+ *
+ * These replace unsafe `as` casts on JSON.parse output with runtime
+ * narrowing, ensuring malformed server responses are caught early
+ * instead of flowing through as incorrect types.
+ */
 import type { HistoryMessage, StreamingEvent } from "@app-types/playground";
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+import { isRecord } from "./type-guards";
 
 export interface RecentSessionResponse {
   sessionId: string | null;

@@ -33,6 +33,7 @@ import { useListNamespaceRoles } from "@api-hooks/use-list-namespace-roles";
 import { useListNamespaceGrants } from "@api-hooks/use-list-namespace-grants";
 import { useCreateGrant } from "@api-hooks/use-create-grant";
 import { useDeleteGrant } from "@api-hooks/use-delete-grant";
+import { useMayAuthor } from "@api-hooks/use-authoring-access";
 import type { GrantSummary } from "@api-hooks/use-list-namespace-grants";
 import type { RoleSummary } from "@coa/control-plane-client";
 import { PrincipalType } from "@coa/control-plane-client";
@@ -168,6 +169,7 @@ const PermissionsTabs: React.FC<{ namespaceId: string }> = ({
     isFetching: isFetchingGrants,
   } = useListNamespaceGrants(namespaceId);
   const deleteGrant = useDeleteGrant();
+  const mayGrant = useMayAuthor(namespaceId, "grantPermissions");
 
   const [grantModalVisible, setGrantModalVisible] = useState(false);
   const [confirmRevokeVisible, setConfirmRevokeVisible] = useState(false);
@@ -322,7 +324,7 @@ const PermissionsTabs: React.FC<{ namespaceId: string }> = ({
                 trackBy="grantId"
                 loading={grantsLoading}
                 loadingText={t("Loading members…")}
-                selectionType="multi"
+                selectionType={mayGrant ? "multi" : undefined}
                 selectedItems={selected}
                 onSelectionChange={({ detail }) =>
                   setSelected(detail.selectedItems as GrantSummary[])
@@ -354,19 +356,23 @@ const PermissionsTabs: React.FC<{ namespaceId: string }> = ({
                         >
                           {t("Refresh")}
                         </Button>
-                        <Button
-                          disabled={selected.length === 0}
-                          loading={deleteGrant.isPending}
-                          onClick={() => setConfirmRevokeVisible(true)}
-                        >
-                          {t("Revoke")}
-                        </Button>
-                        <Button
-                          variant="primary"
-                          onClick={() => setGrantModalVisible(true)}
-                        >
-                          {t("Grant access")}
-                        </Button>
+                        {mayGrant && (
+                          <Button
+                            disabled={selected.length === 0}
+                            loading={deleteGrant.isPending}
+                            onClick={() => setConfirmRevokeVisible(true)}
+                          >
+                            {t("Revoke")}
+                          </Button>
+                        )}
+                        {mayGrant && (
+                          <Button
+                            variant="primary"
+                            onClick={() => setGrantModalVisible(true)}
+                          >
+                            {t("Grant access")}
+                          </Button>
+                        )}
                       </SpaceBetween>
                     }
                   >

@@ -44,6 +44,45 @@ def reset_singletons():
 
 @pytest.mark.unit
 class TestUpdateNamespaceStatus:
+    def test_namespace_removed_before_updated_item_is_read(self):
+        from coa_control_plane.namespace.update_status_handler import handler
+
+        dao = MagicMock()
+        dao.get.side_effect = [_NS_ITEM, None]
+        with patch(f"{MODULE}._get_ns_dao", return_value=dao):
+            resp = handler(
+                {
+                    "pathParameters": {"namespaceId": _NS_ITEM["namespaceId"]},
+                    "body": json.dumps({"status": "ARCHIVED"}),
+                    "httpMethod": "PATCH",
+                    "resource": "/namespaces/{namespaceId}/status",
+                },
+                None,
+            )
+
+        assert resp["statusCode"] == 404
+        assert json.loads(resp["body"])["message"] == "Namespace not found"
+        dao.update.assert_called_once()
+
+    def test_missing_current_status_rejects_transition(self):
+        from coa_control_plane.namespace.update_status_handler import handler
+
+        dao = MagicMock()
+        dao.get.return_value = {key: value for key, value in _NS_ITEM.items() if key != "status"}
+        with patch(f"{MODULE}._get_ns_dao", return_value=dao):
+            resp = handler(
+                {
+                    "pathParameters": {"namespaceId": _NS_ITEM["namespaceId"]},
+                    "body": json.dumps({"status": "ARCHIVED"}),
+                    "httpMethod": "PATCH",
+                    "resource": "/namespaces/{namespaceId}/status",
+                },
+                None,
+            )
+
+        assert resp["statusCode"] == 409
+        dao.update.assert_not_called()
+
     def test_active_to_archived(self):
         with patch(f"{MODULE}._get_ns_dao") as mock:
             dao = MagicMock()

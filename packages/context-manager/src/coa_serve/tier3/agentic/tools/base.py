@@ -59,6 +59,10 @@ class ToolResult:
             document/graph retrieval, whereas a SQL or metric answer is tabular.
             ``AccumulatedContext.add`` counts new rows toward progress, so a
             successful structured tool is not mis-scored as no-progress.
+        columns: Column names for ``rows``, in projection order, as the structured
+            tool's strategy reported them. Carried alongside ``rows`` so the
+            agentic SHACL hook can reverse-map the SAME ``(rows, columns)`` pair
+            the Standard Tier-2 path validates; empty for document/graph tools.
         detail: Human-readable trace detail for this invocation, including any
             degradation reason.
         degraded_reason: Stable machine-readable reason when the Tool returned a
@@ -79,6 +83,8 @@ class ToolResult:
     chunks: tuple[Any, ...] = ()
     entities: tuple[Any, ...] = ()
     rows: tuple[dict, ...] = ()
+    columns: tuple[str, ...] = ()
+    ontology_version: str = ""
     detail: str = ""
     degraded_reason: str = ""
     produced_directions: tuple[str, ...] = ()

@@ -48,6 +48,9 @@ env:
   # Required by the shared response helper at import time (fail-closed CORS).
   # A placeholder is fine here; real deployments set it via CDK.
   ALLOWED_ORIGIN: "https://ci-test.example.com"
+  # This tree is the public mirror: no .npmignore, ci/ or git history, so the repository checks that read them
+  # skip. Internal CI never sets it, so there the same absence fails.
+  COA_PUBLIC_MIRROR: "1"
 
 jobs:
   # smithy-generated/ is not committed, and both the uv workspace and the pnpm

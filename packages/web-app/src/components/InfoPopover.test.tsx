@@ -10,25 +10,23 @@ describe("InfoPopover", () => {
   it("renders a trigger with an accessible label and hides content until opened", () => {
     render(
       <InfoPopover header="SHACL constraints" ariaLabel="About SHACL">
-        Data-quality rules for this ontology.
+        Rules for this ontology.
       </InfoPopover>,
     );
     expect(screen.getByLabelText("About SHACL")).toBeInTheDocument();
     expect(
-      screen.queryByText("Data-quality rules for this ontology."),
+      screen.queryByText("Rules for this ontology."),
     ).not.toBeInTheDocument();
   });
 
   it("shows the header and body content when the trigger is clicked", () => {
     render(
       <InfoPopover header="SHACL constraints">
-        Data-quality rules for this ontology.
+        Rules for this ontology.
       </InfoPopover>,
     );
     fireEvent.click(screen.getByLabelText("SHACL constraints"));
-    expect(
-      screen.getByText("Data-quality rules for this ontology."),
-    ).toBeInTheDocument();
+    expect(screen.getByText("Rules for this ontology.")).toBeInTheDocument();
     expect(screen.getByText("SHACL constraints")).toBeInTheDocument();
   });
 

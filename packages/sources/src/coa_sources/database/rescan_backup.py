@@ -142,13 +142,13 @@ def build_rescan_backup(
     for table_id in backfilled_tables:
         if table_id in modified_backup:
             continue
-        accepted_table = accepted_by_id.get(table_id)
-        if accepted_table is None:
+        backfilled_table = accepted_by_id.get(table_id)
+        if backfilled_table is None:
             # The caller rewrites this table's live asset with PENDING items, so
             # without its approved form here a REJECT could not restore it. Fail
             # before anything is overwritten rather than lose it silently.
             raise ValueError(f"Backfilled table {table_id} is not among the accepted tables; cannot back it up")
-        modified_backup[table_id] = serialize_form(accepted_table)
+        modified_backup[table_id] = serialize_form(backfilled_table)
 
     # Fold the prior re-scan's now-vanished added tables into BOTH lists so
     # either review outcome reaps them (approve deletes removed_tables, reject

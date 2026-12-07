@@ -15,6 +15,7 @@ import {
   DEFAULT_CALLBACK_URLS,
   DEFAULT_LOGOUT_URLS,
   DEFAULT_GROUP_CLAIM,
+  DEFAULT_OIDC_SCOPES,
   DEFAULT_ADMIN_USERNAME,
   DEFAULT_ADMIN_GROUP,
   DEFAULT_ADMIN_EMAIL,
@@ -27,6 +28,46 @@ import {
   ClaimMapping,
   InitialCognitoUserAttributes,
 } from "../../types";
+
+// RFC 6749 §3.3 scope-token: one or more characters outside %x20 (space) and
+// %x22 (") — i.e. visible ASCII minus the two characters a scope string's own
+// delimiter and quoting rules forbid inside a token.
+const SCOPE_TOKEN = /^[\x21\x23-\x5B\x5D-\x7E]+$/;
+
+/**
+ * The space-delimited OAuth scope string every client requests, written to
+ * `${prefix}/authentication-scopes` and mirrored into the web app's
+ * runtime-config and the MCP proxy. The standard OIDC scopes always lead;
+ * `extraScopes` is appended and de-duplicated so `openid` can never be dropped
+ * and a scope listed twice is requested once.
+ *
+ * `extraScopes` ultimately comes from the `${prefix}/config` SSM JSON
+ * (`SsmConfig.oidcSettings.extraScopes` via {@link IdpAuthenticationStack.fromSsmConfig}),
+ * not from a typed caller, so it is validated here rather than trusted: a
+ * malformed value must fail synth with a clear message naming the config key,
+ * not spread into characters, throw a bare "is not iterable", or write an
+ * untrusted string into the SSM parameter every sign-in sends to the IdP.
+ */
+export function resolveOauthScopes(extraScopes?: unknown): string {
+  if (extraScopes !== undefined) {
+    if (!Array.isArray(extraScopes)) {
+      throw new Error("oidcSettings.extraScopes must be an array of strings");
+    }
+    for (const scope of extraScopes) {
+      if (typeof scope !== "string") {
+        throw new Error("oidcSettings.extraScopes must be an array of strings");
+      }
+      const trimmed = scope.trim();
+      if (trimmed !== "" && !SCOPE_TOKEN.test(trimmed)) {
+        throw new Error(
+          `oidcSettings.extraScopes entry ${JSON.stringify(scope)} is not a valid OAuth scope token (RFC 6749 scope-token: no spaces or quotes)`,
+        );
+      }
+    }
+  }
+  const all = [...DEFAULT_OIDC_SCOPES, ...((extraScopes as string[] | undefined) ?? [])];
+  return [...new Set(all.map((s) => s.trim()).filter(Boolean))].join(" ");
+}
 
 /**
  * Foundation stack: identity provider authentication infrastructure.
@@ -184,6 +225,10 @@ export class IdpAuthenticationStack extends SCLStack {
       new ssm.StringParameter(this, "SsmGroupTokenName", {
         parameterName: `${ssmPrefix}/authentication-group-token-name`,
         stringValue: oidc.groupClaim ?? DEFAULT_GROUP_CLAIM,
+      });
+      new ssm.StringParameter(this, "SsmAuthScopes", {
+        parameterName: `${ssmPrefix}/authentication-scopes`,
+        stringValue: resolveOauthScopes(oidc.extraScopes),
       });
       if (oidc.jwksUri) {
         new ssm.StringParameter(this, "SsmJwksUri", {
@@ -385,6 +430,11 @@ export class IdpAuthenticationStack extends SCLStack {
     new ssm.StringParameter(this, "SsmGroupTokenName", {
       parameterName: `${ssmPrefix}/authentication-group-token-name`,
       stringValue: DEFAULT_GROUP_CLAIM,
+    });
+    // Cognito mode has no oidcSettings, so no extra scopes — the base three.
+    new ssm.StringParameter(this, "SsmAuthScopes", {
+      parameterName: `${ssmPrefix}/authentication-scopes`,
+      stringValue: resolveOauthScopes(),
     });
 
     new cdk.CfnOutput(this, "IdpType", { value: idpType });

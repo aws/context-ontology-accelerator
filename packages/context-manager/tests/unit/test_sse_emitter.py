@@ -167,3 +167,36 @@ class TestSSEEmitterDone:
             events.append(event)
 
         assert events == []
+
+
+def test_sse_failure_carries_the_rejection_code_of_a_rejected_query():
+    # QueryRejectedError.rejectionCode is required by the contract on every path,
+    # so the stream's error event carries it like the JSON response does.
+    from coa_serve.exceptions import QueryRejectedError
+    from coa_serve.main import _sse_failure
+    from coa_serve.schema_visibility import FULL_VISIBILITY
+    from coa_serve.sse_emitter import SSEEmitter
+
+    event = _sse_failure(QueryRejectedError("not a question"), SSEEmitter("req-1"), "req-1", 0.0, None, FULL_VISIBILITY)
+    assert event["payload"]["rejectionCode"] == "GIBBERISH"
+    assert event["payload"]["statusCode"] == 400
+
+
+def test_other_errors_carry_no_rejection_code():
+    from coa_serve.sse_emitter import SSEEmitter
+
+    event = SSEEmitter("req-1").format_error("InternalError", "Query resolution failed", 500)
+    assert "rejectionCode" not in event["payload"]
+
+
+def test_unknown_namespace_carries_its_rejection_code_on_both_paths():
+    from coa_serve.exceptions import NamespaceNotFoundError
+    from coa_serve.main import _sse_failure
+    from coa_serve.schema_visibility import FULL_VISIBILITY
+    from coa_serve.sse_emitter import SSEEmitter
+
+    exc = NamespaceNotFoundError("Namespace 'x' not found")
+    assert exc.to_dict("req-1")["rejectionCode"] == "UNKNOWN_NAMESPACE"
+    event = _sse_failure(exc, SSEEmitter("req-1"), "req-1", 0.0, None, FULL_VISIBILITY)
+    assert event["payload"]["rejectionCode"] == "UNKNOWN_NAMESPACE"
+    assert event["payload"]["statusCode"] == 404

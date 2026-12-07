@@ -564,9 +564,9 @@ class TestRunBridge:
         assert report["proposal"].tables == 1
 
     def test_accepting_the_proposal_re_embeds_like_a_table_induction(self, _no_bedrock):
-        # The accept re-embeds from the proposal's own graph and R2RML (ingest_ontology):
-        # run that same step on the proposal and check the table stays mapped, on its
-        # data source and physical names, with the new definition in its SQL context.
+        # Deploying the version the accept publishes re-embeds the table from its graph
+        # and R2RML: run that same step on the proposal and check the table stays mapped,
+        # on its data source and physical names, with the new definition in its SQL context.
         from coa_ontology.catalog.ingest import (
             _accumulate_embeddings,
             _class_datasource_map_from_r2rml,
@@ -601,7 +601,8 @@ class TestRunBridge:
         table_doc = {i["entity_uri"]: i for i in index.items}[f"{T}Loans"]
         context = table_doc.get("context_text") or table_doc["text"]
         assert table_doc["data_source_id"] == "ds-1"
-        assert "Table: loan_records" in context and "Business name: loans" in context
+        # The class document names the mapped table; the label that differs goes into Synonyms.
+        assert "Table: loan_records" in context and "Synonyms: loans" in context
         assert "One row per book lent to a member." in context
         assert "a loan is open until the book is returned" in context
         assert "Glossary terms: book lending" in context  # existing metadata kept
@@ -1385,3 +1386,46 @@ class TestBridgeJob:
         assert statuses[0] == "running" and statuses[-1] == "failed"
         assert update.call_args_list[-1].kwargs["error"] == "ValueError: no graph"
         release.assert_called_once_with("ns", "j1")
+
+
+class TestPlanBase:
+    """The bridge plans on what the accept of its proposal publishes onto, not on the served graph."""
+
+    def test_run_bridge_plans_on_the_given_ontology_not_the_graph_store(self, _no_bedrock):
+        report = run_bridge(
+            namespace="ns",
+            ontology_id="http://example.org/tables#",
+            r2rml_turtle=R2RML,
+            options=BridgeSettings(column_min_similarity=0.1),
+            deps=_deps(_FakeGraphStore(""), _FakeVectorStore()),
+            ontology_turtle=ONTOLOGY,
+        )
+        assert report["defined_columns"] == ["loans.status"]
+
+    @staticmethod
+    def _stores():
+        # A vector store without an AOSS client: no chunk index search is wired.
+        return patch("coa_ontology.stores.build_stores", return_value=(MagicMock(), MagicMock(_aoss=None)))
+
+    def test_plans_on_the_ontology_and_mapping_the_accept_publishes_onto(self):
+        from coa_ontology.inducer.bridge import service
+
+        with (
+            self._stores(),
+            patch("coa_ontology.versions.publish.publish_base", return_value=(ONTOLOGY, R2RML)) as base,
+            patch.object(service, "run_bridge", return_value={}) as run,
+        ):
+            service.run_bridge_for_namespace("ns", "o", BridgeOptions(), config={})
+        base.assert_called_once_with("ns", "o")
+        assert run.call_args.kwargs["ontology_turtle"] == ONTOLOGY
+        assert run.call_args.kwargs["r2rml_turtle"] == R2RML
+
+    def test_nothing_to_publish_onto_fails_like_a_missing_graph(self):
+        from coa_ontology.inducer.bridge import service
+
+        with (
+            self._stores(),
+            patch("coa_ontology.versions.publish.publish_base", return_value=None),
+            pytest.raises(ValueError, match="has no graph in namespace 'ns'"),
+        ):
+            service.run_bridge_for_namespace("ns", "o", BridgeOptions(), config={})

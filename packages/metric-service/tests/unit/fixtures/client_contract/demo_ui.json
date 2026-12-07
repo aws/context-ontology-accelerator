@@ -1,0 +1,12 @@
+{
+ "client": "demo-ui",
+ "head": "9583572",
+ "bodies": {
+  "2_one_condition": "{\"entity\":\"household\",\"segments\":[{\"segment\":\"appAffinity\",\"params\":{\"app\":\"https://example.test/affinity/id/app/youtube\",\"minScore\":0.8}}],\"read\":\"members\",\"maxMembers\":40}",
+  "3_three_and": "{\"entity\":\"household\",\"segments\":[{\"segment\":\"appAffinity\",\"params\":{\"app\":\"https://example.test/affinity/id/app/youtube\",\"minScore\":0.8}},{\"segment\":\"brandAffinity\",\"params\":{\"brand\":\"https://example.test/affinity/id/brand/chatgpt_ad\",\"minScore\":0.0}},{\"segment\":\"appAffinity\",\"params\":{\"app\":\"https://example.test/affinity/id/app/youtube_tv\",\"minScore\":0.8}}],\"segmentLogic\":\"AND\",\"read\":\"members\",\"maxMembers\":40}",
+  "4_threshold_change": "{\"entity\":\"household\",\"segments\":[{\"segment\":\"appAffinity\",\"params\":{\"app\":\"https://example.test/affinity/id/app/youtube\",\"minScore\":0.8}},{\"segment\":\"brandAffinity\",\"params\":{\"brand\":\"https://example.test/affinity/id/brand/chatgpt_ad\",\"minScore\":0.0}},{\"segment\":\"appAffinity\",\"params\":{\"app\":\"https://example.test/affinity/id/app/youtube_tv\",\"minScore\":0.5}}],\"segmentLogic\":\"AND\",\"read\":\"members\",\"maxMembers\":40}",
+  "5_exclusion": "{\"entity\":\"household\",\"segments\":[{\"segment\":\"appAffinity\",\"params\":{\"app\":\"https://example.test/affinity/id/app/youtube\",\"minScore\":0.8}},{\"segment\":\"appAffinity\",\"params\":{\"app\":\"https://example.test/affinity/id/app/youtube_tv\",\"minScore\":0.5},\"polarity\":\"exclude\"}],\"segmentLogic\":\"AND\",\"metrics\":[\"member_count\"]}",
+  "6_two_and_by_dma": "{\"entity\":\"household\",\"segments\":[{\"segment\":\"appAffinity\",\"params\":{\"app\":\"https://example.test/affinity/id/app/youtube\",\"minScore\":0.5}},{\"segment\":\"genreAffinity\",\"params\":{\"genre\":\"https://example.test/affinity/id/genre/sports\",\"minScore\":0.5}}],\"segmentLogic\":\"AND\",\"metrics\":[\"member_count\"],\"groupBy\":[{\"field\":\"households.dma\"}]}",
+  "7_two_or": "{\"entity\":\"household\",\"segments\":[{\"segment\":\"networkAffinity\",\"params\":{\"network\":\"https://example.test/affinity/id/network/sportsnet\",\"minScore\":0.7}},{\"segment\":\"genreAffinity\",\"params\":{\"genre\":\"https://example.test/affinity/id/genre/sports\",\"minScore\":0.9}}],\"segmentLogic\":\"OR\",\"metrics\":[\"member_count\"]}"
+ }
+}

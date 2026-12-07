@@ -9,6 +9,7 @@ Every helper takes an optional ``runtime_session_id``, the AgentCore runtime ses
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import structlog
@@ -22,6 +23,44 @@ logger = structlog.get_logger(__name__)
 # read timeout, not the REST 29000 ms API Gateway limit.
 QUERY_TIMEOUT_MS_MIN = 1
 QUERY_TIMEOUT_MS_MAX = _INVOKE_TIMEOUT_S * 1000
+
+# ``sessionId`` accepted on the MCP ``query`` surface so an agent client can
+# continue a conversation. Serve loads the last turns of a session only when
+# the request carries a ``sessionId``; a call that sets ``start_session`` asks
+# serve to start a session (``startSession``), and the envelope returns its id for
+# the next call. A call with neither stays stateless.
+# Serve issues session ids as ULIDs and keys AgentCore Memory on
+# them, so validate the same bounded, conservative identifier shape serve's own
+# fields use (e.g. ``namespace``) and reject anything else before the Context
+# Manager is called, rather than forward a value the session layer would choke
+# on. Ownership of a supplied session id stays enforced in serve, not here.
+SESSION_ID_MAX_LENGTH = 128
+_SESSION_ID_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]*$")
+
+
+def _validate_session_id(session_id: str) -> None:
+    """Reject a session id that is not a bounded, conservative identifier.
+
+    A serve-issued ULID satisfies this (non-empty, at most
+    ``SESSION_ID_MAX_LENGTH`` characters, ``[a-zA-Z0-9][a-zA-Z0-9_-]*``).
+    Anything else — a non-string, an empty string, an over-long value, or one
+    carrying stray characters — raises ``ValueError`` before the Context
+    Manager is called, the same posture ``timeoutMs`` takes, instead of being
+    handed to the session layer.
+    """
+    if (
+        not isinstance(session_id, str)
+        or not 1 <= len(session_id) <= SESSION_ID_MAX_LENGTH
+        or not _SESSION_ID_PATTERN.fullmatch(session_id)
+    ):
+        raise RequestValidationError(
+            f"Invalid sessionId. Must be a string of 1 to {SESSION_ID_MAX_LENGTH} "
+            "characters matching [a-zA-Z0-9][a-zA-Z0-9_-]*."
+        )
+
+
+class RequestValidationError(ValueError):
+    """Caller input is invalid before a Context Manager request is sent."""
 
 
 def _build_cm_profile(profile: dict) -> dict:
@@ -44,12 +83,20 @@ def _raise_for_cm_error(response: dict) -> None:
 
     Data-layer's handler forwards CM's ``statusCode`` verbatim; the MCP tool
     layer must not silently downgrade every failure to a 500. Callers that
-    catch ``ContextManagerError`` can preserve the code.
+    catch ``ContextManagerError`` can preserve the code, and tell two errors with
+    one code apart by ``error_type`` (a 404 ``NoResultError`` is not a missing namespace).
     """
     status_code = response.get("statusCode")
     if isinstance(status_code, int) and status_code >= 400:
         message = response.get("message") or response.get("error") or "Context Manager error"
-        raise ContextManagerError(status_code, str(message))
+        rejection_code = response.get("rejectionCode")
+        error_type = response.get("error")
+        raise ContextManagerError(
+            status_code,
+            str(message),
+            rejection_code=rejection_code if isinstance(rejection_code, str) else None,
+            error_type=error_type if isinstance(error_type, str) else None,
+        )
 
 
 async def execute_query(
@@ -68,34 +115,67 @@ async def execute_query(
     include_debug_info: bool = False,
     max_results: int = 1000,
     timeout_ms: int | float | None = None,
+    name_catalog: bool | None = None,
     runtime_session_id: str | None = None,
+    allow_clarification: bool | None = None,
+    answers_clarification: dict | None = None,
+    session_id: str | None = None,
+    start_session: bool = False,
+    request_id: str,
 ) -> dict[str, Any]:
     """End-to-end NL query with tiered resolution.
+
+    Mirrors the Smithy ``Query`` operation on the data-layer service — the
+    payload keys and response envelope match one-for-one so a client can call
+    either surface identically. Options mapped from Smithy input fields:
+    ``execute``, ``tierOverride``, ``mode``, ``strategy``, ``dimensions``,
+    ``includeSupporting``, ``maxResults``, ``timeoutMs``, ``allowClarification``,
+    ``answersClarification``.
 
     ``strategy`` pins the resolution path (the only way to reach Ontop/VKG
     deliberately). ``timeout_ms`` may request a shorter budget than the transport
     allows; it must be an int in range (bools, floats and strings are rejected,
     since ``int(1.5)`` would smuggle a 1ms budget).
 
+    ``allowClarification`` and ``answersClarification`` are forwarded as given;
+    the Context Manager validates them against the Smithy contract (a real
+    boolean; ``{id}`` or ``{id, text}`` with the ``ClarificationAnswer`` bounds)
+    and rejects anything else with a 400, which surfaces as a tool error.
+
     Returns the ``{result, requestId, sessionId}`` envelope. Raises
-    :class:`ContextManagerError` on CM >=400 and ``ValueError`` on invalid
+    :class:`ContextManagerError` on CM >=400 and :class:`RequestValidationError` on invalid
     ``timeout_ms`` or a non-bool ``include_debug_info``.
+
+    ``session_id`` continues an earlier conversation: serve loads the last turns
+    of a session only for a request that carries ``sessionId``. ``start_session``
+    asks serve to start a session (``startSession``) and returns its id, so a
+    follow-up resolves against the previous turn when the caller passes it back;
+    with neither, the call is stateless and nothing of it is stored. ``session_id`` is
+    forwarded at the payload top level (where serve reads it), validated with
+    :func:`_validate_session_id`, and rejected with ``ValueError`` if malformed.
+    Serve validates that the caller owns a supplied session id; this tool does
+    not weaken that check.
     """
     if not isinstance(include_debug_info, bool):
-        raise ValueError("Invalid includeDebugInfo. Must be a boolean.")
+        raise RequestValidationError("Invalid includeDebugInfo. Must be a boolean.")
     if timeout_ms is not None and (
         isinstance(timeout_ms, bool)
         or not isinstance(timeout_ms, int)
         or not QUERY_TIMEOUT_MS_MIN <= timeout_ms <= QUERY_TIMEOUT_MS_MAX
     ):
-        raise ValueError(
+        raise RequestValidationError(
             f"Invalid timeoutMs. Must be an integer from {QUERY_TIMEOUT_MS_MIN} to {QUERY_TIMEOUT_MS_MAX}."
         )
+    if name_catalog is not None and not isinstance(name_catalog, bool):
+        raise RequestValidationError("Invalid nameCatalog. Must be a boolean.")
+    if session_id is not None:
+        _validate_session_id(session_id)
     payload: dict[str, Any] = {
         "query": query,
         "namespace": namespace_id,
         "profile": _build_cm_profile(profile),
         "options": {"maxResults": min(max_results, 10000)},
+        "requestId": request_id,
     }
     if execute is False:
         payload["options"]["execute"] = False
@@ -119,6 +199,21 @@ async def execute_query(
         payload["options"]["includeDebugInfo"] = True
     if timeout_ms is not None:
         payload["options"]["timeoutMs"] = timeout_ms
+    if name_catalog is not None:
+        payload["options"]["nameCatalog"] = name_catalog
+    if allow_clarification is not None:
+        payload["options"]["allowClarification"] = allow_clarification
+    if answers_clarification is not None:
+        payload["options"]["answersClarification"] = answers_clarification
+    if session_id is not None:
+        # Top level, not inside ``options``: serve reads ``payload["sessionId"]``
+        # to resume the session's history.
+        payload["sessionId"] = session_id
+    elif start_session:
+        # Only on request: a one-shot agent call stays stateless (no stored turn,
+        # no session in the user's session list); the caller asks for a session on
+        # the first question of a conversation it will follow up on.
+        payload["startSession"] = True
 
     response = await cm_client.invoke(payload, bearer_token, runtime_session_id=runtime_session_id)
     _raise_for_cm_error(response)
@@ -137,6 +232,7 @@ async def execute_translate_sparql(
     bearer_token: str,
     *,
     runtime_session_id: str | None = None,
+    request_id: str,
 ) -> dict[str, Any]:
     """Translate NL to SPARQL using the published ontology.
 
@@ -148,6 +244,7 @@ async def execute_translate_sparql(
         "query": query,
         "namespace": namespace_id,
         "profile": _build_cm_profile(profile),
+        "requestId": request_id,
     }
 
     response = await cm_client.invoke(payload, bearer_token, runtime_session_id=runtime_session_id)
@@ -175,6 +272,7 @@ async def execute_rag_retrieval(
     source_filter: list[str] | None = None,
     entity_filter: list[str] | None = None,
     runtime_session_id: str | None = None,
+    request_id: str,
 ) -> dict[str, Any]:
     """Retrieve semantically similar document chunks from the knowledge base.
 
@@ -187,6 +285,7 @@ async def execute_rag_retrieval(
         "namespace": namespace_id,
         "profile": _build_cm_profile(profile),
         "options": {"topK": min(top_k, 100)},
+        "requestId": request_id,
     }
     if min_score is not None:
         payload["options"]["minScore"] = min_score
@@ -218,6 +317,7 @@ async def execute_graph_traversal(
     max_results: int = 100,
     relationship_filter: list[str] | None = None,
     runtime_session_id: str | None = None,
+    request_id: str,
 ) -> dict[str, Any]:
     """Traverse the semantic graph for entity relationships and context.
 
@@ -226,7 +326,7 @@ async def execute_graph_traversal(
     """
     _VALID_DIRECTIONS = ("outgoing", "incoming", "both")
     if direction not in _VALID_DIRECTIONS:
-        raise ValueError(f"Invalid direction '{direction}': must be one of {_VALID_DIRECTIONS}")
+        raise RequestValidationError(f"Invalid direction '{direction}': must be one of {_VALID_DIRECTIONS}")
 
     options: dict[str, Any] = {
         "startUri": start_uri,
@@ -242,6 +342,7 @@ async def execute_graph_traversal(
         "namespace": namespace_id,
         "profile": _build_cm_profile(profile),
         "options": options,
+        "requestId": request_id,
     }
 
     response = await cm_client.invoke(payload, bearer_token, runtime_session_id=runtime_session_id)

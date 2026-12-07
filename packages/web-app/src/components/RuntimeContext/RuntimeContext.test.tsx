@@ -15,7 +15,12 @@ const validConfig = {
 const Consumer = () => {
   const ctx = useContext(RuntimeConfigContext);
   if (!ctx) return <span>no context</span>;
-  return <span data-testid="region">{ctx.region}</span>;
+  return (
+    <>
+      <span data-testid="region">{ctx.region}</span>
+      <span data-testid="scope">{ctx.oidcConfig.scope ?? "<unset>"}</span>
+    </>
+  );
 };
 
 describe("RuntimeContextProvider", () => {
@@ -37,6 +42,46 @@ describe("RuntimeContextProvider", () => {
 
     await waitFor(() => {
       expect(screen.getByTestId("region")).toHaveTextContent("us-east-1");
+    });
+  });
+
+  it("passes the configured scope into oidcConfig", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      json: () =>
+        Promise.resolve({
+          ...validConfig,
+          scope: "openid email profile groups",
+        }),
+    } as Response);
+
+    render(
+      <RuntimeContextProvider>
+        <Consumer />
+      </RuntimeContextProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("scope")).toHaveTextContent(
+        "openid email profile groups",
+      );
+    });
+  });
+
+  it("leaves oidcConfig.scope unset when the config omits it", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve(validConfig),
+    } as Response);
+
+    render(
+      <RuntimeContextProvider>
+        <Consumer />
+      </RuntimeContextProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("scope")).toHaveTextContent("<unset>");
     });
   });
 

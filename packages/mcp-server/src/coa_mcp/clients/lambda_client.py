@@ -12,16 +12,19 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from contextlib import closing
 from uuid import uuid4
 
 import boto3
 import structlog
 from botocore.config import Config as BotoConfig
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 logger = structlog.get_logger(__name__)
 
 _LAMBDA_INVOKE_TIMEOUT_S = int(os.environ.get("LAMBDA_INVOKE_TIMEOUT_S", "30"))
+_METRIC_LAMBDA_INVOKE_TIMEOUT_S = int(os.environ.get("METRIC_LAMBDA_INVOKE_TIMEOUT_S", "125"))
+_EVALUATE_METRICS_RESOURCE = "/namespaces/{namespaceId}/evaluate-metrics"
 
 
 class LambdaInvokeError(Exception):
@@ -42,19 +45,22 @@ class LambdaClient:
     """Invoke backend Lambdas with synthetic API Gateway proxy events."""
 
     def __init__(self, region: str):
-        """Initialize the boto3 Lambda client with fixed timeout and retry config."""
-        # Sync customer path: explicit connect/read timeouts and fail-fast
-        # (max_attempts=1 == no retries) — the caller decides when to retry.
-        self._lambda_client = boto3.client(
+        """Initialize two boto3 Lambda clients that differ only in read timeout.
+
+        The default client serves every call; the second, with the longer metric read timeout, serves
+        POST evaluate-metrics when the evaluate API is on.
+        """
+        self._lambda_client = self._make_client(region, _LAMBDA_INVOKE_TIMEOUT_S)
+        self._metric_lambda_client = self._make_client(region, _METRIC_LAMBDA_INVOKE_TIMEOUT_S)
+        logger.info("lambda_client_initialized", region=region)
+
+    @staticmethod
+    def _make_client(region: str, read_timeout: int):
+        return boto3.client(
             "lambda",
             region_name=region,
-            config=BotoConfig(
-                read_timeout=_LAMBDA_INVOKE_TIMEOUT_S,
-                connect_timeout=5,
-                retries={"max_attempts": 1},
-            ),
+            config=BotoConfig(read_timeout=read_timeout, connect_timeout=5, retries={"total_max_attempts": 1}),
         )
-        logger.info("lambda_client_initialized", region=region)
 
     def _build_event(
         self,
@@ -90,13 +96,16 @@ class LambdaClient:
             "requestContext": request_context,
         }
 
-    def _invoke_sync(self, function_name: str, payload: bytes) -> dict:
-        """Synchronous Lambda invoke (called via asyncio.to_thread)."""
-        return self._lambda_client.invoke(
+    def _invoke_sync(self, function_name: str, payload: bytes, *, metric_timeout: bool = False) -> tuple[bool, str]:
+        """Invoke Lambda and consume its streaming response on the same worker thread."""
+        client = self._metric_lambda_client if metric_timeout else self._lambda_client
+        response = client.invoke(
             FunctionName=function_name,
             InvocationType="RequestResponse",
             Payload=payload,
         )
+        with closing(response["Payload"]) as stream:
+            return "FunctionError" in response, stream.read().decode()
 
     async def invoke_api(
         self,
@@ -108,6 +117,8 @@ class LambdaClient:
         body: dict | None = None,
         bearer_token: str = "",
         authorizer_context: dict | None = None,
+        *,
+        discard_success_body: bool = False,
     ) -> dict:
         """Invoke Lambda, parse API GW proxy response, return body as dict.
 
@@ -117,22 +128,24 @@ class LambdaClient:
         event = self._build_event(method, resource, path_params, query_params, body, bearer_token, authorizer_context)
         payload = json.dumps(event).encode()
 
+        metric_timeout = method == "POST" and resource == _EVALUATE_METRICS_RESOURCE
         try:
-            response = await asyncio.to_thread(self._invoke_sync, function_name, payload)
-        except ClientError as exc:
+            function_error, response_payload = await asyncio.to_thread(
+                self._invoke_sync, function_name, payload, metric_timeout=metric_timeout
+            )
+        except (ClientError, BotoCoreError) as exc:
             logger.error("lambda_invoke_client_error", function=function_name, error=str(exc))
             raise LambdaInvokeError(f"Lambda invoke failed: {exc}") from exc
 
-        if "FunctionError" in response:
-            error_payload = response["Payload"].read().decode()
+        if function_error:
             logger.error(
                 "lambda_function_error",
                 function=function_name,
-                error=error_payload[:500],
+                error=response_payload[:500],
             )
-            raise LambdaInvokeError(f"Lambda function error: {error_payload[:500]}")
+            raise LambdaInvokeError(f"Lambda function error: {response_payload[:500]}")
 
-        response_body = json.loads(response["Payload"].read().decode())
+        response_body = json.loads(response_payload)
         status_code = response_body.get("statusCode", 200)
 
         if status_code >= 400:
@@ -144,6 +157,9 @@ class LambdaClient:
                 body=body_str[:200],
             )
             raise LambdaApiError(status_code=status_code, body=body_str)
+
+        if discard_success_body and 200 <= status_code < 300:
+            return {}
 
         raw_body = response_body.get("body", "{}")
         if isinstance(raw_body, str):

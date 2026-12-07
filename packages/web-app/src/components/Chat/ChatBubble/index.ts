@@ -3,3 +3,5 @@
 
 export { ChatBubble } from "./ChatBubble";
 export type { ChatBubbleProps, ChatBubbleState } from "./ChatBubble";
+export { ClarificationPrompt } from "./ClarificationPrompt";
+export type { ClarificationPromptProps } from "./ClarificationPrompt";

@@ -7,6 +7,18 @@ import { ProposalStatus } from "@coa/control-plane-client";
 import type { AppTranslate } from "../../../i18n/LocaleProvider";
 
 /**
+ * Whether ProposalDetail.refresh() may rehydrate the SHACL paste boxes from the
+ * persisted constraint artifact. Returns false when the steward has an UNSAVED
+ * in-progress edit, so a mount re-run / manual re-fetch / accept-poll never
+ * silently discards their typing by overwriting it with the persisted value
+ *. Once the paste is saved
+ * the edit flag clears and rehydration resumes.
+ */
+export function shouldRehydratePaste(pasteEdited: boolean): boolean {
+  return !pasteEdited;
+}
+
+/**
  * Human-readable source-type label for a proposal. ``source_type`` is a
  * first-class field on the proposal (not inside ``metadata``); pre-schema-delta
  * rows lack it and are treated as structured, matching the backend's
@@ -154,6 +166,16 @@ export async function resolveConstraintConfig(
 }
 
 /**
+ * Proposal statuses awaiting review: ready to review, edited, or after a failed
+ * accept. Accepting or cancelling such a proposal lets a new induction start.
+ */
+export const PROPOSAL_AWAITING_REVIEW_STATUSES: ReadonlySet<string> = new Set([
+  ProposalStatus.PENDING,
+  ProposalStatus.UPDATED,
+  ProposalStatus.ACCEPT_FAILED,
+]);
+
+/**
  * Does this proposal block starting a NEW induction for its ontology?
  *
  * Must match the backend guard (``PROPOSAL_STATUSES_BLOCKING_NEW_INDUCTION`` in
@@ -171,9 +193,7 @@ export async function resolveConstraintConfig(
 export const PROPOSAL_BLOCKS_NEW_INDUCTION_STATUSES: ReadonlySet<string> =
   new Set([
     ProposalStatus.INDUCING,
-    ProposalStatus.PENDING,
-    ProposalStatus.UPDATED,
-    ProposalStatus.ACCEPT_FAILED,
+    ...PROPOSAL_AWAITING_REVIEW_STATUSES,
     ...PROPOSAL_IN_PROGRESS_STATUSES,
   ]);
 
@@ -183,6 +203,12 @@ export function proposalBlocksNewInduction(status: string): boolean {
 
 export function proposalStatusIndicator(status: string, t?: AppTranslate) {
   switch (status) {
+    case "inducing":
+      return (
+        <StatusIndicator type="in-progress">
+          {t?.("Inducing…") ?? "Inducing…"}
+        </StatusIndicator>
+      );
     case "pending":
       return (
         <StatusIndicator type="pending">
@@ -219,6 +245,12 @@ export function proposalStatusIndicator(status: string, t?: AppTranslate) {
       return (
         <StatusIndicator type="error">
           {t?.("Rejected") ?? "Rejected"}
+        </StatusIndicator>
+      );
+    case "failed":
+      return (
+        <StatusIndicator type="error">
+          {t?.("Failed") ?? "Failed"}
         </StatusIndicator>
       );
     case "cancelled":

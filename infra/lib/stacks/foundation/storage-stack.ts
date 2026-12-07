@@ -41,14 +41,17 @@ export class StorageStack extends SCLStack {
   /** Neptune cluster writer endpoint (host reachable from VPC). */
   public readonly neptuneClusterEndpoint: string;
 
-  /** Neptune cluster identifier: graph-verify refuses this cluster's endpoints as a graph source. */
-  public readonly neptuneClusterIdentifier: string;
-
   /** Neptune Gremlin/SPARQL port. */
   public readonly neptunePort: number;
 
   /** Neptune cluster resource ARN (for IAM policies). */
   public readonly neptuneClusterArn: string;
+
+  /** Neptune cluster identifier: graph-verify refuses this cluster's endpoints as a graph source. */
+  public readonly neptuneClusterIdentifier: string;
+
+  /** Neptune subnet group name (the demo graph cluster shares it). */
+  public readonly neptuneSubnetGroupName: string;
 
   /** OpenSearch Serverless collection endpoint. */
   public readonly opensearchEndpoint: string;
@@ -130,9 +133,10 @@ export class StorageStack extends SCLStack {
     this.neptunePort = 8182;
     this.neptuneClusterEndpoint = neptuneCluster.attrEndpoint;
     this.neptuneClusterIdentifier = neptuneCluster.ref;
-    // Kept whatever the graph-sources switch says: a sources stack deployed from an
-    // earlier version imports it, and this stack is updated first.
+    // Kept: a sources stack deployed from an earlier version imports it, and this
+    // stack is updated first.
     this.exportValue(neptuneCluster.ref);
+    this.neptuneSubnetGroupName = neptuneSubnetGroup.dbSubnetGroupName!;
 
     // Neptune IAM data-access ARN uses the cluster *resource* ID
     // (e.g. cluster-ABCD1234...), NOT the cluster identifier.

@@ -21,10 +21,12 @@ from urllib import request as urllib_request
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode
 
-from coa_common import resolve_region
+from coa_common import metric_grant_read, resolve_region
 from coa_common.constants import validate_namespace_id
 from coa_common.idempotency import idempotent_create
 from coa_common.logging import setup_logging
+
+from coa_ontology import governed_visibility
 
 # JSON logs for this module and for coa_common.idempotency's structlog events.
 setup_logging(os.environ.get("LOG_LEVEL", "INFO"))
@@ -48,13 +50,27 @@ _IDEMPOTENT_BACKEND_TIMEOUT_SECONDS = 25
 _MSG_BACKEND_UNREACHABLE = "The ontology service is unavailable. Retry the request."
 _MSG_BACKEND_TIMEOUT = "The ontology service did not respond in time. Retry the request."
 _MSG_BACKEND_ERROR = "The ontology service request failed."
+_MSG_GRANT_UNAVAILABLE = "The caller's metric grant could not be read. Retry the request."
 
 _ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "")
 
 _CORS_HEADERS = {
     "Content-Type": "application/json",
     "Access-Control-Allow-Origin": _ALLOWED_ORIGIN,
+    # Lets a browser client read the modelled error type on a cross-origin error response.
+    "Access-Control-Expose-Headers": "x-amzn-ErrorType",
 }
+
+# The header a restJson1 client reads first to pick an error's modelled type. The engine sets it on an error whose
+# body carries a `code` (a ConflictError reason), and it passes through.
+_ERROR_TYPE_HEADER = "X-Amzn-ErrorType"
+
+
+def _error_headers(error: HTTPError) -> dict[str, str]:
+    """The CORS headers, plus the engine's ``X-Amzn-ErrorType`` when it named one."""
+    error_type = error.headers.get(_ERROR_TYPE_HEADER) if error.headers is not None else None
+    return {**_CORS_HEADERS, _ERROR_TYPE_HEADER: error_type} if error_type else _CORS_HEADERS
+
 
 # POST operations made retry-safe by an optional ``clientToken`` (Smithy
 # @idempotencyToken), keyed resource -> operation name. Enforced here, not in the
@@ -68,6 +84,12 @@ _IDEMPOTENT_POSTS = {
     "/namespaces/{namespaceId}/ontology/foundational/{key}/load": "LoadFoundationalOntology",
     "/namespaces/{namespaceId}/proposals/{proposalId}/validate": "ValidateProposal",
     "/namespaces/{namespaceId}/proposals/{proposalId}/infer-constraints": "InferConstraints",
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/messages": "SendStudioMessage",
+    "/namespaces/{namespaceId}/rules": "CreateRule",
+    "/namespaces/{namespaceId}/rules/infer": "InferRules",
+    "/namespaces/{namespaceId}/rules/import": "ImportRules",
+    "/namespaces/{namespaceId}/rules/dry-run": "DryRunRules",
+    "/namespaces/{namespaceId}/rules/publish": "PublishRules",
 }
 
 # Map API Gateway paths to ontology-engine paths
@@ -100,6 +122,52 @@ _PATH_MAP = {
     ),
     "/namespaces/{namespaceId}/proposals/update": "/ontology/proposals/update",
     "/namespaces/{namespaceId}/proposals/reject": "/ontology/proposals/reject",
+    # Ontology designer: the draft of a proposal.
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio": "/ontology/proposals/{proposalId}/studio",
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/graph": "/ontology/proposals/{proposalId}/studio/graph",
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/term": "/ontology/proposals/{proposalId}/studio/term",
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/terms": "/ontology/proposals/{proposalId}/studio/terms",
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/changes": (
+        "/ontology/proposals/{proposalId}/studio/changes"
+    ),
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/undo": "/ontology/proposals/{proposalId}/studio/undo",
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/redo": "/ontology/proposals/{proposalId}/studio/redo",
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/history": (
+        "/ontology/proposals/{proposalId}/studio/history"
+    ),
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/rebase": (
+        "/ontology/proposals/{proposalId}/studio/rebase"
+    ),
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/accept-preview": (
+        "/ontology/proposals/{proposalId}/studio/accept-preview"
+    ),
+    # Ontology designer: the chat and the assistant's change sets.
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/messages": (
+        "/ontology/proposals/{proposalId}/studio/messages"
+    ),
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/events": "/ontology/proposals/{proposalId}/studio/events",
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/changesets": (
+        "/ontology/proposals/{proposalId}/studio/changesets"
+    ),
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/changesets/{changeSetId}/preview": (
+        "/ontology/proposals/{proposalId}/studio/changesets/{changeSetId}/preview"
+    ),
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/changesets/{changeSetId}/apply": (
+        "/ontology/proposals/{proposalId}/studio/changesets/{changeSetId}/apply"
+    ),
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/changesets/{changeSetId}/discard": (
+        "/ontology/proposals/{proposalId}/studio/changesets/{changeSetId}/discard"
+    ),
+    # Ontology designer checks, the query console and competency questions.
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/checks": "/ontology/proposals/{proposalId}/studio/checks",
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/queries": (
+        "/ontology/proposals/{proposalId}/studio/queries"
+    ),
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/questions/{questionId}/check": (
+        "/ontology/proposals/{proposalId}/studio/questions/{questionId}/check"
+    ),
+    "/namespaces/{namespaceId}/studio/questions": "/ontology/studio/questions",
+    "/namespaces/{namespaceId}/studio/questions/{questionId}": "/ontology/studio/questions/{questionId}",
     "/namespaces/{namespaceId}/graph/search": "/graph/search",
     "/namespaces/{namespaceId}/graph/ontology-overview": "/graph/ontology-overview",
     # ``/namespaces/{namespaceId}/schema`` is the canonical Smithy DescribeSchema
@@ -132,7 +200,31 @@ _PATH_MAP = {
     "/namespaces/{namespaceId}/validate/jobs/{jobId}": "/validate/jobs/{jobId}",
     "/namespaces/{namespaceId}/ontology/foundational": "/ontology/foundational",
     "/namespaces/{namespaceId}/ontology/foundational/{key}/load": "/ontology/foundational/{key}/load",
+    "/namespaces/{namespaceId}/ontology/versions": "/ontology/versions",
+    "/namespaces/{namespaceId}/ontology/versions/{version}": "/ontology/versions/{version}",
+    "/namespaces/{namespaceId}/ontology/versions/{version}/deploy": "/ontology/versions/{version}/deploy",
+    "/namespaces/{namespaceId}/ontology/deployments/{deploymentId}": "/ontology/deployments/{deploymentId}",
+    # ── Governance → Rules (standalone SHACL CRUD) ──────────────────────
+    "/namespaces/{namespaceId}/rules": "/ontology/rules",
+    "/namespaces/{namespaceId}/rules/draft": "/ontology/rules/draft",
+    "/namespaces/{namespaceId}/rules/publish": "/ontology/rules/publish",
+    "/namespaces/{namespaceId}/rules/infer": "/ontology/rules/infer",
+    "/namespaces/{namespaceId}/rules/infer/jobs/{jobId}": "/ontology/rules/infer/jobs/{jobId}",
+    # Authoring-time dry-run: validate a Rule against sampled data before publish.
+    # MUST precede the /rules/{ruleId} catch-all so "dry-run" isn't bound as a ruleId.
+    "/namespaces/{namespaceId}/rules/dry-run": "/ontology/rules/dry-run",
+    "/namespaces/{namespaceId}/rules/dry-run/jobs/{jobId}": "/ontology/rules/dry-run/jobs/{jobId}",
+    "/namespaces/{namespaceId}/rules/import/upload-url": "/ontology/rules/import/upload-url",
+    "/namespaces/{namespaceId}/rules/import": "/ontology/rules/import",
+    "/namespaces/{namespaceId}/rules/import/jobs/{jobId}": "/ontology/rules/import/jobs/{jobId}",
+    "/namespaces/{namespaceId}/rules/{ruleId}": "/ontology/rules/{ruleId}",
+    "/namespaces/{namespaceId}/rules/{ruleId}/turtle": "/ontology/rules/{ruleId}/turtle",
 }
+
+# Path params encoded with no safe characters at all, so a decoded value holding
+# ``/`` cannot reach another backend path either. The other params keep ``/`` and
+# ``:`` literal so an IRI id round-trips (see ``_forward``).
+_QUOTED_PATH_PARAMS = frozenset({"version", "deploymentId"})
 
 # Query params a caller spells in camelCase, per backend path, and the snake_case
 # name the ontology engine's FastAPI route actually binds.
@@ -250,6 +342,46 @@ def _handle_system_health() -> dict:
     }
 
 
+# The namespace-wide reads that can reach a governed metric without naming an ontology. For a caller whose grant
+# declares allowedMetrics they leave the governed-metrics graph out (containment): see ``_governed_visibility``.
+# Every other read names an ontology, and the governed-metrics id is refused on each (``catalog.reserved``).
+# The version, deploy, proposal and designer routes below list the governed metrics a change would break; for such
+# a caller they give only how many (``governed_visibility.visible_metrics``).
+_CONTAINED_READS = frozenset(
+    {
+        ("GET", "/namespaces/{namespaceId}/ontology/versions/{version}"),
+        ("POST", "/namespaces/{namespaceId}/ontology/versions/{version}/deploy"),
+        ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}"),
+        ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/accept-preview"),
+        ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/checks"),
+        ("GET", "/namespaces/{namespaceId}/graph/search"),
+        ("GET", "/namespaces/{namespaceId}/graph/class"),
+        ("GET", "/namespaces/{namespaceId}/graph/object-property"),
+        ("GET", "/namespaces/{namespaceId}/graph/datatype-property"),
+        ("GET", "/namespaces/{namespaceId}/schema"),
+        ("GET", "/namespaces/{namespaceId}/graph/schema"),
+        ("POST", "/namespaces/{namespaceId}/embeddings/search"),
+        ("GET", "/namespaces/{namespaceId}/embeddings/by-entity/{entityUri}"),
+    }
+)
+
+
+def _governed_visibility(event: dict) -> tuple[bool, dict | None]:
+    """Whether a contained read hides the governed metrics, or the answer that refuses it.
+
+    A grant that declares allowedMetrics hides them. A missing caller is 403 and a failed or malformed read is 503,
+    on both API Gateway requests and direct invokes. Trusted internal forwarders must propagate caller identity.
+    """
+    context = event.get("requestContext") or {}
+    namespace = (event.get("pathParameters") or {}).get("namespaceId") or ""
+    try:
+        return metric_grant_read.allowed_metrics(context.get("authorizer") or {}, namespace) is not None, None
+    except metric_grant_read.NoCallerIdentityError:
+        return False, _error(403, "Access denied")
+    except metric_grant_read.GrantReadError:
+        return False, _error(503, _MSG_GRANT_UNAVAILABLE)
+
+
 _ONTOLOGIES = "/namespaces/{namespaceId}/ontologies"
 
 
@@ -308,6 +440,12 @@ def handler(event: dict, context) -> dict:
     if refusal is not None:
         return refusal
 
+    hide_governed = False
+    if (event.get("httpMethod"), resource) in _CONTAINED_READS:
+        hide_governed, refusal = _governed_visibility(event)
+        if refusal is not None:
+            return refusal
+
     operation = _IDEMPOTENT_POSTS.get(resource)
     if operation and event.get("httpMethod") == "POST":
         return idempotent_create(
@@ -316,10 +454,10 @@ def handler(event: dict, context) -> dict:
             operation=operation,
             headers=lambda: dict(_CORS_HEADERS),
         )
-    return _forward(event, timeout=_BACKEND_TIMEOUT_SECONDS)
+    return _forward(event, timeout=_BACKEND_TIMEOUT_SECONDS, hide_governed=hide_governed)
 
 
-def _forward(event: dict, *, timeout: float) -> dict:
+def _forward(event: dict, *, timeout: float, hide_governed: bool = False) -> dict:
     """Proxy one API Gateway event to the ontology-engine and return its response.
 
     ``timeout`` is the backend read timeout in seconds; a timeout is a 504.
@@ -339,7 +477,8 @@ def _forward(event: dict, *, timeout: float) -> dict:
     # early and overriding the authorizer-validated '?namespace=' set below.
     backend_path = _PATH_MAP.get(resource, resource)
     for key, val in path_params.items():
-        backend_path = backend_path.replace(f"{{{key}}}", quote(unquote(val), safe="/:"))
+        safe = "" if key in _QUOTED_PATH_PARAMS else "/:"
+        backend_path = backend_path.replace(f"{{{key}}}", quote(unquote(val), safe=safe))
 
     # Add namespace as query param (ontology-engine uses ?namespace=)
     namespace_id = path_params.get("namespaceId")
@@ -355,10 +494,7 @@ def _forward(event: dict, *, timeout: float) -> dict:
     qs = urlencode(filtered) if filtered else ""
     url = f"{ENDPOINT}{backend_path}" + (f"?{qs}" if qs else "")
 
-    # Forward request — preserve original content type for multipart uploads
-    event_headers = event.get("headers") or {}
-    content_type = event_headers.get("content-type") or event_headers.get("Content-Type") or "application/json"
-    headers = {"Content-Type": content_type}
+    headers = _backend_headers(event, hide_governed=hide_governed)
     data: bytes | None = None
     if event.get("isBase64Encoded") and body:
         data = base64.b64decode(body)
@@ -384,7 +520,7 @@ def _forward(event: dict, *, timeout: float) -> dict:
             resp_body = json.dumps({"message": _MSG_BACKEND_ERROR})
         return {
             "statusCode": e.code,
-            "headers": _CORS_HEADERS,
+            "headers": _error_headers(e),
             "body": resp_body,
         }
     except URLError as e:
@@ -397,6 +533,27 @@ def _forward(event: dict, *, timeout: float) -> dict:
         # A read timeout after the connection succeeded is raised bare.
         _log.warning("ontology_engine_timeout resource=%s", resource)
         return _error(504, _MSG_BACKEND_TIMEOUT)
+
+
+def _backend_headers(event: dict, *, hide_governed: bool) -> dict[str, str]:
+    """The client's content type, the authorizer's principal and, if hidden, the governed-metrics mark.
+
+    No other client header is forwarded.
+    """
+    event_headers = event.get("headers") or {}
+    content_type = event_headers.get("content-type") or event_headers.get("Content-Type") or "application/json"
+    headers = {"Content-Type": content_type}
+    # Who is acting, for audit fields (version createdBy, deployment requestedBy).
+    # Set from the authorizer's verdict, never copied from a client header; the ECS
+    # service is reachable only by first-party Lambdas in the Lambda security group.
+    # Percent-encoded because a principal may hold non-latin-1 characters or CR/LF,
+    # which urllib refuses to send; the engine decodes it.
+    principal = str(((event.get("requestContext") or {}).get("authorizer") or {}).get("principalId") or "")
+    if principal.strip():
+        headers["X-Coa-Principal"] = quote(principal, safe="@._+-")
+    if hide_governed:
+        headers[governed_visibility.HEADER] = governed_visibility.HIDDEN
+    return headers
 
 
 def _error(status: int, message: str) -> dict:

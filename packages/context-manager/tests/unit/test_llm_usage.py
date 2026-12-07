@@ -164,8 +164,8 @@ class TestRecordUsage:
             None,
             {},
             {"inputTokens": 7},
-            {"inputTokens": 7, "outputTokens": 3, "cacheReadInputTokens": 5},
-            {"inputTokens": 7, "outputTokens": 3, "cacheWriteInputTokens": 5},
+            {"inputTokens": 7, "outputTokens": 3, "cacheReadInputTokens": -1},
+            {"inputTokens": 7, "outputTokens": 3, "cacheWriteInputTokens": "5"},
             "7 tokens",
         ],
     )
@@ -174,6 +174,16 @@ class TestRecordUsage:
         record_usage(tracker, tracker.register_call("converse", SONNET), usage)
 
         assert tracker.snapshot().complete is False
+
+    def test_record_usage_counts_cache_tokens_as_input_and_stays_complete(self) -> None:
+        tracker = LlmUsageTracker()
+        usage = {"inputTokens": 7, "outputTokens": 3, "cacheReadInputTokens": 5, "cacheWriteInputTokens": 2}
+        record_usage(tracker, tracker.register_call("converse", SONNET), usage)
+
+        snapshot = tracker.snapshot()
+        assert snapshot.complete is True
+        assert snapshot.input_tokens == 14
+        assert snapshot.per_model[0].input_tokens == 14
 
     def test_record_usage_zero_cache_fields_are_ignored(self) -> None:
         tracker = LlmUsageTracker()

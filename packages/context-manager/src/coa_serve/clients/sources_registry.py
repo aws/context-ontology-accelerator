@@ -18,14 +18,18 @@ import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 import boto3
 import structlog
+from botocore.exceptions import BotoCoreError, ClientError
 from coa_common import resolve_namespace_id, resolve_region, sync_boto_config
-from coa_common.constants import GRAPH_BACKED_SUB_TYPES, StructuredBackend
+from coa_common.constants import GRAPH_BACKED_SUB_TYPES, StructuredBackend, is_source_leaving
 from coa_common.language_tags import LanguageTagError, canonicalize_language_tag, effective_namespace_language
+from coa_common.namespace_resolver import NamespaceNotFoundError
 from coa_common.neptune_endpoints import GRAPH_CLUSTER_CLAIM_SK, is_graph_cluster_claim_pk
+from coa_common.run_visibility import DEFAULT_READ_TIMEOUT_SECONDS, RunVisibility, resolve_run_visibility
 
 from ..query_utils import validate_namespace
 from ..tier2.table_qualifier import AMBIGUOUS_SOURCE
@@ -35,20 +39,42 @@ logger = structlog.get_logger(__name__)
 _IDENTIFIER_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
 _WORKGROUP_PATTERN = re.compile(r"^[a-zA-Z0-9._-]+$")
 _RESOLVE_TIMEOUT_S = 5.0
+# How long past the source-items read's own deadline the run-visibility wait gives up.
+_READ_TIMEOUT_MARGIN_SECONDS = 1.0
+# The run-visibility read runs on every document request, so it has threads of
+# its own and a client whose single attempt fits inside the read's deadline. It
+# keeps the default 2 attempts so that one throttle does not drop a request's
+# documents, so a retried page can hold its thread for about 6-7 s, past the 6 s
+# wait. A slow DynamoDB then holds a thread for seconds, not the ~20 s of the
+# default client, and never one of the default executor's, which the Cedar
+# admission check uses.
+_RUN_VISIBILITY_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="run-visibility")
+_RUN_VISIBILITY_CONNECT_TIMEOUT = 1
+_RUN_VISIBILITY_READ_TIMEOUT = 2
 _CACHE_TTL_S = 120.0
 # A failed Glue listing is retried sooner than a good one is refreshed: until it
 # is, every table it would have placed stays unplaced (and a cross-database query
 # is refused), so one throttle should not cost two minutes.
 _FAILED_LISTING_TTL_S = 15.0
-# Max SRC# records fetched per namespace query. If DynamoDB reports more results
-# beyond this page (LastEvaluatedKey present), callers that derive a zero-count
-# signal (get_source_composition) MUST treat the read as unknown, since a source
-# of the "missing" type could exist beyond the page.
-_QUERY_LIMIT = 50
+# The SRC# inventory read follows LastEvaluatedKey for at most _QUERY_MAX_PAGES
+# pages, each reading at most _QUERY_PAGE_SIZE rows or 1 MB, whichever comes
+# first. Rows are counted before the sourceType filter drops non-source rows, so
+# the ceiling bounds the read, not the sources kept. An inventory still unfinished
+# after the last page is uncertain: callers that derive a zero-count signal
+# (get_source_composition) or a SQL scope MUST treat it as unknown, since a
+# source of the "missing" type could exist beyond the last page read. The
+# truncation warning's rows_read tells the row limit (max_pages x page size) apart
+# from the 1 MB cap (fewer rows).
+_QUERY_PAGE_SIZE = 1000
+_QUERY_MAX_PAGES = 10
 # Upper bound on the number of namespaces held in the raw SRC# items cache. Keeps
 # a long-lived process from growing without bound under high namespace cardinality
 # (TTL alone only invalidates on read, it never evicts).
 _ITEMS_CACHE_MAX = 1024
+
+
+class SourceRegistryUnavailableError(RuntimeError):
+    """The registry did not answer (a timeout, an error, or no table configured): not the same as an unknown source."""
 
 
 class NamespaceLanguageUnavailableError(RuntimeError):
@@ -69,6 +95,7 @@ _SOURCE_TYPE_DOCUMENTS = "DOCUMENTS"
 _GLUE_SUB_TYPE = "GLUE_DATABASE"
 # Athena's root catalog, lower-cased as the scope comparison is.
 _ROOT_CATALOG_LC = "awsdatacatalog"
+
 
 # (namespace, sorted (glue catalog id, database) pairs) — see `_glue_table_owners`.
 _GlueListingKey = tuple[str, tuple[tuple[str, str], ...]]
@@ -113,6 +140,16 @@ class SourceComposition:
     unknown: bool = False
     structured_backends: frozenset[StructuredBackend] | None = field(default=None)
 
+    @property
+    def known_empty(self) -> bool:
+        """Whether the namespace is known to have no source at all (not merely unknown)."""
+        return not self.unknown and not self.has_structured_source and not self.has_unstructured_source
+
+    @classmethod
+    def empty_composition(cls) -> SourceComposition:
+        """A namespace that exists and has no source registered."""
+        return cls(has_structured_source=False, has_unstructured_source=False, structured_backends=frozenset())
+
     def __post_init__(self) -> None:
         """Derive ``structured_backends`` from ``has_structured_source`` when not given."""
         if self.structured_backends is None:
@@ -133,6 +170,16 @@ class SourceComposition:
             unknown=True,
             structured_backends=frozenset({StructuredBackend.SQL}),
         )
+
+
+def source_id_of(item: dict[str, Any]) -> str:
+    """The source record's own id: its ``sourceId``, else its ``SRC#<id>`` sort key.
+
+    The one rule the registry and the serve-layer read tools share for turning a
+    source record into its id, so a chunk's ingest ``doc_source_id`` is matched to
+    a source the same way everywhere. ``""`` when the record names neither.
+    """
+    return str(item.get("sourceId") or str(item.get("SK", "")).removeprefix("SRC#"))
 
 
 def _is_graph_source(item: dict[str, Any]) -> bool:
@@ -193,8 +240,16 @@ class SourcesRegistry:
         self._executor = executor
         if self._table_name or self._namespaces_table:
             self._dynamodb = boto3.resource("dynamodb", region_name=self._region, config=sync_boto_config())
+            self._visibility_dynamodb = boto3.resource(
+                "dynamodb",
+                region_name=self._region,
+                config=sync_boto_config(
+                    connect_timeout=_RUN_VISIBILITY_CONNECT_TIMEOUT, read_timeout=_RUN_VISIBILITY_READ_TIMEOUT
+                ),
+            )
         else:
             self._dynamodb = None
+            self._visibility_dynamodb = None
         self._ns_cache: dict[str, tuple[str, float]] = {}
         # Cache of the raw SRC# records per namespace, shared by every derived
         # signal. Bounded LRU; truncated/uncertain reads are never cached, so it
@@ -232,14 +287,44 @@ class SourcesRegistry:
         return bool(self._namespaces_table and self._dynamodb)
 
     def _resolve_ns(self, namespace: str) -> str:
-        """Resolve namespace name to UUID for DDB key construction."""
+        """Resolve namespace name to UUID for DDB key construction.
+
+        Echoes the input on failure (fail-closed for the binding re-check: a name
+        that is not a real UUID will not appear in a secret's `<prefix>:namespace`
+        tag, so the check refuses rather than bypasses). A genuine not-found
+        (``ValueError``) is echoed quietly; a transient or unexpected lookup
+        failure (throttling, a missing table, IAM) is logged with the namespace so
+        a registry outage is not mistaken downstream for a tag misconfiguration.
+        """
+        try:
+            return self._resolve_ns_for_lookup(namespace)
+        except Exception:
+            logger.warning("namespace_uuid_resolve_failed", namespace=namespace, exc_info=True)
+            return namespace
+
+    def _resolve_ns_for_lookup(self, namespace: str) -> str:
+        """Resolve a namespace for a source lookup, propagating backend failures."""
         if not self._namespaces_table or not self._dynamodb:
             return namespace
         try:
-            table = self._dynamodb.Table(self._namespaces_table)
-            return resolve_namespace_id(namespace, table)
-        except Exception:
+            return resolve_namespace_id(namespace, self._dynamodb.Table(self._namespaces_table))
+        except NamespaceNotFoundError:  # legacy source records can use an unreserved name directly
             return namespace
+        except (ClientError, BotoCoreError, ValueError) as exc:
+            raise SourceRegistryUnavailableError("namespace reservation is unavailable") from exc
+
+    async def resolve_namespace_uuid(self, namespace: str) -> str:
+        """Resolve a namespace name or UUID to its canonical UUID, off the event loop.
+
+        The secret's `<prefix>:namespace` tag lists namespace UUIDs, so the
+        direct-JDBC binding re-check (source_db._resolve_credentials) needs the
+        UUID, not the name a request may carry. Echoes the input when it cannot
+        resolve (no namespaces table, or a lookup error), matching :meth:`_resolve_ns`
+        — the binding check then fails closed because a non-UUID will not appear in
+        the tag.
+        """
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._executor, self._resolve_ns, namespace)
 
     async def namespace_exists(self, namespace: str) -> bool | None:
         """Return whether a namespace exists in the namespaces table.
@@ -253,7 +338,7 @@ class SourcesRegistry:
                         transient lookup failure or an unconfigured table never
                         blocks otherwise-valid queries.
 
-        Unlike ``_resolve_ns`` (which swallows a miss and echoes the input so
+        Unlike ``_resolve_ns_for_lookup`` (which echoes a confirmed missing name so
         downstream key construction still works), this distinguishes a genuine
         "not found" from "couldn't check" so the entrypoint can return a precise
         404 for an unknown namespace instead of silently resolving a query
@@ -265,7 +350,7 @@ class SourcesRegistry:
         table = self._dynamodb.Table(self._namespaces_table)
         try:
             ns_id = await loop.run_in_executor(self._executor, lambda: resolve_namespace_id(namespace, table))
-        except ValueError:
+        except NamespaceNotFoundError:
             # Name/UUID does not resolve to any namespace — a genuine "not found".
             return False
         except Exception:
@@ -347,21 +432,85 @@ class SourcesRegistry:
         validate_namespace(namespace)
         if not _IDENTIFIER_PATTERN.match(data_source_id):
             raise ValueError(f"Invalid data_source_id format: {data_source_id!r}")
-        ns_id = self._resolve_ns(namespace)
         loop = asyncio.get_running_loop()
         table = self._dynamodb.Table(self._table_name)
         try:
-            response = await asyncio.wait_for(
-                loop.run_in_executor(
+            async with asyncio.timeout(_RESOLVE_TIMEOUT_S):
+                ns_id = await loop.run_in_executor(self._executor, self._resolve_ns_for_lookup, namespace)
+                response = await loop.run_in_executor(
                     self._executor,
                     lambda: table.get_item(Key={"PK": f"NS#{ns_id}", "SK": f"SRC#{data_source_id}"}),
-                ),
-                timeout=_RESOLVE_TIMEOUT_S,
-            )
+                )
+        except SourceRegistryUnavailableError:
+            logger.warning("sources_registry_namespace_unavailable", op="get_source", namespace=namespace)
+            return {}
         except TimeoutError:
             logger.warning("sources_registry_timeout", op="get_source", namespace=namespace)
             return {}
         return response.get("Item", {})
+
+    async def lookup_source(self, namespace: str, data_source_id: str) -> dict[str, Any]:
+        """A source record, ``{}`` only when the registry answered and holds no such source.
+
+        get_source answers ``{}`` on a timeout too, and its callers fail open on that; a caller that must tell a
+        source that is gone from a registry that did not answer (a delete) reads this instead.
+
+        Raises:
+            SourceRegistryUnavailableError: a timeout, a DynamoDB error, or no table configured.
+        """
+        if not self.available:
+            raise SourceRegistryUnavailableError("no sources table is configured")
+        validate_namespace(namespace)
+        if not _IDENTIFIER_PATTERN.match(data_source_id):
+            raise ValueError(f"Invalid data_source_id format: {data_source_id!r}")
+        loop = asyncio.get_running_loop()
+        table = self._dynamodb.Table(self._table_name)
+        try:
+            async with asyncio.timeout(_RESOLVE_TIMEOUT_S):
+                ns_id = await loop.run_in_executor(self._executor, self._resolve_ns_for_lookup, namespace)
+                response = await loop.run_in_executor(
+                    self._executor,
+                    lambda: table.get_item(Key={"PK": f"NS#{ns_id}", "SK": f"SRC#{data_source_id}"}),
+                )
+        except Exception as exc:
+            logger.warning("sources_registry_unavailable", op="lookup_source", error=type(exc).__name__)
+            raise SourceRegistryUnavailableError(type(exc).__name__) from exc
+        item: dict[str, Any] = response.get("Item", {})
+        return item
+
+    async def admission_source(self, namespace: str, data_source_id: str) -> dict[str, Any]:
+        """Strongly read one source for a final query-admission decision.
+
+        This is intentionally separate from the ordinary cached/eventually
+        consistent readers. A lifecycle transition must be visible before SQL
+        submission, or the admission boundary could reuse an ACTIVE row after
+        the source has started leaving.
+
+        Raises:
+            SourceRegistryUnavailableError: the registry did not answer.
+        """
+        if not self.available:
+            raise SourceRegistryUnavailableError("no sources table is configured")
+        validate_namespace(namespace)
+        if not _IDENTIFIER_PATTERN.match(data_source_id):
+            raise ValueError(f"Invalid data_source_id format: {data_source_id!r}")
+        loop = asyncio.get_running_loop()
+        table = self._dynamodb.Table(self._table_name)
+        try:
+            async with asyncio.timeout(_RESOLVE_TIMEOUT_S):
+                ns_id = await loop.run_in_executor(self._executor, self._resolve_ns_for_lookup, namespace)
+                response = await loop.run_in_executor(
+                    self._executor,
+                    lambda: table.get_item(
+                        Key={"PK": f"NS#{ns_id}", "SK": f"SRC#{data_source_id}"},
+                        ConsistentRead=True,
+                    ),
+                )
+        except Exception as exc:
+            logger.warning("sources_registry_unavailable", op="admission_source", error=type(exc).__name__)
+            raise SourceRegistryUnavailableError(type(exc).__name__) from exc
+        item: dict[str, Any] = response.get("Item", {})
+        return item
 
     async def get_graph_cluster_claim(self, claim_pk: str) -> dict[str, Any]:
         """Fetch a Neptune cluster's claim row, ``{}`` when there is none; reads no other row."""
@@ -383,11 +532,19 @@ class SourcesRegistry:
             return {}
         return response.get("Item") or {}
 
-    async def _query_sources(self, namespace: str) -> list[dict[str, Any]] | None:
+    async def _query_sources(
+        self,
+        namespace: str,
+        *,
+        use_cache: bool = True,
+        consistent: bool = False,
+    ) -> list[dict[str, Any]] | None:
         """Shared, cached DDB query for the SRC# records under a namespace.
 
         Returns the complete list of source items, or ``None`` when the result is
-        uncertain — timeout, error, OR a truncated (paginated) response. Callers
+        uncertain — timeout, error, OR an inventory still unfinished after
+        ``_QUERY_MAX_PAGES`` query pages (each reading at most ``_QUERY_PAGE_SIZE`` rows
+        or 1 MB, whichever comes first). Callers
         must treat ``None`` as "no reliable info" and fail toward running/keeping
         everything rather than dropping a tier or a source.
 
@@ -399,57 +556,105 @@ class SourcesRegistry:
         if not self.available:
             return None
 
-        cached = self._items_cache.get(namespace)
-        if cached is not None:
-            items, ts = cached
-            if time.monotonic() - ts < _CACHE_TTL_S:
-                self._items_cache.move_to_end(namespace)  # LRU touch
-                return items
+        cached_items = self._cached_source_items(namespace, use_cache)
+        if cached_items is not None:
+            return cached_items
 
         validate_namespace(namespace)
-        ns_id = self._resolve_ns(namespace)
         loop = asyncio.get_running_loop()
         table = self._dynamodb.Table(self._table_name)
+        items: list[dict[str, Any]] = []
+        rows_read = 0
+        last_key: dict[str, Any] | None = None
         try:
-            response = await asyncio.wait_for(
-                loop.run_in_executor(
-                    self._executor,
-                    lambda: table.query(
-                        KeyConditionExpression="PK = :pk AND begins_with(SK, :prefix)",
-                        ExpressionAttributeValues={
-                            ":pk": f"NS#{ns_id}",
-                            ":prefix": "SRC#",
-                        },
-                        Limit=_QUERY_LIMIT,
-                    ),
-                ),
-                timeout=_RESOLVE_TIMEOUT_S,
-            )
+            async with asyncio.timeout(_RESOLVE_TIMEOUT_S):
+                ns_id = await loop.run_in_executor(self._executor, self._resolve_ns_for_lookup, namespace)
+                query_kwargs = self._source_query_kwargs(ns_id, consistent)
+                for _ in range(_QUERY_MAX_PAGES):
+                    page_kwargs = {**query_kwargs, "ExclusiveStartKey": last_key} if last_key else query_kwargs
+                    response = await loop.run_in_executor(self._executor, partial(table.query, **page_kwargs))
+                    items.extend(response.get("Items", []))
+                    rows_read += response.get("ScannedCount", 0)
+                    last_key = response.get("LastEvaluatedKey")
+                    if not last_key:
+                        break
+        except SourceRegistryUnavailableError:
+            logger.warning("sources_registry_namespace_unavailable", op="_query_sources", namespace=namespace)
+            return None
         except TimeoutError:
             logger.warning("sources_registry_timeout", op="_query_sources", namespace=namespace)
             return None
-
-        # Authoritative truncation signal: DynamoDB sets LastEvaluatedKey when more
-        # records exist beyond this page (either the Limit or the 1 MB page cap was
-        # hit). Deriving a zero-count from a partial page could wrongly skip a tier,
-        # so treat truncation as uncertain (None) and do NOT cache it.
-        if response.get("LastEvaluatedKey"):
-            # Include the returned count so operators can distinguish "many small
-            # sources hit the Limit" from "few large items hit the 1 MB page cap".
+        except Exception as exc:
             logger.warning(
-                "sources_query_truncated",
+                "sources_registry_unavailable",
+                op="_query_sources",
                 namespace=namespace,
-                limit=_QUERY_LIMIT,
-                items_returned=len(response.get("Items", [])),
+                error=type(exc).__name__,
             )
             return None
 
-        items = response.get("Items", [])
-        self._items_cache[namespace] = (items, time.monotonic())
-        self._items_cache.move_to_end(namespace)
-        while len(self._items_cache) > _ITEMS_CACHE_MAX:
-            self._items_cache.popitem(last=False)  # evict least-recently-used
+        # A LastEvaluatedKey after the last allowed page means records remain unread.
+        # Deriving a zero-count from a partial inventory could wrongly skip a tier,
+        # so treat it as uncertain (None) and do NOT cache it.
+        if last_key:
+            logger.warning(
+                "sources_query_truncated",
+                namespace=namespace,
+                max_pages=_QUERY_MAX_PAGES,
+                rows_read=rows_read,
+                items_returned=len(items),
+            )
+            return None
+
+        if use_cache:
+            self._items_cache[namespace] = (items, time.monotonic())
+            self._items_cache.move_to_end(namespace)
+            while len(self._items_cache) > _ITEMS_CACHE_MAX:
+                self._items_cache.popitem(last=False)  # evict least-recently-used
         return items
+
+    def _cached_source_items(self, namespace: str, use_cache: bool) -> list[dict[str, Any]] | None:
+        """Return a fresh cached inventory, or ``None`` when bypassed/stale/absent."""
+        if not use_cache:
+            return None
+        cached = self._items_cache.get(namespace)
+        if cached is None:
+            return None
+        items, ts = cached
+        if time.monotonic() - ts >= _CACHE_TTL_S:
+            return None
+        self._items_cache.move_to_end(namespace)
+        return items
+
+    @staticmethod
+    def _source_query_kwargs(namespace_id: str, consistent: bool) -> dict[str, Any]:
+        """Build the complete-inventory query, opting into strong reads for admission.
+
+        A SRC# row with no ``sourceType`` is not a source: it is what a status write
+        leaves when it lands after the source was deleted. The sources list API never
+        shows one (its ByNamespace index needs ``namespaceId`` and ``createdAt``, which
+        such a row lacks), and no serve reader could use one.
+        """
+        kwargs: dict[str, Any] = {
+            "KeyConditionExpression": "PK = :pk AND begins_with(SK, :prefix)",
+            "FilterExpression": "attribute_exists(sourceType)",
+            "ExpressionAttributeValues": {":pk": f"NS#{namespace_id}", ":prefix": "SRC#"},
+            "Limit": _QUERY_PAGE_SIZE,
+        }
+        if consistent:
+            kwargs["ConsistentRead"] = True
+        return kwargs
+
+    async def list_sources(self, namespace: str) -> list[dict[str, Any]] | None:
+        """Every source record of ``namespace``, or None when the read is uncertain (see ``_query_sources``).
+
+        Used by the metric service to resolve an imported file's sources by name.
+        """
+        return await self._query_sources(namespace)
+
+    async def admission_source_inventory(self, namespace: str) -> list[dict[str, Any]] | None:
+        """Strongly read the complete uncached inventory used for SQL admission."""
+        return await self._query_sources(namespace, use_cache=False, consistent=True)
 
     async def find_database_source(self, namespace: str) -> dict[str, Any]:
         """Find the first DATABASE source in a namespace.
@@ -478,6 +683,49 @@ class SourcesRegistry:
         if items is None:
             return None
         return [item for item in items if item.get("sourceType") == _SOURCE_TYPE_DOCUMENTS]
+
+    async def run_visibility(self, namespace: str) -> RunVisibility:
+        """Which ingestion runs the document readers may return for one request.
+
+        Reads the namespace's source items afresh, every page, strongly consistent,
+        and never from the TTL cache above: answers switch to a new run as soon as
+        its source commits. A namespace that cannot be resolved, or whose items
+        cannot be read in time, gives an ``UNAVAILABLE`` view. Only a programming
+        error raises; the request scope then fails closed.
+        """
+        if not self.available:
+            return RunVisibility.unavailable("sources table is not configured")
+        loop = asyncio.get_running_loop()
+        # The read checks its deadline between pages. This bounds the namespace
+        # lookup and one slow page too, a little later, so the read's own deadline
+        # and its log usually come first.
+        timeout = DEFAULT_READ_TIMEOUT_SECONDS + _READ_TIMEOUT_MARGIN_SECONDS
+        try:
+            view = await asyncio.wait_for(
+                loop.run_in_executor(_RUN_VISIBILITY_EXECUTOR, self._read_run_visibility, namespace),
+                timeout=timeout,
+            )
+        except TimeoutError:
+            logger.warning("run_visibility_read_timed_out", namespace=namespace, timeout_seconds=timeout)
+            return RunVisibility.unavailable(f"source items not read within {timeout:g} s")
+        if view.deleting_source_ids or view.reason:
+            logger.info("run_visibility_resolved", namespace=namespace, **view.summary())
+        return view
+
+    def _read_run_visibility(self, namespace: str) -> RunVisibility:
+        try:
+            namespace_id = self._namespace_id_strict(namespace)
+        except (ValueError, ClientError, BotoCoreError) as exc:  # not found, or the lookup failed
+            logger.warning("run_visibility_namespace_unresolved", namespace=namespace, exc_info=exc)
+            return RunVisibility.unavailable(f"namespace not resolved: {type(exc).__name__}")
+        return resolve_run_visibility(self._visibility_dynamodb.Table(self._table_name), namespace_id)
+
+    def _namespace_id_strict(self, namespace: str) -> str:
+        # Unlike ``_resolve_ns_for_lookup``, an absent reservation raises: reading the wrong PK would make a
+        # namespace look as if it had no document sources.
+        if self._namespaces_table:
+            return resolve_namespace_id(namespace, self._visibility_dynamodb.Table(self._namespaces_table))
+        return namespace
 
     async def find_sole_database_source(self, namespace: str) -> dict[str, Any] | None:
         """Find the sole DATABASE source in a namespace, or None if ambiguous.
@@ -522,7 +770,72 @@ class SourcesRegistry:
             return 0
         return sum(1 for item in items if _is_sql_source(item))
 
-    async def sql_namespace_scope(self, namespace: str) -> SQLNamespaceScope | None:
+    async def _sql_scope_source_rows(self, namespace: str, *, fresh: bool) -> list[dict[str, Any]] | None:
+        """Return a complete source inventory, freshly point-read when required."""
+        items = await (self.admission_source_inventory(namespace) if fresh else self._query_sources(namespace))
+        if items is None:
+            logger.warning("sql_namespace_scope_unavailable", namespace=namespace)
+            return None
+        if not fresh:
+            return items
+        source_ids = [source_id_of(item) for item in items if _is_sql_source(item)]
+        if not source_ids or any(not source_id for source_id in source_ids):
+            logger.warning("sql_namespace_scope_identity_unavailable", namespace=namespace)
+            return None
+        try:
+            refreshed = await asyncio.gather(*(self.admission_source(namespace, source_id) for source_id in source_ids))
+        except SourceRegistryUnavailableError:
+            logger.warning("sql_namespace_scope_refresh_unavailable", namespace=namespace)
+            return None
+        if any(not item for item in refreshed):
+            logger.warning("sql_namespace_scope_refresh_missing", namespace=namespace)
+            return None
+        return refreshed
+
+    def _add_sql_scope_source(
+        self,
+        item: dict[str, Any],
+        namespace: str,
+        native_databases: set[str],
+        federated_catalog_schemas: set[tuple[str, str]],
+    ) -> None:
+        """Add one proven queryable source's physical SQL identities to the scope."""
+        if not _is_sql_source(item) or item.get("queryable") is not True or is_source_leaving(item):
+            return
+
+        catalog = str(item.get("athenaDataCatalogName") or "").lower()
+        # Legacy Glue records may carry `athenaDataCatalogName = AwsDataCatalog`.
+        # Such a record stays on the native database path below.
+        legacy_root_glue = catalog == _ROOT_CATALOG_LC and item.get("sourceSubType") == _GLUE_SUB_TYPE
+        if catalog and not legacy_root_glue:
+            for schema in item.get("discoveredSchemas") or []:
+                schema_name = str(schema).lower()
+                if _IDENTIFIER_PATTERN.fullmatch(catalog) and _IDENTIFIER_PATTERN.fullmatch(schema_name):
+                    federated_catalog_schemas.add((catalog, schema_name))
+            return
+
+        config = self.parse_configuration(item)
+        database = str(
+            item.get("athenaDatabase") or item.get("glueDatabaseName") or config.get("databaseName") or ""
+        ).lower()
+        if legacy_root_glue and _glue_database_mismatch(item, database, namespace):
+            return
+
+        glue_catalog = str(item.get("athenaCatalog") or "").lower()
+        if glue_catalog and glue_catalog != _ROOT_CATALOG_LC:
+            if item.get("athenaCatalogOwnershipVerified") is True:
+                if _IDENTIFIER_PATTERN.fullmatch(glue_catalog) and _IDENTIFIER_PATTERN.fullmatch(database):
+                    federated_catalog_schemas.add((glue_catalog, database))
+                return
+            logger.warning(
+                "sql_namespace_scope_unverified_catalog_skipped",
+                namespace=namespace,
+                athena_catalog=glue_catalog,
+            )
+        if _IDENTIFIER_PATTERN.fullmatch(database):
+            native_databases.add(database)
+
+    async def sql_namespace_scope(self, namespace: str, *, fresh: bool = False) -> SQLNamespaceScope | None:
         """Return the physical SQL objects registered to ``namespace``.
 
         ``None`` means the source inventory is unavailable or incomplete and must
@@ -530,64 +843,14 @@ class SourcesRegistry:
         safely authorize a qualified reference: it could omit an owned source, but
         allowing on uncertainty would allow a cross-namespace catalog reference.
         """
-        items = await self._query_sources(namespace)
+        items = await self._sql_scope_source_rows(namespace, fresh=fresh)
         if items is None:
-            logger.warning("sql_namespace_scope_unavailable", namespace=namespace)
             return None
 
         native_databases: set[str] = set()
         federated_catalog_schemas: set[tuple[str, str]] = set()
         for item in items:
-            if not _is_sql_source(item) or item.get("queryable") is False:
-                continue
-
-            catalog = str(item.get("athenaDataCatalogName") or "").lower()
-            # Legacy Glue records may carry `athenaDataCatalogName = AwsDataCatalog`.
-            # validate_namespace_sql_scope checks an `awsdatacatalog` reference only
-            # against `native_databases`, so such a record falls through to the
-            # native path below, which authorizes its own `athenaDatabase`. Limited
-            # to Glue records: a connector that carried this value would otherwise be
-            # granted a root database it never owned.
-            legacy_root_glue = catalog == _ROOT_CATALOG_LC and item.get("sourceSubType") == _GLUE_SUB_TYPE
-            if catalog and not legacy_root_glue:
-                for schema in item.get("discoveredSchemas") or []:
-                    schema_name = str(schema).lower()
-                    if _IDENTIFIER_PATTERN.fullmatch(catalog) and _IDENTIFIER_PATTERN.fullmatch(schema_name):
-                        federated_catalog_schemas.add((catalog, schema_name))
-                continue
-
-            config = self.parse_configuration(item)
-            database = str(
-                item.get("athenaDatabase") or item.get("glueDatabaseName") or config.get("databaseName") or ""
-            ).lower()
-            if legacy_root_glue and _glue_database_mismatch(item, database, namespace):
-                continue
-
-            # A native Glue source can sit in a non-root Athena catalog recorded in
-            # ``athenaCatalog``; the executor addresses it as
-            # ``<athenaCatalog>.<database>.<table>``, so authorize it under that
-            # catalog, keyed by the Glue database. A root ``athenaCatalog`` stays on
-            # the native-database path below.
-            glue_catalog = str(item.get("athenaCatalog") or "").lower()
-            if glue_catalog and glue_catalog != _ROOT_CATALOG_LC:
-                # Authorize the nested catalog only when source-create recorded that
-                # its ownership was verified: `athenaCatalog` derives from a
-                # caller-supplied `catalogId`, so a row without the marker falls
-                # through to the native-database path (fail closed).
-                if item.get("athenaCatalogOwnershipVerified") is True:
-                    if _IDENTIFIER_PATTERN.fullmatch(glue_catalog) and _IDENTIFIER_PATTERN.fullmatch(database):
-                        federated_catalog_schemas.add((glue_catalog, database))
-                    continue
-                logger.warning(
-                    "sql_namespace_scope_unverified_catalog_skipped",
-                    namespace=namespace,
-                    athena_catalog=glue_catalog,
-                )
-                # Fall through: keep the source addressable via its native database
-                # under the default catalog rather than dropping it entirely.
-
-            if _IDENTIFIER_PATTERN.fullmatch(database):
-                native_databases.add(database)
+            self._add_sql_scope_source(item, namespace, native_databases, federated_catalog_schemas)
 
         return SQLNamespaceScope(
             native_databases=frozenset(native_databases),
@@ -604,7 +867,11 @@ class SourcesRegistry:
         items = await self._query_sources(namespace)
         out: dict[str, tuple[str, str]] = {}
         for item in items or []:
-            if item.get("sourceType") != _SOURCE_TYPE_DATABASE or item.get("queryable") is False:
+            if (
+                item.get("sourceType") != _SOURCE_TYPE_DATABASE
+                or item.get("queryable") is False
+                or is_source_leaving(item)
+            ):
                 continue
             if item.get("sourceSubType") != _GLUE_SUB_TYPE:
                 continue
@@ -618,7 +885,7 @@ class SourcesRegistry:
             if _glue_database_mismatch(item, database, namespace):
                 # Not placeable under `database`: the executor queries a different one.
                 continue
-            source_id = str(item.get("sourceId") or str(item.get("SK", "")).removeprefix("SRC#"))
+            source_id = source_id_of(item)
             if source_id and _IDENTIFIER_PATTERN.fullmatch(database):
                 out[source_id] = (str(config.get("catalogId") or ""), database)
         return out
@@ -814,8 +1081,11 @@ class SourcesRegistry:
             return SourceComposition.unknown_composition()
 
         if not items:
-            # No SRC# records is ambiguous (empty namespace or unresolvable name),
-            # not a zero-sources signal, so fail open.
+            # No SRC# records alone is ambiguous (an empty namespace, or a name that
+            # does not resolve). Only a namespace confirmed to exist is known-empty;
+            # anything else fails open.
+            if await self.namespace_exists(namespace) is True:
+                return SourceComposition.empty_composition()
             return SourceComposition.unknown_composition()
 
         has_structured_source = any(item.get("sourceType") == _SOURCE_TYPE_DATABASE for item in items)
@@ -851,20 +1121,17 @@ class SourcesRegistry:
                 return value
 
         validate_namespace(namespace)
-        ns_id = self._resolve_ns(namespace)
         loop = asyncio.get_running_loop()
         table = self._dynamodb.Table(self._namespaces_table)
         try:
-            response = await asyncio.wait_for(
-                loop.run_in_executor(
+            async with asyncio.timeout(_RESOLVE_TIMEOUT_S):
+                ns_id = await loop.run_in_executor(self._executor, self._resolve_ns_for_lookup, namespace)
+                response = await loop.run_in_executor(
                     self._executor,
                     lambda: table.get_item(
-                        Key={"PK": f"NS#{ns_id}", "SK": "METADATA"},
-                        ProjectionExpression="athenaWorkgroupName",
+                        Key={"PK": f"NS#{ns_id}", "SK": "METADATA"}, ProjectionExpression="athenaWorkgroupName"
                     ),
-                ),
-                timeout=_RESOLVE_TIMEOUT_S,
-            )
+                )
         except TimeoutError:
             logger.warning("sources_registry_timeout", op="resolve_workgroup", namespace=namespace)
             return ""

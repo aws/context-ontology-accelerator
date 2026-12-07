@@ -18,6 +18,7 @@ from collections import deque
 from types import SimpleNamespace
 
 import pytest
+from coa_common.run_visibility import RunVisibility, build_run_visibility, cypher_predicate, opensearch_filter
 from coa_serve.models import InvokeRequest
 from coa_serve.tier3.agentic import AgenticBudgetConfig
 from coa_serve.tier3.agentic.budget import BudgetClock
@@ -29,12 +30,14 @@ from coa_serve.tier3.agentic.planner import BedrockStepPlanner
 from coa_serve.tier3.agentic.retriever import AgenticRetriever
 from coa_serve.tier3.agentic.tools import graph_tool as gt
 from coa_serve.tier3.agentic.tools.base import ToolResult
-from coa_serve.tier3.agentic.tools.document_tool import ReadDocumentTool, document_ref
+from coa_serve.tier3.agentic.tools.document_tool import ReadDocumentTool, document_ref, match_already_read
 from coa_serve.tier3.agentic.tools.find_documents_tool import FindDocumentsTool, build_find_documents_tool
 from coa_serve.tier3.agentic.tools.registry import ToolRegistry
 from coa_serve.tier3.synthesizer import SynthesisResult
 from coa_serve.tier3.vector_retriever import ChunkResult
 from coa_serve.trace import TraceCollector
+
+from .run_view_helpers import committed_view
 
 pytestmark = pytest.mark.unit
 
@@ -66,9 +69,11 @@ class FakeGraph:
 class FakeVector:
     def __init__(self, hits=None, raises=None) -> None:
         self.hits, self.raises, self.calls = hits or [], raises, []
+        self.source_filters: list = []
 
-    async def phrase_search(self, phrases, *, index, size=50):
+    async def phrase_search(self, phrases, *, index, size=50, source_filter=None):
         self.calls.append((list(phrases), index, size))
+        self.source_filters.append(source_filter)
         if self.raises:
             raise self.raises
         return self.hits
@@ -143,6 +148,77 @@ class TestFindDocuments:
         tool = _tool(FakeGraph([_row("x", "other/secret.txt", "c1"), _row("x", "docs/ok.txt", "c2")]))
         result = await tool.invoke(namespace=NS, terms=["x1"])
         assert [m["source_key"] for m in result.items] == ["docs/ok.txt"]
+
+    @pytest.mark.asyncio
+    async def test_single_owner_match_carries_bucket_and_is_read_by_source_key(self):
+        # A match for a key one source owns carries that bucket. A read by
+        # source_key records its window under the bucket, so the match — which
+        # also carries a graph source id — must still see it as already read.
+        tool = _tool(FakeGraph([_row("Acme", "docs/a.txt", "c1")]))
+        result = await tool.invoke(namespace=NS, terms=["Acme"])
+        match = result.items[0]
+        assert match["bucket"] == BUCKET
+        window = ChunkResult(
+            chunk_id=f"doc:{BUCKET}/docs/a.txt@0",
+            text="[Source document docs/a.txt: characters 0-100 of 300]\nx",
+            source_doc="docs/a.txt",
+            relevance_score=1.0,
+        )
+        assert match_already_read(match, [window]) is True
+
+    @pytest.mark.asyncio
+    async def test_keeps_two_sources_holding_the_same_key_apart(self):
+        # Two DOCUMENTS sources on different buckets both hold reports/annual.txt
+        # and both mention the term. They are distinct documents: pooled by
+        # (source, key), they stay apart and each is labelled with its own source.
+        sources = [
+            {
+                "sourceType": "DOCUMENTS",
+                "sourceId": "src-a",
+                "sourceBucketArn": "arn:aws:s3:::bucket-a",
+                "s3Prefixes": ["reports/"],
+            },
+            {
+                "sourceType": "DOCUMENTS",
+                "sourceId": "src-b",
+                "sourceBucketArn": "arn:aws:s3:::bucket-b",
+                "s3Prefixes": ["reports/"],
+            },
+        ]
+
+        def row(source):
+            return {
+                "term": "Acme",
+                "quality": 2,
+                "label": "Acme",
+                "class": "Org",
+                "chunk": f"c-{source}",
+                "text": f"Acme mention in {source}",
+                "source": source,
+                "key": "reports/annual.txt",
+            }
+
+        tool = _tool(FakeGraph([row("aws:a"), row("aws:b")]), sources=sources)
+        result = await tool.invoke(namespace=NS, terms=["Acme"])
+        assert len(result.items) == 2
+        assert all(m["source_key"] == "reports/annual.txt" for m in result.items)
+        assert {m["source_id"] for m in result.items} == {"aws:a", "aws:b"}
+        # Ambiguous key: no single owning bucket is stamped on either match.
+        assert all(m["bucket"] == "" for m in result.items)
+        # Neither mention can name one bucket, so neither carries a bucket-qualified URI.
+        assert result.chunks and all(c.uri == "" for c in result.chunks)
+        # They stay apart in the context too, and the planner sees each by its doc_id.
+        ctx = AccumulatedContext()
+        ctx.add_document_matches(list(result.items))
+        assert {m["source_id"] for m in ctx.document_matches} == {"aws:a", "aws:b"}
+        summary = BedrockStepPlanner._matches_summary(ctx)
+        assert "doc_id=aws:a" in summary and "doc_id=aws:b" in summary
+
+    def test_a_match_without_a_source_id_is_listed_by_key_alone(self):
+        ctx = AccumulatedContext()
+        ctx.add_document_matches([{"source_key": "docs/a.txt", "matched_terms": ["x"], "rank_key": (1,)}])
+        summary = BedrockStepPlanner._matches_summary(ctx)
+        assert "source_key=docs/a.txt [" in summary and "doc_id=" not in summary
 
     @pytest.mark.asyncio
     async def test_refuses_without_source_inventory(self):
@@ -247,6 +323,57 @@ class TestChannels:
         assert rows[0]["term"] == "Dispute 17601"  # mapped back to the caller's spelling
         captured.clear()
         assert await tool.find_entity_mentions(NS, ["", "  "]) == [] and captured == {}
+
+    @pytest.mark.asyncio
+    async def test_graph_mention_query_available_view_filters_the_mention_source(self, monkeypatch, bind_run_view):
+        tool = gt.GraphTraversalTool("neptune-db://host:8182")
+        captured = {}
+
+        async def fake_run(cypher, params):
+            captured.update(cypher=cypher, params=params)
+            return []
+
+        monkeypatch.setattr(tool, "_run_cypher", fake_run)
+        monkeypatch.setattr(gt.GraphTraversalTool, "_format_label", staticmethod(lambda ns, label: f"`{label}{ns}`"))
+        bind_run_view(_VIEW, namespace=NS)
+
+        await tool.find_entity_mentions(NS, ["Dispute 17601"])
+
+        predicate, predicate_params = cypher_predicate(_VIEW, variable="src")
+        assert f"WHERE {predicate}" in captured["cypher"]
+        assert captured["params"] == {"terms": ["dispute 17601"], "entity_class": "", **predicate_params}
+
+
+# ── committed-run view ─────────────────────────────────────────────
+
+_VIEW = committed_view()
+
+
+class TestFindDocumentsCommittedRuns:
+    @pytest.mark.asyncio
+    async def test_invoke_available_view_filters_the_keyword_channel(self, bind_run_view):
+        graph, vector = FakeGraph([]), FakeVector([])
+        bind_run_view(_VIEW, namespace=NS)
+
+        await _tool(graph=graph, vector=vector).invoke(namespace=NS, terms=["Dispute 17601"])
+
+        assert vector.source_filters == [opensearch_filter(_VIEW)]
+        assert len(graph.calls) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("view_name", "degraded_reason"),
+        [("unavailable", "source_inventory_unavailable"), ("no-document-sources", "")],
+    )
+    async def test_invoke_view_without_predicate_runs_no_channel(self, bind_run_view, view_name, degraded_reason):
+        view = RunVisibility.unavailable("read failed") if view_name == "unavailable" else build_run_visibility([])
+        graph, vector = FakeGraph([_row("Dispute 17601", "docs/a.txt", "c1")]), FakeVector([])
+        bind_run_view(view, namespace=NS)
+
+        result = await _tool(graph=graph, vector=vector).invoke(namespace=NS, terms=["Dispute 17601"])
+
+        assert result.chunks == () and graph.calls == [] and vector.calls == []
+        assert result.degraded_reason == degraded_reason
 
 
 # ── context + controller ───────────────────────────────────────────
@@ -458,6 +585,18 @@ class TestRetrieverWiring:
         assert [s.status for s in trace.steps if s.step == "find_documents_preload"] == ["success"]
 
     @pytest.mark.asyncio
+    async def test_on_unreadable_source_list_marks_the_preload_degraded(self, bind_run_view):
+        bind_run_view(RunVisibility.unavailable("read failed"), namespace=NS)
+        graph = FakeGraph([_row("ACME-42", "docs/a.txt", "c1")])
+        trace = TraceCollector()
+        result = await _retriever(_tool(graph), _Decomposer(["ACME-42"]), _Ctl(), _Synth()).resolve(
+            "q", NS, trace=trace, options={"entityRouting": True}
+        )
+        assert graph.calls == []
+        assert [s.status for s in trace.steps if s.step == "find_documents_preload"] == ["degraded"]
+        assert {"source": "find_documents", "reason": "source_inventory_unavailable"} in result.degraded_sources
+
+    @pytest.mark.asyncio
     async def test_on_without_terms_skips_preload(self):
         graph = FakeGraph()
         trace = TraceCollector()
@@ -515,3 +654,77 @@ def test_option_validation():
     assert InvokeRequest(query="q", namespace=NS, options={"entityRouting": True}).options
     with pytest.raises(ValueError):
         InvokeRequest(query="q", namespace=NS, options={"entityRouting": "yes"})
+
+
+# ── _merge pooling by (source, key) ────────────────────────────────
+
+
+def _kw_hit(source_id, key, chunk, matched, text="raw", score=1.0):
+    return {
+        "chunk_id": chunk,
+        "source_id": source_id,
+        "source_s3_key": key,
+        "text": text,
+        "score": score,
+        "matched": matched,
+    }
+
+
+class TestMergePooling:
+    def test_graph_and_keyword_hit_for_one_document_merge(self):
+        # Same source id and key from both channels: one document, pooled terms and
+        # mentions (a graph mention chunk and a keyword mention chunk).
+        docs = FindDocumentsTool._merge(
+            ["Acme"],
+            [_row("Acme", "docs/a.txt", "c1")],
+            [_kw_hit("aws:s", "docs/a.txt", "c2", [0])],
+        )
+        assert len(docs) == 1
+        doc = docs[0]
+        assert (doc["source_id"], doc["source_key"]) == ("aws:s", "docs/a.txt")
+        assert doc["terms"] == {"Acme"} and set(doc["chunks"]) == {"c1", "c2"}
+
+    def test_two_sources_sharing_a_key_stay_two_documents(self):
+        # Same key, two DIFFERENT source ids: two distinct documents.
+        docs = FindDocumentsTool._merge(
+            ["Acme"],
+            [],
+            [_kw_hit("aws:a", "docs/a.txt", "c1", [0]), _kw_hit("aws:b", "docs/a.txt", "c2", [0])],
+        )
+        assert {(d["source_id"], d["source_key"]) for d in docs} == {("aws:a", "docs/a.txt"), ("aws:b", "docs/a.txt")}
+
+    def test_unsourced_keyword_hit_stays_apart_from_a_sourced_one(self):
+        # Decision pinned: an empty source_id attributes to no source, so it is NOT
+        # folded into a sourced document for the same key — it is its own,
+        # explicitly unsourced entry rather than silently claimed for the wrong one.
+        docs = FindDocumentsTool._merge(
+            ["Acme"],
+            [_row("Acme", "docs/a.txt", "c1")],
+            [_kw_hit("", "docs/a.txt", "c2", [0])],
+        )
+        assert {(d["source_id"], d["source_key"]) for d in docs} == {("aws:s", "docs/a.txt"), ("", "docs/a.txt")}
+
+
+# ── planner ALREADY READ is source-aware ───────────────────────────
+
+
+class TestMatchesSummaryReadState:
+    def test_reading_one_shared_key_document_leaves_its_sibling_unread(self):
+        # Two sources hold reports/annual.txt; a window was read under aws:a's
+        # doc_id. Only aws:a is ALREADY READ — aws:b must still read as unread so
+        # the planner is not discouraged from reading the second document.
+        key = "reports/annual.txt"
+        ctx = AccumulatedContext()
+        ctx.add_document_matches(
+            [
+                {"source_key": key, "source_id": "aws:a", "matched_terms": ["x"], "rank_key": (2,)},
+                {"source_key": key, "source_id": "aws:b", "matched_terms": ["x"], "rank_key": (1,)},
+            ]
+        )
+        ctx.chunks.append(
+            ChunkResult(chunk_id=f"doc:aws:a/{key}@0", text="[hdr]\nA", source_doc=key, relevance_score=1)
+        )
+        summary = BedrockStepPlanner._matches_summary(ctx)
+        a_line = next(line for line in summary.splitlines() if "doc_id=aws:a" in line)
+        b_line = next(line for line in summary.splitlines() if "doc_id=aws:b" in line)
+        assert "ALREADY READ" in a_line and "not read yet" in b_line

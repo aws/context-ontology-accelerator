@@ -35,7 +35,7 @@ def _decide(grants: list[dict], sql: str, *, namespace: str = _NS) -> tuple[bool
     dao = MagicMock()
     dao.query_all.side_effect = lambda params: grants
     with (
-        patch.object(role_resolver, "_RRM_TABLE", "rrm"),
+        patch.dict("os.environ", {"RRM_TABLE_NAME": "rrm"}),
         patch.object(role_resolver, "DynamoDBDAO", return_value=dao),
     ):
         resolved = role_resolver.resolve_profile(_USER, [], namespace=namespace)
@@ -193,7 +193,7 @@ class TestFailClosed:
         dao = MagicMock()
         dao.query_all.side_effect = RuntimeError("dynamodb throttled")
         with (
-            patch.object(role_resolver, "_RRM_TABLE", "rrm"),
+            patch.dict("os.environ", {"RRM_TABLE_NAME": "rrm"}),
             patch.object(role_resolver, "DynamoDBDAO", return_value=dao),
             pytest.raises(RuntimeError),
         ):
@@ -210,7 +210,7 @@ class TestFailClosed:
         table = MagicMock()
         table.query.side_effect = lambda **kwargs: second_page if "ExclusiveStartKey" in kwargs else first_page
         with (
-            patch.object(role_resolver, "_RRM_TABLE", "rrm"),
+            patch.dict("os.environ", {"RRM_TABLE_NAME": "rrm"}),
             patch("coa_common.dao.dynamodb.boto3.resource") as resource,
         ):
             resource.return_value.Table.return_value = table
@@ -232,7 +232,7 @@ def _admit(grants: list[dict], *, namespace: str = _NS) -> tuple[bool, str | Non
     dao = MagicMock()
     dao.query_all.side_effect = lambda params: grants
     with (
-        patch.object(role_resolver, "_RRM_TABLE", "rrm"),
+        patch.dict("os.environ", {"RRM_TABLE_NAME": "rrm"}),
         patch.object(role_resolver, "DynamoDBDAO", return_value=dao),
     ):
         resolved = role_resolver.resolve_profile(_USER, [], namespace=namespace)

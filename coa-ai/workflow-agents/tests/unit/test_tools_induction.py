@@ -319,7 +319,7 @@ def test_a_bridge_without_options_sends_none_and_a_dry_run_has_no_proposal_id():
 
 def test_a_bridge_404_names_the_missing_ontology():
     client = FakeCoaClient(start_error=CoaApiError("POST", "/induce", 404, "not found"))
-    with pytest.raises(RuntimeError, match="no accepted ontology 'https://example.com/onto#'"):
+    with pytest.raises(RuntimeError, match="no deployed ontology 'https://example.com/onto#'"):
         _tool(client)(strategy="bridge_to_tables", ontology_uri_prefix=_PREFIX)
 
 

@@ -56,7 +56,7 @@ export function App(): React.JSX.Element {
         <div className="mx-auto flex w-full max-w-7xl px-6 sm:px-10 lg:px-14">
           <Sidebar currentPage={state.page} />
           <main className="min-w-0 flex-1 py-8 pl-0 md:pl-12">
-            <MarkdownPage content={pages[state.page]} />
+            <MarkdownPage content={pages[state.page]} pageId={state.page} />
           </main>
         </div>
       )}
