@@ -8,15 +8,37 @@
 import type {
   ChatMessage,
   HistoryMessage,
+  SentClarificationRequest,
   PlaygroundResponse,
   TraceStep,
 } from "@app-types/playground";
-import { normalizeResponse } from "./normalize-response";
+import {
+  normalizeClarification,
+  normalizeResponse,
+  normalizeSqlSources,
+  normalizeSubAnswers,
+} from "./normalize-response";
+import { formatAppMessage } from "../i18n/appMessages";
+import { readLocale } from "../i18n/LocaleProvider";
 import { STEP_LABELS, humanizeStepId } from "@components/Chat/step-labels";
 import { normalizeGraphContext } from "@utils/graph-context";
 
+/** The question a user message actually sent: a typed clarification answer sends the original question. */
+export function sentQueryOf(message: ChatMessage): string {
+  return message.request?.query ?? message.content;
+}
+
+// ── Actions ───────────────────────────────────────────────────────────
+
 export type PlaygroundAction =
-  | { type: "SEND_QUERY"; id: string; requestId: string; query: string }
+  | {
+      type: "SEND_QUERY";
+      id: string;
+      requestId: string;
+      query: string;
+      /** Set for a reply to a clarification; kept on the user message for retry. */
+      request?: SentClarificationRequest;
+    }
   | { type: "RETRY"; messageId: string; requestId: string }
   | { type: "STEP"; requestId: string; step: TraceStep }
   | { type: "TOKEN"; requestId: string; text: string }
@@ -47,6 +69,7 @@ export function playgroundReducer(
             role: "user",
             content: action.query,
             timestamp: new Date(),
+            ...(action.request && { request: action.request }),
           },
           {
             id: action.id,
@@ -211,8 +234,18 @@ function historyMessagesToChatMessages(
       return base;
     }
     const meta = msg.metadata;
-    const { graphContext: rawGraphContext, ...canonicalMeta } = meta ?? {};
+    const {
+      graphContext: rawGraphContext,
+      clarification: rawClarification,
+      subAnswers: rawSubAnswers,
+      sqlSources: rawSqlSources,
+      ...canonicalMeta
+    } = meta ?? {};
     const graphContext = normalizeGraphContext(rawGraphContext);
+    const clarification = normalizeClarification(rawClarification);
+    // Validated as on a live response: a stored turn is not trusted to have the shape.
+    const subAnswers = normalizeSubAnswers(rawSubAnswers);
+    const sqlSources = normalizeSqlSources(rawSqlSources);
     return {
       ...base,
       replyToId: lastUserId,
@@ -220,12 +253,15 @@ function historyMessagesToChatMessages(
       response: {
         result: {
           tier: 0,
-          confidence: { score: 0, rationale: "" },
+          confidence: { rationale: "" },
           trace: [],
           partial: false,
           synthesizedAnswer: msg.content,
           ...canonicalMeta,
           ...(graphContext && { graphContext }),
+          ...(clarification && { clarification }),
+          ...(subAnswers.length > 0 && { subAnswers }),
+          ...(sqlSources.length > 0 && { sqlSources }),
         },
         requestId: canonicalMeta.requestId,
       },
@@ -237,10 +273,14 @@ function historyMessagesToChatMessages(
 function formatResponseContent(response: PlaygroundResponse): string {
   const { result } = response;
   if (result.synthesizedAnswer) return result.synthesizedAnswer;
+  // In the UI language: the reducer runs outside React, so it reads the stored locale.
+  const locale = readLocale();
   if (result.resultRows && result.resultRows.length > 0) {
-    return `${result.resultRows.length} row(s) returned`;
+    return formatAppMessage(locale, "{rows} row(s) returned.", {
+      rows: result.resultRows.length,
+    });
   }
-  return "Response received";
+  return formatAppMessage(locale, "Response received");
 }
 
 /** Map internal step names to user-friendly progress labels (shared map + ellipsis). */

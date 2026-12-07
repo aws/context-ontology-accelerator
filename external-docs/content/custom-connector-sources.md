@@ -57,6 +57,7 @@ the source (or its namespace) deletes the catalog.
 
 - [ ] Connector Lambda deployed in `<connector-account>`, **in this deployment's region**
 - [ ] Connector Lambda **tagged `coa:connector = true`** (required — see below)
+- [ ] Connector Lambda **tagged `{prefix}:namespace = <namespace id>`** for the namespace(s) that will use it (required — see [Bind the connector to your namespace](#bind-the-connector-to-your-namespace))
 - [ ] `spill_prefix` on the connector set to **`connectors/<connectorId>/spills`**
 - [ ] Spill bucket encrypted with **SSE-KMS** using a customer-managed key **tagged `coa:connector-spill = true`**
 - [ ] Column comments emitted as **Arrow schema metadata keyed by column name**, with `@pk`/`@fk`/`@notnull` tags where you have declared keys and non-nullable columns
@@ -318,6 +319,12 @@ metadata-handler traffic, and metadata responses do not spill — but discovery 
 granted for uniformity, and because nothing in the protocol guarantees a metadata
 response can never spill.
 
+A cross-account connector needs one more resource-policy grant: `lambda:ListTags`
+to the roles that read its namespace-binding tag (the sources-API, discovery and
+federation roles — **not** serve). That grant is covered in
+[Bind the connector to your namespace](#bind-the-connector-to-your-namespace),
+because the tag is what binds the connector to a namespace in the first place.
+
 ### Resolve the two principal ARNs
 
 Both are stable per deployment and published in SSM, under a path carrying the
@@ -472,6 +479,119 @@ is S3, not Athena, so scope the grant with `kms:ViaService`:
     involved. Key off **SSE-KMS on the bucket**, not off `kms_key_id`, when
     deciding whether to write policy 3.
 
+## Bind the connector to your namespace
+
+Context Ontology Accelerator invokes every connector with the **same** deployment-wide
+discovery and serve roles — one pair for the whole deployment, shared by every
+namespace (the ARNs you resolved above). The only per-source value your connector
+ever receives is the Athena catalog name, and the caller identity is that same
+discovery or serve role for every namespace. So naming a connector in a source
+request does not, by itself, show the connector was meant for that namespace.
+
+A connector is bound to a namespace by a tag on its **own Lambda function**:
+
+```text
+{prefix}:namespace = <namespace id>
+```
+
+Tag the function **before** you create the source. An untagged connector, or one
+tagged only for other namespaces, is refused at create with a `403` that names
+the tag. To let several namespaces share one connector, list their ids separated
+by a single space.
+
+```bash
+# In <connector-account>. One namespace:
+aws lambda tag-resource \
+  --resource arn:aws:lambda:<region>:<connector-account>:function:<name> \
+  --tags '{prefix}:namespace=<namespace id>'
+
+# Several namespaces share one connector:
+aws lambda tag-resource \
+  --resource arn:aws:lambda:<region>:<connector-account>:function:<name> \
+  --tags '{prefix}:namespace=<namespace-a> <namespace-b>'
+```
+
+The tag is read with `lambda:ListTags` on the **unqualified** function ARN: a
+version or alias in the source's ARN is ignored, because tags live on the
+function, not a version or alias. The binding is re-checked on every scan, not
+only at create — remove the tag and the source stops being queryable at its next
+scan.
+
+If your connector is in another account, add a `lambda:ListTags` statement to the
+function's resource policy for the three roles that read the tag: the
+**sources-API** role (at create), the **discovery** role (every scan), and the
+**federation-provisioner** role (every scan). The **serve** role never reads the
+tag — it gates on the stored `queryable` flag — so it needs no `lambda:ListTags`
+grant. A same-account connector needs no resource policy for this: the roles' own
+identity policy already allows the read.
+
+Resolve the three role ARNs in `<accelerator-account>`. The sources-API and
+federation role parameters are env-less; the discovery role parameter carries the
+environment name:
+
+```bash
+aws ssm get-parameter --name "/{prefix}/sources/api-role-arn" \
+  --query 'Parameter.Value' --output text
+aws ssm get-parameter --name "/{prefix}/{envName}/sources/db-connector-role-arn" \
+  --query 'Parameter.Value' --output text
+aws ssm get-parameter --name "/{prefix}/sources/federation-provisioner-role-arn" \
+  --query 'Parameter.Value' --output text
+```
+
+```bash
+# In <connector-account>, once per principal
+aws lambda add-permission \
+  --function-name <your-connector-function> \
+  --statement-id coa-sources-api-listtags \
+  --action lambda:ListTags \
+  --principal <sources-api-role-arn-from-ssm-above>
+
+aws lambda add-permission \
+  --function-name <your-connector-function> \
+  --statement-id coa-discovery-listtags \
+  --action lambda:ListTags \
+  --principal <discovery-role-arn-from-ssm-above>
+
+aws lambda add-permission \
+  --function-name <your-connector-function> \
+  --statement-id coa-federation-listtags \
+  --action lambda:ListTags \
+  --principal <federation-provisioner-role-arn-from-ssm-above>
+```
+
+!!! note "Existing deployments"
+    A deployment that predates the binding tag has custom-connector sources that
+    are already queryable with no tag on their connector. Tag each connector for
+    its namespace, then an operator runs the one-off migration once to close the
+    gap for any that are still untagged:
+
+    ```bash
+    # Report only (dry-run):
+    scripts/bind_custom_connectors.py --table <prefix>-<env>-sources --region <region>
+    # Set queryable=false on each unbound, still-queryable source:
+    scripts/bind_custom_connectors.py --table <prefix>-<env>-sources --region <region> --apply
+    ```
+
+    The tag key's prefix is taken from the table name's first segment (`coa` from
+    `coa-dev-sources`); pass `--tag-prefix <prefix>` to override it if your table is
+    named differently. A connector whose tag cannot be read — for example when the
+    operator's credentials lack `lambda:ListTags` on a cross-account function — is
+    reported as `unverifiable` and **left queryable**, not disabled; pass
+    `--disable-unverifiable` to switch those off as well.
+
+    It lists every `CUSTOM_CONNECTOR` source, runs the same binding check, and sets
+    `queryable: false` (and `status: SCAN_FAILED`) on each one whose connector is not
+    tagged for its namespace. It is idempotent and safe to re-run. Tag the connector
+    and **re-scan** the source — the migration leaves it `SCAN_FAILED`, which is
+    re-scannable — to make it queryable again; re-scan keeps its discovered tables and
+    steward edits, which re-creating the source would discard.
+
+    While a source whose tables the namespace's ontology maps is `SCAN_FAILED`, after
+    this migration or after a scan that found its connector untagged, every accept in
+    the namespace fails. Tag the connector, re-scan the source and approve its re-scan
+    review if one opens, then accept (see
+    [From one version to the next](ontologies.md#from-one-version-to-the-next)).
+
 ## Register the source
 
 Create via `POST /namespaces/{namespaceId}/sources` with `sourceType: "DATABASE"`
@@ -591,6 +711,8 @@ schema travels as a bare base64 string of Arrow IPC bytes rather than as JSON.
 | Symptom | Cause | Fix |
 |---------|-------|-----|
 | `400` on create naming `connectorFunctionArn` | The ARN's region differs from this deployment's, or it is a partial/name-only ARN | Deploy the connector in this deployment's region; pass the full `arn:aws:lambda:<region>:<account>:function:<name>` form |
+| `403` on create naming the `{prefix}:namespace` tag | The connector Lambda is not tagged for the calling namespace, or the tag cannot be read | Tag the function `{prefix}:namespace=<namespace id>`; for a cross-account connector, also allow `lambda:ListTags` to the sources-API, discovery and federation roles in its resource policy (see [Bind the connector to your namespace](#bind-the-connector-to-your-namespace)) |
+| `SCAN_FAILED` naming the `{prefix}:namespace` tag, after the source previously scanned fine | The binding is re-checked on every scan: the tag was removed or changed, or the discovery/federation role lost `lambda:ListTags` | Restore the tag (append this namespace to any existing value rather than overwriting it) or the `lambda:ListTags` grant, then re-scan |
 | `SCAN_FAILED` at discovery with no tables found | The connector Lambda's resource policy does not grant the **discovery** role `lambda:InvokeFunction`, or the function is missing the `coa:connector` tag | Add the grant; tag the function, then re-scan |
 | Discovery succeeds; every query fails | Missing `--add-opens` on JDK 17+, or the record handler writes columns the request did not project | Fix and redeploy the connector — no re-scan needed, the query path reads no stored metadata |
 | Queries succeed until one fails `AccessDenied` | The spilled read is not authorized: `spill_prefix` is not `connectors/<connectorId>/spills`; the bucket is not SSE-KMS; its key lacks the `coa:connector-spill` tag; or the bucket/key policy does not name the querying roles | Set `spill_prefix`; encrypt the bucket with a tagged customer-managed key; add the bucket and key policies |
@@ -614,8 +736,10 @@ schema travels as a bare base64 string of Arrow IPC bytes rather than as JSON.
 - [ ] No existing comment carries the literal lowercase `@notnull` as prose
 - [ ] `--add-opens=java.base/java.nio=ALL-UNNAMED` set on JDK 17+; `with-arrow` classifier; JAR deployed from S3; timestamps timezone-aware; record handler honours the request's projection
 - [ ] Connector Lambda tagged `coa:connector = true`
+- [ ] Connector Lambda tagged `{prefix}:namespace = <namespace id>` for each namespace that will use it
 - [ ] `spill_prefix` set to `connectors/<connectorId>/spills`
 - [ ] Lambda resource policy grants `lambda:InvokeFunction` to the discovery **and** serve roles
+- [ ] Lambda resource policy grants `lambda:ListTags` to the sources-API, discovery **and** federation roles (cross-account connectors — reads the namespace-binding tag)
 - [ ] Spill bucket policy grants `s3:GetObject` to the discovery **and** serve roles
 - [ ] Spill bucket encrypted with a customer-managed KMS key tagged `coa:connector-spill = true`
 - [ ] That key's policy grants `kms:Decrypt` to the discovery **and** serve roles with `kms:ViaService = s3.<region>.amazonaws.com`

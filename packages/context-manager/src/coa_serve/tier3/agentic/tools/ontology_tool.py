@@ -18,6 +18,11 @@ raises is caught and returned as a degraded :class:`ToolResult` with no ontology
 item; :func:`ontology_from_result` returns an :class:`Ontology` (possibly empty)
 on success and ``None`` on a load failure.
 
+Deploys. Given a reader of the ontology version Neptune serves (the graph source
+gets one), an entry also records the version it was loaded under, and a lookup
+under another version loads again, so the first lookup after a deploy sees the
+deployed ontology.
+
 Import discipline: module load imports only the dependency-free
 ``.base`` contract and the sibling ``..ontology`` abstraction (which itself imports
 ``rdflib`` lazily and never imports ``graphrag_toolkit``) plus ``structlog``, so
@@ -34,6 +39,7 @@ from ..ontology import Ontology
 from .base import ToolResult
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
+    from ....served_version import ServedVersionReader
     from ..ontology import OntologySource
     from .registry import ToolRegistry
 
@@ -96,7 +102,13 @@ def ontology_from_result(result: ToolResult) -> Ontology | None:
 class OntologyLookupTool:
     """Returns the ontology in one shape regardless of source."""
 
-    def __init__(self, source: OntologySource, *, source_name: str | None = None) -> None:
+    def __init__(
+        self,
+        source: OntologySource,
+        *,
+        source_name: str | None = None,
+        served_versions: ServedVersionReader | None = None,
+    ) -> None:
         """Build the Tool over an :class:`OntologySource`.
 
         Args:
@@ -107,6 +119,10 @@ class OntologyLookupTool:
             source_name: Human-readable label for the source in use, recorded in
                 the failure ``detail`` so the trace can name the source that failed.
                Defaults to the source's class name.
+            served_versions: Optional reader of the ontology version Neptune serves.
+                When given, a cached ontology is reused only while that version is
+                the one it was loaded under, so a deploy invalidates it. Without
+                it (the file source) the cache lasts as long as the Tool.
         """
         self.name = TOOL_NAME
         self.description = _DESCRIPTION
@@ -114,9 +130,11 @@ class OntologyLookupTool:
         self.output_schema = dict(_OUTPUT_SCHEMA)
         self._source = source
         self._source_name = source_name or type(source).__name__
-        # Per-namespace cache of successful loads. Failures are not
-        # cached so a later attempt can retry.
-        self._cache: dict[str, Ontology] = {}
+        self._served_versions = served_versions
+        # Per-namespace cache of successful loads, each with the served
+        # versions it was loaded under. Failures are not cached so a later attempt
+        # can retry.
+        self._cache: dict[str, tuple[frozenset[str] | None, Ontology]] = {}
 
     async def invoke(self, *, namespace: str, **_: Any) -> ToolResult:
         """Resolve the ontology for ``namespace`` and return a :class:`ToolResult`.
@@ -128,9 +146,11 @@ class OntologyLookupTool:
         source's exception is caught and surfaced as a degraded result that names
         the source in use.
         """
+        served = await self._served(namespace)
         cached = self._cache.get(namespace)
-        if cached is not None:
-            return self._success_result(cached, from_cache=True)
+        # An unreadable version (None) keeps the cached ontology, as before versions.
+        if cached is not None and (served is None or cached[0] == served):
+            return self._success_result(cached[1], from_cache=True)
 
         try:
             ontology = await self._source.load(namespace)
@@ -149,8 +169,18 @@ class OntologyLookupTool:
         # Cache ONLY a populated ontology: an empty one is usually not induced yet,
         # so caching it would pin 0/0 until restart.
         if ontology.node_types or ontology.edge_types:
-            self._cache[namespace] = ontology
+            self._cache[namespace] = (served, ontology)
         return self._success_result(ontology, from_cache=False)
+
+    async def _served(self, namespace: str) -> frozenset[str] | None:
+        """Return the versions Neptune serves for ``namespace``, or ``None`` when unknown."""
+        if self._served_versions is None:
+            return None
+        try:
+            return await self._served_versions.versions(namespace)
+        except Exception as exc:  # noqa: BLE001 - a Tool must never raise
+            logger.warning("ontology_lookup_version_unread", namespace=namespace, error_type=type(exc).__name__)
+            return None
 
     def _success_result(self, ontology: Ontology, *, from_cache: bool) -> ToolResult:
         """Build the :class:`ToolResult` for a successful (possibly empty) load.
@@ -172,7 +202,13 @@ class OntologyLookupTool:
         return ToolResult(items=(_ontology_item(ontology),), detail=detail)
 
 
-def build_ontology_tool(registry: ToolRegistry, source: OntologySource, *, source_name: str | None = None) -> str:
+def build_ontology_tool(
+    registry: ToolRegistry,
+    source: OntologySource,
+    *,
+    source_name: str | None = None,
+    served_versions: ServedVersionReader | None = None,
+) -> str:
     """Register the single :class:`OntologyLookupTool` into ``registry``.
 
     Mirrors :func:`build_graph_tool` / :func:`build_vector_tool`: a thin builder
@@ -181,7 +217,7 @@ def build_ontology_tool(registry: ToolRegistry, source: OntologySource, *, sourc
     reuses the already-required graph client), so the agent can always consult the
     ontology. Returns the registered Tool name.
     """
-    tool = OntologyLookupTool(source, source_name=source_name)
+    tool = OntologyLookupTool(source, source_name=source_name, served_versions=served_versions)
     registry.register(tool)
     logger.info("ontology_tool_registered", tool_name=tool.name, source=tool._source_name)
     return tool.name

@@ -16,6 +16,7 @@ Error contract:
 from __future__ import annotations
 
 import functools
+import re
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -24,6 +25,7 @@ from typing import Any, Protocol, runtime_checkable
 
 import structlog
 from coa_common.constants import StructuredBackend
+from coa_common.ontology_class_text import read_class_text_head
 
 logger = structlog.get_logger(__name__)
 
@@ -84,6 +86,13 @@ class GraphClient(Protocol):
         ...
 
 
+# ── Vector Client (OpenSearch Serverless, Neptune Analytics) ─────────────
+
+# The ``type`` values of ontology hits in the namespace's concept index (classes,
+# properties and the ontology itself), shared by Tier 2 and the router.
+ONTOLOGY_HIT_TYPES = frozenset({"ontology_class", "ontology_property", "ontology"})
+
+
 @dataclass
 class VectorHit:
     """One nearest-neighbour search result from vector similarity search.
@@ -110,6 +119,31 @@ class VectorHit:
         """
         return self.metadata.get("data_source_id", "")
 
+    @property
+    def ontology_type(self) -> str:
+        """The hit's kind in one spelling (``ontology_class``, ``ontology_property``, ``ontology``), or "".
+
+        Ontology ingest writes ``entity_type`` ``class`` or ``property``; every reader
+        of the concept index takes the kind from here.
+        """
+        kind = str(self.metadata.get("entity_type") or self.metadata.get("type") or "")
+        if kind in ("class", "property"):
+            kind = f"ontology_{kind}"
+        return kind if kind in ONTOLOGY_HIT_TYPES else ""
+
+    @property
+    def ontology_label(self) -> str:
+        """A short name for an ontology hit: the index's label, else the class's business name or table, else "".
+
+        Ingest writes no label field; a class's business name and table are read from
+        its stored text with the reader ingest writes it with.
+        """
+        label = str(self.metadata.get("label") or "")
+        if label:
+            return label
+        head = read_class_text_head(self.text)
+        return head.business_name or head.table
+
 
 @runtime_checkable
 class VectorClient(Protocol):
@@ -131,8 +165,14 @@ class VectorClient(Protocol):
         require_mapped: bool = False,
         ontology_ids: list[str] | None = None,
         query_backend: StructuredBackend | None = None,
+        source_filter: dict | None = None,
     ) -> list[VectorHit]:
-        """k-NN search scoped by index, optionally filtered by entity_type / mapped-only / ontology / backend."""
+        """k-NN search scoped by index, optionally filtered.
+
+        ``entity_type``, ``require_mapped``, ``ontology_ids`` and ``query_backend``
+        filter ontology entries; ``source_filter`` is a ready filter clause on
+        chunk source metadata (the committed-run predicate).
+        """
         ...
 
     async def health_check(self) -> dict[str, Any]:
@@ -248,6 +288,9 @@ class LLMClient(Protocol):
         guard_content: str | None = None,
         model_id: str | None = None,
         effort: str | None = None,
+        thinking: bool | None = None,
+        cache_system: bool = False,
+        cache_prompt: bool = False,
     ) -> ConverseResult:
         """Call Bedrock Converse API. Returns ConverseResult with text and guardrail status.
 
@@ -260,6 +303,10 @@ class LLMClient(Protocol):
 
         ``effort`` is the model's effort level (how much it reasons before
         answering); None sends none, so the model's default applies.
+
+        ``thinking=False`` asks the model not to think before answering, for short
+        structured replies where the hidden reasoning is most of the call's time;
+        None leaves the model's default.
         """
         ...
 
@@ -304,6 +351,13 @@ class QueryResult:
     # Surfaced in the serve trace (t1.execute / t2.sql.execute) so the routing is
     # observable end-to-end. Empty when the executor doesn't tag itself.
     engine: str = ""
+    # The statement the engine ran, after the executor's own row cap and rewrites: the SQL a
+    # caller shows as the one that ran. Empty when the executor doesn't report it.
+    sql: str = ""
+    # Engine type per column ("bigint", "varchar", …) for executors whose rows are all
+    # strings (Athena) — lets a caller recover the value's real type. Empty = rows are
+    # already natively typed, or the executor doesn't report types.
+    column_types: dict[str, str] = field(default_factory=dict)
 
 
 @runtime_checkable
@@ -335,6 +389,56 @@ class QueryExecutor(Protocol):
     async def health_check(self) -> dict[str, Any]:
         """Probe query executor reachability; returns a status dict, never raises."""
         ...
+
+
+# How an engine refuses a query that reads a column its table does not have. Athena (Trino)
+# names its error code first: "COLUMN_NOT_FOUND: line 1:40: Column 'v1.home_state' cannot be
+# resolved", to which Athena adds "or requester is not authorized to access requested resources".
+# PostgreSQL says 'column "home_state" does not exist', or 'column v1.home_state does not exist'
+# for a qualified name, and Redshift 'column "home_state" does not exist in v1'. A pattern is read
+# only where the engine's message starts: at the start of the exception's text, after an
+# executor's "Athena query FAILED: " or "Redshift statement FAILED: ", and after the engine's
+# "ERROR: ". The same words elsewhere (behind another error code, inside a name an error quotes,
+# or in the SQL that SQLAlchemy's message repeats) do not match.
+_ENGINE_MESSAGE_START = r"(?:[A-Za-z]+ [a-z]+ FAILED:\s+)?(?:ERROR:\s+)?"
+_TRINO_COLUMN_NOT_FOUND = re.compile(
+    _ENGINE_MESSAGE_START + r"COLUMN_NOT_FOUND:\s+(?:line \d+:\d+:\s+)?Column '(?P<ref>.+?)' cannot be resolved"
+)
+_POSTGRES_UNDEFINED_COLUMN = re.compile(
+    _ENGINE_MESSAGE_START
+    + r'column (?:"(?P<column>[^"]+)" does not exist(?: in (?P<relation>[\w$]+|"[^"]+"))?|(?P<ref>\S+) does not exist)'
+)
+# The exception and those it was raised from that are read: on the direct route, the driver's
+# error sits under SQLAlchemy's DBAPI adapter's and SQLAlchemy's own.
+_UNKNOWN_COLUMN_CAUSES = 4
+
+
+def _split_column_ref(ref: str) -> tuple[str, str]:
+    """``("v1", "home_state")`` for ``v1.home_state``, ``("", "home_state")`` for a bare name."""
+    qualifier, dot, column = ref.partition(".")
+    return (qualifier, column) if dot and column else ("", ref)
+
+
+def unknown_column(error: BaseException) -> tuple[str, str] | None:
+    """``(qualifier, column)`` when ``error`` is an engine refusing a column its table does not have, else ``None``.
+
+    ``qualifier`` is the alias or table the engine wrote before the column, "" when it wrote none.
+    Read from Athena (Trino), PostgreSQL and Redshift errors, on the exception and on the ones
+    it was raised from (see the patterns above).
+    """
+    current: BaseException | None = error
+    for _ in range(_UNKNOWN_COLUMN_CAUSES):
+        if current is None:
+            break
+        text = str(current)
+        if trino := _TRINO_COLUMN_NOT_FOUND.match(text):
+            return _split_column_ref(trino["ref"])
+        if postgres := _POSTGRES_UNDEFINED_COLUMN.match(text):
+            if postgres["column"]:
+                return (postgres["relation"] or "").strip('"'), postgres["column"]
+            return _split_column_ref(postgres["ref"])
+        current = current.__cause__
+    return None
 
 
 @dataclass

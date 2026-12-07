@@ -24,6 +24,47 @@ export function readOpenApiSpec(
   return JSON.parse(content);
 }
 
+/** OpenAPI keys whose values are user data, not spec structure. */
+const DATA_VALUED_KEYS = new Set(["example", "default", "enum", "const"]);
+
+/**
+ * Removes every OpenAPI `examples` map from `spec`, mutating it.
+ *
+ * The spec is inlined into the CloudFormation template, which has a 1 MB limit.
+ * `examples` (parameter, media-type and response examples generated from the
+ * Smithy `@examples` traits) are documentation only: API Gateway neither
+ * validates nor serves them. The generated spec files keep them. Schema-level
+ * `example` values and `x-amazon-apigateway-*` extensions are kept.
+ */
+export function stripOpenApiExamples(
+  spec: unknown,
+  inPropertyMap = false,
+): void {
+  if (Array.isArray(spec)) {
+    for (const item of spec) stripOpenApiExamples(item);
+    return;
+  }
+  if (typeof spec !== "object" || spec === null) return;
+  const record: Record<string, unknown> = { ...spec };
+  for (const [key, value] of Object.entries(record)) {
+    // Inside a schema's `properties` map the keys are field names, so a field
+    // called "examples" is data, not the OpenAPI keyword.
+    if (
+      !inPropertyMap &&
+      key === "examples" &&
+      typeof value === "object" &&
+      value !== null &&
+      !Array.isArray(value)
+    ) {
+      Reflect.deleteProperty(spec, key);
+      continue;
+    }
+    // Example, default and enum values are data; never edit inside them.
+    if (!inPropertyMap && DATA_VALUED_KEYS.has(key)) continue;
+    stripOpenApiExamples(value, !inPropertyMap && key === "properties");
+  }
+}
+
 /**
  * Merges the `paths` of an overlay OpenAPI spec into `base`, mutating `base`.
  *
@@ -72,6 +113,53 @@ export function mergeOpenApiPaths(
 }
 
 /**
+ * Removes the operation and schema descriptions from `spec`, mutating it.
+ *
+ * Like the examples (see `stripOpenApiExamples`), descriptions only grow the
+ * inlined spec: API Gateway uses them neither for routing nor for request
+ * validation, and the generated `openapi.json` keeps them for the API
+ * reference. Removed are an operation's `description` and the `description`
+ * of every schema under `components.schemas`, including nested property,
+ * item and composed schemas. A property that happens to be named
+ * `description` is part of the contract and stays, and so do the response
+ * descriptions, which OpenAPI requires.
+ */
+export function stripOpenApiDescriptions(
+  spec: Record<string, unknown>,
+): Record<string, unknown> {
+  const isObject = (v: unknown): v is Record<string, unknown> =>
+    typeof v === "object" && v !== null && !Array.isArray(v);
+  const dropSchema = (schema: unknown): void => {
+    if (!isObject(schema)) return;
+    if (typeof schema.description === "string") delete schema.description;
+    if (isObject(schema.properties)) {
+      Object.values(schema.properties).forEach(dropSchema);
+    }
+    dropSchema(schema.items);
+    dropSchema(schema.additionalProperties);
+    dropSchema(schema.not);
+    for (const key of ["allOf", "anyOf", "oneOf"]) {
+      const composed = schema[key];
+      if (Array.isArray(composed)) composed.forEach(dropSchema);
+    }
+  };
+  const paths = isObject(spec.paths) ? spec.paths : {};
+  for (const methods of Object.values(paths)) {
+    if (!isObject(methods)) continue;
+    for (const operation of Object.values(methods)) {
+      if (isObject(operation) && typeof operation.description === "string") {
+        delete operation.description;
+      }
+    }
+  }
+  const components = isObject(spec.components) ? spec.components : {};
+  if (isObject(components.schemas)) {
+    Object.values(components.schemas).forEach(dropSchema);
+  }
+  return spec;
+}
+
+/**
  * Mapping of API path to the Lambda ARN(s) that handle it.
  *
  * - A string value routes all HTTP methods to that Lambda.
@@ -100,7 +188,11 @@ export type PathLambdaMap = Record<string, string | MethodLambdaMap>;
  */
 export function injectLambdaProxyIntegrations(
   spec: Record<string, any>,
-  opts: { pathLambdaMap: PathLambdaMap; region: string },
+  opts: {
+    pathLambdaMap: PathLambdaMap;
+    region: string;
+    invocationCredentials?: ReadonlyMap<string, string>;
+  },
 ): Record<string, any> {
   const paths = spec.paths ?? {};
 
@@ -136,7 +228,9 @@ export function injectLambdaProxyIntegrations(
 
       addSecurityResponseHeaders(operation);
 
+      const credentials = opts.invocationCredentials?.get(lambdaArn);
       operation["x-amazon-apigateway-integration"] = {
+        ...(credentials && { credentials }),
         type: "aws_proxy",
         httpMethod: "POST",
         uri,

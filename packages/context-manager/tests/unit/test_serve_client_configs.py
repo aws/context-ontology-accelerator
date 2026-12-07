@@ -17,9 +17,11 @@ def test_sources_registry_dynamodb_uses_sync_config():
 
     with patch.object(sources_registry.boto3, "resource") as mock_res:
         sources_registry.SourcesRegistry(table_name="t", region="us-east-1")
-        _, kwargs = mock_res.call_args
-        assert kwargs["config"].connect_timeout == 2
-        assert kwargs["config"].read_timeout == 8
+        configs = [kwargs["config"] for _, kwargs in mock_res.call_args_list]
+        assert configs[0].connect_timeout == 2
+        assert configs[0].read_timeout == 8
+        # The second, for the run-visibility read, is tighter still.
+        assert all(c.connect_timeout <= 2 and c.read_timeout <= 8 for c in configs[1:])
 
 
 def test_session_metadata_dynamodb_uses_sync_config():

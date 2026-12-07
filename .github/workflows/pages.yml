@@ -80,6 +80,8 @@ jobs:
           # the committed lockfile — this workspace's only supply-chain control, since
           # it does NOT inherit the root workspace hardening.
           pnpm install --frozen-lockfile
+          # The offline page checks (scripts/*.test.mjs): every link between pages resolves to a page the site serves.
+          pnpm test
           # Stage OpenAPI specs into public/api/ (servers block from SCL_API_BASE_URL if set).
           node scripts/prepare-openapi.mjs
           VITE_BASE="${PAGES_BASE}" pnpm build

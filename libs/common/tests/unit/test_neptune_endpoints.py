@@ -1,7 +1,7 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Serve's check that a graph source is not on COA's own catalog cluster.
+"""Serve's and metric-service's check that a graph source is not on COA's own catalog cluster.
 
 Graph-verify approves only this account's cluster endpoints, by exact name; this name check is what serve applies
 to a source record, so it must refuse every host form of the platform cluster that a record could carry.

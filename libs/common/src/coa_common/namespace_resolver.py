@@ -25,6 +25,10 @@ _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 _RESOLVE_CACHE: dict[str, str] = {}
 
 
+class NamespaceNotFoundError(ValueError):
+    """The reservation read succeeded and no namespace had that name."""
+
+
 def resolve_namespace_id(namespace: str, table) -> str:
     """Resolve a namespace name or UUID to the canonical UUID.
 
@@ -43,8 +47,10 @@ def resolve_namespace_id(namespace: str, table) -> str:
     # Treat as name — resolve via NS_NAME# reservation record
     name_resp = table.get_item(Key={"PK": f"NS_NAME#{namespace}", "SK": "RESERVATION"})
     name_item = name_resp.get("Item")
-    if name_item and name_item.get("namespaceId"):
-        resolved = name_item["namespaceId"]
+    if name_item is not None:
+        resolved = name_item.get("namespaceId") if isinstance(name_item, dict) else None
+        if not isinstance(resolved, str) or not _UUID_RE.fullmatch(resolved):
+            raise ValueError("Namespace reservation has no valid namespace ID")
         _RESOLVE_CACHE[namespace] = resolved
         logger.debug("namespace_name_resolved", name=namespace, uuid=resolved)
         return resolved
@@ -54,4 +60,6 @@ def resolve_namespace_id(namespace: str, table) -> str:
         _RESOLVE_CACHE[namespace] = namespace
         return namespace
 
-    raise ValueError(f"Cannot resolve namespace '{namespace}' — not found as UUID or name in namespaces table")
+    raise NamespaceNotFoundError(
+        f"Cannot resolve namespace '{namespace}' — not found as UUID or name in namespaces table"
+    )

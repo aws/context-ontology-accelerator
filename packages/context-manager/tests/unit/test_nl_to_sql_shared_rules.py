@@ -9,8 +9,10 @@ from __future__ import annotations
 import re
 
 import pytest
+from coa_serve.schema_visibility import redact_constant_values
 from coa_serve.tier2.nl_to_sql.sql_generator import _SHARED_RULES, _build_system_prompt
 from coa_serve.tier2.sql_firewall import SQLFirewall
+from coa_serve.tier2.strategy import StrategyResult, not_answerable_kind
 
 pytestmark = pytest.mark.unit
 
@@ -39,6 +41,13 @@ def test_unconditional_coalesce_rule_is_gone():
         # out-of-range periods and missing measures
         "SELECT 'NOT_ANSWERABLE_RANGE: <what was asked> is outside the data; <table> covers <range>' AS answer",
         "SELECT 'NOT_ANSWERABLE_FIELD: no <measure> field for <entity>' AS answer",
+        # a period only partly inside the stated range is answered for the covered part
+        "date, month, year or snapshot wholly outside it",
+        "If the period the question names is only partly inside the stated range, do not refuse",
+        "Add no note when the question names no period",
+        "'<part not covered> is outside the data; <table> covers <range>' AS note",
+        "the note column of a partly covered period above, which is added only for a partly covered period",
+        "SELECT exactly two columns (plus the note column of a partly covered period), in this order",
     ],
 )
 def test_rule_is_in_the_system_prompt_for_every_dialect(phrase):
@@ -63,6 +72,34 @@ def test_not_answerable_row_passes_the_firewall(sql):
     firewall.validate(sql)
     assert SQLFirewall.referenced_tables(sql) == []
     assert firewall.evaluate(sql, {"tableAllowlist": ["orders"]}).denied is False
+
+
+_NOTE = "2026-07 to 2026-08 is outside the data; monthly_sales covers 2026-01 to 2026-06"
+_PARTIAL_SQL = (
+    f"SELECT SUM(amount) AS sum_amount, '{_NOTE}' AS note FROM monthly_sales "
+    "WHERE month BETWEEN '2026-05' AND '2026-06'"
+)
+_PARTIAL_ROWS = [{"sum_amount": 210, "note": _NOTE}]
+
+
+def test_a_partly_covered_answer_is_not_taken_for_a_refusal():
+    result = StrategyResult(
+        sql=_PARTIAL_SQL,
+        rows=_PARTIAL_ROWS,
+        columns=["sum_amount", "note"],
+        confidence=0.9,
+        strategy_name="nl_to_sql",
+        trace_steps=[],
+    )
+    assert not_answerable_kind(result) is None
+
+
+def test_the_schema_scrub_keeps_the_note_and_redacts_only_the_table_name():
+    rows, found = redact_constant_values(_PARTIAL_ROWS, _PARTIAL_SQL, frozenset({"monthly_sales", "amount", "month"}))
+    assert rows == [
+        {"sum_amount": 210, "note": "2026-07 to 2026-08 is outside the data; [redacted] covers 2026-01 to 2026-06"}
+    ]
+    assert found == {"monthly_sales"}
 
 
 @pytest.mark.parametrize("dialect", ["athena", "postgres", "redshift"])

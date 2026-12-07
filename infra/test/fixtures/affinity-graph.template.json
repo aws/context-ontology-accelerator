@@ -1,0 +1,80 @@
+{
+  "Resources": {
+    "DemoGraphCluster": {
+      "Type": "AWS::Neptune::DBCluster",
+      "Properties": {
+        "BackupRetentionPeriod": 7,
+        "DBClusterIdentifier": "coa-dev-demo-graph",
+        "DBSubnetGroupName": "coa-dev-neptune-subnet-group",
+        "DeletionProtection": true,
+        "EngineVersion": "1.4.7.0",
+        "IamAuthEnabled": true,
+        "StorageEncrypted": true,
+        "Tags": [
+          {
+            "Key": "Component",
+            "Value": "demo-graph"
+          },
+          {
+            "Key": "Environment",
+            "Value": "dev"
+          },
+          {
+            "Key": "Project",
+            "Value": "coa-example"
+          }
+        ],
+        "VpcSecurityGroupIds": [
+          {
+            "Fn::ImportValue": "coa-dev-network:ExportsOutputFnGetAttNeptuneSG31D2E08EGroupIdEECF55F6"
+          }
+        ]
+      },
+      "UpdateReplacePolicy": "Retain",
+      "DeletionPolicy": "Retain"
+    },
+    "DemoGraphInstance": {
+      "Type": "AWS::Neptune::DBInstance",
+      "Properties": {
+        "DBClusterIdentifier": "coa-dev-demo-graph",
+        "DBInstanceClass": "db.t4g.medium",
+        "DBInstanceIdentifier": "coa-dev-demo-graph-1",
+        "Tags": [
+          {
+            "Key": "Component",
+            "Value": "demo-graph"
+          },
+          {
+            "Key": "Environment",
+            "Value": "dev"
+          },
+          {
+            "Key": "Project",
+            "Value": "coa-example"
+          }
+        ]
+      },
+      "DependsOn": ["DemoGraphCluster"],
+      "UpdateReplacePolicy": "Retain",
+      "DeletionPolicy": "Retain"
+    }
+  },
+  "Outputs": {
+    "ExportsOutputFnGetAttDemoGraphClusterClusterResourceIdE6448832": {
+      "Value": {
+        "Fn::GetAtt": ["DemoGraphCluster", "ClusterResourceId"]
+      },
+      "Export": {
+        "Name": "coa-dev-demo-graph:ExportsOutputFnGetAttDemoGraphClusterClusterResourceIdE6448832"
+      }
+    },
+    "ExportsOutputFnGetAttDemoGraphClusterEndpointBF65436D": {
+      "Value": {
+        "Fn::GetAtt": ["DemoGraphCluster", "Endpoint"]
+      },
+      "Export": {
+        "Name": "coa-dev-demo-graph:ExportsOutputFnGetAttDemoGraphClusterEndpointBF65436D"
+      }
+    }
+  }
+}

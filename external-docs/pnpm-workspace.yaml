@@ -29,3 +29,7 @@ overrides:
   # dompurify <3.4.17 — sanitizer bypasses (GHSA, CRITICAL/HIGH). Only mermaid 11 pulls it,
   # for diagram labels; 3.4.17 is the patched floor on the same minor line.
   "dompurify@<3.4.17": 3.4.17
+  # @scalar/typebox <0.1.4 — code injection in TypeCompiler through crafted schema strings
+  # (GHSA-79vm-p7cq-37v7, HIGH). Transitive via @scalar/api-reference-react, whose
+  # @scalar/workspace-store pins 0.1.3 exactly; 0.1.4 is the patched floor on the same line.
+  "@scalar/typebox@<0.1.4": 0.1.4

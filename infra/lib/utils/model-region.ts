@@ -31,16 +31,22 @@ import {
   DEFAULT_BEDROCK_INDUCTION_MODEL_ID,
   DEFAULT_BEDROCK_LLM_MODEL_ID,
   DEFAULT_BEDROCK_MODEL_ID,
+  DEFAULT_VISION_MODEL_ID,
+  DEFAULT_BEDROCK_RULE_MODEL_ID,
+  DEFAULT_BEDROCK_ROUTER_MODEL_ID,
 } from "../constants";
 import { isInferenceProfileId } from "./bedrock-utils";
 
 /** The SSM config keys that name a model, and the default each stack applies. */
 export const MODEL_ID_CONFIG_KEYS = [
   "bedrockLlmModelId",
+  "bedrockRouterModelId",
   "bedrockEmbedModelId",
   "bedrockInductionLlmModelId",
   "bedrockChatModelId",
   "bedrockGroundingLlmModelId",
+  "bedrockVisionModelId",
+  "bedrockRuleModelId",
 ] as const;
 export type ModelIdConfigKey = (typeof MODEL_ID_CONFIG_KEYS)[number];
 
@@ -52,12 +58,19 @@ export type ModelIdConfigKey = (typeof MODEL_ID_CONFIG_KEYS)[number];
  */
 export const MODEL_ID_DEFAULTS: Readonly<Record<ModelIdConfigKey, string>> = {
   bedrockLlmModelId: DEFAULT_BEDROCK_LLM_MODEL_ID,
+  bedrockRouterModelId: DEFAULT_BEDROCK_ROUTER_MODEL_ID,
   bedrockEmbedModelId: DEFAULT_BEDROCK_MODEL_ID,
   bedrockInductionLlmModelId: DEFAULT_BEDROCK_INDUCTION_MODEL_ID,
   bedrockChatModelId: DEFAULT_BEDROCK_CHAT_MODEL_ID,
   // Grounding rerank defaults to the chat (Haiku-class) model, matching the
   // ontology-engine GROUNDING_LLM_MODEL_ID default (FALLBACK_CHAT_MODEL_ID).
   bedrockGroundingLlmModelId: DEFAULT_BEDROCK_CHAT_MODEL_ID,
+  bedrockVisionModelId: DEFAULT_VISION_MODEL_ID,
+  // NL -> rule drafting (translate_rule / draft-rule route). Opus 5.5 by
+  // default; mirrors coa_common.bedrock.FALLBACK_RULE_MODEL_ID. Registered
+  // here so a non-US deploy can override it to an in-region profile and so the
+  // synth-time region check validates it like every other model.
+  bedrockRuleModelId: DEFAULT_BEDROCK_RULE_MODEL_ID,
 };
 
 export interface ResolvedModelId {
@@ -122,14 +135,51 @@ export function parseDeploymentConfig(
 }
 
 /** The effective model id for every key, with where it came from. */
+/**
+ * The router model id serve should be given, or `undefined` for the stack default.
+ *
+ * Inside the US the router keeps its own default (Claude Haiku 5.5). Outside the
+ * US that `us.` default cannot be invoked, so an unset `bedrockRouterModelId`
+ * follows the configured chat model (a Haiku-class model the operator already
+ * made region-valid), the way grounding does. A non-US deploy therefore needs no
+ * new key to keep synthesizing.
+ */
+export function effectiveRouterModelId(
+  config: Pick<SsmConfig, ModelIdConfigKey>,
+  region: string,
+): string | undefined {
+  const normalized = normalizeModelIdConfig(config);
+  if (normalized.bedrockRouterModelId != null)
+    return normalized.bedrockRouterModelId;
+  return regionGeographies(region).has("us")
+    ? undefined
+    : normalized.bedrockChatModelId;
+}
+
 export function resolveConfiguredModelIds(
   config: Pick<SsmConfig, ModelIdConfigKey>,
+  region = "us-east-1",
 ): ResolvedModelId[] {
   const normalized = normalizeModelIdConfig(config);
   return MODEL_ID_CONFIG_KEYS.map((key) => {
     const configured = normalized[key];
     if (configured != null) {
       return { key, modelId: configured, origin: "config" as const };
+    }
+    // Outside the US an unset router id follows the chat model (see
+    // effectiveRouterModelId), so it is checked as the chat model's value.
+    if (
+      key === "bedrockRouterModelId" &&
+      !regionGeographies(region).has("us")
+    ) {
+      const chat = normalized.bedrockChatModelId;
+      return chat != null
+        ? { key, modelId: chat, origin: "config" as const }
+        : {
+            key,
+            modelId: MODEL_ID_DEFAULTS.bedrockChatModelId,
+            origin: "default" as const,
+          };
     }
     // Grounding has no independent default: it follows the resolved chat model
     // (mirrors ontology-stack's `?? chatModelId`), so a region-valid chat model
@@ -230,6 +280,13 @@ export function assertModelIdsInvocableFromRegion(
   configParameterName: string,
 ): void {
   const conflicts = resolved.flatMap((r) => {
+    // The rule-drafting model is a request-time default: the engine resolves
+    // BEDROCK_RULE_MODEL_ID per request and a deploy that never uses the
+    // NL->rule route never invokes it. Only fail synth when an operator has
+    // explicitly configured a region-invalid rule model (origin "config"); a
+    // default-origin `us.` rule id must not block a non-US deploy, matching the
+    // "not validated at synth" contract the model-id-defaults test pins.
+    if (r.key === "bedrockRuleModelId" && r.origin === "default") return [];
     const reason = modelIdRegionConflict(r.modelId, region);
     if (!reason) return [];
     const source =

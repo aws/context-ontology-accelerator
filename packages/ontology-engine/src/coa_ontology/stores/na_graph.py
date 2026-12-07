@@ -10,6 +10,8 @@ namespace to every call so the underlying queries filter on it.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from coa_common.label_language import LabelPreference
 
 from coa_ontology.catalog import na_store
@@ -85,6 +87,7 @@ class NeptuneAnalyticsGraphStore(GraphStore):
         comments=None,
         super_classes=None,
         is_mapped=False,
+        physical_name: str = "",
         query_backend=None,
         data_source_id=None,
     ):
@@ -104,7 +107,7 @@ class NeptuneAnalyticsGraphStore(GraphStore):
         # Tier-2 prompt rather than wrongly exposed).
         # The graph-source markers share is_mapped's NA gap: an NA namespace's graph
         # classes stay dark to the SPARQL strategy until NA persists the markers.
-        _ = (is_mapped, query_backend, data_source_id)  # protocol parity; NA persistence is a follow-up
+        _ = (is_mapped, physical_name, query_backend, data_source_id)  # protocol parity; NA persistence is a follow-up
         return na_store.store_class(
             ontology_uri,
             class_uri,
@@ -122,8 +125,14 @@ class NeptuneAnalyticsGraphStore(GraphStore):
         comment="",
         domains=None,
         ranges=None,
+        unmapped: bool = False,
+        physical_name: str = "",
+        mapped_domains: Sequence[str] = (),
+        mapped_ranges: Sequence[str] = (),
     ):
         """Persist a property into the ontology's graph in the bound namespace."""
+        # NA carries no isMapped marker on classes either (see store_class)
+        _ = unmapped, physical_name, mapped_domains, mapped_ranges
         return na_store.store_property(
             ontology_uri,
             prop_uri,
@@ -177,8 +186,8 @@ class NeptuneAnalyticsGraphStore(GraphStore):
     def count_classes_and_properties(self, ontology_id):
         """Neptune Analytics does not implement deduped count reconciliation.
 
-        Returns ``None`` so the accept-flow reconcile step
-        (``_reconcile_counts``) leaves the registry counts unchanged.
+        Returns ``None`` so a caller reconciling counts leaves the registry
+        counts unchanged.
         Computing this would require an opencypher aggregation over the
         ontology's vertices — out of scope for this backend, which is
         not the default workbench backend.

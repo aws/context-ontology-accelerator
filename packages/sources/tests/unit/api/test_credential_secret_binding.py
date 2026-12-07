@@ -31,7 +31,9 @@ os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
 
 import coa_sources.api.sources_handler  # noqa: F401, I001
 import coa_sources.api.database_routes as _dr  # noqa: E402, I001
-import coa_sources.database.secret_binding as _sb  # noqa: E402, I001
+
+# The rule is implemented in coa_common; patch it where it looks its helpers up.
+import coa_common.secret_binding as _sb  # noqa: E402, I001
 
 _ACCOUNT = "111122223333"
 _NS = "550e8400-e29b-41d4-a716-446655440000"

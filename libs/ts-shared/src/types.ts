@@ -16,6 +16,18 @@ export interface RuntimeConfig {
   readonly authority: string;
   /** OIDC / Cognito client ID. */
   readonly clientId: string;
+  /**
+   * IdP group claim name (the configured `oidcSettings.groupClaim`, mirrored from the deploy).
+   * The UI reads the caller's groups from this token claim; absent means the UI falls back to the
+   * well-known claim names (`cognito:groups`, `groups`, ...).
+   */
+  readonly groupClaim?: string;
+  /**
+   * OAuth scope string the web app requests (the standard `openid email profile`
+   * plus any `oidcSettings.extraScopes`, mirrored from the deploy). Absent means
+   * the app requests the standard scopes only.
+   */
+  readonly scope?: string;
   /** Backend API endpoint (set once API stack is wired). */
   readonly apiEndpoint?: string;
   /** AgentCore Runtime ARN for SSE streaming queries. Frontend constructs the invocations URL. */
@@ -24,6 +36,6 @@ export interface RuntimeConfig {
   readonly mcpRuntimeArn?: string;
   /** Monorepo version (repo-root VERSION file) surfaced in the UI. E.g. "0.2.2". */
   readonly version?: string;
-  /** Set to true only when the deployment turns on graph sources (`graph_sources`); absent means off. */
-  readonly graphSourcesEnabled?: boolean;
+  /** Shows the Evaluate page (EvaluateMetrics); the web-app requires exactly `true`. */
+  readonly evaluatePanel?: boolean;
 }

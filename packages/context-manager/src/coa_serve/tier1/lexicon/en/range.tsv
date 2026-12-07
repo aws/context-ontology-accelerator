@@ -1,0 +1,17 @@
+# Numeric range syntax. kind<TAB>phrase[<TAB>operator]
+#   bound:   <phrase> N           ("over 40", "at least 18")
+#   between: <phrase> N <and> M   ("between 18 and 34"; the separator is the 'between_and' row)
+#   span:    N <phrase> M         ("18 to 34")
+#   exact:   N <phrase> | <phrase> N  ("25 exactly", "exactly 25")
+bound	over	gt
+bound	above	gt
+bound	under	lt
+bound	below	lt
+bound	more than	gt
+bound	less than	lt
+bound	at least	gte
+bound	at most	lte
+between	between
+between_and	and
+span	to
+exact	exactly

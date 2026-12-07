@@ -10,6 +10,7 @@ _replay_vkg_steps, so the cause of any retry/fallback is always visible.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from typing import Any
@@ -20,12 +21,13 @@ from coa_common.constants import StructuredBackend
 
 from ...clients.base import VectorClient
 from ...exceptions import AccessDeniedError
+from ...role_resolver import metric_allowed
 from ...step_ids import TOOL_FOR_STEP, StepId
 from ...trace import TraceCollector, client_error_detail
-from ..strategy import StrategyContext, StrategyOption, StrategyResult, capped_max_rows
-from .nl_to_sparql import NLtoSPARQL
-from .types import VectorHit
-from .vkg_translator import Tier2Result, VKGTranslator
+from ..strategy import StrategyContext, StrategyDeclined, StrategyOption, StrategyResult, capped_max_rows
+from .nl_to_sparql import NLtoSPARQL, TranslationError
+from .types import VectorHit, definition_in_namespace, metric_hit_identity
+from .vkg_translator import VKG_NO_MAPPING, VKG_VERSION_SKEW, Tier2Result, VKGTranslator, reads_no_table
 
 logger = structlog.get_logger(__name__)
 
@@ -33,6 +35,11 @@ _TIER2_TOOL_USED = TOOL_FOR_STEP
 
 # k-NN depth for the TBox-context retrieval feeding NL→SPARQL.
 _VECTOR_TOP_K = 10
+# For a caller whose grant names metrics, the metric pass reads this many times deeper (50 hits) and keeps only the
+# permitted ones, so hidden metrics take no slot from permitted ones. It is a bound, not a guarantee: only the 50
+# metrics most similar to the question are read, so a permitted metric ranked below the 50th is left out, however many
+# of those 50 are hidden (nothing hidden ever enters); deploying.md states it.
+_GRANT_OVERFETCH = 5
 
 _RETRYABLE_VKG_PATTERNS = (
     "cannot translate",
@@ -68,6 +75,46 @@ def _is_retryable_vkg_error(error: str) -> bool:
     return any(pattern in error_lower for pattern in _RETRYABLE_VKG_PATTERNS)
 
 
+def _is_placeholder(tier2_result: Tier2Result) -> bool:
+    """Whether a no-table translation is Ontop's aggregate placeholder rather than its empty plan."""
+    return tier2_result.vkg_result is not None and "uselessVariable" in tier2_result.vkg_result.sql
+
+
+def _no_table_answer(tier2_result: Tier2Result, sparql_result: Any) -> StrategyResult | None:
+    """What a translation that reads no table answers (``vkg_no_mapping``), without running it.
+
+    The VKG translator stops such a translation before the SQL firewall and the executor
+    (``refuse_without_table``): the firewall refuses a statement that reads no table to a caller
+    without ``viewSource``, which would end the whole request with 403. Ontop's empty plan is not
+    SQL and answers nothing. Its aggregate placeholder returns one dummy row when it runs, so that
+    row comes back as the warehouse returns it (``uselessVariable``, ``"1"``), marked ``no_table``
+    for the chain (:func:`~coa_serve.tier2.strategy.is_degenerate_result`).
+    """
+    vkg_result = tier2_result.vkg_result
+    if vkg_result is None or not _is_placeholder(tier2_result):
+        return None
+    version = vkg_result.ontology_version
+    return StrategyResult(
+        sql=vkg_result.sql,
+        rows=[{"uselessVariable": "1"}],
+        columns=["uselessVariable"],
+        confidence=sparql_result.confidence,
+        strategy_name=StrategyOption.ONTOP,
+        trace_steps=[],
+        ontop_assembly=True,
+        sparql=sparql_result.sparql,
+        row_count=1,
+        truncated=False,
+        ontology_version="" if version == "unknown" else version,
+        no_table=True,
+    )
+
+
+def _identity(hit: Any) -> tuple[str, str]:
+    """The grant identity of a metric hit, typed or raw: the typed hit's id is the raw hit's index document id."""
+    return metric_hit_identity(hit.metadata, getattr(hit, "entity_id", "") or getattr(hit, "id", ""))
+
+
 class OntopStrategy:
     """StructuredQueryStrategy implementation for SPARQL→VKG→SQL resolution."""
 
@@ -82,35 +129,56 @@ class OntopStrategy:
         vkg_translator: VKGTranslator,
         vector_client: VectorClient | None = None,
         oss_ontology_index: str = "",
+        metric_resolver: Any | None = None,
     ):
-        """Wire the SPARQL translator, VKG translator, and vector retrieval index."""
+        """Wire the SPARQL translator, VKG translator, and vector retrieval index.
+
+        Args:
+            nl_to_sparql: Natural-language-to-SPARQL translator.
+            vkg_translator: SPARQL-to-SQL VKG translator + executor.
+            vector_client: Optional client for ontology-class vector hits.
+            oss_ontology_index: OpenSearch ontology index for class retrieval.
+            metric_resolver: Tier 1's metric resolver, to find a metric hit's governed id for a grant that names
+                metrics by id (an indexed hit carries only the name its URI ends with).
+        """
         self._nl_to_sparql = nl_to_sparql
         self._vkg_translator = vkg_translator
         self._vector_client = vector_client
         self._oss_ontology_index = oss_ontology_index
+        self._metric_resolver = metric_resolver
 
-    async def resolve(self, query: str, namespace: str, context: StrategyContext) -> StrategyResult | None:
+    async def resolve(
+        self, query: str, namespace: str, context: StrategyContext
+    ) -> StrategyResult | StrategyDeclined | None:
         """Translate the query to SPARQL, resolve it through the VKG, and execute.
 
         Returns:
-            A StrategyResult on success, or None when the strategy should be
-            skipped so the next strategy can try.
+            A StrategyResult on success, a StrategyDeclined when the writer replied
+            that the schema cannot answer the question, or None when the strategy
+            should be skipped so the next strategy can try.
         """
         trace = context.trace
         profile = context.profile
         options = context.options
         embedding = context.embedding
 
+        # A VKG on another ontology version refuses every translation (see _resolve_with_retry):
+        # while a skew it confirmed is kept, skip the vector search and the LLM call it would cost.
+        skew = self._vkg_translator.known_skew(namespace)
+        if skew:
+            trace.record(
+                StepId.T2_VKG_COMPILE, "error", 0, detail=skew, tool_used=_TIER2_TOOL_USED[StepId.T2_VKG_COMPILE]
+            )
+            return None
+
         vector_hits = None
         if embedding:
-            vector_hits = await self._fetch_vector_hits(embedding, namespace)
+            vector_hits = self._permitted(
+                await self._fetch_vector_hits(embedding, namespace, profile), profile, namespace
+            )
 
         sparql_result = await self._nl_to_sparql.translate(
-            query,
-            namespace,
-            vector_hits=vector_hits,
-            model_id=context.model_id,
-            allowed_metrics=profile.get("allowedMetrics"),
+            query, namespace, vector_hits=vector_hits, model_id=context.model_id, profile=profile
         )
         if sparql_result.trace_steps:
             annotated = [
@@ -119,6 +187,8 @@ class OntopStrategy:
             ]
             trace.add_dicts(annotated)
 
+        if sparql_result.error == TranslationError.CANNOT_ANSWER:
+            return StrategyDeclined(self.name)
         if not (sparql_result.valid and sparql_result.sparql):
             return None
 
@@ -153,6 +223,17 @@ class OntopStrategy:
 
         self._replay_vkg_steps(tier2_result, trace)
 
+        if tier2_result.error == VKG_NO_MAPPING:
+            # No SQL runs: record why, since the compile step alone reads as a success.
+            trace.record(
+                StepId.T2_VKG_EXECUTE,
+                "skipped",
+                0,
+                detail={"reason": "no_table_mapping"},
+                tool_used=_TIER2_TOOL_USED.get(StepId.T2_VKG_EXECUTE),
+            )
+            return _no_table_answer(tier2_result, sparql_result)
+
         # Authorization deny is terminal
         if tier2_result.firewall_result and tier2_result.firewall_result.denied:
             logger.warning("tier2_firewall_denied", namespace=namespace, reason=tier2_result.firewall_result.reason)
@@ -177,6 +258,9 @@ class OntopStrategy:
                 row_count=tier2_result.query_result.row_count,
                 truncated=tier2_result.query_result.truncated,
                 ontology_version="" if vkg_version == "unknown" else vkg_version,
+                # The no-mapping placeholder reads no table; an ASK over a mapped class
+                # selects uselessVariable too, but from its table, and is an answer.
+                no_table=tier2_result.vkg_result is not None and reads_no_table(tier2_result.vkg_result),
             )
 
         return None
@@ -222,6 +306,7 @@ class OntopStrategy:
                 data_source_id=data_source_id,
                 profile=profile,
                 max_rows=max_rows,
+                refuse_without_table=True,
             )
         except Exception as e:
             vkg_ms = int((time.perf_counter() - vkg_start) * 1000)
@@ -248,6 +333,17 @@ class OntopStrategy:
                     model_id=model_id,
                     tbox_context=getattr(sparql_result, "tbox_context", None),
                 )
+            return None
+
+        # Ontop answered from the mappings alone: nothing to authorize or run, and not
+        # a SPARQL problem, so no retry either; ``resolve`` turns it into the answer.
+        if tier2_result.error == VKG_NO_MAPPING:
+            return tier2_result
+
+        # A VKG on another ontology version compiles any rewrite against the same
+        # stale mapping: no retry. Replay the steps so the trace names both versions.
+        if tier2_result.error == VKG_VERSION_SKEW:
+            self._replay_vkg_steps(tier2_result, trace)
             return None
 
         # Result-based retry: VKGTranslator swallows VKGTranslationError and
@@ -300,6 +396,7 @@ class OntopStrategy:
             vkg_error_hint=hint,
             model_id=model_id,
             tbox_context=tbox_context,
+            profile=profile,
         )
         if retry_result.trace_steps:
             annotated = [
@@ -310,7 +407,9 @@ class OntopStrategy:
 
         if not (retry_result.valid and retry_result.sparql):
             retry_ms = int((time.perf_counter() - retry_start) * 1000)
-            trace.record(StepId.T2_VKG_RETRY, "failed", retry_ms, detail={"reason": "re-translation failed validation"})
+            declined = retry_result.error == TranslationError.CANNOT_ANSWER
+            reason = TranslationError.CANNOT_ANSWER if declined else "re-translation failed validation"
+            trace.record(StepId.T2_VKG_RETRY, "failed", retry_ms, detail={"reason": reason})
             return None
         try:
             tier2_result = await self._vkg_translator.resolve(
@@ -319,9 +418,16 @@ class OntopStrategy:
                 data_source_id=data_source_id,
                 profile=profile,
                 max_rows=max_rows,
+                refuse_without_table=True,
             )
             retry_ms = int((time.perf_counter() - retry_start) * 1000)
-            if tier2_result.error:
+            if tier2_result.firewall_result and tier2_result.firewall_result.denied:
+                # A denial is terminal, as on the first attempt: the caller raises
+                # AccessDeniedError. Its reason names tables, so it stays out of the trace.
+                trace.record(StepId.T2_VKG_RETRY, "failed", retry_ms, detail={"reason": "denied by the SQL firewall"})
+                return tier2_result
+            # The placeholder is an answer like any other here; the empty plan is not.
+            if tier2_result.error and not (tier2_result.error == VKG_NO_MAPPING and _is_placeholder(tier2_result)):
                 # Replay the retry's own VKG steps (incl. the t2.vkg.compile
                 # failure) so the cause of the retry failure is visible, then
                 # mark the retry as failed.
@@ -341,7 +447,56 @@ class OntopStrategy:
             trace.record(StepId.T2_VKG_RETRY, "failed", retry_ms, detail={"error": type(e).__name__})
             return None
 
-    async def _fetch_vector_hits(self, embedding: list[float], namespace: str) -> list | None:
+    def _permitted(self, hits: list[VectorHit] | None, profile: dict, namespace: str) -> list[VectorHit] | None:
+        """Ontology hits and only the metric hits the caller may read, by name or governed id."""
+        if hits is None:
+            return None
+        return [h for h in hits if h.type != "metric" or metric_allowed(profile, *self._grant_identity(h, namespace))]
+
+    async def _granted_others(self, embedding: list[float], namespace: str, index: str, profile: dict) -> list:
+        """Properties and the metrics the grant permits, by score: hidden metrics and classes take no slot.
+
+        Properties and metrics are searched apart; the metric pass reads _GRANT_OVERFETCH times deeper and keeps
+        only permitted metrics, before the merged list is cut to _VECTOR_TOP_K.
+        """
+        properties = await self._vector_client.search(
+            embedding, namespace=namespace, top_k=_VECTOR_TOP_K, index=index, entity_type="property"
+        )
+        metrics = await self._vector_client.search(
+            embedding, namespace=namespace, top_k=_VECTOR_TOP_K * _GRANT_OVERFETCH, index=index, entity_type="metric"
+        )
+        # Refresh before filtering/limiting: a grant by id may name a metric
+        # published since Tier 1's snapshot. The resolver coalesces reads within
+        # a namespace, so a slow read delays the batch once.
+        read = getattr(self._metric_resolver, "definitions_named", None)
+        if callable(read):
+            names = sorted({_identity(hit)[1] for hit in metrics if _identity(hit)[1]})
+            try:
+                definitions = await asyncio.gather(*(read(name, namespace) for name in names))
+            except Exception:
+                logger.warning("metric_resolver_lookup_failed", exc_info=True)
+                return properties
+            if any(found is None for found in definitions):
+                return properties  # no current authority; do not filter using a stale snapshot
+        permitted = [h for h in metrics if metric_allowed(profile, *self._grant_identity(h, namespace))]
+        return sorted([*properties, *permitted], key=lambda h: h.score or 0.0, reverse=True)
+
+    def _grant_identity(self, hit: Any, namespace: str) -> tuple[str, str]:
+        """A metric hit's ``(metric_id, name)``, preferring its current namespace definition over vector metadata."""
+        metric_id, name = _identity(hit)
+        if self._metric_resolver is not None:
+            try:
+                definition = definition_in_namespace(self._metric_resolver, name, namespace)
+            except Exception:  # best-effort, as the builder's enrichment: an unknown id grants nothing more
+                logger.warning("metric_resolver_lookup_failed", exc_info=True)
+                definition = None
+            if definition is not None:
+                return str(definition.metric_id), str(definition.name)
+        return metric_id, name
+
+    async def _fetch_vector_hits(
+        self, embedding: list[float], namespace: str, profile: dict | None = None
+    ) -> list | None:
         if not self._vector_client or not self._oss_ontology_index:
             return None
         try:
@@ -366,10 +521,14 @@ class OntopStrategy:
             # this pass — they are already covered by the gated search above, and
             # keeping them would both duplicate hits and reintroduce the unmapped
             # classes the gate just excluded.
-            other_hits = await self._vector_client.search(
-                embedding, namespace=namespace, top_k=_VECTOR_TOP_K, index=index_name
-            )
-            raw_hits = [*class_hits, *(h for h in other_hits if h.metadata.get("entity_type") != "class")]
+            if (profile or {}).get("allowedMetrics") is None:
+                other_hits = await self._vector_client.search(
+                    embedding, namespace=namespace, top_k=_VECTOR_TOP_K, index=index_name
+                )
+                others = [h for h in other_hits if h.metadata.get("entity_type") != "class"]
+            else:
+                others = await self._granted_others(embedding, namespace, index_name, profile)
+            raw_hits = [*class_hits, *others[:_VECTOR_TOP_K]]
 
             logger.info(
                 "tier2_aoss_raw_hits",
@@ -384,7 +543,7 @@ class OntopStrategy:
                 if entity_type in ("class", "property"):
                     hits.append(
                         VectorHit(
-                            type=f"ontology_{entity_type}",
+                            type=h.ontology_type,
                             score=h.score,
                             entity_id=h.metadata.get("text", h.id),
                             uri=h.metadata.get("entity_uri", ""),

@@ -918,3 +918,125 @@ class TestAnswerStability:
         )
         assert stop == StopReason.max_steps_reached
         assert not find_step(trace, "answer_stability")
+
+
+# ── Agentic SHACL validation hook ──────────────────────────────
+
+
+@pytest.mark.unit
+class TestShaclHook:
+    """The SHACL hook fires for structured results only, fail-open.
+
+    The controller calls ``shacl_hook(rows, columns, ontology_version, trace)``
+    after a tool returns ``(rows, columns)`` — the agentic equivalent of the
+    Standard Tier-2 ``_run_shacl_validation`` call — so Deep Reasoning gets the
+    same rule-validation surface. Consistent with Standard mode: always informational,
+    and when the hook returns a filtered row list (per-request blocking withheld
+    rows) the controller swaps the kept rows into the result BEFORE accumulation,
+    so a blocked row never reaches the synthesizer. Document / graph tools leave
+    ``columns`` empty and must be skipped; a hook that raises must never break the
+    loop.
+    """
+
+    def _structured_result(self, rows=None) -> ToolResult:
+        rows = rows if rows is not None else ({"age": 5, "gpa": 1.0},)
+        return ToolResult(
+            rows=tuple(rows),
+            columns=("age", "gpa"),
+            ontology_version="v7",
+            detail="nl_to_sql: rows",
+        )
+
+    async def _drive(self, tool: FakeTool, shacl_hook):
+        registry = make_registry(tool)
+        planner = ScriptedPlanner(
+            [[PlannerDecision(tool_name=tool.name, inputs={"query": "q"})]],
+            sufficiency=[True],
+        )
+        clock = make_clock()[0]
+        ctx = AccumulatedContext()
+        queue: deque = deque()
+        trace = TraceCollector()
+        controller = ReasoningController(planner)
+        await controller.run_one_loop(
+            SubQuestion(text="why"), ctx, registry, clock, queue, trace, namespace=NS, shacl_hook=shacl_hook
+        )
+        return ctx, trace
+
+    async def test_hook_called_with_rows_columns_and_ontology_version(self):
+        calls: list[tuple] = []
+
+        async def hook(rows, columns, ontology_version, trace):  # noqa: ANN001
+            calls.append((rows, columns, ontology_version))
+
+        tool = FakeTool("nl_to_sql", input_schema={"query": "str"}, result=self._structured_result())
+        await self._drive(tool, hook)
+
+        assert len(calls) == 1
+        rows, columns, ontology_version = calls[0]
+        assert rows == [{"age": 5, "gpa": 1.0}]
+        assert columns == ["age", "gpa"]
+        assert ontology_version == "v7"
+
+    async def test_hook_skipped_for_document_tool_without_columns(self):
+        """A chunk/doc result (no columns) must NOT trigger the structured hook."""
+        calls: list[tuple] = []
+
+        async def hook(rows, columns, ontology_version, trace):  # noqa: ANN001
+            calls.append((rows, columns))
+
+        tool = FakeTool("strategy:semantic", input_schema={"query": "str"}, result=chunk_result("c1"))
+        await self._drive(tool, hook)
+
+        assert calls == []
+
+    async def test_hook_not_called_when_none(self):
+        """``shacl_hook=None`` (no validator wired) is a no-op; the loop still runs."""
+        tool = FakeTool("nl_to_sql", input_schema={"query": "str"}, result=self._structured_result())
+        _ctx, trace = await self._drive(tool, None)
+        # The tool itself still succeeded and was traced.
+        assert any(s.step == "nl_to_sql" and s.status == "succeeded" for s in trace.steps)
+        assert not find_step(trace, "shacl_validate")
+
+    async def test_hook_error_is_fail_open(self):
+        """A hook that raises must be swallowed — retrieval must not break."""
+
+        async def boom(rows, columns, ontology_version, trace):  # noqa: ANN001
+            raise RuntimeError("pyshacl exploded")
+
+        tool = FakeTool("nl_to_sql", input_schema={"query": "str"}, result=self._structured_result())
+        ctx, trace = await self._drive(tool, boom)
+        # The structured tool still recorded success despite the hook raising, and
+        # the rows were accumulated unchanged (fail-open: no withholding).
+        assert any(s.step == "nl_to_sql" and s.status == "succeeded" for s in trace.steps)
+        assert ctx.rows == [{"age": 5, "gpa": 1.0}]
+
+    async def test_blocking_withholds_flagged_rows_before_synthesis(self):
+        """When the hook returns a filtered row list (blocking withheld a row),
+        the controller swaps the kept rows into the result BEFORE ``ctx.add`` so a
+        blocked row never reaches the accumulated context the synthesizer reads."""
+        two_rows = ({"age": 5, "gpa": 1.0}, {"age": 30, "gpa": 3.5})
+
+        async def hook(rows, columns, ontology_version, trace):  # noqa: ANN001
+            # Simulate Standard-mode _apply_shacl_blocking withholding the first
+            # (flagged) row and returning only the conforming one.
+            return [rows[1]]
+
+        tool = FakeTool("nl_to_sql", input_schema={"query": "str"}, result=self._structured_result(two_rows))
+        ctx, _trace = await self._drive(tool, hook)
+
+        # Only the conforming row survived into the context.
+        assert ctx.rows == [{"age": 30, "gpa": 3.5}]
+
+    async def test_non_blocking_return_none_keeps_all_rows(self):
+        """A hook that returns ``None`` (informational-only, or blocking off, or no
+        violations) leaves every row in place — identical to report-only."""
+        two_rows = ({"age": 5, "gpa": 1.0}, {"age": 30, "gpa": 3.5})
+
+        async def hook(rows, columns, ontology_version, trace):  # noqa: ANN001
+            return None
+
+        tool = FakeTool("nl_to_sql", input_schema={"query": "str"}, result=self._structured_result(two_rows))
+        ctx, _trace = await self._drive(tool, hook)
+
+        assert ctx.rows == [{"age": 5, "gpa": 1.0}, {"age": 30, "gpa": 3.5}]

@@ -28,14 +28,19 @@ This module also provides :func:`start_heartbeat`, a daemon thread that logs a
 periodic liveness line (elapsed, RSS, in-process counter deltas). The toolkit
 reports progress only at document-batch boundaries, which can be tens of minutes
 apart, so without a heartbeat a task that stalls mid-batch is indistinguishable
-from one that is working — the log simply goes silent until the task dies.
+from one that is working — the log simply goes silent until the task dies. Given
+a fence check, each beat also ends the task once its run no longer owns the
+source.
 """
 
 from __future__ import annotations
 
+import contextvars
 import os
+import sys
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 import structlog
@@ -101,18 +106,58 @@ def _rss_mb() -> float | None:
     return None
 
 
-def start_heartbeat(*, namespace_id: str, doc_source_id: str) -> threading.Event:
+def _exit_process() -> None:
+    """End the whole task process at once, from any thread.
+
+    ``sys.exit`` in a thread ends only that thread. The task's Python process is
+    the container's main process, so its exit stops the container and every
+    extraction worker process with it. Buffered log lines are flushed first.
+    """
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(1)
+
+
+def _fence_holds(fence_check: Callable[[], bool]) -> bool:
+    """Run ``fence_check``; a failed check counts as holding, and the next beat retries.
+
+    A transient DynamoDB error is not evidence that the run lost the source, and
+    ending a long build on one would turn a throttle into a failed run.
+    """
+    try:
+        return fence_check()
+    except Exception as e:  # noqa: BLE001 — a failed read must not end the build
+        logger.warning("kg_build run fence check failed; retrying on the next beat", error=repr(e))
+        return True
+
+
+def start_heartbeat(
+    *,
+    namespace_id: str,
+    doc_source_id: str,
+    fence_check: Callable[[], bool] | None = None,
+    on_fence_lost: Callable[[], None] = _exit_process,
+) -> threading.Event:
     """Start a daemon thread logging periodic liveness until the returned Event is set.
 
     The toolkit reports progress only at document-batch boundaries, which can be
     15-25 minutes apart. Each beat logs elapsed time, RSS, and the counter deltas
     since the previous beat, so "stalled" can be told from "slow".
 
+    With ``fence_check``, each beat is also the task's run self-fence. The
+    check re-reads the source item strongly; when the run fence no longer holds (stop requested,
+    run superseded, source deleted) the beat calls ``on_fence_lost``, which by
+    default ends the process. Status writes are already fenced, but graph writes
+    are not, so this bounds how long a stopped task keeps writing rows to about
+    one interval. An interval of 0 turns the self-fence off with the heartbeat.
+
     Returns the stop Event. Setting it ends the thread; since the thread is a
     daemon, forgetting to stop it will not block process exit.
     """
     stop = threading.Event()
     if HEARTBEAT_INTERVAL_SECONDS <= 0:
+        if fence_check is not None:
+            logger.warning("kg_metrics: heartbeat disabled, so the run self-fence is off")
         return stop
 
     started = time.time()
@@ -134,8 +179,20 @@ def start_heartbeat(*, namespace_id: str, doc_source_id: str) -> threading.Event
                 **current,
                 **delta,
             )
+            if fence_check is not None and not _fence_holds(fence_check):
+                # A build that finished while the read was in flight goes on to
+                # its own fenced commit, which decides the outcome.
+                if stop.is_set():
+                    return
+                logger.error("kg_build run fence lost; ending the task")
+                on_fence_lost()
+                return
 
-    threading.Thread(target=_beat, name="kg-build-heartbeat", daemon=True).start()
+    # Run the beat in a copy of the caller's context, so its lines carry the
+    # structlog context the task bound (run_id, generation). A new
+    # thread otherwise starts with an empty context.
+    beat_context = contextvars.copy_context()
+    threading.Thread(target=beat_context.run, args=(_beat,), name="kg-build-heartbeat", daemon=True).start()
     logger.info("kg_metrics: heartbeat started", interval_seconds=HEARTBEAT_INTERVAL_SECONDS)
     return stop
 

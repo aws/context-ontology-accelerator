@@ -27,8 +27,8 @@ import { RESERVED_DATASOURCE_ROLE_SEGMENT } from "./reserved-role-prefix";
  * The two scalars a managed deployment is given. Everything else is derived from them, so no two
  * values can name different environments.
  *
- * Two rather than one composed token: the deploy script permits hyphens in the environment name, so
- * a single `coa-dev-2-` is ambiguous between `(coa, dev-2)` and `(coa-dev, 2)`.
+ * Two rather than one composed token, so neither is ever recovered by splitting a name: a prefix may
+ * contain hyphens (`coa-dev`), and only the environment name refuses them.
  */
 export const REQUIRED_MANAGED_ENV_VARS = ["COA_PREFIX", "COA_ENV_NAME"] as const;
 

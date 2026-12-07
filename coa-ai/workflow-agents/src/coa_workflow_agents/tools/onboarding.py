@@ -25,8 +25,6 @@ import uuid
 from typing import Any, Literal
 
 import structlog
-from coa_common.constants import GRAPH_BACKED_SUB_TYPES
-from coa_common.sparql_config import GRAPH_SOURCES_DISABLED_MESSAGE
 from coa_control_plane_server.models.create_database_source_input import CreateDatabaseSourceInput
 from coa_control_plane_server.models.create_document_source_input import CreateDocumentSourceInput
 from coa_control_plane_server.models.create_source_input import CreateSourceInput
@@ -43,8 +41,9 @@ from coa_control_plane_server.models.source_status import SourceStatus
 from coa_control_plane_server.models.source_type import SourceType
 from coa_control_plane_server.models.sparql_configuration import SparqlConfiguration
 from coa_control_plane_server.models.sparql_store import SparqlStore
+from coa_control_plane_server.models.stop_source_ingestion_request_content import StopSourceIngestionRequestContent
 from coa_control_plane_server.models.update_source_metadata_request_content import UpdateSourceMetadataRequestContent
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 from strands import tool
 from strands.types.tools import AgentTool
 
@@ -53,18 +52,23 @@ from coa_workflow_agents.clients.coa_api_client import (
     LIST_SOURCES_MAX_RESULTS,
     CoaApiClient,
     CoaApiError,
-    build_request,
+    conflict_code,
     is_client_token_conflict,
 )
+from coa_workflow_agents.config import DEFAULT_REVIEW_DIR
 from coa_workflow_agents.tools._shared import (
     as_list,
+    build_model,
     clamp,
     collect_pages,
+    has_hidden_part,
     read_local_file,
     safe_relative_path,
     tolerate_initial_not_found,
 )
 from coa_workflow_agents.tools.polling import ignore_stale_failure, poll_to_terminal
+from coa_workflow_agents.tools.table_review import MUTATING_TOOL_NAMES as TABLE_REVIEW_MUTATING_TOOL_NAMES
+from coa_workflow_agents.tools.table_review import build_table_review_tools
 
 logger = structlog.get_logger(__name__)
 
@@ -115,6 +119,7 @@ _DELETE_BLOCKED_STATES = {
         SourceStatus.SCANNING_ENTITY_EXTRACTION,
         SourceStatus.SCANNING_KG_BUILD,
         SourceStatus.ENRICHING,
+        SourceStatus.STOPPING,
     )
 }
 # Sentinel status the delete poll reports once GetSource answers 404.
@@ -206,15 +211,6 @@ _NON_UPDATABLE_CONFIGS = {"databricksSqlWarehouseConfiguration": "a Databricks",
 _SPARQL_DEFAULT_STORE = SparqlStore.NEPTUNE.value
 
 
-def _build[M: BaseModel](model: type[M], label: str, **fields: Any) -> M:
-    """``build_request`` with a pydantic failure re-raised as a short ``ValueError`` naming each field."""
-    try:
-        return build_request(model, **fields)
-    except ValidationError as exc:
-        problems = "; ".join(f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors())
-        raise ValueError(f"invalid {label}: {problems}") from exc
-
-
 def _display_name(name: Any) -> str:
     """``name`` trimmed, which must then be 1-128 characters (COA's DisplayName)."""
     display_name = name.strip() if isinstance(name, str) else ""
@@ -242,7 +238,7 @@ def _database_config(database_source: Any, allowed: tuple[str, ...]) -> tuple[st
     config = database_source[key]
     if not isinstance(config, dict):
         raise ValueError(f"database_source.{key} must be an object, got {type(config).__name__}")
-    model = _build(_DATABASE_CONFIG_MODELS[key], f"database_source.{key}", **config)
+    model = build_model(_DATABASE_CONFIG_MODELS[key], f"database_source.{key}", **config)
     if isinstance(model, SparqlConfiguration):
         _validate_sparql_configuration(model)
     if (
@@ -261,20 +257,11 @@ def _validate_sparql_configuration(config: SparqlConfiguration) -> None:
         raise ValueError("sparqlConfiguration.credentialSecretArn is not accepted for a neptune store (it uses SigV4)")
 
 
-def _raise_if_graph_sources_disabled(exc: CoaApiError) -> None:
-    """Turn COA's graph-sources-off 400 into an actionable error; otherwise do nothing."""
-    if exc.status_code == 400 and GRAPH_SOURCES_DISABLED_MESSAGE in exc.body:
-        raise RuntimeError(
-            "This COA deployment has graph (RDF_SPARQL) sources turned off, so the source was not registered. "
-            "An operator must redeploy COA with graph sources on; nothing to retry until then."
-        ) from exc
-
-
 def _extraction_config(extraction_config: Any) -> ExtractionConfig:
     """``extraction_config`` as the generated ExtractionConfig, refusing an unknown or invalid field."""
     if not isinstance(extraction_config, dict):
         raise ValueError("extraction_config must be an object")
-    return _build(ExtractionConfig, "extraction_config", **extraction_config)
+    return build_model(ExtractionConfig, "extraction_config", **extraction_config)
 
 
 # DOCUMENTS sources (CreateDocumentSourceInput / GetSourceUploadUrls).
@@ -287,6 +274,23 @@ _DOCUMENT_CONTENT_TYPES = {
 _MAX_UPLOAD_FILES = 100  # GetSourceUploadUrls files @length(max: 100)
 _DOCUMENTS_COMPLETED_STATE = SourceStatus.COMPLETED.value
 _DEFAULT_DOCUMENT_TIMEOUT_S = 3600
+# StopSourceIngestion: only a registered or running ingestion (or a failed stop, to retry its removal) can be stopped.
+_STOPPABLE_STATES = frozenset(
+    {
+        SourceStatus.REGISTERED.value,
+        SourceStatus.SCANNING.value,
+        SourceStatus.SCANNING_ENTITY_EXTRACTION.value,
+        SourceStatus.SCANNING_KG_BUILD.value,
+        SourceStatus.STOP_FAILED.value,
+    }
+)
+_STOPPING_STATE = SourceStatus.STOPPING.value
+_STOPPED_STATE = SourceStatus.SCAN_STOPPED.value
+_STOP_FAILED_STATE = SourceStatus.STOP_FAILED.value
+_DEFAULT_STOP_TIMEOUT_S = 900
+# A stop sent before the ingestion registered its workflow answers 409 EXECUTION_NOT_READY: retry.
+_STOP_NOT_READY_ATTEMPTS = 6
+_STOP_NOT_READY_WAIT_S = 5.0
 
 
 def _document_upload_plan(local_files: list[str]) -> list[tuple[str, str, str]]:
@@ -312,8 +316,7 @@ def _document_upload_plan(local_files: list[str]) -> list[tuple[str, str, str]]:
             raise ValueError(
                 f"{path!r} is not a supported document type ({', '.join(sorted(_DOCUMENT_CONTENT_TYPES))})"
             )
-        relative = os.path.relpath(resolved, os.path.realpath(os.getcwd()))
-        if any(part.startswith(".") for part in relative.split(os.sep)) or filename in seen:
+        if has_hidden_part(resolved) or filename in seen:
             raise ValueError(f"document filenames must be unique and not hidden: {path!r}")
         seen.add(filename)
         plan.append((resolved, filename, content_type))
@@ -335,8 +338,19 @@ def _scan_job_warnings(job: dict[str, Any]) -> list[str]:
     return warnings
 
 
-def build_onboarding_tools(client: CoaApiClient, namespace_id: str) -> list[AgentTool]:
-    """Build the OnboardingAgent's tool set, bound to one namespace and API client."""
+def _stop_refusal(source_id: str, code: str | None, body: str) -> str:
+    """Why COA refused a stop with a 409, for the caller; an unknown reason carries COA's own text."""
+    if code == "RUN_CHANGED":
+        return f"source {source_id} moved to a new ingestion run since it was read; read it again before deciding"
+    if code == "EXECUTION_NOT_READY":
+        return f"source {source_id}'s ingestion has not registered its workflow yet; try again shortly"
+    return f"COA refused to stop source {source_id}: {body[:300]}"
+
+
+def build_onboarding_tools(
+    client: CoaApiClient, namespace_id: str, *, review_dir: str = DEFAULT_REVIEW_DIR
+) -> list[AgentTool]:
+    """Build the OnboardingAgent's tool set, bound to one namespace, API client and review directory."""
 
     def replayed_source_is_deleted(source_id: str) -> bool:
         """True if a replayed CreateSource's source has been deleted (or is being).
@@ -374,7 +388,6 @@ def build_onboarding_tools(client: CoaApiClient, namespace_id: str) -> list[Agen
             try:
                 result = client.create_source(namespace_id, request, client_token=token, headers_out=headers)
             except CoaApiError as exc:
-                _raise_if_graph_sources_disabled(exc)
                 holder = _name_held_by_deleting_source(exc, replaced)
                 if holder is not None:
                     # Document sources only (a DATABASE create has no name 409): COA
@@ -459,9 +472,8 @@ def build_onboarding_tools(client: CoaApiClient, namespace_id: str) -> list[Agen
           no enrichment and no table review. COA registers it ``REGISTERED``,
           checks the endpoint is reachable, and moves it straight to
           ``APPROVED`` (queryable) or ``SCAN_FAILED`` — never call
-          ``approve_source`` on it. Its classes come from
-          an ontology imported separately (OntologyAgent). If the deployment
-          has graph sources turned off, this raises with that explanation.
+          ``approve_source`` or the review tools on it. Its classes come from
+          an ontology imported separately (OntologyAgent).
 
         Filters, except Glue's ``tableFilter``, are shell globs matched
         against the WHOLE name: ``*``, ``?``, ``[abc]``, several separated by
@@ -509,14 +521,16 @@ def build_onboarding_tools(client: CoaApiClient, namespace_id: str) -> list[Agen
             raise ValueError(f"source_type must be 'DATABASE', got {source_type!r}")
         display_name = _display_name(name)
         key, config = _database_config(database_source, tuple(_DATABASE_CONFIG_MODELS))
-        db_source = _build(
+        db_source = build_model(
             CreateDatabaseSourceInput,
             "database_source",
             name=display_name,
             metadata_enrichment_enabled=metadata_enrichment_enabled,
             **{key: config},
         )
-        request = _build(CreateSourceInput, "create_source", source_type=SourceType.DATABASE, database_source=db_source)
+        request = build_model(
+            CreateSourceInput, "create_source", source_type=SourceType.DATABASE, database_source=db_source
+        )
         result, replaced = create_past_deleted_replays(request, "create_source")
         return {**result, "name": display_name, **({"replacedDeletedSourceIds": replaced} if replaced else {})}
 
@@ -528,7 +542,11 @@ def build_onboarding_tools(client: CoaApiClient, namespace_id: str) -> list[Agen
         if not upload_id or any(not urls.get(f) for _, f, _ in plan):
             raise RuntimeError("COA did not return an uploadId and an upload URL for every file")
         for resolved, filename, content_type in plan:
-            _, data = read_local_file(os.path.relpath(resolved), label=f"document {filename!r}")
+            opened, data = read_local_file(
+                os.path.relpath(resolved), label=f"document {filename!r}", extensions=tuple(_DOCUMENT_CONTENT_TYPES)
+            )
+            if os.path.basename(opened) != filename:
+                raise ValueError(f"document {filename!r} changed while it was being uploaded; send it again")
             client.put_presigned(str(urls[filename]), data, content_type)
         return str(upload_id)
 
@@ -560,8 +578,8 @@ def build_onboarding_tools(client: CoaApiClient, namespace_id: str) -> list[Agen
         A documents source has its OWN lifecycle: ``SCANNING`` ->
         ``SCANNING_ENTITY_EXTRACTION`` -> ``SCANNING_KG_BUILD`` ->
         ``COMPLETED`` (or ``SCAN_FAILED``). There is no table review and no
-        approve step — never call ``approve_source`` on it. Ingestion is LLM-backed and billable and can
-        take a long time.
+        approve step — never call ``approve_source`` or the review tools on it. Ingestion is LLM-backed
+        and billable and can take a long time.
 
         Args:
             name: Display name (1-128 characters; unique among ALL the
@@ -633,10 +651,10 @@ def build_onboarding_tools(client: CoaApiClient, namespace_id: str) -> list[Agen
                     "check it with get_source_status or use a different name"
                 )
             fields["upload_id"] = upload_documents(plan)
-        doc_source = _build(
+        doc_source = build_model(
             CreateDocumentSourceInput, "document source", **{k: v for k, v in fields.items() if v is not None}
         )
-        request = _build(
+        request = build_model(
             CreateSourceInput, "create_document_source", source_type=SourceType.DOCUMENTS, document_source=doc_source
         )
         created, replaced = create_past_deleted_replays(request, "create_document_source")
@@ -678,8 +696,8 @@ def build_onboarding_tools(client: CoaApiClient, namespace_id: str) -> list[Agen
             SCAN_FAILED, PENDING_REVIEW, RESCAN_REVIEW, APPROVING,
             APPROVAL_FAILED, REJECTING, REJECTION_FAILED, APPROVED,
             REJECTED, DELETING or DELETE_FAILED; a DOCUMENTS source instead SCANNING,
-            SCANNING_ENTITY_EXTRACTION, SCANNING_KG_BUILD, COMPLETED or
-            SCAN_FAILED), and ``databaseDetails`` (DATABASE) or
+            SCANNING_ENTITY_EXTRACTION, SCANNING_KG_BUILD, COMPLETED, SCAN_FAILED,
+            STOPPING, SCAN_STOPPED or STOP_FAILED), and ``databaseDetails`` (DATABASE) or
             ``documentDetails`` (DOCUMENTS: ``filesTotal``, ``filesSkipped``,
             ``filesErrored``, ``preprocessingIssues`` [{filename, type
             skipped|error, reason}], ``errorMessage``, and after the
@@ -994,6 +1012,95 @@ def build_onboarding_tools(client: CoaApiClient, namespace_id: str) -> list[Agen
             timeout_s=float(timeout_seconds),
         )
 
+    def send_stop(source_id: str, current: dict[str, Any]) -> dict[str, Any] | None:
+        """Ask COA to stop the run ``current`` shows: None once it accepted, else the refusal result."""
+        details, status = current.get("documentDetails"), current.get("status")
+        if not isinstance(details, dict):
+            return {
+                "error": "refused",
+                "errors": [f"source {source_id} is not a DOCUMENTS source; only those can stop"],
+            }
+        if status not in _STOPPABLE_STATES:
+            return {
+                "error": "refused",
+                "errors": [
+                    f"source {source_id} is {status}: only a registered, running or STOP_FAILED ingestion can stop"
+                ],
+            }
+        run_id, generation = details.get("currentRunId"), details.get("ingestionGeneration")
+        if not isinstance(run_id, str) or isinstance(generation, bool) or not isinstance(generation, int):
+            return {"error": "refused", "errors": [f"source {source_id} reports no ingestion run to stop"]}
+        request = build_model(
+            StopSourceIngestionRequestContent,
+            "stop_source_ingestion",
+            expectedRunId=run_id,
+            expectedGeneration=generation,
+            clientRequestToken=str(uuid.uuid4()),
+        )
+        attempts = 0
+        while True:
+            attempts += 1
+            try:
+                client.stop_source_ingestion(namespace_id, source_id, request)
+                return None
+            except CoaApiError as exc:
+                code = conflict_code(exc)
+                if code == "EXECUTION_NOT_READY" and attempts < _STOP_NOT_READY_ATTEMPTS:
+                    time.sleep(_STOP_NOT_READY_WAIT_S)
+                    continue
+                if exc.status_code == 409 and code != "IDEMPOTENCY_TOKEN_REUSED":
+                    return {"error": "refused", "errors": [_stop_refusal(source_id, code, exc.body)]}
+                raise
+
+    @tool
+    def stop_source_ingestion(source_id: str, timeout_seconds: int = _DEFAULT_STOP_TIMEOUT_S) -> dict[str, Any]:
+        """Stop a DOCUMENTS source's running ingestion (``StopSourceIngestion``), and WAIT until the stop ends.
+
+        Reads the source, names the run it is on, and asks COA to stop that run.
+        COA then removes what the stopped run wrote; data from earlier
+        completed runs stays and keeps answering. The source ends
+        ``SCAN_STOPPED``. If the removal fails the source is ``STOP_FAILED``:
+        call this again to retry the removal, or delete the source. A source
+        already ``SCAN_STOPPED`` is returned as is, and one already
+        ``STOPPING`` is waited on without a second request.
+
+        Only a source that has just been registered or whose ingestion is
+        running (``REGISTERED``, ``SCANNING``, ``SCANNING_ENTITY_EXTRACTION``,
+        ``SCANNING_KG_BUILD``), or whose stop failed, can be stopped.
+        Anything else (``COMPLETED``, ``SCAN_FAILED``, a database source, a
+        source being deleted) is refused without a stop request.
+
+        Args:
+            source_id: The DOCUMENTS source.
+            timeout_seconds: Give up waiting after this long (default 900s).
+
+        Returns:
+            The terminal ``GetSource`` response (``status`` ``SCAN_STOPPED``),
+            or ``{error: "refused", errors}`` when the source cannot be stopped
+            now, or when its run changed after this call read it (read it again
+            with ``get_source_status`` and decide).
+
+        Raises:
+            RuntimeError: the source reached ``STOP_FAILED`` or the wait timed out
+                (the stop may still be running: check ``get_source_status``).
+        """
+        current = client.get_source(namespace_id, source_id)
+        status = current.get("status")
+        if status == _STOPPED_STATE:
+            return current
+        if status != _STOPPING_STATE and (refusal := send_stop(source_id, current)) is not None:
+            return refusal
+        return poll_to_terminal(
+            f"source {source_id} stop",
+            lambda: client.get_source(namespace_id, source_id),
+            operation="source_stop",
+            is_terminal=lambda s: s.get("status") == _STOPPED_STATE,
+            is_failure=ignore_stale_failure(
+                lambda s: s.get("status") == _STOP_FAILED_STATE, started_in_failure=status == _STOP_FAILED_STATE
+            ),
+            timeout_s=float(timeout_seconds),
+        )
+
     @tool
     def update_source_metadata(
         source_id: str,
@@ -1051,7 +1158,7 @@ def build_onboarding_tools(client: CoaApiClient, namespace_id: str) -> list[Agen
             fields[key] = config
         if not fields:
             raise ValueError("nothing to update: pass name, metadata_enrichment_enabled and/or database_source")
-        request = _build(UpdateSourceMetadataRequestContent, "update_source_metadata", **fields)
+        request = build_model(UpdateSourceMetadataRequestContent, "update_source_metadata", **fields)
         return client.update_source_metadata(namespace_id, source_id, request)
 
     @tool
@@ -1092,7 +1199,8 @@ def build_onboarding_tools(client: CoaApiClient, namespace_id: str) -> list[Agen
 
         Args:
             source_id: The source under re-scan review.
-            table_id: The flagged table's id, ``database.table``.
+            table_id: The flagged table's id, ``database.table`` (see ``list_source_tables`` /
+                ``dump_source_review``).
             column_name: Keep only this removed column; omit to keep the
                 whole removed table.
 
@@ -1134,7 +1242,7 @@ def build_onboarding_tools(client: CoaApiClient, namespace_id: str) -> list[Agen
         expression = schedule_expression.strip() if schedule_expression else None
         if enabled is True and not expression:
             raise ValueError("schedule_expression is required to enable a schedule")
-        request = _build(
+        request = build_model(
             PutSourceRescanScheduleRequestContent,
             "rescan schedule",
             enabled=enabled,
@@ -1168,19 +1276,22 @@ def build_onboarding_tools(client: CoaApiClient, namespace_id: str) -> list[Agen
         PERMANENT: COA removes the source's discovered tables/columns from its
         catalog (DataZone assets, catalog/federation registrations) and then
         the source itself. It does not delete ontologies or proposals induced
-        from the source — use the OntologyAgent's ``delete_ontology`` for
-        those. Confirm with the caller before calling this.
+        from the source, so an accepted ontology keeps any mappings of the
+        source's tables. While it does, every accept in the namespace fails
+        from the moment the source reads ``DELETING``, until the classes
+        mapped from those tables are deleted in the Ontology designer and the
+        draft is accepted, or the ontology is deleted in the web app or the
+        REST API. Tell the caller so, and confirm with them, before calling
+        this.
 
         Calls ``DeleteSource`` then polls ``GetSource`` until COA no longer
         knows the source (404). A source that is already gone returns
         ``{deleted: True, alreadyGone: True}``; one already ``DELETING``
         rejoins the poll without re-sending; ``DELETE_FAILED`` retries the
-        delete. COA refuses (409) while a scan or enrichment is running
-        (``REGISTERED``, ``SCANNING``…, ``ENRICHING``), so this raises in those
-        states before calling COA — wait for the scan to finish first. The
-        exception is a ``REGISTERED`` RDF_SPARQL source on a deployment with
-        graph sources turned off: it never moves on, and COA lets it be
-        deleted, so the tool sends the delete and lets COA decide.
+        delete. COA refuses (409) while a scan, enrichment or stop is running
+        (``REGISTERED``, ``SCANNING``…, ``ENRICHING``, ``STOPPING``), so this
+        raises in those states before calling COA — wait for it to finish first
+        (``stop_source_ingestion`` waits out a stop).
 
         Args:
             source_id: The source to delete.
@@ -1208,23 +1319,12 @@ def build_onboarding_tools(client: CoaApiClient, namespace_id: str) -> list[Agen
         current_status = current.get("status")
         scan_active = RuntimeError(
             f"source {source_id}: cannot delete while a scan is active (status {current_status!r}); "
-            "wait until it leaves the scan, then retry"
+            "wait until it leaves the scan (or stop a DOCUMENTS source with stop_source_ingestion), then retry"
         )
-        # A REGISTERED graph source is stranded, and deletable, when the
-        # deployment has graph sources turned off (no verify will ever move it
-        # on). Only COA knows that setting, so let it decide.
-        maybe_stranded = (
-            current_status == SourceStatus.REGISTERED.value and current.get("sourceSubType") in GRAPH_BACKED_SUB_TYPES
-        )
-        if current_status in _DELETE_BLOCKED_STATES and not maybe_stranded:
+        if current_status in _DELETE_BLOCKED_STATES:
             raise scan_active
         if current_status != _DELETING_STATE:
-            try:
-                client.delete_source(namespace_id, source_id)
-            except CoaApiError as exc:
-                if exc.status_code == 409 and maybe_stranded:
-                    raise scan_active from exc
-                raise
+            client.delete_source(namespace_id, source_id)
 
         def fetch() -> dict[str, Any]:
             try:
@@ -1261,12 +1361,14 @@ def build_onboarding_tools(client: CoaApiClient, namespace_id: str) -> list[Agen
         keep_rescan_removal,
         set_rescan_schedule,
         set_event_rescan,
+        stop_source_ingestion,
         delete_source,
+        *build_table_review_tools(client, namespace_id, review_dir=review_dir),
     ]
 
 
 # Tools that change COA state: they need the caller's confirmation (see intervention.py).
-MUTATING_TOOL_NAMES = frozenset(
+MUTATING_TOOL_NAMES = TABLE_REVIEW_MUTATING_TOOL_NAMES | frozenset(
     {
         "create_source",
         "create_document_source",
@@ -1277,6 +1379,7 @@ MUTATING_TOOL_NAMES = frozenset(
         "keep_rescan_removal",
         "set_rescan_schedule",
         "set_event_rescan",
+        "stop_source_ingestion",
         "delete_source",
     }
 )

@@ -9,7 +9,12 @@ import { useListMetrics } from "../../../src/api-hooks/use-metrics";
 
 const mockGet = vi.fn();
 vi.mock("../../../src/components/ApiClientProvider", () => ({
-  useApiClient: () => ({ get: mockGet, post: vi.fn(), put: vi.fn(), del: vi.fn() }),
+  useApiClient: () => ({
+    get: mockGet,
+    post: vi.fn(),
+    put: vi.fn(),
+    del: vi.fn(),
+  }),
 }));
 
 function wrapper({ children }: { children: React.ReactNode }) {
@@ -30,13 +35,20 @@ describe("useListMetrics", () => {
 
   it("returns metrics on success", async () => {
     mockGet.mockResolvedValueOnce({
-      metrics: [
+      models: [
         {
+          metricId: "01J0000000000000000000000A",
           name: "revenue",
           description: "Total revenue",
-          expression: { dialects: [{ dialect: "POSTGRESQL", sql: "SELECT 1" }] },
-          dataSourceId: "ds-1",
-          sourceTable: "orders",
+          kind: "raw",
+          revision: 1,
+          sql: {
+            expression: {
+              dialects: [{ dialect: "POSTGRESQL", expression: "SELECT 1" }],
+            },
+            dataSourceId: "ds-1",
+            sourceTable: "orders",
+          },
         },
       ],
       nextToken: undefined,
@@ -47,10 +59,13 @@ describe("useListMetrics", () => {
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(result.current.data?.pages[0].metrics).toHaveLength(1);
     expect(result.current.data?.pages[0].metrics[0].name).toBe("revenue");
+    expect(mockGet).toHaveBeenCalledWith(
+      expect.stringContaining("view=models"),
+    );
   });
 
   it("passes maxResults and nextToken as query params", async () => {
-    mockGet.mockResolvedValueOnce({ metrics: [], nextToken: undefined });
+    mockGet.mockResolvedValueOnce({ models: [], nextToken: undefined });
 
     const { result } = renderHook(() => useListMetrics("ns-1", 100), {
       wrapper,
@@ -64,13 +79,18 @@ describe("useListMetrics", () => {
 
   it("reports hasNextPage when nextToken is present", async () => {
     mockGet.mockResolvedValueOnce({
-      metrics: [
+      models: [
         {
+          metricId: "01J0000000000000000000000B",
           name: "m1",
           description: "d",
-          expression: { dialects: [] },
-          dataSourceId: "ds-1",
-          sourceTable: "t",
+          kind: "raw",
+          revision: 1,
+          sql: {
+            expression: { dialects: [] },
+            dataSourceId: "ds-1",
+            sourceTable: "t",
+          },
         },
       ],
       nextToken: "50",
@@ -84,13 +104,18 @@ describe("useListMetrics", () => {
 
   it("reports no next page when nextToken is absent", async () => {
     mockGet.mockResolvedValueOnce({
-      metrics: [
+      models: [
         {
+          metricId: "01J0000000000000000000000B",
           name: "m1",
           description: "d",
-          expression: { dialects: [] },
-          dataSourceId: "ds-1",
-          sourceTable: "t",
+          kind: "raw",
+          revision: 1,
+          sql: {
+            expression: { dialects: [] },
+            dataSourceId: "ds-1",
+            sourceTable: "t",
+          },
         },
       ],
     });

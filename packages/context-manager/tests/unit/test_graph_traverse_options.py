@@ -13,6 +13,7 @@ import re
 from unittest.mock import MagicMock, patch
 
 import pytest
+from coa_common.constants import WORKBENCH_DEFINED_BY
 from coa_common.label_language import LabelPreference
 from coa_serve.deadline import Deadline
 from coa_serve.exceptions import DataSourceUnavailableError
@@ -77,6 +78,20 @@ def _dataset(*triples: tuple, graph: URIRef = GRAPH) -> Dataset:
 
 def _labelled(*names: str) -> list[tuple]:
     return [(_e(name), RDFS.label, Literal(name.upper())) for name in names]
+
+
+DEFINED_BY = URIRef(WORKBENCH_DEFINED_BY)
+ONTOLOGY = URIRef(f"{GRAPH}#onto")
+
+
+def _two_unrelated_classes() -> Dataset:
+    """Two classes, each with one property, linked only through ``definedBy`` to the ontology node."""
+    triples = [
+        (_e("salesAmount"), RDFS.domain, _e("Sales")),
+        (_e("jobId"), RDFS.domain, _e("Jobs")),
+    ]
+    triples += [(_e(name), DEFINED_BY, ONTOLOGY) for name in ("Sales", "Jobs", "salesAmount", "jobId")]
+    return _dataset(*triples, *_labelled("Sales", "Jobs", "salesAmount", "jobId"))
 
 
 def _chain() -> Dataset:
@@ -244,6 +259,34 @@ class TestTraverseGraph:
 
         assert [entity.uri for entity in entities] == [str(_e("b"))]
         assert entities[0].type == ""
+
+    async def test_without_a_filter_the_ontology_node_does_not_link_unrelated_classes(self):
+        traverser, _ = _traverser(_two_unrelated_classes())
+
+        entities = await traverser.traverse_graph(str(_e("Sales")), "demo", max_hops=2, direction="both")
+
+        assert [entity.uri for entity in entities] == [str(_e("salesAmount"))]
+        predicates = {r["predicate_uri"] for entity in entities for r in entity.relationships}
+        assert predicates == {str(RDFS.domain)}
+
+    async def test_without_a_filter_a_traversal_from_the_ontology_node_finds_nothing(self):
+        traverser, _ = _traverser(_two_unrelated_classes())
+
+        entities = await traverser.traverse_graph(str(ONTOLOGY), "demo", max_hops=2, direction="both")
+
+        assert entities == []
+
+    async def test_a_filter_naming_defined_by_follows_it(self):
+        traverser, _ = _traverser(_two_unrelated_classes())
+
+        entities = await traverser.traverse_graph(
+            str(_e("Sales")), "demo", max_hops=2, direction="both", relationship_filter=(str(DEFINED_BY),)
+        )
+
+        assert {entity.uri for entity in entities} == {
+            str(ONTOLOGY),
+            *(str(_e(name)) for name in ("Jobs", "jobId", "salesAmount")),
+        }
 
     async def test_a_filter_with_no_usable_iri_follows_nothing_and_queries_nothing(self):
         """``FilterValueList`` accepts any bounded string; a prefixed name cannot be interpolated."""

@@ -1,0 +1,410 @@
+{
+ "count/1_single": {
+  "body": {
+   "answerExecutions": 1,
+   "query": "SELECT (COUNT(DISTINCT ?member) AS ?count) (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE {\n  GRAPH <https://example.test/affinity/graph> {\n    ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> .\n    FILTER EXISTS { ?member <https://example.test/affinity/schema/appAffinity> ?c0_v0 . ?c0_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> . ?c0_v0 <https://example.test/affinity/schema/score> ?c0_v4 . FILTER (isNumeric(?c0_v4) && ?c0_v4 > \"0.8\"^^<http://www.w3.org/2001/XMLSchema#decimal>) }\n  }\n}\nLIMIT 1",
+   "status": "ok",
+   "value": 9
+  },
+  "status": 200
+ },
+ "count/2_three_and": {
+  "body": {
+   "answerExecutions": 1,
+   "query": "SELECT (COUNT(DISTINCT ?member) AS ?count) (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE {\n  GRAPH <https://example.test/affinity/graph> {\n    ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> .\n    FILTER EXISTS { ?member <https://example.test/affinity/schema/appAffinity> ?c0_v0 . ?c0_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> . ?c0_v0 <https://example.test/affinity/schema/score> ?c0_v4 . FILTER (isNumeric(?c0_v4) && ?c0_v4 > \"0.8\"^^<http://www.w3.org/2001/XMLSchema#decimal>) }\n    FILTER EXISTS { ?member <https://example.test/affinity/schema/brandAffinity> ?c1_v0 . ?c1_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/brand/chatgpt_ad> . ?c1_v0 <https://example.test/affinity/schema/score> ?c1_v4 . FILTER (isNumeric(?c1_v4) && ?c1_v4 > \"0.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>) }\n    FILTER EXISTS { ?member <https://example.test/affinity/schema/appAffinity> ?c2_v0 . ?c2_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube_tv> . ?c2_v0 <https://example.test/affinity/schema/score> ?c2_v4 . FILTER (isNumeric(?c2_v4) && ?c2_v4 > \"0.8\"^^<http://www.w3.org/2001/XMLSchema#decimal>) }\n  }\n}\nLIMIT 1",
+   "status": "ok",
+   "value": 4
+  },
+  "status": 200
+ },
+ "count/3_two_or": {
+  "body": {
+   "answerExecutions": 1,
+   "query": "SELECT (COUNT(DISTINCT ?member) AS ?count) (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE {\n  GRAPH <https://example.test/affinity/graph> {\n    ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> .\n    FILTER (EXISTS { ?member <https://example.test/affinity/schema/networkAffinity> ?c0_v0 . ?c0_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/sportsnet> . ?c0_v0 <https://example.test/affinity/schema/score> ?c0_v4 . FILTER (isNumeric(?c0_v4) && ?c0_v4 > \"0.7\"^^<http://www.w3.org/2001/XMLSchema#decimal>) } || EXISTS { ?member <https://example.test/affinity/schema/genreAffinity> ?c1_v0 . ?c1_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/genre/sports> . ?c1_v0 <https://example.test/affinity/schema/score> ?c1_v4 . FILTER (isNumeric(?c1_v4) && ?c1_v4 > \"0.9\"^^<http://www.w3.org/2001/XMLSchema#decimal>) })\n  }\n}\nLIMIT 1",
+   "status": "ok",
+   "value": 15
+  },
+  "status": 200
+ },
+ "count/4_by_dma": {
+  "body": {
+   "answerExecutions": 1,
+   "groups": [
+    {
+     "key": "Hill Country",
+     "value": 1
+    },
+    {
+     "key": "Lakeside",
+     "value": 2
+    },
+    {
+     "key": "Metro East",
+     "value": 1
+    },
+    {
+     "key": "Metro West",
+     "value": 2
+    }
+   ],
+   "overlap": false,
+   "query": "SELECT ?d ?count ?invalid ?allMembers ?allInvalid ?dimMembers WHERE {\n  { { SELECT (COUNT(DISTINCT ?member) AS ?allMembers) (SUM(IF(isIRI(?member), 0, 1)) AS ?allInvalid) WHERE { GRAPH <https://example.test/affinity/graph> { ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> . ?member <https://example.test/affinity/schema/appAffinity> ?t_c0_v0 . ?t_c0_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> . ?t_c0_v0 <https://example.test/affinity/schema/score> ?t_c0_v4 . FILTER (isNumeric(?t_c0_v4) && ?t_c0_v4 > \"0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>) ?member <https://example.test/affinity/schema/genreAffinity> ?t_c1_v0 . ?t_c1_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/genre/sports> . ?t_c1_v0 <https://example.test/affinity/schema/score> ?t_c1_v4 . FILTER (isNumeric(?t_c1_v4) && ?t_c1_v4 > \"0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>) } } } { SELECT (COUNT(DISTINCT ?member) AS ?dimMembers) WHERE { GRAPH <https://example.test/affinity/graph> { ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> . ?member <https://example.test/affinity/schema/appAffinity> ?m_c0_v0 . ?m_c0_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> . ?m_c0_v0 <https://example.test/affinity/schema/score> ?m_c0_v4 . FILTER (isNumeric(?m_c0_v4) && ?m_c0_v4 > \"0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>) ?member <https://example.test/affinity/schema/genreAffinity> ?m_c1_v0 . ?m_c1_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/genre/sports> . ?m_c1_v0 <https://example.test/affinity/schema/score> ?m_c1_v4 . FILTER (isNumeric(?m_c1_v4) && ?m_c1_v4 > \"0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>) ?member <https://example.test/affinity/schema/dma> ?m_d . } } } }\n  UNION\n  { { SELECT ?d (COUNT(DISTINCT ?member) AS ?count) (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE { GRAPH <https://example.test/affinity/graph> { ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> . ?member <https://example.test/affinity/schema/appAffinity> ?c0_v0 . ?c0_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> . ?c0_v0 <https://example.test/affinity/schema/score> ?c0_v4 . FILTER (isNumeric(?c0_v4) && ?c0_v4 > \"0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>) ?member <https://example.test/affinity/schema/genreAffinity> ?c1_v0 . ?c1_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/genre/sports> . ?c1_v0 <https://example.test/affinity/schema/score> ?c1_v4 . FILTER (isNumeric(?c1_v4) && ?c1_v4 > \"0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>) ?member <https://example.test/affinity/schema/dma> ?d . } } GROUP BY ?d } }\n}\nORDER BY ?d LIMIT 102",
+   "status": "ok"
+  },
+  "status": 200
+ },
+ "count/5_nine_refused": {
+  "body": {
+   "answerExecutions": 0,
+   "code": "unsupported_composition",
+   "profileVersion": "0.1.0",
+   "status": "refused"
+  },
+  "status": 200
+ },
+ "members/1_single": {
+  "body": {
+   "answerExecutions": 1,
+   "members": [
+    {
+     "kind": "RDF_IRI",
+     "value": "https://example.test/affinity/id/hh/H01"
+    },
+    {
+     "kind": "RDF_IRI",
+     "value": "https://example.test/affinity/id/hh/H02"
+    },
+    {
+     "kind": "RDF_IRI",
+     "value": "https://example.test/affinity/id/hh/H03"
+    },
+    {
+     "kind": "RDF_IRI",
+     "value": "https://example.test/affinity/id/hh/H04"
+    },
+    {
+     "kind": "RDF_IRI",
+     "value": "https://example.test/affinity/id/hh/H05"
+    },
+    {
+     "kind": "RDF_IRI",
+     "value": "https://example.test/affinity/id/hh/H08"
+    },
+    {
+     "kind": "RDF_IRI",
+     "value": "https://example.test/affinity/id/hh/H30"
+    },
+    {
+     "kind": "RDF_IRI",
+     "value": "https://example.test/affinity/id/hh/H32"
+    },
+    {
+     "kind": "RDF_IRI",
+     "value": "https://example.test/affinity/id/hh/H34"
+    }
+   ],
+   "query": "SELECT ?member (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE {\n  GRAPH <https://example.test/affinity/graph> {\n    ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> .\n    FILTER EXISTS { ?member <https://example.test/affinity/schema/appAffinity> ?c0_v0 . ?c0_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> . ?c0_v0 <https://example.test/affinity/schema/score> ?c0_v4 . FILTER (isNumeric(?c0_v4) && ?c0_v4 > \"0.8\"^^<http://www.w3.org/2001/XMLSchema#decimal>) }\n  }\n}\nGROUP BY ?member\nLIMIT 41",
+   "status": "ok"
+  },
+  "status": 200
+ },
+ "members/2_three_and": {
+  "body": {
+   "answerExecutions": 1,
+   "members": [
+    {
+     "kind": "RDF_IRI",
+     "value": "https://example.test/affinity/id/hh/H01"
+    },
+    {
+     "kind": "RDF_IRI",
+     "value": "https://example.test/affinity/id/hh/H02"
+    },
+    {
+     "kind": "RDF_IRI",
+     "value": "https://example.test/affinity/id/hh/H03"
+    },
+    {
+     "kind": "RDF_IRI",
+     "value": "https://example.test/affinity/id/hh/H04"
+    }
+   ],
+   "query": "SELECT ?member (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE {\n  GRAPH <https://example.test/affinity/graph> {\n    ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> .\n    FILTER EXISTS { ?member <https://example.test/affinity/schema/appAffinity> ?c0_v0 . ?c0_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> . ?c0_v0 <https://example.test/affinity/schema/score> ?c0_v4 . FILTER (isNumeric(?c0_v4) && ?c0_v4 > \"0.8\"^^<http://www.w3.org/2001/XMLSchema#decimal>) }\n    FILTER EXISTS { ?member <https://example.test/affinity/schema/brandAffinity> ?c1_v0 . ?c1_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/brand/chatgpt_ad> . ?c1_v0 <https://example.test/affinity/schema/score> ?c1_v4 . FILTER (isNumeric(?c1_v4) && ?c1_v4 > \"0.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>) }\n    FILTER EXISTS { ?member <https://example.test/affinity/schema/appAffinity> ?c2_v0 . ?c2_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube_tv> . ?c2_v0 <https://example.test/affinity/schema/score> ?c2_v4 . FILTER (isNumeric(?c2_v4) && ?c2_v4 > \"0.8\"^^<http://www.w3.org/2001/XMLSchema#decimal>) }\n  }\n}\nGROUP BY ?member\nLIMIT 41",
+   "status": "ok"
+  },
+  "status": 200
+ },
+ "members/3_two_or": {
+  "body": {
+   "answerExecutions": 1,
+   "query": "SELECT (COUNT(DISTINCT ?member) AS ?count) (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE {\n  GRAPH <https://example.test/affinity/graph> {\n    ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> .\n    FILTER (EXISTS { ?member <https://example.test/affinity/schema/networkAffinity> ?c0_v0 . ?c0_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/sportsnet> . ?c0_v0 <https://example.test/affinity/schema/score> ?c0_v4 . FILTER (isNumeric(?c0_v4) && ?c0_v4 > \"0.7\"^^<http://www.w3.org/2001/XMLSchema#decimal>) } || EXISTS { ?member <https://example.test/affinity/schema/genreAffinity> ?c1_v0 . ?c1_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/genre/sports> . ?c1_v0 <https://example.test/affinity/schema/score> ?c1_v4 . FILTER (isNumeric(?c1_v4) && ?c1_v4 > \"0.9\"^^<http://www.w3.org/2001/XMLSchema#decimal>) })\n  }\n}\nLIMIT 1",
+   "status": "ok",
+   "value": 15
+  },
+  "status": 200
+ },
+ "members/4_by_dma": {
+  "body": {
+   "answerExecutions": 1,
+   "groups": [
+    {
+     "key": "Hill Country",
+     "value": 1
+    },
+    {
+     "key": "Lakeside",
+     "value": 2
+    },
+    {
+     "key": "Metro East",
+     "value": 1
+    },
+    {
+     "key": "Metro West",
+     "value": 2
+    }
+   ],
+   "overlap": false,
+   "query": "SELECT ?d ?count ?invalid ?allMembers ?allInvalid ?dimMembers WHERE {\n  { { SELECT (COUNT(DISTINCT ?member) AS ?allMembers) (SUM(IF(isIRI(?member), 0, 1)) AS ?allInvalid) WHERE { GRAPH <https://example.test/affinity/graph> { ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> . ?member <https://example.test/affinity/schema/appAffinity> ?t_c0_v0 . ?t_c0_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> . ?t_c0_v0 <https://example.test/affinity/schema/score> ?t_c0_v4 . FILTER (isNumeric(?t_c0_v4) && ?t_c0_v4 > \"0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>) ?member <https://example.test/affinity/schema/genreAffinity> ?t_c1_v0 . ?t_c1_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/genre/sports> . ?t_c1_v0 <https://example.test/affinity/schema/score> ?t_c1_v4 . FILTER (isNumeric(?t_c1_v4) && ?t_c1_v4 > \"0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>) } } } { SELECT (COUNT(DISTINCT ?member) AS ?dimMembers) WHERE { GRAPH <https://example.test/affinity/graph> { ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> . ?member <https://example.test/affinity/schema/appAffinity> ?m_c0_v0 . ?m_c0_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> . ?m_c0_v0 <https://example.test/affinity/schema/score> ?m_c0_v4 . FILTER (isNumeric(?m_c0_v4) && ?m_c0_v4 > \"0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>) ?member <https://example.test/affinity/schema/genreAffinity> ?m_c1_v0 . ?m_c1_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/genre/sports> . ?m_c1_v0 <https://example.test/affinity/schema/score> ?m_c1_v4 . FILTER (isNumeric(?m_c1_v4) && ?m_c1_v4 > \"0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>) ?member <https://example.test/affinity/schema/dma> ?m_d . } } } }\n  UNION\n  { { SELECT ?d (COUNT(DISTINCT ?member) AS ?count) (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE { GRAPH <https://example.test/affinity/graph> { ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> . ?member <https://example.test/affinity/schema/appAffinity> ?c0_v0 . ?c0_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> . ?c0_v0 <https://example.test/affinity/schema/score> ?c0_v4 . FILTER (isNumeric(?c0_v4) && ?c0_v4 > \"0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>) ?member <https://example.test/affinity/schema/genreAffinity> ?c1_v0 . ?c1_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/genre/sports> . ?c1_v0 <https://example.test/affinity/schema/score> ?c1_v4 . FILTER (isNumeric(?c1_v4) && ?c1_v4 > \"0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>) ?member <https://example.test/affinity/schema/dma> ?d . } } GROUP BY ?d } }\n}\nORDER BY ?d LIMIT 102",
+   "status": "ok"
+  },
+  "status": 200
+ },
+ "members/5_nine_refused": {
+  "body": {
+   "answerExecutions": 0,
+   "code": "unsupported_composition",
+   "profileVersion": "0.1.0",
+   "status": "refused"
+  },
+  "status": 200
+ },
+ "q2/by-dma": {
+  "body": {
+   "answerExecutions": 1,
+   "groups": [
+    {
+     "key": "Hill Country",
+     "value": 4
+    },
+    {
+     "key": "Lakeside",
+     "value": 5
+    },
+    {
+     "key": "Metro East",
+     "value": 3
+    },
+    {
+     "key": "Metro West",
+     "value": 3
+    }
+   ],
+   "overlap": false,
+   "query": "SELECT ?d ?count ?invalid ?allMembers ?allInvalid ?dimMembers WHERE {\n  { { SELECT (COUNT(DISTINCT ?member) AS ?allMembers) (SUM(IF(isIRI(?member), 0, 1)) AS ?allInvalid) WHERE { GRAPH <https://example.test/affinity/graph> { ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> . FILTER NOT EXISTS { ?member <https://example.test/affinity/schema/genreAffinity> ?t_c0_v0 . ?t_c0_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/genre/news> . ?t_c0_v0 <https://example.test/affinity/schema/score> ?t_c0_v4 . FILTER (isNumeric(?t_c0_v4) && ?t_c0_v4 > \"0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>) } FILTER (EXISTS { ?member <https://example.test/affinity/schema/appAffinity> ?t_c1_v0 . ?t_c1_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> . ?t_c1_v0 <https://example.test/affinity/schema/score> ?t_c1_v4 . FILTER (isNumeric(?t_c1_v4) && ?t_c1_v4 > \"0.8\"^^<http://www.w3.org/2001/XMLSchema#decimal>) } || EXISTS { ?member <https://example.test/affinity/schema/genreAffinity> ?t_c2_v0 . ?t_c2_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/genre/sports> . ?t_c2_v0 <https://example.test/affinity/schema/score> ?t_c2_v4 . FILTER (isNumeric(?t_c2_v4) && ?t_c2_v4 > \"0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>) }) } } } { SELECT (COUNT(DISTINCT ?member) AS ?dimMembers) WHERE { GRAPH <https://example.test/affinity/graph> { ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> . FILTER NOT EXISTS { ?member <https://example.test/affinity/schema/genreAffinity> ?m_c0_v0 . ?m_c0_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/genre/news> . ?m_c0_v0 <https://example.test/affinity/schema/score> ?m_c0_v4 . FILTER (isNumeric(?m_c0_v4) && ?m_c0_v4 > \"0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>) } FILTER (EXISTS { ?member <https://example.test/affinity/schema/appAffinity> ?m_c1_v0 . ?m_c1_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> . ?m_c1_v0 <https://example.test/affinity/schema/score> ?m_c1_v4 . FILTER (isNumeric(?m_c1_v4) && ?m_c1_v4 > \"0.8\"^^<http://www.w3.org/2001/XMLSchema#decimal>) } || EXISTS { ?member <https://example.test/affinity/schema/genreAffinity> ?m_c2_v0 . ?m_c2_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/genre/sports> . ?m_c2_v0 <https://example.test/affinity/schema/score> ?m_c2_v4 . FILTER (isNumeric(?m_c2_v4) && ?m_c2_v4 > \"0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>) }) ?member <https://example.test/affinity/schema/dma> ?m_d . } } } }\n  UNION\n  { { SELECT ?d (COUNT(DISTINCT ?member) AS ?count) (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE { GRAPH <https://example.test/affinity/graph> { ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> . FILTER NOT EXISTS { ?member <https://example.test/affinity/schema/genreAffinity> ?c0_v0 . ?c0_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/genre/news> . ?c0_v0 <https://example.test/affinity/schema/score> ?c0_v4 . FILTER (isNumeric(?c0_v4) && ?c0_v4 > \"0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>) } FILTER (EXISTS { ?member <https://example.test/affinity/schema/appAffinity> ?c1_v0 . ?c1_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> . ?c1_v0 <https://example.test/affinity/schema/score> ?c1_v4 . FILTER (isNumeric(?c1_v4) && ?c1_v4 > \"0.8\"^^<http://www.w3.org/2001/XMLSchema#decimal>) } || EXISTS { ?member <https://example.test/affinity/schema/genreAffinity> ?c2_v0 . ?c2_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/genre/sports> . ?c2_v0 <https://example.test/affinity/schema/score> ?c2_v4 . FILTER (isNumeric(?c2_v4) && ?c2_v4 > \"0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>) }) ?member <https://example.test/affinity/schema/dma> ?d . } } GROUP BY ?d } }\n}\nORDER BY ?d LIMIT 102",
+   "status": "ok"
+  },
+  "status": 200
+ },
+ "q2/count": {
+  "body": {
+   "answerExecutions": 1,
+   "query": "SELECT (COUNT(DISTINCT ?member) AS ?count) (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE {\n  GRAPH <https://example.test/affinity/graph> {\n    ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> .\n    FILTER NOT EXISTS { ?member <https://example.test/affinity/schema/genreAffinity> ?c0_v0 . ?c0_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/genre/news> . ?c0_v0 <https://example.test/affinity/schema/score> ?c0_v4 . FILTER (isNumeric(?c0_v4) && ?c0_v4 > \"0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>) }\n    FILTER (EXISTS { ?member <https://example.test/affinity/schema/appAffinity> ?c1_v0 . ?c1_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> . ?c1_v0 <https://example.test/affinity/schema/score> ?c1_v4 . FILTER (isNumeric(?c1_v4) && ?c1_v4 > \"0.8\"^^<http://www.w3.org/2001/XMLSchema#decimal>) } || EXISTS { ?member <https://example.test/affinity/schema/genreAffinity> ?c2_v0 . ?c2_v0 <https://example.test/affinity/schema/target> <https://example.test/affinity/id/genre/sports> . ?c2_v0 <https://example.test/affinity/schema/score> ?c2_v4 . FILTER (isNumeric(?c2_v4) && ?c2_v4 > \"0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>) })\n  }\n}\nLIMIT 1",
+   "status": "ok",
+   "value": 15
+  },
+  "status": 200
+ },
+ "t1a/0-app_affinity_score_avg": {
+  "body": {
+   "answerExecutions": 1,
+   "columns": [
+    {
+     "datatype": "average",
+     "name": "app_affinity_score_avg",
+     "role": "measure"
+    }
+   ],
+   "query": "SELECT (SUM(IF(isNumeric(?v), ?v, 0)) AS ?sum) (COUNT(?v) AS ?n) (COUNT(*) AS ?rows) (COUNT(DISTINCT ?f) AS ?facts) (SUM(IF(DATATYPE(?v) IN (<http://www.w3.org/2001/XMLSchema#decimal>) && REGEX(STR(?v), \"^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$\") && STRLEN(REPLACE(REPLACE(STR(?v), \"[-+.]\", \"\"), \"^0+|0+$\", \"\")) <= 15, 0, 1)) AS ?nonNumeric) (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE {\n  GRAPH <https://example.test/affinity/graph> {\n    ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> .\n    ?member <https://example.test/affinity/schema/appAffinity> ?f .\n    ?f <https://example.test/affinity/schema/score> ?v .\n    ?f <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> .\n  }\n}\nLIMIT 1",
+   "rows": [
+    [
+     {
+      "avg": "0.7725",
+      "count": 24,
+      "sum": "18.54"
+     }
+    ]
+   ],
+   "status": "ok",
+   "value": {
+    "avg": "0.7725",
+    "count": 24,
+    "sum": "18.54"
+   }
+  },
+  "status": 200
+ },
+ "t1a/1-genre_affinity_score_max": {
+  "body": {
+   "answerExecutions": 1,
+   "columns": [
+    {
+     "datatype": "decimal",
+     "name": "genre_affinity_score_max",
+     "role": "measure"
+    }
+   ],
+   "query": "SELECT (MAX(?v) AS ?max) (COUNT(*) AS ?rows) (COUNT(DISTINCT ?f) AS ?facts) (SUM(IF(DATATYPE(?v) IN (<http://www.w3.org/2001/XMLSchema#decimal>) && REGEX(STR(?v), \"^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$\") && STRLEN(REPLACE(REPLACE(STR(?v), \"[-+.]\", \"\"), \"^0+|0+$\", \"\")) <= 15, 0, 1)) AS ?nonNumeric) (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE {\n  GRAPH <https://example.test/affinity/graph> {\n    ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> .\n    ?member <https://example.test/affinity/schema/genreAffinity> ?f .\n    ?f <https://example.test/affinity/schema/score> ?v .\n    ?f <https://example.test/affinity/schema/target> <https://example.test/affinity/id/genre/sports> .\n  }\n}\nLIMIT 1",
+   "rows": [
+    [
+     "0.93"
+    ]
+   ],
+   "status": "ok",
+   "value": "0.93"
+  },
+  "status": 200
+ },
+ "t1a/2-genre_affinity_score_avg": {
+  "body": {
+   "answerExecutions": 1,
+   "columns": [
+    {
+     "datatype": "average",
+     "name": "genre_affinity_score_avg",
+     "role": "measure"
+    }
+   ],
+   "query": "SELECT (SUM(IF(isNumeric(?v), ?v, 0)) AS ?sum) (COUNT(?v) AS ?n) (COUNT(*) AS ?rows) (COUNT(DISTINCT ?f) AS ?facts) (SUM(IF(DATATYPE(?v) IN (<http://www.w3.org/2001/XMLSchema#decimal>) && REGEX(STR(?v), \"^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$\") && STRLEN(REPLACE(REPLACE(STR(?v), \"[-+.]\", \"\"), \"^0+|0+$\", \"\")) <= 15, 0, 1)) AS ?nonNumeric) (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE {\n  GRAPH <https://example.test/affinity/graph> {\n    ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> .\n    ?member <https://example.test/affinity/schema/genreAffinity> ?f .\n    ?f <https://example.test/affinity/schema/score> ?v .\n    ?f <https://example.test/affinity/schema/target> <https://example.test/affinity/id/genre/comedy> .\n  }\n}\nLIMIT 1",
+   "rows": [
+    [
+     {
+      "avg": "0.6116",
+      "count": 25,
+      "sum": "15.29"
+     }
+    ]
+   ],
+   "status": "ok",
+   "value": {
+    "avg": "0.6116",
+    "count": 25,
+    "sum": "15.29"
+   }
+  },
+  "status": 200
+ },
+ "t1a/3-network_affinity_score_avg": {
+  "body": {
+   "answerExecutions": 1,
+   "columns": [
+    {
+     "datatype": "average",
+     "name": "network_affinity_score_avg",
+     "role": "measure"
+    }
+   ],
+   "query": "SELECT (SUM(IF(isNumeric(?v), ?v, 0)) AS ?sum) (COUNT(?v) AS ?n) (COUNT(*) AS ?rows) (COUNT(DISTINCT ?f) AS ?facts) (SUM(IF(DATATYPE(?v) IN (<http://www.w3.org/2001/XMLSchema#decimal>) && REGEX(STR(?v), \"^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$\") && STRLEN(REPLACE(REPLACE(STR(?v), \"[-+.]\", \"\"), \"^0+|0+$\", \"\")) <= 15, 0, 1)) AS ?nonNumeric) (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE {\n  GRAPH <https://example.test/affinity/graph> {\n    ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> .\n    ?member <https://example.test/affinity/schema/networkAffinity> ?f .\n    ?f <https://example.test/affinity/schema/score> ?v .\n    ?f <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> .\n  }\n}\nLIMIT 1",
+   "rows": [
+    [
+     {
+      "avg": "0.6375",
+      "count": 28,
+      "sum": "17.85"
+     }
+    ]
+   ],
+   "status": "ok",
+   "value": {
+    "avg": "0.6375",
+    "count": 28,
+    "sum": "17.85"
+   }
+  },
+  "status": 200
+ },
+ "t1a/4-app_affinity_score_max": {
+  "body": {
+   "answerExecutions": 1,
+   "columns": [
+    {
+     "datatype": "decimal",
+     "name": "app_affinity_score_max",
+     "role": "measure"
+    }
+   ],
+   "query": "SELECT (MAX(?v) AS ?max) (COUNT(*) AS ?rows) (COUNT(DISTINCT ?f) AS ?facts) (SUM(IF(DATATYPE(?v) IN (<http://www.w3.org/2001/XMLSchema#decimal>) && REGEX(STR(?v), \"^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$\") && STRLEN(REPLACE(REPLACE(STR(?v), \"[-+.]\", \"\"), \"^0+|0+$\", \"\")) <= 15, 0, 1)) AS ?nonNumeric) (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE {\n  GRAPH <https://example.test/affinity/graph> {\n    ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> .\n    ?member <https://example.test/affinity/schema/appAffinity> ?f .\n    ?f <https://example.test/affinity/schema/score> ?v .\n    ?f <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube_tv> .\n  }\n}\nLIMIT 1",
+   "rows": [
+    [
+     "1.00"
+    ]
+   ],
+   "status": "ok",
+   "value": "1.00"
+  },
+  "status": 200
+ },
+ "t1a/5-brand_affinity_score_min": {
+  "body": {
+   "answerExecutions": 1,
+   "columns": [
+    {
+     "datatype": "decimal",
+     "name": "brand_affinity_score_min",
+     "role": "measure"
+    }
+   ],
+   "query": "SELECT (MIN(?v) AS ?min) (COUNT(*) AS ?rows) (COUNT(DISTINCT ?f) AS ?facts) (SUM(IF(DATATYPE(?v) IN (<http://www.w3.org/2001/XMLSchema#decimal>) && REGEX(STR(?v), \"^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$\") && STRLEN(REPLACE(REPLACE(STR(?v), \"[-+.]\", \"\"), \"^0+|0+$\", \"\")) <= 15, 0, 1)) AS ?nonNumeric) (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE {\n  GRAPH <https://example.test/affinity/graph> {\n    ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> .\n    ?member <https://example.test/affinity/schema/brandAffinity> ?f .\n    ?f <https://example.test/affinity/schema/score> ?v .\n    ?f <https://example.test/affinity/schema/target> <https://example.test/affinity/id/brand/citycars> .\n  }\n}\nLIMIT 1",
+   "rows": [
+    [
+     "0.06"
+    ]
+   ],
+   "status": "ok",
+   "value": "0.06"
+  },
+  "status": 200
+ },
+ "t1a/6-network_affinity_score_min": {
+  "body": {
+   "answerExecutions": 1,
+   "columns": [
+    {
+     "datatype": "decimal",
+     "name": "network_affinity_score_min",
+     "role": "measure"
+    }
+   ],
+   "query": "SELECT (MIN(?v) AS ?min) (COUNT(*) AS ?rows) (COUNT(DISTINCT ?f) AS ?facts) (SUM(IF(DATATYPE(?v) IN (<http://www.w3.org/2001/XMLSchema#decimal>) && REGEX(STR(?v), \"^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$\") && STRLEN(REPLACE(REPLACE(STR(?v), \"[-+.]\", \"\"), \"^0+|0+$\", \"\")) <= 15, 0, 1)) AS ?nonNumeric) (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE {\n  GRAPH <https://example.test/affinity/graph> {\n    ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> .\n    ?member <https://example.test/affinity/schema/networkAffinity> ?f .\n    ?f <https://example.test/affinity/schema/score> ?v .\n    ?f <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/sportsnet> .\n  }\n}\nLIMIT 1",
+   "rows": [
+    [
+     "0.01"
+    ]
+   ],
+   "status": "ok",
+   "value": "0.01"
+  },
+  "status": 200
+ },
+ "t1a/7-brand_affinity_score_min": {
+  "body": {
+   "answerExecutions": 1,
+   "columns": [
+    {
+     "datatype": "decimal",
+     "name": "brand_affinity_score_min",
+     "role": "measure"
+    }
+   ],
+   "query": "SELECT (MIN(?v) AS ?min) (COUNT(*) AS ?rows) (COUNT(DISTINCT ?f) AS ?facts) (SUM(IF(DATATYPE(?v) IN (<http://www.w3.org/2001/XMLSchema#decimal>) && REGEX(STR(?v), \"^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$\") && STRLEN(REPLACE(REPLACE(STR(?v), \"[-+.]\", \"\"), \"^0+|0+$\", \"\")) <= 15, 0, 1)) AS ?nonNumeric) (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE {\n  GRAPH <https://example.test/affinity/graph> {\n    ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> .\n    ?member <https://example.test/affinity/schema/brandAffinity> ?f .\n    ?f <https://example.test/affinity/schema/score> ?v .\n    ?f <https://example.test/affinity/schema/target> <https://example.test/affinity/id/brand/chatgpt_ad> .\n  }\n}\nLIMIT 1",
+   "rows": [
+    [
+     "0.00"
+    ]
+   ],
+   "status": "ok",
+   "value": "0.00"
+  },
+  "status": 200
+ }
+}

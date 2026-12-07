@@ -21,6 +21,9 @@ from the shipped code) and run in bash with the API calls stubbed. No AWS calls.
   every call but CreateBucket names the expected owner;
 - ``ensure_grant``: an existing grant is kept, with a warning when its scope
   differs from the manifest's;
+- ``ensure_platform_grant``: ``platformGrants[]`` POSTs /grants (409 = exists)
+  and refuses any role but ``platform-viewer``; every AnyCompany pack grants
+  both demo groups;
 - ``fail_step`` / ``finish``: every ``[!]`` path is recorded and the run exits
   non-zero when any was.
 
@@ -343,6 +346,7 @@ steward_edits() {{ return 1; }}
 poll_status() {{ echo APPROVED; }}
 api_post() {{ echo "POST $1" >&2; }}
 induct_source() {{ echo INDUCT; }}
+warm_federated_connection() {{ :; }}  # its own tests cover it; no Athena here
 {_fn("approve_and_induct")}
 rc=0; approve_and_induct sid1 sfx wh 2>&1 || rc=$?
 echo "rc=$rc"
@@ -594,6 +598,7 @@ steward_edits() {{ :; }}
 poll_status() {{ echo APPROVED; }}
 api_post() {{ echo "POST $1" >&2; }}  # the script discards api_post's stdout
 induct_source() {{ echo INDUCT; }}
+warm_federated_connection() {{ :; }}  # its own tests cover it; no Athena here
 {_fn("approve_and_induct")}
 approve_and_induct sid1 sfx wh 2>&1
 """
@@ -622,7 +627,7 @@ def _finish(tmp_path: Path, failures: list[str]) -> subprocess.CompletedProcess[
     script = f"""set -euo pipefail
 {_failure_fns(tmp_path / "failures")}
 INDUSTRY=banking NAMESPACE_NAME=ns NS=id COGNITO_USER=u SEED_VIEWER=false METRICS_FILE="" GRANT_COUNT=0
-QUESTIONS_FILE="" UI_BUCKET=b
+PLATFORM_GRANT_COUNT=0 QUESTIONS_FILE="" UI_BUCKET=b
 for f in "$@"; do record_failure "$f"; done
 {_fn("finish")}
 finish
@@ -803,6 +808,79 @@ def test_an_existing_grant_with_a_different_scope_warns_and_is_kept(
     assert (tmp_path / "failures").read_text() == "", "a scope difference warns; it does not fail the run"
 
 
+_PLATFORM_GRANT: dict[str, object] = {
+    "principalType": "Group",
+    "principalId": "orion-demo-viewers",
+    "role": "platform-viewer",
+}
+
+
+def _platform_grant(tmp_path: Path, want: dict[str, object], code: str) -> tuple[str, list[str], str]:
+    """Run ensure_platform_grant with POST /grants answering *code*; returns (output, calls, failures)."""
+    log = tmp_path / "calls"
+    log.write_text("")
+    script = f"""set -euo pipefail
+RESP="{tmp_path}/resp"; echo '{{"message":"nope"}}' > "$RESP"
+{_failure_fns(tmp_path / "failures")}
+api_post() {{ echo "POST $1 $2" >> "{log}"; echo {code}; }}
+{_fn("ensure_platform_grant")}
+ensure_platform_grant "$1" 2>&1
+"""
+    proc = _bash(script, json.dumps(want))
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout, log.read_text().splitlines(), (tmp_path / "failures").read_text()
+
+
+@needs_jq
+@pytest.mark.parametrize(("code", "expect"), [("201", "granted"), ("409", "exists")])
+def test_a_platform_grant_is_posted_and_a_409_is_exists(tmp_path: Path, code: str, expect: str) -> None:
+    out, calls, failures = _platform_grant(tmp_path, _PLATFORM_GRANT, code)
+    assert out.strip() == f"Group orion-demo-viewers -> platform-viewer: {expect}"
+    assert len(calls) == 1 and calls[0].startswith("POST /grants ")
+    assert json.loads(calls[0].split(" ", 2)[2]) == _PLATFORM_GRANT
+    assert failures == ""
+
+
+@needs_jq
+def test_a_failed_platform_grant_is_recorded(tmp_path: Path) -> None:
+    out, _, failures = _platform_grant(tmp_path, _PLATFORM_GRANT, "403")
+    assert "[!]" in out
+    assert "Group orion-demo-viewers -> platform-viewer -> HTTP 403" in failures
+
+
+@needs_jq
+@pytest.mark.parametrize("role", ["platform-admin", "data-analyst"])
+def test_a_platform_grant_other_than_platform_viewer_is_refused(tmp_path: Path, role: str) -> None:
+    out, calls, failures = _platform_grant(tmp_path, {**_PLATFORM_GRANT, "role": role}, "201")
+    assert calls == [], "a refused role is never POSTed"
+    assert "only allows role platform-viewer" in failures and role in failures
+    assert "[!]" in out
+
+
+_PACKS = ["anycompany-insurance", "banking", "healthcare", "media", "retail"]
+_DEMO_GROUPS = {"all-aws-employees", "orion-demo-viewers"}
+
+
+@pytest.mark.parametrize("pack", _PACKS)
+def test_every_anycompany_pack_grants_both_demo_groups(pack: str) -> None:
+    yaml = pytest.importorskip("yaml")
+    mf = yaml.safe_load((_REPO_ROOT / "demo" / pack / "manifest.yaml").read_text(encoding="utf-8"))
+
+    def groups(block: str, role: str) -> set[str]:
+        return {g["principalId"] for g in mf.get(block) or [] if g["principalType"] == "Group" and g["role"] == role}
+
+    assert groups("grants", "data-analyst") >= _DEMO_GROUPS
+    assert groups("platformGrants", "platform-viewer") >= _DEMO_GROUPS
+    assert {g["role"] for g in mf["platformGrants"]} == {"platform-viewer"}
+    # Both groups get the same namespace scope (no denylist on one but not the other).
+    scopes = [
+        {k: g.get(k) for k in ("tableAllowlist", "columnDenylist", "allowedMetrics")}
+        for g in mf["grants"]
+        if g["principalId"] in _DEMO_GROUPS
+    ]
+    assert scopes[0] == scopes[1]
+
+
 @needs_jq
 def test_an_unreadable_proposal_listing_does_not_re_induce() -> None:
     script = f"""set -euo pipefail
@@ -815,6 +893,7 @@ source_status() {{ echo PENDING_REVIEW; }}
 steward_edits() {{ :; }}
 api_post() {{ echo "POST $1" >&2; }}
 induct_source() {{ echo INDUCT; }}
+warm_federated_connection() {{ :; }}  # its own tests cover it; no Athena here
 {_fn("approve_and_induct")}
 rc=0; approve_and_induct sid1 sfx wh 2>&1 || rc=$?
 echo "rc=$rc"

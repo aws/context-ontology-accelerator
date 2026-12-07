@@ -30,6 +30,18 @@ from coa_serve.session import (
 pytestmark = pytest.mark.unit
 
 
+@pytest.fixture(autouse=True)
+def _role_session():
+    """The memory client runs on the dedicated role's session; here a stand-in, never AWS."""
+    with patch("coa_serve.session.bedrock_session"):
+        yield
+
+
+# ---------------------------------------------------------------------------
+# SessionManager.generate_session_id
+# ---------------------------------------------------------------------------
+
+
 class TestGenerateSessionId:
     def test_returns_unique_ids(self):
         sid1 = SessionManager.generate_session_id()
@@ -591,9 +603,19 @@ class TestBuildMessageEnvelopeCostBounds:
 
 
 class TestParseAssistantContent:
-    def test_plain_string(self):
-        text, meta = _parse_assistant_content("Hello world")
-        assert text == "Hello world"
+    @pytest.mark.parametrize(
+        ("value_0", "expected"),
+        [
+            pytest.param("Hello world", "Hello world", id="plain_string"),
+            pytest.param("{broken json", "{broken json", id="malformed_json_content"),
+            # Valid JSON but not our envelope format
+            pytest.param('{"foo": "bar"}', '{"foo": "bar"}', id="json_without_text_key"),
+            pytest.param("[1, 2, 3]", "[1, 2, 3]", id="non_object_json"),
+        ],
+    )
+    def test_plain_string_cases(self, value_0, expected):
+        text, meta = _parse_assistant_content(value_0)
+        assert text == expected
         assert meta is None
 
     def test_envelope_with_metadata(self):
@@ -736,12 +758,19 @@ class TestGetRichHistory:
             assert assistant_msg["metadata"]["confidence"]["score"] == 0.92
             assert len(assistant_msg["metadata"]["trace"]) == 1
 
+    @pytest.mark.parametrize(
+        ("text", "case_text", "expected"),
+        [
+            pytest.param("Hi", "Hello!", "Hello!", id="legacy_messages_no_metadata"),
+            pytest.param("Q", "{bad json here", "{bad json here", id="malformed_json_falls_back"),
+        ],
+    )
     @pytest.mark.asyncio
-    async def test_legacy_messages_no_metadata(self):
+    async def test_get_rich_history(self, text, case_text, expected):
         mock_turns = [
             [
-                {"role": "USER", "content": {"text": "Hi"}},
-                {"role": "ASSISTANT", "content": {"text": "Hello!"}},
+                {"role": "USER", "content": {"text": text}},
+                {"role": "ASSISTANT", "content": {"text": case_text}},
             ]
         ]
         with patch("coa_serve.session.MemorySessionManager") as MockMgr:
@@ -752,26 +781,7 @@ class TestGetRichHistory:
             mgr = SessionManager(memory_id="mem-123")
             history = await mgr.get_rich_history("user1", "session-abc")
 
-            assert history[1]["content"] == "Hello!"
-            assert "metadata" not in history[1]
-
-    @pytest.mark.asyncio
-    async def test_malformed_json_falls_back(self):
-        mock_turns = [
-            [
-                {"role": "USER", "content": {"text": "Q"}},
-                {"role": "ASSISTANT", "content": {"text": "{bad json here"}},
-            ]
-        ]
-        with patch("coa_serve.session.MemorySessionManager") as MockMgr:
-            mock_session = MagicMock()
-            mock_session.get_last_k_turns.return_value = mock_turns
-            MockMgr.return_value.create_memory_session.return_value = mock_session
-
-            mgr = SessionManager(memory_id="mem-123")
-            history = await mgr.get_rich_history("user1", "session-abc")
-
-            assert history[1]["content"] == "{bad json here"
+            assert history[1]["content"] == expected
             assert "metadata" not in history[1]
 
     @pytest.mark.asyncio

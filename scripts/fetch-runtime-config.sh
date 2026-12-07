@@ -60,6 +60,25 @@ API_ENDPOINT=$(get_output "${STACK_PREFIX}-api" "ApiEndpoint" 2>/dev/null || tru
 echo "Fetching outputs from ${STACK_PREFIX}-serve ..."
 SERVE_RUNTIME_ARN=$(get_output "${STACK_PREFIX}-serve" "AgentRuntimeArn" 2>/dev/null || true)
 
+# The IdP group-claim name lives in SSM (path has no env segment), written by
+# the auth stack. The Profile page reads groups from this claim.
+GROUP_CLAIM=$($AWS ssm get-parameter --name "/${PREFIX}/authentication-group-token-name" \
+  --query "Parameter.Value" --output text 2>/dev/null || true)
+
+# The OAuth scope string (standard scopes plus any configured extras) lives in
+# SSM. The web app requests exactly these scopes. A failed lookup (missing
+# parameter, access denied, expired credentials, wrong region) is non-fatal —
+# the web app falls back to its own default scopes — but silent on an IdP that
+# needs a custom scope, local login or role mapping fails with no visible
+# reason, so warn rather than discarding the error.
+OAUTH_SCOPE_ERR=$(mktemp)
+OAUTH_SCOPE=$($AWS ssm get-parameter --name "/${PREFIX}/authentication-scopes" \
+  --query "Parameter.Value" --output text 2>"$OAUTH_SCOPE_ERR") || {
+  echo "WARN: /${PREFIX}/authentication-scopes not readable ($(tr -d '\n' < "$OAUTH_SCOPE_ERR")); web app will request default scopes" >&2
+  OAUTH_SCOPE=""
+}
+rm -f "$OAUTH_SCOPE_ERR"
+
 if [[ -z "$AUTHORITY" || -z "$CLIENT_ID" ]]; then
   echo "ERROR: Could not resolve authority or clientId from ${STACK_PREFIX}-auth stack."
   exit 1
@@ -72,13 +91,23 @@ OUT_FILE="${SCRIPT_DIR}/../packages/web-app/public/runtime-config.json"
 # Carry it into local runtime-config so the UI version badge matches a deploy.
 VERSION="$(tr -d '[:space:]' < "${SCRIPT_DIR}/../VERSION" 2>/dev/null || true)"
 
+GROUP_CLAIM_LINE=""
+if [[ -n "$GROUP_CLAIM" && "$GROUP_CLAIM" != "None" ]]; then
+  GROUP_CLAIM_LINE="  \"groupClaim\": \"${GROUP_CLAIM}\","$'\n'
+fi
+
+SCOPE_LINE=""
+if [[ -n "$OAUTH_SCOPE" && "$OAUTH_SCOPE" != "None" ]]; then
+  SCOPE_LINE="  \"scope\": \"${OAUTH_SCOPE}\","$'\n'
+fi
+
 cat > "$OUT_FILE" <<EOF
 {
   "region": "${REGION}",
   "stage": "${ENV}",
   "authority": "${AUTHORITY}",
   "clientId": "${CLIENT_ID}",
-  "apiEndpoint": "${API_ENDPOINT}",
+${GROUP_CLAIM_LINE}${SCOPE_LINE}  "apiEndpoint": "${API_ENDPOINT}",
   "serveRuntimeArn": "${SERVE_RUNTIME_ARN}",
   "version": "${VERSION}"
 }

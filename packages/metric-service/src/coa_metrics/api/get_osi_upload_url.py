@@ -22,7 +22,9 @@ from coa_common.logging import setup_logging
 from coa_common.response import api_response, get_caller_identity
 from coa_common.s3 import regional_s3_client
 
+from coa_metrics import metric_grant
 from coa_metrics.api.contract import FILENAME_MAX_LENGTH, FILENAME_MIN_LENGTH, check_string
+from coa_metrics.api.import_s3_key import upload_key, upload_owner
 
 setup_logging(os.environ.get("LOG_LEVEL", "INFO"))
 logger = structlog.get_logger(__name__)
@@ -40,14 +42,29 @@ def _get_s3_client() -> Any:
     return _s3_client
 
 
+def _upload_owner(event: dict[str, Any], namespace: str) -> str | dict[str, Any]:
+    """The identity the upload key is bound to, or the refusal for a caller no import could serve."""
+    if not namespace:
+        return api_response(400, {"message": "namespaceId is required"})
+    try:
+        grant = metric_grant.for_caller(event, namespace, "GetOsiUploadUrl")
+    except metric_grant.GrantRefusedError as refused:
+        return refused.response
+    owner = upload_owner(event)
+    if not owner or (grant.strict and grant.allowed is not None and not grant.allowed):  # it permits no metric
+        return api_response(403, {"message": "Access denied"})
+    return owner
+
+
 def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     """Generate a pre-signed S3 PUT URL for OSI YAML upload."""
     namespace = event.get("pathParameters", {}).get("namespaceId", "")
     caller = get_caller_identity(event)
     logger.info("get_osi_upload_url", namespace=namespace, caller=caller)
 
-    if not namespace:
-        return api_response(400, {"message": "namespaceId is required"})
+    owner = _upload_owner(event, namespace)
+    if isinstance(owner, dict):
+        return owner
 
     try:
         body = json.loads(event.get("body") or "null")
@@ -81,7 +98,7 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         return api_response(500, {"message": "S3 bucket not configured"})
 
     upload_id = str(uuid.uuid4())
-    s3_key = f"{namespace}/imports/{upload_id}/{filename}"
+    s3_key = upload_key(namespace, owner, upload_id, filename)
 
     try:
         s3_client = _get_s3_client()
@@ -95,13 +112,12 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             ExpiresIn=PRESIGN_EXPIRY_SECONDS,
         )
     except Exception as exc:
-        logger.exception("presign_failed", error=str(exc))
+        logger.warning("presign_failed", error=type(exc).__name__)
         return api_response(500, {"message": "Failed to generate upload URL"})
 
     logger.info(
         "upload_url_generated",
         namespace=namespace,
-        s3_key=s3_key,
         expires_in=PRESIGN_EXPIRY_SECONDS,
     )
 

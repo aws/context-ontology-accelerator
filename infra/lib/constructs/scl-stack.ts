@@ -45,6 +45,8 @@ function importedVpcEnv(scope: Construct): cdk.Environment | undefined {
  *   - `project_tag`     (default: `"semantic-context"`)
  *   - `vpc_id`          (optional, on NetworkStack - import existing VPC)
  *   - `aoss_vpc_endpoint_id` (required with `vpc_id` - its aoss-data endpoint)
+ *   - `vpc_subnet_ids`  (optional, with `vpc_id` - pin workloads to these
+ *                        private subnets, see NetworkStack)
  *
  * ## Resource Naming
  *   All resources follow `{prefix}-{env}-{name}` pattern via `prefixed()`.

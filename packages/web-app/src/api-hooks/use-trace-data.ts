@@ -17,6 +17,7 @@ import type {
   TraceStep,
 } from "@app-types";
 import { useSessionHistory } from "./use-session-history";
+import type { ConfidenceScore } from "@app-types/playground";
 
 export interface TraceData {
   trace: TraceStep[];
@@ -27,7 +28,7 @@ export interface TraceData {
   requestId: string;
   guardrailBlocked: boolean;
   metadata: Record<string, unknown>;
-  confidence?: { score: number; rationale: string };
+  confidence?: ConfidenceScore;
   userQuery: string;
   /** Resolved execution mode; it wins over tier for the "Tier outcome" badge.
    *  When absent the badge falls back to the tier label. */

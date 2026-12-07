@@ -9,11 +9,18 @@ Toolkit) so they run without any AWS infrastructure.
 
 from __future__ import annotations
 
+import ast
+import hashlib
 import importlib
+import importlib.metadata
 import json
+import re
 import sys
+import threading
 import types
-from unittest.mock import MagicMock, patch
+from decimal import Decimal
+from pathlib import Path
+from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
 from coa_common.constants import MAX_VOCABULARY_ENTRIES, RESOURCE_PREFIX
@@ -22,7 +29,8 @@ from structlog.testing import capture_logs
 
 pytestmark = pytest.mark.unit
 
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ReadTimeoutError
+from botocore.parsers import ResponseParserError
 from coa_control_plane_server.models.source_status import SourceStatus
 
 # ---------------------------------------------------------------------------
@@ -58,6 +66,8 @@ def _stub_missing_modules() -> None:
             importlib.import_module(dotted)
         except ImportError:
             module = types.ModuleType(dotted)
+            # A later test can distinguish this stand-in from an installed package
+            # and skip real-library assertions regardless of collection order.
             module.__coa_test_stub__ = True
             sys.modules.setdefault(dotted, module)
 
@@ -97,7 +107,7 @@ def _stub_missing_modules() -> None:
         bd.Checkpoint = MagicMock()
 
     ex = sys.modules["graphrag_toolkit.lexical_graph.indexing.extract"]
-    for attr in ["BatchConfig", "InferClassificationsConfig"]:
+    for attr in ["BatchConfig", "InferClassificationsConfig", "OntologyConfig"]:
         if not hasattr(ex, attr):
             setattr(ex, attr, MagicMock())
 
@@ -109,6 +119,12 @@ def _stub_missing_modules() -> None:
     for attr in ["VersioningConfig", "VersioningMode"]:
         if not hasattr(vs, attr):
             setattr(vs, attr, MagicMock())
+    if not hasattr(vs, "VERSIONING_METADATA_KEYS"):
+        # The toolkit's own list (graphrag-lexical-graph 3.18.7, versioning.py).
+        vs.VERSIONING_METADATA_KEYS = [
+            f"__aws__versioning__{name}__"
+            for name in ("valid_from", "valid_to", "extract_timestamp", "build_timestamp", "id_fields", "prev_versions")
+        ]
 
     # llama_index.core.Document
     sys.modules["llama_index.core"].Document = MagicMock()
@@ -146,11 +162,17 @@ _stub_missing_modules()
 # Common fixtures
 # ---------------------------------------------------------------------------
 
+# Ingestion run the task works for.
+_RUN_ID = "4a7c45c7-a837-4d4d-85c9-e2edc4c52f03"
+_GENERATION = 3
+
 _BASE_ENV = {
     "DOC_SOURCE_ID": "ds-001",
     "NAMESPACE_ID": "tenant-a",
     "TENANT_ID": "tenanta",
-    "STAGING_PREFIX": "tenant-a/staging/ds-001/",
+    "RUN_ID": _RUN_ID,
+    "INGESTION_GENERATION": str(_GENERATION),
+    "STAGING_PREFIX": f"tenant-a/staging/ds-001/{_RUN_ID}/",
     "BUCKET_NAME": f"{RESOURCE_PREFIX}-dev-unstructured-data-123456789012",
     "DOC_SOURCES_TABLE": f"{RESOURCE_PREFIX}-dev-doc-sources",
     "NEPTUNE_ENDPOINT": "my-neptune.us-east-1.neptune.amazonaws.com",
@@ -173,6 +195,18 @@ def _clean_env(monkeypatch):
     pkg = sys.modules.get("coa_sources.documents.kg_build")
     if pkg and hasattr(pkg, "graph_build"):
         delattr(pkg, "graph_build")
+
+
+@pytest.fixture(autouse=True)
+def _no_heartbeat_thread(monkeypatch):
+    """Start no real heartbeat from ``main()``.
+
+    Its self-fence ends the process when the run is lost, and a beat outliving
+    its test would read a stale mock and end the test session.
+    """
+    from coa_sources.documents.kg_build import kg_metrics
+
+    monkeypatch.setattr(kg_metrics, "HEARTBEAT_INTERVAL_SECONDS", 0)
 
 
 @pytest.fixture()
@@ -212,7 +246,39 @@ def _s3_obj(key: str, size: int = 1024) -> dict:
 
 
 def _staged(filenames: list[str]) -> list[dict]:
-    return [_s3_obj(f"tenant-a/staging/ds-001/{fn}") for fn in filenames]
+    return [_s3_obj(f"tenant-a/staging/ds-001/{_RUN_ID}/{fn}") for fn in filenames]
+
+
+def _owned_item(status: str = "SCANNING", **overrides) -> dict:
+    """A source item that still belongs to the task's run (``_BASE_ENV``)."""
+    return {
+        "status": status,
+        "currentRunId": _RUN_ID,
+        "ingestionGeneration": Decimal(_GENERATION),
+        "cancellationState": "NONE",
+        **overrides,
+    }
+
+
+def _fenced(fields: dict) -> call:
+    """The fenced ``DynamoDBDAO.update`` call the KG task makes for ``fields``."""
+    return call(
+        {"namespace_id": "tenant-a", "doc_source_id": "ds-001"},
+        fields,
+        condition="#run = :run AND #generation = :generation AND #cancel = :none",
+        condition_values={":run": _RUN_ID, ":generation": _GENERATION, ":none": "NONE"},
+        condition_names={
+            "#run": "currentRunId",
+            "#generation": "ingestionGeneration",
+            "#cancel": "cancellationState",
+        },
+    )
+
+
+def _load(mod, **run) -> tuple[list, int]:
+    """``_load_staged_documents`` for the task's run (``_BASE_ENV``), unless ``run`` overrides it."""
+    identity = {"doc_source_id": "ds-001", "run_id": _RUN_ID, "generation": _GENERATION, **run}
+    return mod._load_staged_documents(_BASE_ENV["BUCKET_NAME"], _BASE_ENV["STAGING_PREFIX"], **identity)
 
 
 def _bytes(text: str) -> bytes:
@@ -233,6 +299,46 @@ def _sidecar(stem: str, **overrides) -> dict:
 
 def _client_error() -> ClientError:
     return ClientError({"Error": {"Code": "Internal", "Message": "x"}}, "Op")
+
+
+def _ddb_client_error(code: str) -> ClientError:
+    return ClientError({"Error": {"Code": code, "Message": "test failure"}}, "UpdateItem")
+
+
+_PROCESSORS_PY = Path(__file__).resolve().parents[4] / "src/coa_sources/documents/preprocessing/processors.py"
+
+#: Every page-marker shape processors.py writes, with each interpolated value as
+#: ``{}``, mapped to one concrete example of it.
+_MARKER_SHAPES = {
+    "<!-- coa-page: {} -->": "<!-- coa-page: 4 -->",
+    "<!-- page {}: OCR failed ({}) -->": "<!-- page 3: OCR failed (ClientError) -->",
+    "<!-- page {}: render failed -->": "<!-- page 5: render failed -->",
+    "<!-- page {}: truncated at the {}-token cap -->": "<!-- page 7: truncated at the 128000-token cap -->",
+    "<!-- page {}: truncated at the {}-token cap (re-read failed: {}) -->": (
+        "<!-- page 9: truncated at the 16384-token cap (re-read failed: ThrottlingException) -->"
+    ),
+    "<!-- page {}: vision extraction failed ({}) -->": (
+        "<!-- page 12: vision extraction failed (ValidationException) -->"
+    ),
+    "<!-- page {}: vision rendering failed ({}) -->": "<!-- page 14: vision rendering failed (ValueError) -->",
+    "<!-- page {}: vision output omitted after PDF byte limit -->": (
+        "<!-- page 15: vision output omitted after PDF byte limit -->"
+    ),
+}
+
+
+def _marker_templates_in_processors() -> set[str]:
+    """The marker shapes in processors.py string literals, interpolations as ``{}``."""
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(_PROCESSORS_PY.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.JoinedStr):
+            text = "".join(v.value if isinstance(v, ast.Constant) else "{}" for v in node.values)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            text = node.value
+        else:
+            continue
+        found.update(re.findall(r"<!-- (?:coa-)?page\b.*?-->", text))
+    return found
 
 
 def _mock_ddb_access():
@@ -316,11 +422,40 @@ class TestEnvValidation:
         assert configured.EXTRACTION_MAX_ATTEMPTS == 20
         assert configured.EXTRACTION_NUM_THREADS_PER_WORKER == 256
 
+    def test_neptune_connect_timeout_reaches_the_graph_store_config(self, monkeypatch, mod_factory):
+        monkeypatch.setenv("NEPTUNE_CONNECT_TIMEOUT_SECONDS", "30")
+        configured = mod_factory()
+
+        with patch("graphrag_toolkit.lexical_graph.storage.GraphStoreFactory") as mock_gsf:
+            configured._open_graph_store("neptune-db://nep:8182")
+
+        mock_gsf.for_graph_store.assert_called_once_with("neptune-db://nep:8182", config={"connect_timeout": 30})
+
+    def test_every_neptune_open_goes_through_the_connect_timeout_helper(self):
+        kg_build = Path(__file__).parents[4] / "src" / "coa_sources" / "documents" / "kg_build"
+        unhelped = []
+        for path in sorted(kg_build.glob("*.py")):
+            tree = ast.parse(path.read_text())
+            helper = next(
+                (n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_open_graph_store"),
+                None,
+            )
+            allowed = set() if helper is None else {id(n) for n in ast.walk(helper)}
+            unhelped += [
+                f"{path.name}:{node.lineno}"
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Attribute) and node.attr == "for_graph_store" and id(node) not in allowed
+            ]
+
+        assert unhelped == []
+
     @pytest.mark.parametrize(
         "missing_var",
         [
             "DOC_SOURCE_ID",
             "NAMESPACE_ID",
+            "RUN_ID",
+            "INGESTION_GENERATION",
             "STAGING_PREFIX",
             "BUCKET_NAME",
             "DOC_SOURCES_TABLE",
@@ -384,7 +519,7 @@ class TestIdempotency:
     @patch("coa_common.dao.dynamodb.boto3")
     def test_already_completed_skips(self, mock_ddb_boto, _s3, mod):
         mock_table = MagicMock()
-        mock_table.get_item.return_value = {"Item": {"status": "COMPLETED"}}
+        mock_table.get_item.return_value = {"Item": _owned_item("COMPLETED")}
         mock_ddb_boto.resource.return_value.Table.return_value = mock_table
         mod.main()
         _s3.client.return_value.get_paginator.assert_not_called()
@@ -393,13 +528,394 @@ class TestIdempotency:
     @patch("coa_common.dao.dynamodb.boto3")
     def test_ingesting_continues(self, mock_ddb_boto, mock_s3, mod):
         mock_table = MagicMock()
-        mock_table.get_item.return_value = {"Item": {"status": "ingesting"}}
+        mock_table.get_item.return_value = {"Item": _owned_item()}
+        mock_ddb_boto.resource.return_value.Table.return_value = mock_table
+        document = MagicMock(text="content", metadata={"filename": "doc.txt"})
+        heartbeat_stop = MagicMock()
+
+        with (
+            patch.object(
+                mod,
+                "_load_staged_documents",
+                return_value=([document], 0),
+            ) as load,
+            patch.object(mod, "_setup_graphrag", return_value=("graph", "vector")),
+            patch.object(mod, "_build_indexing_config", return_value=MagicMock()),
+            patch.object(mod, "_check_backend_health", return_value=True),
+            patch.object(mod, "_run_continuous", return_value=(1, 0)) as run,
+            # The run commit has its own tests; this one is about getting there.
+            patch.object(mod, "_commit_run") as commit,
+            patch(
+                "coa_sources.documents.kg_build.kg_metrics.start_heartbeat",
+                return_value=heartbeat_stop,
+            ),
+            patch("coa_sources.documents.kg_build.kg_metrics.reset_metrics"),
+            patch("coa_sources.documents.kg_build.kg_metrics.make_progress_monitor"),
+            patch("coa_sources.documents.kg_build.kg_metrics.write_record_metadata"),
+        ):
+            mod.main()
+
+        load.assert_called_once()
+        run.assert_called_once()
+        commit.assert_called_once()
+        heartbeat_stop.set.assert_called_once()
+        mock_s3.client.return_value.get_paginator.assert_not_called()
+
+
+# ===================================================================
+# 2b. Run ownership
+# ===================================================================
+
+
+class TestRunOwnership:
+    """The task works only for the run it was started for, and stops when it loses it."""
+
+    @pytest.mark.parametrize(
+        "item",
+        [
+            None,
+            _owned_item(currentRunId="9d1e0c2a-6b1f-4c1e-9a55-2f7d3c0b8e41"),
+            _owned_item(ingestionGeneration=Decimal(_GENERATION + 1)),
+            _owned_item(cancellationState="REQUESTED"),
+            {k: v for k, v in _owned_item().items() if k != "currentRunId"},
+        ],
+        ids=["source-gone", "superseded-run", "newer-generation", "cancelled", "run-removed-by-delete"],
+    )
+    @patch("coa_common.s3.boto3")
+    @patch("coa_common.dao.dynamodb.boto3")
+    def test_task_that_no_longer_owns_the_run_exits_before_any_store(self, mock_ddb_boto, mock_s3, item, mod):
+        mock_table = MagicMock()
+        mock_table.get_item.return_value = {"Item": item} if item else {}
+        mock_ddb_boto.resource.return_value.Table.return_value = mock_table
+
+        with (
+            patch.object(mod, "_setup_graphrag") as setup,
+            patch.object(mod, "_check_backend_health") as health,
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            mod.main()
+
+        # Non-zero, so the execution does not succeed for a run that committed
+        # nothing. Nothing after the ownership read: no staging read, no
+        # Neptune or OpenSearch, no metrics reset, no source write.
+        assert exc_info.value.code == 1
+        mock_s3.client.return_value.get_paginator.assert_not_called()
+        setup.assert_not_called()
+        health.assert_not_called()
+        mock_table.update_item.assert_not_called()
+
+    @patch("coa_common.s3.boto3")
+    @patch("coa_common.dao.dynamodb.boto3")
+    def test_ownership_check_is_a_strongly_consistent_read(self, mock_ddb_boto, mock_s3, mod):
+        mock_table = MagicMock()
+        mock_table.get_item.return_value = {"Item": _owned_item("COMPLETED")}
+        mock_ddb_boto.resource.return_value.Table.return_value = mock_table
+
+        mod.main()
+
+        kwargs = mock_table.get_item.call_args.kwargs
+        assert kwargs["Key"] == {"PK": "NS#tenant-a", "SK": "SRC#ds-001"}
+        assert kwargs["ConsistentRead"] is True
+
+    @pytest.mark.parametrize(
+        "prefix",
+        [
+            "tenant-a/staging/ds-001/",  # the flat pre-run layout
+            "tenant-a/staging/ds-001/9d1e0c2a-6b1f-4c1e-9a55-2f7d3c0b8e41/",  # another run
+            "tenant-b/staging/ds-001/4a7c45c7-a837-4d4d-85c9-e2edc4c52f03/",  # another namespace
+        ],
+    )
+    @patch("coa_common.s3.boto3")
+    @patch("coa_common.dao.dynamodb.boto3")
+    def test_staging_prefix_of_another_run_is_refused(self, mock_ddb_boto, mock_s3, prefix, monkeypatch, mod):
+        monkeypatch.setenv("STAGING_PREFIX", prefix)
+
+        with pytest.raises(SystemExit) as exc_info:
+            mod.main()
+
+        assert exc_info.value.code == 1
+        mock_ddb_boto.resource.return_value.Table.return_value.get_item.assert_not_called()
+        mock_s3.client.return_value.get_paginator.assert_not_called()
+
+    @pytest.mark.parametrize("generation", ["0", "-1", "two", "1.5"])
+    @patch("coa_common.s3.boto3")
+    @patch("coa_common.dao.dynamodb.boto3")
+    def test_invalid_generation_exits_before_any_read(self, mock_ddb_boto, _s3, generation, monkeypatch, mod):
+        monkeypatch.setenv("INGESTION_GENERATION", generation)
+
+        with pytest.raises(SystemExit):
+            mod.main()
+
+        mock_ddb_boto.resource.return_value.Table.return_value.get_item.assert_not_called()
+
+    def test_fenced_write_carries_the_run_fence(self, mod):
+        ddb = _mock_ddb_access()
+
+        mod._update_source_for_run(ddb, {"namespace_id": "tenant-a", "doc_source_id": "ds-001"}, {"status": "X"})
+
+        assert ddb.update.call_args == _fenced({"status": "X"})
+
+    def test_rejected_fenced_write_raises_run_fence_lost(self, mod):
+        ddb = _mock_ddb_access()
+        ddb.update.side_effect = ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+
+        with pytest.raises(mod.RunFenceLostError):
+            mod._update_source_for_run(ddb, {"PK": "NS#tenant-a", "SK": "SRC#ds-001"}, {"status": "X"})
+
+    def test_other_write_errors_are_not_mistaken_for_a_lost_fence(self, mod):
+        ddb = _mock_ddb_access()
+        ddb.update.side_effect = _client_error()
+
+        with pytest.raises(ClientError):
+            mod._update_source_for_run(ddb, {"PK": "NS#tenant-a", "SK": "SRC#ds-001"}, {"status": "X"})
+
+    @patch("graphrag_toolkit.lexical_graph.indexing.build.Checkpoint")
+    @patch("graphrag_toolkit.lexical_graph.storage.VectorStoreFactory")
+    @patch("graphrag_toolkit.lexical_graph.storage.GraphStoreFactory")
+    @patch("graphrag_toolkit.lexical_graph.LexicalGraphIndex")
+    @patch("graphrag_toolkit.lexical_graph.GraphRAGConfig")
+    def test_lost_fence_before_build_stops_the_build(self, _cfg, mock_idx_cls, mock_gsf, mock_vsf, _ckpt, mod):
+        mock_index, _, _ = _setup_graphrag_mocks(mock_gsf, mock_vsf, mock_idx_cls)
+        ddb = _mock_ddb_access()
+        ddb.update.side_effect = ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+
+        with pytest.raises(mod.RunFenceLostError):
+            mod._run_continuous([MagicMock()], "wss://nep", "aoss://oss", "t", None, ddb, {"PK": "x"}, None)
+
+        mock_index.extract_and_build.assert_not_called()
+
+    @patch("graphrag_toolkit.lexical_graph.indexing.build.Checkpoint")
+    @patch("graphrag_toolkit.lexical_graph.storage.VectorStoreFactory")
+    @patch("graphrag_toolkit.lexical_graph.storage.GraphStoreFactory")
+    @patch("graphrag_toolkit.lexical_graph.LexicalGraphIndex")
+    @patch("graphrag_toolkit.lexical_graph.GraphRAGConfig")
+    def test_lost_fence_after_build_is_not_reported_as_build_failure(
+        self, _cfg, mock_idx_cls, mock_gsf, mock_vsf, _ckpt, mod
+    ):
+        _setup_graphrag_mocks(mock_gsf, mock_vsf, mock_idx_cls)
+        ddb = _mock_ddb_access()
+        # The status write before the build lands; the progress write after it is rejected.
+        ddb.update.side_effect = [
+            True,
+            ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem"),
+        ]
+
+        with pytest.raises(mod.RunFenceLostError):
+            mod._run_continuous([MagicMock()], "wss://nep", "aoss://oss", "t", None, ddb, {"PK": "x"}, None)
+
+        # No third, SCAN_FAILED write: the run lost the source, it did not fail.
+        assert ddb.update.call_count == 2
+
+
+_OS_INDEXES_MODULE = "graphrag_toolkit.lexical_graph.storage.vector.opensearch_vector_indexes"
+
+
+def _rejecting_ddb() -> MagicMock:
+    """A DAO whose every fenced write is rejected: the source has moved on to another run."""
+    ddb = _mock_ddb_access()
+    ddb.update.side_effect = ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+    return ddb
+
+
+def _os_indexes_stub(client: MagicMock) -> types.ModuleType:
+    """Stand-in for the toolkit module the vector-store health check imports ``create_os_client`` from."""
+    module = types.ModuleType(_OS_INDEXES_MODULE)
+    module.create_os_client = MagicMock(return_value=client)
+    return module
+
+
+class TestBackendHealthCheckLostFence:
+    """A health-check failure whose SCAN_FAILED write is rejected ends the task as a lost run.
+
+    ``_check_backend_health`` records a backend failure through the fenced
+    writer. If the source no longer owns the run, that write must raise
+    ``RunFenceLostError`` instead of returning False, so the task neither
+    carries on nor falls back to a write without the fence.
+    """
+
+    _KEY = {"PK": "NS#tenant-a", "SK": "SRC#ds-001"}
+
+    @patch("graphrag_toolkit.lexical_graph.storage.GraphStoreFactory")
+    def test_graph_store_failure_with_a_lost_fence_raises_run_fence_lost(self, mock_gsf, mod):
+        mock_gsf.for_graph_store.side_effect = RuntimeError("neptune unreachable")
+        ddb = _rejecting_ddb()
+        os_indexes = _os_indexes_stub(MagicMock())
+
+        with patch.dict(sys.modules, {_OS_INDEXES_MODULE: os_indexes}), pytest.raises(mod.RunFenceLostError):
+            mod._check_backend_health("neptune-db://nep:8182", "aoss://oss:443", ddb, self._KEY)
+
+        # Exactly one write, under the run fence, and the vector store is not probed.
+        assert ddb.update.call_count == 1
+        fields = ddb.update.call_args.args[1]
+        assert fields["status"] == SourceStatus.SCAN_FAILED
+        assert fields["errorMessage"].startswith("SCAN_FAILED_GRAPH_STORE: ")
+        assert ddb.update.call_args.kwargs == _fenced({}).kwargs
+        os_indexes.create_os_client.assert_not_called()
+
+    @patch("graphrag_toolkit.lexical_graph.storage.GraphStoreFactory")
+    def test_vector_store_failure_with_a_lost_fence_raises_run_fence_lost(self, mock_gsf, mod):
+        client = MagicMock()
+        client.cat.indices.side_effect = RuntimeError("aoss unreachable")
+        ddb = _rejecting_ddb()
+
+        with (
+            patch.dict(sys.modules, {_OS_INDEXES_MODULE: _os_indexes_stub(client)}),
+            pytest.raises(mod.RunFenceLostError),
+        ):
+            mod._check_backend_health("neptune-db://nep:8182", "aoss://oss:443", ddb, self._KEY)
+
+        # The graph store passed, so the one fenced write is the vector-store failure.
+        mock_gsf.for_graph_store.return_value.__enter__.return_value.execute_query.assert_called_once()
+        assert ddb.update.call_count == 1
+        fields = ddb.update.call_args.args[1]
+        assert fields["status"] == SourceStatus.SCAN_FAILED
+        assert fields["errorMessage"].startswith("SCAN_FAILED_VECTOR_STORE: ")
+        assert ddb.update.call_args.kwargs == _fenced({}).kwargs
+        client.close.assert_called_once()
+
+    @patch("graphrag_toolkit.lexical_graph.indexing.build.Checkpoint")
+    @patch("graphrag_toolkit.lexical_graph.storage.VectorStoreFactory")
+    @patch("graphrag_toolkit.lexical_graph.storage.GraphStoreFactory")
+    @patch("graphrag_toolkit.lexical_graph.LexicalGraphIndex")
+    @patch("graphrag_toolkit.lexical_graph.GraphRAGConfig")
+    @patch("coa_common.s3.boto3")
+    @patch("coa_common.dao.dynamodb.boto3")
+    def test_lost_fence_in_the_health_check_ends_the_task_without_building(
+        self, mock_ddb_boto, mock_s3, _cfg, mock_idx_cls, mock_gsf, mock_vsf, _ckpt, mod
+    ):
+        mock_table = MagicMock()
+        mock_table.get_item.return_value = {"Item": _owned_item()}
+        mock_table.update_item.side_effect = ClientError(
+            {"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem"
+        )
         mock_ddb_boto.resource.return_value.Table.return_value = mock_table
         mock_paginator = MagicMock()
-        mock_paginator.paginate.return_value = [{"Contents": []}]
+        mock_paginator.paginate.return_value = [{"Contents": _staged(["doc.txt"])}]
         mock_s3.client.return_value.get_paginator.return_value = mock_paginator
-        mod.main()
-        mock_s3.client.return_value.get_paginator.assert_called_once()
+        mock_s3.client.return_value.get_object.return_value = {"Body": MagicMock(read=lambda: _bytes("Content"))}
+        mock_gsf.for_graph_store.side_effect = RuntimeError("neptune unreachable")
+
+        with (
+            patch("llama_index.core.Document") as MockDoc,
+            patch("coa_sources.documents.kg_build.kg_metrics.start_heartbeat"),
+            patch.object(mod, "_run_continuous") as run_continuous,
+            patch.object(mod, "_run_separated") as run_separated,
+            pytest.raises(mod.RunFenceLostError),
+        ):
+            MockDoc.side_effect = lambda **kw: MagicMock(**kw)
+            mod.main()
+
+        # main() raises instead of returning, so the module entrypoint exits 1
+        # and the execution does not succeed. No build ran, and the only source
+        # write attempted was the fenced SCAN_FAILED one.
+        run_continuous.assert_not_called()
+        run_separated.assert_not_called()
+        mock_idx_cls.assert_not_called()
+        assert mock_table.update_item.call_count == 1
+        assert mock_table.update_item.call_args.kwargs["ConditionExpression"] == _fenced({}).kwargs["condition"]
+
+    @patch("graphrag_toolkit.lexical_graph.indexing.build.Checkpoint")
+    @patch("graphrag_toolkit.lexical_graph.storage.VectorStoreFactory")
+    @patch("graphrag_toolkit.lexical_graph.storage.GraphStoreFactory")
+    @patch("graphrag_toolkit.lexical_graph.LexicalGraphIndex")
+    @patch("graphrag_toolkit.lexical_graph.GraphRAGConfig")
+    @patch("coa_common.s3.boto3")
+    @patch("coa_common.dao.dynamodb.boto3")
+    def test_a_run_stopped_after_its_build_never_deletes_previous_versions(
+        self, mock_ddb_boto, mock_s3, _cfg, mock_idx_cls, mock_gsf, mock_vsf, _ckpt, mod, monkeypatch
+    ):
+        """The heartbeat self-fence ends with the build; the tenant-wide delete re-checks the run.
+
+        A stop that lands between the build and the previous-version delete must
+        not let the stopped task delete the committed versions it is meant to keep.
+        """
+        monkeypatch.setattr(mod, "DELETE_PREV_VERSIONS", True)
+        monkeypatch.setattr(mod, "ENABLE_VERSIONING", True)
+        stopped = {"value": False}
+        mock_table = MagicMock()
+        mock_table.get_item.side_effect = lambda **_kw: {
+            "Item": _owned_item(cancellationState="REQUESTED") if stopped["value"] else _owned_item()
+        }
+        mock_ddb_boto.resource.return_value.Table.return_value = mock_table
+        mock_paginator = MagicMock()
+        mock_paginator.paginate.return_value = [{"Contents": _staged(["doc.txt"])}]
+        mock_s3.client.return_value.get_paginator.return_value = mock_paginator
+        mock_s3.client.return_value.get_object.return_value = {"Body": MagicMock(read=lambda: _bytes("Content"))}
+
+        def _build(*_args, **_kwargs):
+            stopped["value"] = True  # the stop lands while the build finishes
+            return 1, 0
+
+        with (
+            patch("llama_index.core.Document") as MockDoc,
+            patch("coa_sources.documents.kg_build.kg_metrics.start_heartbeat"),
+            patch.object(mod, "_check_backend_health"),
+            patch.object(mod, "_run_continuous", side_effect=_build),
+            patch.object(mod, "_run_separated", side_effect=_build),
+            pytest.raises(mod.RunFenceLostError),
+        ):
+            MockDoc.side_effect = lambda **kw: MagicMock(**kw)
+            mod.main()
+
+        mock_idx_cls.return_value.delete_sources.assert_not_called()
+        # Nothing was committed for the stopped run either.
+        assert all(
+            "committedRunId" not in str(c.kwargs.get("ExpressionAttributeNames", {}))
+            for c in mock_table.update_item.call_args_list
+        )
+
+    @patch("graphrag_toolkit.lexical_graph.indexing.build.Checkpoint")
+    @patch("graphrag_toolkit.lexical_graph.storage.VectorStoreFactory")
+    @patch("graphrag_toolkit.lexical_graph.storage.GraphStoreFactory")
+    @patch("graphrag_toolkit.lexical_graph.LexicalGraphIndex")
+    @patch("graphrag_toolkit.lexical_graph.GraphRAGConfig")
+    @patch("coa_common.s3.boto3")
+    @patch("coa_common.dao.dynamodb.boto3")
+    def test_previous_version_delete_selects_only_this_sources_archived_versions(
+        self, mock_ddb_boto, mock_s3, _cfg, mock_idx_cls, mock_gsf, mock_vsf, _ckpt, mod, monkeypatch
+    ):
+        """Another source of the tenant may still be committed to versions its own rescan archived.
+
+        The delete is rendered by the pinned toolkit and must select archived
+        versions of this source only.
+        """
+        from graphrag_toolkit.lexical_graph.lexical_graph_index import LexicalGraphIndex
+
+        monkeypatch.setattr(mod, "DELETE_PREV_VERSIONS", True)
+        monkeypatch.setattr(mod, "ENABLE_VERSIONING", True)
+        mock_table = MagicMock()
+        mock_table.get_item.return_value = {"Item": _owned_item()}
+        mock_ddb_boto.resource.return_value.Table.return_value = mock_table
+        mock_paginator = MagicMock()
+        mock_paginator.paginate.return_value = [{"Contents": _staged(["doc.txt"])}]
+        mock_s3.client.return_value.get_paginator.return_value = mock_paginator
+        mock_s3.client.return_value.get_object.return_value = {"Body": MagicMock(read=lambda: _bytes("Content"))}
+
+        with (
+            patch("llama_index.core.Document") as MockDoc,
+            patch("coa_sources.documents.kg_build.kg_metrics.start_heartbeat"),
+            patch.object(mod, "_check_backend_health"),
+            patch.object(mod, "_run_continuous", return_value=(1, 0)),
+            patch.object(mod, "_run_separated", return_value=(1, 0)),
+            patch.object(mod, "_warn_if_no_topics"),
+            patch.object(mod, "_commit_run"),
+        ):
+            MockDoc.side_effect = lambda **kw: MagicMock(**kw)
+            mod.main()
+
+        (delete_call,) = mock_idx_cls.return_value.delete_sources.call_args_list
+        graph_store = MagicMock()
+        graph_store.node_id.side_effect = lambda expr: f"id({expr})"
+        graph_store.execute_query.return_value = []
+        index = LexicalGraphIndex.__new__(LexicalGraphIndex)
+        index.graph_store = graph_store
+        index.get_sources(*delete_call.args, **delete_call.kwargs)
+        cypher = graph_store.execute_query.call_args.args[0]
+        where = next(line.strip() for line in cypher.splitlines() if line.strip().startswith("WHERE"))
+        assert where == (
+            "WHERE ((source.`__aws__versioning__valid_to__` < 10000000000000) "
+            "AND ((source.`doc_source_id` = 'ds-001')))"
+        )
 
 
 # ===================================================================
@@ -423,7 +939,7 @@ class TestLoadStagedDocuments:
         with patch("llama_index.core.Document") as MockDoc:
             captured = []
             MockDoc.side_effect = lambda **kw: (captured.append(kw), MagicMock())[1]
-            docs, load_failed = mod._load_staged_documents(_BASE_ENV["BUCKET_NAME"], _BASE_ENV["STAGING_PREFIX"])
+            docs, load_failed = _load(mod)
 
         assert len(docs) == 1
         meta = captured[0]["metadata"]
@@ -444,7 +960,7 @@ class TestLoadStagedDocuments:
         with patch("llama_index.core.Document") as MockDoc:
             captured = []
             MockDoc.side_effect = lambda **kw: (captured.append(kw), MagicMock())[1]
-            docs, load_failed = mod._load_staged_documents(_BASE_ENV["BUCKET_NAME"], _BASE_ENV["STAGING_PREFIX"])
+            docs, load_failed = _load(mod)
 
         assert len(docs) == 1
         assert "source_s3_key" not in captured[0]["metadata"]
@@ -463,7 +979,7 @@ class TestLoadStagedDocuments:
 
         with patch("llama_index.core.Document") as MockDoc:
             MockDoc.side_effect = lambda **kw: MagicMock(**kw)
-            docs, load_failed = mod._load_staged_documents(_BASE_ENV["BUCKET_NAME"], _BASE_ENV["STAGING_PREFIX"])
+            docs, load_failed = _load(mod)
 
         assert len(docs) == 1
 
@@ -484,7 +1000,7 @@ class TestLoadStagedDocuments:
         with patch("llama_index.core.Document") as MockDoc:
             captured = []
             MockDoc.side_effect = lambda **kw: (captured.append(kw), MagicMock())[1]
-            docs, load_failed = mod._load_staged_documents(_BASE_ENV["BUCKET_NAME"], _BASE_ENV["STAGING_PREFIX"])
+            docs, load_failed = _load(mod)
 
         assert len(docs) == 1
         meta = captured[0]["metadata"]
@@ -513,7 +1029,7 @@ class TestLoadStagedDocuments:
         with patch("llama_index.core.Document") as MockDoc:
             captured = []
             MockDoc.side_effect = lambda **kw: (captured.append(kw), MagicMock())[1]
-            docs, load_failed = mod._load_staged_documents(_BASE_ENV["BUCKET_NAME"], _BASE_ENV["STAGING_PREFIX"])
+            docs, load_failed = _load(mod)
 
         assert len(docs) == 1
         meta = captured[0]["metadata"]
@@ -536,7 +1052,7 @@ class TestLoadStagedDocuments:
 
         with patch("llama_index.core.Document") as MockDoc:
             MockDoc.side_effect = lambda **kw: MagicMock(**kw)
-            docs, load_failed = mod._load_staged_documents(_BASE_ENV["BUCKET_NAME"], _BASE_ENV["STAGING_PREFIX"])
+            docs, load_failed = _load(mod)
 
         assert len(docs) == 0
         assert load_failed == 1, "an empty staged file is absent from the graph and must be counted"
@@ -555,10 +1071,236 @@ class TestLoadStagedDocuments:
 
         with patch("llama_index.core.Document") as MockDoc:
             MockDoc.side_effect = lambda **kw: MagicMock(**kw)
-            docs, load_failed = mod._load_staged_documents(_BASE_ENV["BUCKET_NAME"], _BASE_ENV["STAGING_PREFIX"])
+            docs, load_failed = _load(mod)
 
         assert len(docs) == 1
         assert load_failed == 1
+
+    @patch("coa_common.s3.boto3")
+    def test_page_failure_markers_do_not_reach_the_graph(self, mock_s3, mod):
+        """A marker is a note about the pipeline, not a fact about the subject.
+
+        Preprocessing writes one in place of a page it could not read, so the staged
+        artifact shows the hole. Left in, the extraction LLM reads it as prose and
+        can mint a topic out of "vision extraction failed" that is indistinguishable
+        from one grounded in the document.
+        """
+        staged = (
+            "# Elevator specifications\n\n"
+            "Rated load: 600kg\n\n"
+            "<!-- page 7: vision extraction failed (ValidationException) -->\n\n"
+            "Car width: 1400mm\n"
+        )
+        all_files = _staged(["spec.md"])
+        mock_paginator = MagicMock()
+        mock_paginator.paginate.return_value = [{"Contents": all_files}]
+        mock_s3.client.return_value.get_paginator.return_value = mock_paginator
+        mock_s3.client.return_value.get_object.return_value = {"Body": MagicMock(read=lambda: _bytes(staged))}
+
+        with patch("llama_index.core.Document") as MockDoc:
+            captured = []
+            MockDoc.side_effect = lambda **kw: (captured.append(kw), MagicMock())[1]
+            docs, load_failed = _load(mod)
+
+        assert len(docs) == 1
+        text = captured[0]["text"]
+        assert "vision extraction failed" not in text
+        assert "<!--" not in text
+        # The surrounding content is untouched — this strips a marker, not a page.
+        assert "Rated load: 600kg" in text
+        assert "Car width: 1400mm" in text
+        assert load_failed == 0, "a document with one hole still contributes the rest"
+
+    @patch("coa_common.s3.boto3")
+    def test_page_boundary_markers_do_not_reach_the_graph(self, mock_s3, mod):
+        """Audit provenance must not become an extraction-visible heading or topic."""
+        staged = "<!-- coa-page: 1 -->\nRated load: 600kg\n\n<!-- coa-page: 2 -->\nCar width: 1400mm\n"
+        all_files = _staged(["spec.md"])
+        mock_paginator = MagicMock()
+        mock_paginator.paginate.return_value = [{"Contents": all_files}]
+        mock_s3.client.return_value.get_paginator.return_value = mock_paginator
+        mock_s3.client.return_value.get_object.return_value = {"Body": MagicMock(read=lambda: _bytes(staged))}
+
+        with patch("llama_index.core.Document") as MockDoc:
+            captured = []
+            MockDoc.side_effect = lambda **kw: (captured.append(kw), MagicMock())[1]
+            docs, load_failed = _load(mod)
+
+        assert len(docs) == 1
+        text = captured[0]["text"]
+        assert "coa-page" not in text
+        assert "<!--" not in text
+        assert "Rated load: 600kg" in text
+        assert "Car width: 1400mm" in text
+        assert load_failed == 0
+
+    @pytest.mark.parametrize("original_format", [".md", ".txt"])
+    @patch("coa_common.s3.boto3")
+    def test_marker_shaped_lines_in_a_non_pdf_are_the_users_text(self, mock_s3, mod, original_format):
+        """Preprocessing writes markers only for PDFs, so a user's own line is kept."""
+        staged = "<!-- page 3: intro -->\n<!-- coa-page: 1 -->\n"
+        all_files = _staged(["notes.md", "notes.metadata.json"])
+        mock_paginator = MagicMock()
+        mock_paginator.paginate.return_value = [{"Contents": all_files}]
+        mock_s3.client.return_value.get_paginator.return_value = mock_paginator
+        sidecar = _sidecar("notes", original_format=original_format, processing_method="passthrough")
+        mock_s3.client.return_value.get_object.side_effect = [
+            {"Body": MagicMock(read=lambda: json.dumps(sidecar).encode())},
+            {"Body": MagicMock(read=lambda: _bytes(staged))},
+        ]
+
+        with patch("llama_index.core.Document") as MockDoc:
+            captured = []
+            MockDoc.side_effect = lambda **kw: (captured.append(kw), MagicMock())[1]
+            docs, load_failed = _load(mod)
+
+        assert len(docs) == 1
+        assert load_failed == 0
+        assert captured[0]["text"] == staged
+
+    @pytest.mark.parametrize("order", ["pdf_first", "md_first"])
+    @patch("coa_common.s3.boto3")
+    def test_same_stem_in_two_folders_keeps_each_files_own_sidecar(self, mock_s3, mod, order):
+        """A PDF-derived ``a/doc.md`` is stripped and a user's ``b/doc.md`` is kept, in either listing order."""
+        pdf_text = "pdf facts\n<!-- page 3: vision extraction failed (ValidationException) -->\n"
+        user_text = "user md\n<!-- page 3: intro -->\n"
+        names = ["a/doc.md", "a/doc.metadata.json", "b/doc.md", "b/doc.metadata.json"]
+        if order == "md_first":
+            names = names[2:] + names[:2]
+        mock_paginator = MagicMock()
+        mock_paginator.paginate.return_value = [{"Contents": _staged(names)}]
+        mock_s3.client.return_value.get_paginator.return_value = mock_paginator
+        bodies = {
+            "a/doc.metadata.json": json.dumps(_sidecar("doc", processing_method="vision_llm")),
+            "b/doc.metadata.json": json.dumps(_sidecar("doc", original_format=".md", processing_method="passthrough")),
+            "a/doc.md": pdf_text,
+            "b/doc.md": user_text,
+        }
+        prefix = _BASE_ENV["STAGING_PREFIX"]
+        mock_s3.client.return_value.get_object.side_effect = lambda Bucket, Key: {
+            "Body": MagicMock(read=lambda: _bytes(bodies[Key.removeprefix(prefix)]))
+        }
+
+        with patch("llama_index.core.Document") as MockDoc:
+            captured = []
+            MockDoc.side_effect = lambda **kw: (captured.append(kw), MagicMock())[1]
+            _load(mod)
+
+        texts = sorted(kw["text"].strip() for kw in captured)
+        assert texts == ["pdf facts", user_text.strip()]
+
+    @patch("coa_common.s3.boto3")
+    def test_markers_in_pdf_derived_staging_are_stripped(self, mock_s3, mod):
+        staged = "<!-- coa-page: 1 -->\nRated load: 600kg\n\n<!-- page 2: vision extraction failed (X) -->\n"
+        all_files = _staged(["spec.md", "spec.metadata.json"])
+        mock_paginator = MagicMock()
+        mock_paginator.paginate.return_value = [{"Contents": all_files}]
+        mock_s3.client.return_value.get_paginator.return_value = mock_paginator
+        sidecar = _sidecar("spec", processing_method="vision_llm")
+        mock_s3.client.return_value.get_object.side_effect = [
+            {"Body": MagicMock(read=lambda: json.dumps(sidecar).encode())},
+            {"Body": MagicMock(read=lambda: _bytes(staged))},
+        ]
+
+        with patch("llama_index.core.Document") as MockDoc:
+            captured = []
+            MockDoc.side_effect = lambda **kw: (captured.append(kw), MagicMock())[1]
+            docs, _load_failed = _load(mod)
+
+        assert len(docs) == 1
+        assert "<!--" not in captured[0]["text"]
+        assert "Rated load: 600kg" in captured[0]["text"]
+
+    def test_marker_shape_list_matches_processors(self):
+        """A marker shape added to processors.py fails here until it is listed below.
+
+        Only shapes written as one string literal or f-string are seen; a marker
+        built by concatenation or ``join`` is not.
+        """
+        emitted = _marker_templates_in_processors()
+
+        assert emitted == set(_MARKER_SHAPES), (
+            f"unlisted: {sorted(emitted - set(_MARKER_SHAPES))}, stale: {sorted(set(_MARKER_SHAPES) - emitted)}"
+        )
+
+    @pytest.mark.parametrize(("template", "marker"), sorted(_MARKER_SHAPES.items()))
+    def test_each_marker_example_has_its_listed_shape(self, template, marker):
+        pattern = ".+?".join(re.escape(part) for part in template.split("{}"))
+        assert re.fullmatch(pattern, marker)
+
+    @pytest.mark.parametrize("marker", sorted(_MARKER_SHAPES.values()))
+    @patch("coa_common.s3.boto3")
+    def test_every_marker_shape_processors_emits_is_dropped(self, mock_s3, mod, marker):
+        all_files = _staged(["doc.md"])
+        mock_paginator = MagicMock()
+        mock_paginator.paginate.return_value = [{"Contents": all_files}]
+        mock_s3.client.return_value.get_paginator.return_value = mock_paginator
+        mock_s3.client.return_value.get_object.return_value = {
+            "Body": MagicMock(read=lambda: _bytes(f"Real content\n\n{marker}\n")),
+        }
+
+        with patch("llama_index.core.Document") as MockDoc:
+            captured = []
+            MockDoc.side_effect = lambda **kw: (captured.append(kw), MagicMock())[1]
+            docs, _load_failed = _load(mod)
+
+        assert len(docs) == 1
+        assert marker not in captured[0]["text"]
+        assert "Real content" in captured[0]["text"]
+
+    @patch("coa_common.s3.boto3")
+    def test_a_document_of_only_markers_counts_as_empty(self, mock_s3, mod):
+        """Every page failed: non-empty at staging, nothing to ingest by the time it lands.
+
+        This is the case the empty guard cannot see on its own — the file arrives
+        with bytes in it, so preprocessing's check passes, and it is only empty once
+        its markers come out. Counting it is what keeps a document that contributed
+        nothing out of the success tally.
+        """
+        # The shape process_pdf_vision writes: a boundary line, then the page's
+        # text, which for a failed page is its failure marker.
+        staged = (
+            "<!-- coa-page: 1 -->\n"
+            "<!-- page 1: vision extraction failed (ThrottlingException) -->\n\n"
+            "<!-- coa-page: 2 -->\n"
+            "<!-- page 2: vision extraction failed (ThrottlingException) -->"
+        )
+        all_files = _staged(["all-failed.md"])
+        mock_paginator = MagicMock()
+        mock_paginator.paginate.return_value = [{"Contents": all_files}]
+        mock_s3.client.return_value.get_paginator.return_value = mock_paginator
+        mock_s3.client.return_value.get_object.return_value = {"Body": MagicMock(read=lambda: _bytes(staged))}
+
+        with patch("llama_index.core.Document") as MockDoc:
+            MockDoc.side_effect = lambda **kw: MagicMock(**kw)
+            docs, load_failed = _load(mod)
+
+        assert len(docs) == 0
+        assert load_failed == 1
+
+    @patch("coa_common.s3.boto3")
+    def test_a_comment_that_is_not_ours_is_left_alone(self, mock_s3, mod):
+        """Scoped to this pipeline's marker shape, not to HTML comments at large.
+
+        A comment we did not write belongs to the document, and quietly editing
+        source content is a bigger promise than this loader should make.
+        """
+        staged = "Body text\n\n<!-- reviewed by the vendor 2026-03 -->\n\n<!-- TODO: check page 4 -->\n"
+        all_files = _staged(["doc.md"])
+        mock_paginator = MagicMock()
+        mock_paginator.paginate.return_value = [{"Contents": all_files}]
+        mock_s3.client.return_value.get_paginator.return_value = mock_paginator
+        mock_s3.client.return_value.get_object.return_value = {"Body": MagicMock(read=lambda: _bytes(staged))}
+
+        with patch("llama_index.core.Document") as MockDoc:
+            captured = []
+            MockDoc.side_effect = lambda **kw: (captured.append(kw), MagicMock())[1]
+            docs, _load_failed = _load(mod)
+
+        assert len(docs) == 1
+        assert "reviewed by the vendor 2026-03" in captured[0]["text"]
+        # "page 4" appears, but not in the marker shape, so it is content.
+        assert "TODO: check page 4" in captured[0]["text"]
 
     @patch("coa_common.s3.boto3")
     def test_continues_on_file_error(self, mock_s3, mod):
@@ -573,7 +1315,7 @@ class TestLoadStagedDocuments:
 
         with patch("llama_index.core.Document") as MockDoc:
             MockDoc.side_effect = lambda **kw: MagicMock(**kw)
-            docs, load_failed = mod._load_staged_documents(_BASE_ENV["BUCKET_NAME"], _BASE_ENV["STAGING_PREFIX"])
+            docs, load_failed = _load(mod)
 
         assert len(docs) == 1
         # The file that failed to download is COUNTED (not silently dropped), so
@@ -590,7 +1332,7 @@ class TestLoadStagedDocuments:
         mock_s3.client.return_value.get_paginator.return_value = mock_paginator
 
         with patch("llama_index.core.Document"), pytest.raises(RuntimeError, match="Failed to list staged files"):
-            mod._load_staged_documents(_BASE_ENV["BUCKET_NAME"], _BASE_ENV["STAGING_PREFIX"])
+            _load(mod)
 
     @patch("coa_common.s3.boto3")
     def test_metadata_excluded_from_llm_chunk_budget(self, mock_s3, mod):
@@ -626,7 +1368,7 @@ class TestLoadStagedDocuments:
                 self.excluded_embed_metadata_keys = []
 
         with patch("llama_index.core.Document", FakeDoc):
-            docs, load_failed = mod._load_staged_documents(_BASE_ENV["BUCKET_NAME"], _BASE_ENV["STAGING_PREFIX"])
+            docs, load_failed = _load(mod)
 
         assert len(docs) == 1
         doc = docs[0]
@@ -659,13 +1401,244 @@ class TestLoadStagedDocuments:
                 self.excluded_embed_metadata_keys = []
 
         with patch("llama_index.core.Document", FakeDoc):
-            docs, load_failed = mod._load_staged_documents(_BASE_ENV["BUCKET_NAME"], _BASE_ENV["STAGING_PREFIX"])
+            docs, load_failed = _load(mod)
 
         assert len(docs) == 1
         doc = docs[0]
-        assert doc.metadata == {"filename": "simple.txt"}
-        assert doc.excluded_llm_metadata_keys == ["filename"]
-        assert doc.excluded_embed_metadata_keys == ["filename"]
+        assert doc.metadata == {
+            "filename": "simple.txt",
+            "doc_source_id": "ds-001",
+            "coa_run_id": _RUN_ID,
+            "coa_generation": _GENERATION,
+        }
+        assert set(doc.excluded_llm_metadata_keys) == set(doc.metadata)
+        assert set(doc.excluded_embed_metadata_keys) == set(doc.metadata)
+
+
+def _staged_s3(mock_s3, files: dict[str, bytes]) -> None:
+    """Serve ``files`` (staging-relative name → body) from the mocked staging prefix."""
+    mock_paginator = MagicMock()
+    mock_paginator.paginate.return_value = [{"Contents": _staged(list(files))}]
+    mock_s3.client.return_value.get_paginator.return_value = mock_paginator
+    bodies = {f"{_BASE_ENV['STAGING_PREFIX']}{name}": body for name, body in files.items()}
+    mock_s3.client.return_value.get_object.side_effect = lambda Bucket, Key: {
+        "Body": MagicMock(read=lambda: bodies[Key])
+    }
+
+
+def _captured_docs(mod, **run) -> list[dict]:
+    """The keyword arguments of every ``Document`` the loader builds."""
+    with patch("llama_index.core.Document") as MockDoc:
+        captured: list[dict] = []
+        MockDoc.side_effect = lambda **kw: (captured.append(kw), MagicMock())[1]
+        _load(mod, **run)
+    return captured
+
+
+class TestRunTagging:
+    """Every Document carries the run that built it."""
+
+    @patch("coa_common.s3.boto3")
+    def test_every_document_is_tagged_with_the_tasks_run(self, mock_s3, mod):
+        # a.txt has a sidecar from another run, b.txt's sidecar is unreadable,
+        # c.txt has none. All three carry this task's source, run and generation.
+        stale = _sidecar("a", doc_source_id="ds-other", coa_run_id="9d1e0c2a-6b1f-4c1e-9a55-2f7d3c0b8e41")
+        _staged_s3(
+            mock_s3,
+            {
+                "a.metadata.json": json.dumps({**stale, "coa_generation": 1}).encode(),
+                "b.metadata.json": b"NOT JSON",
+                "a.txt": _bytes("alpha"),
+                "b.txt": _bytes("bravo"),
+                "c.txt": _bytes("charlie"),
+            },
+        )
+
+        docs = _captured_docs(mod)
+
+        assert len(docs) == 3
+        for doc in docs:
+            assert doc["metadata"]["doc_source_id"] == "ds-001"
+            assert doc["metadata"]["coa_run_id"] == _RUN_ID
+            assert doc["metadata"]["coa_generation"] == _GENERATION
+        # The sidecar's other fields are kept.
+        assert docs[0]["metadata"]["source_s3_key"] == "s3://src/raw/a.pdf"
+
+    @pytest.mark.parametrize(
+        ("sidecar", "key_field"),
+        [({"source_s3_key": "reports/drawing.pdf"}, "source_s3_key"), (None, "filename")],
+        ids=["source-key", "filename-fallback"],
+    )
+    @patch("coa_common.s3.boto3")
+    def test_versioning_id_fields_lead_with_the_source(self, mock_s3, sidecar, key_field, monkeypatch, mod_factory):
+        monkeypatch.setenv("ENABLE_VERSIONING", "true")
+        mod = mod_factory()
+        files = {"drawing.txt": _bytes("text")}
+        if sidecar:
+            files = {"drawing.metadata.json": json.dumps(sidecar).encode(), **files}
+        _staged_s3(mock_s3, files)
+
+        with patch("graphrag_toolkit.lexical_graph.add_versioning_info", side_effect=lambda m, **kw: m) as add_info:
+            docs = _captured_docs(mod)
+
+        assert len(docs) == 1
+        assert add_info.call_args.kwargs == {"id_fields": ["doc_source_id", key_field]}
+        # The source ID is set before versioning reads the fields.
+        assert add_info.call_args.args[0]["doc_source_id"] == "ds-001"
+
+    @patch("coa_common.s3.boto3")
+    def test_two_sources_with_a_file_at_the_same_key_keep_separate_version_lines(
+        self, mock_s3, monkeypatch, mod_factory
+    ):
+        # Both sources of one namespace share a tenant. The toolkit versions a
+        # document against earlier Source nodes whose id-field values all match,
+        # so the values must differ between the two sources.
+        monkeypatch.setenv("ENABLE_VERSIONING", "true")
+        mod = mod_factory()
+        sidecar = json.dumps({"source_s3_key": "reports/drawing.pdf"}).encode()
+        versions = []
+        for source in ("ds-001", "ds-002"):
+            _staged_s3(mock_s3, {"drawing.metadata.json": sidecar, "drawing.txt": _bytes("same text")})
+            with patch("graphrag_toolkit.lexical_graph.add_versioning_info", side_effect=lambda m, **kw: m) as add_info:
+                (doc,) = _captured_docs(mod, doc_source_id=source)
+            fields = add_info.call_args.kwargs["id_fields"]
+            versions.append(tuple(doc["metadata"][f] for f in fields))
+
+        assert versions == [("ds-001", "reports/drawing.pdf"), ("ds-002", "reports/drawing.pdf")]
+
+
+_OTHER_RUN_ID = "9d1e0c2a-6b1f-4c1e-9a55-2f7d3c0b8e41"
+# The toolkit default source ID width is FULL: the whole text digest.
+_DOC_ID_RE = r"aws::[0-9a-f]{32}:[0-9a-f]{4}:[0-9a-f]{8}"
+
+
+def _md5(value: str) -> str:
+    return hashlib.md5(value.encode("utf-8"), usedforsecurity=False).hexdigest()
+
+
+class TestExplicitDocumentIds:
+    """Each run's Documents get IDs ``aws::<text>:<meta4>:<run8>``."""
+
+    @patch("coa_common.s3.boto3")
+    def test_document_id_is_text_metadata_and_run_segments(self, mock_s3, mod):
+        _staged_s3(mock_s3, {"notes.txt": _bytes("Some notes")})
+
+        (doc,) = _captured_docs(mod)
+
+        metadata = doc["metadata"]
+        metadata_str = ";".join(sorted(f"{k}:{v}" for k, v in metadata.items()))
+        assert doc["id_"] == f"aws::{_md5('Some notes')}:{_md5(metadata_str)[:4]}:{_RUN_ID[:8]}"
+        assert re.fullmatch(_DOC_ID_RE, doc["id_"])
+
+    def test_versioning_keys_do_not_enter_the_metadata_segment(self, mod):
+        plain = {"filename": "a.txt", "coa_run_id": _RUN_ID}
+        versioned = {**plain, "__aws__versioning__id_fields__": ["doc_source_id", "filename"]}
+
+        assert mod._run_document_id("text", versioned, _RUN_ID) == mod._run_document_id("text", plain, _RUN_ID)
+
+    def test_runs_whose_text_and_metadata_hashes_collide_still_differ(self, mod):
+        # The 2^-16 case: identical <text>:<meta4>. Only the run segment differs.
+        metadata = {"filename": "a.txt"}
+
+        first = mod._run_document_id("same", metadata, _RUN_ID)
+        second = mod._run_document_id("same", metadata, _OTHER_RUN_ID)
+
+        assert first.rsplit(":", 1)[0] == second.rsplit(":", 1)[0]
+        assert first != second
+        assert (first.rsplit(":", 1)[1], second.rsplit(":", 1)[1]) == (_RUN_ID[:8], _OTHER_RUN_ID[:8])
+
+    @patch("coa_common.s3.boto3")
+    def test_two_runs_of_an_unchanged_file_get_disjoint_ids(self, mock_s3, mod):
+        ids = []
+        for run_id in (_RUN_ID, _OTHER_RUN_ID):
+            _staged_s3(mock_s3, {"report.metadata.json": json.dumps(_sidecar("report")).encode(), "report.md": b"x"})
+            (doc,) = _captured_docs(mod, run_id=run_id)
+            ids.append(doc["id_"])
+
+        assert ids[0] != ids[1]
+        assert ids[0].endswith(f":{_RUN_ID[:8]}")
+        assert ids[1].endswith(f":{_OTHER_RUN_ID[:8]}")
+
+    @patch("coa_common.s3.boto3")
+    def test_two_sources_with_a_file_at_the_same_key_get_disjoint_ids(self, mock_s3, mod):
+        ids = []
+        for source, run_id in (("ds-001", _RUN_ID), ("ds-002", _OTHER_RUN_ID)):
+            _staged_s3(mock_s3, {"report.metadata.json": json.dumps(_sidecar("report")).encode(), "report.md": b"x"})
+            (doc,) = _captured_docs(mod, doc_source_id=source, run_id=run_id)
+            ids.append(doc["id_"])
+
+        assert ids[0] != ids[1]
+        # Same text segment: the IDs differ by metadata (source and run) and run segment.
+        assert ids[0].split(":")[2] == ids[1].split(":")[2]
+
+    def test_tests_run_against_the_toolkit_version_the_kg_build_image_pins(self):
+        """The agreement test below only means something against the toolkit the task runs.
+
+        The workspace gets graphrag-lexical-graph through another package, and
+        the KG-build image pins its own copy. If the two drift, the IDs this
+        task computes could stop matching the toolkit's without any test
+        noticing, and a later run's cleanup could delete committed rows.
+        """
+        requirements = Path(__file__).resolve().parents[4] / "documents" / "kg-build" / "requirements.txt"
+        pins = [
+            line.split("==", 1)[1].strip()
+            for line in requirements.read_text().splitlines()
+            if line.strip().startswith("graphrag-lexical-graph==")
+        ]
+        assert len(pins) == 1, f"expected one graphrag-lexical-graph pin in {requirements}"
+        assert importlib.metadata.version("graphrag-lexical-graph") == pins[0]
+
+    def test_toolkit_keeps_the_id_and_every_derived_id_carries_the_run(self, mod):
+        """The toolkit contract the ID relies on, checked against graphrag-lexical-graph itself.
+
+        Imported directly, not ``importorskip``: a missing toolkit must fail
+        this test, not skip it.
+        """
+        import graphrag_toolkit.lexical_graph.indexing.extract.id_rewriter as id_rewriter_mod
+        import graphrag_toolkit.lexical_graph.indexing.id_generator as id_generator_mod
+        import graphrag_toolkit.lexical_graph.tenant_id as tenant_mod
+        import llama_index.core.node_parser.text.sentence as splitter_mod
+        import llama_index.core.schema as schema
+
+        generator = id_generator_mod.IdGenerator()
+        splitter = splitter_mod.SentenceSplitter(chunk_size=256, chunk_overlap=25)
+        rewriter = id_rewriter_mod.IdRewriter(id_generator=generator, inner=splitter)
+        text = "Some notes. " * 200  # long enough for several chunks
+
+        def chunk_ids(run_id: str) -> tuple[str, set[str]]:
+            metadata = {"filename": "a.txt", "doc_source_id": "ds-001", "coa_run_id": run_id, "coa_generation": 3}
+            doc_id = mod._run_document_id(text, metadata, run_id)
+            # <text>:<meta4> is what the toolkit would have derived for this Document.
+            toolkit_id = generator.create_source_id(text, rewriter._get_properties_str(metadata, ""))
+            assert doc_id == f"{toolkit_id}:{run_id[:8]}"
+            chunks = rewriter([schema.Document(id_=doc_id, text=text, metadata=metadata)])
+            # The toolkit kept the Document ID: every chunk names it as its source and extends it.
+            assert {c.ref_doc_id for c in chunks} == {doc_id}
+            assert all(c.id_.startswith(f"{doc_id}:") for c in chunks)
+            # The tenant rewrite keeps the run segment.
+            assert tenant_mod.TenantId("tenanta").rewrite_id(doc_id).endswith(f":{run_id[:8]}")
+            return doc_id, {c.id_ for c in chunks}
+
+        first_doc, first_chunks = chunk_ids(_RUN_ID)
+        second_doc, second_chunks = chunk_ids(_OTHER_RUN_ID)
+
+        # Two runs of one unchanged file: disjoint source and chunk IDs.
+        assert len(first_chunks) > 1
+        assert first_doc != second_doc
+        assert first_chunks.isdisjoint(second_chunks)
+
+    @patch("coa_common.s3.boto3")
+    @patch("coa_common.dao.dynamodb.boto3")
+    def test_a_run_id_that_is_not_a_uuid_exits_before_any_read(self, mock_ddb_boto, mock_s3, monkeypatch, mod):
+        monkeypatch.setenv("RUN_ID", "run-1")
+        monkeypatch.setenv("STAGING_PREFIX", "tenant-a/staging/ds-001/run-1/")
+
+        with pytest.raises(SystemExit) as exc_info:
+            mod.main()
+
+        assert exc_info.value.code == 1
+        mock_ddb_boto.resource.return_value.Table.return_value.get_item.assert_not_called()
+        mock_s3.client.return_value.get_paginator.assert_not_called()
 
 
 # ===================================================================
@@ -699,14 +1672,10 @@ class TestRunContinuous:
         assert fail == 0
         mock_index.extract_and_build.assert_called_once_with(docs, checkpoint=_ckpt.return_value, progress_monitor=None)
         assert ddb.update.call_count == 2
-        ddb.update.assert_any_call(
-            {"namespace_id": "tenant-a", "doc_source_id": "ds-001"},
-            {"status": SourceStatus.SCANNING_ENTITY_EXTRACTION},
-        )
-        ddb.update.assert_any_call(
-            {"namespace_id": "tenant-a", "doc_source_id": "ds-001"},
-            {"docsGraphIngested": 5},
-        )
+        assert ddb.update.call_args_list == [
+            _fenced({"status": SourceStatus.SCANNING_ENTITY_EXTRACTION}),
+            _fenced({"docsGraphIngested": 5}),
+        ]
 
     @patch("graphrag_toolkit.lexical_graph.indexing.build.Checkpoint")
     @patch("graphrag_toolkit.lexical_graph.storage.VectorStoreFactory")
@@ -797,18 +1766,11 @@ class TestRunSeparated:
         mock_index.extract.assert_called_once()
         mock_index.build.assert_called_once()
         assert ddb.update.call_count == 3
-        ddb.update.assert_any_call(
-            {"namespace_id": "tenant-a", "doc_source_id": "ds-001"},
-            {"status": SourceStatus.SCANNING_ENTITY_EXTRACTION},
-        )
-        ddb.update.assert_any_call(
-            {"namespace_id": "tenant-a", "doc_source_id": "ds-001"},
-            {"status": SourceStatus.SCANNING_KG_BUILD},
-        )
-        ddb.update.assert_any_call(
-            {"namespace_id": "tenant-a", "doc_source_id": "ds-001"},
-            {"docsGraphIngested": 4},
-        )
+        assert ddb.update.call_args_list == [
+            _fenced({"status": SourceStatus.SCANNING_ENTITY_EXTRACTION}),
+            _fenced({"status": SourceStatus.SCANNING_KG_BUILD}),
+            _fenced({"docsGraphIngested": 4}),
+        ]
 
     @patch("graphrag_toolkit.lexical_graph.indexing.load.S3BasedDocs")
     @patch("graphrag_toolkit.lexical_graph.storage.VectorStoreFactory")
@@ -1336,22 +2298,713 @@ class TestBuildIndexingConfig:
         assert "chunking" not in mock_ic.call_args.kwargs
 
 
+class TestResolveOntologyTurtlePath:
+    """``_resolve_ontology_turtle_path`` only accepts a bare key under the
+    calling task's OWN namespace upload prefix (``{namespace_id}/raw/{uploadId}/
+    {filename}``) in the default/sources bucket, downloads it to a fixed local
+    path, or returns ``None`` when unset. A full ``s3://`` URI or another
+    namespace's prefix is rejected — this is the defence-in-depth re-check of
+    the same guard CreateSource applies (``validate_namespace_scoped_key``)."""
+
+    def test_unset_returns_none_without_touching_s3(self, mod):
+        with patch("boto3.client") as mock_client:
+            assert mod._resolve_ontology_turtle_path("my-bucket", "tenant-a") is None
+        mock_client.assert_not_called()
+
+    def test_namespace_scoped_key_downloads_from_default_bucket(self, monkeypatch, mod):
+        monkeypatch.setenv("ONTOLOGY_S3_URI", "tenant-a/raw/upload-1/contracts.ttl")
+        sys.modules.pop("coa_sources.documents.kg_build.graph_build", None)
+        pkg = sys.modules.get("coa_sources.documents.kg_build")
+        if pkg and hasattr(pkg, "graph_build"):
+            delattr(pkg, "graph_build")
+        from coa_sources.documents.kg_build import graph_build as entrypoint
+
+        with patch("boto3.client") as mock_client:
+            path = entrypoint._resolve_ontology_turtle_path("my-bucket", "tenant-a")
+        mock_client.return_value.download_file.assert_called_once_with(
+            "my-bucket", "tenant-a/raw/upload-1/contracts.ttl", "/tmp/ontology-guide.ttl"
+        )
+        assert path == "/tmp/ontology-guide.ttl"
+
+    def test_full_s3_uri_is_rejected(self, monkeypatch, mod):
+        """The full ``s3://bucket/key`` form is no longer accepted at all —
+        it was the only way a caller could point this task at a bucket
+        outside the sources bucket, bypassing namespace scoping entirely."""
+        monkeypatch.setenv("ONTOLOGY_S3_URI", "s3://other-bucket/some/key.ttl")
+        sys.modules.pop("coa_sources.documents.kg_build.graph_build", None)
+        pkg = sys.modules.get("coa_sources.documents.kg_build")
+        if pkg and hasattr(pkg, "graph_build"):
+            delattr(pkg, "graph_build")
+        from coa_sources.documents.kg_build import graph_build as entrypoint
+
+        with patch("boto3.client") as mock_client, pytest.raises(ValueError, match="not a usable S3 location"):
+            entrypoint._resolve_ontology_turtle_path("my-bucket", "tenant-a")
+        mock_client.assert_not_called()
+
+    def test_another_namespaces_prefix_is_rejected(self, monkeypatch, mod):
+        """A key under a DIFFERENT namespace's upload prefix must be rejected
+        — this is the exact cross-tenant read this guard exists to close."""
+        monkeypatch.setenv("ONTOLOGY_S3_URI", "tenant-b/raw/upload-1/contracts.ttl")
+        sys.modules.pop("coa_sources.documents.kg_build.graph_build", None)
+        pkg = sys.modules.get("coa_sources.documents.kg_build")
+        if pkg and hasattr(pkg, "graph_build"):
+            delattr(pkg, "graph_build")
+        from coa_sources.documents.kg_build import graph_build as entrypoint
+
+        with patch("boto3.client") as mock_client, pytest.raises(ValueError, match="not a usable S3 location"):
+            entrypoint._resolve_ontology_turtle_path("my-bucket", "tenant-a")
+        mock_client.assert_not_called()
+
+    def test_path_traversal_in_key_is_rejected(self, monkeypatch, mod):
+        monkeypatch.setenv("ONTOLOGY_S3_URI", "tenant-a/raw/upload-1/../../secrets.ttl")
+        sys.modules.pop("coa_sources.documents.kg_build.graph_build", None)
+        pkg = sys.modules.get("coa_sources.documents.kg_build")
+        if pkg and hasattr(pkg, "graph_build"):
+            delattr(pkg, "graph_build")
+        from coa_sources.documents.kg_build import graph_build as entrypoint
+
+        with patch("boto3.client") as mock_client, pytest.raises(ValueError, match="not a usable S3 location"):
+            entrypoint._resolve_ontology_turtle_path("my-bucket", "tenant-a")
+        mock_client.assert_not_called()
+
+
+class TestBuildIndexingConfigOntology:
+    """Ontology-guided extraction is ORTHOGONAL to the class/topic vocabulary:
+    ``ontology=`` is always passed to ``ExtractionConfig`` (``None`` when
+    unset, matching the real 3.21.0 kwarg default), and its presence flips
+    inference to EXTEND mode (``replace_default_classifications=False``)."""
+
+    @patch("graphrag_toolkit.lexical_graph.indexing.extract.InferClassificationsConfig")
+    @patch("graphrag_toolkit.lexical_graph.ExtractionConfig")
+    @patch("graphrag_toolkit.lexical_graph.IndexingConfig")
+    def test_no_ontology_passes_none_and_skips_s3(self, mock_ic, mock_ec, mock_icc, mod):
+        with patch("boto3.client") as mock_boto:
+            mod._build_indexing_config("bucket", "ns", "ds", namespace_language="en")
+        mock_boto.assert_not_called()
+        assert mock_ec.call_args.kwargs["ontology"] is None
+
+    @patch("graphrag_toolkit.lexical_graph.indexing.extract.OntologyConfig")
+    @patch("graphrag_toolkit.lexical_graph.indexing.extract.InferClassificationsConfig")
+    @patch("graphrag_toolkit.lexical_graph.ExtractionConfig")
+    @patch("graphrag_toolkit.lexical_graph.IndexingConfig")
+    def test_ontology_set_downloads_and_builds_ontology_config(
+        self, mock_ic, mock_ec, mock_icc, mock_oc, monkeypatch, mod
+    ):
+        monkeypatch.setenv("ONTOLOGY_S3_URI", "ns/raw/u1/o.ttl")
+        monkeypatch.setenv("ONTOLOGY_AUTHORITY", "strict")
+        sys.modules.pop("coa_sources.documents.kg_build.graph_build", None)
+        pkg = sys.modules.get("coa_sources.documents.kg_build")
+        if pkg and hasattr(pkg, "graph_build"):
+            delattr(pkg, "graph_build")
+        from coa_sources.documents.kg_build import graph_build as entrypoint
+
+        with patch("boto3.client") as mock_boto:
+            entrypoint._build_indexing_config("bucket", "ns", "ds", namespace_language="en")
+        mock_boto.return_value.download_file.assert_called_once_with(
+            "bucket", "ns/raw/u1/o.ttl", "/tmp/ontology-guide.ttl"
+        )
+        mock_oc.assert_called_once_with(ontology="/tmp/ontology-guide.ttl", ontology_authority="strict")
+        assert mock_ec.call_args.kwargs["ontology"] is mock_oc.return_value
+
+    @patch("graphrag_toolkit.lexical_graph.indexing.extract.OntologyConfig")
+    @patch("graphrag_toolkit.lexical_graph.indexing.extract.InferClassificationsConfig")
+    @patch("graphrag_toolkit.lexical_graph.ExtractionConfig")
+    @patch("graphrag_toolkit.lexical_graph.IndexingConfig")
+    def test_ontology_plus_infer_runs_extend_mode(self, mock_ic, mock_ec, mock_icc, mock_oc, monkeypatch, mod):
+        """graphrag forbids ontology + replace=True (it would discard the
+        ontology's seeded classes) — so inference must switch to EXTEND
+        (replace=False) whenever an ontology is configured."""
+        monkeypatch.setenv("ONTOLOGY_S3_URI", "ns/raw/u1/o.ttl")
+        monkeypatch.setenv("INFER_ENTITY_CLASSIFICATIONS", "true")
+        sys.modules.pop("coa_sources.documents.kg_build.graph_build", None)
+        pkg = sys.modules.get("coa_sources.documents.kg_build")
+        if pkg and hasattr(pkg, "graph_build"):
+            delattr(pkg, "graph_build")
+        from coa_sources.documents.kg_build import graph_build as entrypoint
+
+        with patch("boto3.client"):
+            entrypoint._build_indexing_config("bucket", "ns", "ds", namespace_language="en")
+        mock_icc.assert_called_once_with(replace_default_classifications=False)
+
+    @patch("graphrag_toolkit.lexical_graph.indexing.extract.OntologyConfig")
+    @patch("graphrag_toolkit.lexical_graph.indexing.extract.InferClassificationsConfig")
+    @patch("graphrag_toolkit.lexical_graph.ExtractionConfig")
+    @patch("graphrag_toolkit.lexical_graph.IndexingConfig")
+    def test_ontology_plus_explicit_preferred_list_keeps_both(
+        self, mock_ic, mock_ec, mock_icc, mock_oc, monkeypatch, mod
+    ):
+        """An ontology does not discard a user's explicit preferred-classes
+        list — graphrag applies both to the prompt."""
+        monkeypatch.setenv("ONTOLOGY_S3_URI", "ns/raw/u1/o.ttl")
+        monkeypatch.setenv("PREFERRED_ENTITY_CLASSIFICATIONS", '["Policy", "Claim"]')
+        sys.modules.pop("coa_sources.documents.kg_build.graph_build", None)
+        pkg = sys.modules.get("coa_sources.documents.kg_build")
+        if pkg and hasattr(pkg, "graph_build"):
+            delattr(pkg, "graph_build")
+        from coa_sources.documents.kg_build import graph_build as entrypoint
+
+        with patch("boto3.client"):
+            entrypoint._build_indexing_config("bucket", "ns", "ds", namespace_language="en")
+        kwargs = mock_ec.call_args.kwargs
+        assert kwargs["preferred_entity_classifications"] == ["Policy", "Claim"]
+        assert kwargs["infer_entity_classifications"] is False
+        assert kwargs["ontology"] is mock_oc.return_value
+
+
+@pytest.mark.skipif(
+    getattr(sys.modules["graphrag_toolkit.lexical_graph"], "__coa_test_stub__", False)
+    or getattr(sys.modules["graphrag_toolkit.lexical_graph.indexing.extract"], "__coa_test_stub__", False),
+    reason="graphrag_toolkit is not installed in this environment; canary needs the real wheel",
+)
+class TestGraphragVersionCanary:
+    """Unlike the classes above (which mock ``ExtractionConfig``/``OntologyConfig``
+    to test THIS module's logic), these hit the REAL installed
+    graphrag-lexical-graph classes directly — guarding the version-bump
+    assumption _build_indexing_config relies on: that ``ontology=`` is a real
+    kwarg accepting ``None``. Released <=3.20.0 did not have this kwarg at
+    all, and passing it — even as ``None`` — raised ``TypeError`` on every
+    ingest; that bug is exactly why _build_indexing_config used to build a
+    conditionally-included kwargs dict instead of passing ``ontology=`` plain.
+    A future graphrag release narrowing or renaming this kwarg should fail
+    here, not silently in production.
+    """
+
+    def test_extraction_config_accepts_ontology_none(self):
+        from graphrag_toolkit.lexical_graph import ExtractionConfig
+
+        # Must not raise. <=3.20.0 raised TypeError for this exact call.
+        ExtractionConfig(ontology=None)
+
+    def test_ontology_config_accepts_path_and_authority(self, tmp_path):
+        from graphrag_toolkit.lexical_graph.indexing.extract import OntologyConfig
+
+        # OntologyConfig eagerly loads the path (Ontology.load), so it must
+        # point at real Turtle — a minimal valid document is enough.
+        ttl_path = tmp_path / "ontology-guide.ttl"
+        ttl_path.write_text("@prefix ex: <http://example.org/> .\nex:Thing a ex:Class .\n", encoding="utf-8")
+        # graph_build.py's exact call shape — must not raise.
+        OntologyConfig(ontology=str(ttl_path), ontology_authority="align")
+
+
 # ===================================================================
 # 8. End-to-end main() flow
 # ===================================================================
 
 
+class TestCommitRun:
+    """The KG task commits its run in one fenced update."""
+
+    _KEY = {"PK": "NS#tenant-a", "SK": "SRC#ds-001"}
+    _COMMIT = {"status": SourceStatus.COMPLETED, "committedRunId": _RUN_ID, "committedGeneration": _GENERATION}
+    _FENCE = "#run = :run AND #generation = :generation AND #cancel = :none"
+    _ACTIVE_STATUS = SourceStatus.SCANNING_ENTITY_EXTRACTION
+    _STATUS_CONDITION = "#status = :active_status"
+
+    @staticmethod
+    def _dao(*items) -> MagicMock:
+        ddb = _mock_ddb_access()
+        ddb.get.side_effect = list(items)
+        return ddb
+
+    @classmethod
+    def _active_item(cls, **overrides) -> dict:
+        return _owned_item(cls._ACTIVE_STATUS, **overrides)
+
+    def test_already_committed_on_entry_returns_without_update(self, mod):
+        ddb = self._dao(_owned_item("COMPLETED", committedRunId=_RUN_ID, committedGeneration=Decimal(_GENERATION)))
+
+        mod._commit_run(ddb, self._KEY)
+
+        ddb.get.assert_called_once_with(self._KEY, consistent_read=True)
+        ddb.update.assert_not_called()
+
+    def test_same_run_pointer_without_completed_status_on_entry_is_unknown(self, mod):
+        ddb = self._dao(self._active_item(committedRunId=_RUN_ID, committedGeneration=Decimal(_GENERATION)))
+
+        with pytest.raises(mod.CommitOutcomeUnknownError, match="committed pointer exists without COMPLETED status"):
+            mod._commit_run(ddb, self._KEY)
+
+        ddb.update.assert_not_called()
+
+    _LATER_RUN = "9d1e0c2a-6b1f-4c1e-9a55-2f7d3c0b8e41"
+
+    @pytest.mark.parametrize(
+        "moved",
+        [
+            {"currentRunId": _LATER_RUN, "ingestionGeneration": Decimal(_GENERATION + 1)},
+            {"ingestionGeneration": Decimal(_GENERATION + 1)},
+        ],
+        ids=["new-run", "new-generation"],
+    )
+    def test_same_run_pointer_after_a_later_rescan_on_entry_is_success(self, mod, moved):
+        # This run committed, then a rescan from COMPLETED claimed a new run:
+        # the pointer still names this run, the status no longer is COMPLETED.
+        ddb = self._dao(_owned_item(SourceStatus.REGISTERED, committedRunId=_RUN_ID, **moved))
+
+        mod._commit_run(ddb, self._KEY)
+
+        ddb.update.assert_not_called()
+
+    def test_same_run_pointer_after_a_later_rescan_while_reconciling_is_success(self, mod):
+        # The commit applied but its acknowledgement was lost, and a rescan
+        # claimed a new run before the reconciliation read.
+        ddb = self._dao(
+            self._active_item(),
+            _owned_item(
+                SourceStatus.REGISTERED,
+                committedRunId=_RUN_ID,
+                currentRunId=self._LATER_RUN,
+                ingestionGeneration=Decimal(_GENERATION + 1),
+            ),
+        )
+        ddb.update.side_effect = _ddb_client_error("InternalServerError")
+
+        with patch.object(mod.time, "sleep"):
+            mod._commit_run(ddb, self._KEY)
+
+        ddb.update.assert_called_once()
+
+    def test_first_commit_requires_active_status_and_no_committed_run(self, mod):
+        ddb = self._dao(self._active_item())
+
+        mod._commit_run(ddb, self._KEY)
+
+        assert ddb.get.call_args == call(self._KEY, consistent_read=True)
+        ddb.update.assert_called_once()
+        assert ddb.update.call_args.args == (self._KEY, self._COMMIT)
+        kwargs = ddb.update.call_args.kwargs
+        assert kwargs["condition"] == (
+            f"{self._FENCE} AND {self._STATUS_CONDITION} AND attribute_not_exists(#committed)"
+        )
+        assert kwargs["condition_names"] == {
+            "#run": "currentRunId",
+            "#generation": "ingestionGeneration",
+            "#cancel": "cancellationState",
+            "#status": "status",
+            "#committed": "committedRunId",
+        }
+        assert kwargs["condition_values"] == {
+            ":run": _RUN_ID,
+            ":generation": _GENERATION,
+            ":none": "NONE",
+            ":active_status": self._ACTIVE_STATUS,
+        }
+
+    def test_later_commit_requires_active_status_and_the_committed_run_it_read(self, mod):
+        previous = "9d1e0c2a-6b1f-4c1e-9a55-2f7d3c0b8e41"
+        ddb = self._dao(self._active_item(committedRunId=previous, committedGeneration=Decimal(2)))
+
+        mod._commit_run(ddb, self._KEY)
+
+        assert ddb.update.call_args.args == (self._KEY, self._COMMIT)
+        kwargs = ddb.update.call_args.kwargs
+        assert kwargs["condition"] == f"{self._FENCE} AND {self._STATUS_CONDITION} AND #committed = :previous"
+        assert kwargs["condition_names"] == {
+            "#run": "currentRunId",
+            "#generation": "ingestionGeneration",
+            "#cancel": "cancellationState",
+            "#status": "status",
+            "#committed": "committedRunId",
+        }
+        assert kwargs["condition_values"] == {
+            ":run": _RUN_ID,
+            ":generation": _GENERATION,
+            ":none": "NONE",
+            ":active_status": self._ACTIVE_STATUS,
+            ":previous": previous,
+        }
+
+    def test_separated_commit_requires_kg_build_status(self, monkeypatch, mod_factory):
+        monkeypatch.setenv("EXTRACTION_MODE", "separated")
+        mod = mod_factory()
+        ddb = self._dao(_owned_item(SourceStatus.SCANNING_KG_BUILD))
+
+        mod._commit_run(ddb, self._KEY)
+
+        kwargs = ddb.update.call_args.kwargs
+        assert kwargs["condition"] == (
+            f"{self._FENCE} AND {self._STATUS_CONDITION} AND attribute_not_exists(#committed)"
+        )
+        assert kwargs["condition_values"][":active_status"] == SourceStatus.SCANNING_KG_BUILD
+
+    def test_commit_does_not_retire_the_previous_run_yet(self, mod):
+        # Retiring :previous (ADD retiredRunIds) belongs to the previous-version deletion.
+        ddb = self._dao(self._active_item(committedRunId="9d1e0c2a-6b1f-4c1e-9a55-2f7d3c0b8e41"))
+
+        mod._commit_run(ddb, self._KEY)
+
+        assert "retiredRunIds" not in ddb.update.call_args.args[1]
+        assert "remove_fields" not in ddb.update.call_args.kwargs
+
+    @pytest.mark.parametrize(
+        "after",
+        [
+            _owned_item(SourceStatus.SCANNING_ENTITY_EXTRACTION, cancellationState="REQUESTED"),
+            _owned_item(
+                SourceStatus.SCANNING_ENTITY_EXTRACTION,
+                currentRunId="9d1e0c2a-6b1f-4c1e-9a55-2f7d3c0b8e41",
+            ),
+            None,
+            _owned_item(
+                SourceStatus.SCANNING_ENTITY_EXTRACTION,
+                committedRunId="0b6e2f4c-1d3a-4e5f-8a9b-7c6d5e4f3a2b",
+            ),
+        ],
+        ids=["stop-requested", "superseded", "deleted", "another-commit"],
+    )
+    def test_lost_fence_or_moved_pointer_commits_nothing(self, after, mod):
+        ddb = self._dao(self._active_item(), after)
+        ddb.update.side_effect = ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+
+        with pytest.raises(mod.RunFenceLostError):
+            mod._commit_run(ddb, self._KEY)
+
+        ddb.update.assert_called_once()
+        assert ddb.get.call_args_list[-1] == call(self._KEY, consistent_read=True)
+
+    def test_failure_finalization_before_delayed_commit_is_conclusive(self, mod):
+        ddb = self._dao(self._active_item(), _owned_item(SourceStatus.SCAN_FAILED))
+        ddb.update.side_effect = _ddb_client_error("ConditionalCheckFailedException")
+
+        with pytest.raises(mod.RunFenceLostError, match="left the active commit status"):
+            mod._commit_run(ddb, self._KEY)
+
+        ddb.update.assert_called_once()
+        assert ddb.get.call_count == 2
+
+    def test_a_commit_by_a_repeated_task_of_this_run_stands(self, mod):
+        # Another task of the same run committed between this task's read and write.
+        ddb = self._dao(
+            self._active_item(),
+            _owned_item(SourceStatus.COMPLETED, committedRunId=_RUN_ID),
+        )
+        ddb.update.side_effect = ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+
+        mod._commit_run(ddb, self._KEY)
+
+        ddb.update.assert_called_once()
+
+    def test_same_run_pointer_without_completed_status_is_unknown(self, mod):
+        ddb = self._dao(
+            self._active_item(),
+            _owned_item(SourceStatus.SCAN_FAILED, committedRunId=_RUN_ID),
+        )
+        ddb.update.side_effect = _ddb_client_error("ConditionalCheckFailedException")
+
+        with pytest.raises(mod.CommitOutcomeUnknownError, match="committed pointer exists without COMPLETED status"):
+            mod._commit_run(ddb, self._KEY)
+
+        ddb.update.assert_called_once()
+
+    def test_conditional_rejection_reconciles_through_transient_read_to_same_run_commit(self, mod):
+        transient = _ddb_client_error("InternalServerError")
+        ddb = self._dao(
+            self._active_item(),
+            transient,
+            _owned_item(SourceStatus.COMPLETED, committedRunId=_RUN_ID, committedGeneration=Decimal(_GENERATION)),
+        )
+        ddb.update.side_effect = _ddb_client_error("ConditionalCheckFailedException")
+
+        with patch.object(mod.time, "sleep") as sleep:
+            mod._commit_run(ddb, self._KEY)
+
+        ddb.update.assert_called_once()
+        assert mod._COMMIT_RECONCILE_READ_ATTEMPTS == 2
+        assert ddb.get.call_count == 3
+        sleep.assert_called()
+
+    def test_ambiguous_transport_error_then_read_shows_same_run_commit(self, mod):
+        ddb = self._dao(
+            self._active_item(),
+            _owned_item(SourceStatus.COMPLETED, committedRunId=_RUN_ID, committedGeneration=Decimal(_GENERATION)),
+        )
+        ddb.update.side_effect = ReadTimeoutError(endpoint_url="https://dynamodb.example")
+
+        mod._commit_run(ddb, self._KEY)
+
+        ddb.update.assert_called_once()
+
+    def test_ambiguous_response_parser_error_then_read_shows_same_run_commit(self, mod):
+        ddb = self._dao(
+            self._active_item(),
+            _owned_item(SourceStatus.COMPLETED, committedRunId=_RUN_ID, committedGeneration=Decimal(_GENERATION)),
+        )
+        ddb.update.side_effect = ResponseParserError()
+
+        mod._commit_run(ddb, self._KEY)
+
+        ddb.update.assert_called_once()
+
+    def test_ambiguous_update_then_original_pointer_retries_exact_commit(self, mod):
+        previous = "9d1e0c2a-6b1f-4c1e-9a55-2f7d3c0b8e41"
+        original = self._active_item(committedRunId=previous, committedGeneration=Decimal(2))
+        ddb = self._dao(original, original)
+        ddb.update.side_effect = [_ddb_client_error("InternalServerError"), None]
+
+        with patch.object(mod.time, "sleep"):
+            mod._commit_run(ddb, self._KEY)
+
+        assert mod._COMMIT_MAX_ATTEMPTS == 2
+        assert ddb.update.call_count == 2
+        assert ddb.update.call_args_list[0] == ddb.update.call_args_list[1]
+
+    def test_non_retryable_update_error_propagates_without_reconciliation(self, mod):
+        ddb = self._dao(self._active_item())
+        error = _ddb_client_error("AccessDeniedException")
+        ddb.update.side_effect = error
+
+        with pytest.raises(ClientError) as exc_info:
+            mod._commit_run(ddb, self._KEY)
+
+        assert exc_info.value is error
+        ddb.update.assert_called_once()
+        ddb.get.assert_called_once_with(self._KEY, consistent_read=True)
+
+    def test_unknown_outcome_names_the_dynamodb_error_code(self, mod):
+        # Both attempts are rejected, yet every reconciliation read still shows
+        # this run owning the source with the original pointer and active status,
+        # so nothing explains the rejection. The message must say it was a
+        # conditional rejection, not a generic ClientError or a lost fence.
+        ddb = self._dao(self._active_item(), self._active_item(), self._active_item())
+        ddb.update.side_effect = _ddb_client_error("ConditionalCheckFailedException")
+
+        with patch.object(mod.time, "sleep"), pytest.raises(mod.CommitOutcomeUnknownError) as exc_info:
+            mod._commit_run(ddb, self._KEY)
+
+        assert ddb.update.call_count == mod._COMMIT_MAX_ATTEMPTS
+        assert "ClientError (ConditionalCheckFailedException)" in str(exc_info.value)
+
+    def test_initial_read_failure_makes_no_update(self, mod):
+        ddb = self._dao(ReadTimeoutError(endpoint_url="https://dynamodb.example"))
+
+        with pytest.raises(mod.CommitOutcomeUnknownError) as exc_info:
+            mod._commit_run(ddb, self._KEY)
+
+        assert _RUN_ID in str(exc_info.value)
+        assert str(_GENERATION) in str(exc_info.value)
+        assert "ReadTimeoutError" in str(exc_info.value)
+        ddb.update.assert_not_called()
+
+
+def _main_after_build(
+    mod,
+    mock_ddb_boto,
+    mock_s3,
+    *,
+    build_result,
+    files=None,
+    after_commit_read=None,
+    commit_reconcile_reads=None,
+    update_error=None,
+    patch_heartbeat=True,
+):
+    """Run ``main()`` with a stubbed build returning ``build_result`` (docs_ok, docs_fail).
+
+    Returns the mocked DynamoDB table, whose ``update_item`` calls are the
+    task's source writes (the metrics helpers are stubbed out).
+    """
+    mock_table = MagicMock()
+    reads = [{"Item": _owned_item()}, {"Item": _owned_item("SCANNING_ENTITY_EXTRACTION")}]
+    if after_commit_read is not None:
+        reads.append({"Item": after_commit_read})
+    for read in commit_reconcile_reads or []:
+        reads.append(read if isinstance(read, BaseException) else {"Item": read})
+    mock_table.get_item.side_effect = reads
+    mock_table.update_item.side_effect = update_error
+    mock_ddb_boto.resource.return_value.Table.return_value = mock_table
+    _staged_s3(mock_s3, files or {"doc.txt": _bytes("Content")})
+    with (
+        patch("llama_index.core.Document") as MockDoc,
+        patch.object(mod, "_setup_graphrag", return_value=("neptune-db://nep:8182", "aoss://oss")),
+        patch.object(mod, "_build_indexing_config"),
+        patch.object(mod, "_check_backend_health", return_value=True),
+        patch.object(mod, "_run_continuous", return_value=build_result),
+        patch("coa_sources.documents.kg_build.kg_metrics.reset_metrics"),
+        patch("coa_sources.documents.kg_build.kg_metrics.make_progress_monitor"),
+        patch("coa_sources.documents.kg_build.kg_metrics.write_record_metadata"),
+    ):
+        MockDoc.side_effect = lambda **kw: MagicMock(**kw)
+        if patch_heartbeat:
+            with patch("coa_sources.documents.kg_build.kg_metrics.start_heartbeat"):
+                mod.main()
+        else:
+            mod.main()
+    return mock_table
+
+
+def _written(update_item_call) -> dict:
+    """Attribute name → value that one ``UpdateItem`` call SETs."""
+    kwargs = update_item_call.kwargs
+    names, values = kwargs["ExpressionAttributeNames"], kwargs["ExpressionAttributeValues"]
+    sets = kwargs["UpdateExpression"].removeprefix("SET ").split(", ")
+    return {names[alias]: values[placeholder] for alias, placeholder in (s.split(" = ") for s in sets)}
+
+
+class TestMainCommits:
+    """``main()`` commits a run that built at least one document, and only such a run."""
+
+    @patch("coa_common.s3.boto3")
+    @patch("coa_common.dao.dynamodb.boto3")
+    def test_built_run_is_committed_in_one_fenced_update(self, mock_ddb_boto, mock_s3, mod):
+        table = _main_after_build(mod, mock_ddb_boto, mock_s3, build_result=(1, 0))
+
+        commit = table.update_item.call_args_list[-1]
+        assert _written(commit) == {
+            "status": "COMPLETED",
+            "committedRunId": _RUN_ID,
+            "committedGeneration": _GENERATION,
+            "updatedAt": ANY,
+        }
+        assert commit.kwargs["Key"] == {"PK": "NS#tenant-a", "SK": "SRC#ds-001"}
+        assert commit.kwargs["ConditionExpression"] == (
+            "#run = :run AND #generation = :generation AND #cancel = :none "
+            "AND #status = :active_status AND attribute_not_exists(#committed)"
+        )
+        assert commit.kwargs["ExpressionAttributeNames"]["#status"] == "status"
+        assert commit.kwargs["ExpressionAttributeNames"]["#committed"] == "committedRunId"
+        assert commit.kwargs["ExpressionAttributeValues"][":active_status"] == "SCANNING_ENTITY_EXTRACTION"
+        # The previous committed run is read strongly, right before the commit.
+        assert table.get_item.call_args.kwargs["ConsistentRead"] is True
+
+    @patch("coa_common.s3.boto3")
+    @patch("coa_common.dao.dynamodb.boto3")
+    def test_partially_built_run_is_committed(self, mock_ddb_boto, mock_s3, mod):
+        # One staged file yields no document; the other is built.
+        files = {"good.txt": _bytes("Content"), "empty.txt": b""}
+        table = _main_after_build(mod, mock_ddb_boto, mock_s3, build_result=(1, 0), files=files)
+
+        assert _written(table.update_item.call_args_list[-1])["status"] == "COMPLETED"
+
+    @patch("coa_common.s3.boto3")
+    @patch("coa_common.dao.dynamodb.boto3")
+    def test_run_that_built_nothing_ends_scan_failed_without_a_commit(self, mock_ddb_boto, mock_s3, mod):
+        with pytest.raises(SystemExit) as exc_info:
+            _main_after_build(mod, mock_ddb_boto, mock_s3, build_result=(0, 1))
+
+        assert exc_info.value.code == 1
+        table = mock_ddb_boto.resource.return_value.Table.return_value
+        writes = [_written(c) for c in table.update_item.call_args_list]
+        assert writes[-1]["status"] == "SCAN_FAILED"
+        assert not any("committedRunId" in w for w in writes)
+
+    @patch("coa_common.s3.boto3")
+    @patch("coa_common.dao.dynamodb.boto3")
+    def test_stop_before_the_commit_leaves_the_source_uncommitted(self, mock_ddb_boto, mock_s3, mod):
+        with pytest.raises(mod.RunFenceLostError):
+            _main_after_build(
+                mod,
+                mock_ddb_boto,
+                mock_s3,
+                build_result=(1, 0),
+                after_commit_read=_owned_item("SCANNING_ENTITY_EXTRACTION", cancellationState="REQUESTED"),
+                update_error=ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem"),
+            )
+
+        # The one write attempted was the commit; nothing else follows it.
+        table = mock_ddb_boto.resource.return_value.Table.return_value
+        assert table.update_item.call_count == 1
+        assert _written(table.update_item.call_args)["committedRunId"] == _RUN_ID
+
+    @patch("coa_common.s3.boto3")
+    @patch("coa_common.dao.dynamodb.boto3")
+    def test_unknown_commit_outcome_makes_no_task_side_scan_failed_write(self, mock_ddb_boto, mock_s3, mod):
+        transient = _ddb_client_error("InternalServerError")
+
+        with (
+            patch.object(mod, "_COMMIT_RECONCILE_READ_ATTEMPTS", 2),
+            patch.object(mod.time, "sleep"),
+            pytest.raises(mod.CommitOutcomeUnknownError) as exc_info,
+        ):
+            _main_after_build(
+                mod,
+                mock_ddb_boto,
+                mock_s3,
+                build_result=(1, 0),
+                commit_reconcile_reads=[transient, transient],
+                update_error=transient,
+            )
+
+        assert _RUN_ID in str(exc_info.value)
+        assert "ClientError" in str(exc_info.value)
+        table = mock_ddb_boto.resource.return_value.Table.return_value
+        assert table.update_item.call_count == 1
+        assert [_written(write)["status"] for write in table.update_item.call_args_list] == ["COMPLETED"]
+
+
+class TestHeartbeatSelfFence:
+    """``main()`` hands the heartbeat a strong ownership check."""
+
+    @pytest.mark.parametrize(
+        ("item", "owned"),
+        [
+            (_owned_item(), True),
+            (_owned_item(cancellationState="REQUESTED"), False),
+            (_owned_item(currentRunId="9d1e0c2a-6b1f-4c1e-9a55-2f7d3c0b8e41"), False),
+            (_owned_item(ingestionGeneration=Decimal(_GENERATION + 1)), False),
+            (None, False),
+        ],
+        ids=["owned", "stop-requested", "superseded", "newer-generation", "deleted"],
+    )
+    @patch("coa_common.dao.dynamodb.boto3")
+    def test_fence_check_reads_strongly_and_compares_the_run(self, mock_ddb_boto, item, owned, mod):
+        table = mock_ddb_boto.resource.return_value.Table.return_value
+        table.get_item.return_value = {"Item": item} if item else {}
+        key = {"PK": "NS#tenant-a", "SK": "SRC#ds-001"}
+
+        check = mod._run_fence_check(_BASE_ENV["DOC_SOURCES_TABLE"], key, _RUN_ID, _GENERATION)
+
+        assert check() is owned
+        assert table.get_item.call_args.kwargs == {"Key": key, "ConsistentRead": True}
+
+    @patch("coa_common.s3.boto3")
+    @patch("coa_common.dao.dynamodb.boto3")
+    def test_main_starts_the_heartbeat_with_the_run_fence(self, mock_ddb_boto, mock_s3, mod):
+        with patch("coa_sources.documents.kg_build.kg_metrics.start_heartbeat") as start:
+            start.return_value = threading.Event()
+            _main_after_build(mod, mock_ddb_boto, mock_s3, build_result=(1, 0), patch_heartbeat=False)
+
+        kwargs = start.call_args.kwargs
+        assert (kwargs["namespace_id"], kwargs["doc_source_id"]) == ("tenant-a", "ds-001")
+        # The check it was given is a strong read of this source that compares the run.
+        table = mock_ddb_boto.resource.return_value.Table.return_value
+        table.get_item.side_effect = None
+        table.get_item.return_value = {"Item": _owned_item(cancellationState="REQUESTED")}
+        assert kwargs["fence_check"]() is False
+        assert table.get_item.call_args.kwargs == {
+            "Key": {"PK": "NS#tenant-a", "SK": "SRC#ds-001"},
+            "ConsistentRead": True,
+        }
+        # The beat is stopped before the commit.
+        assert start.return_value.is_set()
+
+
 class TestMainFlow:
     @patch("coa_common.s3.boto3")
     @patch("coa_common.dao.dynamodb.boto3")
-    def test_no_staged_docs_exits_gracefully(self, mock_ddb_boto, mock_s3, mod):
+    def test_run_with_no_staged_documents_ends_scan_failed_under_the_fence(self, mock_ddb_boto, mock_s3, mod):
+        # A commit needs at least one document, so an empty run
+        # fails instead of ending COMPLETED, and it says why.
         mock_table = MagicMock()
-        mock_table.get_item.return_value = {"Item": {"status": "ingesting"}}
+        mock_table.get_item.return_value = {"Item": _owned_item()}
         mock_ddb_boto.resource.return_value.Table.return_value = mock_table
         mock_paginator = MagicMock()
         mock_paginator.paginate.return_value = [{"Contents": []}]
         mock_s3.client.return_value.get_paginator.return_value = mock_paginator
-        mod.main()
+
+        with patch.object(mod, "_setup_graphrag") as setup, pytest.raises(SystemExit) as exc_info:
+            mod.main()
+
+        assert exc_info.value.code == 1
+        setup.assert_not_called()
+        mock_table.update_item.assert_called_once()
+        write = mock_table.update_item.call_args
+        assert _written(write) == {
+            "status": "SCAN_FAILED",
+            "errorMessage": "SCAN_FAILED_LOAD: no staged documents to build",
+            "updatedAt": ANY,
+        }
+        assert write.kwargs["ConditionExpression"] == _fenced({}).kwargs["condition"]
+        assert not any("committedRunId" in _written(c) for c in mock_table.update_item.call_args_list)
 
     @patch("coa_common.s3.boto3")
     @patch("coa_common.dao.dynamodb.boto3")
@@ -1359,7 +3012,7 @@ class TestMainFlow:
         # A transient ListObjects failure must NOT be treated as "no documents":
         # main() marks the source SCAN_FAILED and exits 1.
         mock_table = MagicMock()
-        mock_table.get_item.return_value = {"Item": {"status": "ingesting"}}
+        mock_table.get_item.return_value = {"Item": _owned_item()}
         mock_ddb_boto.resource.return_value.Table.return_value = mock_table
         mock_paginator = MagicMock()
         mock_paginator.paginate.side_effect = _client_error()
@@ -1389,7 +3042,7 @@ class TestMainFlow:
         self, mock_ddb_boto, mock_s3, _cfg, mock_idx_cls, mock_gsf, mock_vsf, _ckpt, mod
     ):
         mock_table = MagicMock()
-        mock_table.get_item.return_value = {"Item": {"status": "ingesting"}}
+        mock_table.get_item.return_value = {"Item": _owned_item()}
         mock_ddb_boto.resource.return_value.Table.return_value = mock_table
 
         all_files = _staged(["doc.txt"])
@@ -2159,7 +3812,8 @@ class TestNamespaceLanguagePrompts:
         else:
             monkeypatch.setenv("NAMESPACE_LANGUAGE", snapshot)
         mock_table = MagicMock()
-        mock_table.get_item.return_value = {"Item": {"status": "SCANNING"}}
+        # The task still owns its run, so it gets past the ownership check.
+        mock_table.get_item.return_value = {"Item": _owned_item()}
         mock_ddb_boto.resource.return_value.Table.return_value = mock_table
 
         with pytest.raises(SystemExit):
@@ -2288,13 +3942,242 @@ class TestScreeningWindows:
             patch("coa_common.guardrail_screener.GuardrailScreener", return_value=screener),
             pytest.raises(SystemExit) as exc_info,
         ):
+            mock_dao.return_value.get.return_value = _owned_item()
             mod.main()
 
         # Window 0 passes; window 1 starts 1,000 chars before the old boundary,
         # holds the whole sentence, and quarantines the only document.
         assert screener.windows == [text[:10_000], text[9_000:19_000]]
         assert exc_info.value.code == 1
-        mock_dao.return_value.update.assert_called_with(
+        update = mock_dao.return_value.update
+        assert update.call_args.args[0] == {"PK": "NS#tenant-a", "SK": "SRC#ds-001"}
+        assert update.call_args.kwargs == _fenced({}).kwargs
+        written = update.call_args.args[1]
+        assert written["status"] == SourceStatus.SCAN_FAILED
+        assert written["errorMessage"] == "All documents quarantined"
+
+
+# ===================================================================
+# 11. Files content screening drops
+# ===================================================================
+
+
+class _ReachedExtraction(Exception):
+    """Raised by the stubbed build so a test stops main() right after screening."""
+
+
+class TestPartialScreeningIsRecorded:
+    """A source where screening drops some files says which, and counts them as skipped."""
+
+    _PREPROCESSING_ISSUE = {"filename": "notes/scan.png", "type": "skipped", "reason": "Unsupported format: .png"}
+    _RECORDED = {"filename": "docs/a.md", "type": "skipped", "reason": "Blocked by content screening (PROMPT_ATTACK)"}
+
+    def _run_main(self, mod, monkeypatch, docs, item, update_side_effect=None, screener=None, build=_ReachedExtraction):
+        monkeypatch.setenv("RETRIEVAL_GUARDRAIL_ID", "gr-retrieval")
+        with (
+            patch("coa_sources.documents.kg_build.kg_metrics.reset_metrics"),
+            patch("coa_sources.documents.kg_build.kg_metrics.make_progress_monitor"),
+            patch("coa_sources.documents.kg_build.kg_metrics.start_heartbeat"),
+            patch.object(mod, "DynamoDBDAO") as mock_dao,
+            patch.object(mod, "_load_staged_documents", return_value=(docs, 0)),
+            patch.object(mod, "_setup_graphrag", return_value=("neptune-db://g", "aoss://v")),
+            patch.object(mod, "_build_indexing_config"),
+            patch.object(mod, "_check_backend_health", return_value=True),
+            patch.object(mod, "_run_continuous", side_effect=build),
+            patch.object(mod, "_run_separated", side_effect=build),
+            patch("coa_common.guardrail_screener.GuardrailScreener", return_value=screener or _WholeSentenceScreener()),
+            pytest.raises((_ReachedExtraction, SystemExit, mod.RunFenceLostError)) as exc_info,
+        ):
+            mock_dao.return_value.get.return_value = item
+            mock_dao.return_value.update.side_effect = update_side_effect
+            mod.main()
+        return mock_dao.return_value.update, exc_info
+
+    @staticmethod
+    def _issue_write(update):
+        """The fenced write that records screening entries, with ``preprocessingIssues`` parsed."""
+        [written] = [c for c in update.call_args_list if "preprocessingIssues" in c.args[1]]
+        assert written.args[0] == {"PK": "NS#tenant-a", "SK": "SRC#ds-001"}
+        assert written.kwargs == _fenced({}).kwargs
+        return {**written.args[1], "preprocessingIssues": json.loads(written.args[1]["preprocessingIssues"])}
+
+    def _docs(self):
+        return [
+            MagicMock(text=f"intro. {_INJECTED}", metadata={"filename": "a.txt", "source_s3_key": "docs/a.md"}),
+            MagicMock(text="routine pump inspection, no findings.", metadata={"filename": "b.txt"}),
+        ]
+
+    def test_blocked_file_is_listed_and_counted_with_existing_issues_kept(self, mod, monkeypatch):
+        item = _owned_item(filesSkipped=Decimal(1), preprocessingIssues=json.dumps([self._PREPROCESSING_ISSUE]))
+
+        update, exc_info = self._run_main(mod, monkeypatch, self._docs(), item)
+
+        assert exc_info.type is _ReachedExtraction
+        assert self._issue_write(update) == {
+            "preprocessingIssues": [self._PREPROCESSING_ISSUE, self._RECORDED],
+            "filesSkipped": 2,
+        }
+
+    def test_repeated_task_does_not_record_twice(self, mod, monkeypatch):
+        item = _owned_item(filesSkipped=Decimal(1), preprocessingIssues=json.dumps([self._RECORDED]))
+
+        update, exc_info = self._run_main(mod, monkeypatch, self._docs(), item)
+
+        assert exc_info.type is _ReachedExtraction
+        assert not any("preprocessingIssues" in c.args[1] for c in update.call_args_list)
+
+    def test_a_lost_fence_on_the_issue_write_stops_the_task(self, mod, monkeypatch):
+        def lose_fence_on_issue_write(key, fields, **kwargs):
+            if "preprocessingIssues" in fields:
+                raise ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+
+        update, exc_info = self._run_main(
+            mod, monkeypatch, self._docs(), _owned_item(), update_side_effect=lose_fence_on_issue_write
+        )
+
+        assert exc_info.type is mod.RunFenceLostError
+        assert any("preprocessingIssues" in c.args[1] for c in update.call_args_list)
+
+    def test_all_blocked_fails_the_source_and_lists_the_files(self, mod, monkeypatch):
+        docs = [MagicMock(text=_INJECTED, metadata={"filename": "a.txt"})]
+
+        update, exc_info = self._run_main(mod, monkeypatch, docs, _owned_item())
+
+        assert exc_info.type is SystemExit
+        update.assert_called_once()
+        assert self._issue_write(update) == {
+            "preprocessingIssues": [
+                {"filename": "a.txt", "type": "skipped", "reason": "Blocked by content screening (PROMPT_ATTACK)"}
+            ],
+            "filesSkipped": 1,
+            "status": SourceStatus.SCAN_FAILED,
+            "errorMessage": "All documents quarantined",
+        }
+
+    def test_repeated_task_on_an_all_blocked_source_still_fails_it(self, mod, monkeypatch):
+        docs = [MagicMock(text=_INJECTED, metadata={"filename": "a.txt", "source_s3_key": "docs/a.md"})]
+        item = _owned_item(filesSkipped=Decimal(1), preprocessingIssues=json.dumps([self._RECORDED]))
+
+        update, exc_info = self._run_main(mod, monkeypatch, docs, item)
+
+        assert exc_info.type is SystemExit and exc_info.value.code == 1
+        update.assert_called_once_with(
             {"PK": "NS#tenant-a", "SK": "SRC#ds-001"},
             {"status": SourceStatus.SCAN_FAILED, "errorMessage": "All documents quarantined"},
+            **_fenced({}).kwargs,
         )
+
+    def test_listed_entries_are_capped_but_every_blocked_file_is_counted(self, mod, monkeypatch):
+        blocked = [MagicMock(text=_INJECTED, metadata={"filename": f"bad-{n:02}.txt"}) for n in range(25)]
+        clean = MagicMock(text="routine pump inspection, no findings.", metadata={"filename": "b.txt"})
+        item = _owned_item(filesSkipped=Decimal(1), preprocessingIssues=json.dumps([self._PREPROCESSING_ISSUE]))
+
+        update, exc_info = self._run_main(mod, monkeypatch, [*blocked, clean], item)
+
+        assert exc_info.type is _ReachedExtraction
+        fields = self._issue_write(update)
+        issues = fields["preprocessingIssues"]
+        assert issues[0] == self._PREPROCESSING_ISSUE
+        assert [i["filename"] for i in issues[1:]] == [f"bad-{n:02}.txt" for n in range(mod._SCREENING_ISSUES_MAX)]
+        assert fields["filesSkipped"] == 1 + 25
+
+    @staticmethod
+    def _assessment_screener(assessment):
+        """A screener that blocks windows holding ``_INJECTED`` and returns ``assessment`` with the block."""
+
+        class _AssessmentScreener(_WholeSentenceScreener):
+            def screen_texts(self, texts, *, source="INPUT"):
+                [result] = super().screen_texts(texts, source=source)
+                return [
+                    result
+                    if result.passed
+                    else ScreeningResult(
+                        0,
+                        passed=False,
+                        action="GUARDRAIL_INTERVENED",
+                        intervention_reason="every item, anonymized ones too",
+                        assessment=assessment,
+                    )
+                ]
+
+        return _AssessmentScreener()
+
+    def test_the_reason_lists_only_blocked_items_once(self, mod, monkeypatch):
+        attack = {"type": "PROMPT_ATTACK", "confidence": "HIGH", "action": "BLOCKED"}
+        assessment = {
+            "contentPolicy": {"filters": [attack, attack]},
+            "sensitiveInformationPolicy": {"piiEntities": [{"type": "EMAIL", "action": "ANONYMIZED"}]},
+        }
+
+        update, exc_info = self._run_main(
+            mod, monkeypatch, self._docs(), _owned_item(), screener=self._assessment_screener(assessment)
+        )
+
+        assert exc_info.type is _ReachedExtraction
+        [entry] = self._issue_write(update)["preprocessingIssues"]
+        assert entry["reason"] == "Blocked by content screening (contentPolicy.filters:PROMPT_ATTACK:BLOCKED(HIGH))"
+
+    def test_a_long_reason_is_cut_to_the_preprocessing_length_with_an_ellipsis(self, mod, monkeypatch):
+        regexes = [{"name": f"account-{n}", "action": "BLOCKED"} for n in range(200)]
+        anonymized = [{"type": "EMAIL", "action": "ANONYMIZED"}] * 200
+        assessment = {
+            "sensitiveInformationPolicy": {"piiEntities": anonymized, "regexes": regexes},
+        }
+
+        update, exc_info = self._run_main(
+            mod, monkeypatch, self._docs(), _owned_item(), screener=self._assessment_screener(assessment)
+        )
+
+        assert exc_info.type is _ReachedExtraction
+        [entry] = self._issue_write(update)["preprocessingIssues"]
+        assert len(entry["reason"]) == 500
+        assert entry["reason"].startswith(
+            "Blocked by content screening (sensitiveInformationPolicy.regexes:account-0:BLOCKED; "
+        )
+        assert entry["reason"].endswith("…")
+        assert "ANONYMIZED" not in entry["reason"]
+
+    def test_a_file_blocked_in_two_overlapping_windows_is_listed_and_counted_once(self, mod, monkeypatch):
+        # _INJECTED sits inside the 9,000-10,000 overlap, so both the first and the second window block it.
+        text = _straddling_text(15_000, 9_500, 0.5)
+        docs = [MagicMock(text=text, metadata={"filename": "a.txt"}), *self._docs()[1:]]
+
+        update, exc_info = self._run_main(mod, monkeypatch, docs, _owned_item(filesSkipped=Decimal(1)))
+
+        assert exc_info.type is _ReachedExtraction
+        fields = self._issue_write(update)
+        assert [i["filename"] for i in fields["preprocessingIssues"]] == ["a.txt"]
+        assert fields["filesSkipped"] == 2
+
+    def test_a_document_the_screener_cannot_evaluate_reaches_extraction_unlisted(self, mod, monkeypatch):
+        from coa_common.guardrail_screener import GuardrailScreenerError
+
+        class _FailsOnB(_WholeSentenceScreener):
+            def screen_texts(self, texts, *, source="INPUT"):
+                if "pump" in texts[0]:
+                    raise GuardrailScreenerError("ApplyGuardrail failed after 4 attempts: ThrottlingException")
+                return super().screen_texts(texts, source=source)
+
+        docs = self._docs()
+        built = []
+
+        def reach_extraction(documents, *args, **kwargs):
+            built.extend(documents)
+            raise _ReachedExtraction
+
+        update, exc_info = self._run_main(
+            mod, monkeypatch, docs, _owned_item(), screener=_FailsOnB(), build=reach_extraction
+        )
+
+        assert exc_info.type is _ReachedExtraction
+        assert built == [docs[1]]
+        assert [i["filename"] for i in self._issue_write(update)["preprocessingIssues"]] == ["docs/a.md"]
+
+    @pytest.mark.parametrize("stored", ["{not json", json.dumps({"a": 1})])
+    def test_unreadable_stored_issues_do_not_fail_the_build(self, mod, monkeypatch, stored):
+        item = _owned_item(preprocessingIssues=stored)
+
+        update, exc_info = self._run_main(mod, monkeypatch, self._docs(), item)
+
+        assert exc_info.type is _ReachedExtraction
+        assert [i["filename"] for i in self._issue_write(update)["preprocessingIssues"]] == ["docs/a.md"]

@@ -7,14 +7,23 @@ from __future__ import annotations
 
 import asyncio
 import json
-from unittest.mock import MagicMock, patch
+import threading
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import boto3
 import pytest
+from botocore.exceptions import ClientError
+from coa_common import namespace_resolver
 from coa_common.constants import StructuredBackend
+from coa_common.run_visibility import DEFAULT_READ_TIMEOUT_SECONDS
+from coa_serve.clients import sources_registry as registry_module
 from coa_serve.clients.sources_registry import _ITEMS_CACHE_MAX, SourceComposition, SourcesRegistry
 from coa_serve.tier2.nl_to_sql.sql_generator import sql_table_routing
 from coa_serve.tier2.sql_firewall import SQLFirewall
 from coa_serve.tier2.table_qualifier import AMBIGUOUS_SOURCE, prepare_execution_sql
+from moto import mock_aws
+from structlog.testing import capture_logs
 
 
 @pytest.mark.unit
@@ -163,6 +172,22 @@ class TestSourcesRegistry:
         registry._mock_table.query.assert_called_once()
 
     @pytest.mark.asyncio
+    async def test_admission_inventory_bypasses_the_ttl_cache_and_is_consistent(self):
+        cached = {"sourceType": "DATABASE", "sourceId": "cached"}
+        current = [
+            cached,
+            {"sourceType": "DATABASE", "sourceId": "new"},
+        ]
+        registry = self._make_registry_with_query([cached])
+        assert await registry.list_sources("ns-1") == [cached]
+        registry._mock_table.query.return_value = {"Items": current}
+
+        assert await registry.admission_source_inventory("ns-1") == current
+
+        assert registry._mock_table.query.call_count == 2
+        assert registry._mock_table.query.call_args.kwargs["ConsistentRead"] is True
+
+    @pytest.mark.asyncio
     async def test_sql_namespace_scope_includes_only_queryable_database_sources(self):
         registry = self._make_registry_with_query(
             [
@@ -183,6 +208,16 @@ class TestSourcesRegistry:
                     "queryable": False,
                 },
                 {
+                    "sourceType": "DATABASE",
+                    "athenaDatabase": "queryability_missing",
+                },
+                {
+                    "sourceType": "DATABASE",
+                    "athenaDataCatalogName": "unknown_connector",
+                    "discoveredSchemas": ["sales"],
+                    "queryable": None,
+                },
+                {
                     "sourceType": "DOCUMENTS",
                     "configuration": {"databaseName": "not_a_database_source"},
                     "queryable": True,
@@ -195,6 +230,110 @@ class TestSourcesRegistry:
         assert scope is not None
         assert scope.native_databases == frozenset({"tenant_a_glue"})
         assert scope.federated_catalog_schemas == frozenset({("sclds_a", "sales"), ("sclds_a", "analytics")})
+
+    @pytest.mark.asyncio
+    async def test_sql_namespace_scope_freshly_excludes_a_source_that_started_leaving(self):
+        cached = {
+            "sourceType": "DATABASE",
+            "sourceId": "src-db",
+            "athenaDatabase": "sales",
+            "queryable": True,
+            "status": "ACTIVE",
+        }
+        registry = self._make_registry_with_query([cached])
+        registry.admission_source = AsyncMock(return_value={**cached, "status": "DELETING"})
+
+        scope = await registry.sql_namespace_scope("ns-a", fresh=True)
+
+        assert scope is not None
+        assert scope.native_databases == frozenset()
+        assert scope.federated_catalog_schemas == frozenset()
+        registry.admission_source.assert_awaited_once_with("ns-a", "src-db")
+
+    @pytest.mark.asyncio
+    async def test_sql_namespace_scope_excludes_sources_being_deleted(self):
+        """A source whose row is DELETING / DELETE_FAILED is left out of the SQL scope
+        even while `queryable` is still True — the delete worker clears the row last,
+        so the route must refuse it before then. Status is matched case-insensitively.
+        """
+        registry = self._make_registry_with_query(
+            [
+                {"sourceType": "DATABASE", "athenaDatabase": "leaving_db", "queryable": True, "status": "DELETING"},
+                {"sourceType": "DATABASE", "athenaDatabase": "lc_leaving_db", "queryable": True, "status": "deleting"},
+                {
+                    "sourceType": "DATABASE",
+                    "athenaDataCatalogName": "sclds_x",
+                    "discoveredSchemas": ["sales"],
+                    "queryable": True,
+                    "status": "DELETE_FAILED",
+                },
+                {"sourceType": "DATABASE", "athenaDatabase": "active_db", "queryable": True, "status": "ACTIVE"},
+            ]
+        )
+
+        scope = await registry.sql_namespace_scope("ns-a")
+
+        assert scope is not None
+        # Only the ACTIVE control survives; neither leaving database nor the leaving
+        # federated catalog/schema is in scope.
+        assert scope.native_databases == frozenset({"active_db"})
+        assert scope.federated_catalog_schemas == frozenset()
+
+    @pytest.mark.asyncio
+    async def test_native_glue_databases_excludes_sources_being_deleted(self):
+        """The Glue table-owner map also drops a DELETING / DELETE_FAILED source, so a
+        source being deleted cannot come back into the owner map while its row lingers.
+        """
+        registry = self._make_registry_with_query(
+            [
+                {
+                    "sourceType": "DATABASE",
+                    "sourceSubType": "GLUE_DATABASE",
+                    "sourceId": "leaving",
+                    "athenaDatabase": "leaving_db",
+                    "queryable": True,
+                    "status": "DELETE_FAILED",
+                },
+                {
+                    "sourceType": "DATABASE",
+                    "sourceSubType": "GLUE_DATABASE",
+                    "sourceId": "active",
+                    "athenaDatabase": "active_db",
+                    "queryable": True,
+                    "status": "ACTIVE",
+                },
+            ]
+        )
+
+        owners = await registry.native_glue_databases("ns-a")
+
+        assert set(owners) == {"active"}
+        assert owners["active"][1] == "active_db"
+
+    @pytest.mark.asyncio
+    async def test_resolve_namespace_uuid_returns_the_resolved_uuid(self):
+        """The direct-JDBC binding re-check needs the namespace UUID (the tag lists
+        UUIDs), so a name is resolved through the namespaces table."""
+        with patch("boto3.resource") as mock_resource:
+            mock_resource.return_value.Table.return_value = MagicMock()
+            registry = SourcesRegistry(table_name="test-sources", namespaces_table="test-ns", region="us-west-2")
+        with patch.object(registry_module, "resolve_namespace_id", return_value="ns-uuid-123"):
+            assert await registry.resolve_namespace_uuid("my-ns") == "ns-uuid-123"
+
+    @pytest.mark.asyncio
+    async def test_resolve_namespace_uuid_echoes_input_on_lookup_error(self):
+        """On a lookup failure the input is echoed back (fail closed): a non-UUID will
+        not appear in the secret's tag, so the binding re-check refuses rather than
+        bypasses. A registry outage must not silently resolve to a bypass."""
+        with patch("boto3.resource") as mock_resource:
+            mock_resource.return_value.Table.return_value = MagicMock()
+            registry = SourcesRegistry(table_name="test-sources", namespaces_table="test-ns", region="us-west-2")
+
+        def _boom(ns, table):
+            raise ClientError({"Error": {"Code": "Throttling", "Message": "slow"}}, "Query")
+
+        with patch.object(registry_module, "resolve_namespace_id", side_effect=_boom):
+            assert await registry.resolve_namespace_uuid("my-ns") == "my-ns"
 
     @pytest.mark.asyncio
     async def test_sql_namespace_scope_native_glue_source_in_distinct_catalog(self):
@@ -332,7 +471,7 @@ class TestSourcesRegistry:
             mock_resource.return_value.Table.return_value = mock_table
             registry = SourcesRegistry(table_name="test-sources", region="us-west-2")
 
-        with patch("asyncio.wait_for", side_effect=TimeoutError("timed out")):
+        with patch.object(mock_table, "query", side_effect=TimeoutError("timed out")):
             result = await registry.find_sole_database_source("ns-1")
         assert result is None
 
@@ -501,6 +640,23 @@ class TestSourceComposition:
         assert comp.has_unstructured_source is True
 
     @pytest.mark.asyncio
+    async def test_a_namespace_that_exists_with_no_sources_is_known_empty(self):
+        registry = self._make_registry_with_query([])
+        registry.namespace_exists = AsyncMock(return_value=True)
+        comp = await registry.get_source_composition("ns-empty")
+        assert comp.unknown is False
+        assert comp.known_empty is True
+        assert comp.has_structured_source is False and comp.has_unstructured_source is False
+
+    @pytest.mark.parametrize("exists", [None, False])
+    @pytest.mark.asyncio
+    async def test_no_sources_and_existence_unknown_still_fails_open(self, exists):
+        registry = self._make_registry_with_query([])
+        registry.namespace_exists = AsyncMock(return_value=exists)
+        comp = await registry.get_source_composition("ns-empty")
+        assert comp.unknown is True and comp.known_empty is False
+
+    @pytest.mark.asyncio
     async def test_not_available_is_unknown(self):
         registry = SourcesRegistry(table_name="", region="us-west-2")
         comp = await registry.get_source_composition("ns")
@@ -516,7 +672,7 @@ class TestSourceComposition:
             mock_resource.return_value.Table.return_value = mock_table
             registry = SourcesRegistry(table_name="test-sources", region="us-west-2")
 
-        with patch("asyncio.wait_for", side_effect=TimeoutError("timed out")):
+        with patch.object(mock_table, "query", side_effect=TimeoutError("timed out")):
             comp = await registry.get_source_composition("ns")
         assert comp.unknown is True
         # Unknown must not be cached, so a later successful query is used.
@@ -549,6 +705,69 @@ class TestSourceComposition:
         # Uncertain (truncated) reads must not be cached, so a later (shrunk) query
         # re-derives cleanly.
         assert "ns-big" not in registry._items_cache
+
+    @pytest.mark.asyncio
+    async def test_multi_page_inventory_is_read_in_full(self):
+        registry = self._make_registry_with_query([])
+        page_two_key = {"PK": "NS#ns-many", "SK": "SRC#d1"}
+        registry._mock_table.query.side_effect = [
+            {"Items": [{"sourceType": "DOCUMENTS", "sourceId": "d1"}], "LastEvaluatedKey": page_two_key},
+            {"Items": [{"sourceType": "DATABASE", "sourceId": "s1"}]},
+        ]
+
+        items = await registry.list_sources("ns-many")
+
+        assert [item["sourceId"] for item in items] == ["d1", "s1"]
+        second_call = registry._mock_table.query.call_args_list[1]
+        assert second_call.kwargs["ExclusiveStartKey"] == page_two_key
+        comp = await registry.get_source_composition("ns-many")
+        assert comp.unknown is False
+        assert comp.has_structured_source is True and comp.has_unstructured_source is True
+        assert registry._mock_table.query.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_sql_scope_resolves_when_the_database_source_is_on_a_later_page(self):
+        registry = self._make_registry_with_query([])
+        registry._mock_table.query.side_effect = [
+            {"Items": [{"sourceType": "DOCUMENTS", "sourceId": "d1"}], "LastEvaluatedKey": {"SK": "SRC#d1"}},
+            {"Items": [{"sourceType": "DATABASE", "sourceId": "s1", "athenaDataCatalogName": "coadevds_dbx1"}]},
+        ]
+
+        assert await registry.sql_namespace_scope("ns-dbx") is not None
+
+    @pytest.mark.asyncio
+    async def test_inventory_beyond_the_page_ceiling_is_unknown_and_not_cached(self):
+        registry = self._make_registry_with_query([])
+        registry._mock_table.query.return_value = {
+            "Items": [{"sourceType": "DOCUMENTS", "sourceId": "d1"}],
+            "LastEvaluatedKey": {"PK": "NS#ns-huge", "SK": "SRC#d1"},
+        }
+
+        assert await registry.list_sources("ns-huge") is None
+        assert registry._mock_table.query.call_count == registry_module._QUERY_MAX_PAGES
+        assert "ns-huge" not in registry._items_cache
+
+    @pytest.mark.asyncio
+    async def test_timeout_between_pages_is_unknown_and_not_cached(self):
+        registry = self._make_registry_with_query([])
+        release = threading.Event()
+
+        def query(**kwargs):
+            if "ExclusiveStartKey" in kwargs:
+                release.wait(5)
+                return {"Items": [{"sourceType": "DATABASE", "sourceId": "s1"}]}
+            return {"Items": [{"sourceType": "DOCUMENTS", "sourceId": "d1"}], "LastEvaluatedKey": {"SK": "SRC#d1"}}
+
+        registry._mock_table.query.side_effect = query
+        try:
+            with patch.object(registry_module, "_RESOLVE_TIMEOUT_S", 0.1):
+                comp = await registry.get_source_composition("ns-slow")
+        finally:
+            release.set()
+
+        assert comp.unknown is True
+        assert registry._mock_table.query.call_count == 2
+        assert "ns-slow" not in registry._items_cache
 
     @pytest.mark.asyncio
     async def test_non_timeout_error_is_unknown(self):
@@ -649,6 +868,7 @@ class TestGraphSourcesAreNotSqlSources:
         "sourceType": "DATABASE",
         "sourceSubType": "JDBC_DATABASE",
         "sourceId": "s1",
+        "queryable": True,
         "athenaDataCatalogName": "coadevds_s1",
         "discoveredSchemas": ["sales"],
     }
@@ -1185,3 +1405,250 @@ class TestDocumentSources:
         docs = {"sourceType": "DOCUMENTS", "sourceId": "d1"}
         registry = self._registry([{"sourceType": "DATABASE", "sourceId": "g1"}, docs])
         assert await registry.document_sources("ns-a") == [docs]
+
+
+@pytest.mark.unit
+class TestRunVisibility:
+    """The committed-run view is read afresh and fails closed."""
+
+    _NS_ID = "550e8400-e29b-41d4-a716-446655440000"
+    _SRC = "4c3e4ba1-6a0f-4a49-8d52-abd6b42e2b22"
+    _RUN = "11111111-1111-4111-8111-111111111111"
+
+    def _registry(self, *, sources_table: MagicMock, namespaces_table: MagicMock | None = None) -> SourcesRegistry:
+        with patch("boto3.resource") as mock_resource:
+            mock_resource.return_value.Table.side_effect = lambda name: (
+                namespaces_table if name == "test-namespaces" else sources_table
+            )
+            return SourcesRegistry(
+                table_name="test-sources",
+                namespaces_table="test-namespaces" if namespaces_table is not None else "",
+                region="us-west-2",
+            )
+
+    def _sources_table(self) -> MagicMock:
+        table = MagicMock()
+        table.query.return_value = {
+            "Items": [
+                {
+                    "SK": f"SRC#{self._SRC}",
+                    "sourceId": self._SRC,
+                    "sourceType": "DOCUMENTS",
+                    "status": "COMPLETED",
+                    "committedRunId": self._RUN,
+                }
+            ]
+        }
+        return table
+
+    async def test_run_visibility_name_resolves_to_the_namespace_id(self):
+        namespace_resolver._RESOLVE_CACHE.clear()
+        namespaces = MagicMock()
+        namespaces.get_item.return_value = {"Item": {"namespaceId": self._NS_ID}}
+        sources = self._sources_table()
+
+        view = await self._registry(sources_table=sources, namespaces_table=namespaces).run_visibility("acme")
+
+        assert view.committed_run_ids == {self._RUN}
+        query = sources.query.call_args.kwargs
+        assert query["ExpressionAttributeValues"][":pk"] == f"NS#{self._NS_ID}"
+        assert query["ConsistentRead"] is True
+
+    async def test_run_visibility_unresolved_namespace_is_unavailable_without_a_query(self):
+        namespace_resolver._RESOLVE_CACHE.clear()
+        namespaces = MagicMock()
+        namespaces.get_item.return_value = {}
+        sources = self._sources_table()
+
+        view = await self._registry(sources_table=sources, namespaces_table=namespaces).run_visibility("missing-ns")
+
+        assert view.status.value == "unavailable" and "not resolved" in view.reason
+        sources.query.assert_not_called()
+
+    async def test_run_visibility_namespace_lookup_programming_error_propagates(self):
+        namespace_resolver._RESOLVE_CACHE.clear()
+        namespaces = MagicMock()
+        namespaces.get_item.side_effect = TypeError("get_item() got an unexpected keyword argument")
+        sources = self._sources_table()
+
+        with pytest.raises(TypeError):
+            await self._registry(sources_table=sources, namespaces_table=namespaces).run_visibility("acme")
+        sources.query.assert_not_called()
+
+    async def test_run_visibility_not_configured_is_unavailable(self):
+        with patch("boto3.resource"):
+            reg = SourcesRegistry(table_name="", region="us-west-2")
+
+        view = await reg.run_visibility(self._NS_ID)
+
+        assert view.status.value == "unavailable"
+
+    async def test_run_visibility_slow_read_is_unavailable(self, monkeypatch):
+        release = threading.Event()
+        sources = self._sources_table()
+        sources.query.side_effect = lambda **_: release.wait(5) or {"Items": []}
+        monkeypatch.setattr(registry_module, "DEFAULT_READ_TIMEOUT_SECONDS", 0.05)
+
+        monkeypatch.setattr(registry_module, "_READ_TIMEOUT_MARGIN_SECONDS", 0.05)
+
+        with capture_logs() as logs:
+            view = await self._registry(sources_table=sources).run_visibility(self._NS_ID)
+        release.set()
+
+        assert view.status.value == "unavailable" and "within 0.1 s" in view.reason
+        assert [entry["event"] for entry in logs] == ["run_visibility_read_timed_out"]
+
+    async def test_run_visibility_slow_namespace_lookup_is_bounded_too(self, monkeypatch):
+        namespace_resolver._RESOLVE_CACHE.clear()
+        release = threading.Event()
+        namespaces = MagicMock()
+        namespaces.get_item.side_effect = lambda **_: release.wait(5) or {"Item": {"namespaceId": self._NS_ID}}
+        sources = self._sources_table()
+        monkeypatch.setattr(registry_module, "DEFAULT_READ_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr(registry_module, "_READ_TIMEOUT_MARGIN_SECONDS", 0.05)
+
+        with capture_logs() as logs:
+            view = await self._registry(sources_table=sources, namespaces_table=namespaces).run_visibility("acme")
+        release.set()
+
+        assert view.status.value == "unavailable" and "within 0.1 s" in view.reason
+        assert [entry["event"] for entry in logs] == ["run_visibility_read_timed_out"]
+
+    async def test_run_visibility_read_failure_is_unavailable_with_the_error_code(self):
+        sources = self._sources_table()
+        sources.query.side_effect = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "Query")
+
+        view = await self._registry(sources_table=sources).run_visibility(self._NS_ID)
+
+        assert view.status.value == "unavailable"
+        assert view.reason == "source items read failed: AccessDeniedException"
+
+    async def test_run_visibility_programming_error_propagates(self):
+        sources = self._sources_table()
+        sources.query.side_effect = TypeError("query() got an unexpected keyword argument")
+
+        with pytest.raises(TypeError):
+            await self._registry(sources_table=sources).run_visibility(self._NS_ID)
+
+    async def test_run_visibility_never_uses_the_composition_cache(self):
+        sources = self._sources_table()
+        reg = self._registry(sources_table=sources)
+
+        await reg.run_visibility(self._NS_ID)
+        await reg.run_visibility(self._NS_ID)
+
+        assert sources.query.call_count == 2
+
+    async def test_run_visibility_reads_on_its_own_threads(self):
+        threads: list[str] = []
+        sources = self._sources_table()
+        items = sources.query.return_value
+        sources.query.side_effect = lambda **_: threads.append(threading.current_thread().name) or items
+
+        view = await self._registry(sources_table=sources).run_visibility(self._NS_ID)
+
+        assert view.committed_run_ids == {self._RUN}
+        assert threads and all(name.startswith("run-visibility") for name in threads), threads
+
+    async def test_run_visibility_reads_with_a_client_whose_attempt_fits_inside_the_deadline(self):
+        resources: list[tuple[Any, MagicMock]] = []
+        sources = self._sources_table()
+
+        def resource(*_args: Any, **kwargs: Any) -> MagicMock:
+            created = MagicMock()
+            created.Table.return_value = sources
+            resources.append((kwargs["config"], created))
+            return created
+
+        with patch("boto3.resource", side_effect=resource):
+            registry = SourcesRegistry(table_name="test-sources", region="us-west-2")
+        await registry.run_visibility(self._NS_ID)
+
+        used = [config for config, created in resources if created.Table.called]
+        assert len(used) == 1, resources
+        assert used[0].connect_timeout + used[0].read_timeout < DEFAULT_READ_TIMEOUT_SECONDS
+
+
+@pytest.mark.unit
+class TestSkeletonSourceRows:
+    """SRC# rows with no sourceType are not sources, and no serve reader sees them.
+
+    Runs against moto so the FilterExpression and Limit really apply: Limit counts
+    rows read before the filter, which a MagicMock table would not show.
+    """
+
+    _TABLE = "test-sources"
+    _DATABASE = {"sourceType": "DATABASE", "sourceId": "s1", "athenaDataCatalogName": "coadevds_dbx1"}
+    _DOCUMENTS = {"sourceType": "DOCUMENTS", "sourceId": "d1"}
+
+    @pytest.fixture
+    def registry(self, monkeypatch):
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+        monkeypatch.delenv("NAMESPACES_TABLE", raising=False)
+        with mock_aws():
+            boto3.client("dynamodb", region_name="us-east-1").create_table(
+                TableName=self._TABLE,
+                KeySchema=[{"AttributeName": "PK", "KeyType": "HASH"}, {"AttributeName": "SK", "KeyType": "RANGE"}],
+                AttributeDefinitions=[
+                    {"AttributeName": "PK", "AttributeType": "S"},
+                    {"AttributeName": "SK", "AttributeType": "S"},
+                ],
+                BillingMode="PAY_PER_REQUEST",
+            )
+            yield SourcesRegistry(table_name=self._TABLE, region="us-east-1")
+
+    def _put(self, namespace: str, sources: list[dict[str, Any]], skeletons: int) -> None:
+        table = boto3.resource("dynamodb", region_name="us-east-1").Table(self._TABLE)
+        for source in sources:
+            table.put_item(Item={"PK": f"NS#{namespace}", "SK": f"SRC#{source['sourceId']}", **source})
+        for n in range(skeletons):
+            # What a scan-status write leaves behind once its source is deleted.
+            table.put_item(
+                Item={"PK": f"NS#{namespace}", "SK": f"SRC#gone-{n:04d}", "status": "FAILED", "lastScanJobId": "j"}
+            )
+
+    @pytest.mark.asyncio
+    async def test_skeleton_rows_are_not_sources(self, registry):
+        self._put("ns-clean", [self._DATABASE, self._DOCUMENTS], skeletons=0)
+        self._put("ns-dirty", [self._DATABASE, self._DOCUMENTS], skeletons=30)
+
+        items = await registry.list_sources("ns-dirty")
+
+        assert sorted(item["sourceId"] for item in items) == ["d1", "s1"]
+        assert await registry.admission_source_inventory("ns-dirty") == items
+        assert await registry.get_source_composition("ns-dirty") == await registry.get_source_composition("ns-clean")
+        assert await registry.sql_namespace_scope("ns-dirty") == await registry.sql_namespace_scope("ns-clean")
+
+    @pytest.mark.asyncio
+    async def test_namespace_of_only_skeletons_reads_as_one_with_no_rows(self, registry):
+        self._put("ns-ghosts", [], skeletons=5)
+
+        assert await registry.list_sources("ns-ghosts") == []
+        assert await registry.get_source_composition("ns-ghosts") == await registry.get_source_composition("ns-none")
+
+    @pytest.mark.asyncio
+    async def test_sources_behind_pages_of_skeletons_are_read_in_full(self, registry):
+        self._put("ns-dirty", [self._DATABASE, self._DOCUMENTS], skeletons=40)
+
+        with patch.object(registry_module, "_QUERY_PAGE_SIZE", 5):
+            items = await registry.list_sources("ns-dirty")
+
+        assert sorted(item["sourceId"] for item in items) == ["d1", "s1"]
+        assert "ns-dirty" in registry._items_cache
+
+    @pytest.mark.asyncio
+    async def test_ceiling_counts_rows_read_not_sources_kept(self, registry):
+        # 2 sources fit any ceiling, but 42 rows do not fit 3 pages of 5.
+        self._put("ns-dirty", [self._DATABASE, self._DOCUMENTS], skeletons=40)
+
+        with (
+            patch.object(registry_module, "_QUERY_PAGE_SIZE", 5),
+            patch.object(registry_module, "_QUERY_MAX_PAGES", 3),
+            capture_logs() as logs,
+        ):
+            assert await registry.list_sources("ns-dirty") is None
+
+        assert "ns-dirty" not in registry._items_cache
+        truncated = [log for log in logs if log["event"] == "sources_query_truncated"]
+        assert truncated and truncated[0]["rows_read"] == 15

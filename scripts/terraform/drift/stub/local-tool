@@ -1,0 +1,57 @@
+#!/bin/sh
+# Local file tools cdk-tf's provisioners use to stage files; each name here links to this script, which runs the
+# system binary of that name. Nothing else is on the mock applies' PATH. rm and chmod act only on paths that
+# resolve under the run's scratch root ($DRIFT_SCRATCH) or its temp dir ($TMPDIR); anything else exits 126.
+name=$(/usr/bin/basename "$0")
+
+# The physical path of a directory, or nothing when it does not exist.
+physical() { (cd -- "$1" 2>/dev/null && pwd -P); }
+
+# Whether $1, an absolute physical path, lies strictly under the non-empty directory $2.
+under() { [ -n "$2" ] && case "$1" in "$2"/?*) true ;; *) false ;; esac; }
+
+if [ "$name" = rm ] || [ "$name" = chmod ]; then
+  scratch=$(physical "${DRIFT_SCRATCH:-/nonexistent}")
+  tmp=$(physical "${TMPDIR:-/nonexistent}")
+  operands=false
+  for arg in "$@"; do
+    if ! $operands && [ "$arg" = "--" ]; then operands=true; continue; fi
+    if ! $operands && [ "${arg#-}" != "$arg" ]; then continue; fi
+    # Every other argument that exists is checked, a chmod mode included (a mode such as -w reads as an option).
+    [ -e "$arg" ] || [ -L "$arg" ] || continue
+    if [ "$name" = chmod ] && [ -L "$arg" ]; then
+      echo "drift stub: chmod refused on a symlink: $arg" >&2
+      exit 126
+    fi
+    case "$arg" in
+      */) path=$(physical "$arg") ;;
+      *)
+        # A directory (a symlink to one included) resolves whole, so .. and links cannot escape; a file or a
+        # link to a file by its directory, as rm acts on the link itself.
+        if [ -d "$arg" ] && ! [ -L "$arg" ]; then
+          path=$(physical "$arg")
+        else
+          dir=$(physical "$(/usr/bin/dirname -- "$arg")")
+          path=${dir:+$dir/$(/usr/bin/basename -- "$arg")}
+        fi
+        ;;
+    esac
+    if [ -z "$path" ] || ! { under "$path" "$scratch" || under "$path" "$tmp"; }; then
+      echo "drift stub: $name refused outside the scratch dirs: $arg" >&2
+      exit 126
+    fi
+  done
+fi
+
+# mktemp with no template: BSD mktemp ignores TMPDIR, so the template names it.
+if [ "$name" = mktemp ] && [ -n "$TMPDIR" ]; then
+  template=true
+  for arg in "$@"; do [ "${arg#-}" = "$arg" ] && template=false; done
+  if $template; then set -- "$@" "$TMPDIR/tmp.XXXXXXXXXX"; fi
+fi
+
+for dir in /usr/bin /bin; do
+  [ -x "$dir/$name" ] && exec "$dir/$name" "$@"
+done
+echo "drift stub: no $name in /usr/bin or /bin" >&2
+exit 127

@@ -1,0 +1,210 @@
+{
+ "_comment": "Affinity demo: libs/common governed-model documents in legacy.import_namespace form; register the source affinity_graph (RDF_SPARQL, SPARQL 1.1) first. Graph: graph.nt (graph IRI https://example.test/affinity/graph). Synthetic data, illustrative names only; scores compare strictly (>).",
+ "source": {
+  "sourceId": "affinity_graph",
+  "sourceSubType": "RDF_SPARQL",
+  "graph": "https://example.test/affinity/graph",
+  "dataFile": "graph.nt"
+ },
+ "documents": [
+  {
+   "kind": "dataset",
+   "key": "households",
+   "document": {
+    "name": "households",
+    "source": {
+     "dataSourceId": "affinity_graph",
+     "graphClass": "https://example.test/affinity/schema/Household"
+    },
+    "primaryKey": [
+     "household"
+    ],
+    "fields": [
+     {
+      "name": "household",
+      "datatype": "iri"
+     },
+     {
+      "name": "dma",
+      "datatype": "string",
+      "expr": {
+       "predicate": "https://example.test/affinity/schema/dma"
+      },
+      "dimension": true,
+      "filterable": true
+     }
+    ]
+   }
+  },
+  {
+   "kind": "entity",
+   "key": "household",
+   "document": {
+    "name": "household",
+    "identity": {
+     "kind": "RDF_IRI",
+     "class": "https://example.test/affinity/schema/Household",
+     "memberVariable": "member"
+    },
+    "dimensions": [
+     "households.dma"
+    ]
+   }
+  },
+  {
+   "kind": "segment",
+   "key": "appAffinity",
+   "document": {
+    "name": "appAffinity",
+    "scope": {
+     "entityId": "household"
+    },
+    "parameters": [
+     {
+      "name": "app",
+      "type": "entity",
+      "entityClass": "https://example.test/affinity/schema/App",
+      "allowedValues": [
+       "https://example.test/affinity/id/app/shortclips",
+       "https://example.test/affinity/id/app/streamflix",
+       "https://example.test/affinity/id/app/youtube",
+       "https://example.test/affinity/id/app/youtube_tv"
+      ]
+     },
+     {
+      "name": "minScore",
+      "type": "number",
+      "minimum": "0",
+      "maximum": "1",
+      "default": "0.5",
+      "operator": ">"
+     }
+    ],
+    "body": {
+     "sparql": {
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "text": "?member <https://example.test/affinity/schema/appAffinity> ?a . ?a <https://example.test/affinity/schema/target> ?app . ?a <https://example.test/affinity/schema/score> ?score . FILTER (?score > ?minScore)"
+     }
+    },
+    "absence": "no_row_or_edge"
+   }
+  },
+  {
+   "kind": "segment",
+   "key": "brandAffinity",
+   "document": {
+    "name": "brandAffinity",
+    "scope": {
+     "entityId": "household"
+    },
+    "parameters": [
+     {
+      "name": "brand",
+      "type": "entity",
+      "entityClass": "https://example.test/affinity/schema/Brand",
+      "allowedValues": [
+       "https://example.test/affinity/id/brand/chatgpt_ad",
+       "https://example.test/affinity/id/brand/citycars",
+       "https://example.test/affinity/id/brand/runfast_shoes"
+      ]
+     },
+     {
+      "name": "minScore",
+      "type": "number",
+      "minimum": "0",
+      "maximum": "1",
+      "default": "0.5",
+      "operator": ">"
+     }
+    ],
+    "body": {
+     "sparql": {
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "text": "?member <https://example.test/affinity/schema/brandAffinity> ?a . ?a <https://example.test/affinity/schema/target> ?brand . ?a <https://example.test/affinity/schema/score> ?score . FILTER (?score > ?minScore)"
+     }
+    },
+    "absence": "no_row_or_edge"
+   }
+  },
+  {
+   "kind": "segment",
+   "key": "genreAffinity",
+   "document": {
+    "name": "genreAffinity",
+    "scope": {
+     "entityId": "household"
+    },
+    "parameters": [
+     {
+      "name": "genre",
+      "type": "entity",
+      "entityClass": "https://example.test/affinity/schema/Genre",
+      "allowedValues": [
+       "https://example.test/affinity/id/genre/comedy",
+       "https://example.test/affinity/id/genre/drama",
+       "https://example.test/affinity/id/genre/news",
+       "https://example.test/affinity/id/genre/sports"
+      ]
+     },
+     {
+      "name": "minScore",
+      "type": "number",
+      "minimum": "0",
+      "maximum": "1",
+      "default": "0.5",
+      "operator": ">"
+     }
+    ],
+    "body": {
+     "sparql": {
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "text": "?member <https://example.test/affinity/schema/genreAffinity> ?a . ?a <https://example.test/affinity/schema/target> ?genre . ?a <https://example.test/affinity/schema/score> ?score . FILTER (?score > ?minScore)"
+     }
+    },
+    "absence": "no_row_or_edge"
+   }
+  },
+  {
+   "kind": "segment",
+   "key": "networkAffinity",
+   "document": {
+    "name": "networkAffinity",
+    "scope": {
+     "entityId": "household"
+    },
+    "parameters": [
+     {
+      "name": "network",
+      "type": "entity",
+      "entityClass": "https://example.test/affinity/schema/Network",
+      "allowedValues": [
+       "https://example.test/affinity/id/network/dramahouse",
+       "https://example.test/affinity/id/network/newsone",
+       "https://example.test/affinity/id/network/sportsnet"
+      ]
+     },
+     {
+      "name": "minScore",
+      "type": "number",
+      "minimum": "0",
+      "maximum": "1",
+      "default": "0.5",
+      "operator": ">"
+     }
+    ],
+    "body": {
+     "sparql": {
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "text": "?member <https://example.test/affinity/schema/networkAffinity> ?a . ?a <https://example.test/affinity/schema/target> ?network . ?a <https://example.test/affinity/schema/score> ?score . FILTER (?score > ?minScore)"
+     }
+    },
+    "absence": "no_row_or_edge"
+   }
+  }
+ ],
+ "loss": []
+}

@@ -18,13 +18,18 @@ nav:
     - Namespaces: user-guide/namespaces.md
     - Sources: user-guide/sources.md
     - Ontologies: user-guide/ontologies.md
+    - Rules: user-guide/rules.md
     - Metrics: user-guide/metrics.md
+    - "COA-Native Files (not yet supported)": user-guide/coa-native.md
+    - "Fragment Metrics in Ossie (not yet supported)": user-guide/ossie-fragment-metrics.md
     - Serve: user-guide/serve.md
   - Platform Guides:
     - Authentication Setup: guides/platform/authentication-setup.md
     - Namespace Management: guides/platform/namespace-management.md
     - Role & Permission Management: guides/platform/role-permission-management.md
     - Agent Access: guides/platform/agent-access.md
+    - Workflow Agents: guides/platform/workflow-agents.md
+    - 'Tutorial: Build an Ontology with the Workflow Agents': guides/platform/workflow-agents-tutorial.md
     - Cedar Policy Authoring: guides/platform/cedar-policy-authoring.md
   - Data Source Guides:
     - Structured Data Sources: guides/structured-data/index.md

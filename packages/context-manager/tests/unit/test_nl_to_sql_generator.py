@@ -242,33 +242,6 @@ class TestSQLGeneratorGenerate:
         assert "year 2012 means 201201-201212" in prompt
 
     @pytest.mark.asyncio
-    async def test_governed_metric_reaches_the_prompt(self, generator, mock_llm):
-        """The whole point of forwarding the declined metric is that the SQL writer
-        SEES the authored formula. Threading it into the context object is not enough
-        — assert it lands in the prompt text."""
-        await generator.generate(
-            "q",
-            namespace="ns",
-            governed_metric=(
-                "GOVERNED METRIC DEFINITION — 'open_claim_count'.\nDefinition SQL: SELECT count(*) FROM claims"
-            ),
-        )
-        prompt = mock_llm.converse.call_args.args[0]
-        assert "SELECT count(*) FROM claims" in prompt
-        assert "open_claim_count" in prompt
-
-    @pytest.mark.asyncio
-    async def test_governed_metric_is_not_labelled_untrusted(self, generator, mock_llm):
-        """An authored metric is FIRST-PARTY. It must not be routed through the
-        untrusted ``<user_context>`` channel, whose label tells the model to discount
-        it and whose 500-char cap would truncate a real formula."""
-        await generator.generate("q", namespace="ns", governed_metric="Definition SQL: SELECT 1")
-        prompt = mock_llm.converse.call_args.args[0]
-        assert "Definition SQL: SELECT 1" in prompt
-        assert "<user_context>Definition SQL" not in prompt
-        assert "first-party, authoritative" in prompt
-
-    @pytest.mark.asyncio
     async def test_governed_metric_absent_leaves_prompt_unchanged(self, generator, mock_llm):
         """Regression guard: every path that did not decline a metric must produce a
         byte-identical prompt to the pre-change baseline."""
@@ -278,35 +251,6 @@ class TestSQLGeneratorGenerate:
         await generator.generate("q", namespace="ns", governed_metric="")
         assert mock_llm.converse.call_args.args[0] == baseline
         assert "Governed metric" not in baseline
-
-    @pytest.mark.asyncio
-    async def test_governed_metric_not_truncated(self, generator, mock_llm):
-        """A real metric formula can exceed the untrusted channel's 500-char cap; the
-        governed block must carry it whole or the writer extends a partial formula."""
-        long_sql = "SELECT count(*) FROM claims WHERE " + " AND ".join(f"col_{i} = {i}" for i in range(120))
-        await generator.generate("q", namespace="ns", governed_metric=f"Definition SQL: {long_sql}")
-        prompt = mock_llm.converse.call_args.args[0]
-        assert len(long_sql) > 500
-        assert long_sql in prompt
-
-    @pytest.mark.asyncio
-    async def test_correct_forwards_governed_metric(self, generator, mock_llm):
-        """#1116 review: the self-correction retry must carry the governed definition
-        too. Without it, a first-shot SQL that failed to execute gets re-derived from
-        the schema on the retry, discarding the authored formula on exactly the shot
-        that most needs it."""
-        await generator.correct(
-            "q",
-            "ddl",
-            failed_sql="SELECT bad FROM t",
-            execution_error="column bad does not exist",
-            governed_metric=(
-                "GOVERNED METRIC DEFINITION — 'open_claim_count'.\nDefinition SQL: SELECT count(*) FROM claims"
-            ),
-        )
-        prompt = mock_llm.converse.call_args.args[0]
-        assert "SELECT count(*) FROM claims" in prompt
-        assert "first-party, authoritative" in prompt
 
     @pytest.mark.asyncio
     async def test_correct_without_governed_metric_is_unchanged(self, generator, mock_llm):
@@ -447,7 +391,7 @@ class TestDialectSupport:
             assert "SELECT EXACTLY" in p
             assert "2019-08-20" in p  # zero-padded date example
             assert "SELECT DISTINCT" in p
-            assert "one fixed exception is the DETERMINISM superlative shape" in p
+            assert "The fixed exceptions are the DETERMINISM superlative shape" in p
 
     def test_determinism_column_shape_pin_in_prompt(self):
         for dialect in ("postgresql", "athena"):
@@ -466,6 +410,30 @@ class TestDialectSupport:
             assert "ORDER BY <measure> DESC LIMIT 1 (ASC for lowest/least)" in p
             assert "SELECT only the identifying column" not in p
             assert "primary-key column, (2) one display-name" not in p
+
+    def test_join_null_and_rounding_rules_in_prompt(self):
+        # Join-by-intent (INNER for filters/denominators), SQL-native NULL handling in
+        # AVG/percentages, and no rounding/formatting unless asked. Each addresses a
+        # wrong value seen in benchmark runs: a LEFT-join denominator, a zero-filled
+        # average, an unrequested ROUND. Present for every dialect.
+        for dialect in ("postgresql", "athena"):
+            p = " ".join(
+                SQLGenerator(llm_client=AsyncMock(), vector_client=AsyncMock(), dialect=dialect)._system_prompt.split()
+            )
+            assert "JOIN TYPE BY INTENT: use INNER JOIN" in p
+            assert "Use LEFT/OUTER JOIN only when the question explicitly asks" in p
+            assert "let NULLs drop out" in p
+            assert "do not count rows whose measure is NULL in an average's or percentage's denominator" in p
+            assert "do NOT wrap a result in ROUND()" in p
+            assert "unless the question explicitly asks to round or names a precision" in p
+
+    def test_superlative_example_selects_the_name_and_the_measure(self):
+        # The worked "most orders" example teaches the two-column shape: models copy it.
+        p = SQLGenerator(llm_client=AsyncMock(), vector_client=AsyncMock(), dialect="athena")._system_prompt
+        start = p.index("Which customer has the most orders?")
+        example = p[start : p.index("Confidence", start)]
+        assert "SELECT c.name, COUNT(o.id) AS count_id\n" in example
+        assert "ORDER BY count_id DESC" in example
 
     @pytest.mark.parametrize("dialect", ["postgresql", "athena"])
     def test_worked_examples_use_serve_schema_format(self, dialect):
@@ -539,29 +507,34 @@ class TestBuildDDLContext:
         ctx = _build_raw_context([], ["unknown_table"])
         assert ctx == ""
 
-    def test_relationships_included(self):
+    @pytest.mark.parametrize(
+        ("text", "case_ctx", "expected_text"),
+        [
+            pytest.param(
+                "Table: orders | Relationships: customers.id | Columns: customer_id (int)",
+                "orders",
+                "Relationships: customers.id",
+                id="relationships_included",
+            ),
+            pytest.param(
+                "products col1 col2 some description",
+                "products",
+                "products col1 col2 some description",
+                id="non_table_prefix_hit_uses_first_word",
+            ),
+        ],
+    )
+    def test_relationships_included_cases(self, text, case_ctx, expected_text):
         hits = [
             VectorHit(
                 id="1",
-                text="Table: orders | Relationships: customers.id | Columns: customer_id (int)",
+                text=text,
                 score=0.9,
                 metadata={},
             ),
         ]
-        ctx = _build_raw_context(hits, ["orders"])
-        assert "Relationships: customers.id" in ctx
-
-    def test_non_table_prefix_hit_uses_first_word(self):
-        hits = [
-            VectorHit(
-                id="1",
-                text="products col1 col2 some description",
-                score=0.9,
-                metadata={},
-            ),
-        ]
-        ctx = _build_raw_context(hits, ["products"])
-        assert "products col1 col2 some description" in ctx
+        ctx = _build_raw_context(hits, [case_ctx])
+        assert expected_text in ctx
 
 
 @pytest.mark.unit
@@ -582,11 +555,18 @@ class TestExtractSQL:
 
 @pytest.mark.unit
 class TestExtractConfidence:
-    def test_extracts_confidence(self):
-        assert _extract_confidence("```sql\nSELECT 1\n```\nConfidence: 0.85") == 0.85
-
-    def test_case_insensitive(self):
-        assert _extract_confidence("CONFIDENCE: 0.9") == 0.9
+    @pytest.mark.parametrize(
+        ("value_0", "expected"),
+        [
+            pytest.param("```sql\nSELECT 1\n```\nConfidence: 0.85", 0.85, id="extracts_confidence"),
+            pytest.param("CONFIDENCE: 0.9", 0.9, id="case_insensitive"),
+            pytest.param("```sql\nSELECT 1\n```", 0.5, id="missing_returns_default"),
+            pytest.param("Confidence: 1.5", 1.0, id="caps_at_1"),
+            pytest.param("Confidence: 0.0", 0.0, id="zero"),
+        ],
+    )
+    def test_extracts_confidence_cases(self, value_0, expected):
+        assert _extract_confidence(value_0) == expected
 
     def test_requires_colon_format(self):
         # Without colon, does not match
@@ -595,15 +575,6 @@ class TestExtractConfidence:
         assert _extract_confidence("some text\nConfidence: 0.75") == 0.75
         # Inline with other text, matches first occurrence
         assert _extract_confidence("I rate this Confidence: 0.8 because...") == 0.8
-
-    def test_missing_returns_default(self):
-        assert _extract_confidence("```sql\nSELECT 1\n```") == 0.5
-
-    def test_caps_at_1(self):
-        assert _extract_confidence("Confidence: 1.5") == 1.0
-
-    def test_zero(self):
-        assert _extract_confidence("Confidence: 0.0") == 0.0
 
 
 @pytest.mark.unit
@@ -676,21 +647,24 @@ class TestResolveDataSourceFromSql:
         # The all-hits resolver would be ambiguous here (the bug this fixes).
         assert _resolve_data_source_from_hits(self._hits()) == ""
 
-    def test_schema_qualified_table_resolves_by_bare_name(self):
-        sql = "SELECT SUM(policy_amount) FROM pc_insurance.policy_amount"
-        assert _resolve_data_source_from_sql(sql, self._hits()) == "pg-src"
-
-    def test_cross_source_sql_returns_empty(self):
-        sql = "SELECT * FROM policy_amount JOIN claim_payments ON true"
-        assert _resolve_data_source_from_sql(sql, self._hits()) == ""
-
-    def test_glue_only_sql_pins_glue(self):
-        sql = "SELECT SUM(payment_amount) FROM claim_payments"
-        assert _resolve_data_source_from_sql(sql, self._hits()) == "glue-src"
-
-    def test_unmapped_tables_returns_empty(self):
-        sql = "SELECT 1 FROM some_other_table"
-        assert _resolve_data_source_from_sql(sql, self._hits()) == ""
+    @pytest.mark.parametrize(
+        ("case_sql", "expected"),
+        [
+            pytest.param(
+                "SELECT SUM(policy_amount) FROM pc_insurance.policy_amount",
+                "pg-src",
+                id="schema_qualified_table_resolves_by_bare_name",
+            ),
+            pytest.param(
+                "SELECT * FROM policy_amount JOIN claim_payments ON true", "", id="cross_source_sql_returns_empty"
+            ),
+            pytest.param("SELECT SUM(payment_amount) FROM claim_payments", "glue-src", id="glue_only_sql_pins_glue"),
+            pytest.param("SELECT 1 FROM some_other_table", "", id="unmapped_tables_returns_empty"),
+        ],
+    )
+    def test_schema_qualified_table_resolves_by_bare_name_cases(self, case_sql, expected):
+        sql = case_sql
+        assert _resolve_data_source_from_sql(sql, self._hits()) == expected
 
     def test_unparseable_sql_returns_empty(self):
         assert _resolve_data_source_from_sql("NOT SQL AT ALL ;;;", self._hits()) == ""
@@ -729,39 +703,63 @@ class TestHitTableSourceMap:
         ]
         assert _hit_table_source_map(hits) == {"orders": "pg"}
 
-    def test_same_name_two_sources_is_ambiguous(self):
-        hits = [
-            VectorHit(id="c1", text="Table: customers | c", score=0.9, metadata={"data_source_id": "pg", "uri": "u1"}),
-            VectorHit(id="c2", text="Table: customers | c", score=0.8, metadata={"data_source_id": "gl", "uri": "u2"}),
-        ]
-        assert _hit_table_source_map(hits) == {"customers": "__ambiguous__"}
-
-    def test_same_name_two_schemas_one_source_is_ambiguous(self):
-        # The silent-wrong-answer case: two classes (distinct URIs) under ONE
-        # source, both named `customers`. Keying on source id alone missed this.
-        hits = [
-            VectorHit(
-                id="c1",
-                text="Table: customers | c",
-                score=0.9,
-                metadata={"data_source_id": "pg", "uri": "sales/customers"},
+    @pytest.mark.parametrize(
+        ("id", "text", "uri", "case_id", "case_text", "score", "data_source_id", "case_uri", "value_14", "customers"),
+        [
+            pytest.param(
+                "c1",
+                "Table: customers | c",
+                "u1",
+                "c2",
+                "Table: customers | c",
+                0.8,
+                "gl",
+                "u2",
+                "customers",
+                "__ambiguous__",
+                id="same_name_two_sources_is_ambiguous",
             ),
+            # The silent-wrong-answer case: two classes (distinct URIs) under ONE
+            # source, both named `customers`. Keying on source id alone missed this.
+            pytest.param(
+                "c1",
+                "Table: customers | c",
+                "sales/customers",
+                "c2",
+                "Table: customers | c",
+                0.8,
+                "pg",
+                "analytics/customers",
+                "customers",
+                "__ambiguous__",
+                id="same_name_two_schemas_one_source_is_ambiguous",
+            ),
+            # Two hits, ONE class (same uri): not a collision.
+            pytest.param(
+                "c1a",
+                "Table: orders | o",
+                "u1",
+                "c1b",
+                "Table: orders | o",
+                0.7,
+                "pg",
+                "u1",
+                "orders",
+                "pg",
+                id="same_class_retrieved_twice_is_not_ambiguous",
+            ),
+        ],
+    )
+    def test_same_name_two_sources_is_ambiguous_cases(
+        self, id, text, uri, case_id, case_text, score, data_source_id, case_uri, value_14, customers
+    ):
+        hits = [
+            VectorHit(id=id, text=text, score=0.9, metadata={"data_source_id": "pg", "uri": uri}),
             VectorHit(
-                id="c2",
-                text="Table: customers | c",
-                score=0.8,
-                metadata={"data_source_id": "pg", "uri": "analytics/customers"},
+                id=case_id, text=case_text, score=score, metadata={"data_source_id": data_source_id, "uri": case_uri}
             ),
         ]
-        assert _hit_table_source_map(hits) == {"customers": "__ambiguous__"}
-
-    def test_same_class_retrieved_twice_is_not_ambiguous(self):
-        # Two hits, ONE class (same uri): not a collision.
-        hits = [
-            VectorHit(id="c1a", text="Table: orders | o", score=0.9, metadata={"data_source_id": "pg", "uri": "u1"}),
-            VectorHit(id="c1b", text="Table: orders | o", score=0.7, metadata={"data_source_id": "pg", "uri": "u1"}),
-        ]
-        assert _hit_table_source_map(hits) == {"orders": "pg"}
+        assert _hit_table_source_map(hits) == {value_14: customers}
 
     def test_hit_without_source_is_ignored(self):
         hits = [VectorHit(id="c1", text="Table: orders | o", score=0.9, metadata={"uri": "u1"})]

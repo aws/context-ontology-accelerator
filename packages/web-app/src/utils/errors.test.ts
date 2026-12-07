@@ -3,7 +3,11 @@
 
 import { describe, it, expect } from "vitest";
 import { ControlPlaneServiceServiceException } from "@coa/control-plane-client";
-import { extractErrorMessage, isForbiddenError } from "./errors";
+import {
+  extractErrorCode,
+  extractErrorMessage,
+  isForbiddenError,
+} from "./errors";
 
 // Build an instance whose prototype satisfies `instanceof` without invoking
 // the Smithy constructor.
@@ -86,5 +90,43 @@ describe("isForbiddenError", () => {
     expect(isForbiddenError(new Error("x"))).toBe(false);
     expect(isForbiddenError(null)).toBe(false);
     expect(isForbiddenError("403")).toBe(false);
+  });
+});
+
+describe("extractErrorCode", () => {
+  it("reads the `code` field the client copies onto an unmodeled error", () => {
+    // What the client throws for a StopSourceIngestion 409 RUN_CHANGED body:
+    // named after the code, message UnknownError, body fields copied on.
+    expect(
+      extractErrorCode(
+        makeException({
+          name: "RUN_CHANGED",
+          message: "UnknownError",
+          code: "RUN_CHANGED",
+          error: "The source is no longer running the ingestion.",
+        }),
+      ),
+    ).toBe("RUN_CHANGED");
+  });
+
+  it("parses the `code` field from the raw response body", () => {
+    expect(
+      extractErrorCode(
+        makeException({
+          message: "UnknownError",
+          $response: { body: JSON.stringify({ code: "EXECUTION_NOT_READY" }) },
+        }),
+      ),
+    ).toBe("EXECUTION_NOT_READY");
+  });
+
+  it("returns undefined when the error carries no code", () => {
+    expect(
+      extractErrorCode(
+        makeException({ message: "UnknownError", error: "nothing to stop" }),
+      ),
+    ).toBeUndefined();
+    expect(extractErrorCode(new Error("boom"))).toBeUndefined();
+    expect(extractErrorCode(null)).toBeUndefined();
   });
 });

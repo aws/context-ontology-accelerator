@@ -30,18 +30,21 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import time
 from collections import deque
 from types import SimpleNamespace
 
 import pytest
+from botocore.exceptions import ClientError
+from coa_common.run_visibility import RunVisibility, VisibilityStatus, build_run_visibility
 from coa_serve.exceptions import AccessDeniedError
 from coa_serve.models import InvokeRequest
 from coa_serve.tier3.agentic import AgenticBudgetConfig
 from coa_serve.tier3.agentic.budget import BudgetClock
 from coa_serve.tier3.agentic.context import AccumulatedContext
-from coa_serve.tier3.agentic.controller import ReasoningController
+from coa_serve.tier3.agentic.controller import ReasoningController, insufficiency_reason
 from coa_serve.tier3.agentic.models import PlannerDecision, StopReason, SubQuestion
 from coa_serve.tier3.agentic.ontology import Ontology
 from coa_serve.tier3.agentic.planner import BedrockStepPlanner, _document_window_view
@@ -55,6 +58,8 @@ from coa_serve.tier3.agentic.tools.document_tool import (
     ReadDocumentTool,
     document_ref,
     document_topic,
+    match_already_read,
+    match_window_coverage,
     rank_source_documents,
 )
 from coa_serve.tier3.agentic.tools.document_tool import (
@@ -65,6 +70,8 @@ from coa_serve.tier3.agentic.tools.registry import ToolRegistry
 from coa_serve.tier3.synthesizer import SynthesisResult
 from coa_serve.tier3.vector_retriever import ChunkResult
 from coa_serve.trace import TraceCollector
+
+from .run_view_helpers import RUN_ID, SOURCE_ID
 
 pytestmark = pytest.mark.unit
 
@@ -278,6 +285,371 @@ class TestReadDocumentScoping:
         tool = ReadDocumentTool(FakeRegistry(), s3_client=FakeS3({}))  # KeyError on any get
         result = await tool.invoke(namespace=NS, source_key=KEY)
         assert not result.chunks and "error" in result.detail
+
+
+# ── read_document: the committed run's text ─────────────────────────
+
+_STAGING = "coa-dev-sources-data-123456789012"
+_OTHER_SRC = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
+_OTHER_RUN = "22222222-2222-4222-8222-222222222222"
+# Where preprocessing stages a source's files: under the run for a run, flat before runs existed.
+_RUN_PREFIX = f"{_NS_ID}/staging/{SOURCE_ID}/{RUN_ID}/"
+_LEGACY_PREFIX = f"{_NS_ID}/staging/{SOURCE_ID}/"
+
+
+class _MissingKeyS3(FakeS3):
+    """Raises S3's ``NoSuchKey`` for an object it does not hold."""
+
+    def get_object(self, *, Bucket, Key, Range=None):  # noqa: N803 - boto3 casing
+        if (Bucket, Key) not in self._objects:
+            self.calls.append({"Bucket": Bucket, "Key": Key, "Range": Range})
+            raise ClientError({"Error": {"Code": "NoSuchKey", "Message": "missing"}}, "GetObject")
+        return super().get_object(Bucket=Bucket, Key=Key, Range=Range)
+
+
+class _FailingS3(_MissingKeyS3):
+    """Fails one object's read with the given S3 error code."""
+
+    def __init__(self, objects, *, fail: tuple[str, str], code: str) -> None:
+        super().__init__(objects)
+        self._fail, self._code = fail, code
+
+    def get_object(self, *, Bucket, Key, Range=None):  # noqa: N803 - boto3 casing
+        if (Bucket, Key) == self._fail:
+            self.calls.append({"Bucket": Bucket, "Key": Key, "Range": Range})
+            raise ClientError({"Error": {"Code": self._code, "Message": "denied"}}, "GetObject")
+        return super().get_object(Bucket=Bucket, Key=Key, Range=Range)
+
+
+def _source_item(*, committed: str | None = None, status: str = "COMPLETED", source_id: str = SOURCE_ID) -> dict:
+    item = {
+        "SK": f"SRC#{source_id}",
+        "sourceId": source_id,
+        "namespaceId": _NS_ID,
+        "sourceType": "DOCUMENTS",
+        "status": status,
+    }
+    if committed:
+        item["committedRunId"] = committed
+    return item
+
+
+def _registered(item: dict) -> dict:
+    return {**_SOURCES[0], "sourceId": item["sourceId"], "namespaceId": item["namespaceId"]}
+
+
+def _staged(text_key: str, text: bytes, sidecar_key: str, *, source_key: str, run: str | None) -> dict:
+    """A staged text object and the sidecar preprocessing writes next to it.
+
+    The sidecar names the original file (``source_s3_key``) and, for a run, the run.
+    """
+    sidecar: dict = {"source_s3_key": source_key, "doc_source_id": SOURCE_ID, "uploader_identity": "alice"}
+    if run is not None:
+        sidecar["coa_run_id"] = run
+    return {(_STAGING, text_key): text, (_STAGING, sidecar_key): json.dumps(sidecar).encode()}
+
+
+def _reads(s3: FakeS3) -> list[tuple[str, str]]:
+    return [(call["Bucket"], call["Key"]) for call in s3.calls]
+
+
+_TEXT = f"{_RUN_PREFIX}reports/2024/q4-summary.txt"
+_SIDECAR = f"{_RUN_PREFIX}reports/2024/q4-summary.metadata.json"
+
+
+class TestReadDocumentCommittedRuns:
+    """read_document reads the staged text the visible rows were built from."""
+
+    @pytest.fixture(autouse=True)
+    def _staging_bucket(self, monkeypatch):
+        monkeypatch.setenv("SOURCES_DATA_BUCKET", _STAGING)
+
+    @staticmethod
+    def _tool(objects, *items):
+        s3 = _MissingKeyS3(objects)
+        return ReadDocumentTool(FakeRegistry(sources=[_registered(i) for i in items]), s3_client=s3), s3
+
+    @pytest.mark.asyncio
+    async def test_invoke_committed_source_reads_the_committed_runs_staged_copy(self, bind_run_view):
+        item = _source_item(committed=RUN_ID)
+        staged = _staged(_TEXT, b"committed", _SIDECAR, source_key=KEY, run=RUN_ID)
+        tool, s3 = self._tool({(BUCKET, KEY): b"edited after the commit", **staged}, item)
+        bind_run_view(build_run_visibility([item]), namespace=NS)
+
+        out = await tool.invoke(namespace=NS, source_key=KEY)
+
+        assert _reads(s3) == [(_STAGING, _SIDECAR), (_STAGING, _TEXT)]
+        assert out.chunks[0].text.endswith("\ncommitted")
+        assert out.chunks[0].source_doc == KEY
+
+    @pytest.mark.asyncio
+    async def test_invoke_legacy_source_reads_the_flat_staged_copy(self, bind_run_view):
+        item = _source_item()
+        text_key = f"{_LEGACY_PREFIX}reports/2024/q4-summary.txt"
+        sidecar_key = f"{_LEGACY_PREFIX}reports/2024/q4-summary.metadata.json"
+        staged = _staged(text_key, b"legacy", sidecar_key, source_key=KEY, run=None)
+        tool, s3 = self._tool({(BUCKET, KEY): b"edited during the first rescan", **staged}, item)
+        bind_run_view(build_run_visibility([item]), namespace=NS)
+
+        out = await tool.invoke(namespace=NS, source_key=KEY)
+
+        assert _reads(s3) == [(_STAGING, sidecar_key), (_STAGING, text_key)]
+        assert out.chunks[0].text.endswith("\nlegacy")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("hidden_status", ["DELETING", "UNKNOWN_TO_VIEW"])
+    async def test_invoke_hidden_source_listed_first_does_not_block_a_committed_one(self, bind_run_view, hidden_status):
+        if hidden_status == "DELETING":
+            hidden = _source_item(source_id=_OTHER_SRC, status="DELETING", committed=_OTHER_RUN)
+        else:
+            hidden = _source_item(source_id=_OTHER_SRC)
+        committed = _source_item(committed=RUN_ID)
+        staged = _staged(_TEXT, b"committed", _SIDECAR, source_key=KEY, run=RUN_ID)
+        tool, s3 = self._tool({(BUCKET, KEY): b"original", **staged}, hidden, committed)
+        view = build_run_visibility([hidden, committed])
+        if hidden_status == "UNKNOWN_TO_VIEW":
+            # The registry's source list is cached, so it can list a source the view does not know.
+            view = RunVisibility(
+                VisibilityStatus.AVAILABLE,
+                committed_run_ids=frozenset({RUN_ID}),
+                committed_runs=((SOURCE_ID, RUN_ID),),
+            )
+        bind_run_view(view, namespace=NS)
+
+        out = await tool.invoke(namespace=NS, source_key=KEY)
+
+        assert _reads(s3) == [(_STAGING, _SIDECAR), (_STAGING, _TEXT)]
+        assert out.chunks[0].text.endswith("\ncommitted")
+
+    @pytest.mark.asyncio
+    async def test_invoke_overlapping_visible_sources_are_tried_in_turn(self, bind_run_view):
+        # Both sources own the key; only the second ingested it.
+        first = _source_item(source_id=_OTHER_SRC, committed=_OTHER_RUN)
+        second = _source_item(committed=RUN_ID)
+        staged = _staged(_TEXT, b"committed", _SIDECAR, source_key=KEY, run=RUN_ID)
+        tool, s3 = self._tool({(BUCKET, KEY): b"original", **staged}, first, second)
+        bind_run_view(build_run_visibility([first, second]), namespace=NS)
+
+        out = await tool.invoke(namespace=NS, source_key=KEY)
+
+        first_sidecar = f"{_NS_ID}/staging/{_OTHER_SRC}/{_OTHER_RUN}/reports/2024/q4-summary.metadata.json"
+        assert _reads(s3) == [(_STAGING, first_sidecar), (_STAGING, _SIDECAR), (_STAGING, _TEXT)]
+        assert out.chunks[0].text.endswith("\ncommitted")
+
+    @pytest.mark.asyncio
+    async def test_invoke_file_missing_from_the_committed_run_is_refused_not_degraded(self, bind_run_view):
+        # A file added after the commit is not a failure, so nothing is reported degraded.
+        item = _source_item(committed=RUN_ID)
+        tool, s3 = self._tool({(BUCKET, KEY): b"added after the commit"}, item)
+        bind_run_view(build_run_visibility([item]), namespace=NS)
+
+        out = await tool.invoke(namespace=NS, source_key=KEY)
+
+        assert out.chunks == () and out.degraded_reason == ""
+        assert "not part of the committed ingestion" in out.detail
+        assert _reads(s3) == [(_STAGING, _SIDECAR)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("key", "staged_key"),
+        [
+            ("reports/Notes.TXT", "reports/Notes.txt"),
+            ("reports/README.MD", "reports/README.md"),
+            ("reports/dir/file.Md", "reports/dir/file.md"),
+            ("reports//b.txt", "reports/b.txt"),
+            ("reports/./b.md", "reports/b.md"),
+        ],
+    )
+    async def test_invoke_key_reads_the_key_preprocessing_staged(self, bind_run_view, key, staged_key):
+        # Preprocessing lowercases the extension and normalises the path of the key it stages.
+        item = _source_item(committed=RUN_ID)
+        text_key = f"{_RUN_PREFIX}{staged_key}"
+        sidecar_key = text_key.rsplit(".", 1)[0] + ".metadata.json"
+        staged = _staged(text_key, b"committed", sidecar_key, source_key=key, run=RUN_ID)
+        tool, s3 = self._tool({(BUCKET, key): b"original", **staged}, item)
+        bind_run_view(build_run_visibility([item]), namespace=NS)
+
+        out = await tool.invoke(namespace=NS, source_key=key)
+
+        assert _reads(s3) == [(_STAGING, sidecar_key), (_STAGING, text_key)]
+        assert out.chunks[0].text.endswith("\ncommitted")
+
+    @pytest.mark.asyncio
+    async def test_invoke_metadata_sidecar_is_not_readable(self, bind_run_view):
+        # A name ending in .metadata.json maps to the sidecar of the same stem.
+        item = _source_item(committed=RUN_ID)
+        staged = _staged(_TEXT, b"pdf text", _SIDECAR, source_key="reports/2024/q4-summary.pdf", run=RUN_ID)
+        tool, s3 = self._tool(staged, item)
+        bind_run_view(build_run_visibility([item]), namespace=NS)
+
+        out = await tool.invoke(namespace=NS, source_key="reports/2024/q4-summary.metadata.json")
+
+        assert out.chunks == () and s3.calls == []
+        assert "not part of the committed ingestion" in out.detail
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("key", ["reports/table.csv", "reports/page.html", "reports/notes"])
+    async def test_invoke_text_type_preprocessing_does_not_stage_is_not_committed(self, bind_run_view, key):
+        item = _source_item(committed=RUN_ID)
+        tool, s3 = self._tool({(BUCKET, key): b"original"}, item)
+        bind_run_view(build_run_visibility([item]), namespace=NS)
+
+        out = await tool.invoke(namespace=NS, source_key=key)
+
+        assert out.chunks == () and s3.calls == [] and out.degraded_reason == ""
+        assert "not part of the committed ingestion" in out.detail
+
+    @pytest.mark.asyncio
+    async def test_invoke_text_staged_from_another_file_is_not_cited_under_this_name(self, bind_run_view):
+        # reports/2024/q4-summary.pdf also stages to q4-summary.txt; its sidecar names the PDF.
+        item = _source_item(committed=RUN_ID)
+        staged = _staged(_TEXT, b"pdf text", _SIDECAR, source_key="reports/2024/q4-summary.pdf", run=RUN_ID)
+        tool, s3 = self._tool({(BUCKET, KEY): b"original", **staged}, item)
+        bind_run_view(build_run_visibility([item]), namespace=NS)
+
+        out = await tool.invoke(namespace=NS, source_key=KEY)
+
+        assert out.chunks == () and out.degraded_reason == ""
+        assert "not part of the committed ingestion" in out.detail
+        assert (_STAGING, _TEXT) not in _reads(s3)
+
+    @pytest.mark.asyncio
+    async def test_invoke_legacy_source_cannot_reach_a_runs_staged_text(self, bind_run_view):
+        # A legacy source's flat prefix also holds every run's folder. The run's real
+        # sidecar fails both checks; each check alone is tested below
+        # (..._staged_from_another_file_... and ..._sidecar_of_another_run_...[legacy-tagged]).
+        item = _source_item()
+        registered = {**_registered(item), "s3Prefixes": []}
+        key = f"{_OTHER_RUN}/reports/a.txt"
+        text_key = f"{_LEGACY_PREFIX}{_OTHER_RUN}/reports/a.txt"
+        sidecar_key = f"{_LEGACY_PREFIX}{_OTHER_RUN}/reports/a.metadata.json"
+        staged = _staged(text_key, b"a stopped run's text", sidecar_key, source_key="reports/a.txt", run=_OTHER_RUN)
+        s3 = _MissingKeyS3(staged)
+        tool = ReadDocumentTool(FakeRegistry(sources=[registered]), s3_client=s3)
+        bind_run_view(build_run_visibility([item]), namespace=NS)
+
+        out = await tool.invoke(namespace=NS, source_key=key)
+
+        assert out.chunks == ()
+        assert (_STAGING, text_key) not in _reads(s3)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("committed", "sidecar_run"),
+        [(RUN_ID, None), (RUN_ID, _OTHER_RUN), (None, RUN_ID)],
+        ids=["committed-untagged", "committed-other-run", "legacy-tagged"],
+    )
+    async def test_invoke_sidecar_of_another_run_is_refused(self, bind_run_view, committed, sidecar_run):
+        item = _source_item(committed=committed)
+        prefix = _RUN_PREFIX if committed else _LEGACY_PREFIX
+        text_key = f"{prefix}reports/2024/q4-summary.txt"
+        sidecar_key = f"{prefix}reports/2024/q4-summary.metadata.json"
+        staged = _staged(text_key, b"text", sidecar_key, source_key=KEY, run=sidecar_run)
+        tool, s3 = self._tool(staged, item)
+        bind_run_view(build_run_visibility([item]), namespace=NS)
+
+        out = await tool.invoke(namespace=NS, source_key=KEY)
+
+        assert out.chunks == () and (_STAGING, text_key) not in _reads(s3)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("body", [b"not json", b"[]", b'{"source_s3_key": 7}'], ids=["text", "list", "bad-key"])
+    async def test_invoke_unreadable_sidecar_is_degraded(self, bind_run_view, body):
+        item = _source_item(committed=RUN_ID)
+        tool, s3 = self._tool({(_STAGING, _TEXT): b"text", (_STAGING, _SIDECAR): body}, item)
+        bind_run_view(build_run_visibility([item]), namespace=NS)
+
+        out = await tool.invoke(namespace=NS, source_key=KEY)
+
+        assert out.chunks == () and out.degraded_reason == "committed_text_unavailable"
+        assert (_STAGING, _TEXT) not in _reads(s3)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", ["committed", "legacy"])
+    async def test_invoke_view_without_its_source_pairs_fails_closed(self, bind_run_view, owner):
+        # Only a view built from source items pairs each committed run with its source.
+        item = _source_item(committed=RUN_ID) if owner == "committed" else _source_item(source_id=_OTHER_SRC)
+        tool, s3 = self._tool({(BUCKET, KEY): b"original"}, item)
+        legacy = frozenset({_OTHER_SRC}) if owner == "legacy" else frozenset()
+        view = RunVisibility(
+            VisibilityStatus.AVAILABLE, committed_run_ids=frozenset({RUN_ID}), legacy_source_ids=legacy
+        )
+        bind_run_view(view, namespace=NS)
+
+        out = await tool.invoke(namespace=NS, source_key=KEY)
+
+        assert out.chunks == () and s3.calls == [] and out.degraded_reason == "committed_text_unavailable"
+
+    @pytest.mark.asyncio
+    async def test_invoke_cites_the_bucket_of_the_source_whose_copy_was_read(self, bind_run_view):
+        # Two sources in different buckets own the key; the first listed is hidden.
+        hidden = _source_item(source_id=_OTHER_SRC, status="DELETING", committed=_OTHER_RUN)
+        committed = _source_item(committed=RUN_ID)
+        registry = FakeRegistry(
+            sources=[_registered(hidden), {**_registered(committed), "sourceBucketArn": "arn:aws:s3:::other-docs"}]
+        )
+        s3 = _MissingKeyS3(_staged(_TEXT, b"committed", _SIDECAR, source_key=KEY, run=RUN_ID))
+        tool = ReadDocumentTool(registry, s3_client=s3)
+        bind_run_view(build_run_visibility([hidden, committed]), namespace=NS)
+
+        out = await tool.invoke(namespace=NS, source_key=KEY)
+
+        assert out.chunks[0].text.endswith("\ncommitted")
+        assert out.chunks[0].uri == f"s3://other-docs/{KEY}"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failing", ["sidecar", "text"])
+    async def test_invoke_staged_copy_read_error_is_degraded(self, bind_run_view, failing):
+        item = _source_item(committed=RUN_ID)
+        staged = _staged(_TEXT, b"committed", _SIDECAR, source_key=KEY, run=RUN_ID)
+        failing_key = _SIDECAR if failing == "sidecar" else _TEXT
+        s3 = _FailingS3(staged, fail=(_STAGING, failing_key), code="AccessDenied")
+        tool = ReadDocumentTool(FakeRegistry(sources=[_registered(item)]), s3_client=s3)
+        bind_run_view(build_run_visibility([item]), namespace=NS)
+
+        out = await tool.invoke(namespace=NS, source_key=KEY)
+
+        assert out.chunks == () and out.degraded_reason == "committed_text_unavailable"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["DELETING", "DELETE_FAILED"])
+    async def test_invoke_source_being_deleted_is_refused(self, bind_run_view, status):
+        item = _source_item(committed=RUN_ID, status=status)
+        other = _source_item(source_id="0d0e8f3a-1b2c-4d5e-8f90-a1b2c3d4e5f6")
+        tool, s3 = self._tool({(BUCKET, KEY): b"original"}, item)
+        bind_run_view(build_run_visibility([item, other]), namespace=NS)
+
+        out = await tool.invoke(namespace=NS, source_key=KEY)
+
+        assert out.chunks == () and s3.calls == [] and out.degraded_reason == ""
+
+    @pytest.mark.asyncio
+    async def test_invoke_unreadable_source_list_refuses_before_any_lookup(self, bind_run_view):
+        resolver_calls = []
+
+        async def resolver(namespace, doc_id):
+            resolver_calls.append(doc_id)
+            return KEY
+
+        registry = FakeRegistry(sources=[_registered(_source_item())])
+        tool = ReadDocumentTool(registry, s3_client=_MissingKeyS3({}), source_key_resolver=resolver)
+        bind_run_view(RunVisibility.unavailable("read failed"), namespace=NS)
+
+        out = await tool.invoke(namespace=NS, doc_id="aws:tenant:src:doc")
+
+        assert out.degraded_reason == "source_inventory_unavailable"
+        assert resolver_calls == [] and registry.namespaces == []
+
+    @pytest.mark.asyncio
+    async def test_invoke_unknown_staging_bucket_is_degraded(self, bind_run_view, monkeypatch):
+        monkeypatch.delenv("SOURCES_DATA_BUCKET")
+        item = _source_item(committed=RUN_ID)
+        tool, s3 = self._tool({(BUCKET, KEY): b"original"}, item)
+        bind_run_view(build_run_visibility([item]), namespace=NS)
+
+        out = await tool.invoke(namespace=NS, source_key=KEY)
+
+        assert out.chunks == () and s3.calls == [] and out.degraded_reason == "committed_text_unavailable"
 
 
 # ── read_document: windowing ───────────────────────────────────────
@@ -974,16 +1346,23 @@ class TestDocIdResolution:
 
         async def fake_run(cypher, params):
             captured.update(cypher=cypher, params=params)
-            return [{"key": KEY}]
+            return [{"key": KEY, "doc_source_id": "src-7"}]
 
         monkeypatch.setattr(tool, "_run_cypher", fake_run)
         monkeypatch.setattr(gt.GraphTraversalTool, "_format_label", staticmethod(lambda ns, label: f"`{label}{ns}`"))
-        assert await tool.resolve_source_key(NS, "aws:tenant:abc:01") == KEY
+        assert await tool.resolve_source(NS, "aws:tenant:abc:01") == (KEY, "src-7")
         assert "`__Source__acme`" in captured["cypher"] and captured["params"] == {"source_id": "aws:tenant:abc:01"}
+        assert "doc_source_id" in captured["cypher"]
         # A malformed id never reaches the graph.
         captured.clear()
-        assert await tool.resolve_source_key(NS, "x' OR 1=1 //") == ""
+        assert await tool.resolve_source(NS, "x' OR 1=1 //") == ("", "")
         assert captured == {}
+
+        async def odd_row(cypher, params):
+            return [{"key": KEY, "doc_source_id": 7}]
+
+        monkeypatch.setattr(tool, "_run_cypher", odd_row)
+        assert await tool.resolve_source(NS, "aws:tenant:abc:01") == (KEY, "")
 
     @pytest.mark.asyncio
     async def test_planner_lists_doc_id_for_headerless_chunk(self):
@@ -994,6 +1373,266 @@ class TestDocIdResolution:
             sub_question=SubQuestion(text="q"), context=ctx, tool_specs=[*_BASE_SPECS, _DOC_SPEC]
         )
         assert "doc_id=aws:t:abc:01" in llm.calls[0]["prompt"]
+
+
+# ── two document sources holding the same key ──────────────────────
+
+# Two DOCUMENTS sources on different buckets that both hold ``reports/annual.txt``.
+# The key alone is ambiguous; each source carries its own id (``sourceId``), which
+# is what the chunk's ingest ``doc_source_id`` matches.
+_SHARED_KEY = "reports/annual.txt"
+_SRC_A = {
+    "sourceType": "DOCUMENTS",
+    "sourceId": "src-a",
+    "sourceBucketArn": "arn:aws:s3:::bucket-a",
+    "s3Prefixes": ["reports/"],
+}
+_SRC_B = {
+    "sourceType": "DOCUMENTS",
+    "sourceId": "src-b",
+    "sourceBucketArn": "arn:aws:s3:::bucket-b",
+    "s3Prefixes": ["reports/"],
+}
+
+
+def _shared_key_tool(resolver=None) -> tuple[ReadDocumentTool, FakeS3]:
+    s3 = FakeS3(
+        {
+            ("bucket-a", _SHARED_KEY): b"ANNUAL REPORT FROM A",
+            ("bucket-b", _SHARED_KEY): b"ANNUAL REPORT FROM B",
+        }
+    )
+    tool = ReadDocumentTool(FakeRegistry(sources=[_SRC_A, _SRC_B]), s3_client=s3, source_key_resolver=resolver)
+    return tool, s3
+
+
+class TestSharedKeyAcrossSources:
+    def test_source_id_from_record(self):
+        # Explicit id field, and the DynamoDB SRC# sort key, both resolve; a bare
+        # record with neither yields "" so only the bucket/prefix test applies.
+        from coa_serve.tier3.agentic.tools.document_tool import _source_id_from_source
+
+        assert _source_id_from_source({"sourceId": "src-a"}) == "src-a"
+        assert _source_id_from_source({"SK": "SRC#src-b"}) == "src-b"
+        assert _source_id_from_source({"sourceBucketArn": "arn:aws:s3:::bucket-a"}) == ""
+
+    def test_resolution_accepts_tuple_or_bare_key(self):
+        # A resolver may report (key, doc_source_id) or just a key string; anything
+        # else resolves to nothing so an unexpected shape can never bind a read.
+        assert ReadDocumentTool._normalize_resolution(("reports/a.txt", "src-a")) == ("reports/a.txt", "src-a")
+        assert ReadDocumentTool._normalize_resolution(("reports/a.txt",)) == ("reports/a.txt", "")
+        assert ReadDocumentTool._normalize_resolution("reports/a.txt") == ("reports/a.txt", "")
+        assert ReadDocumentTool._normalize_resolution(None) == ("", "")
+
+    def test_authorize_refuses_a_bare_key_two_buckets_hold(self):
+        # The owning buckets are both reported; authorize returns neither.
+        assert ReadDocumentTool.owning_buckets([_SRC_A, _SRC_B], "", _SHARED_KEY) == ["bucket-a", "bucket-b"]
+        assert ReadDocumentTool.authorize([_SRC_A, _SRC_B], "", _SHARED_KEY) == ""
+
+    def test_authorize_binds_to_the_named_source(self):
+        # A matching doc_source_id or a named bucket resolves the ambiguity.
+        assert ReadDocumentTool.authorize([_SRC_A, _SRC_B], "", _SHARED_KEY, doc_source_id="src-b") == "bucket-b"
+        assert ReadDocumentTool.authorize([_SRC_A, _SRC_B], "", _SHARED_KEY, doc_source_id="src-a") == "bucket-a"
+        assert ReadDocumentTool.authorize([_SRC_A, _SRC_B], "bucket-a", _SHARED_KEY) == "bucket-a"
+
+    def test_two_sources_on_one_bucket_are_not_ambiguous(self):
+        dup = {"sourceType": "DOCUMENTS", "sourceBucketArn": "arn:aws:s3:::bucket-a", "s3Prefixes": ["memos/"]}
+        assert ReadDocumentTool.authorize([_SRC_A, dup], "", _SHARED_KEY) == "bucket-a"
+
+    @pytest.mark.asyncio
+    async def test_each_source_doc_reads_its_own_file_via_doc_id(self):
+        # The passage carries its unique source id; the resolver maps it to the
+        # shared key AND the owning source's id, so the read binds the right bucket.
+        async def resolver(namespace, doc_id):
+            return _SHARED_KEY, {"aws:t:a:01": "src-a", "aws:t:b:01": "src-b"}[doc_id]
+
+        tool, s3 = _shared_key_tool(resolver)
+        from_b = await tool.invoke(namespace=NS, doc_id="aws:t:b:01")
+        assert from_b.chunks[0].text.endswith("ANNUAL REPORT FROM B")
+        assert s3.calls[-1]["Bucket"] == "bucket-b"
+        from_a = await tool.invoke(namespace=NS, doc_id="aws:t:a:01")
+        assert from_a.chunks[0].text.endswith("ANNUAL REPORT FROM A")
+        assert s3.calls[-1]["Bucket"] == "bucket-a"
+
+    @pytest.mark.asyncio
+    async def test_bucket_qualified_reference_reads_its_own_file(self):
+        tool, _ = _shared_key_tool()
+        from_b = await tool.invoke(namespace=NS, source_key=f"s3://bucket-b/{_SHARED_KEY}")
+        assert from_b.chunks[0].text.endswith("ANNUAL REPORT FROM B")
+        from_a = await tool.invoke(namespace=NS, source_key=f"s3://bucket-a/{_SHARED_KEY}")
+        assert from_a.chunks[0].text.endswith("ANNUAL REPORT FROM A")
+
+    @pytest.mark.asyncio
+    async def test_bare_ambiguous_key_is_refused_without_reading(self):
+        tool, s3 = _shared_key_tool()
+        result = await tool.invoke(namespace=NS, source_key=_SHARED_KEY)
+        assert not result.chunks
+        assert "more than one source" in result.detail
+        assert s3.calls == []
+
+    @pytest.mark.asyncio
+    async def test_bare_key_in_a_single_source_namespace_still_reads(self):
+        s3 = FakeS3({("bucket-a", _SHARED_KEY): b"ANNUAL REPORT FROM A"})
+        tool = ReadDocumentTool(FakeRegistry(sources=[_SRC_A]), s3_client=s3)
+        result = await tool.invoke(namespace=NS, source_key=_SHARED_KEY)
+        assert result.chunks[0].text.endswith("ANNUAL REPORT FROM A")
+
+    @pytest.mark.asyncio
+    async def test_planner_named_bucket_outside_sources_is_refused(self):
+        tool, s3 = _shared_key_tool()
+        result = await tool.invoke(namespace=NS, source_key=f"s3://bucket-elsewhere/{_SHARED_KEY}")
+        assert not result.chunks
+        assert "not a document of this namespace" in result.detail
+        assert s3.calls == []
+
+    @pytest.mark.asyncio
+    async def test_both_same_key_documents_survive_one_accumulated_context(self):
+        # The MR's headline case: read A then B by their own doc_ids into ONE
+        # context. Keyed only by key, B's offset-0 window would dedup against A's
+        # and B's text would silently vanish; keyed by source, both survive.
+        async def resolver(namespace, doc_id):
+            return _SHARED_KEY, {"aws:t:a:01": "src-a", "aws:t:b:01": "src-b"}[doc_id]
+
+        tool, _ = _shared_key_tool(resolver)
+        ctx = AccumulatedContext()
+        ctx.add(await tool.invoke(namespace=NS, doc_id="aws:t:a:01"))
+        ctx.add(await tool.invoke(namespace=NS, doc_id="aws:t:b:01"))
+        windows = [c for c in ctx.chunks if c.chunk_id.startswith("doc:")]
+        assert len(windows) == 2
+        joined = "".join(c.text for c in windows)
+        assert "ANNUAL REPORT FROM A" in joined and "ANNUAL REPORT FROM B" in joined
+
+    @pytest.mark.asyncio
+    async def test_a_doc_id_read_anchors_only_on_its_own_sources_passages(self):
+        # B's file holds both passages' wording, A's passage at about 5k and B's at
+        # about 25k. With A's passage listed first, a key-only anchor pool would
+        # centre the window on A's wording; bound to B, it centres on B's.
+        a_text, b_text = "The audit committee approved the plan", "The revenue budget is 300 million"
+        b_doc = _filler(5_000) + a_text + " " + _filler(20_000) + b_text + " " + _filler(5_000)
+        s3 = FakeS3({("bucket-a", _SHARED_KEY): b"ANNUAL REPORT FROM A", ("bucket-b", _SHARED_KEY): b_doc.encode()})
+
+        async def resolver(namespace, doc_id):
+            return _SHARED_KEY, {"aws:t:a:01": "src-a", "aws:t:b:01": "src-b"}[doc_id]
+
+        tool = ReadDocumentTool(
+            FakeRegistry(sources=[_SRC_A, _SRC_B]), s3_client=s3, source_key_resolver=resolver
+        ).anchored_variant()
+        ctx = AccumulatedContext()
+        for doc_id, text in (("aws:t:a:01", a_text), ("aws:t:b:01", b_text)):
+            ctx.chunks.append(ChunkResult(chunk_id=f"c-{doc_id}", text=text, source_doc=doc_id, relevance_score=0.0))
+        ctx.add_document_matches(
+            [
+                {
+                    "source_key": _SHARED_KEY,
+                    "source_id": "aws:t:a:01",
+                    "snippets": [{"text": a_text}],
+                    "rank_key": (2,),
+                },
+                {
+                    "source_key": _SHARED_KEY,
+                    "source_id": "aws:t:b:01",
+                    "snippets": [{"text": b_text}],
+                    "rank_key": (1,),
+                },
+            ]
+        )
+        result = await tool.invoke(
+            namespace=NS, doc_id="aws:t:b:01", max_chars=4000, accumulated_context=ctx, sub_question="q"
+        )
+        item = result.items[0]
+        assert s3.calls[-1]["Bucket"] == "bucket-b"
+        assert item["offset"] < b_doc.index(b_text) < item["end"]
+        assert not item["offset"] < b_doc.index(a_text) < item["end"]
+
+    @pytest.mark.asyncio
+    async def test_doc_source_id_matching_no_source_is_refused_without_s3(self):
+        # The passage's ingest source id names a source that is not (or no longer)
+        # registered. The read must be refused WITHOUT any S3 call and WITHOUT the
+        # ambiguity message — a wrong id must never fall back to a bucket.
+        async def resolver(namespace, doc_id):
+            return _SHARED_KEY, "src-zzz"
+
+        tool, s3 = _shared_key_tool(resolver)
+        result = await tool.invoke(namespace=NS, doc_id="aws:t:z:01")
+        assert not result.chunks
+        assert s3.calls == []
+        assert "more than one source" not in result.detail
+        assert "no longer registered" in result.detail
+
+    @pytest.mark.asyncio
+    async def test_doc_source_id_against_an_idless_source_is_refused_not_fallen_back(self):
+        # A single source record carrying no id, and a resolver that reports a
+        # non-empty doc_source_id. The id matches no registered source, so the read
+        # is REFUSED (never silently falls back to the one bucket).
+        idless = {"sourceType": "DOCUMENTS", "sourceBucketArn": "arn:aws:s3:::bucket-a", "s3Prefixes": ["reports/"]}
+        s3 = FakeS3({("bucket-a", _SHARED_KEY): b"ANNUAL REPORT FROM A"})
+
+        async def resolver(namespace, doc_id):
+            return _SHARED_KEY, "src-x"
+
+        tool = ReadDocumentTool(FakeRegistry(sources=[idless]), s3_client=s3, source_key_resolver=resolver)
+        result = await tool.invoke(namespace=NS, doc_id="aws:t:x:01")
+        assert not result.chunks
+        assert s3.calls == []
+        assert "no longer registered" in result.detail
+
+    def test_malformed_resolution_is_a_logged_miss(self, monkeypatch):
+        # A resolver that breaks its contract (returns a dict/list, or a tuple
+        # whose key is not a string) resolves to a miss AND is logged, so it does
+        # not look like a plain missing document.
+        from coa_serve.tier3.agentic.tools import document_tool as dt
+
+        logged: list[str] = []
+        monkeypatch.setattr(dt.logger, "warning", lambda event, **kw: logged.append(event))
+        assert ReadDocumentTool._normalize_resolution({"key": _SHARED_KEY}) == ("", "")
+        assert ReadDocumentTool._normalize_resolution([_SHARED_KEY]) == ("", "")
+        assert ReadDocumentTool._normalize_resolution((None, "src-a")) == ("", "")
+        assert logged == ["read_document_doc_id_resolution_malformed"] * 3
+        # A real miss (None / empty tuple of strings) is NOT logged as malformed.
+        logged.clear()
+        assert ReadDocumentTool._normalize_resolution(None) == ("", "")
+        assert ReadDocumentTool._normalize_resolution(("", "")) == ("", "")
+        assert logged == []
+
+
+# ── a read by source_key is recognised on a sourced match ──────────
+
+
+class TestSourceKeyReadMarksSourcedMatch:
+    # A find_documents match carries BOTH a graph source id and (for a key one
+    # source owns) its bucket. A read by source_key records its window under the
+    # bucket, not the source id, so the match must recognise it by the bucket —
+    # otherwise the planner keeps seeing "not read yet" and the partial-read guard
+    # never fires, in every namespace.
+
+    def test_bucket_recognises_a_source_key_window_source_id_alone_misses(self):
+        window = ChunkResult(
+            chunk_id=f"doc:{BUCKET}/{KEY}@0",
+            text=f"[Source document {KEY}: characters 0-100 of 300]\nx",
+            source_doc=KEY,
+            relevance_score=1.0,
+        )
+        # source_id only (no bucket): the bucket-recorded window is NOT recognised.
+        assert match_already_read({"source_key": KEY, "source_id": "aws:graph:1"}, [window]) is False
+        # With the owning bucket carried on the match, it is.
+        assert match_already_read({"source_key": KEY, "source_id": "aws:graph:1", "bucket": BUCKET}, [window]) is True
+
+    @pytest.mark.asyncio
+    async def test_source_key_read_fires_the_partial_read_guard(self):
+        tool, _ = _tool("Z" * 30_000)  # 30k document, default 12k window -> partial
+        result = await tool.invoke(namespace=NS, source_key=KEY)
+        window = result.chunks[0]
+        assert window.chunk_id == f"doc:{BUCKET}/{KEY}@0"  # recorded under the bucket
+
+        match = {"source_key": KEY, "source_id": "aws:graph:1", "bucket": BUCKET}
+        assert match_already_read(match, [window]) is True
+        assert match_window_coverage(match, [window]) == (DEFAULT_MAX_CHARS, 30_000)
+
+        ctx = AccumulatedContext(document_matches=[match])
+        ctx.sufficiency_guards = True
+        ctx.chunks.append(window)
+        reason = insufficiency_reason(ctx)
+        assert KEY in reason and f"offset {DEFAULT_MAX_CHARS}" in reason
 
 
 # ── anchored reading (options.readDocumentAnchor) ──────────────────
@@ -1136,7 +1775,9 @@ class TestAnchoredReadDocument:
         tool, _ = _anchored(doc)
         ctx = AccumulatedContext()
         ctx.chunks.append(_graphrag_chunk("c1", KEY, "retained invoice count at November month-end"))
-        ctx.chunks.append(ChunkResult(chunk_id=f"doc:{KEY}@18000", text="[hdr]\nx", source_doc=KEY, relevance_score=1))
+        ctx.chunks.append(
+            ChunkResult(chunk_id=f"doc:{BUCKET}/{KEY}@18000", text="[hdr]\nx", source_doc=KEY, relevance_score=1)
+        )
         result = await tool.invoke(namespace=NS, source_key=KEY, offset=0, max_chars=2000, accumulated_context=ctx)
         assert result.items[0]["offset"] == 0 and "anchor_method" not in result.items[0]
 
@@ -1328,7 +1969,7 @@ class TestPrefetchReads:
         ctx, trace = await _read_top(reg, _gathered(), k=2)
         assert sorted(c["Key"] for c in s3.calls) == ["docs/a.txt", "docs/b.txt"]
         # Windows first, in document-rank order (b has 2 chunks), then the chunks.
-        assert [c.chunk_id for c in ctx.chunks[:2]] == ["doc:docs/b.txt@0", "doc:docs/a.txt@0"]
+        assert [c.chunk_id for c in ctx.chunks[:2]] == [f"doc:{BUCKET}/docs/b.txt@0", f"doc:{BUCKET}/docs/a.txt@0"]
         assert ctx.chunks[0].text.endswith("BBB text")
         assert len(ctx.chunks) == 6
         assert [s.status for s in trace.steps if s.step == "prefetch_read_documents"] == ["success"]
@@ -1387,6 +2028,40 @@ class TestPrefetchReads:
         step = [s for s in trace.steps if s.step == "prefetch_read_documents"][0]
         assert step.status == "error" and "not read" in step.detail
         assert s3.calls == []
+
+    @pytest.mark.asyncio
+    async def test_degraded_read_is_recorded_on_the_context(self, bind_run_view):
+        bind_run_view(RunVisibility.unavailable("read failed"), namespace=NS)
+        reg, s3 = _doc_registry({"docs/a.txt": "AAA"})
+        ctx, _ = await _read_top(reg, [_graphrag_chunk("a1", "docs/a.txt", "A")], k=1)
+        assert ctx.degraded_sources == [{"source": READ_TOOL, "reason": "source_inventory_unavailable"}]
+        assert s3.calls == []
+
+    async def test_reads_both_same_key_documents_via_their_doc_ids(self):
+        # Two DOCUMENTS sources on different buckets hold the SAME key, surfaced by
+        # retrieval as two chunks sharing the header key but carrying distinct
+        # toolkit doc ids. The bare key is ambiguous; passing each document's doc_id
+        # binds the read to its own bucket, so BOTH are read (before, neither was).
+        key = "reports/annual.txt"
+        s3 = FakeS3({("bucket-a", key): b"REPORT A", ("bucket-b", key): b"REPORT B"})
+
+        async def resolver(namespace, doc_id):
+            return key, {"aws:t:a:01": "src-a", "aws:t:b:01": "src-b"}[doc_id]
+
+        reg = _registry_with(
+            ReadDocumentTool(FakeRegistry(sources=[_SRC_A, _SRC_B]), s3_client=s3, source_key_resolver=resolver)
+        )
+
+        def _chunk(cid: str, doc_id: str) -> ChunkResult:
+            text = f'{{\n  "source": "{key} (annual.txt, ds, ns)",\n  "topic": "T",\n  "statements": []\n}}'
+            return ChunkResult(chunk_id=cid, text=text, source_doc=doc_id, relevance_score=0.5)
+
+        ctx, _ = await _read_top(reg, [_chunk("a1", "aws:t:a:01"), _chunk("b1", "aws:t:b:01")], k=2)
+        assert sorted(c["Bucket"] for c in s3.calls) == ["bucket-a", "bucket-b"]
+        windows = [c for c in ctx.chunks if c.chunk_id.startswith("doc:")]
+        assert len(windows) == 2
+        joined = "".join(c.text for c in windows)
+        assert "REPORT A" in joined and "REPORT B" in joined
 
 
 class _FakeClock:

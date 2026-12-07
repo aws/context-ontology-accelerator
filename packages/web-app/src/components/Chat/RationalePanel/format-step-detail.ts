@@ -7,11 +7,18 @@ import {
   type AppMessageValues,
 } from "../../../i18n/appMessages";
 import type { AppTranslate } from "../../../i18n/LocaleProvider";
+import { isRecord } from "@utils/type-guards";
 
 /**
  * Per-step-type formatters that convert structured detail objects
  * from the backend into human-readable sentences for the execution plan.
  */
+
+import {
+  countText,
+  shaclRulesLabel,
+  skipReasonText,
+} from "@components/Chat/shacl-summary";
 
 type DetailRecord = Record<string, unknown>;
 type Formatter = (detail: DetailRecord, t: AppTranslate) => string;
@@ -27,6 +34,7 @@ const ERROR_CODE_LABELS: Readonly<Record<string, AppMessage>> = {
   vkg_translation_error: "Ontop could not translate the SPARQL to SQL",
   no_tables_retrieved: "no matching tables found",
   query_execution_error: "query execution failed",
+  query_column_missing: "a column the query reads is not in the source",
   firewall_error: "firewall check failed",
   unsafe_sql: "generated SQL was not a safe SELECT",
   empty_sql: "the model returned no SQL",
@@ -52,6 +60,9 @@ const SPARQL_FIREWALL_RULES: Readonly<Record<string, AppMessage>> = {
   F2_graph_scope: "the query reached outside the source's graph",
   F3_result_bound: "the result could not be bounded",
   F4_fail_closed: "the query could not be checked safely",
+  F5_federated: "federated (SERVICE) queries are not allowed",
+  F6_work_bound: "the query could not carry the graph store's time limit",
+  F7_grant: "the query reads a property your access does not include",
 };
 
 function humanizeError(value: unknown, t: AppTranslate): string {
@@ -138,7 +149,188 @@ const _executeFormatter: Formatter = (d, t) => {
   return msg;
 };
 
+/** A graph value for display: an IRI by its last path segment, anything else as written. */
+function graphValue(value: unknown): string {
+  const text = String(value);
+  return /^https?:\/\//.test(text) ? text.split(/[/#]/).pop() || text : text;
+}
+
+interface GraphCallSegment {
+  readonly segment?: string;
+  readonly params?: Readonly<Record<string, unknown>>;
+  readonly polarity?: string;
+}
+
+interface GraphCallGroup {
+  readonly logic?: string;
+  readonly segments?: readonly GraphCallSegment[];
+}
+
+interface GraphCall {
+  readonly entity?: string;
+  readonly segments?: readonly GraphCallSegment[];
+  readonly segmentLogic?: string;
+  readonly segmentGroups?: readonly GraphCallGroup[];
+  readonly read?: string;
+  readonly groupBy?: readonly { readonly field?: string }[];
+}
+
+const optionalText = (value: unknown) =>
+  value === undefined || typeof value === "string";
+
+/** Absent, or a list whose every item passes ``item``. */
+const optionalListOf = (value: unknown, item: (v: unknown) => boolean) =>
+  value === undefined || (Array.isArray(value) && value.every(item));
+
+const isGraphCallSegment = (value: unknown): value is GraphCallSegment =>
+  isRecord(value) &&
+  optionalText(value.segment) &&
+  optionalText(value.polarity) &&
+  (value.params === undefined || isRecord(value.params));
+
+const isGraphCallGroup = (value: unknown): value is GraphCallGroup =>
+  isRecord(value) &&
+  optionalText(value.logic) &&
+  optionalListOf(value.segments, isGraphCallSegment);
+
+/** A graph call as the trace carries it, with every list it reads being one. */
+function isGraphCall(value: unknown): value is GraphCall {
+  return (
+    isRecord(value) &&
+    optionalText(value.entity) &&
+    optionalText(value.segmentLogic) &&
+    optionalText(value.read) &&
+    optionalListOf(value.segments, isGraphCallSegment) &&
+    optionalListOf(value.segmentGroups, isGraphCallGroup) &&
+    optionalListOf(value.groupBy, (g) => isRecord(g) && optionalText(g.field))
+  );
+}
+
+function graphSegment(s: GraphCallSegment, t: AppTranslate): string {
+  const params = Object.entries(s.params ?? {})
+    .map(([k, v]) => `${k} = ${graphValue(v)}`)
+    .join(", ");
+  return `${s.polarity === "exclude" ? t("not ") : ""}${s.segment ?? t("a segment")}${params ? ` (${params})` : ""}`;
+}
+
+const joiner = (logic: string | undefined, t: AppTranslate) =>
+  logic === "OR" ? t(" or ") : t(" and ");
+
+/** The call's conditions as read: a flat call in order; a grouped one positives and groups, then exclusions. */
+function graphConditions(call: GraphCall, t: AppTranslate): string {
+  const top = call.segments ?? [];
+  const groups = call.segmentGroups ?? [];
+  if (groups.length === 0)
+    return top
+      .map((s) => graphSegment(s, t))
+      .join(joiner(call.segmentLogic, t));
+  const bracketed = groups.map((g) =>
+    t("({segments})", {
+      segments: (g.segments ?? [])
+        .map((s) => graphSegment(s, t))
+        .join(joiner(g.logic, t)),
+    }),
+  );
+  const positive = top
+    .filter((s) => s.polarity !== "exclude")
+    .map((s) => graphSegment(s, t));
+  const excluded = top
+    .filter((s) => s.polarity === "exclude")
+    .map((s) => graphSegment(s, t));
+  return [...positive, ...bracketed, ...excluded].join(
+    joiner(call.segmentLogic, t),
+  );
+}
+
+/** "Matched appAffinity (app = youtube, minScore = 0.8) on household, counting members." */
+const _graphMatchFormatter: Formatter = (d, t) => {
+  const call = d.call;
+  if (!isGraphCall(call)) return "";
+  const hasGroups = (call.segmentGroups ?? []).length > 0;
+  if ((call.segments ?? []).length === 0 && !hasGroups) return "";
+  const joined = graphConditions(call, t);
+  const read =
+    call.read === "members" ? t("listing members") : t("counting members");
+  const groups = (call.groupBy ?? []).map((g) => g.field).filter(Boolean);
+  const grouped = groups.length
+    ? t(", grouped by {fields}", { fields: groups.join(", ") })
+    : "";
+  const entity = call.entity ? t(" on {entity}", { entity: call.entity }) : "";
+  return t("Matched {segments}{entity}, {read}{grouped}.", {
+    segments: joined,
+    entity,
+    read,
+    grouped,
+  });
+};
+
+/** "COA EvaluateMetrics answered ok (1 execution) as alice@example.com." */
+const _evaluateFormatter: Formatter = (d, t) => {
+  if (!d.engineStatus) return "";
+  const n = Number(d.answerExecutions ?? 0);
+  const as = d.principal
+    ? t(" as {principal}", { principal: String(d.principal) })
+    : "";
+  return t(
+    n === 1
+      ? "COA EvaluateMetrics answered {status} ({count} execution){as}."
+      : "COA EvaluateMetrics answered {status} ({count} executions){as}.",
+    { status: String(d.engineStatus), count: String(n), as },
+  );
+};
+
+/** The text of a shacl_validate step that ran (violations, or what passed). */
+function shaclRanText(d: DetailRecord, t: AppTranslate): string {
+  const isGraph =
+    d.source === "tier3-graph" || d.instancesValidated !== undefined;
+  const count = isGraph
+    ? Number(d.instancesValidated ?? 0)
+    : Number(d.rowsValidated ?? 0);
+  const units = countText(count, isGraph ? "instance" : "row", t);
+  const violations = Number(d.violationCount ?? 0);
+  const constraints = Number(d.constraintsChecked ?? 0);
+  const rules = Number(d.rulesChecked ?? 0);
+  const counted = constraints > 0 || rules > 0;
+  const checked = shaclRulesLabel(
+    { constraintsChecked: constraints, rulesChecked: rules },
+    t,
+  );
+  if (violations > 0) {
+    const warnings = countText(violations, "rule warning", t);
+    const values = { warnings, units, rules: checked };
+    // Row path keeps the "(rows still returned)" reassurance (the answer did
+    // include those rows); graph path has no rows to return, so it is omitted.
+    // Older traces carry no rule counts — drop the "checked" clause then.
+    if (isGraph) {
+      return counted
+        ? t("{warnings} across {units}; {rules} checked.", values)
+        : t("{warnings} across {units}.", values);
+    }
+    return counted
+      ? t(
+          "{warnings} across {units} (rows still returned); {rules} checked.",
+          values,
+        )
+      : t("{warnings} across {units} (rows still returned).", values);
+  }
+  const partial = typeof d.partialError === "string" && d.partialError;
+  if (partial) {
+    return counted
+      ? t("{rules} checked across {units}.", { rules: checked, units })
+      : t("Rules checked across {units}.", { units });
+  }
+  if (counted) {
+    return t("{rules} checked across {units} — all passed.", {
+      rules: checked,
+      units,
+    });
+  }
+  return t("Rules checked across {units} — all passed.", { units });
+}
+
 const stepFormatters: Record<string, Formatter> = {
+  "t1.graph_match": _graphMatchFormatter,
+  "t1.evaluate": _evaluateFormatter,
   "t1.metric_match": (d, t) => {
     // Tier-1 matched a metric but the question carried a qualifier the metric's
     // fixed SQL cannot express (a filter, grouping, or time window), so it
@@ -238,6 +430,17 @@ const stepFormatters: Record<string, Formatter> = {
     // Ontop SPARQL→SQL translation. On failure this is what triggers the retry.
     // Suppress a bare exception class name (no user value); the base message
     // already explains the failure.
+    // Serve refused a translation made against the mapping of another ontology
+    // version (the VKG reloads after a deploy): not a translation failure.
+    if (d.error === "vkg_version_skew") {
+      return t(
+        "The VKG still serves {vkgVersion}; the ontology is {ontologyVersion}.",
+        {
+          vkgVersion: String(d.vkgVersion ?? ""),
+          ontologyVersion: String(d.ontologyVersion ?? ""),
+        },
+      );
+    }
     if (d.error) {
       return isRawExceptionName(d.error)
         ? t("Ontop could not translate SPARQL to SQL.")
@@ -393,6 +596,43 @@ const stepFormatters: Record<string, Formatter> = {
       ? t("Chose {strategy}.", { strategy: String(friendly) })
       : t("Strategy selected.");
   },
+
+  shacl_validate: (d, t) => {
+    // runtime SHACL validation. Two sources with different units:
+    //  - ROW path (Tier-1/Tier-2 structured): detail has {rowsValidated, ...} and
+    //    the offending UNIT is a returned row ("across N rows (rows still returned)").
+    //  - GRAPH path (Tier-3 unstructured): detail has {instancesValidated, source:
+    //    "tier3-graph"} — there are NO rows (the answer is synthesized prose), so
+    //    the offending unit is a validated namespace INSTANCE; use instance wording
+    //    and omit the "rows still returned" clause.
+    // A SKIP must never read as a clean pass — surface the honest reason first.
+    if (typeof d.skipReason === "string" && d.skipReason) {
+      return t("Rules: validation skipped — {reason}.", {
+        reason: skipReasonText(d.skipReason, d, t),
+      });
+    }
+    const summary = shaclRanText(d, t);
+    // One plugin errored or timed out: what is shown is only part of the rules.
+    if (typeof d.partialError === "string" && d.partialError) {
+      return t("{summary} Some rules could not be checked — {reason}.", {
+        summary,
+        reason: skipReasonText(d.partialError, d, t),
+      });
+    }
+    return summary;
+  },
+  shacl_blocking: (d, t) => {
+    // strict-mode blocking. Detail: {blocking, rowsWithheld, rowsReturned}.
+    const withheld = Number(d.rowsWithheld ?? 0);
+    const returned = Number(d.rowsReturned ?? 0);
+    return t(
+      "{withheld} suppressed — did not satisfy rules (strict mode); {returned} returned.",
+      {
+        withheld: countText(withheld, "row", t),
+        returned: countText(returned, "conforming row", t),
+      },
+    );
+  },
 };
 
 /** Human-friendly names for the Tier-2 strategy identifiers. */
@@ -410,9 +650,12 @@ function strategyFailedDetail(d: DetailRecord, t: AppTranslate): string {
     );
   }
   if (typeof d.reason === "string" && d.reason.startsWith("sparql_")) {
-    return t(`Abandoned — {reason}.`, {
-      reason: humanizeError(d.reason, t),
-    });
+    return t("Abandoned — {reason}.", { reason: humanizeError(d.reason, t) });
+  }
+  if (d.reason === "degenerate_no_mapping") {
+    return t(
+      "The query matched no mapping in the ontology, so it carried no data — trying another approach.",
+    );
   }
   if (d.reason === "empty_low_confidence") {
     const conf =
@@ -474,6 +717,8 @@ const STEP_FALLBACKS = {
   "t2.sparql.failed": "NL→SPARQL strategy abandoned.",
   "t2.strategy_selected": "Strategy selected.",
   "routing.select": "Intent routed.",
+  shacl_validate: "Result rows validated against rules.",
+  shacl_blocking: "Non-conforming rows withheld from the answer (strict mode).",
 } satisfies Record<string, AppMessage>;
 
 /**

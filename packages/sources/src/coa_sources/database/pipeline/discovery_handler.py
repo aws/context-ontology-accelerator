@@ -49,6 +49,7 @@ from coa_control_plane_server.models.source_status import SourceStatus
 from coa_control_plane_server.models.source_sub_type import SourceSubType
 
 from coa_sources.client_errors import CLIENT_SAFE_FLAG, client_safe_error, is_client_safe
+from coa_sources.database.connector_binding import ConnectorBindingError, require_connector_namespace_binding
 from coa_sources.database.connectors import (
     MetadataConnector,
     get_connector,
@@ -67,7 +68,7 @@ from coa_sources.database.rescan import (
 )
 from coa_sources.database.rescan_backup import BACKUP_SCAN_JOB_FIELD, backup_s3_key, build_rescan_backup
 from coa_sources.database.scan_run import scan_run_fence
-from coa_sources.database.secret_binding import require_secret_namespace_binding
+from coa_sources.database.secret_binding import SecretNamespaceBindingError, require_secret_namespace_binding
 from coa_sources.database.sub_types import CONNECTOR_BACKED_SUB_TYPES
 
 logger = logging.getLogger(__name__)
@@ -553,13 +554,27 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         # newer run) is expected and logged at INFO; any other DynamoDB error is logged
         # with the IDs. The original discovery error is still raised below.
         try:
+            failure_fields: dict[str, Any] = {
+                "status": SourceStatus.SCAN_FAILED,
+                "lastScanJobId": scan_job_sk,
+                "lastScanAt": datetime.now(UTC).isoformat(),
+            }
+            # A non-retryable (definite) secret-binding refusal means the secret is
+            # no longer bound to this namespace: its tag is absent, malformed, or
+            # does not list the namespace, the ARN is malformed, or DescribeSecret
+            # was refused outright (AccessDenied/ResourceNotFound). Clear `queryable`
+            # so serve stops routing to the source at once — a shared or re-bound
+            # secret can otherwise keep the IAM grant alive, so leaving the row
+            # queryable would let the removed namespace keep reading it (both the
+            # direct-JDBC and Athena federation routes consult `queryable`). A
+            # retryable verdict (an unresolved deployment account, or a throttled,
+            # timed-out or 5xx DescribeSecret) is an infrastructure hiccup, not a
+            # revocation, so it leaves the flag alone for the next scan.
+            if isinstance(exc, SecretNamespaceBindingError) and not exc.verdict.retryable:
+                failure_fields["queryable"] = False
             _get_ds_dao().update(
                 key=source_key,
-                update_fields={
-                    "status": SourceStatus.SCAN_FAILED,
-                    "lastScanJobId": scan_job_sk,
-                    "lastScanAt": datetime.now(UTC).isoformat(),
-                },
+                update_fields=failure_fields,
                 **scan_run_fence(scan_job_sk),
             )
         except ClientError as write_exc:
@@ -705,6 +720,33 @@ def _discover(
             cross_account_role_arn=connector_config["cross_account_role_arn"],
         )
         connector_config["lf_self_grant_allowed"] = True
+
+    # Re-check a CUSTOM_CONNECTOR's namespace binding from the STORED ARN before the
+    # Lambda is invoked; see coa_sources.database.connector_binding for the rule and the
+    # three enforcement points. DATABRICKS_SQL_WAREHOUSE is bound through the customer's
+    # role, not a per-function tag, so it is excluded here.
+    if item.get("sourceSubType") == SourceSubType.CUSTOM_CONNECTOR:
+        try:
+            require_connector_namespace_binding(config.get("connectorFunctionArn"), namespace_id, datasource_id)
+        except ConnectorBindingError:
+            # Write queryable:false (serve gates on that attribute, not status) then
+            # re-raise. If the write itself fails, serve keeps routing to the catalog,
+            # so log it tied to the source rather than dropping it — then still re-raise
+            # the binding error so the scan fails with the steward-facing message.
+            source_id = datasource_id.removeprefix("DS#")
+            try:
+                _get_ds_dao().update(
+                    key={"PK": f"NS#{namespace_id}", "SK": f"SRC#{source_id}"},
+                    update_fields={"queryable": False},
+                    condition="attribute_exists(PK)",
+                )
+            except ClientError:
+                logger.warning(
+                    "custom_connector_disable_failed",
+                    extra={"namespace_id": namespace_id, "datasource_id": datasource_id},
+                    exc_info=True,
+                )
+            raise
 
     validate_start = time.monotonic()
     test_result = connector.test_connection(connector_config)

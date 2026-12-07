@@ -217,9 +217,46 @@ export class VkgStack extends SCLStack {
       },
     });
 
-    // S3 read for ontology artifacts (all namespaces — per-namespace services
-    // also use this role and scope to their prefix via ONTOLOGY_PREFIX env var).
-    this.ontologyBucket.grantRead(taskDef.taskRole, "ontologies/*");
+    // Per-namespace isolation. Each namespace's VKG task runs under its own task
+    // role, created by the reload Lambda, whose S3 read is scoped to
+    // ontologies/<namespace>/latest/*. The template task role above is never used
+    // to run a task — the reload Lambda registers every revision with the
+    // per-namespace role — so it is left with no ontology access at all.
+    //
+    // A single tag-conditioned role cannot isolate namespaces here: ECS task-role
+    // sessions cannot carry per-task principal tags, so aws:PrincipalTag/namespace
+    // conditions have nothing to match. The reload Lambda therefore creates one
+    // role per namespace. This permissions boundary caps every such role to
+    // read-only access on the ontology bucket, so even a bug in a per-namespace
+    // inline policy — or a compromised reload Lambda — can never grant write
+    // access or reach another bucket. The reload Lambda's iam:CreateRole grant
+    // below requires exactly this boundary (iam:PermissionsBoundary condition).
+    const vkgTaskRoleBoundary = new iam.ManagedPolicy(
+      this,
+      "VkgTaskRoleBoundary",
+      {
+        managedPolicyName: this.prefixed("vkg-task-boundary"),
+        description:
+          "Permissions boundary for per-namespace VKG task roles: read-only on the ontology bucket, nothing else.",
+        statements: [
+          new iam.PolicyStatement({
+            sid: "OntologyObjectRead",
+            actions: ["s3:GetObject"],
+            resources: [this.ontologyBucket.arnForObjects("ontologies/*")],
+          }),
+          new iam.PolicyStatement({
+            sid: "OntologyBucketList",
+            actions: ["s3:ListBucket"],
+            resources: [this.ontologyBucket.bucketArn],
+            conditions: { StringLike: { "s3:prefix": ["ontologies/*"] } },
+          }),
+        ],
+      },
+    );
+    // Strict name prefix the reload Lambda (create) and the deletion pipeline
+    // (delete) are scoped to. Keep it in step with _vkg_task_role_name() in
+    // lambda/vkg-reload/index.py and cleanup.py in the control-plane package.
+    const perNamespaceTaskRoleArn = `arn:aws:iam::${this.account}:role/${resourcePrefix}-vkg-task-*`;
 
     // CreateLogGroup: awslogs-create-group recreates a deleted group.
     taskDef.executionRole!.addToPrincipalPolicy(
@@ -248,13 +285,8 @@ export class VkgStack extends SCLStack {
       }),
     );
 
-    // Allow inbound traffic on the container port from within the VPC
-    // (per-namespace VKG services use this security group)
-    ecsSecurityGroup.addIngressRule(
-      ec2.Peer.ipv4(vpc.vpcCidrBlock),
-      ec2.Port.tcp(this.containerPort),
-      "Allow VKG SPARQL translation from VPC",
-    );
+    // Ingress on the container port is granted to the serve runtime's security
+    // group by ServeStack (VkgIngress), the only VKG client.
 
     // SSM: VKG container image URI (source of truth for reload Lambda)
     const ontopContainer = taskDef.findContainer(this.prefixed("ontop"))!;
@@ -270,12 +302,18 @@ export class VkgStack extends SCLStack {
 
     // Ontology Reload (EventBridge → Lambda → ECS forceNewDeployment)
     // Reserved concurrency bounds this function's blast radius (it drives ECS
-    // service updates and is effectively serial). Configurable via
-    // `lambda_reserved_concurrency`; `0`/undefined omits the reservation so the
-    // stack deploys on reduced-quota accounts (see resolveLambdaReservedConcurrency).
+    // service updates). It is NOT serial: up to that many invocations (5 by
+    // default) run at once, so a deploy's and a delete's events for the same
+    // namespace can overlap; the handler decides from the files in latest/ and
+    // re-reads them after every action. The sweep's per-namespace invocations
+    // share the same limit; Lambda queues and retries the throttled ones.
+    // Configurable via `lambda_reserved_concurrency`; `0`/undefined omits the
+    // reservation so the stack deploys on reduced-quota accounts (see
+    // resolveLambdaReservedConcurrency).
     const reservedConcurrency = resolveLambdaReservedConcurrency(this.node);
+    const reloadFnName = this.prefixed("vkg-reload");
     const reloadFn = new lambda.Function(this, "VkgReloadFn", {
-      functionName: this.prefixed("vkg-reload"),
+      functionName: reloadFnName,
       runtime: lambda.Runtime.PYTHON_3_12,
       handler: "index.handler",
       code: lambda.Code.fromAsset("lambda/vkg-reload"),
@@ -283,8 +321,8 @@ export class VkgStack extends SCLStack {
         CLUSTER_ARN: this.cluster.clusterArn,
         RESOURCE_PREFIX: resourcePrefix,
         CLOUD_MAP_NAMESPACE_ID: namespace.namespaceId,
-        VKG_TASK_ROLE_ARN: taskDef.taskRole.roleArn,
         VKG_EXECUTION_ROLE_ARN: taskDef.executionRole!.roleArn,
+        VKG_TASK_ROLE_BOUNDARY_ARN: vkgTaskRoleBoundary.managedPolicyArn,
         ONTOLOGY_BUCKET: this.ontologyBucket.bucketName,
         PRIVATE_SUBNET_IDS: vpc
           .selectSubnets({ subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS })
@@ -295,11 +333,9 @@ export class VkgStack extends SCLStack {
         VKG_TASK_MEMORY: String(memoryLimitMiB),
         VKG_ONTOP_JAVA_ARGS: ontopJavaArgs,
       },
-      // The sweep reconciles every namespace in one invocation (~1 s per
-      // service to move), so it needs more than the 30 s default once a
-      // deployment has a few dozen namespaces. Services already on the latest
-      // image digest are skipped, so a timed-out sweep converges on the async
-      // retry.
+      // A sweep run lists the services and invokes this function once per
+      // namespace, which grows with the namespace count, and one namespace's
+      // run may act on latest/ up to four times; 2 minutes leaves room for both.
       timeout: cdk.Duration.minutes(2),
       reservedConcurrentExecutions: reservedConcurrency,
       logRetention: logs.RetentionDays.ONE_MONTH,
@@ -361,6 +397,18 @@ export class VkgStack extends SCLStack {
     );
     reloadFn.addToRolePolicy(
       new iam.PolicyStatement({
+        // The sweep invokes this function once per namespace. The ARN is built
+        // from the literal name: reloadFn.functionArn here (or grantInvoke on
+        // itself) would make the function's role policy depend on the function,
+        // which already depends on that policy: a circular dependency.
+        actions: ["lambda:InvokeFunction"],
+        resources: [
+          `arn:aws:lambda:${this.region}:${this.account}:function:${reloadFnName}`,
+        ],
+      }),
+    );
+    reloadFn.addToRolePolicy(
+      new iam.PolicyStatement({
         // Deregister/List have no resource type. The handler deregisters only
         // revisions of a namespace's own family that a newer one replaced.
         actions: [
@@ -375,10 +423,52 @@ export class VkgStack extends SCLStack {
     reloadFn.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ["iam:PassRole"],
-        resources: [taskDef.taskRole.roleArn, taskDef.executionRole!.roleArn],
+        resources: [taskDef.executionRole!.roleArn, perNamespaceTaskRoleArn],
         conditions: {
           StringEquals: { "iam:PassedToService": "ecs-tasks.amazonaws.com" },
         },
+      }),
+    );
+    // Create each namespace's own task role. The iam:PermissionsBoundary
+    // condition means the Lambda can only ever create a role that carries the
+    // read-only ontology boundary above, so a created role can never exceed it.
+    reloadFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: "CreateVkgTaskRole",
+        actions: ["iam:CreateRole"],
+        resources: [perNamespaceTaskRoleArn],
+        conditions: {
+          StringEquals: {
+            "iam:PermissionsBoundary": vkgTaskRoleBoundary.managedPolicyArn,
+          },
+        },
+      }),
+    );
+    // CreateRole with tags is also authorized as iam:TagRole, whose request
+    // has no iam:PermissionsBoundary key, so TagRole cannot share the
+    // statement above: there every CreateRole was denied. The Lambda may set
+    // only the two tags it writes, on the per-namespace roles; nothing grants
+    // access by these tags.
+    reloadFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: "TagVkgTaskRole",
+        actions: ["iam:TagRole"],
+        resources: [perNamespaceTaskRoleArn],
+        conditions: {
+          "ForAllValues:StringEquals": {
+            "aws:TagKeys": ["component", "namespace"],
+          },
+        },
+      }),
+    );
+    // Attach the namespace-scoped inline policy (ontologies/<ns>/latest/*) to a
+    // per-namespace task role, and read it back when it already exists. Deleting
+    // the role on teardown is the deletion pipeline's job, not this Lambda's.
+    reloadFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: "ManageVkgTaskRolePolicy",
+        actions: ["iam:PutRolePolicy", "iam:GetRole"],
+        resources: [perNamespaceTaskRoleArn],
       }),
     );
     reloadFn.addToRolePolicy(
@@ -401,6 +491,49 @@ export class VkgStack extends SCLStack {
         ],
       }),
     );
+    // A reload checks for existing scaling first; neither action has a resource type.
+    reloadFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: [
+          "application-autoscaling:DescribeScalableTargets",
+          "application-autoscaling:DescribeScalingPolicies",
+        ],
+        resources: ["*"],
+      }),
+    );
+    // Application Auto Scaling creates its ECS service-linked role on the first
+    // RegisterScalableTarget in an account, with the caller's permissions; without
+    // this, scaling fails in a fresh account. Not an AWS::IAM::ServiceLinkedRole
+    // in CDK: that fails to deploy where the role already exists.
+    reloadFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["iam:CreateServiceLinkedRole"],
+        resources: [
+          `arn:aws:iam::${this.account}:role/aws-service-role/ecs.application-autoscaling.amazonaws.com/AWSServiceRoleForApplicationAutoScaling_ECSService`,
+        ],
+        conditions: {
+          StringEquals: {
+            "iam:AWSServiceName": "ecs.application-autoscaling.amazonaws.com",
+          },
+        },
+      }),
+    );
+    // Target tracking creates its alarms (TargetTracking-<resource id>-AlarmHigh/
+    // Low-<uuid>) with the caller's permissions first; without these it falls
+    // back to the service-linked role after an AccessDenied. Scoped to this
+    // cluster's per-namespace services.
+    reloadFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: [
+          "cloudwatch:PutMetricAlarm",
+          "cloudwatch:DescribeAlarms",
+          "cloudwatch:DeleteAlarms",
+        ],
+        resources: [
+          `arn:aws:cloudwatch:${this.region}:${this.account}:alarm:TargetTracking-service/${this.cluster.clusterName}/${resourcePrefix}-vkg-*`,
+        ],
+      }),
+    );
     reloadFn.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ["logs:CreateLogGroup", "logs:PutRetentionPolicy"],
@@ -418,6 +551,19 @@ export class VkgStack extends SCLStack {
       }),
     );
     vkgImageParam.grantRead(reloadFn);
+    // The handler lists ontologies/{ns}/latest/ to decide between reloading and
+    // scaling to zero, and in a sweep whether the running tasks predate those
+    // files (ListObjectsV2 is authorized as s3:ListBucket), scoped to those
+    // prefixes only.
+    reloadFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:ListBucket"],
+        resources: [this.ontologyBucket.bucketArn],
+        conditions: {
+          StringLike: { "s3:prefix": ["ontologies/*/latest/*"] },
+        },
+      }),
+    );
     // PutMetricData has no resource-level scoping; restrict by metric namespace.
     reloadFn.addToRolePolicy(
       new iam.PolicyStatement({
@@ -438,7 +584,11 @@ export class VkgStack extends SCLStack {
       ruleName: this.prefixed("ontology-reload"),
       eventPattern: {
         source: [scopedSource],
-        detailType: ["ontology.published"],
+        // ``ontology.deployed`` is what ontology-engine emits when a version is
+        // deployed (or the domain ontology is deleted, with version null).
+        // ``ontology.published`` is the pre-versioning event; keep it for one
+        // release so an older ontology-engine task still triggers a reload.
+        detailType: ["ontology.deployed", "ontology.published"],
       },
       targets: [
         new targets.LambdaFunction(reloadFn, {
@@ -449,10 +599,18 @@ export class VkgStack extends SCLStack {
     });
 
     // Scheduled sweep: weekly, reconcile every per-namespace VKG service to the latest SSM
-    // image. OntologyPublishedRule only refreshes a namespace when its ontology is
-    // re-accepted, so a namespace that is never republished keeps its provision-time image.
-    // A no-op per namespace when the running tasks already have the current digest; the
-    // handler deploys with a circuit breaker and rollback, so a bad image self-heals.
+    // image. OntologyPublishedRule only refreshes a namespace when one of its versions is
+    // deployed, so a namespace that is never redeployed keeps its provision-time image.
+    // Like an event, the sweep first matches serving to the files in latest/ (scale to zero
+    // without them, back to one with them), which also repairs a lost event. A no-op for a
+    // running service whose tasks already have the current digest and were created after its
+    // files in latest/ were written, and whose revision runs as the namespace's own task
+    // role. A task created before them missed a lost or late event and is restarted, since
+    // VKG reads latest/ only at task start. The handler deploys with
+    // a circuit breaker and rollback, so a bad image self-heals. The {sweep:true} invocation
+    // only lists the services and asynchronously invokes the function once per namespace
+    // ({sweep_namespace}), so each namespace has its own timeout and retries instead of the
+    // whole sweep sharing one run.
     new events.Rule(this, "VkgReloadSweepRule", {
       ruleName: this.prefixed("vkg-reload-sweep"),
       schedule: events.Schedule.rate(cdk.Duration.days(7)),
@@ -480,6 +638,10 @@ export class VkgStack extends SCLStack {
           sweep: true,
           trigger: "deploy",
           image: ontopContainer.imageName,
+          // Bump when the sweep must reach existing namespaces on an upgrade
+          // whose image is unchanged: 1 = add missing auto-scaling, 2 = move
+          // each service onto its own task role.
+          reconcile: 2,
           ...(imageTagMayBeReused ? { deployId: randomUUID() } : {}),
         }),
       },
@@ -529,6 +691,25 @@ export class VkgStack extends SCLStack {
       metric: new cloudwatch.Metric({
         namespace: "COA/VKG",
         metricName: "ReloadFailed",
+        statistic: "Sum",
+        period: cdk.Duration.minutes(5),
+      }),
+      threshold: 1,
+      comparisonOperator:
+        cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+
+    // A namespace whose auto-scaling could not be configured stays at one task;
+    // the reload itself succeeds, so this is separate from ReloadFailed.
+    new cloudwatch.Alarm(this, "AutoScalingFailedAlarm", {
+      alarmName: this.prefixed("vkg-autoscaling-failed"),
+      alarmDescription:
+        "VKG auto-scaling could not be configured for a namespace, so its service stays at one task. See autoscaling_failed in the vkg-reload logs.",
+      metric: new cloudwatch.Metric({
+        namespace: "COA/VKG",
+        metricName: "AutoScalingFailed",
         statistic: "Sum",
         period: cdk.Duration.minutes(5),
       }),

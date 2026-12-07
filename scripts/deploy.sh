@@ -16,6 +16,14 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # CIDR for a NEW VPC (default 10.0.0.0/16; ignored-and-refused with SCL_VPC_ID;
 # never change it on an existing deployment — that replaces the VPC):
 #   SCL_VPC_CIDR=10.40.0.0/16 make deploy-dev
+# Buckets outside {prefix}-{env}-* whose S3-backed Glue tables the metric API reads (comma-separated names):
+#   SCL_METRIC_API_DATA_BUCKETS=my-glue-data-bucket make deploy-dev
+# Glue databases outside {prefix}_{env}_* whose tables the metric API reads (comma-separated names):
+#   SCL_METRIC_API_GLUE_DATABASES=sales_db make deploy-dev
+# Neptune clusters outside this deployment that graph sources live on (comma-separated cluster resource ids):
+#   SCL_GRAPH_SOURCE_NEPTUNE_CLUSTERS=cluster-ABCDEFGHIJKLMNOPQRSTUVWXYZ make deploy-dev
+# When report mode ends (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ; required when metricGrantMode is "report"):
+#   SCL_METRIC_GRANT_REPORT_UNTIL=2026-11-30 make deploy-dev
 # Custom domains (all-or-nothing — set all five or none):
 #   SCL_UI_DOMAIN, SCL_UI_CERT_ARN (us-east-1),
 #   SCL_API_DOMAIN, SCL_API_CERT_ARN (API region), SCL_HOSTED_ZONE_ID
@@ -23,6 +31,8 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 #   SCL_DB_SCAN_ENRICHMENT_TIMEOUT_MINUTES=180 make deploy-dev
 # Tier-1 curated metric SQL timeout (seconds; default 35):
 #   SCL_TIER1_METRIC_TIMEOUT_SECONDS=75 make deploy-dev
+# Tier-1 LLM matcher (off by default, so Tier 1 makes no model call; true turns it on):
+#   SCL_TIER1_LLM_MATCHER=true make deploy-dev
 # Lambda reserved concurrency (default 5; set 0 to disable reserving on
 # accounts whose Lambda concurrent-executions quota is the reduced default 10):
 #   SCL_LAMBDA_RESERVED_CONCURRENCY=0 make deploy-dev
@@ -46,19 +56,22 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # floor of 0 scales to zero when idle). Not persisted: set it on every deploy.
 #   SCL_AOSS_MIN_OCU=0 make deploy-dev
 #   SCL_AOSS_MAX_OCU=32 make deploy-dev
-# Graph sources (RDF_SPARQL: Neptune graphs queried directly). Off by default;
-# on/true/1/yes turns them on. Set it on EVERY deploy: an unset value turns them off.
-#   SCL_GRAPH_SOURCES=on make deploy-dev
 # Prefer IPv4 in the Python service images (on by default; false keeps
 # glibc's IPv6-first order):
 #   SCL_PREFER_IPV4=false make deploy-dev
+# Register the MCP metric tools that write or delete (create/update/delete_metric,
+# import_metric_model, delete_segment; off by default, read tools only). Not
+# persisted: set it on every deploy, or the next deploy turns them off again:
+#   SCL_MCP_METRIC_WRITE_TOOLS=true make deploy-dev
+
 # SMUS admin principal(s) — required, comma-separated IAM role/user ARN(s)
 # that human admins federate into (e.g. your IAM Identity Center
 # permission-set role): SCL_SMUS_ADMIN_ARNS=arn:aws:iam::123456789012:role/... make deploy-dev
 CONTEXT=(--context "env=$ENV")
-# Context for every SCL_* setting that is set (shared with deploy-serve.sh).
-# shellcheck source=lib/cdk-context.sh source-path=SCRIPTDIR
-source "$REPO_ROOT/scripts/lib/cdk-context.sh"
+# shellcheck source=lib/deploy-context.sh source-path=SCRIPTDIR
+source "${REPO_ROOT}/scripts/lib/deploy-context.sh"
+coa_vpc_cidr_guard "$ENV"
+coa_context_from_env
 
 # Parallel image builds (SCL_ASSET_BUILD_CONCURRENCY, default 1). CDK starts no
 # image build at all for 0 or a non-number, so reject those before any work.
@@ -76,7 +89,11 @@ ASSET_BUILD_CONCURRENCY="${SCL_ASSET_BUILD_CONCURRENCY:-1}"
 "$REPO_ROOT/scripts/check-smus-admin-principal.sh"
 
 # ── VPC peering context from the test-databases stack (if deployed) ──
-coa_add_jdbc_peering_context
+# shellcheck source=lib/jdbc-peering.sh source-path=SCRIPTDIR
+source "${REPO_ROOT}/scripts/lib/jdbc-peering.sh"
+if coa_jdbc_peering; then
+  CONTEXT+=(--context "jdbc_peer_vpc_id=$SCL_JDBC_PEER_VPC_ID" --context "jdbc_peer_cidrs=$SCL_JDBC_PEER_CIDRS")
+fi
 
 # ponytail: CDK_DOCKER selection — only pick Finch if its daemon is actually
 # reachable, matching preflight's check. Otherwise CDK falls back to docker.

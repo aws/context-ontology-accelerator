@@ -5,12 +5,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from unittest.mock import MagicMock, patch
 
 import pytest
+from coa_metrics.api.import_job_store import MetricDisposition
+from coa_metrics.api.import_plan_payload import PlannedMetric
+from coa_metrics.api.import_s3_key import upload_key
 from coa_metrics.api.import_worker import SOURCE_VALIDATION_UNAVAILABLE_ERROR
 from coa_metrics.dataset_resolver import ResolutionError
+from coa_metrics.neptune_client import MetricAiContext
 from coa_metrics.osi_parser import (
     MAX_SQL_EXPRESSION_LENGTH,
     OsiCustomExtension,
@@ -21,6 +26,8 @@ from coa_metrics.osi_parser import (
 from coa_metrics.source_status import PERMISSIVE_ENV, SourceValidationUnavailableError
 
 pytestmark = pytest.mark.unit
+
+UPLOAD_ID = "0b6a4a9e-2f0e-4a59-9d7c-2b1f4f0d7a11"
 
 
 @pytest.fixture(autouse=True)
@@ -49,7 +56,13 @@ class TestImportJobStore:
         table = MagicMock()
         mock_table.return_value = table
 
-        job = create_job("ns-1", "imports/test.yaml", 100)
+        job = create_job(
+            "ns-1",
+            "imports/test.yaml",
+            100,
+            metric_grant={"allowedMetrics": None, "strict": True},
+            caller_context={"sub": "owner"},
+        )
 
         assert job["namespaceId"] == "ns-1"
         assert job["s3Key"] == "imports/test.yaml"
@@ -950,6 +963,29 @@ class TestImportOsiAsyncDecision:
     """Tests for the sync/async threshold in import_osi handler."""
 
     @patch("coa_metrics.api.import_osi._get_sqs")
+    @patch("coa_metrics.api.import_osi._IMPORT_QUEUE_URL", "https://sqs.example.com/queue")
+    def test_a_queued_import_keeps_the_file_s_parse_warnings_on_its_job(self, mock_sqs):
+        """A queued import answers GetImportJob with the warnings a direct import answers for the same file."""
+        from coa_metrics.api.import_osi import StagedImportSource, handler
+
+        content = 'osi_spec_version: "1.0"\nmetrics:\n  - name: m\n    description: a\n    description: b\n'
+        content += '    expression:\n      dialects:\n        - dialect: ANSI_SQL\n          expression: "SELECT 1"\n'
+        staged = StagedImportSource(key="ns-1/imports/jobs/staged.yaml", version_id="source-version")
+        with (
+            patch("coa_metrics.api.import_osi._write_to_s3", return_value=staged),
+            patch("coa_metrics.api.import_job_store.create_job") as mock_create,
+        ):
+            mock_create.return_value = {"jobId": "j-async", "status": "IN_PROGRESS"}
+            result = handler(
+                {"pathParameters": {"namespaceId": "ns-1"}, "body": json.dumps({"content": content})}, None
+            )
+
+        assert result["statusCode"] == 202, result
+        assert mock_create.call_args.kwargs["warnings"] == [
+            "$: line 5: the key 'description' appears twice in one mapping; the later value was imported"
+        ]
+
+    @patch("coa_metrics.api.import_osi._get_sqs")
     @patch("coa_metrics.api.import_osi._read_from_s3")
     @patch("coa_metrics.api.import_osi.parse_osi_yaml")
     @patch("coa_metrics.api.import_osi._IMPORT_QUEUE_URL", "https://sqs.example.com/queue")
@@ -981,8 +1017,9 @@ class TestImportOsiAsyncDecision:
 
             event = {
                 "pathParameters": {"namespaceId": "ns-1"},
-                "body": json.dumps({"s3Key": "ns-1/imports/big-file.yaml"}),
+                "body": json.dumps({"s3Key": upload_key("ns-1", "importer@example.com", UPLOAD_ID, "big.yaml")}),
                 "headers": {},
+                "requestContext": {"authorizer": {"email": "importer@example.com"}},
             }
             result = handler(event, None)
 
@@ -995,6 +1032,8 @@ class TestImportOsiAsyncDecision:
             s3_key="ns-1/imports/jobs/staged.yaml",
             metrics_total=50,
             source_version_id="source-version",
+            metric_grant={"allowedMetrics": None, "strict": True},
+            caller_context={"email": "importer@example.com"},
         )
         send_kwargs = mock_sqs_client.send_message.call_args[1]
         assert json.loads(send_kwargs["MessageBody"])["s3Key"] == "ns-1/imports/jobs/staged.yaml"
@@ -1034,8 +1073,9 @@ class TestImportOsiAsyncDecision:
             mock_create.return_value = {"jobId": "j-async", "status": "IN_PROGRESS"}
             event = {
                 "pathParameters": {"namespaceId": "ns-1"},
-                "body": json.dumps({"s3Key": "ns-1/imports/big.yaml"}),
+                "body": json.dumps({"s3Key": upload_key("ns-1", "importer@example.com", UPLOAD_ID, "big.yaml")}),
                 "headers": {},
+                "requestContext": {"authorizer": {"email": "importer@example.com"}},
             }
             result = handler(event, None)
 
@@ -1045,6 +1085,8 @@ class TestImportOsiAsyncDecision:
             s3_key="ns-1/imports/jobs/staged.yaml",
             metrics_total=50,
             source_version_id="source-version",
+            metric_grant={"allowedMetrics": None, "strict": True},
+            caller_context={"email": "importer@example.com"},
         )
         mock_complete.assert_called_once_with("ns-1", "j-async", status="FAILED")
 
@@ -1092,6 +1134,8 @@ class TestImportOsiAsyncDecision:
             s3_key=put_call[1]["Key"],
             metrics_total=50,
             source_version_id="source-version",
+            metric_grant={"allowedMetrics": None, "strict": True},
+            caller_context={},
         )
         mock_sqs_client.send_message.assert_called_once()
 
@@ -1184,6 +1228,8 @@ class TestImportOsiAsyncDecision:
             s3_key=staged_key,
             metrics_total=1,
             source_version_id="source-version",
+            metric_grant={"allowedMetrics": None, "strict": True},
+            caller_context={},
         )
 
 
@@ -1873,6 +1919,41 @@ class TestImportWorker:
         )
         mock_complete.assert_not_called()
 
+    @pytest.mark.parametrize("version", [None, "", "null", 1])
+    @pytest.mark.parametrize("legacy_plan", [False, True], ids=["unplanned", "dispositions-only"])
+    def test_unpinned_source_fails_the_owned_chunk_without_s3_or_writes(
+        self, version, legacy_plan, mock_store_job_offset_plan
+    ):
+        from coa_metrics.api import import_worker
+        from coa_metrics.api.import_job_store import OffsetClaim, OffsetClaimState, OffsetPlan, OffsetPlanEntry
+
+        job = self._active_job(1)
+        if version is None:
+            del job["s3VersionId"]
+        else:
+            job["s3VersionId"] = version
+        plan = OffsetPlan(0, (OffsetPlanEntry("metric_a", MetricDisposition.CREATE),)) if legacy_plan else None
+        with (
+            patch.object(import_worker, "get_job", return_value=job),
+            patch.object(
+                import_worker, "claim_job_offset", return_value=OffsetClaim(OffsetClaimState.ACQUIRED, "token", plan)
+            ),
+            patch.object(import_worker, "_get_s3") as s3,
+            patch.object(import_worker, "_get_neptune") as neptune,
+            patch.object(import_worker, "fail_claimed_job", return_value=True) as fail,
+        ):
+            import_worker._process_chunk(self._msg())
+        fail.assert_called_once_with(
+            "ns-1",
+            "j-1",
+            offset=0,
+            claim_token="token",
+            error="Import source has no immutable S3 version. Resubmit the import.",
+        )
+        s3.assert_not_called()
+        neptune.assert_not_called()
+        mock_store_job_offset_plan.assert_not_called()
+
     def test_source_metric_count_mismatch_fails_owned_job_before_neptune(
         self,
         mock_store_job_offset_plan,
@@ -1975,6 +2056,7 @@ class TestImportWorker:
             metrics_updated=0,
             errors=None,
             warnings=None,
+            warnings_stored=100,  # the chunk's share of the warnings a job keeps
             mark_job_completed=True,
         )
         mock_complete.assert_not_called()
@@ -2378,6 +2460,7 @@ class TestImportWorker:
             metrics_updated=0,
             errors=None,
             warnings=None,
+            warnings_stored=33,  # the chunk's share of the warnings a job keeps
             mark_job_completed=False,
         )
         continuation = json.loads(mock_sqs.return_value.send_message.call_args.kwargs["MessageBody"])
@@ -2729,23 +2812,58 @@ class TestImportWorker:
         mock_neptune.assert_not_called()
         mock_store_job_offset_plan.assert_not_called()
 
-    def test_durable_chunk_size_mismatch_is_consumed_before_claim(self):
+    @pytest.mark.parametrize(
+        ("job_overrides", "message_overrides"),
+        [
+            ({"chunkSize": 10}, {"offset": 10, "chunkSize": 5}),
+            ({"chunkSize": 10}, {"offset": 30, "chunkSize": 10}),
+            ({}, {"offset": 30, "chunkSize": 10}),
+        ],
+        ids=["mismatched-chunk-size", "out-of-range-offset", "legacy-out-of-range-offset"],
+    )
+    def test_invalid_queue_interval_fails_job_before_claim(self, job_overrides, message_overrides):
+        from coa_metrics.api.import_queue_message import INVALID_IMPORT_QUEUE_MESSAGE_ERROR
         from coa_metrics.api.import_worker import _process_chunk
 
+        job = self._active_job(25, metricsProcessed=10, nextOffset=10, processedOffsets=[0], **job_overrides)
         with (
-            patch(
-                "coa_metrics.api.import_worker.get_job",
-                return_value=self._active_job(3, chunkSize=50),
-            ),
+            patch("coa_metrics.api.import_worker.get_job", return_value=job),
+            patch("coa_metrics.api.import_worker.fail_job", return_value=True) as mock_fail,
             patch("coa_metrics.api.import_worker.claim_job_offset") as mock_claim,
             patch("coa_metrics.api.import_worker._get_s3") as mock_s3,
             patch("coa_metrics.api.import_worker._get_neptune") as mock_neptune,
         ):
-            _process_chunk(self._msg(chunkSize=2))
+            _process_chunk(self._msg(**message_overrides))
 
+        mock_fail.assert_called_once_with("ns-1", "j-1", INVALID_IMPORT_QUEUE_MESSAGE_ERROR, require_idle=True)
         mock_claim.assert_not_called()
         mock_s3.assert_not_called()
         mock_neptune.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("observed_status", "retries"),
+        [("IN_PROGRESS", True), ("FAILED", False), (None, False)],
+        ids=["lease-active", "no-longer-in-progress", "job-missing"],
+    )
+    def test_invalid_queue_interval_retries_while_a_lease_is_active(self, observed_status, retries):
+        from coa_metrics.api.import_queue_message import INVALID_IMPORT_QUEUE_MESSAGE_ERROR
+        from coa_metrics.api.import_worker import OffsetLeaseHeldError, _process_chunk
+
+        job = self._active_job(25, chunkSize=10, metricsProcessed=10, nextOffset=10, processedOffsets=[0])
+        observed = None if observed_status is None else {**job, "status": observed_status}
+        expect = (
+            pytest.raises(OffsetLeaseHeldError, match="invalid queue interval") if retries else contextlib.nullcontext()
+        )
+        with (
+            patch("coa_metrics.api.import_worker.get_job", side_effect=[job, observed]),
+            patch("coa_metrics.api.import_worker.fail_job", return_value=False) as mock_fail,
+            patch("coa_metrics.api.import_worker.claim_job_offset") as mock_claim,
+            expect,
+        ):
+            _process_chunk(self._msg(offset=10, chunkSize=5))
+
+        mock_fail.assert_called_once_with("ns-1", "j-1", INVALID_IMPORT_QUEUE_MESSAGE_ERROR, require_idle=True)
+        mock_claim.assert_not_called()
 
     @patch("coa_metrics.api.import_worker._get_sqs")
     @patch("coa_metrics.api.import_worker._get_neptune")
@@ -3455,18 +3573,26 @@ def test_import_worker_replays_durable_plan_and_accounts_once(moto_import_jobs_t
     if initially_present:
         physical_metrics["metric_0"] = MagicMock(defined_by="original steward", label=None)
 
+    tokens: dict[str, str] = {}  # the write token each stored metric still holds, as the store keeps it
+
     def get_metric(_namespace, name):
         return physical_metrics.get(name)
 
-    def create_metric(_namespace, definition):
+    def create_metric(_namespace, definition, keep_token=False, token=None):
         physical_metrics[definition.name] = MagicMock(defined_by="import-worker", label=None)
+        if keep_token and token:
+            tokens[definition.name] = token
+        return token
 
     def update_metric(_namespace, name, _definition):
         physical_metrics[name] = MagicMock(defined_by="import-worker", label=None)
+        tokens.pop(name, None)
 
     neptune.get_metric.side_effect = get_metric
     neptune.create_metric.side_effect = create_metric
     neptune.update_metric.side_effect = update_metric
+    neptune.holds_token.side_effect = lambda _namespace, name, token: tokens.get(name) == token
+    neptune.release_token.side_effect = lambda _namespace, name, token: tokens.pop(name, None)
     neptune.resolve_class_uris.side_effect = lambda _namespace, concepts: [f"urn:resolved:{concepts[0]}"]
 
     finalize_error = RuntimeError("simulated crash after Neptune write")
@@ -3563,7 +3689,10 @@ def test_import_worker_replays_durable_plan_and_accounts_once(moto_import_jobs_t
     assert neptune.get_metric.call_count == 3
     assert neptune.resolve_class_uris.call_count == 1
     assert neptune.create_metric.call_count == (0 if initially_present else 1)
-    assert neptune.update_metric.call_count == (2 if initially_present else 1)
+    # a replayed create knows its own earlier write by the plan's token and writes nothing again
+    assert neptune.update_metric.call_count == (2 if initially_present else 0)
+    assert neptune.holds_token.call_count == (0 if initially_present else 1)
+    assert tokens == {}  # once the chunk is accounted, its create's write token is released
     mock_sqs.assert_not_called()
 
 
@@ -3723,3 +3852,11 @@ def test_handler_propagates_exact_chunk_exception(mock_process_chunk):
 
     assert raised.value is error
     mock_process_chunk.assert_called_once()
+
+
+def test_a_planned_metric_whose_ai_context_has_a_non_text_synonym_is_refused_when_the_plan_is_built() -> None:
+    """Refused at plan time, before the plan is saved, not only when the saved plan is read back."""
+    definition = TestImportWorker._mock_metric_definition("metric_0")
+    definition.ai_context = MetricAiContext(synonyms=[1])  # type: ignore[list-item]
+    with pytest.raises(ValueError, match="synonyms"):
+        PlannedMetric(source_index=0, name="metric_0", disposition=MetricDisposition.CREATE, definition=definition)

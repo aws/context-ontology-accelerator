@@ -361,6 +361,57 @@ class TestFetchDestinationIsNamespaceScoped:
         assert "No space left" not in str(exc.value.detail), "OS error text must not reach the client"
 
 
+class TestFetchRefusesRemoteJsonLdContext:
+    """CWE-918: a fetched JSON-LD document must not make rdflib fetch its @context.
+
+    The fetch itself goes to a checked, pinned public address; a context by reference
+    would be loaded by rdflib with none of those checks, so the parse is refused and
+    recorded as a parse error.
+    """
+
+    def test_a_context_by_reference_is_not_loaded(self, tmp_path, monkeypatch):
+        import json
+
+        from coa_ontology.catalog.routers import ontologies
+
+        monkeypatch.setattr(ontologies, "ONTOLOGY_STORAGE_PATH", str(tmp_path))
+        graph = MagicMock()
+        graph.get_ontology.return_value = {
+            "format": "json-ld",
+            "uri": "https://example.com/o",
+            "source_url": "https://example.com/o.jsonld",
+        }
+        body = json.dumps(
+            {
+                "@context": "http://169.254.169.254/latest/meta-data/",
+                "@graph": [{"@id": "https://example.com/o#A", "@type": "http://www.w3.org/2002/07/owl#Class"}],
+            }
+        ).encode()
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.headers = {"content-type": "application/ld+json"}
+        resp.iter_bytes.return_value = [body]
+
+        with (
+            patch.object(ontologies, "_graph", return_value=graph),
+            patch.object(
+                ontologies,
+                "_resolve_and_validate_url",
+                return_value=("https://93.184.216.34:443/o.jsonld", "example.com", "443"),
+            ),
+            patch("httpx.Client") as client_cls,
+            patch(
+                "rdflib.plugins.shared.jsonld.context.source_to_json",
+                side_effect=AssertionError("rdflib loaded a remote context"),
+            ) as loader,
+        ):
+            client_cls.return_value.__enter__.return_value.stream.return_value.__enter__.return_value = resp
+            ontologies.fetch_ontology_from_source("https://example.com/o", None, namespace="nsa")
+
+        loader.assert_not_called()
+        assert graph.update_ontology.call_args[0][1]["parse_status"] == "parse_error"
+
+
 class TestDownloadFallbackContainment:
     """CWE-22: ``/download`` local-file fallback opens a registry-supplied path.
 
@@ -407,6 +458,38 @@ class TestDownloadFallbackContainment:
 
         assert exc.value.status_code == 403
         offload.assert_not_called()  # nothing outside the root is read or offloaded
+
+    @pytest.mark.parametrize(
+        ("where", "namespace"),
+        [
+            pytest.param("nsb", "nsa", id="another namespace's directory"),
+            pytest.param("", "nsa", id="loose in the shared root"),
+            pytest.param("nsb", "nsa/../nsb", id="namespace with a traversal"),
+        ],
+    )
+    def test_registry_file_path_outside_the_namespace_is_refused(self, storage_root, where, namespace):
+        """Inside the storage root is not enough: the file must be in the caller's namespace dir."""
+        from coa_ontology.catalog.routers import ontologies
+        from fastapi import HTTPException
+
+        other = storage_root / where / "o.ttl"
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_text("@prefix ex: <http://ex/> . ex:B a ex:Secret .", encoding="utf-8")
+
+        graph = MagicMock()
+        graph.get_graph_turtle.return_value = None
+
+        with (
+            patch.object(ontologies, "_graph", return_value=graph),
+            patch.object(ontologies.dynamo_store, "get_ontology_registry", return_value={"file_path": str(other)}),
+            patch.object(ontologies.dynamo_store, "write_and_presign_ontology_download") as offload,
+            pytest.raises(HTTPException) as exc,
+        ):
+            ontologies.download_ontology_file("http://ex/onto", namespace=namespace)
+
+        assert exc.value.status_code == 403
+        assert "not in this namespace's storage directory" in exc.value.detail
+        offload.assert_not_called()
 
     def test_registry_file_path_inside_the_root_is_served(self, storage_root):
         """In-root case still works — the guard is containment, not a blanket deny."""

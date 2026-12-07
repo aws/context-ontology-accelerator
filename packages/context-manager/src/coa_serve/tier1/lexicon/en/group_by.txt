@@ -1,0 +1,4 @@
+# Words that introduce a group-by ("by country", "per country", "in each country").
+by
+per
+each

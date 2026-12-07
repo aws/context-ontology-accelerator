@@ -2,15 +2,29 @@
 # This file is kept for compatibility with the existing Dockerfile build
 # step and mirrors [project.dependencies] in pyproject.toml.
 fastapi>=0.142.2
+# opentelemetry-api 1.46.0 made logs.get_logger's arguments keyword-only, and
+# fastapi's telemetry middleware (0.165.1) passes them positionally, so every
+# request, /health included, fails with TypeError. 1.46.1 restored them.
+opentelemetry-api!=1.46.0
 uvicorn>=0.54.0
 httpx>=0.28.1
 boto3>=1.43.117
 rdflib>=7.6.0
 owlready2>=0.51
-pyshacl>=0.40.1
-pydantic>=2.13.5
+pyshacl==0.40.2
+pydantic>=2.14.2
+# pypdf powers the PDF branch of the Checks document-import path
+# (coa_ontology.rules._extract_document_text). The Fargate image installs from
+# THIS file (not pyproject.toml), so a pyproject-only entry never reaches the
+# container and PDF import 422s with "PDF import requires the pypdf dependency".
+pypdf>=7.1.1
 python-multipart>=0.0.32
 pyyaml>=6.0.3
+# structlog is imported by the Rules engine modules (rules.py, rules_store.py,
+# rules_dry_run.py, validation/shapes/config.py) which run IN the Fargate
+# container. The image installs from THIS file, not pyproject.toml, so a
+# pyproject-only entry never reaches the container and the engine ImportErrors.
+structlog>=24.0
 opensearch-py>=2.8.0
 aiosqlite>=0.22.1
 sqlalchemy>=2.1.3
@@ -20,3 +34,4 @@ defusedxml>=0.7.1
 # 2026.10.19 is the first certifi bundle without the roots behind the compromised
 # emSign intermediates. botocore also uses certifi's bundle over its own when installed.
 certifi>=2026.10.19
+strands-agents>=1.48.0

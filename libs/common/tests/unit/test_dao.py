@@ -84,6 +84,14 @@ class TestDynamoDBDAOGet:
         dao = DynamoDBDAO("test-table", region="us-east-1")
         assert dao.get({"PK": "a"}) is None
 
+    def test_get_raises_on_resource_not_found_when_asked(self, mock_table):
+        table, _ = mock_table
+        table.get_item.side_effect = _client_error(code="ResourceNotFoundException")
+
+        dao = DynamoDBDAO("test-table", region="us-east-1")
+        with pytest.raises(ClientError):
+            dao.get({"PK": "a"}, raise_on_missing_table=True)
+
     def test_get_raises_on_access_denied(self, mock_table):
         table, _ = mock_table
         table.get_item.side_effect = _client_error(code="AccessDeniedException")
@@ -112,6 +120,14 @@ class TestDynamoDBDAOGet:
         dao.get({"PK": "a"}, consistent_read=True)
 
         assert table.get_item.call_args[1]["ConsistentRead"] is True
+
+    def test_get_defaults_to_eventually_consistent_read(self, mock_table):
+        table, _ = mock_table
+        table.get_item.return_value = {"Item": {"status": "ok"}}
+
+        DynamoDBDAO("test-table", region="us-east-1").get({"PK": "a"})
+
+        assert "ConsistentRead" not in table.get_item.call_args[1]
 
 
 class TestDynamoDBDAOGetAttribute:
@@ -198,6 +214,32 @@ class TestDynamoDBDAOUpdate:
 
         call_args = table.update_item.call_args.kwargs
         assert call_args["ConditionExpression"] == "attribute_exists(PK)"
+
+    def test_update_adds_and_deletes_string_set_members(self, mock_table):
+        table, _ = mock_table
+
+        dao = DynamoDBDAO("test-table", region="us-east-1")
+        dao.update(
+            {"PK": "user#1"},
+            {"status": "STOPPING"},
+            remove_fields=["token"],
+            add_to_sets={"retiredRunIds": {"run-2"}},
+            delete_from_sets={"pendingIds": {"run-1"}},
+            auto_timestamp=False,
+        )
+
+        call_args = table.update_item.call_args.kwargs
+        assert call_args["UpdateExpression"] == "SET #a0 = :v0 REMOVE #r0 ADD #s0 :s0 DELETE #d0 :d0"
+        assert call_args["ExpressionAttributeNames"]["#s0"] == "retiredRunIds"
+        assert call_args["ExpressionAttributeNames"]["#d0"] == "pendingIds"
+        # boto3's resource API marshals a Python set of strings as a DynamoDB string set.
+        assert call_args["ExpressionAttributeValues"][":s0"] == {"run-2"}
+        assert call_args["ExpressionAttributeValues"][":d0"] == {"run-1"}
+
+    def test_update_refuses_an_empty_set_change(self, mock_table):
+        dao = DynamoDBDAO("test-table", region="us-east-1")
+        with pytest.raises(ValueError, match="at least one member"):
+            dao.update({"PK": "user#1"}, {"status": "X"}, add_to_sets={"retiredRunIds": set()})
 
 
 class TestDynamoDBDAODelete:

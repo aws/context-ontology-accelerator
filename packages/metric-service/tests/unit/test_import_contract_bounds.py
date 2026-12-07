@@ -14,6 +14,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from coa_metrics import metric_grant
 from coa_metrics.api import contract
 from coa_metrics.api.import_job_store import MetricDisposition
 from coa_metrics.api.import_osi import _osi_metric_to_definition
@@ -22,6 +23,8 @@ from coa_metrics.osi_parser import OsiAiContext, OsiCustomExtension, OsiDialectE
 from coa_metrics.source_status import PERMISSIVE_ENV
 
 pytestmark = pytest.mark.unit
+
+_UNRESTRICTED = metric_grant.MetricGrant(surface="ImportOsi", namespace="", allowed=None, strict=True)
 
 _NS = "550e8400-e29b-41d4-a716-446655440000"
 
@@ -112,7 +115,7 @@ def test_worker_records_out_of_contract_metric_as_its_error_and_plans_the_rest()
     neptune.get_metric.return_value = None
     neptune.resolve_class_uris.side_effect = lambda _ns, concepts: concepts
 
-    plan = _build_offset_plan(_NS, 0, [bad, good], OsiDocument(metrics=[bad, good]), neptune)
+    plan = _build_offset_plan(_NS, 0, [bad, good], OsiDocument(metrics=[bad, good]), neptune, _UNRESTRICTED)
 
     assert [e.disposition for e in plan.entries] == [MetricDisposition.ERROR, MetricDisposition.CREATE]
     assert plan.entries[0].error == (

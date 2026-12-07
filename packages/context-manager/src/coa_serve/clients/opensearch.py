@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -33,10 +34,18 @@ import boto3
 import structlog
 from coa_common import AossVectorClient, resolve_region, sync_boto_config
 from coa_common.constants import StructuredBackend
+from coa_common.metrics import emit_metric
+from coa_common.opensearch import knn_filter_unsupported
 
 from .base import VectorClient, VectorHit
 
 logger = structlog.get_logger(__name__)
+
+_METRIC_NAMESPACE = "COA/Serve"
+# How long an index that refused ``knn.filter`` is searched exactly before the
+# filtered query is tried again, so an index rebuilt on Faiss or Lucene goes back
+# to it without a restart.
+_KNN_FILTER_RECHECK_SECONDS = 900.0
 
 _EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="opensearch")
 
@@ -117,6 +126,21 @@ def _nested_source(source: dict) -> dict:
     return {}
 
 
+class VectorSearchProxyError(RuntimeError):
+    """The search proxy Lambda reported a failure.
+
+    ``error`` keeps the proxy's error text for classification and logs only: it
+    can name backend detail, so the message stays generic. It is empty for a
+    Lambda ``FunctionError``, whose raw payload is only logged, so only a failure
+    the proxy reports with a status code can be classified.
+    """
+
+    def __init__(self, error: str = "") -> None:
+        """Keep the proxy's error text off the message."""
+        super().__init__("Vector search proxy returned an error")
+        self.error = error
+
+
 class OpenSearchVectorClient(VectorClient):
     """OpenSearch Serverless k-NN + hybrid search client (async)."""
 
@@ -142,6 +166,9 @@ class OpenSearchVectorClient(VectorClient):
         self._region = region or resolve_region()
         self._index = index
         self._timeout = timeout
+        # Indexes seen refusing ``knn.filter`` (NMSLIB), with when: searched exactly
+        # until ``_KNN_FILTER_RECHECK_SECONDS`` later.
+        self._knn_filter_refused: dict[str, float] = {}
         if not self._endpoint:
             raise ValueError("OpenSearch endpoint must be provided via constructor arg or OPENSEARCH_ENDPOINT env var")
         self._proxy_lambda_arn = os.environ.get("OPENSEARCH_PROXY_LAMBDA_ARN", "")
@@ -169,15 +196,12 @@ class OpenSearchVectorClient(VectorClient):
         raw = response["Payload"].read()
         if response.get("FunctionError"):
             logger.error("lambda_proxy_function_error", raw=raw.decode())
-            raise RuntimeError("Vector search proxy returned an error")
+            raise VectorSearchProxyError()
         response_payload = json.loads(raw)
         if response_payload.get("statusCode") != 200:
-            logger.error(
-                "lambda_proxy_error",
-                status=response_payload.get("statusCode"),
-                error=response_payload.get("error", "unknown"),
-            )
-            raise RuntimeError("Vector search proxy returned an error")
+            error = str(response_payload.get("error", "unknown"))
+            logger.error("lambda_proxy_error", status=response_payload.get("statusCode"), error=error)
+            raise VectorSearchProxyError(error)
         return response_payload.get("body", {})
 
     async def _run(self, fn, *args, **kwargs):
@@ -212,12 +236,14 @@ class OpenSearchVectorClient(VectorClient):
         require_mapped: bool = False,
         ontology_ids: list[str] | None = None,
         query_backend: StructuredBackend | None = None,
+        source_filter: dict | None = None,
     ) -> list[VectorHit]:
-        """k-NN vector search, optionally filtered by entity_type / mapped-only / ontology / backend.
+        """k-NN vector search, optionally filtered by entity_type / mapped-only / ontology / backend / source.
 
-        Filters are pushed SERVER-SIDE into the k-NN ``filter`` clause (the AOSS
-        collection uses Faiss/HNSW, which supports filtered k-NN), so the engine
-        returns the true top-``k`` within the filtered subset in one round-trip.
+        Filters are pushed SERVER-SIDE into the k-NN ``filter`` clause, which a
+        Faiss or Lucene index applies, so the engine returns the true top-``k``
+        within the filtered subset in one round-trip. An NMSLIB index refuses the
+        clause; see ``source_filter`` below.
 
         - ``entity_type`` → ``term`` on the ``entity_type`` keyword field.
         - ``require_mapped`` → ``exists`` on ``data_source_id`` (written only for
@@ -226,6 +252,10 @@ class OpenSearchVectorClient(VectorClient):
         - ``query_backend`` → only documents answered by that backend; absent is SQL
           (see :meth:`_backend_filter`). Keeps graph classes out of the SQL
           strategies' retrieval and SQL classes out of the SPARQL strategy's.
+        - ``source_filter`` → a ready clause on chunk source metadata (the
+          committed-run predicate). An index that refuses ``knn.filter``
+          (NMSLIB) is searched exactly for ``_KNN_FILTER_RECHECK_SECONDS``, then
+          the filtered query is tried again.
         """
         filters: list[dict[str, Any]] = []
         if entity_type:
@@ -236,17 +266,59 @@ class OpenSearchVectorClient(VectorClient):
             filters.append({"terms": {"ontology_id": list(ontology_ids)}})
         if query_backend is not None:
             filters.append(self._backend_filter(query_backend))
-        raw = await self._run(
-            self._aoss.knn_search,
-            index or self._index,
-            query_vector,
-            top_k=top_k,
-            filters=filters or None,
-            source=_SOURCE_FIELDS,
-        )
+        if source_filter is not None:
+            filters.append(source_filter)
+        target = index or self._index
+        refused_at = self._knn_filter_refused.get(target)
+        if (
+            source_filter is not None
+            and refused_at is not None
+            and time.monotonic() - refused_at < _KNN_FILTER_RECHECK_SECONDS
+        ):
+            return await self._exact_search(target, query_vector, top_k, filters)
+        try:
+            raw = await self._run(
+                self._aoss.knn_search,
+                target,
+                query_vector,
+                top_k=top_k,
+                filters=filters or None,
+                source=_SOURCE_FIELDS,
+            )
+        except Exception as exc:
+            refused = knn_filter_unsupported(f"{getattr(exc, 'error', '')} {exc}")
+            # A re-check that fails for another reason still has the exact search,
+            # which serves any engine, so it does not fail the request.
+            if source_filter is None or not (refused or refused_at is not None):
+                raise
+            logger.warning("knn_filter_refused_exact_search", index=target, refused=refused)
+            self._knn_filter_refused[target] = time.monotonic()
+            return await self._exact_search(target, query_vector, top_k, filters)
         return [self._to_hit(s) for s in raw]
 
-    async def phrase_search(self, phrases: list[str], *, index: str, size: int = 50) -> list[dict[str, Any]]:
+    async def _exact_search(
+        self, index: str, query_vector: list[float], top_k: int, filters: list[dict[str, Any]]
+    ) -> list[VectorHit]:
+        emit_metric(_METRIC_NAMESPACE, "ChunkFilterFallback", 1, "Count")
+
+        def timed() -> list[dict]:
+            # Timed in the executor thread, so a search whose caller timed out and
+            # moved on is still measured, without the wait for a free thread.
+            started = time.perf_counter()
+            try:
+                return self._aoss.exact_knn_search(
+                    index, query_vector, top_k=top_k, filters=filters, source=_SOURCE_FIELDS
+                )
+            finally:
+                latency_ms = (time.perf_counter() - started) * 1000
+                emit_metric(_METRIC_NAMESPACE, "ChunkFilterFallbackLatency", latency_ms, "Milliseconds")
+
+        raw = await self._run(timed)
+        return [self._to_hit(s) for s in raw]
+
+    async def phrase_search(
+        self, phrases: list[str], *, index: str, size: int = 50, source_filter: dict | None = None
+    ) -> list[dict[str, Any]]:
         """Keyword (BM25) search for exact phrases over the raw chunk text field.
 
         GraphRAG chunk indexes store each chunk's raw text in ``value`` (an
@@ -255,6 +327,8 @@ class OpenSearchVectorClient(VectorClient):
         search over summaries does not guarantee. Each phrase is a named clause, so
         every hit reports which phrases it matched. The query is a top-level
         ``bool`` (the shape the search proxy accepts) and the proxy caps ``size``.
+        ``source_filter`` (the committed-run predicate) restricts the hits without
+        scoring them.
 
         Returns:
             One dict per hit: ``chunk_id`` (the toolkit chunk id), ``source_id``,
@@ -268,9 +342,12 @@ class OpenSearchVectorClient(VectorClient):
         ]
         if not clauses:
             return []
+        query: dict[str, Any] = {"should": clauses, "minimum_should_match": 1}
+        if source_filter is not None:
+            query["filter"] = [source_filter]
         body: dict[str, Any] = {
             "size": size,
-            "query": {"bool": {"should": clauses, "minimum_should_match": 1}},
+            "query": {"bool": query},
             "_source": [
                 "value",
                 "metadata.chunk.chunkId",
@@ -302,6 +379,53 @@ class OpenSearchVectorClient(VectorClient):
             )
         return hits
 
+    async def search_documents_by_keys(
+        self, query_text: str, document_keys: list[str], *, index: str, size: int = 100
+    ) -> list[VectorHit]:
+        """Chunks from EXACTLY the named source documents, ranked by a text condition.
+
+        Unlike :meth:`search` (k-NN over the whole index, after which a caller must
+        post-filter to the documents it wants — which never surfaces a candidate
+        document outside the global top-k), this restricts the search SERVER-SIDE to
+        the documents whose raw ``source_s3_key`` contains one of ``document_keys``
+        (e.g. the record ids a structured/SQL step returned) and ranks the matching
+        chunks by ``query_text``. Every named document is therefore reachable
+        regardless of its global similarity, so a set-aggregation answer can be
+        checked against the FULL candidate set rather than the top few.
+
+        The key match is a ``match_phrase`` on the analyzed ``source_s3_key`` field
+        (the same identity field the projection reads), so a bare id
+        (``20001206X01950``) matches its full key (``.../20001206X01950.md``).
+        ``query_text`` is a BM25 ``should`` used only for ranking — a candidate whose
+        text does not literally mention the condition is still returned (ranked
+        lower) so it can be judged, not silently dropped. Scoped to ``index`` (the
+        request namespace's own chunk index), so nothing outside the namespace is
+        reachable and every hit is shaped like any other chunk. Returns at most
+        ``size`` hits; ``[]`` when no usable keys are supplied.
+        """
+        phrases = [k.strip() for k in (document_keys or []) if isinstance(k, str) and k.strip()]
+        if not phrases:
+            return []
+        key_field = "metadata.source.metadata.source_s3_key"
+        key_clauses = [{"match_phrase": {key_field: phrase}} for phrase in phrases]
+        should: list[dict[str, Any]] = []
+        if isinstance(query_text, str) and query_text.strip():
+            should.append({"match": {"value": {"query": query_text}}})
+        body: dict[str, Any] = {
+            "size": size,
+            "query": {
+                "bool": {
+                    "filter": [{"bool": {"should": key_clauses, "minimum_should_match": 1}}],
+                    "should": should,
+                }
+            },
+            "_source": _SOURCE_FIELDS,
+        }
+        results = await self._run(self._aoss.search_raw, index, body)
+        return self._parse_hits(results)
+
+    # ── hit shaping ──────────────────────────────────────────────────────
+
     def _to_hit(self, source: dict) -> VectorHit:
         """Shape a shared-client hit dict (``_source`` + ``_score``/``_id``) into a VectorHit."""
         return VectorHit(
@@ -315,7 +439,9 @@ class OpenSearchVectorClient(VectorClient):
                 "namespace": source.get("namespace", ""),
                 "uri": source.get("uri", source.get("entity_uri", "")),
                 "type": source.get("type", source.get("entity_type", "")),
-                "label": source.get("label", source.get("text", "")),
+                # Only a real label: ingest writes none for ontology entities, and
+                # VectorHit.ontology_label reads a class's name from its text.
+                "label": source.get("label", ""),
                 "description": source.get("description", ""),
                 "entity_type": source.get("entity_type", ""),
                 "entity_uri": source.get("entity_uri", ""),

@@ -37,7 +37,7 @@ The Cedar namespace for all COA entities is `COA`.
 | `list` | Discovery | Enumerate resources the principal can see |
 | `viewNamespace` | Read | View the namespace itself: metadata, roles and grants |
 | `viewSource` | Read | View source schema: source configuration, tables and columns, compiled SQL, metric SQL and source tables |
-| `viewOntology` | Read | View ontology schema: ontologies, classes and properties, proposals and induction, the graph explorer, generated SPARQL, graph context |
+| `viewOntology` | Read | View ontology schema: ontologies, classes and properties, proposals and induction, the graph explorer, generated SPARQL, graph context, and the Ontology designer with its query consoles, ontology versions and deployments, and competency questions |
 | `query` | Read | Execute data queries |
 | `readMetric` | Read | Read metric definitions |
 | `searchDocuments` | Read | Search document sources |
@@ -123,7 +123,7 @@ Permits `manageSource`, `manageOntology`, `manageMetric`, `query`, `readMetric`,
 
 Permits `query`, `readMetric`, `searchDocuments`, `translateQuery`, `traverseGraph`, `viewNamespace`, and `list` — scoped to the granted namespace.
 
-The role is **schema-blind**: it holds neither `viewSource` nor `viewOntology`. An analyst can run queries and read metrics, and receives results only — result rows, the answer and confidence. Source and ontology schema is withheld everywhere: the Sources, Ontology and graph pages return 403, and query, translate, graph-traversal and metric responses omit compiled SQL, generated SPARQL, table lists, graph context, trace step details, metric SQL and source tables.
+The role is **schema-blind**: it holds neither `viewSource` nor `viewOntology`. An analyst can run queries and read metrics, and receives results only — result rows, the answer and confidence. Source and ontology schema is withheld everywhere: the Sources, Ontology and graph pages and the Ontology designer return 403, and query, translate, graph-traversal and metric responses omit compiled SQL, generated SPARQL, table lists, graph context, trace step details, metric SQL and source tables; the OSI export leaves out each metric's ontology concepts for a caller without `viewOntology`.
 
 ### `default` (all users)
 
@@ -190,5 +190,5 @@ Set `ALLOW_WITHOUT_ROLES=true` on the authorizer Lambda in a **dev-only** enviro
 
 ## Upgrading custom policies: `viewSource` and `viewOntology`
 
-Source and ontology reads used to be authorized by `viewNamespace`. They now require `viewSource` (source configuration, tables, scans, OSI metric export) or `viewOntology` (ontologies, proposals, induction, graph, `describe_schema`). The built-in roles are updated on deploy. A **custom** policy that granted `viewNamespace` to let a role read sources or ontologies will get 403 on those reads after upgrading: add explicit `viewSource` and/or `viewOntology` permits to keep that access, or leave them out to make the role schema-blind.
+Source and ontology reads used to be authorized by `viewNamespace`. They now require `viewSource` (source configuration, tables, scans, OSI metric export) or `viewOntology` (ontologies, proposals, induction, graph, `describe_schema`, the Ontology designer and its consoles, ontology versions). The built-in roles are updated on deploy. A **custom** policy that granted `viewNamespace` to let a role read sources or ontologies will get 403 on those reads after upgrading: add explicit `viewSource` and/or `viewOntology` permits to keep that access, or leave them out to make the role schema-blind.
 

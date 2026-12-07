@@ -14,6 +14,112 @@ export const MESSAGES_JA = {
   Induction: "誘導",
   Explorer: "エクスプローラー",
   Metrics: "メトリクス",
+  Governance: "ガバナンス",
+  Rules: "ルール",
+  Constraints: "制約",
+  // Governance > Rules.
+  // Governance > Rules — draft-rule warnings (plain-language, jargon-free).
+  // Keyed by engine warning code (nl_generator.WARNING_CODES); copy avoids
+  // "rule"/"constraint"/"SHACL"/"Turtle" per the no-jargon UI direction.
+  "We couldn't generate this rule right now. Please try again.":
+    "現在このルールを生成できませんでした。もう一度お試しください。",
+  "We couldn't turn this description into a rule. Try rephrasing it.":
+    "この説明をルールに変換できませんでした。言い換えてお試しください。",
+  "We couldn't turn this into logic the system can run, so it's recorded as a note only (not checked against your data). Add the rule logic directly to make it runnable.":
+    "これをシステムが実行できるロジックに変換できなかったため、メモとしてのみ記録しました（データに対してルールされません）。ルールロジックを直接追加すると実行可能になります。",
+  "Pick which record type this rule applies to and we can run it automatically.":
+    "このルールを適用するレコードの種類を選択すると、自動的に実行できます。",
+  "Say which field this rule applies to and we can run it automatically.":
+    "このルールを適用するフィールドを指定すると、自動的に実行できます。",
+  "We couldn't turn this into logic the system can run, so it's recorded as a note only (not checked against your data).":
+    "これをシステムが実行できるロジックに変換できなかったため、メモとしてのみ記録しました（データに対してチェックされません）。",
+  // Governance > Rules — "Describe & generate" (NL authoring) UI.
+  "Describe & generate": "説明して生成",
+  'Describe what should be true — about one field (e.g. "amount must be 0 or more") or comparing fields (e.g. "resolved date on or after filed date"). We\'ll generate the rule and run it against your data.':
+    "何が正しいべきかを説明してください。1つのフィールドについて（例：「金額は0以上」）、またはフィールド同士を比較して（例：「解決日は申請日以降」）。ルールを生成し、データに対して実行します。",
+  "Describe the rule": "ルールを説明",
+  "e.g. the resolved date must be on or after the filed date":
+    "例：解決日は申請日以降でなければならない",
+  "A rule is something your data must follow — e.g. a claim must have a claim ID, an amount must be 0 or more, or a resolved date must be on or after the filed date. Describe it below and we'll turn it into a rule the system can run against your data.":
+    "ルールとは、データが従うべき条件です。例：請求には請求IDが必要、金額は0以上、解決日は申請日以降でなければならない。以下に記述すると、システムがデータに対して実行できるルールに変換します。",
+  Generate: "生成",
+  "Edit the rule (SHACL)": "ルールを編集（SHACL）",
+  "Write the rule logic by hand in SHACL (Turtle). Use this when you'd rather author the rule directly instead of describing it. It's validated and merged verbatim into the published artifact.":
+    "ルールのロジックを SHACL（Turtle）で手書きします。説明する代わりにルールを直接記述したい場合に使用します。検証されたうえで、公開アーティファクトにそのまま統合されます。",
+  "A rule is something your data must follow. Value rules look at a single field on its own — e.g. an amount must be 0 or more. Cross-field rules compare fields or records — e.g. a resolved date must fall on or after the filed date. Describe a rule in plain language and we'll turn it into something the system can run against your data.":
+    "ルールとは、データが従うべき条件です。値ルールは単一のフィールドだけを見ます（例：金額は0以上）。フィールド間ルールはフィールドやレコードを比較します（例：解決日は申請日以降でなければならない）。ルールを平易な言葉で記述すると、システムがデータに対して実行できるものに変換します。",
+  "Rules for this namespace will appear here.":
+    "この名前空間のルールがここに表示されます。",
+  "Rules your data must follow, checked automatically against query results.":
+    "データが従うべきルール。クエリ結果に対して自動的にチェックされます。",
+  "Rules applied to this namespace's answers. Author or review rules here, then Publish to make the Active ones take effect at query time.":
+    "この名前空間の回答に適用されるルール。ここでルールを作成またはレビューし、公開して有効なものをクエリ時に反映させます。",
+  "No ontology published yet": "オントロジーはまだ公開されていません",
+  "This namespace has no published ontology":
+    "この名前空間には公開されたオントロジーがありません",
+  "You can author and import rules now, but they won't be enforced — and “Infer from ontology” is unavailable — until this namespace has a published ontology.":
+    "ルールの作成やインポートは今すぐ可能ですが、この名前空間にオントロジーが公開されるまで、ルールは適用されず、「オントロジーから推論」も利用できません。",
+  "This namespace's ontology is gone. Rules published earlier may still be enforced from the last published version, but you can't re-publish or infer new rules until an ontology is published again. Existing rules are kept.":
+    "この名前空間のオントロジーがなくなりました。以前に公開されたルールは最後に公開されたバージョンから引き続き適用される場合がありますが、オントロジーが再び公開されるまで、再公開や新しいルールの推論はできません。既存のルールは保持されます。",
+  "Unavailable until this namespace has a published ontology — there is no schema to infer rules from. Import rules from a file, or author them directly, instead.":
+    "この名前空間にオントロジーが公開されるまで利用できません。ルールを推論するスキーマがありません。代わりにファイルからルールをインポートするか、直接作成してください。",
+  "Can't publish — this namespace has no published ontology to compile rules against. Publish an ontology first.":
+    "公開できません。この名前空間にはルールをコンパイルするための公開されたオントロジーがありません。先にオントロジーを公開してください。",
+  "Rule definition (SHACL)": "ルール定義（SHACL）",
+  "This rule was generated from the ontology and compiled to SHACL below. Edit it directly — your changes become the rule's definition. It's validated when you save.":
+    "このルールはオントロジーから生成され、以下の SHACL にコンパイルされました。直接編集してください。変更内容がルールの定義になります。保存時に検証されます。",
+  "Compiling the rule definition…": "ルール定義をコンパイルしています…",
+  "Couldn't compile this rule to SHACL. It may need a published ontology before it can be edited.":
+    "このルールを SHACL にコンパイルできませんでした。編集する前に、公開されたオントロジーが必要な場合があります。",
+  "Review or correct this suggested rule before deciding — opens the editor. Your edits are saved while it stays Pending review.":
+    "判断する前にこの提案されたルールを確認または修正します。エディターが開きます。編集内容はレビュー保留中の間保存されます。",
+  "Apply every Active rule to this namespace. This is what takes effect at query time; pending rules are not applied until approved.":
+    "この名前空間にすべての有効なルールを適用します。これがクエリ時に反映されます。保留中のルールは承認されるまで適用されません。",
+  "Nothing to publish yet — approve at least one rule (set it Active) first. Publishing with nothing active would remove all rules currently applied.":
+    "公開するものがありません。まず少なくとも1つのルールを承認（有効化）してください。有効なルールがない状態で公開すると、現在適用中のすべてのルールが削除されます。",
+  "Plain-language explanation of what this rule verifies and why.":
+    "このルールが何をなぜ検証するのかを平易な言葉で説明します。",
+  "e.g. Claim must have a claim ID": "例：請求には請求IDが必須",
+  "e.g. Resolved date on or after filed date": "例：解決日は申請日以降",
+  "{n} rule(s) pending review — approve the ones you want, then Publish to apply them.":
+    "{n}件のルールがレビュー待ちです。必要なものを承認し、公開して適用してください。",
+  // Governance > Rules — import formats (TTL/doc/CSV) + infer-vs-import clarity.
+  "Import rules": "ルールをインポート",
+  "Import rules from a file": "ファイルからルールをインポート",
+  "Supported formats": "サポートされる形式",
+  "Import existing rules from a file. A single file may contain both value rules and cross-field rules — they are separated automatically and held as Pending review before they take effect.":
+    "既存のルールをファイルからインポートします。1 つのファイルに値ルールとフィールド間ルールの両方を含めることができ、自動的に分離され、有効になる前にレビュー待ちとして保持されます。",
+  "Turtle (.ttl) — SHACL shapes. Constraints and rules in the same file are detected and split automatically.":
+    "Turtle (.ttl) — SHACL シェイプ。同じファイル内の制約とルールは自動的に検出され分割されます。",
+  "CSV (.csv) — one rule per row; columns: name, class_uri, property, description.":
+    "CSV (.csv) — 1 行につき 1 ルール。列: name、class_uri、property、description。",
+  "Turtle, document (PDF/Markdown/text), or CSV.":
+    "Turtle、ドキュメント (PDF/Markdown/テキスト)、または CSV。",
+  "Generate suggested rules from this namespace's ONTOLOGY SCHEMA (its classes and properties) using an LLM — use this when you have no rules yet and want a starting point. To bring in rules you already have in a file instead, use Import. Suggestions land as Pending review; nothing takes effect until you approve and publish.":
+    "この名前空間のオントロジースキーマ（クラスとプロパティ）から LLM を使って推奨ルールを生成します。まだルールがなく出発点が欲しい場合に使用します。すでにファイルにあるルールを取り込む場合はインポートを使用してください。提案はレビュー待ちとして保持され、承認して公開するまで有効になりません。",
+  // Governance > Rules — page/form help copy, publish gating, row-action hints.
+  "Suggest constraints automatically from this namespace's ontology. Suggestions land as Pending review — nothing takes effect until you approve and publish.":
+    "この名前空間のオントロジーから制約を自動的に提案します。提案はレビュー保留中として登録され、承認して公開するまで有効になりません。",
+  "Upload a CSV to generate rules for review.":
+    "CSV をアップロードしてレビュー用のルールを生成します。",
+  "Upload a CSV to auto-generate rules. Generated rules are held as Pending review before they take effect.":
+    "CSV をアップロードしてルールを自動生成します。生成されたルールは有効になる前にレビュー保留中として保持されます。",
+  "Approve this rule — it becomes Active and is included the next time you Publish.":
+    "このルールを承認します — 有効になり、次回の公開時に含まれます。",
+  "Some rules could not be checked ({reason}); the results shown are from the rules that ran.":
+    "一部のルールを確認できませんでした（{reason}）。表示されている結果は実行されたルールのものです。",
+  "Approve this rule again — it becomes Active and is included the next time you Publish.":
+    "このルールを再承認します — 有効になり、次回の公開時に含まれます。",
+  "Reject this rule — it is Disabled and never published.":
+    "このルールを却下します — 無効になり、公開されません。",
+  "Edit this rule's definition.": "このルールの定義を編集します。",
+  "Delete this rule permanently.": "このルールを完全に削除します。",
+  "Define a rule for this namespace. New rules are Active immediately; inferred/imported rules are reviewed here before they take effect.":
+    "この名前空間のルールを定義します。新しいルールは即座に有効になります。推論／インポートされたルールは有効になる前にここでレビューされます。",
+  "The ontology class this rule targets, e.g. http://example.org/insurance#Claim. Required for the rule to compile and publish.":
+    "このルールが対象とするオントロジークラス（例: http://example.org/insurance#Claim）。ルールをコンパイルして公開するために必要です。",
+  "The property on that class this rule applies to (optional for some rule types).":
+    "このルールが適用されるクラスのプロパティ（一部のルールタイプでは任意）。",
   Home: "ホーム",
   Serve: "提供",
   Playground: "プレイグラウンド",
@@ -108,7 +214,15 @@ export const MESSAGES_JA = {
   "Deep Reasoning": "深い推論",
   "The SPARQL and SQL Deep Reasoning generated and {engine} executed.":
     "深い推論が生成し、{engine} が実行した SPARQL と SQL。",
-  "Execution mode": "実行モード",
+  "Choose what you meant, or answer in your own words.":
+    "意図に近いものを選ぶか、ご自身の言葉で回答してください。",
+  "Possible meanings": "考えられる意味",
+  "Your own answer": "ご自身の回答",
+  "Send answer": "回答を送信",
+  "Your answer can be at most {max} characters.":
+    "回答は {max} 文字以内で入力してください。",
+  "Your answer was not sent. Try again in a moment.":
+    "回答を送信できませんでした。しばらくしてからもう一度お試しください。",
   "New chat": "新しいチャット",
   Rationale: "根拠",
   "Query endpoint not configured. Add serveRuntimeArn to runtime-config.json.":
@@ -286,10 +400,19 @@ export const MESSAGES_JA = {
     "この名前空間にはまだオントロジーがありません。",
   Metric: "メトリクス",
   "Data source": "データソース",
+  "Rule validation": "ルール検証",
+  "Rule blocking": "ルールブロック",
+  "Checking rules": "ルールを確認中",
+  "Withholding non-conforming rows": "非準拠の行を除外中",
   Table: "テーブル",
   "Loading metrics…": "メトリクスを読み込み中…",
   "Failed to load metrics: {message}":
     "メトリクスを読み込めませんでした: {message}",
+  "The graph metrics could not be read: {message}. Only the SQL metrics are listed.":
+    "グラフメトリクスを読み込めませんでした: {message}。SQL メトリクスのみを表示しています。",
+  "A preview the console builds from the definition, with parameter defaults filled in; a parameter with no default stays a variable. Evaluate builds and checks its own query, scoped to the source's graph, and the Evaluate page shows it with each answer. The body is shown as stored. Read-only.":
+    "定義からコンソールが作成するプレビューです。パラメーターの既定値を代入し、既定値のないパラメーターは変数のまま残します。評価ではソースのグラフに限定した独自のクエリを作成・検査し、評価ページで各回答とともに表示します。本体は保存されているとおりに表示します。読み取り専用です。",
+  Preview: "プレビュー",
   "No metrics in this namespace yet.":
     "この名前空間にはまだメトリクスがありません。",
   "Failed to update namespace": "名前空間を更新できませんでした",
@@ -381,6 +504,9 @@ export const MESSAGES_JA = {
   "Approval failed": "承認失敗",
   "Rejection failed": "却下失敗",
   "Scan failed": "スキャン失敗",
+  Stopping: "停止中",
+  Stopped: "停止済み",
+  "Stop failed": "停止失敗",
   Rejected: "却下済み",
   "No sources": "データソースがありません",
   "Connect a database or document source to get started.":
@@ -433,8 +559,12 @@ export const MESSAGES_JA = {
   "Description is required": "説明は必須です",
   "Data source is required": "データソースは必須です",
   "Source table is required": "ソーステーブルは必須です",
+  "Choose a supported SQL dialect for every expression.":
+    "すべての式で対応している SQL ダイアレクトを選択してください。",
   "At least one dialect expression is required":
     "1 つ以上の SQL 方言の式が必要です",
+  "This is a fragment metric — it cannot also have a SQL expression. Remove the expressions.":
+    "これはフラグメントメトリクスのため、SQL 式は指定できません。式を削除してください。",
   "Edit {name}": "{name} を編集",
   "Create metric": "メトリクスを作成",
   "Save changes": "変更を保存",
@@ -460,6 +590,8 @@ export const MESSAGES_JA = {
   "Loading tables": "テーブルを読み込み中",
   "No tables found for this source":
     "このデータソースにはテーブルが見つかりません",
+  "The pasted table {table} is not one of this source's tables. Choose a table.":
+    "貼り付けたテーブル {table} はこのデータソースのテーブルにありません。テーブルを選択してください。",
   "Select a data source first": "先にデータソースを選択してください",
   "Default time grain (optional)": "既定の時間粒度（任意）",
   "Default time granularity for aggregation (e.g., DAY, MONTH). Used when no grain is specified in a query.":
@@ -469,11 +601,6 @@ export const MESSAGES_JA = {
     "メトリクス結果の測定単位（例: USD、件数、パーセント）。",
   currency: "通貨",
   "Return type (optional)": "戻り値の型（任意）",
-  "Data type returned by the expression (e.g., INTEGER, DECIMAL, FLOAT).":
-    "式が返すデータ型（例: INTEGER、DECIMAL、FLOAT）。",
-  "xsd:decimal": "xsd:decimal",
-  "SQL expression to compute this metric. Add one per SQL dialect your sources use.":
-    "このメトリクスを計算する SQL 式です。データソースで使用する SQL 方言ごとに 1 つ追加してください。",
   "Add dialect": "SQL 方言を追加",
   Remove: "削除",
   "SUM(orders.total_amount)": "SUM(orders.total_amount)",
@@ -509,9 +636,6 @@ export const MESSAGES_JA = {
   "Source table values": "ソーステーブルの値",
   "Defined by values": "定義者の値",
   "No metrics": "メトリクスがありません",
-  "No metrics have been defined yet. Import an OSI file to get started.":
-    "メトリクスはまだ定義されていません。OSI ファイルをインポートして開始してください。",
-  "Import OSI": "OSI をインポート",
   "No metrics matched the filter criteria.":
     "フィルター条件に一致するメトリクスはありません。",
   "Failed to load all metrics for the filtered operation: {message}":
@@ -547,10 +671,7 @@ export const MESSAGES_JA = {
     "{processed}/{total} 件のメトリクスを処理した後にインポートが失敗しました。",
   " Errors: {errors}": " エラー: {errors}",
   "Loading metrics": "メトリクスを読み込み中",
-  "Governed business metrics with pre-compiled SQL expressions.":
-    "事前コンパイル済み SQL 式を持つ、ガバナンス対象の業務メトリクスです。",
   "Delete {count} selected": "選択中の {count} 件を削除",
-  "Export OSI": "OSI をエクスポート",
   "Filter metrics": "メトリクスをフィルター",
   "Find metrics": "メトリクスを検索",
   "Delete metrics": "メトリクスを削除",
@@ -560,7 +681,6 @@ export const MESSAGES_JA = {
   "Permanently delete {count} selected metrics? This action cannot be undone.":
     "選択中の {count} 件のメトリクスを完全に削除しますか？この操作は元に戻せません。",
   "This action cannot be undone.": "この操作は元に戻せません。",
-  "Export OSI metrics": "OSI メトリクスをエクスポート",
   Export: "エクスポート",
   "Export all {count} metrics in this namespace":
     "この名前空間の {count} 件のメトリクスをすべてエクスポート",
@@ -571,13 +691,7 @@ export const MESSAGES_JA = {
   "Export filtered metrics (no filter applied)":
     "フィルター対象のメトリクスをエクスポート（フィルター未適用）",
   "Export failed": "エクスポート失敗",
-  "Import OSI metrics": "OSI メトリクスをインポート",
   Import: "インポート",
-  "OSI YAML file": "OSI YAML ファイル",
-  "Select an OSI v1.0 YAML file containing metric definitions.":
-    "メトリクス定義を含む OSI v1.0 YAML ファイルを選択してください。",
-  "Accepted format: .yaml, .yml (OSI v1.0)":
-    "対応形式: .yaml、.yml（OSI v1.0）",
   "Import failed": "インポート失敗",
   "External ID (add to the role's trust policy)":
     "外部 ID（ロールの信頼ポリシーに追加）",
@@ -805,6 +919,19 @@ export const MESSAGES_JA = {
     "1〜{max} の整数を入力するか、空欄にしてください。",
   "Must be larger than the overlap ({overlap} tokens).":
     "オーバーラップ（{overlap} トークン）より大きくしてください。",
+  "PDF text extraction": "PDF のテキスト抽出",
+  "Text layer only (default)": "テキスト層のみ（既定）",
+  "Cheapest. No charge per page.":
+    "最も安価です。ページごとの料金はかかりません。",
+  "Reads the text a PDF already carries. Free, but a dimension drawing yields bare numbers with no indication of what they measure, and a drawing-heavy page may yield nothing at all.":
+    "PDF がもともと持っているテキストを読み取ります。料金はかかりませんが、寸法図からは何を測った値か分からない数字だけが取れ、図の多いページからは何も取れないことがあります。",
+  "LLM reads every page": "LLM が全ページを読み取る",
+  "Charged for every page.": "すべてのページに料金がかかります。",
+  "Renders every page and has a multimodal model read it, so spec tables and dimension callouts come back as labelled facts. Most thorough and most expensive — every page is billed.":
+    "全ページを画像にしてマルチモーダルモデルに読ませるので、仕様表や寸法の注記がラベル付きの事実として取れます。最も詳しく、最も高価です — すべてのページに料金がかかります。",
+  "Text layer only": "テキスト層のみ",
+  "LLM reads every page (billed per page)":
+    "LLM が全ページを読み取る（ページごとに課金）",
   "Tracks document versions in Neptune.":
     "Neptune で文書のバージョンを追跡します。",
   "Enable versioning": "バージョン管理を有効化",
@@ -894,6 +1021,10 @@ export const MESSAGES_JA = {
   "Foreign keys & relationships": "外部キーとリレーションシップ",
   New: "新規",
   "Pending deletion": "削除待ち",
+  "Not queryable": "クエリ不可",
+  "This table is not queryable": "このテーブルはクエリできません",
+  "The data source rejected a table or column name in the generated query. Names with non-ASCII characters, punctuation, or spaces cannot be queried through this source.":
+    "データソースが、生成されたクエリ内のテーブル名または列名を拒否しました。ASCII 以外の文字、記号、空白を含む名前は、このソースではクエリできません。",
   Keep: "保持",
   "Find tables": "テーブルを検索",
   "Filter tables": "テーブルをフィルター",
@@ -1098,6 +1229,33 @@ export const MESSAGES_JA = {
     "スキャンが完了しませんでした。「再スキャン」で再試行してください。",
   "The most recent scan did not complete. Use Re-scan to try again.":
     "直近のスキャンが完了しませんでした。「再スキャン」で再試行してください。",
+  Stop: "停止",
+  "Retry stop": "停止を再試行",
+  "Stop ingestion": "取り込みを停止",
+  "Stop accepted. The data this run wrote is being removed.":
+    "停止を受け付けました。この実行が書き込んだデータを削除しています。",
+  "The ingestion changed since this page loaded":
+    "このページを読み込んだ後に取り込みが変わりました",
+  "Refresh source": "データソースを再読み込み",
+  "The ingestion you asked to stop is no longer the current one, so nothing was stopped. Refresh the source to see its current status, then stop again if it is still running.":
+    "停止しようとした取り込みはすでに現在の取り込みではないため、何も停止していません。データソースを再読み込みして現在の状態を確かめ、まだ実行中なら改めて停止してください。",
+  "Failed to stop ingestion": "取り込みを停止できませんでした",
+  "Stopping ingestion": "取り込みを停止中",
+  "The ingestion was stopped and the data the stopped run wrote is being removed. Answers do not use its passages. This page will update automatically. If it stays like this for more than an hour, use Retry stop.":
+    "取り込みを停止し、停止した実行が書き込んだデータを削除しています。この実行の文章は回答に使われません。このページは自動で更新されます。1 時間を過ぎてもこの状態のままなら、「停止を再試行」を使ってください。",
+  "Retry the stop?": "停止を再試行しますか？",
+  "Restart the removal?": "削除をやり直しますか？",
+  "Stop this ingestion?": "この取り込みを停止しますか？",
+  "The partial data of the stopped ingestion of {name} could not be removed. Retrying removes it again.":
+    "{name} の停止した取り込みが途中まで書き込んだデータを削除できませんでした。再試行すると、もう一度削除します。",
+  "The partial data of the stopped ingestion of {name} is still being removed. Restarting is safe: a removal that is still running is not started twice, and one that ended without reporting back is started again.":
+    "{name} の停止した取り込みが途中まで書き込んだデータを削除しています。やり直しても問題ありません。実行中の削除が二重に始まることはなく、結果を報告せずに終わった削除はもう一度始まります。",
+  "Stop the running ingestion of {name}? The partial data this run has written so far is removed.":
+    "{name} の実行中の取り込みを停止しますか？この実行がここまでに書き込んだデータは削除されます。",
+  "Data from earlier completed ingestions is kept. To ingest again after the stop finishes, use Re-scan, which starts from the beginning.":
+    "以前に完了した取り込みのデータは残ります。停止が終わった後にもう一度取り込むには「再スキャン」を使ってください。最初から取り込み直します。",
+  "This source deletes its previous versions near the end of each ingestion. A stop that lands during that delete can leave some documents of the last completed ingestion missing; re-scan to rebuild them.":
+    "このデータソースは、取り込みの終わり近くで以前のバージョンを削除します。その削除の最中に停止すると、直近に完了した取り込みの文書の一部が失われることがあります。その場合は再スキャンして作り直してください。",
   "Scan in progress": "スキャン処理中",
   "The scan or enrichment pipeline is still running.":
     "スキャンまたはエンリッチメントのパイプラインを実行中です。",
@@ -1150,8 +1308,8 @@ export const MESSAGES_JA = {
   "You'll be redirected to the new proposal as soon as it's ready.":
     "新しい提案の準備ができ次第、自動的に移動します。",
   "Datasource already inducted": "データソースは誘導済みです",
-  "This selection has the same structure as an existing accepted proposal, so no new proposal was created. An accepted proposal can't be edited. To induce again with updated metadata, delete the ontology and induce again (this also removes the classes other sources accepted into it), or induce into a new namespace.":
-    "この選択内容は承認済みの既存提案と同じ構造のため、新しい提案は作成されませんでした。承認済みの提案は編集できません。更新したメタデータで誘導し直すには、オントロジーを削除してから再度誘導するか（他のソースがこのオントロジーに承認したクラスも削除されます）、新しいネームスペースで誘導してください。",
+  "This selection has the same structure as an existing accepted proposal, so no new proposal was created. An accepted proposal can't be edited. To induce again with updated metadata, delete the ontology and induce again (this also removes the classes other sources accepted into it, retires its versions and discards its Ontology designer edits; nothing is served in its place until the new proposal is accepted and deployed), or induce into a new namespace.":
+    "この選択内容は承認済みの既存提案と同じ構造のため、新しい提案は作成されませんでした。承認済みの提案は編集できません。更新したメタデータで誘導し直すには、オントロジーを削除してから再度誘導するか（他のソースがこのオントロジーに承認したクラスも削除され、そのバージョンは廃止され、オントロジーデザイナーでの編集も破棄されます。新しい提案を承認してデプロイするまで、代わりに提供されるものはありません）、新しい名前空間で誘導してください。",
   "View existing proposal": "既存の提案を表示",
   "Could not load data sources": "データソースを読み込めませんでした",
   "Induce Ontology": "オントロジーを誘導",
@@ -1534,8 +1692,6 @@ export const MESSAGES_JA = {
   Beta: "ベータ",
   "SHACL constraints": "SHACL 制約",
   "About SHACL constraints": "SHACL 制約について",
-  "Formal data-quality rules for this ontology (required fields, uniqueness, value ranges, references).":
-    "このオントロジーに対する正式なデータ品質ルールです（必須項目、一意性、値の範囲、参照）。",
   "Context Ontology Accelerator pre-fills them from your database schema, and Infer adds domain rules using an AI model.":
     "Context Ontology Accelerator がデータベーススキーマから事前設定し、「制約を推論」で AI モデルを使ったドメインルールを追加します。",
   "Validate compiles the enabled rules and checks the proposal against them; violations are reported before you accept.":
@@ -1649,20 +1805,22 @@ export const MESSAGES_JA = {
   "Accept is still in progress after 5 minutes. The ingest may complete in the background — refresh the page to recheck.":
     "5 分経過しても承認処理が進行中です。バックグラウンドで取り込みが完了する可能性があるため、ページを更新して再確認してください。",
   "Could not load proposal": "提案を読み込めませんでした",
-  "Reviewing a proposal": "提案のレビュー",
   "About proposals": "提案について",
-  "A proposal is a draft ontology generated from your data source. It is not live yet.":
-    "提案はデータソースから生成されたオントロジーのドラフトです。まだ公開されていません。",
-  "Review and edit the classes, properties, and mappings, then Accept to merge it into this namespace's ontology.":
-    "クラス、プロパティ、マッピングを確認・編集し、「承認」でこの名前空間のオントロジーへマージします。",
-  "Saves your edits (Turtle, R2RML, grounding choices) to the draft without accepting it.":
-    "編集内容（Turtle、R2RML、グラウンディングの選択）を、承認せずにドラフトへ保存します。",
+  "Saves your edits (Turtle, R2RML, grounding choices) to the proposal without accepting it.":
+    "編集内容（Turtle、R2RML、グラウンディングの選択）を、承認せずに提案へ保存します。",
   "Read-only quality checks: reasoner consistency (HermiT), structural metrics, and design pitfalls (OoPS!, if enabled). Doesn't change the proposal.":
     "読み取り専用の品質チェックです。推論の整合性（HermiT）、構造メトリクス、設計上の問題（OoPS!、有効な場合）を確認します。提案は変更しません。",
-  "Merges this draft into the namespace's live ontology (graph, search index, storage). Runs in the background; can't be undone here.":
-    "このドラフトを名前空間の公開オントロジー（グラフ、検索インデックス、ストレージ）へマージします。バックグラウンドで実行され、ここでは元に戻せません。",
-  "Already accepted": "承認済み",
   "Accept proposal": "提案を承認",
+  // Proposal page: the Actions menu and the accept and cancel dialogs.
+  "Cancel proposal": "提案をキャンセル",
+  'Cancel proposal "{name}"?': "提案「{name}」をキャンセルしますか？",
+  "Keep proposal": "提案を保持",
+  "You can't edit or accept a cancelled proposal, here or in the Ontology designer.":
+    "キャンセルした提案は、このページでもオントロジーデザイナーでも編集や承認ができません。",
+  "Accepting publishes this proposal as the namespace's next ontology version.":
+    "承認すると、この提案が名前空間の次のオントロジーバージョンとして公開されます。",
+  "Deploys the new version as soon as it is published, so it becomes the served ontology. Clear this to deploy it later from {versions}.":
+    "公開後すぐに新しいバージョンをデプロイし、提供中のオントロジーにします。オフにすると、後で{versions}からデプロイできます。",
   "Proposal {id}…": "提案 {id}…",
   "Unsaved edits. Click Save changes to upload.":
     "未保存の編集があります。「変更を保存」をクリックしてアップロードしてください。",
@@ -1686,8 +1844,8 @@ export const MESSAGES_JA = {
   "Accepting proposal…": "提案を承認中…",
   "Waiting for embeddings to become searchable in the vector index.":
     "埋め込みがベクトルインデックスで検索可能になるのを待っています。",
-  "Merging into ontology graph (Neptune + AOSS + S3 + embeddings).":
-    "オントロジーグラフへマージしています（Neptune + AOSS + S3 + 埋め込み）。",
+  "Publishing a new ontology version (merge, snapshot, VKG artifacts).":
+    "新しいオントロジーバージョンを公開しています（マージ、スナップショット、VKG ファイル）。",
   "Save or discard your edits first": "先に編集を保存するか破棄してください",
   "Accept with unrepaired datatype issues?":
     "未修復のデータ型問題があるまま承認しますか？",
@@ -1697,26 +1855,20 @@ export const MESSAGES_JA = {
     "この提案には標準外の表記を使うデータ型参照が {count} 件あります。修復せずに承認すると、オントロジーとダウンロード内容にはそのまま保存されます（クエリは動作し、提供時のコピーでは自動修正されます）。先に修復すると、保存済みオントロジーを一貫した状態に保てます。",
   "This proposal has {count} datatype references that use non-standard spelling. If you accept without repairing, they are stored as-is in your ontology and any downloads (queries still work — the served copy is auto-corrected). Repairing first keeps your saved ontology consistent everywhere.":
     "この提案には標準外の表記を使うデータ型参照が {count} 件あります。修復せずに承認すると、オントロジーとダウンロード内容にはそのまま保存されます（クエリは動作し、提供時のコピーでは自動修正されます）。先に修復すると、保存済みオントロジーを一貫した状態に保てます。",
-  "Proposal status": "提案のステータス",
-  "About proposal status": "提案のステータスについて",
   "Pending: ready to review and edit.":
     "レビュー待ち: レビューと編集ができます。",
-  "Accepting / Syncing embeddings: merging into the graph and search index (a few minutes).":
-    "承認中 / 埋め込み同期中: グラフと検索インデックスへマージしています（数分かかります）。",
-  "Accepted: now part of the live ontology.":
-    "承認済み: 公開オントロジーの一部になっています。",
+  "Accepting: publishing the draft as the next ontology version.":
+    "承認中: ドラフトを次のオントロジーバージョンとして公開しています。",
   "Updated: edits saved, not yet accepted.":
     "更新済み: 編集は保存済みですが、まだ承認されていません。",
-  "Rejected / Cancelled: the draft was discarded.":
-    "却下済み / キャンセル済み: ドラフトは破棄されました。",
+  "Rejected / Cancelled: closed without publishing. A designer draft it had stays readable.":
+    "却下済み / キャンセル済み: 公開されずに終了しました。デザイナーのドラフトがあった場合は、引き続き閲覧できます。",
   "Unstructured Induction": "非構造化データの誘導",
   "Structured Induction": "構造化データの誘導",
   "Datasource(s)": "データソース",
   "Lexical Graph": "語彙グラフ",
   "Tables / columns": "テーブル / 列",
   "Novel classes": "新規クラス",
-  "Novel vs grounded": "新規クラスとグラウンディング済みクラス",
-  "About novel classes": "新規クラスについて",
   "New concepts created because they didn't match any grounding target.":
     "グラウンディング対象に一致しなかったため新しく作成された概念です。",
   "Classes that did match are reused (grounded) and not counted here. The graph colors grounded and novel classes differently.":
@@ -1781,8 +1933,6 @@ export const MESSAGES_JA = {
   "Deleting ": "",
   " permanently removes its classes, properties, graph triples, and vector embeddings from this namespace, so it can no longer ground future inductions and queries using its classes will stop returning results.":
     " を削除すると、そのクラス、プロパティ、グラフトリプル、ベクトル埋め込みがこの名前空間から完全に削除されます。今後の誘導でグラウンディングに使用できなくなり、そのクラスを使うクエリは結果を返さなくなります。",
-  "It also deletes the proposals tied to it — both those that produced it and any grounded against it. This is generated content and cannot be recovered; re-creating it means re-running induction.":
-    "このオントロジーを生成した提案と、このオントロジーに対してグラウンディングされた提案も削除されます。生成された内容は復元できず、再作成するには誘導を再実行する必要があります。",
   " permanently removes its graph triples, vector embeddings, and registry entry from this namespace. This is your own content and cannot be recovered.":
     " を削除すると、グラフトリプル、ベクトル埋め込み、レジストリエントリがこの名前空間から完全に削除されます。独自に追加した内容のため復元できません。",
   "{count} proposal awaiting review": "{count} 件の提案がレビュー待ちです",
@@ -1929,6 +2079,13 @@ export const MESSAGES_JA = {
   Step: "ステップ",
   Tier: "Tier",
   "Tier {tier}": "Tier {tier}",
+  // Resolution labels for a tier-0 answer (did not resolve at a single tier).
+  "Task plan": "タスクプラン",
+  "Compound answer": "複合回答",
+  "Follow-up question": "確認の質問",
+  "Blocked by guardrail": "ガードレールによりブロック",
+  "No matching source": "一致するソースがありません",
+  "Multi-part answer": "複数パートの回答",
   Stage: "ステージ",
   Duration: "所要時間",
   Detail: "詳細",
@@ -2030,6 +2187,8 @@ export const MESSAGES_JA = {
   Guardrail: "ガードレール",
   "Intent routed.": "意図をルーティングしました。",
   "Knowledge base searched.": "ナレッジベースを検索しました。",
+  "Non-conforming rows withheld from the answer (strict mode).":
+    "非準拠の行は回答から除外されました（厳格モード）。",
   Latency: "レイテンシー",
   "Lexical Baseline Retrieve": "字句ベースライン検索",
   "Lexical retrieval": "字句検索",
@@ -2062,6 +2221,8 @@ export const MESSAGES_JA = {
   "Ontology context loaded.": "オントロジーコンテキストを読み込みました。",
   "Ontop could not translate SPARQL to SQL.":
     "Ontop は SPARQL を SQL に変換できませんでした。",
+  "The VKG still serves {vkgVersion}; the ontology is {ontologyVersion}.":
+    "VKG はまだ {vkgVersion} を提供しています。オントロジーは {ontologyVersion} です。",
   "Ontop could not translate SPARQL to SQL: {reason}.":
     "Ontop は SPARQL を SQL に変換できませんでした: {reason}。",
   "Ontop could not translate the SPARQL to SQL":
@@ -2099,6 +2260,8 @@ export const MESSAGES_JA = {
     "{strategy} で文書チャンクを {count} 件取得しました。",
   "Retrieved {count} document chunk(s).":
     "文書チャンクを {count} 件取得しました。",
+  "Result rows validated against rules.":
+    "結果行をルールに対して検証しました。",
   "Retry SPARQL translation": "SPARQL 変換を再試行",
   "Retry attempted.": "再試行しました。",
   "Retry failed — {reason}.": "再試行に失敗しました — {reason}。",
@@ -2106,8 +2269,27 @@ export const MESSAGES_JA = {
   "Retrying translation": "変換を再試行中",
   "Returned no rows with low confidence{confidence} — trying another approach.":
     "結果が 0 行で信頼度も低いため{confidence}、別の方法を試します。",
+  "The query matched no mapping in the ontology, so it carried no data — trying another approach.":
+    "クエリがオントロジーのどのマッピングにも一致せず、データを含んでいなかったため、別の方法を試します。",
   "Route intent": "意図をルーティング",
   "Routing query": "クエリをルーティング中",
+  "Checking each record's report": "各レコードのレポートを確認中",
+  "Finding relevant documents": "関連するドキュメントを検索中",
+  "Fetching the governed metric": "管理対象メトリクスを取得中",
+  "Running a first query": "最初のクエリを実行中",
+  "Reading documents": "ドキュメントを読み込み中",
+  "Gathering first results": "最初の結果を収集中",
+  "Check reports": "レポートを確認",
+  "Find documents": "ドキュメントを検索",
+  "Step {n}: {question}": "ステップ {n}: {question}",
+  "Database query {id}": "データベースクエリ {id}",
+  "No text for this source.": "このソースにはテキストがありません。",
+  "Source {number}": "ソース {number}",
+  "Source not kept in a restored chat":
+    "復元したチャットにはこのソースが保存されていません",
+  "Run the question again to see its sources.":
+    "ソースを確認するには、もう一度質問してください。",
+  Routing: "ルーティング",
   "Run query": "クエリを実行",
   "Running a custom query": "カスタムクエリを実行中",
   "Running knowledge graph query": "ナレッジグラフクエリを実行中",
@@ -2365,15 +2547,598 @@ export const MESSAGES_JA = {
     "前回の誘導以降に再スキャン・再承認されたデータソース:",
   ". That induction no longer matches the current source.":
     "。その誘導は現在のデータソースと一致しなくなっています。",
-  "Right now, re-inducing only merges into the existing ontology (append-only): it won't remove tables dropped at the source and can duplicate edited labels. For a clean rebuild today, delete the affected induction below and induce again. Editing an induction in place isn't available yet.":
-    "現時点では、再誘導は既存のオントロジーへの追記（append-only）だけを行います。データソースから削除されたテーブルは除去されず、編集済みのラベルが重複することがあります。きれいに作り直すには、下の該当する誘導を削除してから誘導し直してください。誘導をその場で編集する機能はまだありません。",
   "A pending induction predates a re-scan":
     "保留中の誘導は再スキャンより前のものです",
   "You have a pending induction for:": "保留中の誘導があるデータソース:",
   ". The source was re-scanned and re-approved after you triggered that induction.":
     "。このデータソースは、その誘導を開始した後に再スキャン・再承認されました。",
-  "The pending proposal was built on the older source, so accepting it won't include the re-scan's changes. Re-run the induction on the current source, then accept the new proposal.":
-    "保留中の提案は以前のデータソースに基づいているため、承認しても再スキャンの変更は含まれません。現在のデータソースで誘導をやり直し、新しい提案を承認してください。",
+  // Ontology versions: publish on accept, deploy and roll back.
+  "Deploy immediately": "すぐにデプロイ",
+  "Deploy it from {versions}.": "{versions}からデプロイしてください。",
+  "Deployment started. Follow it in {versions}.":
+    "デプロイを開始しました。進行状況は{versions}で確認できます。",
+  "Deployment requested. Check {versions} for its status.":
+    "デプロイを要求しました。状態は{versions}で確認してください。",
+  "Waiting for the deployment to start…": "デプロイの開始を待っています…",
+  "Version {version} was published but not deployed":
+    "バージョン {version} は公開されましたが、デプロイされていません",
+  "Deploying would break governed metrics: {names}. Review the impact, then open this version from {versions} and deploy it.":
+    "デプロイするとガバナンス対象のメトリクスが壊れます: {names}。影響を確認してから、{versions}からこのバージョンを開いてデプロイしてください。",
+  "Another deployment was running. When it finishes, open this version from {versions} and deploy it.":
+    "別のデプロイが実行中でした。完了したら、{versions}からこのバージョンを開いてデプロイしてください。",
+  "The deployment could not start: {reason}.":
+    "デプロイを開始できませんでした: {reason}。",
+  "The deployment could not start: {reason}. Open this version from {versions} and deploy it again.":
+    "デプロイを開始できませんでした: {reason}。{versions}からこのバージョンを開いて、もう一度デプロイしてください。",
+  Versions: "バージョン",
+  Version: "バージョン",
+  Published: "公開済み",
+  "Publishing…": "公開中…",
+  "Publish failed": "公開に失敗",
+  Deployed: "デプロイ済み",
+  "Deploying…": "デプロイ中…",
+  "Partially deployed: redeploy to finish":
+    "一部のみデプロイ済み: 再デプロイして完了してください",
+  "Deploy failed": "デプロイに失敗",
+  "Deploy v{version}": "v{version} をデプロイ",
+  "Redeploy v{version}": "v{version} を再デプロイ",
+  "Roll back to v{version}": "v{version} にロールバック",
+  Done: "完了",
+  "In progress": "実行中",
+  "Not started": "未開始",
+  "Could not check deployment impact": "デプロイの影響を確認できませんでした",
+  "The deployment impact could not be checked.":
+    "デプロイの影響を確認できませんでした。",
+  "Checking deployment impact…": "デプロイの影響を確認中…",
+  "A deployment is running": "デプロイを実行中です",
+  "Governed metrics that your role cannot see":
+    "このロールでは表示できないガバナンス対象メトリクス",
+  "Deploying would break governed metrics that your role cannot see. Someone who can see them has to deploy this version.":
+    "デプロイすると、このロールでは表示できないガバナンス対象メトリクスが壊れます。それらを表示できるユーザーがこのバージョンをデプロイする必要があります。",
+  "This deploy breaks governed metrics that your role cannot see.":
+    "このデプロイは、このロールでは表示できないガバナンス対象メトリクスを壊します。",
+  "This deploy would break them, and acknowledging needs each one. Someone who can see them has to deploy this version.":
+    "このデプロイはそれらを壊します。確認には各メトリクスを指定する必要があるため、それらを表示できるユーザーがこのバージョンをデプロイする必要があります。",
+  "Acknowledge the metrics this deploy breaks first.":
+    "先に、このデプロイで壊れるメトリクスを確認してください。",
+  "Could not load versions": "バージョンを読み込めませんでした",
+  "Redeploy required": "再デプロイが必要です",
+  "Loading versions": "バージョンを読み込み中",
+  "No versions yet. Accepting a proposal publishes version 1.":
+    "バージョンはまだありません。提案を承認するとバージョン 1 が公開されます。",
+  Retired: "廃止",
+  "Existing ontology": "既存のオントロジー",
+  Proposal: "提案",
+  Changes: "変更",
+  "Could not load version details": "バージョンの詳細を読み込めませんでした",
+  "Close dialog": "ダイアログを閉じる",
+  "{count} governed metric will lose its linked class":
+    "ガバナンス対象のメトリクス {count} 件がリンク先のクラスを失います",
+  "{count} governed metrics will lose their linked class":
+    "ガバナンス対象のメトリクス {count} 件がリンク先のクラスを失います",
+  "These metrics stay defined but point at classes v{version} no longer contains.":
+    "これらのメトリクスは定義されたまま残りますが、v{version} に含まれなくなったクラスを参照します。",
+  "Removed class": "削除されるクラス",
+  "I understand these metrics will break":
+    "これらのメトリクスが壊れることを理解しました",
+  // Versions tab: deployment alerts, the version list, a version's details
+  // and Download all (.zip).
+  "No changes": "変更なし",
+  "by {user}": "公開者: {user}",
+  "Partially deployed": "一部のみデプロイ済み",
+  "Nothing is served: the ontology was deleted, so its versions are retired.":
+    "何も提供されていません。オントロジーが削除されたため、そのバージョンは廃止されています。",
+  "v{version} belongs to a deleted ontology and cannot be deployed.":
+    "v{version} は削除されたオントロジーのバージョンのため、デプロイできません。",
+  "Only a published version can be deployed.":
+    "デプロイできるのは公開済みのバージョンだけです。",
+  "Deploying v{version}": "v{version} をデプロイ中",
+  "Deployment steps": "デプロイの手順",
+  "Deployment of v{version} failed": "v{version} のデプロイに失敗しました",
+  "v{version} is deployed": "v{version} をデプロイしました",
+  "This version is still publishing. Its changes and files appear when it is published.":
+    "このバージョンはまだ公開中です。公開されると変更とファイルが表示されます。",
+  "No reason was recorded.": "理由は記録されていません。",
+  Kind: "種別",
+  IRI: "IRI",
+  "Find changes": "変更を検索",
+  "Filter changes": "変更を絞り込む",
+  Clear: "クリア",
+  "Filter by change": "変更の種類で絞り込む",
+  "Filter by kind": "種別で絞り込む",
+  "All changes": "すべての変更",
+  "All kinds": "すべての種別",
+  "No changes compared with v{version}.": "v{version} からの変更はありません。",
+  "No changes match the filter.": "フィルターに一致する変更はありません。",
+  "Clear filter": "フィルターをクリア",
+  "Copy IRI": "IRI をコピー",
+  "IRI copied": "IRI をコピーしました",
+  "Failed to copy IRI": "IRI をコピーできませんでした",
+  "Download all (.zip)": "すべてダウンロード（.zip）",
+  "Download one file": "ファイルを 1 つダウンロード",
+  "Opens in a new tab": "新しいタブで開きます",
+  "Preparing download": "ダウンロードを準備中",
+  "Only a published version has files to download.":
+    "ダウンロードできるファイルがあるのは公開済みのバージョンだけです。",
+  "Downloaded {name}.": "{name} をダウンロードしました。",
+  "Could not download {name}": "{name} をダウンロードできませんでした",
+  "Could not download {file}: {reason}":
+    "{file} をダウンロードできませんでした: {reason}",
+  "{file} has {received} bytes, but the manifest lists {expected}.":
+    "{file} は {received} バイトですが、マニフェストには {expected} バイトと記載されています。",
+  "{file} does not match the SHA-256 in the manifest.":
+    "{file} はマニフェストの SHA-256 と一致しません。",
+  "Could not prepare the download: {reason}":
+    "ダウンロードを準備できませんでした: {reason}",
+  "You can still download each file from the menu next to Download all (.zip).":
+    "各ファイルは「すべてダウンロード（.zip）」の横のメニューから個別にダウンロードできます。",
+  Mappings: "マッピング",
+  Value: "値",
+  // Ontology designer
+  "no version": "バージョンなし",
+  "v{version}": "v{version}",
+  "Add a subclass of {label}": "{label} のサブクラスを追加",
+  "Add a relationship from {label}": "{label} からのリレーションシップを追加",
+  "Rename {label}": "{label} の名前を変更",
+  "Delete {label}": "{label} を削除",
+  "Merge classes": "クラスを統合",
+  "The draft is already built on the newest version.":
+    "ドラフトはすでに最新バージョンをベースにしています。",
+  "Accepted.": "承認しました。",
+  "Accept failed. Accept again to retry.":
+    "承認に失敗しました。もう一度承認して再試行してください。",
+  "Accept is still running after 5 minutes; refresh the page to check.":
+    "5 分経過しても承認処理が続いています。ページを更新して確認してください。",
+  "Could not load the designer draft":
+    "デザイナーのドラフトを読み込めませんでした",
+  "Proposal {id}": "提案 {id}",
+  "This proposal is not open in the Ontology designer.":
+    "この提案はオントロジーデザイナーで開かれていません。",
+  "It is {status}. Only a pending or updated proposal, or one whose accept failed, opens in the Ontology designer.":
+    "この提案の状態は「{status}」です。オントロジーデザイナーで開けるのは、レビュー待ちまたは更新済みの提案か、承認に失敗した提案だけです。",
+  "Open in Ontology designer": "オントロジーデザイナーで開く",
+  "{count} classes selected": "{count} 件のクラスを選択中",
+  "Delete selected": "選択項目を削除",
+  "Merge…": "統合…",
+  "Could not load the term": "用語を読み込めませんでした",
+  "{revision}, {count} class": "{revision}、{count} クラス",
+  "{revision}, {count} classes": "{revision}、{count} クラス",
+  "Back to proposal": "提案に戻る",
+  Undo: "元に戻す",
+  Redo: "やり直す",
+  History: "履歴",
+  Accept: "承認",
+  // The designer's header toolbar, and the side panel beside the graph
+  "Designer actions": "デザイナーのアクション",
+  "Nothing to undo.": "元に戻す変更はありません。",
+  "Nothing to redo.": "やり直す変更はありません。",
+  "This proposal is being accepted.": "この提案は承認中です。",
+  "Hide side panel": "サイドパネルを非表示",
+  "Show side panel": "サイドパネルを表示",
+  "Resize the side panel": "サイドパネルのサイズを変更",
+  "This proposal is {status}; its draft is read-only.":
+    "この提案の状態は「{status}」のため、ドラフトは読み取り専用です。",
+  "A newer version was published": "新しいバージョンが公開されました",
+  Inspector: "インスペクター",
+  Merge: "統合",
+  "Relationship label": "リレーションシップのラベル",
+  "Properties that use the class": "このクラスを使用するプロパティ",
+  "Keep them": "保持する",
+  "Remove the class from their domain or range. Their table mappings are removed with the class.":
+    "プロパティのドメインまたは範囲からこのクラスを外します。プロパティのテーブルへのマッピングもクラスと一緒に削除されます。",
+  "Delete them": "削除する",
+  "Delete them and their mappings too.":
+    "プロパティとそのマッピングも削除します。",
+  "The other class's references move to it and its labels become alternative labels.":
+    "もう一方のクラスへの参照はこのクラスに移り、そのラベルは代替ラベルになります。",
+  "Some changes do not apply to the newest version":
+    "一部の変更を最新バージョンに適用できません",
+  "Exact match": "完全一致",
+  "Close match": "近似一致",
+  "No grounding": "グラウンディングなし",
+  "Select a class in the graph to inspect and edit it.":
+    "グラフでクラスを選択すると、内容を確認して編集できます。",
+  "This term is read-only here: the draft cannot change, or the term belongs to another ontology.":
+    "この用語はここでは読み取り専用です。ドラフトを変更できないか、用語が別のオントロジーに属しています。",
+  "Language: {lang}": "言語: {lang}",
+  "Change IRI": "IRI を変更",
+  "New IRI": "新しい IRI",
+  Parents: "親クラス",
+  "Remove parent {label}": "親クラス {label} を削除",
+  "Add parent": "親クラスを追加",
+  "Add a parent class…": "親クラスを追加…",
+  "(anonymous datatype)": "（匿名のデータ型）",
+  "(anonymous class)": "（匿名のクラス）",
+  open: "制限なし",
+  "Delete property {label}": "プロパティ {label} を削除",
+  "Add attribute": "属性を追加",
+  // The Inspector's sections, header and dialogs.
+  "Delete class": "クラスを削除",
+  "Delete attribute": "属性を削除",
+  "Delete relationship": "リレーションシップを削除",
+  Hierarchy: "階層",
+  "{count} parent": "親クラス {count} 件",
+  "{count} parents": "親クラス {count} 件",
+  "{count} subclass": "サブクラス {count} 件",
+  "{count} subclasses": "サブクラス {count} 件",
+  "Mappings ({count})": "マッピング（{count}）",
+  "Exact match to {target}": "{target} に完全一致",
+  "Close match to {target}": "{target} に近似一致",
+  "Domain and range": "ドメインと範囲",
+  "Domain and datatype": "ドメインとデータ型",
+  "Change the IRI of {label}": "{label} の IRI を変更",
+  "The draft and its mappings use the new IRI wherever they used the old one.":
+    "ドラフトとそのマッピングでは、古い IRI を使っていた箇所すべてで新しい IRI が使われます。",
+  "Use an IRI in this ontology's IRI space that the draft does not use yet.":
+    "このオントロジーの IRI 空間にあり、ドラフトでまだ使われていない IRI を使ってください。",
+  "Add an attribute to {label}": "{label} に属性を追加",
+  "Attribute label": "属性のラベル",
+  "This deletes the attribute {label} and any mappings of it from the draft. You can undo this.":
+    "属性 {label} と、そのマッピングがあればマッピングもドラフトから削除します。この操作は元に戻せます。",
+  "This deletes the relationship {label} and any mappings of it from the draft. You can undo this.":
+    "リレーションシップ {label} と、そのマッピングがあればマッピングもドラフトから削除します。この操作は元に戻せます。",
+  Grounding: "グラウンディング",
+  "The reference-ontology class this class stands for.":
+    "このクラスが表す参照オントロジーのクラスです。",
+  "Grounding kind": "グラウンディングの種類",
+  "Grounding target": "グラウンディング先",
+  "Save grounding": "グラウンディングを保存",
+  "Change domain": "ドメインを変更",
+  "Change the domain class…": "ドメインのクラスを変更…",
+  "Change range": "範囲を変更",
+  "Change the range class…": "範囲のクラスを変更…",
+  "Choose a datatype": "データ型を選択",
+  "Change datatype": "データ型を変更",
+  "The datatype follows column {column}.": "データ型は列 {column} に従います。",
+  "Not mapped to a table": "テーブルにマッピングされていません",
+  "Structured queries cannot use this term.":
+    "構造化クエリではこの用語を使用できません。",
+  "Structured queries can use this term only through a mapped class below it or equivalent to it.":
+    "構造化クエリでは、テーブルにマッピングされた下位クラスまたは同等のクラスを通じてのみこの用語を使用できます。",
+  Mapping: "マッピング",
+  "(table {table})": "（テーブル {table}）",
+  "(column {column})": "（列 {column}）",
+  "(references {map})": "（{map} を参照）",
+  "Type to search…": "検索する文字列を入力…",
+  "Search failed. Edit the text to try again.":
+    "検索に失敗しました。テキストを編集して再試行してください。",
+  "Classes removed ({count})": "削除されるクラス（{count}）",
+  "Relationships removed ({count})": "削除されるリレーションシップ（{count}）",
+  "Attributes removed ({count})": "削除される属性（{count}）",
+  "and {count} more": "ほか {count} 件",
+  "Renamed or merged ({count})": "名前の変更または統合（{count}）",
+  "{from} merged into {to}": "{from} を {to} に統合",
+  "{from} renamed to {to}": "{from} を {to} に名前変更",
+  "This draft maps no table; structured queries are off after deploy.":
+    "このドラフトはテーブルを 1 つもマッピングしていません。デプロイ後は構造化クエリが使えなくなります。",
+  "Not answered by structured queries ({count})":
+    "構造化クエリで回答できない用語（{count}）",
+  "Removed from structured queries ({count})":
+    "構造化クエリから外れる用語（{count}）",
+  "Governed metrics this version breaks":
+    "このバージョンで壊れるガバナンス対象のメトリクス",
+  "{name} (uses {class})": "{name}（{class} を使用）",
+  "An automatic deployment is held until you deploy this version from {versions} and acknowledge them.":
+    "{versions}からこのバージョンをデプロイしてこれらを確認するまで、自動デプロイは保留されます。",
+  Opened: "開始",
+  "Refresh history": "履歴を更新",
+  "Change history": "変更履歴",
+  Undone: "元に戻し済み",
+  "Entries to show": "表示する項目",
+  "Changes in effect": "有効な変更",
+  "All entries": "すべての項目",
+  "Showing {shown} of {count} loaded revision":
+    "読み込んだ {count} 件のリビジョンのうち {shown} 件を表示",
+  "Showing {shown} of {count} loaded revisions":
+    "読み込んだ {count} 件のリビジョンのうち {shown} 件を表示",
+  "No revisions.": "リビジョンはありません。",
+  "No changes in effect among the loaded revisions.":
+    "読み込んだリビジョンに有効な変更はありません。",
+  "Revision {revision}, {author}, {time}":
+    "リビジョン {revision}、{author}、{time}",
+  "Revision {revision}, {author}": "リビジョン {revision}、{author}",
+  "Show {count} more": "さらに {count} 件を表示",
+  "Redo of revision {revision}.": "リビジョン {revision} のやり直しです。",
+  "Undone in revision {revision}.":
+    "リビジョン {revision} で元に戻されました。",
+  "Redone in revision {revision}.":
+    "リビジョン {revision} でやり直されました。",
+  // The lines of the change history, by the codes the engine sends.
+  "Opened the draft on v{version}": "v{version} をベースにドラフトを開きました",
+  "Opened the draft on no version": "バージョンなしでドラフトを開きました",
+  "Undid revision {revision}": "リビジョン {revision} を元に戻しました",
+  "Added class {label}": "クラス {label} を追加しました",
+  "Renamed {term} to {label}": "{term} の名前を {label} に変更しました",
+  "Changed the description of {term}": "{term} の説明を変更しました",
+  "Changed the IRI of {term} to {newTerm}":
+    "{term} の IRI を {newTerm} に変更しました",
+  "Deleted class {term} (detach its properties)":
+    "クラス {term} を削除しました（プロパティは保持）",
+  "Deleted class {term} (delete its properties)":
+    "クラス {term} を削除しました（プロパティも削除）",
+  "Merged {source} into {target}": "{source} を {target} に統合しました",
+  "Made {term} a subclass of {parent}":
+    "{term} を {parent} のサブクラスにしました",
+  "Removed {parent} from the parents of {term}":
+    "{term} の親クラスから {parent} を外しました",
+  "Added relationship {label} from {domain} to {range}":
+    "{domain} から {range} へのリレーションシップ {label} を追加しました",
+  "Added attribute {label} to {domain}":
+    "{domain} に属性 {label} を追加しました",
+  "Changed the {fields} of {term}": "{term} の{fields}を変更しました",
+  // A history line's property fields, and how a list of them is joined.
+  domain: "ドメイン",
+  range: "範囲",
+  label: "ラベル",
+  comment: "説明",
+  "{items}, {item}": "{items}、{item}",
+  "Deleted property {term}": "プロパティ {term} を削除しました",
+  "Removed the grounding of {term}": "{term} のグラウンディングを解除しました",
+  "Grounded {term} to {target} (exact)":
+    "{term} を {target} にグラウンディングしました（完全一致）",
+  "Grounded {term} to {target} (close)":
+    "{term} を {target} にグラウンディングしました（近似一致）",
+  "Replaced the datatype {old} with {new}":
+    "データ型 {old} を {new} に置き換えました",
+  "Reverted a change": "変更を元に戻しました",
+  // The warnings of a change, by the codes the engine sends.
+  "{source} and {target} are mapped to tables {sourceTables} and {targetTables}; structured SQL will describe them as one table.":
+    "{source} と {target} はそれぞれテーブル {sourceTables} と {targetTables} にマッピングされています。構造化 SQL では 1 つのテーブルとして記述されます。",
+  "{property} is mapped from table {tables}; with the domain {domain}, SPARQL through the VKG no longer offers it on {mappedClass}, but NL-to-SQL still does.":
+    "{property} はテーブル {tables} からマッピングされています。ドメインを {domain} にすると、VKG 経由の SPARQL では {mappedClass} で使えなくなりますが、NL-to-SQL では引き続き使えます。",
+  "{property} is mapped by {map}; with the domain {domain}, SPARQL through the VKG no longer offers it on {mappedClass}, but NL-to-SQL still does.":
+    "{property} は {map} でマッピングされています。ドメインを {domain} にすると、VKG 経由の SPARQL では {mappedClass} で使えなくなりますが、NL-to-SQL では引き続き使えます。",
+  "{property} joins to {mappedClass} in the mapping; with the range {range}, SPARQL through the VKG no longer offers it as a join to {mappedClass}, but NL-to-SQL still does.":
+    "{property} はマッピングで {mappedClass} に結合しています。範囲を {range} にすると、VKG 経由の SPARQL では {mappedClass} への結合として使えなくなりますが、NL-to-SQL では引き続き使えます。",
+  "{property} is mapped through an IRI template, so the mapping cannot confirm its range {range}":
+    "{property} は IRI テンプレートでマッピングされているため、範囲 {range} をマッピングで確認できません",
+  "{deleted} was the domain of {property}, which is mapped from table {tables}; its domain is now {classes}.":
+    "{deleted} は {property} のドメインでした。{property} はテーブル {tables} からマッピングされているため、ドメインは {classes} になりました。",
+  "{deleted} was the domain of {property}, which is mapped by {map}; its domain is now {classes}.":
+    "{deleted} は {property} のドメインでした。{property} は {map} でマッピングされているため、ドメインは {classes} になりました。",
+  "{deleted} was the range of {property}, which joins to {classes} in the mapping; its range is now {classes}.":
+    "{deleted} は {property} の範囲でした。{property} はマッピングで {classes} に結合しているため、範囲は {classes} になりました。",
+  "Another class is also labelled '{label}': {iri}":
+    "別のクラスにも同じラベル「{label}」が付いています: {iri}",
+  "Another relationship is also labelled '{label}': {iri}":
+    "別のリレーションシップにも同じラベル「{label}」が付いています: {iri}",
+  "Another attribute is also labelled '{label}': {iri}":
+    "別の属性にも同じラベル「{label}」が付いています: {iri}",
+  "Load older revisions": "以前のリビジョンを読み込む",
+  "Add subclass": "サブクラスを追加",
+  "Add relationship": "リレーションシップを追加",
+  Rename: "名前を変更",
+  "Showing {shown} of {total} classes within two steps of {label} (more neighbours are hidden).":
+    "{label} から 2 ステップ以内の {total} 件中 {shown} 件のクラスを表示しています（ほかの隣接クラスは非表示）。",
+  "Showing {shown} of {total} classes within two steps of {label}.":
+    "{label} から 2 ステップ以内の {total} 件中 {shown} 件のクラスを表示しています。",
+  "Find a class": "クラスを検索",
+  "Find a class to focus on…": "フォーカスするクラスを検索…",
+  "Show all classes": "すべてのクラスを表示",
+  "Double-click a class to focus on it.":
+    "クラスをダブルクリックするとフォーカスします。",
+  "Actions for {label}": "{label} のアクション",
+  "This proposal is open in the Ontology designer. The page was reloaded; review the draft and accept again.":
+    "この提案はオントロジーデザイナーで開かれています。ページを再読み込みしました。ドラフトを確認してから再度承認してください。",
+  "Continue in Ontology designer": "オントロジーデザイナーで続ける",
+  "Editing in Ontology designer": "オントロジーデザイナーで編集中",
+  "These edits cannot be saved: this proposal is open in the Ontology designer, which owns its draft. Refresh to discard them.":
+    "これらの編集は保存できません。この提案はオントロジーデザイナーで開かれており、ドラフトはオントロジーデザイナーが管理しています。更新すると編集は破棄されます。",
+  "Ontology designer": "オントロジーデザイナー",
+  to: "接続先",
+  from: "接続元",
+  "Another change was applied first. The draft was reloaded; check it and try again.":
+    "別の変更が先に適用されました。ドラフトを再読み込みしたので、内容を確認してもう一度お試しください。",
+  "The request failed (HTTP {status}). Reload the page and try again.":
+    "リクエストに失敗しました（HTTP {status}）。ページを再読み込みしてもう一度お試しください。",
+  "You are not authorized to perform this action.":
+    "この操作を実行する権限がありません。",
+  new: "新規",
+  "Revision {revision}, built on no version":
+    "リビジョン {revision}（ベースのバージョンなし）",
+  "Revision {revision}, built on v{version}":
+    "リビジョン {revision}（v{version} ベース）",
+  // Ontology designer assistant
+  "A message is at most {max} characters.":
+    "メッセージは {max} 文字以内で入力してください。",
+  "Answer from the assistant": "アシスタントからの回答",
+  Applied: "適用済み",
+  "Applied in revision {revision}": "リビジョン {revision} で適用済み",
+  "Apply all": "すべて適用",
+  "Apply selected ({count})": "選択した項目を適用（{count}）",
+  "Ask the assistant to review or change the draft… (Ctrl+Enter sends)":
+    "ドラフトのレビューや変更をアシスタントに依頼…（Ctrl+Enter で送信）",
+  Assistant: "アシスタント",
+  "Change set": "変更セット",
+  "Change set: {changes}": "変更セット: {changes}",
+  Chat: "チャット",
+  Discard: "破棄",
+  Discarded: "破棄済み",
+  "Hide preview": "プレビューを非表示",
+  "Message from {author}": "{author} からのメッセージ",
+  "Message to the assistant": "アシスタントへのメッセージ",
+  "Other change sets": "その他の変更セット",
+  "Previewing a change set: green is added, orange changed and red removed.":
+    "変更セットをプレビューしています。緑は追加、オレンジは変更、赤は削除を表します。",
+  Send: "送信",
+  "Sent with: {labels}": "一緒に送信: {labels}",
+  "Sent with: {labels} (the first {max} of {count} selected)":
+    "一緒に送信: {labels}（選択した {count} 件のうち最初の {max} 件）",
+  "Show on graph": "グラフに表示",
+  "Steps ({count})": "ステップ（{count}）",
+  "The assistant is still working on the previous message.":
+    "アシスタントはまだ前のメッセージを処理しています。",
+  "The assistant is working": "アシスタントが処理中です",
+  "The draft changed": "ドラフトが変更されました",
+  "The draft is read-only.": "ドラフトは読み取り専用です。",
+  "The turn ended early.": "応答が途中で終了しました。",
+  "Working…": "処理中…",
+  "“{change}” does not apply: {message}":
+    "「{change}」を適用できません: {message}",
+  // A role that reads a namespace but cannot change its ontology
+  "Your role on this namespace does not allow this.":
+    "この名前空間でのロールでは、この操作はできません。",
+  "Your role on this namespace can read and query this draft, but not change it.":
+    "この名前空間でのロールでは、このドラフトの参照とクエリはできますが、変更はできません。",
+  "Your role on this namespace can read this proposal, but not change, validate, cancel or accept it.":
+    "この名前空間でのロールでは、この提案を参照できますが、変更、検証、キャンセル、承認はできません。",
+  "Your role on this namespace cannot deploy or roll back versions.":
+    "この名前空間でのロールでは、バージョンのデプロイやロールバックはできません。",
+  "Ontologies available for grounding. Your role on this namespace cannot load, upload or delete them.":
+    "グラウンディングに利用できるオントロジーです。この名前空間でのロールでは、読み込み、アップロード、削除はできません。",
+  // Ontology designer checks, queries and questions
+  "Source tables": "ソーステーブル",
+  "The draft maps no tables.": "ドラフトはテーブルをマッピングしていません。",
+  "Not in the source catalog: {tables}": "ソースカタログにありません: {tables}",
+  "{label} ({name})": "{label}（{name}）",
+  "{count} attribute or relationship of a mapped class, or relationship into one, has no column or join behind it. Structured queries do not use it.":
+    "マッピング済みクラスの属性またはリレーションシップと、マッピング済みクラスへのリレーションシップのうち、{count} 件には対応する列や結合がありません。構造化クエリでは使用されません。",
+  "{count} attributes or relationships of mapped classes, or relationships into them, have no column or join behind them. Structured queries do not use them.":
+    "マッピング済みクラスの属性またはリレーションシップと、マッピング済みクラスへのリレーションシップのうち、{count} 件には対応する列や結合がありません。構造化クエリでは使用されません。",
+  "{count} mapped class is deleted; structured queries no longer answer from its tables.":
+    "マッピング済みの {count} 件のクラスが削除されます。構造化クエリはそのテーブルから回答しなくなります。",
+  "{count} mapped classes are deleted; structured queries no longer answer from their tables.":
+    "マッピング済みの {count} 件のクラスが削除されます。構造化クエリはそれらのテーブルから回答しなくなります。",
+  "{count} mapped attribute or relationship is deleted; structured queries no longer use its column or join.":
+    "マッピング済みの {count} 件の属性またはリレーションシップが削除されます。構造化クエリはその列や結合を使用しなくなります。",
+  "{count} mapped attributes or relationships are deleted; structured queries no longer use their columns or joins.":
+    "マッピング済みの {count} 件の属性またはリレーションシップが削除されます。構造化クエリはそれらの列や結合を使用しなくなります。",
+  "{count} class is mapped from more than one table; structured queries treat it as one table.":
+    "{count} 件のクラスは複数のテーブルからマッピングされています。構造化クエリでは 1 つのテーブルとして扱われます。",
+  "{count} classes are mapped from more than one table; structured queries treat each of them as one table.":
+    "{count} 件のクラスは複数のテーブルからマッピングされています。構造化クエリでは、それぞれ 1 つのテーブルとして扱われます。",
+  "{count} class has no table mapping. Structured queries cannot answer it.":
+    "{count} 件のクラスはテーブルにマッピングされていません。構造化クエリでは回答できません。",
+  "{count} classes have no table mapping. Structured queries cannot answer them.":
+    "{count} 件のクラスはテーブルにマッピングされていません。構造化クエリでは回答できません。",
+  "{count} mapped term has a label that differs from its table or column name. Structured queries keep using the table or column name.":
+    "マッピング済みの {count} 件の用語は、ラベルがテーブル名または列名と異なります。構造化クエリでは引き続きテーブル名または列名が使われます。",
+  "{count} mapped terms have a label that differs from their table or column name. Structured queries keep using the table and column names.":
+    "マッピング済みの {count} 件の用語は、ラベルがテーブル名または列名と異なります。構造化クエリでは引き続きテーブル名と列名が使われます。",
+  "Every class has a table mapping, and so do the attributes and relationships of mapped classes and the relationships into them.":
+    "すべてのクラスがテーブルにマッピングされており、マッピング済みクラスの属性とリレーションシップ、およびマッピング済みクラスへのリレーションシップもマッピングされています。",
+  "No metric would break.": "壊れるメトリクスはありません。",
+  "{metric} needs {class}": "{metric} には {class} が必要です",
+  "Run full validation": "完全な検証を実行",
+  "The validation failed.": "検証を実行できませんでした。",
+  "The validation passed.": "検証に合格しました。",
+  "The validation found problems.": "検証で問題が見つかりました。",
+  "The checks found these problems in the draft. Explain them and propose fixes:":
+    "チェックでドラフトに次の問題が見つかりました。内容を説明し、修正を提案してください:",
+  "Checks of revision {revision}": "リビジョン {revision} のチェック",
+  Checks: "チェック",
+  "{count} error": "エラー {count} 件",
+  "{count} errors": "エラー {count} 件",
+  "{count} warning": "警告 {count} 件",
+  "{count} warnings": "警告 {count} 件",
+  "{count} info": "情報 {count} 件",
+  "No structural problem found.": "構造上の問題は見つかりませんでした。",
+  // The findings and the data checks' errors, by the codes the engine sends.
+  "The domain of {property} is {domain}, which is not a class of the draft":
+    "{property} のドメイン {domain} はドラフトのクラスではありません",
+  "The range of {property} is {range}, which is not a class of the draft":
+    "{property} の範囲 {range} はドラフトのクラスではありません",
+  "The range of the attribute {property} is {range}, which is not a datatype the Ontology designer accepts":
+    "属性 {property} の範囲 {range} は、オントロジーデザイナーで使えるデータ型ではありません",
+  "The attribute {property} has the class {range} as its range, not a datatype":
+    "属性 {property} の範囲がデータ型ではなくクラス {range} になっています",
+  "These classes are subclasses of each other: {classes}":
+    "これらのクラスは互いのサブクラスになっています: {classes}",
+  "{term} has no label": "{term} にラベルがありません",
+  "{count} classes share the label '{label}'":
+    "{count} 件のクラスが同じラベル「{label}」を使っています",
+  "{count} relationships share the label '{label}'":
+    "{count} 件のリレーションシップが同じラベル「{label}」を使っています",
+  "{count} attributes share the label '{label}'":
+    "{count} 件の属性が同じラベル「{label}」を使っています",
+  "{count} terms share the label '{label}'":
+    "{count} 件の用語が同じラベル「{label}」を使っています",
+  "{term} has no relationship, parent or attribute":
+    "{term} にはリレーションシップ、親クラス、属性のいずれもありません",
+  "The source catalog could not be read.":
+    "ソースカタログを読み取れませんでした。",
+  "Breaking metrics could not be checked; the graph database may be unreachable.":
+    "壊れるメトリクスを確認できませんでした。グラフデータベースに接続できない可能性があります。",
+  "The table mappings of the version the draft was built on could not be read.":
+    "ドラフトがベースにしているバージョンのテーブルマッピングを読み取れませんでした。",
+  "Only the worst {count} findings are listed.":
+    "重大度の高い {count} 件の検出結果のみを表示しています。",
+  "Ask the assistant": "アシスタントに質問",
+  "Compared with the data": "データとの比較",
+  "Full validation": "完全な検証",
+  "It fails with: {error}": "次のエラーで失敗します: {error}",
+  "Help me with this query on {where}:":
+    "{where} に対するこのクエリについて手伝ってください:",
+  "What the query reads": "クエリの対象",
+  "Query text": "クエリテキスト",
+  Run: "実行",
+  "Insert sample": "サンプルを挿入",
+  "A query is at most {max} characters.":
+    "クエリは {max} 文字以内で入力してください。",
+  "Runs on the database with your own grants; the VKG maps the active version, not the draft.":
+    "ご自身の権限でデータベース上で実行します。VKG がマッピングするのはドラフトではなく、アクティブなバージョンです。",
+  "This proposal is {status}, so its draft can no longer be queried.":
+    "この提案の状態は「{status}」のため、ドラフトはクエリできなくなりました。",
+  "This proposal is being accepted, so its draft cannot be queried.":
+    "この提案は承認中のため、ドラフトはクエリできません。",
+  "{ms} ms": "{ms} ミリ秒",
+  "revision {revision}": "リビジョン {revision}",
+  "only the first rows are shown; add a LIMIT":
+    "先頭の行のみ表示しています。LIMIT を追加してください",
+  "No rows.": "行がありません。",
+  "Which medications did each patient receive?":
+    "各患者はどの薬を投与されましたか？",
+  "Expected answer (optional)": "期待される回答（任意）",
+  "Patient names with medication names": "患者名と薬剤名",
+  "Add question": "質問を追加",
+  "The assistant is still working on another message; check again when it is done.":
+    "アシスタントはまだ別のメッセージを処理しています。完了してからもう一度チェックしてください。",
+  "Not checked": "未チェック",
+  "Expected: {expectation}": "期待される回答: {expectation}",
+  Check: "チェック",
+  "Open query": "クエリを開く",
+  Questions: "質問",
+  "Ran a {language} query: {count} row":
+    "{language} クエリを実行しました: {count} 行",
+  "Ran a {language} query: {count} rows":
+    "{language} クエリを実行しました: {count} 行",
+  "Open in Query console": "クエリコンソールで開く",
+  "Draft (SPARQL)": "ドラフト（SPARQL）",
+  "Lexical graph (Cypher)": "語彙グラフ（Cypher）",
+  "Database via VKG (SPARQL)": "VKG 経由のデータベース（SPARQL）",
+  Answerable: "回答可能",
+  "Expressible, no data": "表現可能（データなし）",
+  "Not expressible": "表現不可",
+  "Loading the conversation": "会話を読み込み中",
+  "A message, with the terms sent with it, is at most 8 KB; Japanese, Korean and other non-Latin characters take up to 3 bytes each.":
+    "メッセージは、一緒に送る用語を含めて最大 8 KB です。日本語、韓国語などのラテン文字以外の文字は 1 文字あたり最大 3 バイトになります。",
+  "The validation's status could not be read":
+    "検証の状態を読み取れませんでした",
+  "Validation of revision {revision}, out of date: run it again.":
+    "リビジョン {revision} の検証結果は古くなっています。もう一度実行してください。",
+  "A query is at most 8 KB; Japanese, Korean and other non-Latin characters take up to 3 bytes each.":
+    "クエリは最大 8 KB です。日本語、韓国語などのラテン文字以外の文字は 1 文字あたり最大 3 バイトになります。",
+  'Check question "{question}"': "質問「{question}」をチェック",
+  'Open query of question "{question}"': "質問「{question}」のクエリを開く",
+  'Edit question "{question}"': "質問「{question}」を編集",
+  'Delete question "{question}"': "質問「{question}」を削除",
+  "Delete question?": "質問を削除しますか？",
+  "It is removed, with its last check, for every draft of this namespace and cannot be undone.":
+    "この質問は最後のチェック結果とともに、この名前空間のすべてのドラフトから削除されます。この操作は元に戻せません。",
+  "It is removed for every draft of this namespace and cannot be undone.":
+    "この質問は、この名前空間のすべてのドラフトから削除されます。この操作は元に戻せません。",
+  "The request was blocked before it reached the server, most likely because it is larger than 8 KB (Japanese, Korean and other non-Latin characters take up to 3 bytes each). Shorten the text and try again.":
+    "リクエストはサーバーに届く前にブロックされました。8 KB を超えていることが主な原因と考えられます（日本語、韓国語などのラテン文字以外の文字は 1 文字あたり最大 3 バイトになります）。テキストを短くしてもう一度お試しください。",
+  "This change is too large to send: a change is at most 8 KB, and Japanese, Korean and other non-Latin characters take up to 3 bytes each. Shorten the text.":
+    "この変更は大きすぎるため送信できません。変更は最大 8 KB で、日本語、韓国語などのラテン文字以外の文字は 1 文字あたり最大 3 バイトになります。テキストを短くしてください。",
+  "Pick a target class first.": "先に対象クラスを選択してください。",
+  "Retired: its ontology was deleted": "廃止（オントロジーは削除済み）",
+  "Requested by {user}": "要求者: {user}",
+
+  // COA metrics and graph sources.
+  "The {noun} {engine} compiled and ran.":
+    "{engine} がコンパイルして実行した {noun}。",
+  query: "クエリ",
   // RDF_SPARQL graph sources (NL→SPARQL strategy).
   "Blocked — {reason}": "ブロックされました — {reason}",
   "Graph query failed — {reason}": "グラフクエリに失敗しました — {reason}",
@@ -2386,27 +3151,455 @@ export const MESSAGES_JA = {
     "ソース {source} から {rows} 行を返しました。",
   "Returned {rows} row(s).": "{rows} 行を返しました。",
   "NL→SPARQL strategy abandoned.": "NL→SPARQL 戦略を中止しました。",
+  "Demo stub: each sample prompt sends a structured request (metric, segments, grouping) to the COA metric engine.":
+    "デモ用スタブ: 各サンプルプロンプトは、構造化リクエスト（メトリクス、セグメント、グループ化）を COA メトリクスエンジンに送信します。",
+  "Evaluating with COA EvaluateMetrics": "COA EvaluateMetrics で評価中",
+  "Matching graph segments": "グラフのセグメントを照合中",
   "Loading graph ontology context":
     "グラフのオントロジーコンテキストを読み込み中",
   "Checking query safety": "クエリの安全性を確認中",
   "Querying the graph": "グラフに問い合わせ中",
+  "COA EvaluateMetrics": "COA EvaluateMetrics",
+  "Match graph segments": "グラフのセグメントを照合",
   "Assemble graph ontology context": "グラフのオントロジーコンテキストを構築",
   "SPARQL Firewall": "SPARQL ファイアウォール",
   "Execute SPARQL on graph": "グラフで SPARQL を実行",
   "NL→SPARQL strategy failed": "NL→SPARQL 戦略に失敗",
   "Graph database (SPARQL)": "グラフデータベース（SPARQL）",
+  decimal: "decimal",
+  "Graph metric {name} created.": "グラフメトリクス「{name}」を作成しました。",
+  "Fragment metric": "フラグメントメトリクス",
+  "No metrics have been defined yet. Create a metric, or import an OSI, Ossie 0.2 or COA-native file.":
+    "メトリクスはまだ定義されていません。メトリクスを作成するか、OSI、Ossie 0.2、または COA-native ファイルをインポートしてください。",
   "Graph (SPARQL)": "グラフ（SPARQL）",
+  "COA EvaluateMetrics answered {status} ({count} executions){as}.":
+    "COA EvaluateMetrics の応答: {status}（実行 {count} 回{as}）。",
+
+  // Console text for graph sources, interchange and the Evaluate page.
+  "Neptune accepts only port {port}; registration refuses any other port.":
+    "Neptune で使用できるポートは {port} のみです。それ以外のポートは登録時に拒否されます。",
+  "Must be {port}, the only port a Neptune source accepts.":
+    "{port} を指定してください。Neptune ソースで使用できるポートはこれだけです。",
+  "The endpoint's port must be {port}, the only port a Neptune source accepts.":
+    "エンドポイントのポートは {port} にしてください。Neptune ソースで使用できるポートはこれだけです。",
+  "Allowed predicates": "許可する述語",
+  "Predicate policy": "述語の制約",
+  "Predicate policy must be a JSON object with declarations for allowed predicates.":
+    "述語の制約は、許可された述語の宣言を含む JSON オブジェクトで入力してください。",
+  "JSON declarations about allowed predicates: functional, inverseFunctional and iriValued are booleans; datatypes is a list of datatype IRIs. Declare only constraints your source guarantees. Splits, filters and measures need these declarations; members and counts do not.":
+    "許可された述語の制約を JSON で宣言します。functional、inverseFunctional、iriValued は真偽値、datatypes はデータ型 IRI のリストです。データソースが保証する制約だけを宣言してください。内訳、フィルター、指標にはこの宣言が必要ですが、メンバー一覧と件数には不要です。",
+  "The predicate IRIs graph metrics may read from this source, one per line. Graph metrics are answered from a source only when it lists them; every query is confined to them.":
+    "グラフメトリクスがこのデータソースから読み取れる述語 IRI を 1 行に 1 つずつ入力します。グラフメトリクスは、データソースがその述語を列挙している場合にのみ回答され、すべてのクエリはこれらの述語に限定されます。",
+  "none (graph metrics are not answered)":
+    "なし（グラフメトリクスは回答されません）",
+  "{file} ({kind})": "{file}（{kind}）",
+  "Exported {count} file: {files}.":
+    "{count} 件のファイルをエクスポートしました: {files}。",
+  "Exported {count} files: {files}.":
+    "{count} 件のファイルをエクスポートしました: {files}。",
+  "{exported} Not in either file: {named}.{legacy}":
+    "{exported}どちらのファイルにも含まれていないもの: {named}。{legacy}",
+  "Export failed: {error}": "エクスポートに失敗しました: {error}",
+  "Imported {count} objects from an Ossie 0.2 file.":
+    "Ossie 0.2 ファイルから {count} 件のオブジェクトをインポートしました。",
+  "Imported {count} objects from a COA-native file.":
+    "COA-native ファイルから {count} 件のオブジェクトをインポートしました。",
+  "Import failed: {error}": "インポートに失敗しました: {error}",
+  "Choose files": "ファイルを選択",
+  "Choose file": "ファイルを選択",
+  "Drop files to upload": "アップロードするファイルをドロップ",
+  "Drop file to upload": "アップロードするファイルをドロップ",
+  "Remove file {index}": "ファイル {index} を削除",
+  "Show fewer files": "表示を減らす",
+  "Show more files": "さらにファイルを表示",
+  "SQL definitions": "SQL の定義",
+  "graph definitions": "グラフの定義",
+  "Graph metrics": "グラフメトリクス",
+  // Deleting a graph metric, and the Governed metrics table.
+  "Delete graph metric": "グラフメトリクスを削除",
+  "Permanently delete graph metric {name}?":
+    "グラフメトリクス {name} を完全に削除しますか？",
+  "It is removed from this workspace. This cannot be undone.":
+    "このワークスペースから削除されます。この操作は元に戻せません。",
+  "“{name}” was not found; it may already have been deleted.":
+    "「{name}」が見つかりません。すでに削除されている可能性があります。",
+  "Cannot delete “{name}”: {message}": "「{name}」を削除できません: {message}",
+  "Delete failed: {message}": "削除に失敗しました: {message}",
+  "The service is busy; try again in a moment.":
+    "サービスが混み合っています。しばらくしてからもう一度お試しください。",
+  "Graph metric “{name}” deleted.":
+    "グラフメトリクス「{name}」を削除しました。",
+  "Governed metrics": "ガバナンス対象メトリクス",
+  "Aggregate metrics": "集計メトリクス",
+  Dataset: "データセット",
+  "Graph metric selection": "グラフメトリクスの選択",
+  "Aggregate metric selection": "集計メトリクスの選択",
+  Entity: "エンティティ",
+  Parameters: "パラメーター",
+  "Evaluate metrics": "メトリクスを評価",
+  "Single condition": "単一条件",
+  AND: "AND",
+  OR: "OR",
+  "NOT (exclusion)": "NOT（除外）",
+  "Threshold change": "しきい値の変更",
+  "Group by DMA": "DMA 別にグループ化",
+  "Typed refusal": "コード付きの拒否",
+  "The members this parameterized metric selects, and the inputs it takes.":
+    "このパラメーター化されたメトリクスが選択するメンバーと、受け取る入力です。",
+  "Member definition (fragment)": "メンバー定義（フラグメント）",
+  "Member key": "メンバーキー",
+  Subject: "サブジェクト",
+  Joins: "結合",
+  Alias: "エイリアス",
+  On: "結合条件",
+  "No joins": "結合なし",
+  Filters: "フィルター",
+  Operator: "演算子",
+  "No filters": "フィルターなし",
+  Default: "既定値",
+  Bounds: "範囲",
+  "Allowed values": "許可される値",
+  "No parameters": "パラメーターなし",
+  Dimensions: "ディメンション",
+  "{column} via {table} {alias}": "{table} {alias} 経由の {column}",
+  "No dimensions": "ディメンションなし",
+  "Answered in the Playground": "プレイグラウンドで回答",
+  "Ask for this SQL metric by name in the Playground. Evaluate metrics runs graph metrics and aggregate metrics. A metric you just created can take up to 5 minutes to be found.":
+    "プレイグラウンドでこの SQL メトリクスを名前で質問してください。メトリクスの評価はグラフメトリクスと集計メトリクスを実行します。作成したばかりのメトリクスは、見つかるまで最大 5 分かかることがあります。",
+  "Ask for this SQL metric by name in the Playground. A metric you just created can take up to 5 minutes to be found.":
+    "プレイグラウンドでこの SQL メトリクスを名前で質問してください。作成したばかりのメトリクスは、見つかるまで最大 5 分かかることがあります。",
+  "Open the Playground": "プレイグラウンドを開く",
+  "Entity class IRI": "エンティティクラス IRI",
+  "Parameter name": "パラメーター名",
+  Minimum: "最小値",
+  Maximum: "最大値",
+  "Description is longer than {max} characters":
+    "説明が {max} 文字を超えています",
+  "Graph (SPARQL) definition": "グラフ（SPARQL）定義",
+  "New entity name": "新しいエンティティの名前",
+  "A name for the kind of member, for example household.":
+    "メンバーの種類を表す名前です（例: household）。",
+  "Name the entity": "エンティティに名前を付ける",
+  "Member class IRI": "メンバークラス IRI",
+  "The rdf:type of the entity's members in the graph, for example https://example.test/affinity/schema/Household.":
+    "グラフ内でのエンティティのメンバーの rdf:type です（例: https://example.test/affinity/schema/Household）。",
+  "Paste the class IRI": "クラス IRI を貼り付け",
+  "Member variable": "メンバー変数",
+  "The SPARQL variable that binds each member.":
+    "各メンバーを束縛する SPARQL 変数です。",
+  "SPARQL body": "SPARQL 本体",
+  "Add parameter": "パラメーターを追加",
+  "Create graph metric": "グラフメトリクスを作成",
+  Number: "数値",
+  Enum: "列挙型",
+  "Entity (IRI)": "エンティティ（IRI）",
+  "{minimum} to {maximum}": "{minimum}〜{maximum}",
+  "at least {minimum}": "{minimum} 以上",
+  "at most {maximum}": "{maximum} 以下",
+  "one of {values}": "{values} のいずれか",
+  "default {value}": "既定値 {value}",
+  "compared with {operator}": "{operator} で比較",
+  "A member with no row or edge for the condition is not in the segment.":
+    "条件に該当する行またはエッジがないメンバーは、セグメントに含まれません。",
+  "No description": "説明なし",
+  Absence: "不在",
+  "Not declared": "宣言なし",
+  Presets: "プリセット",
+  'Data type of the value the metric returns, for example "integer" or "decimal".':
+    'メトリクスが返す値のデータ型です（例: "integer"、"decimal"）。',
+  "This metric is defined by a fragment (member body, parameters, dimensions). Its fragment is kept unchanged when you save here; edit the fragment itself through the metrics API.":
+    "このメトリクスはフラグメント（メンバー本体、パラメーター、ディメンション）で定義されています。ここで保存してもフラグメントは変更されません。フラグメント自体はメトリクス API で編集してください。",
+  "No value": "値なし",
+  "{avg} (sum {sum} over {count})": "{avg}（合計 {sum}、件数 {count}）",
+  "{count} execution": "実行 {count} 回",
+  "{count} executions": "実行 {count} 回",
+  "{count} member": "{count} 件のメンバー",
+  "{count} members": "{count} 件のメンバー",
+  " member": " 件のメンバー",
+  " members": " 件のメンバー",
+  "Refused ({code})": "拒否（{code}）",
+  Required: "必須",
+  "Between {minimum} and {maximum}": "{minimum}〜{maximum}",
+  "Outside the declared bounds; the API will refuse it.":
+    "宣言された範囲外です。API はこの値を拒否します。",
+  "The {entity} IRI": "{entity} の IRI",
+  "Before this change: {previous}": "変更前: {previous}",
+  "Refused: {code}": "拒否: {code}",
+  Code: "コード",
+  "API: {message}": "API: {message}",
+  "Some members fall in more than one group, so the group values need not add up to the total.":
+    "一部のメンバーは複数のグループに属するため、グループごとの値の合計が全体と一致しない場合があります。",
+  "Grain: {grain}": "粒度: {grain}",
+  "{start} to {end}": "{start}〜{end}",
+  "Compiled query ({language})": "コンパイル済みクエリ（{language}）",
+  "Compiled query": "コンパイル済みクエリ",
+  "This API did not return the compiled query.":
+    "この API はコンパイル済みクエリを返しませんでした。",
+  "Leave out the members this condition selects":
+    "この条件で選択されるメンバーを除外します",
+  "Exclude (NOT)": "除外（NOT）",
+  Preset: "プリセット",
+  "A named set of parameter values": "名前付きのパラメーター値の組み合わせ",
+  "member_count (built-in)": "member_count（組み込み）",
+  "members (list or count)": "members（一覧または件数）",
+  " (too many to list)": "（一覧に表示するには多すぎます）",
+  " (member list unavailable)": "（メンバー一覧は利用できません）",
+  "Failed to load the namespace catalog: {error}":
+    "名前空間のカタログを読み込めませんでした: {error}",
+  "Choose a segment": "セグメントを選択",
+  "Choose a segment or metric that identifies one member entity.":
+    "メンバーのエンティティを一意に特定できるセグメントまたはメトリクスを選択してください。",
+  "Evaluate a graph metric over a segment's members. SQL metrics are answered in the {playground}.":
+    "セグメントのメンバーに対してグラフメトリクスを評価します。SQL メトリクスは{playground}で回答されます。",
+  Segment: "セグメント",
+  "Choose a metric": "メトリクスを選択",
+  "Condition {number}": "条件 {number}",
+  "Add condition": "条件を追加",
+  "Copy last condition": "最後の条件をコピー",
+  "Combine the conditions": "条件の組み合わせ方",
+  "All conditions (AND)": "すべての条件（AND）",
+  "Any condition (OR)": "いずれかの条件（OR）",
+  "{count} conditions; the API takes at most {max}, so it will refuse this call.":
+    "条件が {count} 件あります。API が受け付けるのは最大 {max} 件のため、この呼び出しは拒否されます。",
+  "Group by (optional)": "グループ化（任意）",
+  Grain: "粒度",
+  "Default ({grain})": "既定（{grain}）",
+  "From (optional)": "開始（任意）",
+  Inclusive: "この日を含む",
+  "To (optional)": "終了（任意）",
+  Exclusive: "この日を含まない",
+  "The call was refused before it could be answered.":
+    "回答される前に呼び出しが拒否されました。",
+  "A parameter value is outside its declared bounds.":
+    "パラメーターの値が宣言された範囲外です。",
+  "A parameter value is not one of its allowed values.":
+    "パラメーターの値が、許可された値のいずれでもありません。",
+  "A value does not fit the type its field or parameter declares.":
+    "値が、フィールドまたはパラメーターで宣言された型に合いません。",
+  "A parameter without a default was left empty.":
+    "既定値のないパラメーターが空のままです。",
+  "The segment declares no such preset.":
+    "セグメントにそのプリセットは宣言されていません。",
+  "The metric does not allow grouping by that field.":
+    "このメトリクスでは、そのフィールドによるグループ化は許可されていません。",
+  "The metric does not allow filtering on that field.":
+    "このメトリクスでは、そのフィールドによるフィルターは許可されていません。",
+  "That grain is not served for this field.":
+    "このフィールドでは、その粒度は提供されていません。",
+  "The metric cannot be read over a time range.":
+    "このメトリクスは期間を指定して読み取れません。",
+  "The time range is not a valid [start, end).":
+    "期間が有効な [start, end) ではありません。",
+  "The read would count some facts more than once, so it is refused.":
+    "この読み取りでは一部のファクトが重複して集計されるため、拒否されます。",
+  "The source's query language or dialect is not served.":
+    "データソースのクエリ言語または方言には対応していません。",
+  "This entity's graph source cannot answer here yet; the reason and the fix are below.":
+    "このエンティティのグラフデータソースは、ここではまだ回答できません。理由と対処方法を以下に示します。",
+  "The namespace declares no such metric.":
+    "名前空間にそのメトリクスは宣言されていません。",
+  "A call takes at most {max} segment conditions.":
+    "1 回の呼び出しで指定できるセグメント条件は最大 {max} 件です。",
+  "The API does not serve a feature this call uses.":
+    "この呼び出しで使用している機能は API で提供されていません。",
+  "The request carries a field this API does not accept.":
+    "リクエストに、この API が受け付けないフィールドが含まれています。",
+  "The conditions select different kinds of members.":
+    "条件ごとに異なる種類のメンバーが選択されています。",
+  "The call exceeds a configured resource limit.":
+    "呼び出しが設定済みのリソース上限を超えています。",
+  "More than one declared relationship joins the datasets this read needs, so it can't choose one.":
+    "この読み取りに必要なデータセットを結ぶ宣言済みの関係が複数あるため、1 つを選べません。",
+  "A parameter is bound twice with different values, for example by a preset and by a value.":
+    "パラメーターが異なる値で 2 回バインドされています（例: プリセットと値の両方）。",
+  "The request gives the same import or export option different values. Use one value for each option.":
+    "同じインポートまたはエクスポートのオプションに異なる値が指定されています。各オプションには 1 つの値を指定してください。",
+  "This document export can use only one data source. This namespace uses more than one; choose another document format.":
+    "このドキュメントのエクスポートで使用できるデータソースは 1 つだけです。この名前空間では複数が使用されています。別のドキュメント形式を選択してください。",
+  "The read spans datasets on different sources, which one call can't join.":
+    "この読み取りは異なるソースのデータセットにまたがっており、1 回の呼び出しでは結合できません。",
+  "The call ran out of time before its query was sent; try again.":
+    "クエリを送信する前に呼び出しの制限時間が切れました。もう一度お試しください。",
+  "The compiled query is not a shape the service runs, so it was not sent.":
+    "コンパイルされたクエリはサービスが実行する形ではないため、送信されませんでした。",
+  "A graph body reaches outside the source's graph.":
+    "グラフ本体がソースのグラフの外側を参照しています。",
+  "The query guard refused the compiled query; it was not sent.":
+    "クエリガードがコンパイルされたクエリを拒否したため、送信されませんでした。",
+  "The measured field's type can't be added exactly, for example a double.":
+    "集計するフィールドの型は正確に加算できません（例: double）。",
+  "The service refused the call for an internal reason it does not show.":
+    "サービスは、表示しない内部的な理由でこの呼び出しを拒否しました。",
+  "A value that must be a full IRI is not one.":
+    "完全な IRI である必要がある値が IRI ではありません。",
+  "The compiled query does not parse.":
+    "コンパイルされたクエリを解析できません。",
+  "A part of the request has the wrong shape.":
+    "リクエストの一部の形が正しくありません。",
+  "The read needs a declaration the metric doesn't have, such as a time dimension.":
+    "この読み取りには、メトリクスにない宣言（時間ディメンションなど）が必要です。",
+  "The service can't answer this yet: the outcome waits on a pending decision.":
+    "サービスはまだこれに回答できません。結果は保留中の決定を待っています。",
+  "A graph body uses a predicate the source does not allow.":
+    "グラフ本体が、ソースで許可されていない述語を使っています。",
+  "An object the call names has changed since it was read; reload and try again.":
+    "呼び出しで指定したオブジェクトは読み込み後に変更されています。再読み込みしてもう一度お試しください。",
+  "The time range names a calendar the source does not declare.":
+    "期間で、ソースが宣言していないカレンダーを指定しています。",
+  "That field can't be reached through the metric's declared relationships.":
+    "そのフィールドには、メトリクスの宣言済みの関係を通じて到達できません。",
+  "The source does not support something this call needs, such as a filtered metric beside other metrics or segment groups joined by OR.":
+    "ソースは、この呼び出しに必要な機能（他のメトリクスと並べたフィルター付きメトリクスや、OR で結んだセグメントグループなど）をサポートしていません。",
+  "The compiled query uses a form the query guard does not allow.":
+    "コンパイルされたクエリは、クエリガードが許可しない形を使っています。",
+  "The service does not serve this kind of read yet.":
+    "サービスはこの種類の読み取りにまだ対応していません。",
+  "The call names an object of the wrong kind in one of its places.":
+    "呼び出しのいずれかの位置で、種類の異なるオブジェクトを指定しています。",
+  "The query failed in the engine; nothing was retried.":
+    "クエリはエンジンで失敗しました。再試行は行われていません。",
+  "The metric service may not read this metric's source, so the query did not run. Ask your administrator to give it access.":
+    "メトリクスサービスにはこのメトリクスのデータソースを読み取る権限がないため、クエリは実行されませんでした。管理者にアクセス権の付与を依頼してください。",
+  "The result counted some facts more than once, so the answer is refused.":
+    "結果で一部のファクトが複数回数えられたため、回答は拒否されました。",
+  "Some members have no value for the grouping field, so the groups would not add up.":
+    "グループ化するフィールドの値がないメンバーがいるため、グループの合計が一致しません。",
+  "A measured value is not a number of the field's type.":
+    "集計する値が、フィールドの型の数値ではありません。",
+  "The engine returned a member that is not valid for the entity.":
+    "エンジンが、エンティティとして有効でないメンバーを返しました。",
+  "The engine's result could not be read.":
+    "エンジンの結果を読み取れませんでした。",
+  "The answer has more rows or groups than the call's limit; nothing partial is shown.":
+    "回答の行数またはグループ数が呼び出しの上限を超えています。部分的な結果は表示されません。",
+  "The engine did not answer in time; try again, or narrow the call.":
+    "エンジンが時間内に応答しませんでした。もう一度試すか、呼び出しの範囲を狭めてください。",
+  "Two definitions in this namespace claim the same alias.":
+    "この名前空間の 2 つの定義が同じエイリアスを使っています。",
+  "A stored object waits for a backfill and cannot be answered yet.":
+    "保存済みのオブジェクトがバックフィル待ちのため、まだ回答できません。",
+  "An entity is declared again with a different identity.":
+    "エンティティが異なる ID で再度宣言されています。",
+  "A stored record cannot be read; it is reported, not skipped.":
+    "保存済みのレコードを読み取れません。読み飛ばさずに報告しています。",
+  "A graph body's patterns do not all connect to the member variable.":
+    "グラフ本体のパターンが、すべてメンバー変数につながっていません。",
+  "A document repeats a key.": "ドキュメントでキーが重複しています。",
+  "Two metric definitions in one import share a name.":
+    "1 回のインポートで 2 つのメトリクス定義が同じ名前を使っています。",
+  "A definition with that name already exists in this namespace.":
+    "この名前空間には、その名前の定義がすでに存在します。",
+  "The metric-record file names a metric that already exists in this namespace, including one created during import. Nothing in the file was imported.":
+    "メトリクスレコードファイルに、この名前空間ですでに存在するメトリクスの名前が含まれています。インポート中に別の書き込み処理で作成されたものも含みます。ファイル内のデータは何もインポートされていません。",
+  "The metric-record file contains more than 200 records, the limit for one import. Nothing in the file was imported.":
+    "メトリクスレコードファイルのレコード数が、1 回のインポートの上限である 200 件を超えています。ファイル内のデータは何もインポートされていません。",
+  "The metric-record file could not be read under the strict JSON or YAML rules. Anchors, aliases, duplicate keys, explicit tags and non-finite numbers are not allowed. Nothing in the file was imported.":
+    "メトリクスレコードファイルを、厳密な JSON または YAML の規則に従って読み取れませんでした。アンカー、エイリアス、重複キー、明示的なタグ、非有限数は使用できません。ファイル内のデータは何もインポートされていません。",
+  "This namespace has no relational dataset for an Ossie export; use the COA-native export.":
+    "この名前空間には Ossie エクスポートに使えるリレーショナルデータセットがありません。COA-native エクスポートを使ってください。",
+  "Another definition refers to this one, so it cannot be removed.":
+    "他の定義がこれを参照しているため、削除できません。",
+  "Saving this would turn a fragment metric into a raw SQL metric. Send its fragment to keep it, or opt in to the conversion.":
+    "保存するとフラグメントメトリクスが raw SQL メトリクスに変わります。維持するにはフラグメントを送信し、変換する場合は明示的に指定してください。",
+  "A definition's metadata contradicts itself, for example a grain that is not among its grains.":
+    "定義のメタデータが矛盾しています（例: 粒度の一覧にない粒度）。",
+  "A definition is bound to a source of the wrong kind.":
+    "定義が種類の異なるソースにバインドされています。",
+  "The dataset or its data source does not exist here or does not fit, for example a data source that is not registered in this namespace.":
+    "データセットまたはそのデータソースが存在しないか、合っていません（例: この名前空間に登録されていないデータソース）。",
+  "A configured catalog or policy file cannot be read.":
+    "設定済みのカタログファイルまたはポリシーファイルを読み取れません。",
+  "A JSON document does not parse.": "JSON ドキュメントを解析できません。",
+  "A YAML document does not parse.": "YAML ドキュメントを解析できません。",
+  "A registration check found data that contradicts a declaration.":
+    "登録チェックで、宣言と矛盾するデータが見つかりました。",
+  "The object changed since it was read; reload it and try again.":
+    "読み込み後にオブジェクトが変更されています。再読み込みしてもう一度お試しください。",
+  "A definition or document does not fit the schema.":
+    "定義またはドキュメントがスキーマに適合していません。",
+  "Two metric definitions share this name; the definition used by Evaluate is the one answered.":
+    "2 つのメトリクス定義が同じ名前です。回答にはメトリクスの評価で使用する定義が使われます。",
+  "The catalog changed after it was read; try again.":
+    "読み込み後にカタログが変更されました。もう一度お試しください。",
+  "A registration no longer matches the declarations it was made for.":
+    "登録が、作成時の宣言と一致しなくなっています。",
+  "A graph body uses a variable no pattern binds.":
+    "グラフ本体が、どのパターンもバインドしていない変数を使っています。",
+  "A definition refers to an object that does not exist.":
+    "定義が存在しないオブジェクトを参照しています。",
+  "A body uses syntax outside the admitted grammar.":
+    "本体が、許可されている文法の外の構文を使っています。",
+  "A YAML document uses anchors, aliases or tags, which a definition may not.":
+    "YAML ドキュメントが、定義では使えないアンカー、エイリアス、またはタグを使っています。",
+  "Exclusion (NOT) needs All conditions (AND) and at least one included condition; the API will refuse this call.":
+    "除外（NOT）には「すべての条件（AND）」と、除外しない条件が 1 つ以上必要です。API はこの呼び出しを拒否します。",
+  "Groups overlap: {answer}": "グループの重複: {answer}",
+  yes: "あり",
+  no: "なし",
+  "Range: {start} to {end}": "期間: {start}〜{end}",
   "Re-verify": "再検証",
   "Verification history": "検証履歴",
   "Reachability check failed": "到達性チェックに失敗しました",
   "The endpoint could not be reached. Use Re-verify to try again.":
     "エンドポイントに到達できませんでした。再検証を使ってもう一度お試しください。",
   "Endpoint verified": "エンドポイントを検証しました",
-  "Graph sources are off": "グラフソースは無効です",
-  "Graph sources are turned off in this deployment, so questions are not answered from this source. You can still view or delete it.":
-    "このデプロイではグラフソースが無効なため、このソースからは質問に回答しません。表示と削除は引き続きできます。",
   'The graph endpoint is reachable. Questions are answered from it once an imported ontology names this source on its classes with coa_import:dataSourceName "{name}".':
     'グラフのエンドポイントに到達できます。インポート済みのオントロジーがクラスに coa_import:dataSourceName "{name}" でこのソースを指定すると、質問にはこのエンドポイントから回答します。',
+  "No saved metric matched this question; this answer comes from a generated query.":
+    "この質問に一致する保存済みメトリクスはありません。この回答は生成されたクエリによるものです。",
+  "No saved metric matched this question; this answer comes from related documents.":
+    "この質問に一致する保存済みメトリクスはありません。この回答は関連する文書によるものです。",
+  "Confidence {percent}%": "信頼度 {percent}%",
+  "Why?": "根拠を見る",
+  // A bracketed group in the trace.
+  "({segments})": "（{segments}）",
+  // One Import and one Export.
+  " Metrics of the legacy metric store export as OSI 1.0: choose Export, then the OSI 1.0 format.":
+    "レガシーメトリクスストアのメトリクスは OSI 1.0 でエクスポートします。「エクスポート」を選び、形式に OSI 1.0 を選択してください。",
+  "Accepted format: .json, .yaml, .yml (OSI 1.0, Ossie 0.2 or COA-native)":
+    "対応形式: .json、.yaml、.yml（OSI 1.0、Ossie 0.2、COA-native）",
+  "An OSI 1.0, Ossie 0.2 or COA-native file. The format is read from the file.":
+    "OSI 1.0、Ossie 0.2、COA-native のいずれかのファイル。形式はファイルから判定します。",
+  "COA-native (graph definitions)": "COA-native（グラフの定義）",
+  "Export metrics": "メトリクスをエクスポート",
+  "Format: {format}": "形式: {format}",
+  "Import metrics": "メトリクスをインポート",
+  "Metrics file": "メトリクスファイル",
+  "None (the file names its own sources)":
+    "なし（ファイルに記載のデータソースを使用）",
+  "OSI 1.0 (YAML)": "OSI 1.0（YAML）",
+  "OSI 1.0": "OSI 1.0",
+  "Ossie 0.2 (SQL definitions)": "Ossie 0.2（SQL の定義）",
+  "All metric definitions (JSON)": "すべてのメトリクス定義（JSON）",
+  "Target data source (optional)": "配置先のデータソース（任意）",
+  "The data source in this workspace that the datasets of a file from another tool are placed in. A file exported from COA names its own sources.":
+    "他のツールのファイルに含まれるデータセットを配置する、このワークスペースのデータソースです。COA からエクスポートしたファイルには、それぞれのデータソースが記載されています。",
+  "The file is neither an OSI 1.0, an Ossie 0.2 nor a COA-native document.":
+    "このファイルは OSI 1.0、Ossie 0.2、COA-native のいずれの形式でもありません。",
+  "Metric files for upload must be 3 MiB or smaller.":
+    "アップロードするメトリクスファイルは 3 MiB 以下にしてください。",
+  "The file could not be read. Choose it again.":
+    "ファイルを読み取れませんでした。もう一度選択してください。",
+  "The metrics you choose below.": "以下で選択したメトリクスです。",
+  "SQL metrics are exported in Ossie 0.2 format and graph metrics in COA-native format. You get one file for each kind this namespace holds.":
+    "SQL メトリクスは Ossie 0.2 形式、グラフメトリクスは COA-native 形式でエクスポートされます。この名前空間にある種類ごとに 1 つのファイルを取得します。",
+  // The Import dialog's loss preview.
+  "Import the rest": "残りをインポート",
+  "{imported} 1 item was not stored: {items}.":
+    "{imported}1 件の項目は保存されませんでした: {items}。",
+  "{imported} {count} items were not stored: {items}.":
+    "{imported}{count} 件の項目は保存されませんでした: {items}。",
+  " Imported with warnings: {items}.":
+    "警告付きでインポートしました: {items}。",
+  // List and sentence punctuation around translated text.
+  ", ": "、",
+  ".": "。",
+  "1 item in this file cannot be stored":
+    "このファイルの 1 件の項目は保存できません",
+  "{count} items in this file cannot be stored":
+    "このファイルの {count} 件の項目は保存できません",
+  "Nothing has been imported. Import the rest to store everything else, or cancel to import nothing.":
+    "まだ何もインポートされていません。「残りをインポート」を選ぶとそれ以外をすべて保存します。キャンセルすると何もインポートしません。",
   "The SPARQL endpoint is reachable and authorized.":
     "SPARQL エンドポイントに到達でき、アクセスが許可されています。",
   "Checking endpoint": "エンドポイントを確認中",
@@ -2420,6 +3613,25 @@ export const MESSAGES_JA = {
     "このグラフデータソースのエンジンはサポートされていません",
   "the generated SPARQL was rejected as unsafe":
     "生成された SPARQL は安全でないため拒否されました",
+  "federated (SERVICE) queries are not allowed":
+    "フェデレーテッドクエリ (SERVICE) は使えません",
+  "the query could not carry the graph store's time limit":
+    "クエリにグラフストアの時間制限を付けられませんでした",
+  "the query reads a property your access does not include":
+    "クエリが、アクセス権に含まれないプロパティを読み取ります",
+  "not ": "NOT ",
+  "a segment": "セグメント",
+  " or ": " または ",
+  " and ": " かつ ",
+  "listing members": "メンバーを一覧表示",
+  "counting members": "メンバー数を集計",
+  ", grouped by {fields}": "{fields} 別に",
+  " on {entity}": "（{entity}）",
+  "Matched {segments}{entity}, {read}{grouped}.":
+    "{segments}{entity} に一致し、{grouped}{read}しました。",
+  " as {principal}": "、プリンシパル {principal}",
+  "COA EvaluateMetrics answered {status} ({count} execution){as}.":
+    "COA EvaluateMetrics の応答: {status}（実行 {count} 回{as}）。",
   "the graph endpoint returned an error":
     "グラフのエンドポイントがエラーを返しました",
   "(default graph)": "（デフォルトグラフ）",
@@ -2442,8 +3654,6 @@ export const MESSAGES_JA = {
     "SPARQL でネイティブにクエリする RDF グラフ（Amazon Neptune）を接続します。スキーマのスキャンはありません。登録時にはエンドポイントに到達できることを確認し、クラスはこのソースを指定する、インポートしたオントロジーから取得します。",
   "Context Ontology Accelerator checks the endpoint is reachable and that it may call it. The source then becomes Approved (or Scan failed, with the reason). To answer questions from it, import an ontology whose classes name this source with coa_import:dataSourceName.":
     "Context Ontology Accelerator は、エンドポイントに到達でき、呼び出しが許可されていることを確認します。その後、ソースは「承認済み」（または理由付きの「スキャン失敗」）になります。このソースから質問に回答するには、クラスが coa_import:dataSourceName でこのソースを指定するオントロジーをインポートしてください。",
-  "Defaults to {port}. The deployed network rules allow only port {port}; an endpoint on any other port will fail its reachability check unless the deployment opens that port.":
-    "既定値は {port} です。デプロイ済みのネットワークルールではポート {port} のみが許可されています。他のポートのエンドポイントは、デプロイでそのポートを開放しない限り到達性チェックに失敗します。",
   "IAM (SigV4) with this deployment's roles — there is no username, password or secret. The cluster must have IAM authentication enabled and be in this AWS account.":
     "このデプロイのロールによる IAM（SigV4）認証です。ユーザー名、パスワード、シークレットはありません。クラスターで IAM 認証が有効になっており、この AWS アカウント内にある必要があります。",
   "Must be a host (db.cluster-x.us-east-1.neptune.amazonaws.com) or an https:// URL with optional port and path.":
@@ -2466,6 +3676,191 @@ export const MESSAGES_JA = {
   "the result could not be bounded": "結果の上限を設定できませんでした",
   'Must be an absolute http(s) IRI without spaces or any of < > " { } | \\ ^ `.':
     '空白および < > " { } | \\ ^ ` のいずれも含まない、絶対 http(s) IRI を指定してください。',
+  // A fragment metric's compiled SQL.
+  "Compiled SQL": "コンパイル済み SQL",
+  "The SQL this metric's fragment compiles to. Read-only: it follows the fragment.":
+    "このメトリクスのフラグメントからコンパイルされた SQL。読み取り専用で、フラグメントに従います。",
+  // SPARQL metric builder, view and edit.
+  "Other class IRI…": "その他のクラス IRI…",
+  "Choose the member class.": "メンバークラスを選択してください。",
+  "Add at least one condition.": "条件を 1 つ以上追加してください。",
+  "Every parameter needs a name.": "すべてのパラメーターに名前が必要です。",
+  "Every condition needs a value or a parameter.":
+    "すべての条件に値またはパラメーターが必要です。",
+  is: "が次と一致",
+  "a value": "値",
+  "a parameter": "パラメーター",
+  Comparator: "比較演算子",
+  "Compare with": "比較対象",
+  "Remove condition": "条件を削除",
+  Measure: "メジャー",
+  "COUNT counts the members; SUM, AVG, MIN and MAX aggregate a number each member has. AVG answers to 2 decimal places; SUM, MIN and MAX answer with the digits the values have, or at the scale the member dataset declares for the property.":
+    "COUNT はメンバー数を数えます。SUM、AVG、MIN、MAX は各メンバーが持つ数値を集計します。AVG は小数点以下 2 桁で答えます。SUM、MIN、MAX は値が持つ桁数のまま答えるか、メンバーデータセットがそのプロパティに宣言したスケールで答えます。",
+  "The property can't be added: {entity} has no class, so no member dataset is known.":
+    "プロパティを追加できません。{entity} にクラスがないため、メンバーデータセットが分かりません。",
+  "Measured property": "集計するプロパティ",
+  "Choose a numeric property": "数値プロパティを選択",
+  "The ontology gives this class no numeric property":
+    "オントロジーにはこのクラスの数値プロパティがありません",
+  "A metric named {name}, or its segment {segment}, already exists.":
+    "メトリクス {name}、またはそのセグメント {segment} はすでに存在します。",
+  "Choose the property to measure.": "集計するプロパティを選択してください。",
+  "Conditions and parameters": "条件とパラメーター",
+  "SQL metrics: each one a SELECT over a source table, built in Aggregation, written as raw SQL, or parameterized.":
+    "SQL メトリクス: ソーステーブルに対する SELECT を集計ビルダーで作成、Raw SQL で記述、またはパラメーター化します。",
+  "Graph metrics: each one counts the members of an entity's class that match conditions in the graph (SPARQL). Open one to read or edit it; evaluate it on the Evaluate page.":
+    "グラフメトリクス: エンティティのクラスのうち、グラフ（SPARQL）上の条件に一致するメンバーを数えます。開いて定義を確認・編集し、評価ページで評価します。",
+  "Aggregate metrics: COUNT, SUM, AVG, MIN or MAX over a dataset field, optionally filtered by a segment. Evaluate them on the Evaluate page.":
+    "集計メトリクス: データセットのフィールドを COUNT、SUM、AVG、MIN、MAX で集計し、必要に応じてセグメントで絞り込みます。評価ページで評価します。",
+  "No graph metrics in this namespace yet.":
+    "この名前空間にはまだグラフメトリクスがありません。",
+  "No aggregate metrics in this namespace yet.":
+    "この名前空間にはまだ集計メトリクスがありません。",
+  "SQL metric": "SQL メトリクス",
+  "Graph metric": "グラフメトリクス",
+  "Aggregate metric": "集計メトリクス",
+  "The members this graph metric selects, and the inputs it takes.":
+    "このグラフメトリクスが選択するメンバーと、受け取る入力です。",
+  "SPARQL query": "SPARQL クエリ",
+  Body: "本体",
+  Form: "形式",
+  "SUM and AVG leave out double and float properties, which the engine can't add exactly; MIN and MAX can use them.":
+    "SUM と AVG では double と float のプロパティを除外します（エンジンが正確に加算できないため）。MIN と MAX では使えます。",
+  "An entity named {name}, or its dataset {dataset}, already exists. Name the new entity differently.":
+    "エンティティ {name}、またはそのデータセット {dataset} はすでに存在します。新しいエンティティに別の名前を付けてください。",
+  "The namespace's definitions could not be read, so nothing was saved. Try again.":
+    "名前空間の定義を読み込めなかったため、何も保存されていません。もう一度お試しください。",
+  "The property can't be added: {entity} needs exactly one readable member dataset.":
+    "プロパティを追加できません。{entity} には読み取り可能なメンバーデータセットがちょうど 1 つ必要です。",
+  "The namespace changed while saving. Save again: the form reads it afresh.":
+    "保存中に名前空間が変更されました。もう一度保存してください。フォームは最新の状態を読み込み直します。",
+  "{field} was added to the dataset {dataset}, but the metric was not saved: {reason}":
+    "{field} をデータセット {dataset} に追加しましたが、メトリクスは保存されませんでした: {reason}",
+  Conditions: "条件",
+  "Members match every condition. Conditions through the same relationship describe the same related item.":
+    "メンバーはすべての条件に一致します。同じリレーションシップを経由する条件は、同じ関連アイテムを表します。",
+  "Add a condition on…": "条件を追加…",
+  "The ontology gives this class no properties":
+    "オントロジーにはこのクラスのプロパティがありません",
+  "Query preview": "クエリプレビュー",
+  "The query the metric runs, with parameter defaults filled in. Read-only.":
+    "メトリクスが実行するクエリ（パラメーターの既定値を代入済み）。読み取り専用です。",
+  "A full SELECT ?{variable} WHERE { … }, run as written and marked custom; it is not composable. PREFIX, 'a', ';', ',' and && in FILTER work. Parameters appear as ?name.":
+    "完全な SELECT ?{variable} WHERE { … }。記述どおりに実行され、カスタムとして扱われ、組み合わせはできません。PREFIX、'a'、';'、','、FILTER 内の && が使えます。パラメーターは ?name で表します。",
+  "SELECT ?member WHERE { ?member <property IRI> ?value . FILTER (?value > ?threshold) }":
+    "SELECT ?member WHERE { ?member <プロパティ IRI> ?value . FILTER (?value > ?threshold) }",
+  "A graph metric is a segment: the members of a class that match conditions. The metric service checks it before saving.":
+    "グラフメトリクスはセグメントです。条件に一致するクラスのメンバーを表します。メトリクスサービスが保存前にチェックします。",
+  Definition: "定義",
+  Aggregation: "集計",
+  "Raw SPARQL": "Raw SPARQL",
+  "Member class": "メンバークラス",
+  "The class whose members the metric selects.":
+    "メトリクスがメンバーを選択するクラス。",
+  "Choose a class": "クラスを選択",
+  "Loading classes": "クラスを読み込み中",
+  "Graph metric {name} was not found.":
+    "グラフメトリクス {name} が見つかりませんでした。",
+  "Raw SPARQL (custom)": "Raw SPARQL（カスタム）",
+  "COUNT of members": "メンバーの COUNT",
+  "SUM of a property": "プロパティの SUM",
+  "AVG of a property": "プロパティの AVG",
+  "MIN of a property": "プロパティの MIN",
+  "MAX of a property": "プロパティの MAX",
+  "The related item's IRI": "関連アイテムの IRI",
+  "A number": "数値",
+  Text: "テキスト",
+  "Raw SPARQL needs a full SELECT … WHERE { … }. To build from conditions, use Aggregation.":
+    "Raw SPARQL には完全な SELECT … WHERE { … } が必要です。条件から作成するには「集計」を使用してください。",
+  "Definition (JSON/YAML)": "定義 (JSON/YAML)",
+  "Graph metric {name} saved.": "グラフメトリクス {name} を保存しました。",
+  // SQL Aggregation and Raw SQL (E1, E2).
+  "All rows (*)": "すべての行 (*)",
+  "Choose a column": "列を選択",
+  "Loading columns": "列を読み込み中",
+  "This table has no columns": "このテーブルには列がありません",
+  "Select a table first": "先にテーブルを選択してください",
+  "COUNT may count all rows instead of a column.":
+    "COUNT は列の代わりにすべての行を数えることもできます。",
+  "Rows the metric counts must match every filter.":
+    "メトリクスが対象とする行は、すべてのフィルターに一致する必要があります。",
+  "Filter column": "フィルターの列",
+  "Filter value": "フィルターの値",
+  "A number or text": "数値またはテキスト",
+  "Add filter": "フィルターを追加",
+  "The SELECT the metric saves, in the chosen dialect. Read-only.":
+    "メトリクスが保存する SELECT（選択した方言）。読み取り専用です。",
+  "Tier 1 runs metrics as Trino SQL, so this Trino form is saved beside it, and it is the one that runs.":
+    "Tier 1 はメトリクスを Trino SQL として実行するため、この Trino 形式も併せて保存され、実際に実行されるのはこちらです。",
+  "SELECT SUM(o.total_amount) FROM orders o WHERE o.status = 'completed'":
+    "SELECT SUM(o.total_amount) FROM orders o WHERE o.status = 'completed'",
+  "Build the metric from its table: an aggregate of one column, over the rows that match the filters.":
+    "テーブルからメトリクスを作成します。フィルターに一致する行について、1 つの列を集計します。",
+  "A full SELECT that returns one value, per dialect. Tier 1 runs the TRINO one, or else the first, read as Trino SQL. Raw SQL is custom: it is not composable.":
+    "1 つの値を返す完全な SELECT（方言ごと）。Tier 1 は TRINO のもの、なければ最初のものを Trino SQL として実行します。Raw SQL はカスタムで、組み合わせできません。",
+  "The builder's Trino form no longer matches these rows, so saving drops it. Tier 1 will run the first row, the {dialect} SELECT, read as Trino SQL, where a backslash or a quote may read differently.":
+    "ビルダーの Trino 形式はこれらの行と一致しなくなったため、保存時に削除されます。Tier 1 は最初の行（{dialect} の SELECT）を Trino SQL として実行します。バックスラッシュや引用符の読み方が変わることがあります。",
+  "Raw SQL": "Raw SQL",
+  "Choose the column to aggregate": "集計する列を選択してください",
+  "A full SELECT is required, for example SELECT SUM(o.total_amount) FROM orders o.":
+    "完全な SELECT が必要です。例: SELECT SUM(o.total_amount) FROM orders o。",
+  // Import or paste a definition.
+  "Import or paste a definition": "定義をインポートまたは貼り付け",
+  "Fill the form": "フォームに入力",
+  "Pasting is unavailable: the definition reader could not be loaded. Reload the page to try again.":
+    "定義の読み取り機能を読み込めなかったため、貼り付けは使用できません。ページを再読み込みしてもう一度お試しください。",
+  "Filled from an Ossie metric's measure. Its Ossie-only fields are not kept: check the table and dialect.":
+    "Ossie メトリクスのメジャーから入力しました。Ossie 固有のフィールドは保持されません。テーブルと方言を確認してください。",
+  "The file holds no metric.": "ファイルにメトリクスがありません。",
+  "The file holds {count} metrics; paste one, or import the file instead.":
+    "ファイルには {count} 件のメトリクスがあります。1 件だけ貼り付けるか、ファイルをインポートしてください。",
+  "A metric record needs a name.": "メトリクスレコードには名前が必要です。",
+  "A metric record needs an expression or a fragment.":
+    "メトリクスレコードには式またはフラグメントが必要です。",
+  "A metric record has no field {fields}.":
+    "メトリクスレコードにフィールド {fields} はありません。",
+  "An Ossie metric needs a name.": "Ossie メトリクスには名前が必要です。",
+  "The Ossie metric's measure {measure} is not one aggregate of one field, so it cannot fill the form.":
+    "Ossie メトリクスのメジャー {measure} は 1 つのフィールドの 1 つの集計ではないため、フォームに入力できません。",
+  // A form field's record key beside its label (E7).
+  "· {key}": "· {key}",
+  // A pasted definition in YAML (E6).
+  "The definition is not valid JSON: {reason}":
+    "定義が有効な JSON ではありません: {reason}",
+  "The definition is not valid YAML: {reason}":
+    "定義が有効な YAML ではありません: {reason}",
+  "{field} is given twice; a key may appear only once.":
+    "{field} が 2 回指定されています。キーは 1 回だけ指定できます。",
+  "{field} reads as the same key as another key here; rename one of them.":
+    "{field} は、ここにある別のキーと同じキーとして読み込まれます。どちらかの名前を変えてください。",
+  "{field} uses an anchor or alias, which a YAML definition may not.":
+    "{field} はアンカーまたはエイリアスを使っています。YAML の定義では使えません。",
+  "{field} uses a merge key (<<), which a YAML definition may not.":
+    "{field} はマージキー (<<) を使っています。YAML の定義では使えません。",
+  "The definition gives the %YAML directive twice; give it once.":
+    "定義で %YAML ディレクティブが 2 回指定されています。1 回だけ指定してください。",
+  "The definition's %YAML {version} directive names a YAML version the server can't read; use 1.1, or leave the line out.":
+    "定義の %YAML {version} ディレクティブは、サーバーが読み込めない YAML バージョンを指定しています。1.1 を指定するか、この行を削除してください。",
+  "{field} has a tag, which a YAML definition may not use.":
+    "{field} にタグが付いています。YAML の定義ではタグを使えません。",
+  "{field} holds the number {number}, which the console can't keep exactly.":
+    "{field} の数値 {number} は、コンソールでは正確に保持できません。",
+  "{field} holds {number}, which is not a finite number.":
+    "{field} の {number} は有限の数値ではありません。",
+  "{field} holds {text}, which is not a valid date.":
+    "{field} の {text} は有効な日付ではありません。",
+  "A definition is one object (a mapping).":
+    "定義は 1 つのオブジェクト (マッピング) です。",
+  "Definition (JSON or YAML)": "定義 (JSON または YAML)",
+  "A metric record, the one metric of a metric-record file, a COA-native segment, or an Ossie metric, in JSON or YAML.":
+    "メトリクスレコード、メトリクスレコードファイル内の 1 件のメトリクス、COA-native のセグメント、または Ossie のメトリクス (JSON または YAML)。",
+  // A metric's definition as its export writes it, and how it is defined (E1, E2, F1).
+  Fragment: "フラグメント",
+  "Aggregation, saved as SQL until fragments":
+    "集計（フラグメント対応までは SQL として保存）",
+  "Raw SQL (custom)": "Raw SQL（カスタム）",
+  "This metric exactly as its export writes it: the same file an export of this one metric holds.":
+    "エクスポートが書き出すとおりのこのメトリクスです。このメトリクス 1 件をエクスポートしたファイルと同じ内容です。",
   "Business vocabulary ({count})": "業務用語（{count}）",
   "Business vocabulary": "業務用語",
   "Edits apply to this proposal only. A re-induction builds its labels and variants from the source metadata again, so add lasting synonyms there.":
@@ -2494,6 +3889,8 @@ export const MESSAGES_JA = {
     "ja や en などの BCP 47 タグを入力します。言語タグを付けない場合は空欄にします。",
   "The proposal changed while this dialog was open. Close it and try again.":
     "このダイアログを開いている間に提案が変更されました。閉じてからやり直してください。",
+  "This proposal can no longer be edited here. Close this dialog.":
+    "この提案はここでは編集できなくなりました。このダイアログを閉じてください。",
   "Failed to parse Turtle document: {detail}":
     "Turtle ドキュメントを解析できませんでした: {detail}",
   "Failed to write Turtle document: {detail}":
@@ -2516,4 +3913,945 @@ export const MESSAGES_JA = {
     "この概念には言語タグのない優先ラベルがすでにあります",
   "A preferred label cannot also be added as a variant":
     "優先ラベルと同じものは表記ゆれとして追加できません",
+  "Graph metric definitions are hidden for your role: you can see their names and parameters, not their queries.":
+    "このロールではグラフメトリクスの定義は表示されません。名前とパラメーターは表示されますが、クエリは表示されません。",
+  "List governed metric definitions in the namespace.":
+    "名前空間内のガバナンス対象のメトリクス定義を一覧表示します。",
+  "Describe available ontology classes, properties, and data source tables.":
+    "利用可能なオントロジーのクラス、プロパティ、データソースのテーブルを説明します。",
+  "End-to-end natural language query with tiered resolution.":
+    "階層的な解決による、エンドツーエンドの自然言語クエリです。",
+  "Translate a natural language query to SPARQL using the published ontology.":
+    "公開済みのオントロジーを使って、自然言語のクエリを SPARQL に変換します。",
+  "Retrieve semantically similar document chunks from the knowledge base.":
+    "ナレッジベースから意味的に類似したドキュメントのチャンクを取得します。",
+  "Traverse the semantic graph for entity relationships and context.":
+    "セマンティックグラフをたどり、エンティティの関係とコンテキストを取得します。",
+  "Get one metric definition of any kind by name, with a raw SQL metric's SQL beside it.":
+    "名前を指定して任意の種類のメトリクス定義を 1 件取得します。raw SQL メトリクスにはその SQL も含まれます。",
+  "Validate a metric definition without saving it.":
+    "メトリクス定義を保存せずに検証します。",
+  "Create a governed metric definition in the namespace.":
+    "名前空間にガバナンス対象のメトリクス定義を作成します。",
+  "Replace an existing metric definition.":
+    "既存のメトリクス定義を置き換えます。",
+  "Show the SQL or SPARQL a governed metric call would run, without running it.":
+    "ガバナンス対象のメトリクス呼び出しが実行する SQL または SPARQL を、実行せずに表示します。",
+  "Updated to {version}: {replayed} change(s) replayed, {skipped} skipped.":
+    "{version} に更新しました: {replayed} 件の変更を再適用し、{skipped} 件をスキップしました。",
+  "Updated to {version}: {replayed} change(s) replayed.":
+    "{version} に更新しました: {replayed} 件の変更を再適用しました。",
+  "Update without the checked changes": "チェックした変更を除いて更新",
+  "A newer version was published after this draft was built. Update the draft to the latest version, review it, and accept again.":
+    "このドラフトの作成後に新しいバージョンが公開されました。ドラフトを最新バージョンに更新し、内容を確認してから再度承認してください。",
+  "Open the Ontology designer to update it.":
+    "オントロジーデザイナーを開いて最新バージョンに更新してください。",
+  "A newer ontology version was published after this draft was built. Update the draft to the latest version in the {studio}, review the result, and accept again.":
+    "このドラフトの作成後に新しいオントロジーバージョンが公開されました。{studio}でドラフトを最新バージョンに更新し、結果を確認してから再度承認してください。",
+  "Updated to v{version}": "v{version} に更新しました",
+  "Updated to no version": "バージョンなしに更新しました",
+  "Update to the latest version first": "先に最新バージョンに更新してください",
+  "Update to the latest version": "最新バージョンに更新",
+  "Change {index}": "変更 {index}",
+  "SQL query used": "使用された SQL クエリ",
+  "Database queries use this version within a few minutes.":
+    "データベースクエリは数分以内にこのバージョンを使用します。",
+  Update: "更新",
+  "Ontology › Induction › Versions": "オントロジー › 誘導 › バージョン",
+  // Ontology designer: its help panel, the Accept tooltip and the accept's flash.
+  "Ontology designer help": "オントロジーデザイナーのヘルプ",
+  "Close Ontology designer help": "オントロジーデザイナーのヘルプを閉じる",
+  "Info about the Ontology designer": "オントロジーデザイナーについての情報",
+  "About the Ontology designer": "オントロジーデザイナーについて",
+  Editing: "編集",
+  "Right-click a class in the graph to add a subclass or a relationship, rename it or delete it. Click a class to edit it, its attributes and its relationships in the Inspector. Shift-click several classes to delete them together, or two of them to merge one into the other.":
+    "グラフでクラスを右クリックすると、サブクラスやリレーションシップの追加、名前の変更、削除ができます。クラスをクリックすると、そのクラスと属性、リレーションシップをインスペクターで編集できます。Shift キーを押しながら複数のクラスをクリックすると、まとめて削除できます。2 つ選んだ場合は、一方をもう一方に統合することもできます。",
+  "Undo, Redo and History": "「元に戻す」「やり直す」と履歴",
+  "Undo and Redo step through your changes. The History tab lists the draft's revisions, newest first, with what each one changed, who made it and when.":
+    "「元に戻す」と「やり直す」で、変更を 1 つずつ取り消したりやり直したりできます。「履歴」タブには、ドラフトのリビジョンが新しい順に、それぞれの変更内容、変更した人、日時とともに表示されます。",
+  "Ask the assistant to review part of the ontology or to make a change. The classes selected in the graph go with your message. The assistant does not change the draft itself. It proposes change sets: Show on graph previews one, Apply all or Apply selected applies it as one revision, and Discard drops it.":
+    "アシスタントに、オントロジーの一部のレビューや変更を依頼できます。グラフで選択しているクラスは、メッセージと一緒に送られます。アシスタントがドラフトを直接変更することはなく、変更セットを提案します。「グラフに表示」でプレビューし、「すべて適用」または「選択した項目を適用」で 1 つのリビジョンとして適用し、「破棄」でその変更セットを破棄します。",
+  "The Query tab runs read-only queries: SPARQL on the draft, Cypher on the documents' lexical graph, or SPARQL on the source databases through the VKG. A database query runs with your own table grants and reads the active version's mappings, not the draft's. If your role can view the namespace's sources, it also shows the SQL query used.":
+    "「クエリ」タブでは、読み取り専用のクエリを実行します。ドラフトには SPARQL、ドキュメントの語彙グラフには Cypher、VKG 経由のソースデータベースには SPARQL を使います。データベースへのクエリは自分のテーブル権限で実行され、ドラフトではなくアクティブなバージョンのマッピングを使います。ロールで名前空間のデータソースを閲覧できる場合は、使用された SQL クエリも表示されます。",
+  "When a newer version is published": "新しいバージョンが公開されたとき",
+  "If another version is published after the draft was built, Accept is off until you update the draft. Update to the latest version merges the proposal onto the newest version again and replays your changes on it. Changes that no longer apply are listed, and you can update without them.":
+    "ドラフトの作成後に別のバージョンが公開されると、ドラフトを更新するまで「承認」は使えません。「最新バージョンに更新」を選ぶと、提案を最新バージョンにマージし直し、その上で変更を再適用します。適用できなくなった変更は一覧に表示され、それらを除いて更新できます。",
+  "Full screen hides the console's top bar, breadcrumbs and side navigation, so the designer fills the window. Exit full screen brings them back.":
+    "「全画面表示」を選ぶと、コンソールの上部バー、パンくずリスト、サイドナビゲーションが非表示になり、デザイナーがウィンドウ全体に表示されます。「全画面表示を終了」で元に戻ります。",
+  "A newer version was published. Update to the latest version first.":
+    "新しいバージョンが公開されました。先に最新バージョンに更新してください。",
+  "View versions": "バージョンを表示",
+  "Deploying v{version}…": "v{version} をデプロイ中…",
+  "The deployment of v{version} is still running.":
+    "v{version} のデプロイはまだ実行中です。",
+  "The deployment of v{version} failed.":
+    "v{version} のデプロイに失敗しました。",
+  "v{version} is deployed.": "v{version} をデプロイしました。",
+  // Versions tab: its description and help panel.
+  "Info about versions": "バージョンについての情報",
+  "Versions help": "バージョンのヘルプ",
+  "Close versions help": "バージョンのヘルプを閉じる",
+  "About versions": "バージョンについて",
+  "Deploy, redeploy and roll back": "デプロイ、再デプロイ、ロールバック",
+  "If a version removes classes that governed metrics link to, the deploy dialog lists those metrics, and you have to confirm that they will break before you can deploy.":
+    "ガバナンス対象のメトリクスがリンクしているクラスをバージョンが削除する場合は、デプロイのダイアログにそれらのメトリクスが表示されます。メトリクスが壊れることを確認するまで、デプロイできません。",
+  "How long a deployment takes": "デプロイにかかる時間",
+  "A namespace runs one deployment at a time.":
+    "名前空間で同時に実行できるデプロイは 1 つだけです。",
+  // Ontology designer: the chat's placeholder on a Mac, and the empty chat and Questions tab.
+  "Ask the assistant to review or change the draft… (⌘+Enter sends)":
+    "ドラフトのレビューや変更をアシスタントに依頼…（⌘+Enter で送信）",
+  "Write a question below and choose Add question, then choose Check to test it against this draft.":
+    "下に質問を入力して「質問を追加」を押し、続けて「チェック」を押すと、このドラフトで質問を検証できます。",
+  "No questions yet.": "質問はまだありません。",
+  // The accept's result: {version} is the published version, linked to its page.
+  "Published as version {version}.":
+    "バージョン {version} として公開しました。",
+  "Published as version {version}, but not deployed.":
+    "バージョン {version} として公開しましたが、デプロイはされていません。",
+  // The empty chat, and a change set previewed on the graph.
+  "The graph shows a preview of this change set. The draft stays as it is until you apply it.":
+    "グラフにこの変更セットのプレビューを表示しています。適用するまで、ドラフトは変更されません。",
+  // The line at the top of the Inspector, Chat, Checks, Query and History tabs.
+  "Edit the class selected in the graph, its attributes and its relationships. Mappings are read-only here.":
+    "グラフで選択したクラスと、その属性とリレーションシップを編集できます。マッピングは、ここでは読み取り専用です。",
+  // The designer's help: the Inspector.
+  "The Inspector edits the class selected in the graph: its label and description, its parents and subclasses, its attributes and relationships, and its grounding. Open an attribute or a relationship from its class to edit its label, description, domain, and datatype or range. Change IRI and Delete are in the Actions menu. The Inspector shows mappings but does not edit them.":
+    "インスペクターでは、グラフで選択したクラスのラベルと説明、親クラスとサブクラス、属性とリレーションシップ、グラウンディングを編集できます。クラスから属性やリレーションシップを開くと、そのラベル、説明、ドメイン、データ型または範囲を編集できます。「IRI を変更」と削除は「アクション」メニューにあります。マッピングは表示されますが、インスペクターでは編集できません。",
+  // A version's page: its header, summary, tabs and the not-found state.
+  "Back to versions": "バージョン一覧に戻る",
+  "Version not found": "バージョンが見つかりません",
+  "This namespace has no version {version}.":
+    "この名前空間にはバージョン {version} がありません。",
+  "Could not load deployments": "デプロイを読み込めませんでした",
+  "Version summary": "バージョンの概要",
+  Deployment: "デプロイ",
+  "No deployments to show.": "表示できるデプロイはありません。",
+  "Requested by": "要求者",
+  Started: "開始日時",
+  // The Versions help.
+  "With Deploy immediately checked, accepting also deploys the new version as soon as it is published. Otherwise, deploy it from its page.":
+    "「すぐにデプロイ」をオンにして承認すると、新しいバージョンは公開されるとすぐにデプロイされます。オフにした場合は、そのバージョンのページからデプロイしてください。",
+  // The Induction page's warnings about a source re-scanned after its induction.
+  "Induce the source again and open the new proposal in the Ontology designer before you accept it. Accepting merges it onto the newest version: a table dropped at the source keeps its class but loses its mapping, an edited label gets the table or column name added next to it, and classes deleted or merged in the designer come back. In the designer, delete the classes of dropped tables and check what came back, then accept.":
+    "データソースを誘導し直し、新しい提案を承認する前にオントロジーデザイナーで開いてください。承認すると、提案は最新バージョンにマージされます。データソースから削除されたテーブルのクラスは残りますが、そのマッピングはなくなります。ラベルを編集した用語には、テーブル名または列名のラベルがもう 1 つ追加され、デザイナーで削除または統合したクラスは元に戻ります。デザイナーでは、データソースから削除されたテーブルのクラスを削除し、元に戻ったものを確認してから承認してください。",
+  "To start over instead, open the induced ontology in Explorer and choose Delete ontology. That also removes the classes other sources accepted into it, retires its versions and discards its Ontology designer edits; nothing is served until a new proposal is accepted and deployed.":
+    "最初からやり直す場合は、エクスプローラーで誘導オントロジーを開き、「オントロジーを削除」を選んでください。他のソースがこのオントロジーに承認したクラスも削除され、そのバージョンは廃止され、オントロジーデザイナーでの編集も破棄されます。新しい提案を承認してデプロイするまで、代わりに提供されるものはありません。",
+  "The pending proposal was built on the older source, so accepting it won't include the re-scan's changes. A new induction can't start while it is pending: cancel it on its page (Cancel proposal, under Actions), then induce the source again and accept the new proposal.":
+    "保留中の提案は以前のデータソースに基づいているため、承認しても再スキャンの変更は含まれません。この提案が保留中の間は、新しい誘導を開始できません。提案のページで「アクション」の「提案をキャンセル」を選んでキャンセルしてから、データソースを誘導し直し、新しい提案を承認してください。",
+  // The Versions tab's description and its help.
+  "Accepting a proposal publishes a new version. Edits in the Ontology designer, deploys and rollbacks never create one. Deploying a version makes it live: it is marked Active, and answers use it. Rolling back deploys an older version and does not undo changes to your data or infrastructure.":
+    "提案を承認すると、新しいバージョンが公開されます。オントロジーデザイナーでの編集、デプロイ、ロールバックでバージョンが作成されることはありません。バージョンをデプロイすると、そのバージョンが提供されるようになり、「アクティブ」と表示されて回答に使われます。ロールバックでは古いバージョンがデプロイされ、データやインフラストラクチャへの変更は元に戻りません。",
+  "Edits in the Ontology designer, deploys and rollbacks never create a version. You can edit only a proposal in review, not a published version.":
+    "オントロジーデザイナーでの編集、デプロイ、ロールバックでバージョンが作成されることはありません。編集できるのはレビュー中の提案だけで、公開済みのバージョンは編集できません。",
+  "Inducing a source again can overwrite earlier edits made in the Ontology designer. To keep them, open the new proposal in the designer and redo the edits it overwrote before you accept it.":
+    "データソースを誘導し直すと、以前にオントロジーデザイナーで行った編集が上書きされることがあります。編集を残すには、承認する前に新しい提案をデザイナーで開き、上書きされた編集をやり直してください。",
+  "Metric definition warning": "メトリクス定義の警告",
+  "More than one definition uses the name “{name}”. This answer uses the definition selected by Evaluate.":
+    "「{name}」という名前の定義が複数あります。この回答には評価で選択された定義が使われています。",
+  "Diagnostic for {metric} ({code}): {message}":
+    "{metric} の診断（{code}）：{message}",
+  "List metric definitions in the namespace.":
+    "名前空間内のメトリクス定義を一覧表示します。",
+  "Create a metric definition in the namespace.":
+    "名前空間にメトリクス定義を作成します。",
+  "Show the SQL or SPARQL a metric call would run, without running it.":
+    "メトリクス呼び出しが実行する SQL または SPARQL を、実行せずに表示します。",
+  "List visible namespaces without selecting, ranking, or recommending one.":
+    "参照可能な名前空間を、選択・順位付け・推奨をせずに一覧表示します。",
+  "Delete a metric of any kind by name.":
+    "種類を問わず、メトリクスを名前で削除します。",
+  "List the SQL and Graph model entities, segments and metrics the caller may read.":
+    "呼び出し元が読み取れる SQL モデルとグラフモデルのエンティティ、セグメント、メトリクスを一覧表示します。",
+  "Answer a structured SQL or Graph metric call under the caller's current grants.":
+    "構造化された SQL またはグラフのメトリクス呼び出しに、呼び出し元の現在の許可の範囲で回答します。",
+  "Validate inline SQL or Graph model documents without writing or publishing.":
+    "インラインの SQL またはグラフのモデルドキュメントを、書き込みや公開をせずに検証します。",
+  "Import inline SQL or Graph model documents atomically.":
+    "インラインの SQL またはグラフのモデルドキュメントを一括でインポートします。",
+  "List the caller's readable SQL and Graph segments.":
+    "呼び出し元が読み取れる SQL とグラフのセグメントを一覧表示します。",
+  "Read a SQL or Graph segment by its stable id.":
+    "SQL またはグラフのセグメントを固定 ID で読み取ります。",
+  "Delete a segment by id.": "セグメントを ID で削除します。",
+  "Opt-in: only with mcp_metric_write_tools":
+    "オプトイン: mcp_metric_write_tools を設定した場合のみ",
+  Always: "常時",
+  "A working setup returns a list of metrics for the namespace you chose.":
+    "設定が正しく動作すると、選択した名前空間のメトリクス一覧が返されます。",
+  "Definition mode": "定義モード",
+  "Definition format": "定義形式",
+  "The ontology could not be loaded: {message}. Retry to load the class and property choices.":
+    "オントロジーを読み込めませんでした: {message}。クラスとプロパティの候補を読み込むには再試行してください。",
+  "It is removed from this namespace. This cannot be undone.":
+    "この名前空間から削除されます。この操作は元に戻せません。",
+  "Choose the data source in this namespace for datasets imported from another tool. A file exported from COA names its own sources.":
+    "他のツールからインポートするデータセットの格納先として、この名前空間のデータソースを選択してください。COA からエクスポートしたファイルは自身のソースを指定します。",
+  "SQL metrics": "SQL メトリクス",
+  "No SQL metrics have been defined yet. Create a metric, or import an OSI or Ossie 0.2 file.":
+    "SQL メトリクスはまだ定義されていません。メトリクスを作成するか、OSI または Ossie 0.2 ファイルをインポートしてください。",
+  "Parameterized SQL metric": "パラメーター化 SQL メトリクス",
+  "This metric's member definition, parameters and dimensions are read-only here. Saving updates its metadata. Use the metrics API to change the definition.":
+    "このメトリクスのメンバー定義、パラメーター、ディメンションはここでは読み取り専用です。保存するとメタデータが更新されます。定義を変更するには、メトリクス API を使用してください。",
+  " These metrics are not included in the JSON export. Export them using OSI 1.0.":
+    "これらのメトリクスは JSON エクスポートに含まれません。OSI 1.0 でエクスポートしてください。",
+  "Metrics run as Trino SQL. The Trino expression is used when present; otherwise the first expression is read as Trino SQL.":
+    "メトリクスは Trino SQL として実行されます。Trino の式がある場合はその式を使用し、ない場合は最初の式を Trino SQL として解釈します。",
+  "The Trino expression no longer matches these rows and will be removed on save. The metric will run the first row, the {dialect} SELECT, as Trino SQL; backslashes and quotes may be interpreted differently.":
+    "Trino の式が現在の行と一致しなくなったため、保存時に削除されます。メトリクスは最初の行の {dialect} SELECT を Trino SQL として実行します。バックスラッシュや引用符の解釈が異なる場合があります。",
+  "A full SELECT that returns one value, per dialect. It runs as Trino SQL, using the Trino expression when present or the first expression otherwise. Raw SQL runs independently; other metrics cannot reuse its calculation.":
+    "各方言で 1 つの値を返す完全な SELECT です。Trino の式がある場合はその式を使用し、ない場合は最初の式を Trino SQL として実行します。Raw SQL は独立して実行され、他のメトリクスでその計算を再利用することはできません。",
+  "Parameter {name}: {message}": "パラメーター {name}: {message}",
+  "Parameter {name} — {field}: {message}":
+    "パラメーター {name} — {field}: {message}",
+  "Remove condition {number}": "条件 {number} を削除",
+  "Remove filter {number}": "フィルター {number} を削除",
+  "Remove parameter {name}": "パラメーター {name} を削除",
+  "Remove parameter {number}": "パラメーター {number} を削除",
+  "{property} is “{value}”": "{property} が「{value}」",
+  "{property} is not “{value}”": "{property} が「{value}」以外",
+  "{property} contains “{value}”": "{property} に「{value}」を含む",
+  "{property} does not contain “{value}”": "{property} に「{value}」を含まない",
+  "any field contains “{value}”": "いずれかの項目に「{value}」を含む",
+  "no field contains “{value}”": "どの項目にも「{value}」を含まない",
+  "Delete 1 selected metric": "選択中の 1 件のメトリクスを削除",
+  "Delete the 1 metric matching: {filter}":
+    "一致する 1 件のメトリクスを削除: {filter}",
+  "Permanently delete 1 selected metric? This action cannot be undone.":
+    "選択中の 1 件のメトリクスを完全に削除しますか？この操作は元に戻せません。",
+  "Export 1 selected metric": "選択中の 1 件のメトリクスをエクスポート",
+  "Export the 1 metric matching: {filter}":
+    "一致する 1 件のメトリクスをエクスポート: {filter}",
+  "“{name}” can't be deleted because other metric definitions use it. Remove it from them first.":
+    "「{name}」は他のメトリクス定義で使われているため削除できません。先にそれらの定義から外してください。",
+  "Nothing was deleted: other metric definitions use some of these metrics. Remove them from those definitions first.":
+    "何も削除されませんでした: これらのメトリクスの一部が他のメトリクス定義で使われています。先にそれらの定義から外してください。",
+  "Withheld for your role.": "あなたのロールでは表示されません。",
+  "No ontology classes linked.": "オントロジークラスはリンクされていません。",
+  High: "高",
+  Medium: "中",
+  Low: "低",
+  "Confidence: {band}": "信頼度: {band}",
+  // The rest of the version lifecycle's terms and the actions the help panels
+  // and dialogs name; the other terms are with the proposal page's entries.
+  "A version of a deleted ontology. It stays in the list as history and cannot be deployed.":
+    "削除されたオントロジーのバージョンです。履歴として一覧に残りますが、デプロイできません。",
+  "Make a version newer than the active one active.":
+    "アクティブなバージョンより新しいバージョンをアクティブにします。",
+  "Make an older version active. No version is created or removed.":
+    "古いバージョンをアクティブにします。バージョンが作成されたり削除されたりすることはありません。",
+  "Run the active version's deployment again, for example to finish a partial deployment.":
+    "アクティブなバージョンのデプロイをもう一度実行します。たとえば、途中で止まったデプロイを完了させるときに使います。",
+  Deploy: "デプロイ",
+  "Roll back": "ロールバック",
+  Redeploy: "再デプロイ",
+  // Versions tab: Active and Latest, each version's status and its changes.
+  "Active, Latest": "アクティブ、最新",
+  "None (nothing is served)": "なし（何も提供されていません）",
+  "{version} (served)": "{version}（提供中）",
+  "None (the next version starts a new history)":
+    "なし（次のバージョンから新しい履歴が始まります）",
+  "{version} (the next version starts from here)":
+    "{version}（次のバージョンはここから始まります）",
+  "Changes from base version": "ベースのバージョンからの変更",
+  "First version": "最初のバージョン",
+  "From v{version}: {changes}": "v{version} から: {changes}",
+  "From v{version}: no changes": "v{version} から: 変更なし",
+  "classes {classes}; properties {properties}":
+    "クラス（{classes}）、プロパティ（{properties}）",
+  "classes {counts}": "クラス（{counts}）",
+  "properties {counts}": "プロパティ（{counts}）",
+  "{count} added": "{count} 件追加",
+  "{count} removed": "{count} 件削除",
+  "{count} changed": "{count} 件変更",
+  // The deployment steps, the failed step and the deployment alerts.
+  "Prepare ontology": "オントロジーを準備",
+  "Switch served ontology": "提供するオントロジーを切り替え",
+  "Update search index": "検索インデックスを更新",
+  "Record active version": "アクティブなバージョンを記録",
+  "Publish database query files": "データベースクエリ用のファイルを公開",
+  "Reload database queries": "データベースクエリを再読み込み",
+  "The deployment stopped here, before it changed what is served.":
+    "デプロイは、提供中の内容を変更する前にここで停止しました。",
+  "The deployment stopped here, after it began to change what is served.":
+    "デプロイは、提供中の内容の変更を始めた後にここで停止しました。",
+  "v{version}'s deployment stopped partway, so parts of what is served may still be from the old version. Redeploy v{version} to finish.":
+    "v{version} のデプロイが途中で止まったため、提供中の内容の一部がまだ古いバージョンのままの可能性があります。v{version} を再デプロイして完了してください。",
+  // The deploy, rollback and redeploy dialog.
+  "v{version} becomes active. Answers use it within a few minutes.":
+    "v{version} がアクティブになります。数分以内に回答に使われます。",
+  "v{version} is deployed again. Answers use it within a few minutes.":
+    "v{version} をもう一度デプロイします。数分以内に回答に使われます。",
+  "No version is created or removed, and the next version still starts from Latest (v{latest}). To drop the changes made after v{version}, revert them in a designer draft.":
+    "バージョンが作成されたり削除されたりすることはなく、次のバージョンも引き続き「最新」（v{latest}）から始まります。v{version} より後の変更を取り除くには、デザイナーのドラフトで元に戻してください。",
+  // A version's page: its header, summary, Changes and Deployment tabs, and its help.
+  "Published {time} by {user}": "{time} に {user} が公開",
+  "Published {time}": "{time} に公開",
+  "Info about the version summary": "バージョンの概要についての情報",
+  "Version source": "作成元",
+  "Changes from {version}": "{version} からの変更",
+  "First version: every term is added":
+    "最初のバージョン: すべての用語が追加されています",
+  "Recent deployments": "最近のデプロイ",
+  "Info about deployments": "デプロイについての情報",
+  "Up to three recent deployments of v{version}: the latest one, the one serving now, and the one started when v{version} was published. Older deployments are not shown.":
+    "v{version} の最近のデプロイを最大 3 件表示します。最新のデプロイ、現在提供中のデプロイ、v{version} の公開時に開始されたデプロイです。それより前のデプロイは表示されません。",
+  "Latest deployment": "最新のデプロイ",
+  "Serving now": "現在提供中",
+  "At publish": "公開時",
+  "Version page help": "バージョンのページのヘルプ",
+  "Close version page help": "バージョンのページのヘルプを閉じる",
+  "About the version page": "バージョンのページについて",
+  "This page shows one version: its status, where it came from, the terms it changed and its recent deployments. Deploy it, roll back to it or redeploy it from the page's header.":
+    "このページには、1 つのバージョンについて、ステータス、作成元、変更した用語、最近のデプロイが表示されます。ページのヘッダーから、そのバージョンをデプロイ、ロールバック、または再デプロイできます。",
+  "Download all (.zip) saves every file of the version in one folder, with manifest.json, which lists each file's size and SHA-256 checksum. Each file is checked against them before the zip is saved. The menu next to it downloads one file at a time.":
+    "「すべてダウンロード（.zip）」では、バージョンのすべてのファイルを、各ファイルのサイズと SHA-256 チェックサムを記載した manifest.json とともに 1 つのフォルダーに保存します。zip を保存する前に、各ファイルがこれらと一致することを確認します。横のメニューからは、ファイルを 1 つずつダウンロードできます。",
+  "The proposal the version was published from, or Existing ontology for a version that holds the ontology the namespace had before it used versions.":
+    "そのバージョンの公開元になった提案です。名前空間がバージョンを使い始める前のオントロジーを保持するバージョンでは「既存のオントロジー」と表示されます。",
+  // The Versions help and the version page's help: the sections both share.
+  "A version is a snapshot of the ontology, its mappings and the files the VKG loads for database queries.":
+    "バージョンは、オントロジー、そのマッピング、そして VKG がデータベースクエリのために読み込むファイルのスナップショットです。",
+  "Version lifecycle": "バージョンのライフサイクル",
+  "Published (Latest)": "公開済み（最新）",
+  "Side paths": "その他の経路",
+  "Roll back makes an older version active.":
+    "ロールバックすると、古いバージョンがアクティブになります。",
+  "Deleting the ontology retires its versions.":
+    "オントロジーを削除すると、そのバージョンは廃止されます。",
+  Definitions: "用語の定義",
+  "Each version shows one status: Active, Latest, Published or Retired, as defined above. A version that is both Active and Latest shows both. While a deployment or a publish concerns a version, its status shows that instead:":
+    "各バージョンには、上で定義した「アクティブ」「最新」「公開済み」「廃止」のいずれか 1 つのステータスが表示されます。「アクティブ」かつ「最新」のバージョンには、その両方が表示されます。デプロイや公開がそのバージョンに関係している間は、代わりに次のステータスが表示されます。",
+  "A deployment of the version is running.":
+    "そのバージョンのデプロイを実行中です。",
+  "A deployment of the version stopped partway, so parts of what is served may still be from the old version. Redeploy finishes it.":
+    "そのバージョンのデプロイが途中で止まったため、提供中の内容の一部がまだ古いバージョンのままの可能性があります。再デプロイすると完了します。",
+  "The version's latest deployment stopped before it switched the served ontology. What the namespace serves did not change.":
+    "そのバージョンの最新のデプロイは、提供するオントロジーを切り替える前に停止しました。名前空間が提供する内容は変わっていません。",
+  "The version's snapshot is being saved. It can be deployed once it is published.":
+    "そのバージョンのスナップショットを保存中です。公開されるとデプロイできます。",
+  "The version's snapshot could not be saved, so it cannot be deployed. Its page says why.":
+    "そのバージョンのスナップショットを保存できなかったため、デプロイできません。理由はそのバージョンのページに表示されます。",
+  "A version's changes are the terms it added, removed or changed compared with its base version: the version its changes were applied to, which was Latest when it was published. The first version, and the first after the ontology is deleted, has no base version, so every term is added.":
+    "バージョンの変更とは、ベースのバージョンと比べて追加、削除、変更された用語のことです。ベースのバージョンとは、そのバージョンの変更が適用されたバージョンで、公開された時点の「最新」です。最初のバージョンと、オントロジーの削除後の最初のバージョンにはベースのバージョンがないため、すべての用語が追加として扱われます。",
+  "Answers use the active version. Deploy, Roll back and Redeploy each replace the served ontology graph, its search embeddings and the VKG files with the version, which becomes the active one.":
+    "回答にはアクティブなバージョンが使われます。「デプロイ」「ロールバック」「再デプロイ」はいずれも、提供中のオントロジーグラフ、その検索用の埋め込み、VKG ファイルを対象のバージョンに置き換え、そのバージョンがアクティブになります。",
+  "A rollback does not undo changes to your data, and unlike a CloudFormation rollback, it does not roll back infrastructure. To serve a newer version again, deploy it.":
+    "ロールバックしても、データへの変更は元に戻らず、CloudFormation のロールバックとは異なり、インフラストラクチャもロールバックされません。より新しいバージョンを再び提供するには、そのバージョンをデプロイしてください。",
+  "After a rollback, the next version still starts from Latest, not from the active version. To drop the changes made after the active version, revert them in a designer draft before you accept.":
+    "ロールバックした後も、次のバージョンはアクティブなバージョンではなく「最新」から始まります。アクティブなバージョンより後の変更を取り除くには、承認する前にデザイナーのドラフトで元に戻してください。",
+  "A deployment runs these steps in order:":
+    "デプロイでは、次の手順が順番に実行されます。",
+  "Loads the version into a separate staging graph. Nothing served changes yet.":
+    "バージョンを別のステージング用グラフに読み込みます。この時点では、提供中の内容は何も変わりません。",
+  "Replaces the served ontology graph with the staging graph in one update, and marks the version active.":
+    "提供中のオントロジーグラフを 1 回の更新でステージング用グラフに置き換え、そのバージョンをアクティブにします。",
+  "Computes search embeddings for the version's terms and replaces the previous ones.":
+    "バージョンの用語の検索用埋め込みを計算し、以前の埋め込みと置き換えます。",
+  "Records the version as the namespace's served ontology.":
+    "そのバージョンを、名前空間が提供するオントロジーとして記録します。",
+  "Copies the version's mapping and ontology files to where the VKG loads them.":
+    "バージョンのマッピングファイルとオントロジーファイルを、VKG が読み込む場所にコピーします。",
+  "Tells the VKG to reload. It serves the version a few minutes later.":
+    "VKG に再読み込みを指示します。VKG は数分後にそのバージョンを提供します。",
+  "Each step is retried and checkpointed. If a step still fails, the deployment stops there. A failure before Switch served ontology leaves the served ontology unchanged. Once the switch may have happened, a failure marks the version Partially deployed, and Redeploy finishes the job.":
+    "各手順は再試行され、進行状況が記録されます。それでも手順が失敗すると、デプロイはそこで停止します。「提供するオントロジーを切り替え」より前に失敗した場合、提供中のオントロジーは変わりません。切り替えが行われた可能性がある段階で失敗した場合は、そのバージョンが「一部のみデプロイ済み」と表示され、再デプロイすると完了します。",
+  "Search embeddings are not versioned: only the served version has them, and a rollback recomputes them.":
+    "検索用の埋め込みはバージョンごとには保存されません。埋め込みがあるのは提供中のバージョンだけで、ロールバックすると計算し直されます。",
+  "A deployment usually finishes in about 30 seconds for a small ontology and takes longer for a larger one. Database queries use the version within a few minutes after the deployment ends.":
+    "小さなオントロジーのデプロイは通常 30 秒ほどで完了し、大きなオントロジーではさらに時間がかかります。データベースクエリは、デプロイの完了から数分以内にそのバージョンを使用します。",
+  "After the ontology is deleted, the next proposal you accept starts a new history. Its version has no base version, and once it is deployed, the namespace serves an ontology again.":
+    "オントロジーを削除した後は、次に承認する提案から新しい履歴が始まります。そのバージョンにはベースのバージョンがなく、デプロイすると、名前空間は再びオントロジーを提供します。",
+  "Choose a version number to open its page: where the version came from, each term it added, removed or changed compared with its base version, and its recent deployments.":
+    "バージョン番号を選ぶと、そのバージョンのページが開きます。作成元、ベースのバージョンと比べて追加、削除、変更された各用語、そして最近のデプロイを確認できます。",
+  // The designer on a read-only draft, its Latest and Active notice and the
+  // notice that a newer version was published.
+  "Ontology designer (read-only)": "オントロジーデザイナー（読み取り専用）",
+  "This proposal was accepted as v{version}. The draft can't be changed.":
+    "この提案は v{version} として承認されました。ドラフトは変更できません。",
+  "This draft starts from Latest (v{latest}). Active is v{active}.":
+    "このドラフトは「最新」（v{latest}）から始まっています。「アクティブ」は v{active} です。",
+  "v{version} was published after this draft started. Update the draft to v{version} to keep your changes on top of it. Accept is off until you update.":
+    "このドラフトを始めた後に v{version} が公開されました。ドラフトを v{version} に更新すると、変更がその上に引き継がれます。更新するまで承認はできません。",
+  "This draft no longer starts from Latest. Update the draft to keep your changes. Accept is off until you update.":
+    "このドラフトは「最新」から始まっていません。変更を引き継ぐには、ドラフトを更新してください。更新するまで承認はできません。",
+  // The Inspector and the Chat tab.
+  "Inspect the class selected in the graph, its attributes and its relationships.":
+    "グラフで選択したクラスと、その属性とリレーションシップを確認できます。",
+  "No class selected": "クラスが選択されていません",
+  "Select a class in the graph to inspect it.":
+    "グラフでクラスを選択すると、内容を確認できます。",
+  "Ask questions about the draft or ask for changes. The assistant suggests changes as a change set; nothing changes until you choose Apply.":
+    "ドラフトについて質問したり、変更を依頼したりできます。アシスタントは変更を変更セットとして提案します。「適用」を選ぶまで、何も変更されません。",
+  "No messages yet. Ask about the draft or ask for a change, for example “Add a parent class Party to Customer.”":
+    "まだメッセージはありません。ドラフトについて質問したり、変更を依頼したりできます。例:「Customer に親クラス Party を追加してください。」",
+  "No messages were sent on this draft.":
+    "このドラフトではメッセージは送信されませんでした。",
+  // The Checks tab's sections, by kind of finding.
+  "Problems in the draft, what structured queries can't answer, and how the draft differs from the data. Updated after every change.":
+    "ドラフトの問題、構造化クエリが回答できない内容、ドラフトとデータとの違いを表示します。変更のたびに更新されます。",
+  "Problems in the draft, what structured queries can't answer, and how the draft differs from the data.":
+    "ドラフトの問題、構造化クエリが回答できない内容、ドラフトとデータとの違いを表示します。",
+  "Unknown domains ({count})": "不明なドメイン（{count}）",
+  "Unknown ranges ({count})": "不明な範囲（{count}）",
+  "Classes used as datatypes ({count})":
+    "データ型として使われているクラス（{count}）",
+  "Subclass cycles ({count})": "サブクラスの循環（{count}）",
+  "Missing labels ({count})": "ラベルなし（{count}）",
+  "Shared labels ({count})": "同じラベル（{count}）",
+  "Unconnected classes ({count})": "つながりのないクラス（{count}）",
+  "Other findings ({count})": "その他の検出結果（{count}）",
+  "Structured queries ({count})": "構造化クエリ（{count}）",
+  // The Query and Questions tabs.
+  "Test what the draft, the documents and the database can answer before you accept. Queries are read-only, return at most 1,000 rows and must finish within 20 seconds.":
+    "承認する前に、ドラフト、ドキュメント、データベースで何に回答できるかをテストできます。クエリは読み取り専用で、返される行は最大 1,000 行です。クエリは 20 秒以内に完了する必要があります。",
+  "Test what the documents and the database can answer. Queries are read-only, return at most 1,000 rows and must finish within 20 seconds.":
+    "ドキュメントとデータベースで何に回答できるかをテストできます。クエリは読み取り専用で、返される行は最大 1,000 行です。クエリは 20 秒以内に完了する必要があります。",
+  "The box already holds the sample.":
+    "入力欄にはすでにサンプルが入っています。",
+  "Questions the ontology must be able to answer, shared by every draft in this namespace.":
+    "オントロジーが回答できなければならない質問です。この名前空間のすべてのドラフトで共有されます。",
+  "Questions the ontology must be able to answer, shared by every draft in this namespace. Choose Check to have the assistant test one against this draft.":
+    "オントロジーが回答できなければならない質問です。この名前空間のすべてのドラフトで共有されます。「チェック」を選ぶと、アシスタントがこのドラフトで質問をテストします。",
+  "Checked on revision {revision}: {count} row":
+    "リビジョン {revision} でチェック: {count} 行",
+  "Checked on revision {revision}: {count} rows":
+    "リビジョン {revision} でチェック: {count} 行",
+  "Checked on another draft: {count} row": "別のドラフトでチェック: {count} 行",
+  "Checked on another draft: {count} rows":
+    "別のドラフトでチェック: {count} 行",
+  // The History tab.
+  "Each edit to this draft is saved as a revision, newest first. Accepting the draft publishes its latest revision as a new version.":
+    "このドラフトへの編集はそれぞれリビジョンとして保存され、新しい順に表示されます。ドラフトを承認すると、最新のリビジョンが新しいバージョンとして公開されます。",
+  "Changes in effect lists the changes the draft still has. All entries also lists undone changes and each undo and redo.":
+    "「有効な変更」には、ドラフトに残っている変更が表示されます。「すべての項目」には、元に戻した変更と、元に戻す操作ややり直す操作もそれぞれ表示されます。",
+  // The accept dialog.
+  "Publish as v{version}": "v{version} として公開",
+  "Publish as the next version": "次のバージョンとして公開",
+  "Draft revision {revision}": "ドラフトのリビジョン {revision}",
+  "Accepting publishes v{version}: Latest (v{latest}) plus this proposal's changes. This is true even if an older version is active.":
+    "承認すると v{version} が公開されます。内容は「最新」（v{latest}）にこの提案の変更を加えたものです。古いバージョンがアクティブな場合も同じです。",
+  "Accepting publishes the next version: Latest (v{latest}) plus this proposal's changes. This is true even if an older version is active.":
+    "承認すると次のバージョンが公開されます。内容は「最新」（v{latest}）にこの提案の変更を加えたものです。古いバージョンがアクティブな場合も同じです。",
+  "Accepting publishes v{version}: this proposal's changes, with no Latest version to start from.":
+    "承認すると v{version} が公開されます。「最新」のバージョンがないため、内容はこの提案の変更だけです。",
+  "Accepting publishes the next version: this proposal's changes, with no Latest version to start from.":
+    "承認すると次のバージョンが公開されます。「最新」のバージョンがないため、内容はこの提案の変更だけです。",
+  "Compared with v{version}: {added} added, {changed} changed and {removed} removed term(s).":
+    "v{version} と比べて、追加 {added} 件、変更 {changed} 件、削除 {removed} 件の用語があります。",
+  "Compared with no version: {added} added, {changed} changed and {removed} removed term(s).":
+    "バージョンなしの状態と比べて、追加 {added} 件、変更 {changed} 件、削除 {removed} 件の用語があります。",
+  // The designer's help.
+  "The designer edits this proposal's draft. Accept publishes the draft, exactly as shown, as the next version. With Deploy immediately checked, it also deploys that version.":
+    "デザイナーでは、この提案のドラフトを編集します。「承認」を選ぶと、表示されているとおりのドラフトが次のバージョンとして公開されます。「すぐにデプロイ」がオンの場合は、そのバージョンのデプロイも行われます。",
+  "After every change, the Checks tab lists the structural problems of the revision on screen, grouped by kind with errors first, what structured queries cannot answer in it, and how it compares with the data. Run full validation validates the draft as Validate does on the proposal page.":
+    "「チェック」タブには、変更のたびに、表示中のリビジョンの構造上の問題が種類ごとに（エラーを先頭に）表示され、そのリビジョンで構造化クエリが回答できない内容と、データとの比較も表示されます。「完全な検証を実行」を選ぶと、提案ページの「検証」と同じようにドラフトを検証します。",
+  "The Questions tab keeps the competency questions the ontology must answer, shared by every draft of the namespace. Check asks the assistant to test a question against this draft with a query. Follow its work in the Chat tab; the result comes back on the question:":
+    "「質問」タブには、オントロジーが回答できなければならないコンピテンシー質問を保存します。質問は名前空間のすべてのドラフトで共有されます。「チェック」を選ぶと、アシスタントがクエリを使って、このドラフトで質問に回答できるかをテストします。作業の様子は「チャット」タブで確認でき、結果は次のように質問に表示されます:",
+  "No check has run since the question was written or its text changed.":
+    "質問が作成されてから、または質問の文章が変更されてから、まだチェックされていません。",
+  "The assistant's query on this draft returns rows.":
+    "このドラフトに対するアシスタントのクエリが行を返します。",
+  "The draft can express the question, but the query returns no rows yet.":
+    "ドラフトで質問を表現できますが、クエリはまだ行を返しません。",
+  "The draft has no terms to express the question. The assistant also suggests the change set that would add them.":
+    "ドラフトには質問を表現する用語がありません。アシスタントは、それらの用語を追加する変更セットも提案します。",
+  // The terms of the version lifecycle, used word for word in every help panel.
+  "A suggested ontology change from an induction. You review it on its page or in the Ontology designer.":
+    "誘導から生まれたオントロジーの変更案です。提案のページまたはオントロジーデザイナーでレビューします。",
+  Draft: "ドラフト",
+  "Latest with the proposal applied, as you edit it in the designer. Each saved edit is a revision.":
+    "「最新」に提案を適用したもので、デザイナーで編集します。編集を保存するたびにリビジョンが 1 つ作られます。",
+  "A version created when a proposal is accepted. It is numbered v1, v2 and so on, never changes, and can be deployed.":
+    "提案を承認すると作成されるバージョンです。v1、v2 のように番号が付き、変更されることはなく、デプロイできます。",
+  Latest: "最新",
+  "The newest published version. Every new version starts from it.":
+    "公開済みのバージョンのうち最も新しいものです。新しいバージョンはすべてここから始まります。",
+  "The one version the namespace serves now. Deploying a version makes it active.":
+    "名前空間が現在提供している 1 つのバージョンです。バージョンをデプロイすると、そのバージョンがアクティブになります。",
+  // The proposal page's help panel.
+  "Proposal help": "提案のヘルプ",
+  "Close proposal help": "提案のヘルプを閉じる",
+  "Accepted: published as the next version. The namespace serves it once it is deployed.":
+    "承認済み: 次のバージョンとして公開されました。デプロイすると名前空間で提供されます。",
+  "Accept failed: the accept did not finish. Fix the cause shown on the page, then accept again.":
+    "承認に失敗: 承認が完了しませんでした。ページに表示された原因を解決してから、もう一度承認してください。",
+  "Open in Ontology designer creates the proposal's draft. From then on you edit the proposal there, and this page shows it before its designer edits.":
+    "「オントロジーデザイナーで開く」を選ぶと、提案のドラフトが作成されます。以降は提案をデザイナーで編集し、このページにはデザイナーで編集する前の内容が表示されます。",
+  "Continue in Ontology designer goes back to the draft while you can still edit it. Otherwise, View in Ontology designer shows the draft read-only.":
+    "ドラフトを編集できる間は、「オントロジーデザイナーで続ける」でドラフトに戻ります。編集できない場合は、「オントロジーデザイナーで表示」でドラフトを読み取り専用で表示します。",
+  "Accepting and versions": "承認とバージョン",
+  "Accepting publishes the next version: Latest plus this proposal's changes, including any edits made in the Ontology designer. This is true even if an older version is active.":
+    "承認すると次のバージョンが公開されます。その内容は、「最新」にこの提案の変更（オントロジーデザイナーでの編集を含む）を加えたものです。古いバージョンがアクティブな場合も同じです。",
+  // The proposal page: the designer button and notices, Accept and the Actions menu of an accepted proposal.
+  "View in Ontology designer": "オントロジーデザイナーで表示",
+  "This proposal is being edited in the Ontology designer. The page below shows it before those edits.":
+    "この提案はオントロジーデザイナーで編集中です。以下には、それらの編集を行う前の内容が表示されます。",
+  "Published as v{version} from the Ontology designer":
+    "オントロジーデザイナーから v{version} として公開済み",
+  "View v{version}": "v{version} を表示",
+  "This page shows the proposal before its designer edits. The published ontology is v{version}. Open v{version} to see what was published and what changed.":
+    "このページには、デザイナーで編集する前の提案が表示されています。公開されたオントロジーは v{version} です。公開された内容と変更点は、v{version} を開いて確認してください。",
+  "This proposal was accepted as v{version}.":
+    "この提案は v{version} として承認されました。",
+  "This proposal was accepted.": "この提案は承認済みです。",
+  // The Induction page: Start induction while a proposal awaits review, and the delete warning.
+  "Proposal {proposal} is awaiting review. Accept or cancel it before starting a new induction.":
+    "提案 {proposal} はレビュー待ちです。新しい誘導を開始する前に、承認するかキャンセルしてください。",
+  "It also deletes the proposals tied to it, both those that produced it and any grounded against it, with their Ontology designer drafts. This is generated content and cannot be recovered; re-creating it means re-running induction.":
+    "このオントロジーを生成した提案と、このオントロジーに対してグラウンディングされた提案も、オントロジーデザイナーのドラフトとともに削除されます。生成された内容は復元できず、再作成するには誘導を再実行する必要があります。",
+  "Deleting the ontology retires all its versions. They stay in the list but can't be deployed. Nothing is served until a new proposal is accepted and deployed. The next proposal you accept starts a new history, numbered on from the newest version. Any other open Ontology designer draft has to be updated before you can accept it.":
+    "オントロジーを削除すると、そのすべてのバージョンが廃止されます。廃止されたバージョンは一覧に残りますが、デプロイできません。新しい提案を承認してデプロイするまで、何も提供されません。次に承認する提案から新しい履歴が始まり、バージョン番号は最も新しいバージョンの次から続きます。ほかに開いているオントロジーデザイナーのドラフトは、更新してから承認する必要があります。",
+  // ── Governance → Rules ──────────────────────────────────────────────
+  "Add rule": "ルールを追加",
+  "Add constraint": "制約を追加",
+  "CSV columns: name, class_uri, property, description":
+    "CSV の列: name、class_uri、property、description",
+  "Rules published.": "ルールを公開しました。",
+  Disable: "無効化",
+  "Disable this rule — it stops being applied the next time you Publish. The rule is kept, so you can approve it again later.":
+    "このルールを無効化します — 次回の公開から適用されなくなります。ルールは残るため、後で再び承認できます。",
+  "No rule is Active, so publishing removes every rule currently applied to this namespace. You'll be asked to confirm.":
+    "有効なルールがないため、公開するとこの名前空間に現在適用されているすべてのルールが削除されます。確認を求められます。",
+  "Remove every applied rule?": "適用中のルールをすべて削除しますか？",
+  "Publish and remove all": "公開してすべて削除",
+  "No rule is Active. Publishing now removes every rule currently applied to this namespace's answers, including rules published before the Rules page existed, until you approve and publish rules again.":
+    "有効なルールがありません。今公開すると、ルールページができる前に公開されたルールも含め、この名前空間の回答に現在適用されているすべてのルールが削除されます。再びルールを承認して公開するまで適用されません。",
+  "Can't publish — the rules couldn't be loaded, so it isn't known which are Active. Reload the page and try again.":
+    "公開できません。ルールを読み込めなかったため、どのルールが有効かわかりません。ページを再読み込みしてもう一度お試しください。",
+  "Loading the rules…": "ルールを読み込んでいます…",
+  "Approve {name}": "{name} を承認",
+  "Reject {name}": "{name} を却下",
+  "Disable {name}": "{name} を無効化",
+  "Delete {name}": "{name} を削除",
+  "No classes were found in the published ontology, so there was nothing to infer rules from. Publish an ontology with classes and properties, or import rules from a file instead.":
+    "公開済みのオントロジーにクラスが見つからなかったため、ルールを推論する対象がありませんでした。クラスとプロパティを持つオントロジーを公開するか、代わりにファイルからルールをインポートしてください。",
+  "No rules could be inferred from the ontology schema — its properties carry no datatype, cardinality or range information to turn into rules. Author rules directly or import them from a file instead.":
+    "オントロジースキーマからルールを推論できませんでした。プロパティにルールに変換できるデータ型、カーディナリティ、範囲の情報がありません。ルールを直接作成するか、ファイルからインポートしてください。",
+  "{n} property/properties were skipped — the inference step could not derive a usable rule for them.":
+    "{n} 件のプロパティをスキップしました。推論で使用可能なルールを導き出せませんでした。",
+  "it defines the named node {node} differently from another Active rule":
+    "名前付きノード {node} を別の有効なルールと異なる内容で定義しています",
+  "backreferences are not supported": "後方参照はサポートされていません",
+  "lookahead and lookbehind are not supported":
+    "先読みと後読みはサポートされていません",
+  "the pattern is empty": "パターンが空です",
+  "the pattern is longer than {n} characters":
+    "パターンが {n} 文字を超えています",
+  "it is not valid SHACL ({detail})": "有効な SHACL ではありません（{detail}）",
+  "it could not be compiled ({detail})":
+    "コンパイルできませんでした（{detail}）",
+  "it could not be loaded ({detail})": "読み込めませんでした（{detail}）",
+  "merged with the other Active rules it is not valid SHACL (for example, it gives a shared named shape a different path)":
+    "他の有効なルールと統合すると有効な SHACL になりません（例: 共有の名前付きシェイプに別のパスを指定しています）",
+  "Some Active rules were not applied, or are not fully checked:":
+    "一部の有効なルールは適用されていないか、完全には確認されていません:",
+  "{name}: {reason}": "{name}: {reason}",
+  "{name}: {components} not checked on query results":
+    "{name}: {components} はクエリ結果では検査されません",
+  "it has no runnable definition, so it checks nothing":
+    "実行可能な定義がないため、何も検証しません",
+  "its pattern cannot be used ({detail})":
+    "パターンを使用できません（{detail}）",
+  "its definition is no longer allowed ({detail})":
+    "定義は現在許可されていません（{detail}）",
+  "Class URI": "クラス URI",
+  Constraint: "制約",
+  "Edit rule": "ルールを編集",
+  Imported: "インポート済み",
+  "Infer from ontology": "オントロジーから推論",
+  "Inference complete — {n} rule(s) added. Review the pending rules below.":
+    "推論が完了しました — {n} 件のルールが追加されました。以下の保留中のルールを確認してください。",
+  "Inference failed.": "推論に失敗しました。",
+  Inferred: "推論済み",
+  Manual: "手動",
+  Publish: "公開",
+  Rule: "ルール",
+  "Show fewer": "表示を減らす",
+  "Source file": "ソースファイル",
+  "The ontology class this check targets.":
+    "このチェックが対象とするオントロジークラス。",
+  "This rule was auto-inferred. Review and approve it from the Rules list.":
+    "このルールは自動推論されました。ルール一覧から確認して承認してください。",
+  "Upload a CSV to auto-generate rules. Generated rules are held for review before they take effect.":
+    "CSV をアップロードしてルールを自動生成します。生成されたルールは有効になる前にレビュー待ちとして保持されます。",
+  // ChatBubble trust-alert / rule explanation copy.
+  "Answer contradicts rule findings": "回答がルールの検査結果と矛盾しています",
+  "This answer may not be trustworthy":
+    "この回答は信頼できない可能性があります",
+  "The generated answer indicates approval, but rule validation found blocking violations on the underlying data ({entities}). Treat the stated decision with caution and review the rule findings below.":
+    "生成された回答は承認を示していますが、ルール検証で基礎データに重大な違反が見つかりました（{entities}）。示された判断は慎重に扱い、以下のルールの検査結果を確認してください。",
+  "The generated answer indicates approval, but rule validation found blocking violations on the underlying data. Treat the stated decision with caution and review the rule findings below.":
+    "生成された回答は承認を示していますが、ルール検証で基礎データに重大な違反が見つかりました。示された判断は慎重に扱い、以下のルールの検査結果を確認してください。",
+  "Rule explanation": "ルールの説明",
+  "Why this result was flagged": "この結果がフラグ付けされた理由",
+  "Validation details": "検証の詳細",
+  "Technical summary of the rules that flagged this result.":
+    "この結果をフラグ付けしたルールの技術的な概要。",
+  "Couldn't save this rule. Please try again.":
+    "このルールを保存できませんでした。もう一度お試しください。",
+  "Couldn't delete this rule. Please try again.":
+    "このルールを削除できませんでした。もう一度お試しください。",
+  "Couldn't update this rule. Please try again.":
+    "このルールを更新できませんでした。もう一度お試しください。",
+  "Couldn't publish rules. Please try again.":
+    "ルールを公開できませんでした。もう一度お試しください。",
+  "Couldn't start inference. Please try again.":
+    "推論を開始できませんでした。もう一度お試しください。",
+  "A rules file — value rules and cross-field rules in the same file are detected and split automatically.":
+    "ルールファイル — 同じファイル内の値ルールとフィールド間ルールは自動的に検出され、分割されます。",
+  "A document — rules written in plain language are extracted into draft rules for review.":
+    "ドキュメント — 平易な言葉で書かれたルールは、レビュー用のルールの下書きとして抽出されます。",
+  "A spreadsheet — one rule per row, with a column for the name, the data it applies to, and a description.":
+    "スプレッドシート — 1行につき1つのルール。名前、適用対象のデータ、説明の列があります。",
+  "Extracting rules from the file — this can take a moment…":
+    "ファイルからルールを抽出しています — しばらくお待ちください…",
+  "Imported {n} rule(s) — review them below before publishing.":
+    "{n} 件のルールをインポートしました — 公開する前に以下で確認してください。",
+  "Import failed. Please try again.":
+    "インポートに失敗しました。もう一度お試しください。",
+  Close: "閉じる",
+  "A rules file, a document, or a spreadsheet.":
+    "ルールファイル、ドキュメント、またはスプレッドシート。",
+  "Import rules you already have from a file — a rules file, a plain-language document, or a spreadsheet. Unlike Infer, this reads YOUR file, not the ontology. A single file may hold both value rules and cross-field rules; they are split automatically and land as Pending review.":
+    "すでにお持ちのルールをファイルからインポートします — ルールファイル、平易な言葉のドキュメント、またはスプレッドシート。Infer とは異なり、これはオントロジーではなくお客様のファイルを読み取ります。1つのファイルに値ルールとフィールド間ルールの両方を含めることができ、それらは自動的に分割され、レビュー保留中として登録されます。",
+  "Still working": "処理を継続中",
+  "Check again": "再確認",
+  "This import is taking longer than expected. It may still be running in the background — check again in a moment, or close this and reopen Import later to see the result.":
+    "このインポートは予想より時間がかかっています。バックグラウンドでまだ実行中の可能性があります — しばらくしてから再確認するか、一度閉じて後で再度インポートを開いて結果を確認してください。",
+  "This inference is taking longer than expected. It may still be running in the background — check again in a moment, or come back to this page later to see the result.":
+    "この推論は予想より時間がかかっています。バックグラウンドでまだ実行中の可能性があります — しばらくしてから再確認するか、後でこのページに戻って結果を確認してください。",
+  "Inference complete — no new rules were added.":
+    "推論が完了しました — 新しいルールは追加されませんでした。",
+  // Governance > Rules — async-job progress/failure Alerts (durability refactor:
+  // metric-aligned IN_PROGRESS/COMPLETED/FAILED with processed/total + errors).
+  "Extracting rules from the file: {processed}/{total}. This panel will update automatically.":
+    "ファイルからルールを抽出しています: {processed}/{total}。このパネルは自動的に更新されます。",
+  "Import failed after processing {processed}/{total} rule(s).":
+    "{processed}/{total} 件のルールを処理した後にインポートが失敗しました。",
+  "Inference in progress": "推論中",
+  "Inferring rules from the ontology: {processed}/{total}. This page will update automatically.":
+    "オントロジーからルールを推論しています: {processed}/{total}。このページは自動的に更新されます。",
+  "Inferring rules from the ontology — this can take a moment. This page will update automatically.":
+    "オントロジーからルールを推論しています — しばらくお待ちください。このページは自動的に更新されます。",
+  "Inference failed after processing {processed}/{total} candidate(s).":
+    "{processed}/{total} 件の候補を処理した後に推論が失敗しました。",
+  // Governance > Rules — authoring-time dry-run (validate against sampled data).
+  "Validate pending against data": "保留中をデータで検証",
+  "Unavailable until this namespace has a published ontology — there is no data graph to validate rules against.":
+    "この名前空間にオントロジーが公開されるまで利用できません。ルールを検証するデータグラフがありません。",
+  "No rules are pending review. Validate against data checks what a pending rule WOULD flag, so there's nothing to run.":
+    "レビュー待ちのルールはありません。データ検証は保留中のルールが何を検出するかを確認するものなので、実行対象がありません。",
+  "Dry-run every pending-review rule against a SAMPLE of this namespace's data, without publishing or enabling anything. Shows what each rule would flag so you can review before approving. Non-destructive — no rule is changed.":
+    "公開や有効化を行わずに、この名前空間のデータのサンプルに対して、レビュー待ちのすべてのルールをドライランします。各ルールが何を検出するかを表示し、承認前に確認できます。非破壊的で、ルールは変更されません。",
+  "Couldn't start validation. Please try again.":
+    "検証を開始できませんでした。もう一度お試しください。",
+  "This validation is taking longer than expected. It may still be running in the background — check again in a moment, or come back to this page later to see the result.":
+    "この検証は予想より時間がかかっています。バックグラウンドでまだ実行中の可能性があります — しばらくしてから再確認するか、後でこのページに戻って結果を確認してください。",
+  "Validation failed.": "検証に失敗しました。",
+  "Validation against data complete": "データに対する検証が完了しました",
+  "No pending rules were validated — there was nothing to run.":
+    "検証された保留中のルールはありません — 実行対象がありませんでした。",
+  "{n} violation(s) in a sample of {s} instance(s).":
+    "{s}件のインスタンスのサンプル中、{n}件の違反。",
+  "{n} rule(s) found no violations (validated against a sample — not a full-population guarantee).":
+    "{n}件のルールで違反は見つかりませんでした（サンプルに対する検証であり、全体の保証ではありません）。",
+  "{n} rule(s) could not be evaluated (no matching data in the sample, or the rule didn't apply to any data in the sample).":
+    "{n} 件のルールは評価できませんでした（サンプルに該当するデータがない、またはルールがサンプル内のどのデータにも適用されませんでした）。",
+  "{n} rule(s) could not be run — they are unchanged. Try again, or check the rule definition.":
+    "{n}件のルールは実行できませんでした — 変更されていません。もう一度試すか、ルール定義を確認してください。",
+  "A violation is a record that didn't pass the rule. Before approving, either fix the data or refine the rule so it matches what you mean.":
+    "違反とは、ルールに通らなかったレコードのことです。承認する前に、データを修正するか、意図に合うようにルールを調整してください。",
+  "Example:": "例：",
+  // Governance > Rules — dedicated help side-panel (RulesHelpPanel).
+  // Plain-language, jargon-free per the no-jargon UI direction.
+  "Rules help": "ルールのヘルプ",
+  "Close Rules help": "ルールのヘルプを閉じる",
+  "Rules are what this namespace's data must follow. Author or review them here, then Publish to make the active ones take effect when questions are answered.":
+    "ルールは、この名前空間のデータが従うべきルールです。ここで作成またはレビューし、公開すると、質問に回答する際に有効なルールが適用されます。",
+  "What is a rule?": "ルールとは？",
+  "A rule is something your data must follow. When data is answered against, each rule flags the records that don't match — so you catch bad data instead of serving it.":
+    "ルールは、データが従うべき条件です。データに対して回答する際、各ルールは一致しないレコードを指摘します。これにより、不正なデータを提供する前に検出できます。",
+  "Kinds of rules": "ルールの種類",
+  "Value rules look at a single field on a record — for example, an amount must be zero or more, or a status must be one of an allowed set. Cross-field rules compare fields or records — for example, a resolved date must be on or after the date a case was filed. You don't choose a kind up front; it follows from what you describe.":
+    "値ルールはレコードの単一フィールドを見ます。例：金額はゼロ以上でなければならない、またはステータスは許可された集合のいずれかでなければならない。フィールド間ルールはフィールドやレコードを比較します。例：解決日は申請日以降でなければならない。種類を事前に選ぶ必要はありません。記述内容から自動的に決まります。",
+  "Ways to add rules": "ルールの追加方法",
+  "Infer.": "推論。",
+  "Let the system suggest rules from your data model, as a starting point when you have none yet.":
+    "まだルールがない場合の出発点として、データモデルからルールを提案させます。",
+  "Import.": "インポート。",
+  "Bring in rules from a file you already have — a rules file, a plain-language document, or a spreadsheet.":
+    "すでにお持ちのファイル（ルールファイル、平易な文書、またはスプレッドシート）からルールを取り込みます。",
+  "Describe.": "記述。",
+  "Write what should be true in plain language and we'll turn it into a rule the system can run.":
+    "何が正しくあるべきかを平易な言葉で記述すると、システムが実行できるルールに変換します。",
+  "The review lifecycle": "レビューのライフサイクル",
+  "New rules start as Pending review. Approve a rule to make it Active. Publish to make the Active rules take effect when questions are answered. Nothing you add is enforced until it is approved and published.":
+    "新しいルールは「レビュー待ち」として始まります。ルールを承認すると「有効」になります。公開すると、質問に回答する際に有効なルールが適用されます。追加したものは、承認して公開するまで適用されません。",
+  "Trying a rule before you commit": "確定する前にルールを試す",
+  "Before approving, you can validate pending rules against a sample of real data. This is non-destructive — nothing is published or enforced — and it shows you which records didn't pass, so you can see what a rule would flag before you commit to it.":
+    "承認する前に、保留中のルールを実際のデータのサンプルに対して検証できます。これは非破壊的で、何も公開または適用されません。どのレコードが通らなかったかを表示するため、確定する前にルールが何を指摘するかを確認できます。",
+  // Rule validation step, trace groups and skip reasons.
+  "{count} row": "{count} 行",
+  "{count} rows": "{count} 行",
+  "{count} instance": "{count} 件のインスタンス",
+  "{count} instances": "{count} 件のインスタンス",
+  "{count} conforming row": "適合する {count} 行",
+  "{count} conforming rows": "適合する {count} 行",
+  "{count} rule warning": "{count} 件のルール警告",
+  "{count} rule warnings": "{count} 件のルール警告",
+  "{count} value rule": "{count} 件の値ルール",
+  "{count} value rules": "{count} 件の値ルール",
+  "cross-field rule": "フィールド間ルール",
+  "The rules can't be shown because you don't have access.":
+    "アクセス権がないため、ルールを表示できません。",
+  "Couldn't load the rules. Please try again.":
+    "ルールを読み込めませんでした。もう一度お試しください。",
+  "You don't have access to manage rules in this namespace.":
+    "この名前空間のルールを管理するアクセス権がありません。",
+  "Unavailable — this namespace's ontology couldn't be checked.":
+    "利用できません。この名前空間のオントロジーを確認できませんでした。",
+  "You don't have access to view or manage rules in this namespace. Ask a namespace administrator for access.":
+    "この名前空間のルールを表示または管理するアクセス権がありません。名前空間の管理者にアクセスを依頼してください。",
+  "cross-field rule {number}": "フィールド間ルール {number}",
+  "{count} cross-field rule": "{count} 件のフィールド間ルール",
+  "{count} cross-field rules": "{count} 件のフィールド間ルール",
+  "{count} issue": "{count} 件の問題",
+  "{count} issues": "{count} 件の問題",
+  "{count} more rule group": "他 {count} 件のルールグループ",
+  "{count} more rule groups": "他 {count} 件のルールグループ",
+  "not an allowed value": "許可されていない値",
+  "breaks a cross-field rule": "フィールド間ルールに違反",
+  "a required value is missing": "必須の値がありません",
+  "has more values than allowed": "許可された数より多くの値があります",
+  "below the minimum": "最小値を下回っています",
+  "above the maximum": "最大値を上回っています",
+  "too short": "短すぎます",
+  "too long": "長すぎます",
+  "not in the required format": "必要な形式ではありません",
+  "the wrong type of value": "値の種類が正しくありません",
+  "breaks a rule": "ルールに違反",
+  "{label}: {count} — {problem}": "{label}: {count} — {problem}",
+  "{value} and {cross}": "{value}と{cross}",
+  rules: "ルール",
+  "no rules are published for this namespace":
+    "この名前空間にはルールが公開されていません",
+  "no returned column maps to a constrained property":
+    "返された列のいずれも、ルールの対象プロパティに対応していません",
+  "the returned columns had nothing checkable (e.g. all values were null)":
+    "返された列に検証できる値がありませんでした（例：すべての値が null）",
+  "there were no rows to check": "検証する行がありませんでした",
+  "rule validation is turned off for this environment":
+    "この環境ではルール検証が無効になっています",
+  "rule validation of the knowledge graph is turned off for this environment":
+    "この環境ではナレッジグラフのルール検証が無効になっています",
+  "rule validation of deep-reasoning results is turned off for this environment":
+    "この環境では深い推論の結果に対するルール検証が無効になっています",
+  "answers from the metric engine are not checked against rules yet":
+    "メトリクスエンジンからの回答は、まだルールでチェックされません",
+  "The rule \u201c{name}\u201d was deleted by someone else, so it couldn't be changed. The list has been refreshed.":
+    "ルール「{name}」は他のユーザーによって削除されたため、変更できませんでした。一覧を更新しました。",
+  "No rules yet": "ルールはまだありません",
+  "A rule is something your data must follow, such as an amount that must be 0 or more. Rules are checked against query answers once you approve and publish them.":
+    "ルールは、データが守るべき条件です（例：金額は 0 以上）。ルールは承認して公開すると、クエリの回答に対してチェックされます。",
+  "This namespace is archived, so its rules can't be changed.":
+    "この名前空間はアーカイブされているため、ルールを変更できません。",
+  "Add a rule: describe it in plain language, or write its definition yourself.":
+    "ルールを追加します。平易な言葉で説明するか、定義を自分で記述します。",
+  "Read-only": "読み取り専用",
+  "This file type ({ext}) can't be imported. Use a rules file (.ttl), a spreadsheet (.csv), or a document (.md, .txt or .pdf).":
+    "このファイル形式（{ext}）はインポートできません。ルールファイル（.ttl）、スプレッドシート（.csv）、またはドキュメント（.md、.txt、.pdf）を使用してください。",
+  "Import failed.": "インポートに失敗しました。",
+  "Import rules you already have from a file — a rules file, a plain-language document, or a spreadsheet. Unlike Infer from ontology, this reads your file, not the ontology. A single file may hold both value rules and cross-field rules; they are split automatically and land as Pending review.":
+    "すでにお持ちのルールをファイルからインポートします — ルールファイル、平易な言葉のドキュメント、またはスプレッドシート。「オントロジーから推論」とは異なり、これはオントロジーではなくお客様のファイルを読み取ります。1つのファイルに値ルールとフィールド間ルールの両方を含めることができ、それらは自動的に分割され、レビュー保留中として登録されます。",
+  "This namespace is archived": "この名前空間はアーカイブされています",
+  "Its rules are shown read-only. Adding, importing, editing, deleting, inferring, validating and publishing rules are turned off until the namespace is restored.":
+    "ルールは読み取り専用で表示されます。名前空間が復元されるまで、ルールの追加、インポート、編集、削除、推論、検証、公開はできません。",
+  "Rules published outside the Rules page are applied":
+    "ルールページ以外から公開されたルールが適用されています",
+  "This namespace has rules applied that were published another way, for example by accepting an ontology proposal. They are not listed here. Publish from this page to replace them with the Active rules below.":
+    "この名前空間には、オントロジー提案の承認など、別の方法で公開されたルールが適用されています。それらはここには表示されません。このページから公開すると、下の有効なルールに置き換わります。",
+  "This namespace's ontology was deleted":
+    "この名前空間のオントロジーは削除されました",
+  "The rules applied to this namespace were removed when its last ontology was deleted. Your rules are kept here; publish an ontology, then Publish to apply them again.":
+    "最後のオントロジーが削除されたときに、この名前空間に適用されていたルールは解除されました。ルールはここに保持されています。オントロジーを公開してから「公開」を選択すると、再び適用されます。",
+  "Your rules are kept, but they won't be enforced, and \u201cInfer from ontology\u201d is unavailable, until this namespace has a published ontology.":
+    "ルールは保持されますが、この名前空間にオントロジーが公開されるまで、ルールは適用されず、「オントロジーから推論」も利用できません。",
+  "Added by": "作成元",
+  "Response received": "応答を受信しました",
+  "Use: {value}": "使用: {value}",
+  "This namespace's ontology has no such class, so the rule won't fire and Publish will leave it out. Pick a class from the list.":
+    "この名前空間のオントロジーにはこのクラスがないため、ルールは適用されず、公開時にも除外されます。一覧からクラスを選択してください。",
+  "This rule was changed by someone else since you opened it. Reload it to see the latest version.":
+    "このルールは開いた後に他のユーザーによって変更されました。再読み込みして最新の内容を確認してください。",
+  "This rule was changed by someone else since you opened it. The list has been refreshed; review it and try again.":
+    "このルールは表示した後に他のユーザーによって変更されました。一覧を更新しました。内容を確認してからもう一度お試しください。",
+  "Reload rule": "ルールを再読み込み",
+  "This rule was deleted by someone else, so your changes weren't saved. Go back to the Rules list.":
+    "このルールは他のユーザーによって削除されたため、変更は保存されませんでした。ルール一覧に戻ってください。",
+  "{n} rule(s) repeat an existing rule and were skipped: {names}":
+    "{n} 件のルールは既存のルールと重複するためスキップされました: {names}",
+  "the ontology has no class {classes}":
+    "オントロジーにクラス {classes} がありません",
+  Flagged: "検出",
+  "Flagged by a rule": "ルールで検出されました",
+  "Publishing now would apply no rule: no rule is Active, or every Active rule is left out (for example, each one targets a class the ontology doesn't have). It removes every rule currently applied to this namespace's answers, including rules published before the Rules page existed, until you approve and publish rules again.":
+    "今公開すると、適用されるルールがなくなります。有効なルールがないか、有効なルールがすべて除外されます(たとえば、各ルールがオントロジーにないクラスを対象にしている場合)。この名前空間の回答に現在適用されているルール(ルールページができる前に公開されたものを含む)がすべて削除され、ルールを承認して再び公開するまで適用されません。",
+  "This rule changed since you opened it.":
+    "このルールは、開いた後に変更されました。",
+  "More rows were flagged than are marked here.":
+    "ここに表示されている以上の行が検出されました。",
+  "Drag a file here to upload it, or choose one below.":
+    "ここにファイルをドラッグしてアップロードするか、下から選択してください。",
+  "the checked columns came back with no values, so the rules could not be checked":
+    "チェック対象の列に値がなかったため、ルールをチェックできませんでした",
+  "the request ran out of time before the rules could be checked":
+    "ルールをチェックする前にリクエストの制限時間がなくなりました",
+  "validating this result against the active shape set would exceed the validation work budget (rows were returned unaffected)":
+    "この結果を有効なルールで検証すると検証の作業上限を超えるため、検証しませんでした（行はそのまま返されました）",
+  "the validator hit an error (rows were returned unaffected)":
+    "検証中にエラーが発生しました（行はそのまま返されました）",
+  "validation exceeded its time budget (rows were returned unaffected)":
+    "検証が制限時間を超えました（行はそのまま返されました）",
+  "the validator was at capacity and shed this validation (rows were returned unaffected)":
+    "検証の処理能力が上限に達したため、この検証は行われませんでした（行はそのまま返されました）",
+  "result set ({rows} rows) exceeds the validation cap ({cap})":
+    "結果セット（{rows} 行）が検証の上限（{cap}）を超えています",
+  "the result set exceeds the validation row cap":
+    "結果セットが検証の行数上限を超えています",
+  "validation was skipped": "検証はスキップされました",
+  "Rules: validation skipped — {reason}.":
+    "ルール：検証はスキップされました — {reason}。",
+  "{warnings} across {units} (rows still returned); {rules} checked.":
+    "{units}で{warnings}（行はそのまま返されました）。{rules}を検証しました。",
+  "{warnings} across {units}; {rules} checked.":
+    "{units}で{warnings}。{rules}を検証しました。",
+  "{rules} checked across {units} — all passed.":
+    "{units}で{rules}を検証しました — すべて合格。",
+  "{rules} checked across {units}.": "{units}で{rules}を検証しました。",
+  "Rules checked across {units}.": "{units}でルールを検証しました。",
+  "{summary} Some rules could not be checked — {reason}.":
+    "{summary} 一部のルールは検証できませんでした — {reason}。",
+  "the answer was blocked by the content guardrail, so no rules were run":
+    "回答はコンテンツガードレールでブロックされたため、ルールは実行されませんでした",
+  "{withheld} suppressed — did not satisfy rules (strict mode); {returned} returned.":
+    "{withheld}を非表示にしました — ルールを満たしていません（厳格モード）。{returned}を返しました。",
+  "Rule warnings (informational — rows were still returned):":
+    "ルール警告（情報のみ — 行はそのまま返されました）：",
+  "Rule warnings (informational — the answer was still returned):":
+    "ルール警告（情報のみ — 回答はそのまま返されました）：",
+  "Runtime rule validation did not run for this result.":
+    "この結果に対して実行時のルール検証は行われませんでした。",
+  "Rule conformance": "ルールの適合状況",
+  "Rules: {status}": "ルール：{status}",
+  "Rule warnings": "ルール警告",
+  "No rule warnings.": "ルール警告はありません。",
+  "Namespace instances that did not conform to the published rules. These are informational — the answer was still returned.":
+    "公開済みルールに適合しなかった名前空間インスタンス。情報のみ — 回答はそのまま返されました。",
+  "Rows that did not conform to the namespace's published rules. These are informational — the rows were still returned in the answer.":
+    "名前空間の公開済みルールに適合しなかった行。情報のみ — 行は回答にそのまま含まれています。",
+  "No rule violations were found in the validated columns. Coverage is limited to the columns listed below.":
+    "検証された列にルール違反は見つかりませんでした。対象範囲は下に示す列に限られます。",
+  "Skipped — {reason}.": "スキップ — {reason}。",
+  "Rules that some namespace instances did not satisfy. Informational — the answer was still returned.":
+    "一部の名前空間インスタンスが満たさなかったルール。情報のみ — 回答はそのまま返されました。",
+  "Rules that some returned rows did not satisfy. Informational — the rows were still returned in the answer.":
+    "返された一部の行が満たさなかったルール。情報のみ — 行は回答にそのまま含まれています。",
+  "{issues} · {rules} checked · {duration} ms":
+    "{issues} · {rules}を検証 · {duration} ms",
+  "{warnings} across {units}.": "{units}で{warnings}。",
+  "{warnings} across {units} (rows still returned).":
+    "{units}で{warnings}（行はそのまま返されました）。",
+  "Rules checked across {units} — all passed.":
+    "{units}でルールを検証しました — すべて合格。",
+  "Some rules could not be evaluated — the namespace has no sampled data for their target class yet.":
+    "一部のルールは評価できませんでした — この名前空間には、対象クラスのサンプルデータがまだありません。",
+  "No pending rules to validate in this namespace.":
+    "この名前空間には検証するレビュー待ちのルールがありません。",
+  "No rules were found in the uploaded file.":
+    "アップロードしたファイルにルールが見つかりませんでした。",
+  "No text could be read from this document. A scanned PDF has no text layer; export it with text, or paste the text into a .txt or .md file.":
+    "このドキュメントからテキストを読み取れませんでした。スキャンした PDF にはテキストレイヤーがありません。テキスト付きで書き出すか、テキストを .txt または .md ファイルに貼り付けてください。",
+  "The document is {length} characters long. Only the first {limit} were read, so rules stated after that point were not imported.":
+    "このドキュメントは {length} 文字あります。最初の {limit} 文字だけを読み取ったため、それ以降に書かれたルールはインポートされませんでした。",
+  "{n} rule(s) already present were skipped (unchanged).":
+    "既に存在する {n} 件のルールはスキップしました（変更なし）。",
+  "{n} rule(s) matched an existing name but changed — added as new Pending review so you can supersede the current one.":
+    "{n} 件のルールは既存の名前と一致しましたが内容が変更されていたため、現在のルールを置き換えられるよう新しい「レビュー待ち」として追加しました。",
+  "Some rules have no runnable definition yet — add their rule logic to validate them.":
+    "一部のルールには、まだ実行できる定義がありません — 検証するにはルールのロジックを追加してください。",
+  "{n} rule(s) have no runnable definition yet — add the rule logic to validate them.":
+    "{n} 件のルールには、まだ実行できる定義がありません — 検証するにはルールのロジックを追加してください。",
+  "Ontology-guided extraction (optional)":
+    "オントロジーによる抽出ガイド（任意）",
+  "Select an ontology already registered in this namespace to guide BOTH the entity classes and the topics below. Its classes and relationships steer (align) or constrain (strict) what the extractor emits.":
+    "この名前空間に登録済みのオントロジーを選択すると、下のエンティティクラスとトピックの両方をガイドします。そのクラスと関係が、抽出器の出力を導く（align）または制約し（strict）ます。",
+  "Select a namespace ontology": "名前空間のオントロジーを選択",
+  "Namespace ontology": "名前空間のオントロジー",
+  "Choose an ontology already registered in this namespace. It is downloaded and stored with this source.":
+    "この名前空間に登録済みのオントロジーを選択します。ダウンロードされ、このソースとともに保存されます。",
+  "Choose an ontology": "オントロジーを選択",
+  "Could not load namespace ontologies.":
+    "名前空間のオントロジーを読み込めませんでした。",
+  "Uploading…": "アップロード中…",
+  "Uploaded.": "アップロードしました。",
+  "Select a namespace ontology, or choose None.":
+    "名前空間のオントロジーを選択してください。または「なし」を選択してください。",
+  Align: "整合（align）",
+  "Adopt the ontology's names for terms it declares; keep facts it does not cover.":
+    "オントロジーが宣言する用語にはその名前を採用し、カバーしていない事実はそのまま保持します。",
+  Strict: "厳格（strict）",
+  "Also drop facts that do not conform to the ontology.":
+    "さらに、オントロジーに適合しない事実を除外します。",
+  "The ontology guides both the entity classes and the topics below.":
+    "オントロジーは、下のエンティティクラスとトピックの両方をガイドします。",
+  "The content filter blocked this message or the terms sent with it, so the assistant did not answer. Change the message or the selected terms and send it again.":
+    "コンテンツフィルターがこのメッセージまたは一緒に送信した用語をブロックしたため、アシスタントは回答しませんでした。メッセージまたは選択した用語を変更して、もう一度送信してください。",
+  "The content filter blocked this competency question, so the assistant did not check it. Change the question and choose Check again.":
+    "コンテンツフィルターがこのコンピテンシー質問をブロックしたため、アシスタントはチェックしませんでした。質問を変更して、もう一度「チェック」を選んでください。",
+  "The assistant reached its tool or time budget for this message.":
+    "アシスタントは、このメッセージに使えるツール呼び出しまたは時間の上限に達しました。",
+  "The assistant could not finish this message. Try again.":
+    "アシスタントはこのメッセージの処理を完了できませんでした。もう一度お試しください。",
+  "The assistant stopped unexpectedly. Send your message again.":
+    "アシスタントが予期せず停止しました。メッセージをもう一度送信してください。",
+  "This draft was accepted first in another tab or by someone else, so this accept did not run. The page shows that accept's result when it ends.":
+    "このドラフトは別のタブまたは別のユーザーが先に承認したため、この承認は実行されませんでした。その承認が終わると、結果がこのページに表示されます。",
+  "A run counts every table it induces that matched no grounding target, also one the latest version already has. The accept dialog lists what accepting adds to Latest.":
+    "誘導の実行では、誘導したテーブルのうちグラウンディング対象に一致しなかったものをすべて数えます。「最新」のバージョンにすでにあるテーブルも含まれます。承認によって「最新」に追加されるものは、承認のダイアログに一覧表示されます。",
+  "If a version maps tables or columns that are not in the approved source catalog, the deploy dialog lists them, and you have to confirm that queries reading them will fail before you can deploy. While the active version maps any, the Versions tab and the version's page warn about them.":
+    "承認済みのソースカタログにないテーブルや列をバージョンがマッピングしている場合は、デプロイのダイアログにそれらが表示されます。それらを読み取るクエリが失敗することを確認するまで、デプロイできません。アクティブなバージョンがそれらをマッピングしている間は、「バージョン」タブとそのバージョンのページに警告が表示されます。",
+  "{version}, the active version, maps tables that are not in the approved source catalog":
+    "アクティブなバージョン {version} は、承認済みのソースカタログにないテーブルをマッピングしています",
+  "{version}, the active version, maps columns that are not in the approved source catalog":
+    "アクティブなバージョン {version} は、承認済みのソースカタログにない列をマッピングしています",
+  "Queries that read {columns} fail. Approve the source's re-scan, or re-induce the source and accept its proposal and deploy the new version, or roll back to a version that does not map them.":
+    "{columns} を読み取るクエリは失敗します。データソースの再スキャンを承認するか、データソースを誘導し直してその提案を承認し、新しいバージョンをデプロイするか、これらをマッピングしていないバージョンにロールバックしてください。",
+  "The ontology accepted before versions (recorded as v1 by the next accept)":
+    "バージョン導入前に承認されたオントロジー（次の承認で v1 として記録されます）",
+  "No versions yet. This namespace serves an ontology accepted before versions. The next accept, or opening a proposal in the Ontology designer, records it as v1.":
+    "バージョンはまだありません。この名前空間は、バージョン導入前に承認されたオントロジーを提供しています。次に承認するか、オントロジーデザイナーで提案を開くと、そのオントロジーが v1 として記録されます。",
+  "{count} mapped table is not in the approved source catalog":
+    "マッピングされたテーブル {count} 件が承認済みのソースカタログにありません",
+  "{count} mapped tables are not in the approved source catalog":
+    "マッピングされたテーブル {count} 件が承認済みのソースカタログにありません",
+  "{count} mapped column is not in the approved source catalog":
+    "マッピングされた列 {count} 件が承認済みのソースカタログにありません",
+  "{count} mapped columns are not in the approved source catalog":
+    "マッピングされた列 {count} 件が承認済みのソースカタログにありません",
+  "Queries that read them fail once v{version} is active. A source that waits for its re-scan review reads as missing until it is approved again.":
+    "v{version} がアクティブになると、これらを読み取るクエリは失敗します。再スキャンのレビュー待ちのデータソースは、再び承認されるまでカタログにないものとして扱われます。",
+  "I understand that queries reading these tables will fail":
+    "これらのテーブルを読み取るクエリが失敗することを理解しました",
+  "I understand that queries reading these columns will fail":
+    "これらの列を読み取るクエリが失敗することを理解しました",
+  "The source catalog could not be checked.":
+    "ソースカタログを確認できませんでした。",
+  "Acknowledge the queries that will fail first.":
+    "先に、失敗するクエリを確認してください。",
+  "Columns not in the source catalog: {columns}":
+    "ソースカタログにない列: {columns}",
+  "Every mapped table and column is in the source catalog.":
+    "マッピングされたテーブルと列はすべてソースカタログにあります。",
+  "a column the query reads is not in the source":
+    "クエリが読み取る列がソースにありません",
 } as const;

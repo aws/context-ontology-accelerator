@@ -396,15 +396,27 @@ def _parse_projection_header(raw: str, sparql: str) -> dict[str, Any] | None:
     ``NATIVE [...]`` enumerates the SQL output aliases and is used as the
     vocabulary for recognising which alias a term definition references.
 
+    A variable Ontop bound to one IRI or to NULL has no column; its definition
+    is the constant itself, as ``class`` and ``missing`` are here:
+
+        CONSTRUCT [s, class, missing] [s/RDF(v6,IRI), class/<http://www.w3.org/2004/02/skos/core#Concept>, missing/NULL]
+
+    That happens for ``?class`` in ``?s a ?class`` when one mapping, or the
+    ontology's own facts, answer the query. Such variables go to
+    ``varToConstant`` (the IRI, or None for NULL). Literal constants are not
+    mapped: Ontop prints them without escaping inner quotes and with the
+    language tag inside the quotes (``"hi@en"``), so they cannot be read back.
+
     ``distinct`` is read from the SPARQL itself, never inferred from the SQL:
     Ontop emits ``SELECT DISTINCT`` for its own reasons (e.g. de-duplicating
     rows behind a composite-key IRI template) on queries whose SPARQL has no
     DISTINCT, and conversely omits it when it can prove distinctness redundant.
 
     Returns None if the header is absent or unparseable, or if any selected
-    variable cannot be resolved to exactly one SQL alias; the caller then falls
-    back to raw SQL columns rather than mislabelling data. Every degradation path
-    logs its reason (non-SELECT queries log at debug).
+    variable resolves to neither exactly one SQL alias nor an IRI or NULL
+    constant; the caller then falls back to raw SQL columns rather than
+    mislabelling data. Every degradation path logs its reason (non-SELECT
+    queries log at debug).
     """
     # A missing header is expected for non-SELECT forms and unexpected otherwise.
     is_select = bool(re.search(r"\bSELECT\b", sparql, re.IGNORECASE))
@@ -441,6 +453,7 @@ def _parse_projection_header(raw: str, sparql: str) -> dict[str, Any] | None:
     # SQL alias holding the value. Match aliases on word boundaries so that
     # e.g. "v0" does not match inside "v01".
     var_to_column: dict[str, str] = {}
+    var_to_constant: dict[str, str | None] = {}
     for definition in _split_top_level(construct_match.group(1)):
         name, sep, expr = definition.partition("/")
         if not sep:
@@ -448,17 +461,26 @@ def _parse_projection_header(raw: str, sparql: str) -> dict[str, Any] | None:
         name = name.strip()
         if name not in var_names:
             continue
+        expr = expr.strip()
+        # Constants first: an IRI such as <...#v6> can contain an alias's name.
+        iri = re.fullmatch(r"<([^<>\s]*)>", expr)
+        if iri:
+            var_to_constant[name] = iri.group(1)
+            continue
+        if expr == "NULL":
+            var_to_constant[name] = None
+            continue
         referenced = [a for a in native_aliases if re.search(rf"\b{re.escape(a)}\b", expr)]
         # Exactly one alias == an unambiguous column to read the value from.
-        # Zero (a constant) or several (a value composed from multiple columns)
-        # cannot be projected onto a single column.
+        # Zero (a literal constant) or several (a value composed from multiple
+        # columns) cannot be projected onto a single column.
         if len(referenced) == 1:
             var_to_column[name] = referenced[0]
 
     # Partial mappings would silently render an all-NULL column under a
     # correct-looking header, so degrade the whole projection instead.
-    if len(var_to_column) != len(var_names):
-        unresolved = [v for v in var_names if v not in var_to_column]
+    if len(var_to_column) + len(var_to_constant) != len(var_names):
+        unresolved = [v for v in var_names if v not in var_to_column and v not in var_to_constant]
         # Naming the variables distinguishes the common benign cause (a
         # constant-folded FILTER term, which references no alias) from a
         # parser defect.
@@ -471,6 +493,7 @@ def _parse_projection_header(raw: str, sparql: str) -> dict[str, Any] | None:
     return {
         "selectVars": var_names,
         "varToColumn": var_to_column,
+        "varToConstant": var_to_constant,
         "distinct": distinct,
     }
 
@@ -653,7 +676,7 @@ def main():
     health_thread.start()
 
     # Bind to 0.0.0.0 — required for Docker container networking.
-    # Access is restricted by VPC security group (CIDR-only ingress on port 8080).
+    # Access is restricted by security group (ingress on port 8080 only from the serve runtime).
     server = ThreadingHTTPServer(("0.0.0.0", _listen_port), TranslateHandler)
     logger.info("Listening on port %d (Ontop on %d)", _listen_port, _ontop_port)
 

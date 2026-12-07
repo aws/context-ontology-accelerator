@@ -10,7 +10,6 @@ import json
 from typing import Any
 
 import pytest
-from coa_common.sparql_config import GRAPH_SOURCES_DISABLED_MESSAGE
 from coa_control_plane_server.models.source_type import SourceType
 from coa_workflow_agents.clients.coa_api_client import CoaApiError
 from coa_workflow_agents.tools import onboarding
@@ -169,13 +168,6 @@ def test_create_source_refuses_an_invalid_sparql_configuration_locally(cfg, mess
     with pytest.raises(ValueError, match=message):
         _create(client, name="graph", database_source={"sparqlConfiguration": cfg})
     assert client.calls == []
-
-
-def test_create_source_explains_graph_sources_turned_off():
-    error = CoaApiError("POST", "/sources", 400, GRAPH_SOURCES_DISABLED_MESSAGE)
-    client = FakeCoaClient(create_error=error)
-    with pytest.raises(RuntimeError, match="graph \\(RDF_SPARQL\\) sources turned off"):
-        _create(client, database_source={"sparqlConfiguration": {"dataEndpoint": _ENDPOINT}})
 
 
 def test_create_source_reraises_another_400_unchanged():
@@ -338,6 +330,15 @@ def test_create_document_source_uploads_the_files_then_creates_and_waits(docs):
             },
         }
     ]
+
+
+def test_create_document_source_refuses_a_file_that_changed_after_it_was_planned(docs, monkeypatch):
+    real = onboarding.read_local_file
+    monkeypatch.setattr(onboarding, "read_local_file", lambda _p, **kw: real("docs/b.md", **kw))
+    client = _doc_client()
+    with pytest.raises(ValueError, match="changed while it was being uploaded"):
+        _tool(client, "create_document_source")(name="Manuals", local_files=["docs/a.pdf"])
+    assert "put_presigned" not in client.names()
 
 
 def test_create_document_source_from_s3_sends_the_bucket_prefixes_and_role():
@@ -706,6 +707,125 @@ def test_rescan_source_ignores_a_stale_first_read_of_the_pre_rescan_state(status
     assert out["databaseDetails"]["lastScanJobId"] == "s2"
 
 
+# --- stop_source_ingestion --------------------------------------------------------
+
+_RUN = "4a7c45c7-a837-4d4d-85c9-e2edc4c52f03"
+
+
+def _docs(status: str, run: str | None = _RUN, generation: Any = 3) -> dict[str, Any]:
+    details = {"currentRunId": run, "ingestionGeneration": generation}
+    return _source(status, sourceType="DOCUMENTS", documentDetails={k: v for k, v in details.items() if v is not None})
+
+
+def test_stop_source_ingestion_names_the_run_it_read_and_waits_until_the_stop_ends():
+    client = FakeCoaClient(sources=[_docs("SCANNING_KG_BUILD"), _docs("STOPPING"), _docs("SCAN_STOPPED")])
+    out = _tool(client, "stop_source_ingestion")(source_id="src1", timeout_seconds=5)
+    assert out["status"] == "SCAN_STOPPED"
+    assert client.names().count("stop_source_ingestion") == 1
+    (body,) = client.bodies
+    assert body["expectedRunId"] == _RUN and body["expectedGeneration"] == 3 and body["clientRequestToken"]
+
+
+def test_stop_source_ingestion_stops_a_source_that_is_still_registered():
+    """COA accepts a stop right after create; the tool must not refuse it."""
+    client = FakeCoaClient(sources=[_docs("REGISTERED"), _docs("SCAN_STOPPED")])
+    assert _tool(client, "stop_source_ingestion")(source_id="src1", timeout_seconds=5)["status"] == "SCAN_STOPPED"
+    assert client.names().count("stop_source_ingestion") == 1
+
+
+def test_stop_source_ingestion_sends_a_fresh_token_each_call():
+    client = FakeCoaClient(sources=[_docs("SCANNING"), _docs("SCAN_STOPPED")])
+    _tool(client, "stop_source_ingestion")(source_id="src1", timeout_seconds=5)
+    client.sources = [_docs("SCANNING"), _docs("SCAN_STOPPED")]
+    _tool(client, "stop_source_ingestion")(source_id="src1", timeout_seconds=5)
+    assert client.bodies[0]["clientRequestToken"] != client.bodies[1]["clientRequestToken"]
+
+
+def test_stop_source_ingestion_on_a_stopped_source_returns_it_and_on_a_stopping_one_waits_without_resending():
+    client = FakeCoaClient(sources=[_docs("SCAN_STOPPED")])
+    assert _tool(client, "stop_source_ingestion")(source_id="src1")["status"] == "SCAN_STOPPED"
+    client = FakeCoaClient(sources=[_docs("STOPPING"), _docs("SCAN_STOPPED")])
+    _tool(client, "stop_source_ingestion")(source_id="src1", timeout_seconds=5)
+    assert "stop_source_ingestion" not in client.names()
+
+
+def test_stop_source_ingestion_retries_a_stop_that_failed_and_raises_if_it_fails_again():
+    client = FakeCoaClient(sources=[_docs("STOP_FAILED"), _docs("STOPPING"), _docs("SCAN_STOPPED")])
+    assert _tool(client, "stop_source_ingestion")(source_id="src1", timeout_seconds=5)["status"] == "SCAN_STOPPED"
+    assert client.names().count("stop_source_ingestion") == 1
+
+    client = FakeCoaClient(sources=[_docs("SCANNING"), _docs("STOPPING"), _docs("STOP_FAILED")])
+    with pytest.raises(PollFailureError):
+        _tool(client, "stop_source_ingestion")(source_id="src1", timeout_seconds=5)
+
+
+def test_stop_source_ingestion_ignores_a_stale_read_of_the_failure_it_is_retrying():
+    client = FakeCoaClient(sources=[_docs("STOP_FAILED"), _docs("STOP_FAILED"), _docs("SCAN_STOPPED")])
+    assert _tool(client, "stop_source_ingestion")(source_id="src1", timeout_seconds=5)["status"] == "SCAN_STOPPED"
+
+
+@pytest.mark.parametrize("status", ["COMPLETED", "SCAN_FAILED", "DELETING", "APPROVED"])
+def test_stop_source_ingestion_refuses_a_source_with_nothing_running_without_a_request(status):
+    client = FakeCoaClient(sources=[_docs(status)])
+    out = _tool(client, "stop_source_ingestion")(source_id="src1")
+    assert out["error"] == "refused" and status in out["errors"][0]
+    assert "stop_source_ingestion" not in client.names()
+
+
+def test_stop_source_ingestion_refuses_a_database_source_and_a_source_with_no_run():
+    for source in (_source("SCANNING", sourceType="DATABASE"), _docs("SCANNING", run=None)):
+        client = FakeCoaClient(sources=[source])
+        assert _tool(client, "stop_source_ingestion")(source_id="src1")["error"] == "refused"
+        assert "stop_source_ingestion" not in client.names()
+
+
+def test_stop_source_ingestion_retries_execution_not_ready_and_then_stops():
+    not_ready = CoaApiError("POST", "/x", 409, '{"error": "not ready", "code": "EXECUTION_NOT_READY"}')
+    client = FakeCoaClient(sources=[_docs("SCANNING"), _docs("SCAN_STOPPED")])
+    client.stop_errors = [not_ready, not_ready, None]
+    out = _tool(client, "stop_source_ingestion")(source_id="src1", timeout_seconds=5)
+    assert out["status"] == "SCAN_STOPPED" and client.names().count("stop_source_ingestion") == 3
+    assert len({b["clientRequestToken"] for b in client.bodies}) == 1
+
+
+def test_stop_source_ingestion_gives_up_on_execution_not_ready_as_a_refusal():
+    not_ready = CoaApiError("POST", "/x", 409, '{"code": "EXECUTION_NOT_READY"}')
+    client = FakeCoaClient(sources=[_docs("SCANNING")])
+    client.stop_errors = [not_ready] * 10
+    out = _tool(client, "stop_source_ingestion")(source_id="src1", timeout_seconds=5)
+    assert out["error"] == "refused" and "try again shortly" in out["errors"][0]
+    assert client.names().count("stop_source_ingestion") == onboarding._STOP_NOT_READY_ATTEMPTS
+
+
+@pytest.mark.parametrize(
+    ("body", "text"),
+    [
+        ('{"code": "RUN_CHANGED"}', "new ingestion run"),
+        ('{"error": "source is being deleted", "code": "SOMETHING_NEW"}', "source is being deleted"),
+    ],
+)
+def test_stop_source_ingestion_reports_a_409_as_a_refusal(body, text):
+    client = FakeCoaClient(sources=[_docs("SCANNING")])
+    client.stop_errors = [CoaApiError("POST", "/x", 409, body)]
+    out = _tool(client, "stop_source_ingestion")(source_id="src1")
+    assert out["error"] == "refused" and text in out["errors"][0]
+
+
+@pytest.mark.parametrize(
+    "err",
+    [
+        CoaApiError("POST", "/x", 409, '{"code": "IDEMPOTENCY_TOKEN_REUSED"}'),
+        CoaApiError("POST", "/x", 500, "boom"),
+        CoaApiError("POST", "/x", 403, "no"),
+    ],
+)
+def test_stop_source_ingestion_raises_any_other_failure(err):
+    client = FakeCoaClient(sources=[_docs("SCANNING")])
+    client.stop_errors = [err]
+    with pytest.raises(CoaApiError):
+        _tool(client, "stop_source_ingestion")(source_id="src1")
+
+
 # --- delete_source --------------------------------------------------------------
 
 
@@ -730,7 +850,7 @@ def test_delete_source_rejoins_a_delete_in_progress_without_resending():
 
 
 @pytest.mark.parametrize(
-    "active", ["REGISTERED", "SCANNING", "SCANNING_ENTITY_EXTRACTION", "SCANNING_KG_BUILD", "ENRICHING"]
+    "active", ["REGISTERED", "SCANNING", "SCANNING_ENTITY_EXTRACTION", "SCANNING_KG_BUILD", "ENRICHING", "STOPPING"]
 )
 def test_delete_source_refuses_while_a_scan_is_active(active):
     client = FakeCoaClient(sources=[_source(active)])
@@ -739,19 +859,11 @@ def test_delete_source_refuses_while_a_scan_is_active(active):
     assert "delete_source" not in client.names()
 
 
-def test_delete_source_sends_the_delete_for_a_possibly_stranded_registered_graph_source():
-    client = FakeCoaClient(sources=[_source("REGISTERED", sourceSubType="RDF_SPARQL"), _http(404)])
-    out = _tool(client, "delete_source")(source_id="src1", timeout_seconds=5)
-    assert out["deleted"] is True and "delete_source" in client.names()
-
-
-def test_delete_source_maps_coa_refusing_a_registered_graph_source_to_scan_active():
-    client = FakeCoaClient(
-        sources=[_source("REGISTERED", sourceSubType="RDF_SPARQL")],
-        errors={"delete_source": CoaApiError("DELETE", "/s", 409, "scan active")},
-    )
+def test_delete_source_refuses_a_registered_graph_source_without_calling_coa():
+    client = FakeCoaClient(sources=[_source("REGISTERED", sourceSubType="RDF_SPARQL")])
     with pytest.raises(RuntimeError, match="cannot delete while a scan is active"):
         _tool(client, "delete_source")(source_id="src1", timeout_seconds=1)
+    assert "delete_source" not in client.names()
 
 
 def test_delete_source_retries_from_delete_failed_and_ignores_the_stale_first_read():
@@ -893,7 +1005,16 @@ def test_set_event_rescan_sends_the_boolean(enabled):
 
 def test_the_write_tools_are_gated_and_the_reads_are_not():
     names = {t.tool_name for t in build_onboarding_tools(FakeCoaClient(), "ns1")}
-    reads = {"get_source_status", "list_sources", "get_scan_job_status", "list_source_scan_jobs"}
+    reads = {
+        "get_source_status",
+        "list_sources",
+        "get_scan_job_status",
+        "list_source_scan_jobs",
+        "list_source_tables",
+        "get_source_table",
+        "dump_source_review",
+        "dump_table_review",
+    }
     assert names - reads == MUTATING_TOOL_NAMES
 
 

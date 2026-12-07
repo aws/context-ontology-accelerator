@@ -66,6 +66,7 @@ class ServiceConfig:
     neptune_endpoint: str
     opensearch_endpoint: str
     bedrock_model_id: str
+    router_model_id: str
     bedrock_region: str
     data_sources_table: str
     metric_definitions_table: str
@@ -76,6 +77,39 @@ class ServiceConfig:
     # Tier-1 curated metric SQL budget. Explicitly threaded to the executor so
     # this request path never inherits the protocol's 10-second method default.
     tier1_metric_timeout_s: int = 35
+    # Fragment-path matcher mode, the one Tier 1 LLM switch (TIER1_MATCHER_MODE): "spacy" (off, the
+    # default: no model call) or "cascade" (on: spaCy first, the LLM matcher only when every deterministic
+    # stage declined). "llm" (the model alone) is internal and not a deployment choice.
+    tier1_matcher_mode: Literal["spacy", "llm", "cascade"] = "spacy"
+    # Model the LLM matcher calls (Bedrock model / inference-profile id); a deployment passes its
+    # own (TIER1_MATCHER_MODEL_ID). Sonnet 5: the most correct answers on the cohort benchmark.
+    tier1_matcher_model_id: str = "us.anthropic.claude-sonnet-5"
+    # Guardrail applied to the opt-in SHACL denial-explanation generation. SEPARATE
+    # from the retrieval/answer guardrail on purpose: the retrieval guardrail is
+    # tuned to block certain answer content and OVER-BLOCKS a legitimate denial
+    # explanation (it flags claim-denial phrasing as filtered content). Empty =
+    # no guardrail on the explanation (default), leaving a clean seam for a
+    # purpose-tuned guardrail without coupling to the retrieval policy.
+    explain_guardrail_id: str = ""
+    # Document search: a hit at or above this k-NN score counts as relevant, which
+    # sends a figure question to deep reasoning so its caveat is included. 0.41 was
+    # chosen from a calibration run: on a mixed aviation namespace it caught every
+    # question that needed a document (min top score 0.416) and sent 2% of unrelated
+    # figure questions to deep reasoning (max 0.414). The negatives were out-of-domain,
+    # so re-check in-domain figure questions in the benchmark comparison (design
+    # Appendix E). One value for the whole deployment (deploy-config key
+    # docSignalMinScore), and specific to the embedding model: calibrated for Cohere
+    # Embed v4, so recalibrate from document_search_scored.top_score after changing
+    # bedrockEmbedModelId.
+    doc_signal_min_score: float = 0.41
+    # Document standout margin: a figure question escalates to deep reasoning only
+    # when the top relevant document leads the second relevant one by at least this
+    # much (not merely clears doc_signal_min_score). Guards against a cluster of
+    # near-equal topical matches escalating every figure question. Like
+    # doc_signal_min_score it is one value for the whole deployment (deploy-config
+    # key docSignalStandoutMargin) and specific to the embedding model, so
+    # recalibrate from document_search_scored after changing bedrockEmbedModelId.
+    doc_signal_standout_margin: float = 0.02
     # Standard-mode Tier-3 engine. "lexical-baseline" + topic_beam is the default
     # because topic_beam is the strongest single-shot strategy on the SEC-10-Q
     # benchmark (45.13% strict vs 34.36% for hand-rolled, 195 questions).
@@ -115,6 +149,27 @@ class ServiceConfig:
     # Record the per-reply stop signals (confidence, cosine, streak) in the trace
     # and logs even when both thresholds are 0, for offline threshold tuning.
     deep_reasoning_stop_telemetry: bool = False
+    # ROUTER_ENABLED: off runs every request through the tier cascade, as before
+    # routing existed, without a code change (the rollback switch). On by default.
+    router_enabled: bool = True
+    # Routed-serve switches. Each is read and validated here at startup; a bad value
+    # logs a warning and keeps the default.
+    # ROUTED_SQL_MODE: a routed SQL question asks the SQL writer first and runs the
+    # deep-reasoning SQL agent only when the writer's answer is weak ("writer_first"),
+    # or runs the agent straight away ("agent").
+    routed_sql_mode: str = "writer_first"
+    # ROUTED_SQL_AGENT_BELOW: writer confidence under which its answer counts as weak.
+    routed_sql_agent_below: float = 0.6
+    # SPECULATIVE_DEEP_REASONING: a top-level document answer that may escalate starts
+    # deep reasoning alongside it, cancelled when the standard answer is kept.
+    speculative_deep_reasoning: bool = True
+    # EXHAUSTIVE_SINGLE_TIER: a "list every X" document question is answered on the
+    # single knowledge tier with the breadth search (on), or by deep reasoning (off).
+    exhaustive_single_tier: bool = True
+    # ROUTED_EXHAUSTIVE_DEEP: pass the enumeration flag to a routed deep-reasoning plan.
+    routed_exhaustive_deep: bool = False
+    # TIER3_EXHAUSTIVE_TOP_K: passages an enumeration reads on the standard path.
+    tier3_exhaustive_top_k: int = 50
     # Where the deep-reasoning Ontology_Lookup_Tool reads the per-namespace ontology.
     # "graph" (default) queries the live published RDF graph in Neptune via the
     # serve graph client — correct for document-induced namespaces, which have no
@@ -131,6 +186,86 @@ class ServiceConfig:
     # the majority of real edges). "strict" restores the allowlist (ontology edges
     # only), guarded so it never strips the request down to nothing.
     deep_reasoning_ontology_edge_mode: Literal["soft_prior", "strict"] = "soft_prior"
+    # SHACL runtime validation.
+    #
+    # shacl_validation_enabled — global kill switch. Default
+    # True. Flip to False (env SHACL_VALIDATION_ENABLED=false) to disable the whole
+    # feature at runtime without a redeploy; validation then early-exits with skip
+    # reason ``disabled`` (~0ms). Distinct from the bucket being unset (which makes
+    # the validator absent entirely).
+    shacl_validation_enabled: bool = True
+    # shacl_blocking — DEFAULT for the per-request blocking mode. The
+    # effective mode is per-request: InvokeRequest.options["shaclBlocking"] overrides
+    # this default. False = informational (rows never dropped). When True/overridden
+    # True, rows carrying a violation are WITHHELD from the response.
+    shacl_blocking: bool = False
+    # shacl_block_on_skip — enforcement policy when blocking is IN EFFECT but
+    # validation could not verify the rows: an error (validator_error /
+    # validator_timeout / validator_saturated), the row or work cap (row_cap /
+    # work_cap), the Deep Reasoning check switched off (dr_validation_disabled),
+    # or a partial run where some rules did not run. When True (default) the
+    # whole result batch is WITHHELD and a warning is surfaced on the trace, so
+    # "could not verify" never becomes "allowed". Set False for availability over
+    # strict enforcement (rows pass through on such a skip). Only affects
+    # blocking mode; informational mode always passes rows through. Benign skips
+    # (no_shapes / no_constrained_column / pruned / empty / disabled /
+    # graph_validation_disabled / guardrail_blocked) always pass rows through:
+    # there is nothing to block against. Env: SHACL_BLOCK_ON_SKIP; only an
+    # explicit false/0/no/off turns it off.
+    shacl_block_on_skip: bool = True
+    # shacl_timeout_s — per-call wall-clock bound on the pyshacl invocation (review
+    # #1). On timeout the query returns normally with skip reason ``validator_timeout``
+    # (withheld under blocking). Default 3s keeps validation from making an answer
+    # noticeably slower; a full-cap result validates inside it (see
+    # _SHACL_MIN_ROWS_PER_SECOND), checked at load time by
+    # _warn_if_shacl_budget_inconsistent.
+    shacl_timeout_s: int = 3
+    # shacl_max_validation_rows — circuit breaker. Above this row count
+    # validation is skipped with reason ``row_cap`` rather than building a large
+    # graph. Independent of the display/result cap.
+    shacl_max_validation_rows: int = 5000
+    # shacl_max_graph_triples — how many triples the Tier-3 namespace-graph check
+    # fetches from Neptune (whole instances only). Its own limit, since a graph
+    # instance carries several triples and the row cap would cut a 1000-instance
+    # store short. Env: SHACL_MAX_GRAPH_TRIPLES (code default, no CDK setting).
+    shacl_max_graph_triples: int = 20_000
+    # shacl_max_validation_work cumulative-work breaker, sized to fit inside
+    # shacl_timeout_s. pyshacl cost scales with rows × rules, not rows alone, and
+    # a cross-field (SPARQL) rule costs far more per row than a value constraint.
+    # Work = rows (or Tier-3 instances) × (value constraints + 135 × rules), in
+    # units of about 0.045 ms (coa_common.shacl.runtime_validator.validation_work).
+    # When >0 and the work exceeds this, validation skips with reason
+    # ``work_cap`` BEFORE running pyshacl, on the row path and the Tier-3 graph
+    # path; like the row cap, blocking mode withholds the rows. 0 disables the
+    # breaker (the row cap still applies). Env: SHACL_MAX_VALIDATION_WORK.
+    # Default 40_000, about 1.8 s: one cross-field rule over up to 296 rows, or
+    # 8 value constraints over 5000 rows.
+    shacl_max_validation_work: int = 40_000
+    # shacl_executor_workers — size of the DEDICATED bounded thread pool for the
+    # GIL-bound pyshacl/rdflib work. Bounds concurrent validations so
+    # they neither starve the shared default executor nor queue unboundedly; when no
+    # slot is free within shacl_timeout_s the validation is shed with reason
+    # ``validator_saturated``.
+    shacl_executor_workers: int = 2
+    # Per-check switches below the global kill switch (shacl_validation_enabled).
+    # Each gates ONE kind of validation, so an operator can turn off the one that
+    # misbehaves without losing the other. Neither affects Tier-1/Tier-2 row-path
+    # validation, and neither stops Deep Reasoning itself — only its validation.
+    #
+    # shacl_graph_validation_enabled — the namespace-GRAPH check: validates typed
+    # instances fetched from Neptune against the published shapes. Runs on every
+    # Tier-3 answer (standard lexical / hand-rolled AND Deep Reasoning). When False
+    # it records a benign ``graph_validation_disabled`` skip and spends no Neptune
+    # fetch / pyshacl budget. Env: SHACL_GRAPH_VALIDATION_ENABLED (default true;
+    # CDK context shacl_graph_validation_enabled).
+    shacl_graph_validation_enabled: bool = True
+    # shacl_dr_validation_enabled — the Deep-Reasoning ROW check: validates the
+    # rows DR's structured tools (NL→SQL / NL→SPARQL) return, the same check the
+    # Tier-2 row path runs. When False the DR SHACL hook is not wired (no
+    # conformanceWarnings, no row withholding) and a benign
+    # ``dr_validation_disabled`` skip is recorded. Env: SHACL_DR_VALIDATION_ENABLED
+    # (default true; CDK context shacl_dr_validation_enabled).
+    shacl_dr_validation_enabled: bool = True
 
 
 def env_with_legacy_name(name: str, default: str = "") -> str:
@@ -231,6 +366,54 @@ def _parse_bool(name: str, default: bool, *, legacy_alias: bool = True) -> bool:
     return default
 
 
+# Heuristic pyshacl throughput on this class of graph: a full-cap validation needs
+# roughly this many rows/second to finish inside the wall-clock budget. Below this
+# the row cap and the timeout are mutually inconsistent — a near-cap result set
+# would reliably time out, so validation silently degrades (rows never flagged /
+# blocking silently stops blocking). A 5,000-row result against three property
+# constraints validates in about 1 s on a current x86 host (about 5,000 rows/s);
+# 2,000 leaves room for a slower host. The warning is advisory, not a hard failure.
+_SHACL_MIN_ROWS_PER_SECOND = 2000
+
+
+def _warn_if_shacl_budget_inconsistent(timeout_s: int, max_rows: int) -> None:
+    """Warn at load time when the SHACL timeout cannot cover the row cap.
+
+    ``shacl_timeout_s`` and ``shacl_max_validation_rows`` are independent knobs; if
+    the timeout is too small to validate a graph near the cap, a large-but-allowed
+    result set validates partially then times out — the feature silently stops
+    flagging. This logs the inconsistency so an operator tuning one knob sees the
+    other needs adjusting, rather than discovering it as silent under-validation.
+    """
+    if timeout_s <= 0 or max_rows <= 0:
+        return
+    coverable = timeout_s * _SHACL_MIN_ROWS_PER_SECOND
+    if max_rows > coverable:
+        logger.warning(
+            "shacl_budget_inconsistent",
+            shacl_timeout_s=timeout_s,
+            shacl_max_validation_rows=max_rows,
+            est_coverable_rows=coverable,
+            hint="raise SHACL_TIMEOUT_S or lower SHACL_MAX_VALIDATION_ROWS so a "
+            "near-cap result validates within the timeout instead of silently timing out",
+        )
+
+
+def _parse_choice(name: str, default: str, choices: tuple[str, ...]) -> str:
+    """Parse an env var that must be one of ``choices`` (any case).
+
+    Absent or empty gives ``default``. Any other value logs a warning and gives
+    ``default`` rather than raising, so a bad env var can never crash startup.
+    """
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in choices:
+        return raw
+    logger.warning("invalid_choice_config", name=name, value=raw, choices=list(choices), fallback=default)
+    return default
+
+
 _GUARDRAILS_DISABLED_ENV = "SERVE_GUARDRAILS_DISABLED"
 
 
@@ -252,6 +435,28 @@ def _guardrails_disabled() -> bool:
     the real id back over it. This flag is serve-only and survives a deploy.
     """
     return os.environ.get(_GUARDRAILS_DISABLED_ENV, "").strip().lower() in _TRUE_VALUES
+
+
+GRAPH_TIER1_ENV = "SERVE_GRAPH_TIER1"
+
+
+def graph_tier1_enabled() -> bool:
+    """Whether graph Tier 1 runs ahead of the SQL Tier-1 steps on graph namespaces.
+
+    Ships dark: off unless ``SERVE_GRAPH_TIER1`` is ``1``/``true``/``on``/``yes``. With it off no graph
+    route is built and the tiers are called exactly as before. Turning it off again is the no-deploy kill
+    switch (an environment change).
+    """
+    return os.environ.get(GRAPH_TIER1_ENV, "").strip().lower() in ("1", "true", "on", "yes")
+
+
+def _tier1_matcher_mode() -> Literal["spacy", "llm", "cascade"]:
+    """TIER1_MATCHER_MODE; an unknown value falls back to the default ``spacy`` rather than disabling Tier 1."""
+    mode = os.environ.get("TIER1_MATCHER_MODE", "spacy")
+    if mode in ("spacy", "llm", "cascade"):
+        return mode  # type: ignore[return-value]  # narrowed by the membership test
+    logger.warning("invalid_tier1_matcher_mode", value=mode, fallback="spacy")
+    return "spacy"
 
 
 def load_config() -> ServiceConfig:
@@ -279,14 +484,26 @@ def load_config() -> ServiceConfig:
         guardrail_id = ""
         retrieval_guardrail_id = ""
     tier1_metric_timeout_s = _parse_int_in_range("TIER1_METRIC_TIMEOUT_S", 35, 1, 300)
+    # Dedicated, opt-in guardrail for the denial-explanation call. Not defaulted to
+    # the retrieval guardrail (which over-blocks denial phrasing). Empty unless an
+    # operator provisions a purpose-tuned guardrail at this param.
+    explain_guardrail_id = _get_ssm_parameter(f"{ssm_prefix}/bedrock/explain-guardrail-id", required=False)
+    if explain_guardrail_id == "none":
+        explain_guardrail_id = ""
+    doc_signal_min_score = _parse_float_in_range("DOC_SIGNAL_MIN_SCORE", 0.41, 0.0, 1.0)
+    doc_signal_standout_margin = _parse_float_in_range("DOC_SIGNAL_STANDOUT_MARGIN", 0.02, 0.0, 1.0)
     logger.info(
         "config_loaded",
         guardrail_configured=bool(guardrail_id),
         retrieval_guardrail_configured=bool(retrieval_guardrail_id),
         guardrails_disabled=guardrails_disabled,
         tier1_metric_timeout_s=tier1_metric_timeout_s,
+        doc_signal_min_score=doc_signal_min_score,
+        doc_signal_standout_margin=doc_signal_standout_margin,
         environment=environment,
     )
+
+    tier1_matcher_mode = _tier1_matcher_mode()
 
     tier3_strategy = os.environ.get("TIER3_STRATEGY", "lexical-baseline")
     if tier3_strategy == "agentic":
@@ -314,6 +531,13 @@ def load_config() -> ServiceConfig:
     )
     deep_reasoning_stability_steps = _parse_int_in_range("DEEP_REASONING_STABILITY_STEPS", 2, 1, 20, legacy_alias=False)
     deep_reasoning_stop_telemetry = _parse_bool("DEEP_REASONING_STOP_TELEMETRY", False, legacy_alias=False)
+    router_enabled = _parse_bool("ROUTER_ENABLED", True, legacy_alias=False)
+    routed_sql_mode = _parse_choice("ROUTED_SQL_MODE", "writer_first", ("writer_first", "agent"))
+    routed_sql_agent_below = _parse_float_in_range("ROUTED_SQL_AGENT_BELOW", 0.6, 0.0, 1.0, legacy_alias=False)
+    speculative_deep_reasoning = _parse_bool("SPECULATIVE_DEEP_REASONING", True, legacy_alias=False)
+    exhaustive_single_tier = _parse_bool("EXHAUSTIVE_SINGLE_TIER", True, legacy_alias=False)
+    routed_exhaustive_deep = _parse_bool("ROUTED_EXHAUSTIVE_DEEP", False, legacy_alias=False)
+    tier3_exhaustive_top_k = _parse_int_in_range("TIER3_EXHAUSTIVE_TOP_K", 50, 1, 200, legacy_alias=False)
     deep_reasoning_ontology_source = env_with_legacy_name("DEEP_REASONING_ONTOLOGY_SOURCE", "graph")
     if deep_reasoning_ontology_source not in ("graph", "file"):
         logger.warning(
@@ -359,20 +583,54 @@ def load_config() -> ServiceConfig:
         )
         lexical_retriever_strategy = "chunk_based_semantic"
 
+    # SHACL runtime validation tuning.
+    shacl_validation_enabled = os.environ.get("SHACL_VALIDATION_ENABLED", "true").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+    )
+    shacl_timeout_s = _parse_int_in_range("SHACL_TIMEOUT_S", 3, 1, 60)
+    shacl_max_validation_rows = _parse_int_in_range("SHACL_MAX_VALIDATION_ROWS", 5000, 1, 1_000_000)
+    shacl_max_graph_triples = _parse_int_in_range("SHACL_MAX_GRAPH_TRIPLES", 20_000, 1, 1_000_000)
+    # Work breaker: min 0 (0 disables), generous max. Default 2.5M.
+    shacl_max_validation_work = _parse_int_in_range("SHACL_MAX_VALIDATION_WORK", 40_000, 0, 1_000_000_000)
+    shacl_executor_workers = _parse_int_in_range("SHACL_EXECUTOR_WORKERS", 2, 1, 32)
+    # Per-check switches: same default-on, flip-to-false parsing as
+    # SHACL_VALIDATION_ENABLED.
+    shacl_graph_validation_enabled = os.environ.get("SHACL_GRAPH_VALIDATION_ENABLED", "true").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+    )
+    shacl_dr_validation_enabled = os.environ.get("SHACL_DR_VALIDATION_ENABLED", "true").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+    )
+    _warn_if_shacl_budget_inconsistent(shacl_timeout_s, shacl_max_validation_rows)
+
     return ServiceConfig(
         guardrail_id=guardrail_id,
         retrieval_guardrail_id=retrieval_guardrail_id,
+        explain_guardrail_id=explain_guardrail_id,
         retrieval_guardrail_version=retrieval_guardrail_version,
         vkg_endpoint=os.environ.get("VKG_ENDPOINT", "http://vkg.local:8080"),
         neptune_endpoint=os.environ.get("NEPTUNE_ENDPOINT", ""),
         opensearch_endpoint=os.environ.get("OPENSEARCH_ENDPOINT", ""),
         bedrock_model_id=os.environ.get("BEDROCK_MODEL_ID", "us.anthropic.claude-sonnet-5"),
+        # The router's intent classifier uses a fast model; defaults to Haiku 5.5, with
+        # Haiku 4.5 set for regions without 5.5.
+        router_model_id=os.environ.get("ROUTER_MODEL_ID", "us.anthropic.claude-haiku-5-5"),
         bedrock_region=os.environ.get("BEDROCK_REGION", resolve_region()),
         data_sources_table=os.environ.get("DATA_SOURCES_TABLE", ""),
         metric_definitions_table=os.environ.get("METRIC_DEFINITIONS_TABLE", ""),
         memory_id=os.environ.get("MEMORY_ID", ""),
         session_metadata_table=os.environ.get("SESSION_METADATA_TABLE", ""),
         tier1_metric_timeout_s=tier1_metric_timeout_s,
+        tier1_matcher_mode=tier1_matcher_mode,
+        tier1_matcher_model_id=os.environ.get("TIER1_MATCHER_MODEL_ID", "us.anthropic.claude-sonnet-5"),
+        doc_signal_min_score=doc_signal_min_score,
+        doc_signal_standout_margin=doc_signal_standout_margin,
         tier3_strategy=tier3_strategy,
         lexical_retriever_strategy=lexical_retriever_strategy,
         deep_reasoning_time_budget_s=deep_reasoning_time_budget_s,
@@ -385,14 +643,43 @@ def load_config() -> ServiceConfig:
         deep_reasoning_progress_similarity_threshold=deep_reasoning_progress_similarity_threshold,
         deep_reasoning_stability_steps=deep_reasoning_stability_steps,
         deep_reasoning_stop_telemetry=deep_reasoning_stop_telemetry,
+        router_enabled=router_enabled,
+        routed_sql_mode=routed_sql_mode,
+        routed_sql_agent_below=routed_sql_agent_below,
+        speculative_deep_reasoning=speculative_deep_reasoning,
+        exhaustive_single_tier=exhaustive_single_tier,
+        routed_exhaustive_deep=routed_exhaustive_deep,
+        tier3_exhaustive_top_k=tier3_exhaustive_top_k,
         deep_reasoning_ontology_source=deep_reasoning_ontology_source,
         deep_reasoning_ontology_file=deep_reasoning_ontology_file,
         deep_reasoning_ontology_edge_mode=deep_reasoning_ontology_edge_mode,
+        shacl_blocking=os.environ.get("SHACL_BLOCKING", "false").strip().lower() in ("1", "true", "yes"),
+        # fail closed: only an explicit "off" value turns the policy off
+        shacl_block_on_skip=os.environ.get("SHACL_BLOCK_ON_SKIP", "true").strip().lower()
+        not in ("0", "false", "no", "off"),
+        shacl_validation_enabled=shacl_validation_enabled,
+        shacl_timeout_s=shacl_timeout_s,
+        shacl_max_validation_rows=shacl_max_validation_rows,
+        shacl_max_graph_triples=shacl_max_graph_triples,
+        shacl_max_validation_work=shacl_max_validation_work,
+        shacl_executor_workers=shacl_executor_workers,
+        shacl_graph_validation_enabled=shacl_graph_validation_enabled,
+        shacl_dr_validation_enabled=shacl_dr_validation_enabled,
     )
 
 
-def _get_ssm_parameter(name: str) -> str:
-    """Fetch a parameter from SSM Parameter Store; any failure returns ``""``."""
+class ConfigurationError(Exception):
+    """Raised when required configuration cannot be loaded."""
+
+
+def _get_ssm_parameter(name: str, *, required: bool = False) -> str:
+    """Fetch a parameter from SSM Parameter Store.
+
+    Args:
+        name: The SSM parameter path.
+        required: If True, raises ConfigurationError on failure instead of
+                  returning a placeholder. Set to True in non-local environments.
+    """
     try:
         region = resolve_region()
         ssm = boto3.client("ssm", region_name=region, config=sync_boto_config())
@@ -400,11 +687,17 @@ def _get_ssm_parameter(name: str) -> str:
     except ClientError as e:
         error_code = e.response["Error"]["Code"]
         if error_code == "ParameterNotFound":
+            if required:
+                raise ConfigurationError(f"Required SSM parameter not found: {name}") from e
             logger.warning("ssm_parameter_not_found", name=name)
             return ""
+        if required:
+            raise ConfigurationError(f"Failed to load SSM parameter {name}: {error_code}") from e
         logger.error("ssm_parameter_error", name=name, error_code=error_code)
         return ""
     except Exception as e:
+        if required:
+            raise ConfigurationError(f"Failed to load SSM parameter {name}: {e}") from e
         logger.error("ssm_parameter_unexpected_error", name=name, error=str(e))
         return ""
 

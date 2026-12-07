@@ -87,6 +87,14 @@ apply DeleteSource @examples([
     }
 ])
 
+apply StopSourceIngestion @examples([
+    {
+        title: "Stop a document ingestion that is still running"
+        input: { namespaceId: "3f2504e0-4f89-41d3-9a0c-0305e82c3301", sourceId: "src-7f3a9c1e", expectedRunId: "4a7c45c7-a837-4d4d-85c9-e2edc4c52f03", expectedGeneration: 3, clientRequestToken: "a70350a4-abf1-4d52-9ed4-1452b04be539" }
+        output: { sourceId: "src-7f3a9c1e", status: "STOPPING", runId: "4a7c45c7-a837-4d4d-85c9-e2edc4c52f03", generation: 3 }
+    }
+])
+
 apply RescanSource @examples([
     {
         title: "Re-scan an existing source"

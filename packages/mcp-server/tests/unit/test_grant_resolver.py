@@ -3,10 +3,12 @@
 
 """Tests for grant resolution — the fail-closed security boundary."""
 
+import asyncio
 import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
+from coa_mcp import server
 from coa_mcp.auth.claims import CallerIdentity
 from coa_mcp.auth.grant_resolver import (
     TOOL_CEDAR_ACTION,
@@ -14,6 +16,8 @@ from coa_mcp.auth.grant_resolver import (
     ResolvedProfile,
     resolve_grant,
 )
+
+_NAMESPACE_TOOLS = {"describe_schema", "query", "translate_sparql", "rag_retrieval", "graph_traversal"}
 
 
 def _make_caller(
@@ -325,8 +329,9 @@ class TestCedarEvaluation:
         """A cedar_action with ROLES_TABLE_NAME unset denies (fail-closed) instead of skipping the gate."""
         mock_resolve.return_value = _grant()
         caller = _make_caller(namespaces=["sales"])
-        with pytest.raises(GrantResolutionError, match="Authorization is temporarily unavailable"):
+        with pytest.raises(GrantResolutionError, match="Authorization is temporarily unavailable") as refused:
             await resolve_grant(caller, "sales", cedar_action="query")
+        assert refused.value.status_code == 503
 
     @pytest.mark.asyncio
     @patch("coa_mcp.auth.grant_resolver._ROLES_TABLE", "")
@@ -340,16 +345,29 @@ class TestCedarEvaluation:
         assert profile.namespace == "sales"
 
     def test_tool_cedar_action_mapping_complete(self):
-        """Every MCP tool has a Cedar action mapping."""
-        expected_tools = {
-            "list_metrics",
-            "describe_schema",
-            "query",
-            "translate_sparql",
-            "rag_retrieval",
-            "graph_traversal",
+        """Every namespace-scoped tool has a Cedar action mapping, the opt-in write tools included."""
+        served = {tool.name for tool in asyncio.run(server.mcp.list_tools())}
+        writes = {tool.__name__ for tool in server.METRIC_WRITE_TOOLS}
+        assert set(TOOL_CEDAR_ACTION) == (served | writes) - {"list_namespaces"}
+
+    def test_metric_tool_actions_match_their_rest_routes(self):
+        """Each metric tool asks the action its REST route asks; the dry-run model import is authoring."""
+        assert {tool: action for tool, action in TOOL_CEDAR_ACTION.items() if tool not in _NAMESPACE_TOOLS} == {
+            "list_metrics": "readMetric",
+            "get_metric": "readMetric",
+            "compile_metrics": "readMetric",
+            "get_metric_catalog": "readMetric",
+            "evaluate_metrics": "readMetric",
+            "list_segments": "readMetric",
+            "get_segment": "readMetric",
+            "create_metric": "manageMetric",
+            "update_metric": "manageMetric",
+            "validate_metric": "manageMetric",
+            "validate_metric_model": "manageMetric",
+            "import_metric_model": "manageMetric",
+            "delete_segment": "manageMetric",
+            "delete_metric": "manageMetric",
         }
-        assert set(TOOL_CEDAR_ACTION.keys()) == expected_tools
 
     def test_schema_blind_tool_mappings_are_pinned(self):
         """Pin describe_schema to viewOntology so a data-analyst cannot dump the ontology vocabulary."""
@@ -499,3 +517,11 @@ class TestRoleResolutionFailure:
 
         with pytest.raises(GrantResolutionError, match="Failed to resolve grant"):
             await resolve_grant(caller, "sales")
+
+
+@pytest.mark.unit
+def test_mutating_actions_are_shared_with_rest() -> None:
+    from coa_authorization.namespace_lifecycle import MUTATING_ACTIONS
+    from coa_mcp.auth import grant_resolver
+
+    assert grant_resolver.MUTATING_ACTIONS is MUTATING_ACTIONS

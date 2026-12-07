@@ -1,0 +1,75 @@
+{
+  "_comment": "The GetEvaluateCatalog body metric-service serves for the T1A documents under a strict grant naming only each question's metrics (keyed by the names joined with ','). Recorded by packages/metric-service/tests/unit/test_graph_value_aggregates_catalog.py (regenerate with T1A_WRITE_CATALOG=1).",
+  "catalogs": {
+    "app_affinity_score_avg": {
+      "entities": [{"entityId": "household", "name": "household", "dimensions": ["households.dma"]}],
+      "segments": [],
+      "metrics": [
+        {"metricId": "01JT1AAPPAVG00000000000000", "name": "app_affinity_score_avg", "measure": {"agg": "AVG", "field": "app_affinity_records.score"}, "dataset": "app_affinity_records", "description": "The average app affinity score of one app, over every household's record for it (T1A).", "allowedFilters": ["app_affinity_records.target"], "scale": 4, "entities": ["household"]}
+      ],
+      "metricFilterFields": [
+        {"metricId": "01JT1AAPPAVG00000000000000", "entityId": "household", "field": "app_affinity_records.target", "entityClass": "https://example.test/affinity/schema/App"}
+      ]
+    },
+    "app_affinity_score_max": {
+      "entities": [{"entityId": "household", "name": "household", "dimensions": ["households.dma"]}],
+      "segments": [],
+      "metrics": [
+        {"metricId": "01JT1AAPPMAX00000000000000", "name": "app_affinity_score_max", "measure": {"agg": "MAX", "field": "app_affinity_records.score"}, "dataset": "app_affinity_records", "description": "The highest app affinity score of one app, over every household's record for it (T1A).", "allowedFilters": ["app_affinity_records.target"], "entities": ["household"]}
+      ],
+      "metricFilterFields": [
+        {"metricId": "01JT1AAPPMAX00000000000000", "entityId": "household", "field": "app_affinity_records.target", "entityClass": "https://example.test/affinity/schema/App"}
+      ]
+    },
+    "brand_affinity_score_min": {
+      "entities": [{"entityId": "household", "name": "household", "dimensions": ["households.dma"]}],
+      "segments": [],
+      "metrics": [
+        {"metricId": "01JT1ABRANDMIN000000000000", "name": "brand_affinity_score_min", "measure": {"agg": "MIN", "field": "brand_affinity_records.score"}, "dataset": "brand_affinity_records", "description": "The lowest brand affinity score of one brand, over every household's record for it (T1A).", "allowedFilters": ["brand_affinity_records.target"], "entities": ["household"]}
+      ],
+      "metricFilterFields": [
+        {"metricId": "01JT1ABRANDMIN000000000000", "entityId": "household", "field": "brand_affinity_records.target", "entityClass": "https://example.test/affinity/schema/Brand"}
+      ]
+    },
+    "genre_affinity_score_avg": {
+      "entities": [{"entityId": "household", "name": "household", "dimensions": ["households.dma"]}],
+      "segments": [],
+      "metrics": [
+        {"metricId": "01JT1AGENREAVG000000000000", "name": "genre_affinity_score_avg", "measure": {"agg": "AVG", "field": "genre_affinity_records.score"}, "dataset": "genre_affinity_records", "description": "The average genre affinity score of one genre, over every household's record for it (T1A).", "allowedFilters": ["genre_affinity_records.target"], "scale": 4, "entities": ["household"]}
+      ],
+      "metricFilterFields": [
+        {"metricId": "01JT1AGENREAVG000000000000", "entityId": "household", "field": "genre_affinity_records.target", "entityClass": "https://example.test/affinity/schema/Genre"}
+      ]
+    },
+    "genre_affinity_score_max": {
+      "entities": [{"entityId": "household", "name": "household", "dimensions": ["households.dma"]}],
+      "segments": [],
+      "metrics": [
+        {"metricId": "01JT1AGENREMAX000000000000", "name": "genre_affinity_score_max", "measure": {"agg": "MAX", "field": "genre_affinity_records.score"}, "dataset": "genre_affinity_records", "description": "The highest genre affinity score of one genre, over every household's record for it (T1A).", "allowedFilters": ["genre_affinity_records.target"], "entities": ["household"]}
+      ],
+      "metricFilterFields": [
+        {"metricId": "01JT1AGENREMAX000000000000", "entityId": "household", "field": "genre_affinity_records.target", "entityClass": "https://example.test/affinity/schema/Genre"}
+      ]
+    },
+    "network_affinity_score_avg": {
+      "entities": [{"entityId": "household", "name": "household", "dimensions": ["households.dma"]}],
+      "segments": [],
+      "metrics": [
+        {"metricId": "01JT1ANETWORKAVG0000000000", "name": "network_affinity_score_avg", "measure": {"agg": "AVG", "field": "network_affinity_records.score"}, "dataset": "network_affinity_records", "description": "The average network affinity score of one network, over every household's record for it (T1A).", "allowedFilters": ["network_affinity_records.target"], "scale": 4, "entities": ["household"]}
+      ],
+      "metricFilterFields": [
+        {"metricId": "01JT1ANETWORKAVG0000000000", "entityId": "household", "field": "network_affinity_records.target", "entityClass": "https://example.test/affinity/schema/Network"}
+      ]
+    },
+    "network_affinity_score_min": {
+      "entities": [{"entityId": "household", "name": "household", "dimensions": ["households.dma"]}],
+      "segments": [],
+      "metrics": [
+        {"metricId": "01JT1ANETWORKMIN0000000000", "name": "network_affinity_score_min", "measure": {"agg": "MIN", "field": "network_affinity_records.score"}, "dataset": "network_affinity_records", "description": "The lowest network affinity score of one network, over every household's record for it (T1A).", "allowedFilters": ["network_affinity_records.target"], "entities": ["household"]}
+      ],
+      "metricFilterFields": [
+        {"metricId": "01JT1ANETWORKMIN0000000000", "entityId": "household", "field": "network_affinity_records.target", "entityClass": "https://example.test/affinity/schema/Network"}
+      ]
+    }
+  }
+}

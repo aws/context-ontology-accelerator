@@ -38,6 +38,7 @@ import subprocess
 import sys
 
 import pytest
+from coa_common.run_visibility import RunVisibility, build_run_visibility, cypher_predicate
 from coa_serve.response_assembler import ResponseAssembler
 from coa_serve.tier3.agentic.context import AccumulatedContext
 from coa_serve.tier3.agentic.retriever import AgenticRetriever
@@ -63,6 +64,8 @@ from coa_serve.tier3.agentic.tools.graph_tool import (
 )
 from coa_serve.tier3.graph_traverser import GraphEntity
 from coa_serve.trace import TraceCollector
+
+from .run_view_helpers import committed_view
 
 GRAPH_STORE_URI = "neptune-db://fake-host:8182"
 
@@ -1012,3 +1015,81 @@ class TestLazyImportInvariant:
             f"importing graph_tool leaked graphrag_toolkit or failed.\nstdout={result.stdout}\nstderr={result.stderr}"
         )
         assert "OK" in result.stdout
+
+
+# ── committed-run view ─────────────────────────────────────────────
+
+_NS = "550e8400-e29b-41d4-a716-446655440000"
+_RELATION_ROW = {
+    "sourceUri": "e:amazon",
+    "sourceLabel": "Amazon",
+    "predicateUri": None,
+    "predicateLabel": "COMPETES_WITH",
+    "targetUri": "e:walmart",
+    "targetLabel": "Walmart",
+    "connectedUri": "e:walmart",
+    "connectedLabel": "Walmart",
+    "connectedClass": "Company",
+    "connectedTexts": ["Walmart is a multinational retail corporation."],
+}
+
+
+@pytest.mark.unit
+class TestCommittedRunView:
+    async def test_edge_typed_available_view_takes_statement_text_from_committed_chunks(self, bind_run_view):
+        view = committed_view()
+        tool, store = _tool([_RELATION_ROW])
+        bind_run_view(view, namespace=_NS)
+
+        await tool.invoke(namespace=_NS, mode="edge_typed", entity_ids=["e:amazon"], edge_types=["COMPETES_WITH"])
+
+        text_cypher, text_params = store.calls[1]
+        predicate, predicate_params = cypher_predicate(view, variable="source")
+        assert "-[:`__EXTRACTED_FROM__`]->(source)" in text_cypher and f"WHERE {predicate}" in text_cypher
+        assert text_params == {"connected_ids": ["e:walmart"], **predicate_params}
+
+    async def test_edge_typed_unreadable_source_list_returns_relations_without_text(self, bind_run_view):
+        tool, store = _tool([_RELATION_ROW])
+        bind_run_view(RunVisibility.unavailable("read failed"), namespace=_NS)
+
+        out = await tool.invoke(namespace=_NS, mode="edge_typed", entity_ids=["e:amazon"], edge_types=["COMPETES_WITH"])
+
+        assert len(store.calls) == 1  # the relation query only
+        assert out.degraded_reason == "source_inventory_unavailable"
+        assert [e.uri for e in out.entities] == ["e:walmart"] and out.chunks == ()
+
+    async def test_edge_typed_no_document_source_returns_relations_without_text_or_degradation(self, bind_run_view):
+        tool, store = _tool([_RELATION_ROW])
+        bind_run_view(build_run_visibility([]), namespace=_NS)
+
+        out = await tool.invoke(namespace=_NS, mode="edge_typed", entity_ids=["e:amazon"], edge_types=["COMPETES_WITH"])
+
+        assert len(store.calls) == 1  # the relation query only
+        assert out.degraded_reason == ""
+        assert [e.uri for e in out.entities] == ["e:walmart"] and out.chunks == ()
+
+    async def test_resolve_source_available_view_filters_the_source(self, bind_run_view):
+        view = committed_view()
+        tool, store = _tool([{"key": "docs/a.txt"}])
+        bind_run_view(view, namespace=_NS)
+
+        assert await tool.resolve_source(_NS, "aws:tenant:src:doc") == ("docs/a.txt", "")
+
+        cypher, params = store.calls[0]
+        predicate, predicate_params = cypher_predicate(view, variable="s")
+        assert f"id(s) = $source_id AND {predicate}" in cypher
+        assert params == {"source_id": "aws:tenant:src:doc", **predicate_params}
+
+    @pytest.mark.parametrize(
+        "view", [RunVisibility.unavailable("read failed"), build_run_visibility([])], ids=["unavailable", "none"]
+    )
+    async def test_mentions_and_source_key_view_without_a_predicate_run_no_query(self, bind_run_view, view):
+        # Their callers (find_documents, read_document) refuse such a view first.
+        tool, store = _tool([{"key": "docs/a.txt"}])
+        bind_run_view(view, namespace=_NS)
+
+        with pytest.raises(ValueError, match="no predicate"):
+            await tool.find_entity_mentions(_NS, ["Dispute 17601"])
+        with pytest.raises(ValueError, match="no predicate"):
+            await tool.resolve_source(_NS, "aws:tenant:src:doc")
+        assert store.calls == []

@@ -13,7 +13,8 @@ against the model, so the Sources API Lambda is the only place the declared
   and enum checks stay with the handlers, which already answer them with their
   own messages, and lower bounds on optional strings (an empty ``columnName``
   meaning "absent") are existing, tolerated behaviour. Bodies the full model
-  already validates (CreateSource, RescanSource) are not listed.
+  already validates (CreateSource, RescanSource, StopSourceIngestion) are not
+  listed.
 * **Query parameters and path labels** are not part of those models, so their
   bounds are constants here. ``tests/unit/api/test_contract_bounds.py`` asserts
   each constant equals the Smithy trait it mirrors.

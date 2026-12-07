@@ -1,0 +1,32 @@
+# Words that negate but carry no negation the parser marks. Tier 1 reads them only to decline a stored value
+# that is one of them ("None"): one of Tier 1's two deliberate exceptions to the base lexicon,
+# because without it "households where none use Netflix" binds the state None. Single words only; the
+# phrases ("none of", "instead of") need the LLM reading check, which is not in this release.
+none
+nobody
+nothing
+neither
+nor
+lack
+lacks
+lacked
+lacking
+missing
+absent
+besides
+barring
+excluded
+omitting
+omit
+leaving
+zero
+noone
+no-one
+skipping
+ignoring
+bar
+omitted
+omits
+aside
+former
+ex

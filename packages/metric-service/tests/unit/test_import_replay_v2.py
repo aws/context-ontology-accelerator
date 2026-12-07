@@ -12,8 +12,11 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+from coa_metrics import metric_grant
 
 pytestmark = pytest.mark.unit
+
+_UNRESTRICTED = metric_grant.MetricGrant(surface="ImportOsi", namespace="ns-1", allowed=None, strict=True)
 
 
 @pytest.fixture(autouse=True)
@@ -192,8 +195,8 @@ def test_plan_payload_rejects_an_unknown_schema_version() -> None:
     from coa_metrics.api.import_plan_payload import canonical_plan_payload_bytes, parse_plan_payload
 
     raw = json.loads(canonical_plan_payload_bytes(_payload()))
-    raw["schemaVersion"] = 4
-    with pytest.raises(ValueError, match="schema version 4"):
+    raw["schemaVersion"] = 5  # v4 is the fragment schema (test_osi_fragment_roundtrip.py)
+    with pytest.raises(ValueError, match="schema version 5"):
         parse_plan_payload(json.dumps(raw).encode())
 
 
@@ -300,6 +303,9 @@ def test_staged_async_source_requires_and_returns_version_id() -> None:
         patch("coa_metrics.api.import_osi.uuid.uuid4", return_value="unique"),
     ):
         staged = _write_to_s3("content", "ns-1")
+        client.put_object.return_value = {"VersionId": "null"}
+        with pytest.raises(RuntimeError, match="VersionId"):
+            _write_to_s3("content", "ns-1")
 
     assert staged.key.endswith("-unique.yaml")
     assert staged.key.startswith("ns-1/imports/jobs/")
@@ -354,7 +360,7 @@ def test_build_plan_turns_invalid_metric_iri_into_error_before_neptune_io() -> N
         patch("coa_metrics.neptune_client._sparql_query") as query,
         patch("coa_metrics.neptune_client._sparql_update") as update,
     ):
-        plan = _build_offset_plan("ns-1", 0, [metric], document, neptune)
+        plan = _build_offset_plan("ns-1", 0, [metric], document, neptune, _UNRESTRICTED)
 
     assert plan.entries[0].disposition == MetricDisposition.ERROR
     assert "forbidden" in (plan.entries[0].error or "")
@@ -380,7 +386,7 @@ def test_build_plan_propagates_real_resolver_transport_failure() -> None:
         patch("coa_metrics.neptune_client._sparql_query", side_effect=transport_error),
         pytest.raises(httpx.ReadTimeout) as raised,
     ):
-        _build_offset_plan("ns-1", 0, [metric], document, neptune)
+        _build_offset_plan("ns-1", 0, [metric], document, neptune, _UNRESTRICTED)
 
     assert raised.value is transport_error
 
@@ -412,7 +418,7 @@ def test_build_plan_propagates_malformed_resolver_uri_as_retryable_protocol_erro
         patch("coa_metrics.neptune_client._sparql_query", return_value=malformed_response),
         pytest.raises(ValueError, match="resolver returned an unsupported class URI") as raised,
     ):
-        _build_offset_plan("ns-1", 0, [metric], document, neptune)
+        _build_offset_plan("ns-1", 0, [metric], document, neptune, _UNRESTRICTED)
 
     assert raised.value.__class__ is ValueError
 
@@ -436,7 +442,7 @@ def test_duplicate_names_are_planned_create_then_update_without_second_lookup() 
             _definition("revenue", description="second"),
         ],
     ):
-        plan = _build_offset_plan("ns-1", 0, document.metrics, document, neptune)
+        plan = _build_offset_plan("ns-1", 0, document.metrics, document, neptune, _UNRESTRICTED)
 
     assert [entry.disposition for entry in plan.entries] == [
         MetricDisposition.CREATE,
@@ -448,6 +454,25 @@ def test_duplicate_names_are_planned_create_then_update_without_second_lookup() 
     neptune.get_metric.assert_called_once_with("ns-1", "revenue")
 
 
+@pytest.mark.parametrize("known_size", [False, True], ids=["stream", "content-length"])
+def test_worker_bounds_source_reads(known_size: bool) -> None:
+    from coa_metrics.api import import_osi, import_worker
+
+    job = {"s3VersionId": "version"}
+    limit = import_osi.IMPORT_CONTENT_MAX_LENGTH
+    body = MagicMock()
+    body.read.return_value = b" " * (limit + 1)
+    response = {"Body": body, **({"ContentLength": limit + 1} if known_size else {})}
+    with patch.object(import_worker, "_get_s3") as s3:
+        s3.return_value.get_object.return_value = response
+        with pytest.raises(import_worker.InvalidImportSourceError, match="larger than"):
+            import_worker._load_source_document(job, "input.yaml", 1)
+    if known_size:
+        body.read.assert_not_called()
+    else:
+        body.read.assert_called_once_with(limit + 1)
+
+
 def test_checkpoint_load_verifies_version_hash_and_job_scope() -> None:
     from coa_metrics.api.import_worker import _load_plan_payload, _store_plan_payload
 
@@ -455,6 +480,9 @@ def test_checkpoint_load_verifies_version_hash_and_job_scope() -> None:
     client.put_object.return_value = {"VersionId": "plan-version"}
     with patch("coa_metrics.api.import_worker._get_s3", return_value=client):
         reference = _store_plan_payload("ns-1", "job-1", "token-1", _payload())
+        client.put_object.return_value = {"VersionId": "null"}
+        with pytest.raises(RuntimeError, match="VersionId"):
+            _store_plan_payload("ns-1", "job-1", "token-1", _payload())
 
     payload = client.put_object.call_args.kwargs["Body"]
     client.get_object.return_value = {
@@ -480,13 +508,26 @@ def test_checkpoint_load_verifies_version_hash_and_job_scope() -> None:
 
     client.get_object.return_value = {
         "VersionId": "plan-version",
-        "Body": io.BytesIO(payload + b"tampered"),
+        "Body": (oversized := MagicMock(wraps=io.BytesIO(payload + b"extra"))),
     }
     with (
         patch("coa_metrics.api.import_worker._get_s3", return_value=client),
         pytest.raises(ValueError, match="byte length"),
     ):
         _load_plan_payload("ns-1", "job-1", reference)
+
+    oversized.read.assert_called_once_with(len(payload) + 1)
+    oversized.close.assert_called_once()
+
+    unexpected = MagicMock()
+    client.get_object.return_value = {"VersionId": "different", "Body": unexpected}
+    with (
+        patch("coa_metrics.api.import_worker._get_s3", return_value=client),
+        pytest.raises(ValueError, match="VersionId"),
+    ):
+        _load_plan_payload("ns-1", "job-1", reference)
+    unexpected.read.assert_not_called()
+    unexpected.close.assert_called_once()
 
     same_length_tamper = bytes([payload[0] ^ 1]) + payload[1:]
     client.get_object.return_value = {
@@ -573,17 +614,23 @@ def test_partial_write_takeover_replays_exact_payload_and_accounts_once(mutate_b
         neptune.get_metric.side_effect = lambda _namespace, name: physical.get(name)
         failed_once = False
 
-        def create(_namespace, definition):
+        tokens: dict[str, str] = {}  # the write token each stored metric still holds, as the store keeps it
+
+        def create(_namespace, definition, keep_token=False, token=None):
             nonlocal failed_once
             if definition.name == "metric_b" and not failed_once:
                 failed_once = True
-                if mutate_before_failure:
+                if mutate_before_failure:  # the write landed with its token; only the answer was lost
                     physical[definition.name] = definition
+                    tokens[definition.name] = token
                 raise RuntimeError("ambiguous metric_b write")
             physical[definition.name] = definition
+            tokens[definition.name] = token
+            return token
 
         neptune.create_metric.side_effect = create
         neptune.update_metric.side_effect = lambda _namespace, name, definition: physical.__setitem__(name, definition)
+        neptune.holds_token.side_effect = lambda _namespace, name, token: tokens.get(name) == token
 
         message = {
             "namespaceId": "ns-1",
@@ -615,7 +662,12 @@ def test_partial_write_takeover_replays_exact_payload_and_accounts_once(mutate_b
 
             # A v2 takeover must not need the original source at all.
             s3.delete_object(Bucket="test-bucket", Key=source_key, VersionId=source_version)
-            _process_chunk(message)
+            if mutate_before_failure:
+                table.update_item(Key=key, UpdateExpression="REMOVE s3VersionId")
+            with patch.object(s3, "get_object", wraps=s3.get_object) as reads:
+                _process_chunk(message)
+            if mutate_before_failure:
+                assert all(call.kwargs["Key"] != source_key for call in reads.call_args_list)
 
         completed = table.get_item(Key=key, ConsistentRead=True)["Item"]
         assert completed["status"] == "COMPLETED"
@@ -632,3 +684,15 @@ def test_partial_write_takeover_replays_exact_payload_and_accounts_once(mutate_b
         assert parse.call_count == 1
         assert to_definition.call_count == 3
         sqs.assert_not_called()
+
+
+def test_the_worker_refuses_an_oversized_source_from_its_size_before_reading_it() -> None:
+    from coa_metrics.api.import_worker import InvalidImportSourceError, _load_source_document
+
+    body = MagicMock()
+    body.read.return_value = b'osi_spec_version: "1.0"\nmetrics: []\n'
+    s3 = MagicMock()
+    s3.get_object.return_value = {"ContentLength": 200_000_001, "Body": body}
+    with patch("coa_metrics.api.import_worker._get_s3", return_value=s3), pytest.raises(InvalidImportSourceError):
+        _load_source_document({"s3VersionId": "v1"}, "ns-1/imports/jobs/source.yaml", metrics_total=1)
+    body.read.assert_not_called()

@@ -3,7 +3,7 @@
 
 import React, {
   useCallback,
-  useContext,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -25,6 +25,7 @@ import FileUpload from "@cloudscape-design/components/file-upload";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
+import Textarea from "@cloudscape-design/components/textarea";
 import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
 import ProgressBar from "@cloudscape-design/components/progress-bar";
 import Select from "@cloudscape-design/components/select";
@@ -32,8 +33,8 @@ import SpaceBetween from "@cloudscape-design/components/space-between";
 import Tabs from "@cloudscape-design/components/tabs";
 import Tiles from "@cloudscape-design/components/tiles";
 import Toggle from "@cloudscape-design/components/toggle";
-import { RuntimeConfigContext } from "@components/RuntimeContext";
 import { TokenInput } from "@components/TokenInput/TokenInput";
+import { graphPredicatePolicy } from "@utils/graph-source-policy";
 import {
   MAX_CLASSIFICATION_LENGTH,
   MAX_TOPIC_LENGTH,
@@ -49,7 +50,22 @@ import {
   useGetNamespace,
   useGetSourceUploadUrls,
 } from "@api-hooks";
-import { SourceType, SparqlStore } from "@coa/control-plane-client";
+import {
+  PdfTextExtraction,
+  SourceType,
+  SparqlStore,
+  type OntologyAuthority,
+} from "@coa/control-plane-client";
+import { useApiClient } from "@components/ApiClientProvider";
+import {
+  listOntologies,
+  downloadOntology,
+  type ListedOntology,
+} from "../services/ontology-engine";
+import {
+  localizeOntologyType,
+  ontologyIngestState,
+} from "@utils/ontology-display";
 import "./pages.css";
 
 /** Read-only display of the ExternalId a cross-account role's trust policy must pin.
@@ -152,10 +168,19 @@ const SOURCE_KIND_LABELS: Record<SourceKind, AppMessage> = {
 // named graph is interpolated into GRAPH <...> server-side, so the pattern excludes
 // every character illegal inside a SPARQL IRI.
 const SPARQL_ENDPOINT_RE =
-  /^(https:\/\/)?[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?(\/[A-Za-z0-9._~/-]*)?$/;
+  /^(https:\/\/)?[A-Za-z0-9][A-Za-z0-9.-]*(:(?<port>[0-9]{1,5}))?(\/[A-Za-z0-9._~/-]*)?$/;
 const SPARQL_REGION_RE = /^[a-z]{2}(-[a-z]+)+-[0-9]$/;
+
+/** The allowed predicate IRIs as typed, one per line; undefined when none (the service validates them). */
+function allowedPredicates(text: string): string[] | undefined {
+  const lines = text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  return lines.length ? lines : undefined;
+}
 const NAMED_GRAPH_IRI_RE = /^https?:\/\/[^\s<>"{}|\\^`]+$/;
-// Neptune's SPARQL port, and the only one the deployed network rules open.
+// Neptune's SPARQL port: the only one registration accepts, and the only one the deployed network rules open.
 const DEFAULT_SPARQL_PORT = 8182;
 
 // Every engine the backend has a dialect for.
@@ -213,6 +238,37 @@ const ENGINE_OPTIONS: Array<{ value: DatabaseEngine; label: string }> = [
 // ENGINE_OPTIONS so it can never advertise an engine the picker doesn't offer.
 const ENGINE_LABELS = ENGINE_OPTIONS.map((o) => o.label).join(", ");
 
+// How a PDF's pages are turned into text. Only affects .pdf files; the other
+// formats have no visual layer to recover. `hint` doubles as the FormField
+// description so the cost of the selected mode is on screen at the moment of
+// choosing — the vision mode bills per page, and starting a paid ingestion
+// should not be possible without having seen that.
+//
+// Two modes, not three. An earlier draft offered a `hybrid` that fell back to
+// the model only when the text layer "yields nothing", and implementing it
+// showed the trigger is wrong in the case it exists for: a dimension drawing
+// returns bare integers, which is a non-empty result, so the fallback never
+// fires and the page passes through as unlabelled numbers.
+const PDF_TEXT_EXTRACTION_OPTIONS: Array<{
+  value: PdfTextExtraction;
+  label: AppMessage;
+  description: AppMessage;
+  hint: AppMessage;
+}> = [
+  {
+    value: PdfTextExtraction.EMBEDDED_TEXT,
+    label: "Text layer only (default)",
+    description: "Cheapest. No charge per page.",
+    hint: "Reads the text a PDF already carries. Free, but a dimension drawing yields bare numbers with no indication of what they measure, and a drawing-heavy page may yield nothing at all.",
+  },
+  {
+    value: PdfTextExtraction.VISION_LLM,
+    label: "LLM reads every page",
+    description: "Charged for every page.",
+    hint: "Renders every page and has a multimodal model read it, so spec tables and dimension callouts come back as labelled facts. Most thorough and most expensive — every page is billed.",
+  },
+];
+
 const EXT_TO_MIME: Record<string, string> = {
   pdf: "application/pdf",
   docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -236,6 +292,9 @@ interface Model {
   sparqlRegion: string;
   sparqlPort: string;
   sparqlNamedGraph: string;
+  sparqlAllowedPredicates: string;
+  sparqlPredicatePolicy: string;
+  // Step 1 — source kind (replaces the old two-step category + type)
   sourceKind: SourceKind;
   // Glue database config
   dbName: string;
@@ -312,6 +371,15 @@ interface Model {
   chunkSizeMode: ChunkSizeMode;
   chunkSize: string;
   chunkOverlap: string;
+  pdfTextExtraction: PdfTextExtraction;
+  // Optional ontology-guided extraction, ORTHOGONAL to vocabularyMode/topicMode:
+  // it guides BOTH classes and topics and coexists with infer/custom. Source is
+  // an ontology already registered in this namespace: its Turtle is downloaded
+  // and re-uploaded to the sources bucket, so ontologyS3Uri becomes the bare
+  // key, same as every other extractionConfig field. "none" = no ontology.
+  ontologySource: OntologySource;
+  ontologyS3Uri: string;
+  ontologyAuthority: OntologyAuthority;
 }
 
 /** How the document splitter's chunk size is chosen. */
@@ -355,6 +423,8 @@ const CHUNK_SIZE_OPTIONS: {
 
 /** How the entity-class vocabulary is chosen. */
 export type VocabularyMode = "infer" | "custom";
+/** Where the optional guiding ontology comes from (orthogonal to VocabularyMode). */
+export type OntologySource = "none" | "namespace";
 /** How topic names are chosen. */
 export type TopicMode = "auto" | "custom";
 
@@ -362,8 +432,32 @@ export type TopicMode = "auto" | "custom";
 // current selection unchanged.
 const isVocabularyMode = (value: string): value is VocabularyMode =>
   value === "infer" || value === "custom";
+const isOntologySource = (value: string): value is OntologySource =>
+  value === "none" || value === "namespace";
 const isTopicMode = (value: string): value is TopicMode =>
   value === "auto" || value === "custom";
+const isOntologyAuthority = (value: string): value is OntologyAuthority =>
+  value === "align" || value === "strict";
+
+/**
+ * Derive a safe upload-url filename from a namespace ontology's id. The id is
+ * typically a full IRI (the upload modal that creates these asks for one,
+ * e.g. "https://example.org/bird-omni-catalog/") — unlike a browser-picked
+ * File's name, it is never validated against a filesystem-safe charset. The
+ * upload-url endpoint's path-traversal guard rejects "/", "\\", a NUL byte,
+ * ".." and a leading "." (all common in IRIs), so collapse everything outside
+ * a safe allowlist to "_" rather than passing the id through untouched.
+ */
+export function safeOntologyUploadFilename(ontologyId: string): string {
+  const slug = ontologyId
+    .replace(/[^A-Za-z0-9._-]+/g, "_") // anything outside a safe set becomes "_"
+    .replace(/\.{2,}/g, "_") // break up ".." sequences
+    .replace(/_+/g, "_") // collapse repeated "_" runs
+    .replace(/^[._]+/, "") // no leading "." or "_"
+    .replace(/[._]+$/, "") // tidy a trailing "." or "_" before the extension
+    .slice(0, 100); // IRIs can run long; keep the filename reasonable
+  return `${slug || "ontology"}.ttl`;
+}
 
 /**
  * Build the `extractionConfig` payload from the form model.
@@ -374,7 +468,7 @@ const isTopicMode = (value: string): value is TopicMode =>
  * free-form topic naming) rather than sending an empty list that reads as an
  * explicit choice.
  */
-function buildExtractionConfig(model: Model): {
+export function buildExtractionConfig(model: Model): {
   enableVersioning: boolean;
   deletePrevVersions: boolean;
   preferredEntityClassifications?: string[];
@@ -382,11 +476,19 @@ function buildExtractionConfig(model: Model): {
   preferredTopics?: string[];
   chunkSize?: number;
   chunkOverlap?: number;
+  pdfTextExtraction?: PdfTextExtraction;
+  ontologyGuide?: { ontologyS3Uri: string; authority: OntologyAuthority };
 } {
   const custom = model.vocabularyMode === "custom";
+  // The ontology is INDEPENDENT of the class/topic vocabulary: it guides both
+  // and coexists with infer/custom. The backend handles the graphrag
+  // combination, so we do not force inference off or drop preferred classes.
+  const ontologyActive =
+    model.ontologySource !== "none" && model.ontologyS3Uri !== "";
   return {
     enableVersioning: model.enableVersioning,
     deletePrevVersions: model.deletePrevVersions,
+    pdfTextExtraction: model.pdfTextExtraction,
     // An explicit list overrides inference server-side, so send the flag too —
     // it makes the intent legible in the stored config and in GetSource.
     ...(custom && model.preferredEntityClassifications.length > 0
@@ -399,6 +501,14 @@ function buildExtractionConfig(model: Model): {
       ? { preferredTopics: model.preferredTopics }
       : {}),
     ...chunkingFields(model),
+    ...(ontologyActive
+      ? {
+          ontologyGuide: {
+            ontologyS3Uri: model.ontologyS3Uri,
+            authority: model.ontologyAuthority,
+          },
+        }
+      : {}),
   };
 }
 
@@ -537,13 +647,15 @@ function topicWarning(topics: string[], t: AppTranslate): string | undefined {
   });
 }
 
-const initialModel: Model = {
+export const initialModel: Model = {
   sparqlName: "",
   sparqlEndpoint: "",
   // Blank = the deployment region (the server fills it in).
   sparqlRegion: "",
   sparqlPort: String(DEFAULT_SPARQL_PORT),
   sparqlNamedGraph: "",
+  sparqlAllowedPredicates: "",
+  sparqlPredicatePolicy: "",
   sourceKind: "GLUE_DATABASE",
   dbName: "",
   glueCatalogId: "",
@@ -600,6 +712,13 @@ const initialModel: Model = {
   chunkSizeMode: "default",
   chunkSize: "",
   chunkOverlap: "",
+  // Default to the text layer so the cost profile of an ingestion never changes
+  // unless the user asks for it.
+  pdfTextExtraction: PdfTextExtraction.EMBEDDED_TEXT,
+  // No ontology guidance by default — extraction behaves exactly as before.
+  ontologySource: "none",
+  ontologyS3Uri: "",
+  ontologyAuthority: "align",
 };
 
 /** Shape-check an optional role ARN: a role whose name contains `-datasource-access-`. */
@@ -738,6 +857,7 @@ interface ValidationErrors {
   sparqlRegion?: string;
   sparqlPort?: string;
   sparqlNamedGraph?: string;
+  sparqlPredicatePolicy?: string;
   dbName?: string;
   glueCatalogId?: string;
   glueDatabaseName?: string;
@@ -766,6 +886,7 @@ interface ValidationErrors {
   docS3BucketArn?: string;
   preferredEntityClassifications?: string;
   preferredTopics?: string;
+  ontologyS3Uri?: string;
   chunkSize?: string;
   chunkOverlap?: string;
   docS3Prefixes?: Record<number, string>;
@@ -790,7 +911,7 @@ function sourceNameFor(model: Model, docTab: "upload" | "s3"): string {
   }
 }
 
-function validateStep2(
+export function validateStep2(
   model: Model,
   docTab: "upload" | "s3",
   t: AppTranslate,
@@ -851,10 +972,17 @@ function validateStep2(
   } else if (model.sourceKind === "RDF_SPARQL") {
     if (!model.sparqlName.trim()) errs.sparqlName = t("Name is required.");
     const endpoint = model.sparqlEndpoint.trim();
+    const endpointPort = SPARQL_ENDPOINT_RE.exec(endpoint)?.groups?.port;
     if (!endpoint) errs.sparqlEndpoint = t("SPARQL endpoint is required.");
     else if (!SPARQL_ENDPOINT_RE.test(endpoint))
       errs.sparqlEndpoint = t(
         "Must be a host (db.cluster-x.us-east-1.neptune.amazonaws.com) or an https:// URL with optional port and path.",
+      );
+    // Registration also refuses a port written into the endpoint (coa_common.sparql_config's allowed_ports).
+    else if (endpointPort && Number(endpointPort) !== DEFAULT_SPARQL_PORT)
+      errs.sparqlEndpoint = t(
+        "The endpoint's port must be {port}, the only port a Neptune source accepts.",
+        { port: DEFAULT_SPARQL_PORT },
       );
     const region = model.sparqlRegion.trim();
     if (region && !SPARQL_REGION_RE.test(region))
@@ -864,11 +992,26 @@ function validateStep2(
       const n = Number(port);
       if (!Number.isInteger(n) || n < 1 || n > 65535)
         errs.sparqlPort = t("Must be a port number between 1 and 65535.");
+      // Registration refuses any other port (coa_common.sparql_config: Neptune's allowed_ports); it stays the authority.
+      else if (n !== DEFAULT_SPARQL_PORT)
+        errs.sparqlPort = t(
+          "Must be {port}, the only port a Neptune source accepts.",
+          { port: DEFAULT_SPARQL_PORT },
+        );
     }
     const graph = model.sparqlNamedGraph.trim();
     if (graph && !NAMED_GRAPH_IRI_RE.test(graph))
       errs.sparqlNamedGraph = t(
         'Must be an absolute http(s) IRI without spaces or any of < > " { } | \\ ^ `.',
+      );
+    if (
+      graphPredicatePolicy(
+        model.sparqlPredicatePolicy,
+        allowedPredicates(model.sparqlAllowedPredicates),
+      ).status === "invalid"
+    )
+      errs.sparqlPredicatePolicy = t(
+        "Predicate policy must be a JSON object with declarations for allowed predicates.",
       );
   } else if (model.sourceKind === "DATABRICKS_SQL_WAREHOUSE") {
     if (!model.databricksName.trim())
@@ -961,6 +1104,11 @@ function validateStep2(
     if (model.topicMode === "custom" && model.preferredTopics.length === 0) {
       errs.preferredTopics = "Add at least one topic, or choose “Automatic”.";
     }
+    // An ontology source chosen but nothing resolved to a URI yet (still
+    // selecting, downloading, or failed) would silently guide with no ontology.
+    if (model.ontologySource !== "none" && !model.ontologyS3Uri.trim()) {
+      errs.ontologyS3Uri = t("Select a namespace ontology, or choose None.");
+    }
     if (model.chunkSizeMode === "custom") {
       Object.assign(
         errs,
@@ -974,8 +1122,6 @@ function validateStep2(
 
 export const ConnectSource: React.FC = () => {
   const { t } = useAppI18n();
-  const graphSourcesEnabled =
-    useContext(RuntimeConfigContext)?.graphSourcesEnabled === true;
   const { namespaceId } = useParams<{ namespaceId: string }>();
   // The ExternalId shown for cross-account roles is derived server-side from the
   // namespace, so it comes from the namespace detail rather than being typed in.
@@ -1008,7 +1154,27 @@ export const ConnectSource: React.FC = () => {
   const [docTab, setDocTab] = useState<"upload" | "s3">("upload");
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  // Namespace ontology picked for ontology-guided extraction, and the resolve
+  // (download + re-upload to the sources bucket) state.
+  const [selectedOntologyId, setSelectedOntologyId] = useState<string | null>(
+    null,
+  );
+  const [ontologyUpload, setOntologyUpload] = useState<{
+    status: "idle" | "uploading" | "done" | "error";
+    error?: string;
+  }>({ status: "idle" });
+  // Lazy-fetched list of ontologies already registered in this namespace —
+  // the picker's only source, same registry OntologyPage's grounding picker uses.
+  const [namespaceOntologies, setNamespaceOntologies] = useState<
+    ListedOntology[] | null
+  >(null);
+  const [namespaceOntologiesError, setNamespaceOntologiesError] = useState<
+    string | null
+  >(null);
+  const apiClient = useApiClient();
   const prefixIdCounter = useRef(1);
+  // Guards selectNamespaceOntology against out-of-order resolution; see its comment.
+  const ontologySelectRequestId = useRef(0);
 
   const setField = <K extends keyof Model>(k: K, v: Model[K]) =>
     setModel((prev) => ({ ...prev, [k]: v }));
@@ -1040,6 +1206,97 @@ export const ConnectSource: React.FC = () => {
 
   const isSubmitting = isCreating || isGettingUrls || uploadProgress !== null;
 
+  // Lazy-fetch the namespace's registered ontologies once the picker is shown,
+  // mirroring OntologyPage's grounding-ontology Multiselect fetch.
+  useEffect(() => {
+    if (
+      model.ontologySource !== "namespace" ||
+      !namespaceId ||
+      namespaceOntologies !== null
+    ) {
+      return;
+    }
+    let cancelled = false;
+    setNamespaceOntologiesError(null);
+    listOntologies(apiClient, namespaceId)
+      .then((rows) => {
+        if (!cancelled) setNamespaceOntologies(rows);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setNamespaceOntologies([]);
+        setNamespaceOntologiesError(
+          extractErrorMessage(err, t("Could not load namespace ontologies.")),
+        );
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [model.ontologySource, namespaceId, namespaceOntologies, apiClient, t]);
+
+  // Upload Turtle bytes to the sources bucket via the same upload-url flow the
+  // Download the picked namespace ontology's Turtle and re-upload it to the
+  // sources bucket via the same upload-url flow the document-upload tab uses
+  // (kg-build resolves a bare key against the sources bucket). Turtle is
+  // UTF-8 text, so it is sent as text/plain to satisfy the upload-url
+  // content-type allowlist; the object keeps its .ttl key, which graphrag
+  // requires. useCallback: referenced by the steps useMemo below, so a stable
+  // identity keeps that memo from recomputing on every render.
+  //
+  // ontologySelectRequestId guards against out-of-order resolution: if the
+  // user picks ontology A then B before A's download/upload settles, A's
+  // eventual setField("ontologyS3Uri", ...) must not clobber B's. Each call
+  // claims the next id and checks it still owns the ref before writing any
+  // state past an await; a stale call is a silent no-op rather than a write.
+  const selectNamespaceOntology = useCallback(
+    async (ontologyId: string) => {
+      setSelectedOntologyId(ontologyId);
+      if (!namespaceId) return;
+      const requestId = ++ontologySelectRequestId.current;
+      setOntologyUpload({ status: "uploading" });
+      try {
+        const turtle = await downloadOntology(
+          apiClient,
+          namespaceId,
+          ontologyId,
+        );
+        if (ontologySelectRequestId.current !== requestId) return;
+        const filename = safeOntologyUploadFilename(ontologyId);
+        const res = await getUploadUrls({
+          files: [{ filename, contentType: "text/plain" }],
+        });
+        if (ontologySelectRequestId.current !== requestId) return;
+        const entry = res.uploadUrls?.[0];
+        if (!res.s3Prefix || !entry?.uploadUrl) {
+          throw new Error("Invalid upload-url response.");
+        }
+        const put = await fetch(entry.uploadUrl, {
+          method: "PUT",
+          body: turtle,
+          headers: { "Content-Type": "text/plain" },
+        });
+        if (ontologySelectRequestId.current !== requestId) return;
+        if (!put.ok) {
+          throw new Error(`${put.status} ${put.statusText}`);
+        }
+        setField("ontologyS3Uri", `${res.s3Prefix}${filename}`);
+        setOntologyUpload({ status: "done" });
+      } catch (err) {
+        if (ontologySelectRequestId.current !== requestId) return;
+        setOntologyUpload({
+          status: "error",
+          error: extractErrorMessage(
+            err,
+            t("Upload failed. Please try again."),
+          ),
+        });
+        setField("ontologyS3Uri", "");
+      }
+    },
+    [apiClient, namespaceId, getUploadUrls, t],
+  );
+
+  // ── Prefix helpers ─────────────────────────────────────────────────
   // Use functional setModel updates so these callbacks have stable identities
   // and don't trigger a recompute of the steps useMemo on every render.
   const updatePrefix = useCallback((id: number, value: string) => {
@@ -1163,6 +1420,16 @@ export const ConnectSource: React.FC = () => {
     }
 
     if (model.sourceKind === "RDF_SPARQL") {
+      const policy = graphPredicatePolicy(
+        model.sparqlPredicatePolicy,
+        allowedPredicates(model.sparqlAllowedPredicates),
+      );
+      if (policy.status === "invalid")
+        throw new Error(
+          t(
+            "Predicate policy must be a JSON object with declarations for allowed predicates.",
+          ),
+        );
       createSource({
         namespaceId: namespaceId!,
         body: {
@@ -1180,6 +1447,10 @@ export const ConnectSource: React.FC = () => {
                 ? Number(model.sparqlPort.trim())
                 : undefined,
               dataNamedGraph: model.sparqlNamedGraph.trim() || undefined,
+              allowedPredicates: allowedPredicates(
+                model.sparqlAllowedPredicates,
+              ),
+              predicatePolicy: policy.policy,
             },
           },
         },
@@ -1355,17 +1626,13 @@ export const ConnectSource: React.FC = () => {
                   "Connect one Unity Catalog schema on a Databricks SQL Warehouse. Nothing to deploy — Context Ontology Accelerator operates the connector; you supply the warehouse, the credential secret, and the role that reads it.",
                 ),
               },
-              ...(graphSourcesEnabled
-                ? [
-                    {
-                      value: "RDF_SPARQL",
-                      label: t(SOURCE_KIND_LABELS.RDF_SPARQL),
-                      description: t(
-                        "Connect an RDF graph (Amazon Neptune) queried natively with SPARQL. There is no schema scan: registration checks the endpoint is reachable, and the classes come from an ontology you import that names this source.",
-                      ),
-                    },
-                  ]
-                : []),
+              {
+                value: "RDF_SPARQL",
+                label: t(SOURCE_KIND_LABELS.RDF_SPARQL),
+                description: t(
+                  "Connect an RDF graph (Amazon Neptune) queried natively with SPARQL. There is no schema scan: registration checks the endpoint is reachable, and the classes come from an ontology you import that names this source.",
+                ),
+              },
               {
                 value: "DOCUMENTS",
                 label: t(SOURCE_KIND_LABELS.DOCUMENTS),
@@ -2073,7 +2340,7 @@ export const ConnectSource: React.FC = () => {
                 <FormField
                   label={t("Port")}
                   description={t(
-                    "Defaults to {port}. The deployed network rules allow only port {port}; an endpoint on any other port will fail its reachability check unless the deployment opens that port.",
+                    "Neptune accepts only port {port}; registration refuses any other port.",
                     { port: DEFAULT_SPARQL_PORT },
                   )}
                   errorText={step2Errs.sparqlPort}
@@ -2107,8 +2374,53 @@ export const ConnectSource: React.FC = () => {
                   />
                 </FormField>
                 <FormField
-                  label="Authentication"
-                  description="IAM (SigV4) with this deployment's roles — there is no username, password or secret. The cluster must have IAM authentication enabled and be in this AWS account."
+                  label={
+                    <>
+                      {t("Allowed predicates")} <i>{t("- optional")}</i>
+                    </>
+                  }
+                  description={t(
+                    "The predicate IRIs graph metrics may read from this source, one per line. Graph metrics are answered from a source only when it lists them; every query is confined to them.",
+                  )}
+                >
+                  <Textarea
+                    ariaLabel={t("Allowed predicates")}
+                    value={model.sparqlAllowedPredicates}
+                    onChange={({ detail }) =>
+                      setField("sparqlAllowedPredicates", detail.value)
+                    }
+                    placeholder="https://example.com/schema/appAffinity"
+                    rows={4}
+                  />
+                </FormField>
+                <FormField
+                  label={
+                    <>
+                      {t("Predicate policy")} <i>{t("- optional")}</i>
+                    </>
+                  }
+                  description={t(
+                    "JSON declarations about allowed predicates: functional, inverseFunctional and iriValued are booleans; datatypes is a list of datatype IRIs. Declare only constraints your source guarantees. Splits, filters and measures need these declarations; members and counts do not.",
+                  )}
+                  errorText={step2Errs.sparqlPredicatePolicy}
+                >
+                  <Textarea
+                    ariaLabel={t("Predicate policy")}
+                    value={model.sparqlPredicatePolicy}
+                    onChange={({ detail }) =>
+                      setField("sparqlPredicatePolicy", detail.value)
+                    }
+                    placeholder={
+                      '{"https://example.com/schema/dma":{"functional":true}}'
+                    }
+                    rows={6}
+                  />
+                </FormField>
+                <FormField
+                  label={t("Authentication")}
+                  description={t(
+                    "IAM (SigV4) with this deployment's roles — there is no username, password or secret. The cluster must have IAM authentication enabled and be in this AWS account.",
+                  )}
                 >
                   <Input value="SigV4 / IAM" readOnly />
                 </FormField>
@@ -2556,6 +2868,139 @@ export const ConnectSource: React.FC = () => {
             >
               <SpaceBetween size="l">
                 <FormField
+                  label={t("Ontology-guided extraction (optional)")}
+                  description={t(
+                    "Select an ontology already registered in this namespace to guide BOTH the entity classes and the topics below. Its classes and relationships steer (align) or constrain (strict) what the extractor emits.",
+                  )}
+                >
+                  <SpaceBetween size="s">
+                    <RadioGroup
+                      value={model.ontologySource}
+                      onChange={({ detail }) => {
+                        if (isOntologySource(detail.value)) {
+                          setField("ontologySource", detail.value);
+                          // Switching back to None clears any chosen ontology.
+                          if (detail.value === "none") {
+                            setField("ontologyS3Uri", "");
+                            setSelectedOntologyId(null);
+                            setOntologyUpload({ status: "idle" });
+                          }
+                        }
+                      }}
+                      items={[
+                        { value: "none", label: t("None") },
+                        {
+                          value: "namespace",
+                          label: t("Select a namespace ontology"),
+                        },
+                      ]}
+                    />
+                    {model.ontologySource === "namespace" && (
+                      <FormField
+                        label={t("Namespace ontology")}
+                        description={t(
+                          "Choose an ontology already registered in this namespace. It is downloaded and stored with this source.",
+                        )}
+                        errorText={
+                          namespaceOntologiesError ??
+                          (ontologyUpload.status === "error"
+                            ? ontologyUpload.error
+                            : step2Errs.ontologyS3Uri)
+                        }
+                        constraintText={
+                          ontologyUpload.status === "uploading"
+                            ? t("Uploading…")
+                            : ontologyUpload.status === "done"
+                              ? t("Uploaded.")
+                              : undefined
+                        }
+                      >
+                        <Select
+                          selectedOption={
+                            selectedOntologyId
+                              ? {
+                                  value: selectedOntologyId,
+                                  label:
+                                    namespaceOntologies?.find(
+                                      (r) =>
+                                        r.ontologyId === selectedOntologyId,
+                                    )?.title || selectedOntologyId,
+                                }
+                              : null
+                          }
+                          onChange={({ detail }) => {
+                            const id = detail.selectedOption.value;
+                            if (id) void selectNamespaceOntology(id);
+                          }}
+                          placeholder={
+                            namespaceOntologies === null
+                              ? t("Loading…")
+                              : t("Choose an ontology")
+                          }
+                          statusType={
+                            namespaceOntologies === null
+                              ? "loading"
+                              : "finished"
+                          }
+                          loadingText={t("Loading…")}
+                          options={(namespaceOntologies ?? []).map((rec) => {
+                            const ingestState = ontologyIngestState(rec);
+                            const isReady = ingestState === "ready";
+                            return {
+                              value: rec.ontologyId,
+                              label: rec.title || rec.ontologyId,
+                              labelTag: localizeOntologyType(
+                                rec.ontologyType,
+                                t,
+                              ),
+                              description:
+                                ingestState === "failed"
+                                  ? t("⚠️ Ingest failed")
+                                  : ingestState === "ingesting"
+                                    ? t("⏳ Embedding…")
+                                    : rec.uri,
+                              disabled: !isReady,
+                            };
+                          })}
+                        />
+                      </FormField>
+                    )}
+                    {model.ontologySource !== "none" && (
+                      <>
+                        <RadioGroup
+                          value={model.ontologyAuthority}
+                          onChange={({ detail }) => {
+                            if (isOntologyAuthority(detail.value)) {
+                              setField("ontologyAuthority", detail.value);
+                            }
+                          }}
+                          items={[
+                            {
+                              value: "align",
+                              label: t("Align"),
+                              description: t(
+                                "Adopt the ontology's names for terms it declares; keep facts it does not cover.",
+                              ),
+                            },
+                            {
+                              value: "strict",
+                              label: t("Strict"),
+                              description: t(
+                                "Also drop facts that do not conform to the ontology.",
+                              ),
+                            },
+                          ]}
+                        />
+                        <Box variant="small" color="text-status-info">
+                          {t(
+                            "The ontology guides both the entity classes and the topics below.",
+                          )}
+                        </Box>
+                      </>
+                    )}
+                  </SpaceBetween>
+                </FormField>
+                <FormField
                   label={t("Entity classes")}
                   description={t(
                     "What the extractor calls each thing it finds — a brand, a policy, a material. Each entity is recorded with its class, and those classes become classes in the ontology.",
@@ -2759,6 +3204,42 @@ export const ConnectSource: React.FC = () => {
                     </FormField>
                   </>
                 )}
+                <FormField
+                  label={t("PDF text extraction")}
+                  description={(() => {
+                    const hint = PDF_TEXT_EXTRACTION_OPTIONS.find(
+                      (o) => o.value === model.pdfTextExtraction,
+                    )?.hint;
+                    return hint ? t(hint) : undefined;
+                  })()}
+                >
+                  <Select
+                    selectedOption={(() => {
+                      const selected =
+                        PDF_TEXT_EXTRACTION_OPTIONS.find(
+                          (o) => o.value === model.pdfTextExtraction,
+                        ) ?? PDF_TEXT_EXTRACTION_OPTIONS[0];
+                      return {
+                        value: selected.value,
+                        label: t(selected.label),
+                        description: t(selected.description),
+                      };
+                    })()}
+                    options={PDF_TEXT_EXTRACTION_OPTIONS.map((option) => ({
+                      value: option.value,
+                      label: t(option.label),
+                      description: t(option.description),
+                    }))}
+                    onChange={({ detail }) => {
+                      // Look the value up instead of casting it: only a value
+                      // the options list offers can reach the request.
+                      const option = PDF_TEXT_EXTRACTION_OPTIONS.find(
+                        (o) => o.value === detail.selectedOption.value,
+                      );
+                      if (option) setField("pdfTextExtraction", option.value);
+                    }}
+                  />
+                </FormField>
                 <FormField
                   description={t("Tracks document versions in Neptune.")}
                 >
@@ -3008,6 +3489,21 @@ export const ConnectSource: React.FC = () => {
                     label: t("Named graph"),
                     value: model.sparqlNamedGraph || t("(default graph)"),
                   },
+                  {
+                    label: t("Allowed predicates"),
+                    value: String(
+                      allowedPredicates(model.sparqlAllowedPredicates)
+                        ?.length ?? t("none (graph metrics are not answered)"),
+                    ),
+                  },
+                  ...(model.sparqlPredicatePolicy.trim()
+                    ? [
+                        {
+                          label: t("Predicate policy"),
+                          value: model.sparqlPredicatePolicy.trim(),
+                        },
+                      ]
+                    : []),
                   { label: t("Authentication"), value: "SigV4 / IAM" },
                 ]}
               />
@@ -3113,7 +3609,11 @@ export const ConnectSource: React.FC = () => {
     namespaceLoading,
     namespaceLoadFailed,
     chunkSizeOptions,
-    graphSourcesEnabled,
+    namespaceOntologies,
+    namespaceOntologiesError,
+    ontologyUpload,
+    selectedOntologyId,
+    selectNamespaceOntology,
   ]);
 
   return (

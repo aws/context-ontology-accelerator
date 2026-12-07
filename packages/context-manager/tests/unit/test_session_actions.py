@@ -17,6 +17,7 @@ from coa_serve.models import (
     QueryResult,
     TraceStep,
 )
+from coa_serve.role_resolver import ResolvedProfile
 
 pytestmark = pytest.mark.unit
 
@@ -38,9 +39,25 @@ async def _invoke_collect(payload, context=None):
 def _bypass_namespace_admission():
     """Patch the Cedar namespace-admission gate to ALLOW for these invoke() tests.
 
-    The gate itself is tested in test_main.TestNamespaceAdmissionGate.
+    These exercise session persistence / streaming with bare-mock orchestrators
+    and predate the gate (F-2, CWE-862); patch it to a no-op ALLOW so they stay
+    focused on persistence. Session CRUD actions return before the gate anyway;
+    this only affects the query/streaming path. The gate itself is covered in
+    test_main.TestNamespaceAdmissionGate and test_authz_invariants. Returning
+    (None, None) keeps the query path resolving its own profile. The grant lookup
+    below supplies an explicitly unrestricted current profile for these
+    persistence cases; restricted replay and grant-read failures are exercised
+    in the dedicated metric-grant tests.
     """
-    with patch("coa_serve.main._authorize_namespace_access", new_callable=AsyncMock, return_value=(None, None)):
+    with (
+        patch("coa_serve.main._authorize_namespace_access", new_callable=AsyncMock, return_value=(None, None)),
+        patch(
+            "coa_serve.main.resolve_profile",
+            side_effect=lambda user_id, groups, **kwargs: ResolvedProfile(
+                user_id=user_id, groups=groups, email=kwargs.get("email") or ""
+            ),
+        ),
+    ):
         yield
 
 
@@ -63,6 +80,7 @@ def config():
         neptune_endpoint="",
         opensearch_endpoint="",
         bedrock_model_id="test-model",
+        router_model_id="test-router-model",
         bedrock_region="us-east-1",
         data_sources_table="",
         metric_definitions_table="",

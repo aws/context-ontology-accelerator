@@ -8,13 +8,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const existsSyncMock = vi.fn();
 vi.mock("node:fs", () => ({ existsSync: (p: string) => existsSyncMock(p) }));
 vi.mock("node:os", () => ({ homedir: () => "/home/tester" }));
-// getToken/resolveConfig/spawn are only used by main() (guarded, not run under test),
+// getToken/resolveConfig are only used by main() (guarded, not run under test),
 // but the imports must resolve — stub them so importing index.ts is side-effect free.
 vi.mock("../src/auth.js", () => ({ getToken: vi.fn() }));
 vi.mock("../src/config.js", () => ({ resolveConfig: vi.fn() }));
-vi.mock("node:child_process", () => ({ spawn: vi.fn() }));
+const spawnMock = vi.fn();
+vi.mock("node:child_process", () => ({
+  spawn: (...a: unknown[]) => spawnMock(...a),
+}));
 
-const { findUvx, buildPath, buildProxyArgs } = await import("../src/index.js");
+const { findUvx, buildPath, buildProxyArgs, buildChildEnv, launchProxy } =
+  await import("../src/index.js");
 
 describe("findUvx", () => {
   beforeEach(() => existsSyncMock.mockReset());
@@ -94,16 +98,53 @@ describe("buildPath", () => {
 });
 
 describe("buildProxyArgs", () => {
-  it("runs mcp-proxy 0.13.3 over streamablehttp with the bearer header", () => {
-    expect(buildProxyArgs("tok", "https://rt.example/mcp")).toEqual([
+  it("runs mcp-proxy 0.13.3 over streamablehttp with no token in argv", () => {
+    expect(buildProxyArgs("https://rt.example/mcp")).toEqual([
       "mcp-proxy==0.13.3",
       "--transport", "streamablehttp",
-      "--headers", "Authorization", "Bearer tok",
       "https://rt.example/mcp",
     ]);
   });
 
   it("leaves the mcp SDK version to mcp-proxy instead of pinning it", () => {
-    expect(buildProxyArgs("tok", "https://rt.example/mcp")).not.toContain("--with");
+    expect(buildProxyArgs("https://rt.example/mcp")).not.toContain("--with");
+  });
+});
+
+describe("buildChildEnv", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("passes the token as API_ACCESS_TOKEN on top of the base env", () => {
+    expect(buildChildEnv("tok", { PATH: "/x" })).toEqual({
+      PATH: "/x",
+      API_ACCESS_TOKEN: "tok",
+    });
+  });
+
+  it("leaves the base env unchanged", () => {
+    const base = { PATH: "/x" };
+    buildChildEnv("tok", base);
+    expect(base).toEqual({ PATH: "/x" });
+  });
+
+  it("defaults to process.env without writing the token into it", () => {
+    vi.stubEnv("API_ACCESS_TOKEN", undefined);
+    expect(buildChildEnv("tok").API_ACCESS_TOKEN).toBe("tok");
+    expect(process.env.API_ACCESS_TOKEN).toBeUndefined();
+  });
+});
+
+describe("launchProxy", () => {
+  it("spawns uvx with the token in the child's env, not in argv", () => {
+    const token = "secret-token-123";
+    spawnMock.mockReset();
+    launchProxy("/bin/uvx", token, "https://rt.example/mcp");
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    const [cmd, args, options] = spawnMock.mock.calls[0];
+    expect(cmd).toBe("/bin/uvx");
+    expect(args).toEqual(buildProxyArgs("https://rt.example/mcp"));
+    expect(args.join(" ")).not.toContain(token);
+    expect(options.stdio).toBe("inherit");
+    expect(options.env.API_ACCESS_TOKEN).toBe(token);
   });
 });

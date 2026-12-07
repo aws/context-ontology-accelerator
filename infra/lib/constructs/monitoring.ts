@@ -7,12 +7,14 @@ import {
   AlarmStatusWidget,
   ComparisonOperator,
   type IAlarm,
+  MathExpression,
   Metric,
   Stats,
   TreatMissingData,
 } from "aws-cdk-lib/aws-cloudwatch";
 import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
 import * as ecs from "aws-cdk-lib/aws-ecs";
+import * as elbv2 from "aws-cdk-lib/aws-elasticloadbalancingv2";
 import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as sqs from "aws-cdk-lib/aws-sqs";
 import * as stepfunctions from "aws-cdk-lib/aws-stepfunctions";
@@ -45,6 +47,12 @@ const TABLE_MAX_THROTTLED = 1;
 const TABLE_MAX_SYSTEM_ERRORS = 1;
 const ECS_MAX_CPU_PERCENT = 90;
 const ECS_MAX_MEM_PERCENT = 90;
+const ALB_MAX_5XX = 1;
+// SHACL validation error reasons (validator_error / _timeout / _saturated)
+// are operator-actionable failures of the runtime validator, distinct from
+// benign skips (no_shapes, pruned, disabled, ...). Alarm when the summed
+// error count over a 5-minute window reaches this many.
+const SHACL_MAX_VALIDATION_ERRORS = 5;
 
 /**
  * Builder-style wrapper around a cdk-monitoring-constructs MonitoringFacade.
@@ -226,4 +234,109 @@ export class SclMonitoring extends Construct {
     });
     return this;
   }
+
+  /**
+   * Serve ALB health via always-emitted ELB metrics (5XX + unhealthy hosts).
+   * AgentCore Runtime *internal* health behind the ALB is not monitored here.
+   */
+  monitorAlb(
+    loadBalancer: elbv2.IApplicationLoadBalancer,
+    friendlyName: string,
+  ): this {
+    this.facade.monitorCustom({
+      alarmFriendlyName: `${friendlyName}-alb`,
+      metricGroups: [
+        {
+          title: `${friendlyName} ALB 5XX`,
+          metrics: [
+            {
+              metric: loadBalancer.metrics.httpCodeElb(
+                elbv2.HttpCodeElb.ELB_5XX_COUNT,
+                { statistic: Stats.SUM, period: Duration.minutes(5) },
+              ),
+              alarmFriendlyName: `${friendlyName}-alb-5xx`,
+              addAlarm: {
+                Warning: {
+                  threshold: ALB_MAX_5XX,
+                  comparisonOperator: ComparisonOperator.GREATER_THAN_THRESHOLD,
+                  treatMissingDataOverride: TreatMissingData.NOT_BREACHING,
+                  evaluationPeriods: 1,
+                  datapointsToAlarm: 1,
+                },
+              },
+            },
+          ],
+        },
+      ],
+    });
+    return this;
+  }
+
+  /**
+   * SHACL runtime-validation error alarm. The serve runtime emits EMF metrics
+   * in the "COA/Serve" namespace under metric name "ShaclValidations", carrying
+   * a "Reason" dimension. Most reasons are benign (no_shapes, pruned, disabled,
+   * ...); three are operator-actionable failures of the validator itself:
+   * validator_error, validator_timeout, validator_saturated.
+   *
+   * We sum those three error reasons with a MathExpression and alarm when the
+   * total reaches {@link SHACL_MAX_VALIDATION_ERRORS} over a single 5-minute
+   * period. Missing data is treated as not-breaching so a quiet runtime (no
+   * validations at all) never trips the alarm.
+   */
+  monitorShaclValidationErrors(): this {
+    const errorReason = (reason: string) =>
+      new Metric({
+        namespace: "COA/Serve",
+        metricName: "ShaclValidations",
+        dimensionsMap: { Reason: reason },
+        statistic: Stats.SUM,
+        period: Duration.minutes(5),
+        label: reason,
+      });
+
+    const shaclErrors = new MathExpression({
+      // FILL(...,0) so a sparse error series contributes 0 to the sum rather than
+      // making the whole expression evaluate to missing — otherwise, when only one
+      // reason has datapoints, metric-math over the other (empty) series can yield
+      // NO-DATA and (with treatMissingData=NOT_BREACHING) the alarm silently fails
+      // to fire on a real error.
+      expression: "FILL(err,0) + FILL(timeouts,0) + FILL(saturated,0)",
+      usingMetrics: {
+        err: errorReason("validator_error"),
+        timeouts: errorReason("validator_timeout"),
+        saturated: errorReason("validator_saturated"),
+      },
+      label: "SHACL validation errors",
+      period: Duration.minutes(5),
+    });
+
+    this.facade.monitorCustom({
+      alarmFriendlyName: "shacl-validation-errors",
+      metricGroups: [
+        {
+          title: "SHACL Validation Errors",
+          metrics: [
+            {
+              metric: shaclErrors,
+              alarmFriendlyName: "shacl-validation-errors",
+              addAlarm: {
+                Warning: {
+                  threshold: SHACL_MAX_VALIDATION_ERRORS,
+                  comparisonOperator:
+                    ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+                  treatMissingDataOverride: TreatMissingData.NOT_BREACHING,
+                  period: Duration.minutes(5),
+                  evaluationPeriods: 1,
+                  datapointsToAlarm: 1,
+                },
+              },
+            },
+          ],
+        },
+      ],
+    });
+    return this;
+  }
 }
+

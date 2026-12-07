@@ -11,6 +11,7 @@ import pytest
 from coa_common.constants import GRAPH_BASE_URI
 from coa_serve.tier2.ontop.tbox_context import TBoxContextBuilder
 from coa_serve.tier2.ontop.types import VectorHit
+from rdflib import URIRef
 
 
 def _hit(uri: str, hit_type: str = "ontology_class", score: float = 0.9) -> VectorHit:
@@ -448,59 +449,99 @@ class TestTBoxContextDatatypePropertyGate:
         assert "?property a owl:DatatypeProperty" in sparql
 
 
+_PROPERTY_GATE = f"FILTER NOT EXISTS {{ ?property <{_IS_MAPPED_IRI}> false }}"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestTBoxContextPropertyGate:
+    """Every query that offers a property excludes one deploy marked ``coa:isMapped false``.
+
+    That is an attribute or relationship added to a mapped class (in the Ontology
+    designer) that no column or join maps. The behaviour against a real graph is in
+    test_tbox_context_designer_edits.py; these pin that no fetch path lost the filter.
+    """
+
+    async def test_full_fetch_property_query_carries_the_gate(self, tbox_builder, graph_client):
+        graph_client.query = AsyncMock(side_effect=[[{"cnt": "3"}], [{"class": "c", "label": "C"}], []])
+        await tbox_builder._try_full_namespace_context("ns-x")
+        assert _PROPERTY_GATE in graph_client.query.call_args_list[2][0][0]
+
+    async def test_both_vector_hit_branches_carry_the_gate(self, tbox_builder, graph_client):
+        hits = [
+            _hit("https://example.org/o#Employee"),
+            _hit("https://example.org/o#salary", hit_type="ontology_property"),
+        ]
+        await tbox_builder._fetch_ontology_context(hits, "ns-x")
+        sparql = graph_client.query.call_args[0][0]
+        # Once in the class branch's column OPTIONAL, once in the property-seeded branch.
+        assert sparql.count(_PROPERTY_GATE) == 2
+
+    async def test_entity_fallback_property_query_carries_the_gate(self, tbox_builder, graph_client):
+        graph_client.query = AsyncMock(side_effect=[[{"class": "https://example.org/o#Emp", "label": "Emp"}], []])
+        await tbox_builder._fetch_by_entities("how many employees", "ns-x")
+        assert _PROPERTY_GATE in graph_client.query.call_args_list[1][0][0]
+
+    async def test_join_path_query_carries_the_gate(self, tbox_builder, graph_client):
+        await tbox_builder._fetch_object_properties("ns-x")
+        assert f"FILTER NOT EXISTS {{ ?op <{_IS_MAPPED_IRI}> false }}" in graph_client.query.call_args[0][0]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestTBoxNoLegacyFallback:
+    """A namespace without any ``coa:isMapped true`` class gets no structured context."""
+
+    @pytest.mark.parametrize("version", ["v3", None])
+    async def test_a_namespace_with_no_mapped_class_left_exposes_none_against_the_real_graph(self, version):
+        """Through the real Neptune client: every mapped class deleted in the designer, then deployed.
+
+        The class gate is strict whatever the namespace's version (the legacy fallback
+        is gone), so the unmapped classes left, a designer subclass among them, stay out
+        of the structured prompt.
+        """
+        from .deployed_graph import GRAPH, IS_MAPPED, NS, TEMPLATE, designer_v2_dataset, neptune_over
+
+        ds = designer_v2_dataset(version=version)
+        builder = TBoxContextBuilder(neptune_over(ds), TEMPLATE)
+        before = await builder.build([], NS, query="how many premium customers")
+        assert {c["label"] for c in before.classes} == {"Client", "orders"}
+
+        ds.graph(URIRef(GRAPH)).remove((None, IS_MAPPED, None))
+        after = await TBoxContextBuilder(neptune_over(ds), TEMPLATE).build([], NS, query="how many premium customers")
+
+        assert after.classes == []
+
+
 @pytest.mark.unit
 @pytest.mark.asyncio
 class TestTBoxGlossaryMappedGate:
-    """The :aiContext glossary must be fetched only for nodes that entered the
-    mapped context (mapped classes / datatype properties) plus metric hits — never
-    for unmapped classes, which would ground a business term to an unqueryable node.
-    """
+    async def test_only_mapped_ontology_hits_reach_the_glossary(self, tbox_builder, graph_client):
+        from coa_serve.tier1.metric_resolver import MetricResolver
+        from rdflib import Dataset, Literal, URIRef
 
-    async def test_glossary_fetch_excludes_unmapped_hits(self, tbox_builder, graph_client):
-        # Neptune returns ONE mapped class (Employee); the vector hits also include
-        # an unmapped class (Ghost) that must not reach the aiContext fetch.
-        mapped_uri = "https://example.org/o#Employee"
-        unmapped_uri = "https://example.org/o#Ghost"
-        # Via .query: named-graph resolution → full-context count →
-        # _fetch_ontology_context → object-property fetch (skipped, single class) →
-        # _fetch_ai_context → steward annotations.
-        graph_client.query = AsyncMock(
-            side_effect=[
-                [],  # named-graph resolution: none found → prefix-filter fallback
-                [{"cnt": "500"}],  # full-context count over threshold → skip full path
-                [{"class": mapped_uri, "label": "Employee"}],  # _fetch_ontology_context
-                [],  # _fetch_ai_context result
-                [],  # steward annotations
-            ]
-        )
-        hits = [_hit(mapped_uri), _hit(unmapped_uri)]
-        await tbox_builder.build(hits, "ns-x", query="employees")
-
-        # The aiContext fetch's VALUES clause must contain the mapped URI and NOT
-        # the unmapped one. Found by content, not position, so adding a query to
-        # build() does not silently retarget this assertion.
-        aicontext_sparql = next(c[0][0] for c in graph_client.query.call_args_list if "aiContext" in c[0][0])
-        assert mapped_uri in aicontext_sparql
-        assert unmapped_uri not in aicontext_sparql
-
-    async def test_metric_hits_always_included_in_glossary_fetch(self, tbox_builder, graph_client):
-        """Metric hits are answerable via the Tier-1 metric path, so their aiContext
-        is fetched even though they aren't ontology classes."""
-        metric_uri = "https://example.org/o#revenue_metric"
-        graph_client.query = AsyncMock(
-            side_effect=[
-                [],  # named-graph resolution: none found → prefix-filter fallback
-                [{"cnt": "500"}],  # skip full path
-                [],  # _fetch_by_entities (no ontology hits, query present)
-                [],  # _fetch_ai_context
-            ]
-        )
-        metric_hit = VectorHit(
-            type="metric", score=0.9, entity_id="m", uri=metric_uri, metadata={"entity_uri": metric_uri}
-        )
-        await tbox_builder.build([metric_hit], "ns-x", query="revenue")
-        aicontext_sparql = graph_client.query.call_args_list[-1][0][0]
-        assert metric_uri in aicontext_sparql
+        ns = "ns-x"
+        mapped_uri, unmapped_uri = "https://example.org/o#Employee", "https://example.org/o#Ghost"
+        metric_uri = f"urn:coa:{ns}:metric:revenue"
+        graph_uri = f"https://ontology-workbench.local/{ns}/imported"
+        data = Dataset()
+        graph = data.graph(URIRef(graph_uri))
+        for uri, annotation in [(mapped_uri, "public"), (metric_uri, "overlapping"), (unmapped_uri, "unmapped")]:
+            graph.add((URIRef(uri), URIRef("urn:coa:vocab#aiContext"), Literal(f'{{"instructions":"{annotation}"}}')))
+        tbox_builder._metric_resolver = MetricResolver(seed=[{"name": "revenue", "metric_id": "m", "namespace": ns}])
+        tbox_builder._resolve_graph_iris = AsyncMock(return_value=[graph_uri])
+        tbox_builder._try_full_namespace_context = AsyncMock(return_value=([{"uri": mapped_uri}], []))
+        tbox_builder._fetch_annotations = AsyncMock(return_value={})
+        graph_client.query.side_effect = lambda sparql: [
+            {str(k): str(v) for k, v in row.asdict().items()} for row in data.query(sparql)
+        ]
+        read_glossary = tbox_builder._fetch_ai_context = AsyncMock(wraps=tbox_builder._fetch_ai_context)
+        mapped = _hit(mapped_uri)
+        metric = VectorHit(type="metric", score=0.9, entity_id="m", uri=metric_uri, metadata={"entity_uri": metric_uri})
+        context = await tbox_builder.build([mapped, _hit(unmapped_uri), metric], ns, allowed_metrics=["revenue"])
+        assert [m.name for m in context.metrics] == ["revenue"]
+        assert [term.instructions for term in context.glossary] == ["public"]
+        assert read_glossary.await_args.args[0] == [mapped]
 
 
 @pytest.mark.unit

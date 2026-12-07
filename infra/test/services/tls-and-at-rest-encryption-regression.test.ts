@@ -9,6 +9,7 @@
  * a specific test.
  */
 import * as cdk from "aws-cdk-lib";
+import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
 import * as lambda from "aws-cdk-lib/aws-lambda";
 import { Template, Match } from "aws-cdk-lib/assertions";
 import { NetworkStack } from "../../lib/stacks/foundation/network-stack";
@@ -33,8 +34,6 @@ const SOURCES_TEST_CONTEXT = {
   sources_kg_build_image_uri:
     "123456789012.dkr.ecr.us-east-1.amazonaws.com/coa-test:kg-build-test",
   "aws:cdk:bundling-stacks": [],
-  // The graph-verify queues below exist only with graph sources on.
-  graph_sources: "on",
 };
 
 const METRIC_TEST_CONTEXT = { "aws:cdk:bundling-stacks": [] };
@@ -50,6 +49,8 @@ const SOURCES_TLS_QUEUES = [
   "sources-delete-queue",
   "sources-doc-ingestion-dlq",
   "sources-doc-ingestion-queue",
+  "sources-doc-run-cleanup-reaper-dlq",
+  "sources-reaper-failures",
   "sources-glue-event-dlq",
   "sources-glue-event-queue",
   "sources-graph-verify-dlq",
@@ -186,6 +187,16 @@ describe("MetricServiceStack security-in-transit regressions", () => {
           "test-neptune.cluster-abc.us-east-1.neptune.amazonaws.com",
         neptuneClusterArn:
           "arn:aws:neptune-db:us-east-1:123456789012:cluster-abc123/*",
+        rolesTable: dynamodb.Table.fromTableName(
+          network,
+          "Roles",
+          "test-roles",
+        ),
+        resourceRoleMappingsTable: dynamodb.Table.fromTableArn(
+          network,
+          "Rrm",
+          "arn:aws:dynamodb:us-east-1:123456789012:table/test-rrm",
+        ),
         env: TEST_ENV,
       }),
     );

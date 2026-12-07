@@ -1,0 +1,284 @@
+{
+ "graph": "https://example.test/affinity/graph",
+ "calls": {
+  "1_single": {
+   "request": {
+    "segments": [
+     {
+      "segment": "appAffinity",
+      "params": {
+       "app": "https://example.test/affinity/id/app/youtube",
+       "minScore": 0.8
+      }
+     }
+    ],
+    "read": "members",
+    "maxMembers": 40
+   },
+   "expected": {
+    "status": "ok",
+    "members": [
+     "https://example.test/affinity/id/hh/H01",
+     "https://example.test/affinity/id/hh/H02",
+     "https://example.test/affinity/id/hh/H03",
+     "https://example.test/affinity/id/hh/H04",
+     "https://example.test/affinity/id/hh/H05",
+     "https://example.test/affinity/id/hh/H08",
+     "https://example.test/affinity/id/hh/H30",
+     "https://example.test/affinity/id/hh/H32",
+     "https://example.test/affinity/id/hh/H34"
+    ]
+   }
+  },
+  "2_three_and": {
+   "request": {
+    "segments": [
+     {
+      "segment": "appAffinity",
+      "params": {
+       "app": "https://example.test/affinity/id/app/youtube",
+       "minScore": 0.8
+      }
+     },
+     {
+      "segment": "brandAffinity",
+      "params": {
+       "brand": "https://example.test/affinity/id/brand/chatgpt_ad",
+       "minScore": 0.0
+      }
+     },
+     {
+      "segment": "appAffinity",
+      "params": {
+       "app": "https://example.test/affinity/id/app/youtube_tv",
+       "minScore": 0.8
+      }
+     }
+    ],
+    "segmentLogic": "AND",
+    "read": "members",
+    "maxMembers": 40
+   },
+   "expected": {
+    "status": "ok",
+    "members": [
+     "https://example.test/affinity/id/hh/H01",
+     "https://example.test/affinity/id/hh/H02",
+     "https://example.test/affinity/id/hh/H03",
+     "https://example.test/affinity/id/hh/H04"
+    ]
+   }
+  },
+  "3_two_or": {
+   "request": {
+    "segments": [
+     {
+      "segment": "networkAffinity",
+      "params": {
+       "network": "https://example.test/affinity/id/network/sportsnet",
+       "minScore": 0.7
+      }
+     },
+     {
+      "segment": "genreAffinity",
+      "params": {
+       "genre": "https://example.test/affinity/id/genre/sports",
+       "minScore": 0.9
+      }
+     }
+    ],
+    "segmentLogic": "OR",
+    "metrics": [
+     "member_count"
+    ]
+   },
+   "expected": {
+    "status": "ok",
+    "value": 15
+   }
+  },
+  "4_by_dma": {
+   "request": {
+    "segments": [
+     {
+      "segment": "appAffinity",
+      "params": {
+       "app": "https://example.test/affinity/id/app/youtube",
+       "minScore": 0.5
+      }
+     },
+     {
+      "segment": "genreAffinity",
+      "params": {
+       "genre": "https://example.test/affinity/id/genre/sports",
+       "minScore": 0.5
+      }
+     }
+    ],
+    "segmentLogic": "AND",
+    "metrics": [
+     "member_count"
+    ],
+    "groupBy": [
+     {
+      "field": "households.dma"
+     }
+    ]
+   },
+   "expected": {
+    "status": "ok",
+    "groups": [
+     {
+      "key": "Hill Country",
+      "value": 1
+     },
+     {
+      "key": "Lakeside",
+      "value": 2
+     },
+     {
+      "key": "Metro East",
+      "value": 1
+     },
+     {
+      "key": "Metro West",
+      "value": 2
+     }
+    ]
+   }
+  },
+  "5_nine_refused": {
+   "request": {
+    "segments": [
+     {
+      "segment": "appAffinity",
+      "params": {
+       "app": "https://example.test/affinity/id/app/youtube",
+       "minScore": 0.1
+      }
+     },
+     {
+      "segment": "appAffinity",
+      "params": {
+       "app": "https://example.test/affinity/id/app/youtube",
+       "minScore": 0.1
+      }
+     },
+     {
+      "segment": "appAffinity",
+      "params": {
+       "app": "https://example.test/affinity/id/app/youtube",
+       "minScore": 0.1
+      }
+     },
+     {
+      "segment": "appAffinity",
+      "params": {
+       "app": "https://example.test/affinity/id/app/youtube",
+       "minScore": 0.1
+      }
+     },
+     {
+      "segment": "appAffinity",
+      "params": {
+       "app": "https://example.test/affinity/id/app/youtube",
+       "minScore": 0.1
+      }
+     },
+     {
+      "segment": "appAffinity",
+      "params": {
+       "app": "https://example.test/affinity/id/app/youtube",
+       "minScore": 0.1
+      }
+     },
+     {
+      "segment": "appAffinity",
+      "params": {
+       "app": "https://example.test/affinity/id/app/youtube",
+       "minScore": 0.1
+      }
+     },
+     {
+      "segment": "appAffinity",
+      "params": {
+       "app": "https://example.test/affinity/id/app/youtube",
+       "minScore": 0.1
+      }
+     },
+     {
+      "segment": "appAffinity",
+      "params": {
+       "app": "https://example.test/affinity/id/app/youtube",
+       "minScore": 0.1
+      }
+     }
+    ],
+    "metrics": [
+     "member_count"
+    ]
+   },
+   "expected": {
+    "status": "refused",
+    "stage": "request_shape",
+    "code": "unsupported_composition"
+   }
+  },
+  "6_strict_count": {
+   "request": {
+    "segments": [
+     {
+      "segment": "appAffinity",
+      "params": {
+       "app": "https://example.test/affinity/id/app/youtube",
+       "minScore": 0.8
+      }
+     },
+     {
+      "segment": "networkAffinity",
+      "params": {
+       "network": "https://example.test/affinity/id/network/sportsnet",
+       "minScore": 0.8
+      }
+     }
+    ],
+    "segmentLogic": "OR",
+    "metrics": [
+     "member_count"
+    ]
+   },
+   "expected": {
+    "status": "ok",
+    "value": 9
+   }
+  },
+  "7_at_least_count": {
+   "request": {
+    "segments": [
+     {
+      "segment": "appAffinityAtLeast",
+      "params": {
+       "app": "https://example.test/affinity/id/app/youtube",
+       "minScore": 0.8
+      }
+     },
+     {
+      "segment": "networkAffinity",
+      "params": {
+       "network": "https://example.test/affinity/id/network/sportsnet",
+       "minScore": 0.8
+      }
+     }
+    ],
+    "segmentLogic": "OR",
+    "metrics": [
+     "member_count"
+    ]
+   },
+   "expected": {
+    "status": "ok",
+    "value": 20
+   }
+  }
+ }
+}

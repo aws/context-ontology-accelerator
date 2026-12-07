@@ -1,0 +1,51 @@
+{
+ "monthly_revenue": {
+  "ai_context": {
+   "examples": [
+    "revenue last month"
+   ],
+   "instructions": "Completed orders only.",
+   "synonyms": [
+    "revenue",
+    "sales"
+   ]
+  },
+  "data_source_id": "ds-1",
+  "default_time_grain": "MONTH",
+  "description": "Total revenue from completed orders",
+  "expression_dialects": [
+   {
+    "dialect": "POSTGRESQL",
+    "expression": "SELECT SUM(total_amount) FROM sales.orders WHERE status = 'done'"
+   },
+   {
+    "dialect": "POSTGRESQL",
+    "expression": "SELECT SUM(total_amount) FROM sales.orders WHERE status = 'done'"
+   }
+  ],
+  "name": "monthly_revenue",
+  "ontology_concepts": [
+   "urn:ex:Order"
+  ],
+  "return_type": "decimal",
+  "source_table": "sales.orders",
+  "unit": "USD"
+ },
+ "order_count": {
+  "ai_context": null,
+  "data_source_id": "ds-1",
+  "default_time_grain": null,
+  "description": "Orders placed",
+  "expression_dialects": [
+   {
+    "dialect": "POSTGRESQL",
+    "expression": "SELECT COUNT(order_id) FROM sales.orders"
+   }
+  ],
+  "name": "order_count",
+  "ontology_concepts": [],
+  "return_type": null,
+  "source_table": "sales.orders",
+  "unit": null
+ }
+}

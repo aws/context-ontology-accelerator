@@ -23,6 +23,7 @@ that design.
     │   ├── proposals.py                 proposal review workflow
     │   ├── dynamo_store.py              DynamoDB single-table store
     │   ├── bedrock_embeddings.py        direct Bedrock embedding client
+    │   ├── studio/                      Ontology designer proposal drafts (see below)
     │   ├── catalog/                     ontology and embedding CRUD
     │   ├── inducer/                     induction pipelines
     │   │   ├── routers/                 /induce/unstructured endpoint
@@ -137,6 +138,103 @@ here.
    The validation framework (`validation/`) is its own subsystem, wired in
    separately rather than by a single deferred induction task.
 
+## Ontology designer
+
+`studio/` holds the editable draft of a proposal (the Ontology designer):
+canonical N-Triples revisions under `proposals/{ns}/{id}/studio/` and a `studio`
+map on the proposal row, advanced by a conditional write on `studio.revision`.
+Accepting a draft publishes it in `publish_version`'s replace mode. User-facing
+behavior: "Editing a proposal in the Ontology designer" in
+`external-docs/content/ontologies.md`.
+
+| Module | Role |
+|---|---|
+| `studio/iris.py` | The namespace's IRI space; IRIs minted from labels with the inducers' rules; the datatypes a range may name |
+| `studio/ops.py` | The 14 typed change ops, their validation, and `restore_triples` (the exact inverse, never accepted from a client) |
+| `studio/draft.py` | S3 keys, revision claim (`If-None-Match`) and conditional commit, opening a draft, the merge a draft and a rebase start from |
+| `studio/changes.py` | Change sets, dry runs, undo, redo and history |
+| `studio/rebase.py` | Rebuilding a draft on the newest version and replaying its user ops |
+| `studio/graph_view.py` | The graph (full or focus view), term detail, term search |
+| `studio/router.py` | Routes under `/ontology/proposals/{proposal_id}/studio`, and the accept preview |
+| `studio/chat_store.py` | The assistant's turns: the per-proposal turn lease, the chat row, the JSONL event files, sweeping a dead turn |
+| `studio/changesets.py` | The change sets the assistant proposes: dry run on proposal, preview with marks, apply (all or some ops, in the same transaction as the revision), discard |
+| `studio/agent_tools.py` | The six tools the agent reads and proposes with; every result is JSON in `<data>`, with `<` escaped |
+| `studio/agent.py` | The Strands agent turn: system prompt, hooks that write the events, the tool and time budgets, conversation memory |
+
+The existing proposal routes meet the draft in `proposals.py`: `/update` and
+`/upload-url` answer 409 `StudioDraftOpen` for a proposal open in the designer,
+`/validate` reads the draft's current revision, `/repair-datatypes` repairs the
+draft as a change set of `replace_datatype` ops, and `/accept` publishes the
+revision named by `expectedRevision` (`PublishRequest.mode = "replace"`).
+
+The assistant runs in this process: `POST .../studio/messages` takes the
+proposal's turn lease (`STUDIOTURN#{proposalId}` under `NAMESPACE#{ns}`), answers
+202 and runs a Strands agent on a daemon thread. Its steps go to
+`proposals/{ns}/{id}/studio/chat/{turnId}.jsonl`, committed by `last_seq` on the
+`STUDIOCHAT` row of the proposal, and the page polls `GET .../studio/events`.
+The agent's only write is `propose_changes`, which stores a pending
+`STUDIOCS#{changeSetId}` row; the user applies it with
+`POST .../changesets/{id}/apply`, which writes a revision with `source = "agent"`.
+`count_active_jobs` counts live turns, so a namespace is not deleted under one.
+
+Checks, queries and competency questions: `checks.py` computes the
+structural findings of a revision and compares it with the source catalog and
+the governed metrics (`GET .../studio/checks`).
+`queries.py` runs the query console (`POST .../studio/queries`): draft SPARQL
+reads the revision's own named graph `{base}/_studio/{ns}/{id}/r{revision}`,
+loaded on first use and named by the proposal's `STUDIOGRAPH` row;
+`query_safety.py` refuses queries that name graphs and injects
+`FROM` itself, and keeps Cypher to the namespace's tenant labels. A newer revision marks the
+older graphs superseded and drops them after a grace period
+(`STUDIO_SUPERSEDED_GRACE_SECONDS`, 120 s), since another request may still read
+them. Accept, cancel, reject and namespace deletion drop the draft graphs and
+close the row, so a load still running cannot record into it. `questions.py` keeps the
+namespace's competency questions (`STUDIOCQ#{id}` under `NAMESPACE#{ns}`); the
+assistant checks one with `run_query` and `check_question`. Queries over the
+database go to the data layer's `/sparql` instead, which runs them through
+serve's VKG pipeline with the caller's grants.
+
+Things to know when changing it:
+
+- Every record under `ops/` stores the *resolved* ops: an `add_*` op carries the
+  IRI it minted, so redo and rebase create that very term or fail, and never mint
+  another.
+- Revision numbers are claimed, not counted, so they can skip. A writer that loses
+  the conditional commit leaves its record and files as an unreferenced gap; they
+  are never deleted (except a lost concurrent open, which discards its own
+  revision 0), and deleting the namespace purges `proposals/{ns}/`.
+- Every write is refused with 409 `ProposalNotEditable` unless the proposal is
+  `pending`, `updated` or `accept_failed`. Opening an existing draft returns it
+  whatever the status.
+- Errors are `HTTPException` with `detail = {code, message, ...}`. A stored change
+  record that does not parse is a 500; only the ops a client sends to
+  `POST .../changes` give 422.
+- A chat event is visible only once the chat row's `last_seq` covers it: readers
+  never return an event past the committed `last_seq` of its turn, so the S3 write
+  that precedes the row update can never show a step twice. A turn whose lease
+  went stale is swept to `failed` on the next read or message, and its worker
+  stops at its next event (`TurnLost`).
+- Applying a change set and committing its revision are one DynamoDB transaction
+  (`draft.commit(also_ops=...)`), so a change set is applied at most once and never
+  after a discard.
+
+Environment variables (all optional; these are the only ones `studio/` reads). The
+three of the assistant's content filter are read for each turn, the others once at
+start-up:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `STUDIO_GRAPH_MAX_CLASSES` | `150` | Above this many classes the graph API serves a focus view. The web app's **Show all classes** button assumes 150 |
+| `STUDIO_GRAPH_MAX_FOCUS_NODES` | `150` | Classes in one focus view |
+| `STUDIO_AGENT_MODEL_ID` | `LLM_MODEL_ID`, else `us.anthropic.claude-sonnet-5` | The assistant's Bedrock model (also its conversation summaries) |
+| `STUDIO_AGENT_MAX_TOOL_CALLS` | `25` | Tool calls in one turn; further calls are cancelled so the assistant answers |
+| `STUDIO_AGENT_TURN_SECONDS` | `300` | Time budget of one turn; the agent is cancelled at it |
+| `RETRIEVAL_GUARDRAIL_ID` | unset | The guardrail the assistant's content filter screens with: the message with the selected terms' labels (in a check, the question) before the model reads it, and each reading tool's result. A blocked message ends the turn unanswered; a blocked result is withheld. Unset (`deny_bedrock`), nothing is screened |
+| `RETRIEVAL_GUARDRAIL_VERSION` | `DRAFT` | The version of that guardrail |
+| `BEDROCK_REGION` | `LLM_REGION`, else `AWS_REGION`, else `AWS_DEFAULT_REGION`, else `us-east-1` | Where the content filter calls the guardrail; the deployment sets it to its own region, where the guardrail and the task's grant on it are |
+| `STUDIO_QUERY_SECONDS` | `20` | Time budget of one console query (Neptune `queryTimeout` hint and client timeout); keep it under API Gateway's 29 s |
+| `STUDIO_TURN_STALE_SECONDS` | `90` | A turn lease without a heartbeat for this long is a dead worker's (heartbeats every 20 s) |
+
 ## Backends
 
 Selected via `WORKBENCH_BACKEND`:
@@ -150,6 +248,14 @@ Selected via `WORKBENCH_BACKEND`:
 > that admits R2RML-mapped classes to the structured-query path. On `na_only`
 > every class is unmapped, so all Tier-2 structured queries fall back to Tier-3.
 > Use `opensearch_neptune` if you need structured querying.
+
+> **Ontology versions are deployed only on `opensearch_neptune`.** Accepting a
+> proposal publishes an immutable ontology version; deploying a version (and
+> rolling back to an older one) requires `WORKBENCH_BACKEND=opensearch_neptune`.
+> On `na_only` an accept still publishes the version, but its automatic deploy is
+> held (`auto_deploy_held`, reason `DEPLOY_FAILED_TO_START`), so the namespace
+> keeps serving what it served before. `scripts/live_induction_run.py` therefore
+> refuses `na_only`.
 
 ## Quick start
 

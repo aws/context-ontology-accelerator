@@ -43,3 +43,26 @@ export function bedrockModelArn(
     ? `arn:aws:bedrock:${region}:${account}:inference-profile/${modelId}`
     : `arn:aws:bedrock:${region}::foundation-model/${modelId}`;
 }
+
+/**
+ * IAM resources that allow `bedrock:InvokeModel` on exactly one model id.
+ *
+ * A cross-region profile is authorized against the profile and against the
+ * foundation model in every region it routes to. The `*` region also matches
+ * the empty region of `arn:aws:bedrock:::foundation-model/<model>`, which a
+ * `global.` profile needs.
+ */
+export function bedrockInvokeModelResources(
+  modelId: string,
+  region: string,
+  account: string,
+): string[] {
+  if (!isInferenceProfileId(modelId)) {
+    return [bedrockModelArn(modelId, region, account)];
+  }
+  const foundationModelId = modelId.slice(modelId.indexOf(".") + 1);
+  return [
+    bedrockModelArn(modelId, region, account),
+    `arn:aws:bedrock:*::foundation-model/${foundationModelId}`,
+  ];
+}

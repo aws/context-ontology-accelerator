@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from coa_serve import role_resolver
+from coa_serve.exceptions import ServeError
 from coa_serve.role_resolver import ResolvedProfile, resolve_profile
 
 _NS = "ns-123"
@@ -48,16 +49,14 @@ def _mock_dao(items_by_pk):
 
 @pytest.mark.unit
 class TestResolveProfileNoTable:
-    def test_returns_minimal_profile_when_no_table_configured(self):
-        with patch.object(role_resolver, "_RRM_TABLE", ""):
-            resolved = resolve_profile("alice@x.com", ["Admin"], namespace=_NS)
-        assert resolved.user_id == "alice@x.com"
-        assert resolved.groups == ["Admin"]
-        assert resolved.global_roles == []
-        assert resolved.resource_roles == []
-        assert resolved.table_allowlist is None
-        assert resolved.column_denylist is None
-        assert resolved.allowed_metrics is None
+    def test_missing_grant_table_fails_closed_even_for_admin_group(self):
+        from coa_serve.exceptions import GrantUnreadableError
+
+        with (
+            patch.dict("os.environ", {"RRM_TABLE_NAME": ""}),
+            pytest.raises(GrantUnreadableError),
+        ):
+            resolve_profile("alice@x.com", ["Admin"], namespace=_NS)
 
 
 @pytest.mark.unit
@@ -66,7 +65,7 @@ class TestResolveProfileDaoConfig:
         """resolve_profile is on the synchronous request path, so it must fail fast."""
         dao_cls = MagicMock(return_value=_mock_dao({}))
         with (
-            patch.object(role_resolver, "_RRM_TABLE", "rrm"),
+            patch.dict("os.environ", {"RRM_TABLE_NAME": "rrm"}),
             patch.object(role_resolver, "DynamoDBDAO", dao_cls),
         ):
             resolve_profile("alice@x.com", [], namespace=_NS)
@@ -74,6 +73,23 @@ class TestResolveProfileDaoConfig:
         config = dao_cls.call_args.kwargs["config"]
         assert config.read_timeout == 8
         assert config.retries["max_attempts"] == 2
+
+
+@pytest.mark.unit
+def test_the_grant_table_is_read_when_resolving_as_the_metric_api_reads_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One reader of RRM_TABLE_NAME, at call time: a table configured after import is the table read."""
+    dao_cls = MagicMock(return_value=_mock_dao({}))
+    monkeypatch.setenv("RRM_TABLE_NAME", "rrm-configured-later")
+    with patch.object(role_resolver, "DynamoDBDAO", dao_cls):
+        resolve_profile("alice@x.com", [], namespace=_NS)
+    assert dao_cls.call_args.args[0] == "rrm-configured-later"
+    monkeypatch.setenv("RRM_TABLE_NAME", "")
+    dao_cls.reset_mock()
+    from coa_serve.exceptions import GrantUnreadableError
+
+    with pytest.raises(GrantUnreadableError):
+        resolve_profile("alice@x.com", ["Admin"], namespace=_NS)
+    dao_cls.assert_not_called()
 
 
 @pytest.mark.unit
@@ -89,7 +105,7 @@ class TestResolveProfileRoles:
             ],
         }
         with (
-            patch.object(role_resolver, "_RRM_TABLE", "rrm"),
+            patch.dict("os.environ", {"RRM_TABLE_NAME": "rrm"}),
             patch.object(role_resolver, "DynamoDBDAO", return_value=_mock_dao(items)),
         ):
             resolved = resolve_profile("alice@x.com", ["Admin"], namespace=_NS)
@@ -107,7 +123,7 @@ class TestResolveProfileRoles:
         dao = MagicMock()
         dao.query_all.side_effect = RuntimeError("ddb down")
         with (
-            patch.object(role_resolver, "_RRM_TABLE", "rrm"),
+            patch.dict("os.environ", {"RRM_TABLE_NAME": "rrm"}),
             patch.object(role_resolver, "DynamoDBDAO", return_value=dao),
             pytest.raises(RuntimeError, match="ddb down"),
         ):
@@ -116,7 +132,7 @@ class TestResolveProfileRoles:
     def test_no_namespace_skips_data_restriction_merge(self):
         items = {"User::alice@x.com": [{"role": "platform-admin", "resourceId": "GLOBAL"}]}
         with (
-            patch.object(role_resolver, "_RRM_TABLE", "rrm"),
+            patch.dict("os.environ", {"RRM_TABLE_NAME": "rrm"}),
             patch.object(role_resolver, "DynamoDBDAO", return_value=_mock_dao(items)),
         ):
             resolved = resolve_profile("alice@x.com", [], namespace="")
@@ -127,7 +143,7 @@ class TestResolveProfileRoles:
         """Grants are keyed by URL-encoded principal keys, so lookups must encode too."""
         dao = _mock_dao({})
         with (
-            patch.object(role_resolver, "_RRM_TABLE", "rrm"),
+            patch.dict("os.environ", {"RRM_TABLE_NAME": "rrm"}),
             patch.object(role_resolver, "DynamoDBDAO", return_value=dao),
         ):
             resolve_profile("foo+123@x.com", ["group/eng"], namespace=_NS)
@@ -144,7 +160,7 @@ class TestResolveProfileRoles:
         """
         dao = _mock_dao({"User::u": [{"role": "data-analyst", "resourceId": _NS}]})
         with (
-            patch.object(role_resolver, "_RRM_TABLE", "rrm"),
+            patch.dict("os.environ", {"RRM_TABLE_NAME": "rrm"}),
             patch.object(role_resolver, "DynamoDBDAO", return_value=dao),
         ):
             resolve_profile("u", [], namespace=_NS)
@@ -167,7 +183,7 @@ class TestResolveProfileEmailFallback:
             "User::alice@x.com": [{"role": "namespace-owner", "resourceId": _NS}],
         }
         with (
-            patch.object(role_resolver, "_RRM_TABLE", "rrm"),
+            patch.dict("os.environ", {"RRM_TABLE_NAME": "rrm"}),
             patch.object(role_resolver, "DynamoDBDAO", return_value=_mock_dao(items)),
         ):
             resolved = resolve_profile("uuid-1234", [], namespace=_NS, email="alice@x.com")
@@ -175,31 +191,32 @@ class TestResolveProfileEmailFallback:
         roles = {rr["role"] for rr in resolved.resource_roles}
         assert roles == {"namespace-maintainer", "namespace-owner"}
 
-    def test_email_keyed_grant_resolves_for_uuid_sub(self):
-        """A sub with no grants still resolves the email-keyed grant."""
-        items = {"User::alice@x.com": [{"role": "namespace-owner", "resourceId": _NS}]}
+    @pytest.mark.parametrize(
+        ("value_0", "role", "email", "case_role"),
+        [
+            # The regression this fix targets: sub finds nothing, email finds the grant.
+            pytest.param(
+                "User::alice@x.com",
+                "namespace-owner",
+                "alice@x.com",
+                "namespace-owner",
+                id="email_keyed_grant_resolves_for_uuid_sub",
+            ),
+            # The email key must go through sanitize_principal_key like the sub key.
+            pytest.param(
+                "User::foo%2B123@x.com", "data-analyst", "foo+123@x.com", "data-analyst", id="email_lookup_is_encoded"
+            ),
+        ],
+    )
+    def test_resolve_profile(self, value_0, role, email, case_role):
+        items = {value_0: [{"role": role, "resourceId": _NS}]}
         with (
-            patch.object(role_resolver, "_RRM_TABLE", "rrm"),
+            patch.dict("os.environ", {"RRM_TABLE_NAME": "rrm"}),
             patch.object(role_resolver, "DynamoDBDAO", return_value=_mock_dao(items)),
         ):
-            resolved = resolve_profile("uuid-1234", [], namespace=_NS, email="alice@x.com")
+            resolved = resolve_profile("uuid-1234", [], namespace=_NS, email=email)
 
-        assert {"role": "namespace-owner", "resourceUID": _NS} in resolved.resource_roles
-
-    def test_email_lookup_is_encoded(self):
-        """The email key must go through sanitize_principal_key like the sub key.
-
-        The grant is seeded under the ENCODED key only, so a raw-key lookup
-        resolves nothing.
-        """
-        items = {"User::foo%2B123@x.com": [{"role": "data-analyst", "resourceId": _NS}]}
-        with (
-            patch.object(role_resolver, "_RRM_TABLE", "rrm"),
-            patch.object(role_resolver, "DynamoDBDAO", return_value=_mock_dao(items)),
-        ):
-            resolved = resolve_profile("uuid-1234", [], namespace=_NS, email="foo+123@x.com")
-
-        assert {"role": "data-analyst", "resourceUID": _NS} in resolved.resource_roles
+        assert {"role": case_role, "resourceUID": _NS} in resolved.resource_roles
 
     def test_no_duplicate_roles_when_email_equals_user_id(self):
         """When user_id IS the email (no-JWT fallback), the key must not be queried
@@ -207,7 +224,7 @@ class TestResolveProfileEmailFallback:
         """
         items = {"User::alice@x.com": [{"role": "namespace-owner", "resourceId": _NS}]}
         with (
-            patch.object(role_resolver, "_RRM_TABLE", "rrm"),
+            patch.dict("os.environ", {"RRM_TABLE_NAME": "rrm"}),
             patch.object(role_resolver, "DynamoDBDAO", return_value=_mock_dao(items)),
         ):
             resolved = resolve_profile("alice@x.com", [], namespace=_NS, email="alice@x.com")
@@ -220,7 +237,7 @@ class TestResolveProfileEmailFallback:
         """
         items = {"User::": [{"role": "platform-admin", "resourceId": "GLOBAL"}]}
         with (
-            patch.object(role_resolver, "_RRM_TABLE", "rrm"),
+            patch.dict("os.environ", {"RRM_TABLE_NAME": "rrm"}),
             patch.object(role_resolver, "DynamoDBDAO", return_value=_mock_dao(items)),
         ):
             resolved = resolve_profile("uuid-1234", [], namespace=_NS, email="")
@@ -233,7 +250,7 @@ class TestResolveProfileEmailFallback:
         grant rows still resolves to zero roles (Cedar then fails closed).
         """
         with (
-            patch.object(role_resolver, "_RRM_TABLE", "rrm"),
+            patch.dict("os.environ", {"RRM_TABLE_NAME": "rrm"}),
             patch.object(role_resolver, "DynamoDBDAO", return_value=_mock_dao({})),
         ):
             resolved = resolve_profile("uuid-1234", [], namespace=_NS, email="nobody@x.com")
@@ -245,7 +262,7 @@ class TestResolveProfileEmailFallback:
         """An email-keyed grant on a different namespace must not leak into this one."""
         items = {"User::alice@x.com": [{"role": "namespace-owner", "resourceId": "other-ns"}]}
         with (
-            patch.object(role_resolver, "_RRM_TABLE", "rrm"),
+            patch.dict("os.environ", {"RRM_TABLE_NAME": "rrm"}),
             patch.object(role_resolver, "DynamoDBDAO", return_value=_mock_dao(items)),
         ):
             resolved = resolve_profile("uuid-1234", [], namespace=_NS, email="alice@x.com")
@@ -260,7 +277,7 @@ class TestResolveProfileEmailFallback:
 class TestMergeDataRestrictions:
     def _resolve(self, items):
         with (
-            patch.object(role_resolver, "_RRM_TABLE", "rrm"),
+            patch.dict("os.environ", {"RRM_TABLE_NAME": "rrm"}),
             patch.object(role_resolver, "DynamoDBDAO", return_value=_mock_dao({"User::u": items})),
         ):
             return resolve_profile("u", [], namespace=_NS)
@@ -401,7 +418,7 @@ class TestRestrictionsAccumulate:
     @staticmethod
     def _resolve(items):
         with (
-            patch.object(role_resolver, "_RRM_TABLE", "rrm"),
+            patch.dict("os.environ", {"RRM_TABLE_NAME": "rrm"}),
             patch.object(role_resolver, "DynamoDBDAO", return_value=_mock_dao({"User::bob@x.com": items})),
         ):
             return role_resolver.resolve_profile("bob@x.com", [], namespace="ns-a")
@@ -447,9 +464,57 @@ class TestRestrictionsAccumulate:
 
     def test_other_namespaces_are_unaffected(self):
         with (
-            patch.object(role_resolver, "_RRM_TABLE", "rrm"),
+            patch.dict("os.environ", {"RRM_TABLE_NAME": "rrm"}),
             patch.object(role_resolver, "DynamoDBDAO", return_value=_mock_dao({"User::bob@x.com": [self.DENY_SSN]})),
         ):
             resolved = role_resolver.resolve_profile("bob@x.com", [], namespace="ns-OTHER")
 
         assert resolved.column_denylist is None
+
+
+@pytest.mark.unit
+class TestResolveProfileUnreadableGrant:
+    """A namespace grant whose restriction is not the list (or table map of lists) the merge reads fails closed.
+
+    A DynamoDB String Set reads back as a Python set, which the merge used to skip as "not declared", leaving the
+    caller unrestricted where metric-service refuses the same grant with a 503.
+    """
+
+    @pytest.mark.parametrize(
+        "grant",
+        [
+            {"allowedMetrics": {"revenue"}},
+            {"allowedMetrics": "revenue"},
+            {"tableAllowlist": {"orders"}},
+            {"columnDenylist": {"orders": {"ssn"}}},
+            {"columnDenylist": ["orders.ssn"]},
+        ],
+        ids=["metrics-string-set", "metrics-text", "tables-string-set", "columns-string-set", "columns-list"],
+    )
+    def test_an_unreadable_restriction_fails_closed(self, grant):
+        items = {"User::alice@x.com": [{"role": "namespace-viewer", "resourceId": _NS, **grant}]}
+        with (
+            patch.dict("os.environ", {"RRM_TABLE_NAME": "rrm"}),
+            patch.object(role_resolver, "DynamoDBDAO", return_value=_mock_dao(items)),
+            pytest.raises(ServeError) as refused,
+        ):
+            resolve_profile("alice@x.com", [], namespace=_NS)
+        assert refused.value.status_code == 503
+
+    def test_the_same_restrictions_as_lists_still_read(self):
+        grant = {"allowedMetrics": ["revenue"], "tableAllowlist": ["orders"], "columnDenylist": {"orders": ["ssn"]}}
+        items = {"User::alice@x.com": [{"role": "namespace-viewer", "resourceId": _NS, **grant}]}
+        with (
+            patch.dict("os.environ", {"RRM_TABLE_NAME": "rrm"}),
+            patch.object(role_resolver, "DynamoDBDAO", return_value=_mock_dao(items)),
+        ):
+            resolved = resolve_profile("alice@x.com", [], namespace=_NS)
+        assert (resolved.allowed_metrics, resolved.table_allowlist) == (["revenue"], ["orders"])
+
+    def test_another_namespaces_grant_is_not_read(self):
+        items = {"User::alice@x.com": [{"role": "namespace-viewer", "resourceId": "other", "allowedMetrics": {"x"}}]}
+        with (
+            patch.dict("os.environ", {"RRM_TABLE_NAME": "rrm"}),
+            patch.object(role_resolver, "DynamoDBDAO", return_value=_mock_dao(items)),
+        ):
+            assert resolve_profile("alice@x.com", [], namespace=_NS).allowed_metrics is None

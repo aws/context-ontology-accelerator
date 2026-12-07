@@ -1,0 +1,74 @@
+{
+  "question": "How many households have a YouTube app affinity above 0.8?",
+  "result": {
+    "confidence": {
+      "rationale": "Deterministic: COA EvaluateMetrics",
+      "score": 1.0
+    },
+    "guardrailBlocked": false,
+    "metadata": {
+      "answerExecutions": 1,
+      "engine": "COA EvaluateMetrics",
+      "engineStatus": "ok",
+      "modelId": "none",
+      "namespace": "224f8966-246c-4d6f-beba-d601478660ee",
+      "principal": "alice@example.com",
+      "queryLanguage": "SPARQL",
+      "route": "POST /namespaces/{namespaceId}/evaluate-metrics",
+      "structuredRequest": "sample prompt"
+    },
+    "partial": false,
+    "resultRows": [
+      {
+        "member_count": 9
+      }
+    ],
+    "sparqlGenerated": "SELECT (COUNT(DISTINCT ?member) AS ?count) (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE {\n  GRAPH <https://example.test/affinity/graph> {\n    ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> .\n    FILTER EXISTS { VALUES (?c0_v1 ?c0_v3) { (<https://example.test/affinity/id/app/youtube> \"0.8\"^^<http://www.w3.org/2001/XMLSchema#decimal>) } ?member <https://example.test/affinity/schema/appAffinity> ?c0_v0 . ?c0_v0 <https://example.test/affinity/schema/target> ?c0_v1 . ?c0_v0 <https://example.test/affinity/schema/score> ?c0_v4 . FILTER (isNumeric(?c0_v4) && ?c0_v4 > ?c0_v3) }\n  }\n}\nLIMIT 1",
+    "synthesizedAnswer": "member_count: 9",
+    "tier": 1.0,
+    "trace": [
+      {
+        "detail": {
+          "call": {
+            "entity": "household",
+            "metrics": [
+              "member_count"
+            ],
+            "segments": [
+              {
+                "params": {
+                  "app": "https://example.test/affinity/id/app/youtube",
+                  "minScore": 0.8
+                },
+                "segment": "appAffinity"
+              }
+            ]
+          },
+          "segments": [
+            "appAffinity"
+          ],
+          "spans": [
+            "youtube"
+          ]
+        },
+        "durationMs": 0,
+        "status": "success",
+        "step": "t1.graph_match"
+      },
+      {
+        "detail": {
+          "answerExecutions": 1,
+          "engine": "COA EvaluateMetrics",
+          "engineStatus": "ok",
+          "httpStatus": 200,
+          "principal": "alice@example.com",
+          "route": "POST /namespaces/{namespaceId}/evaluate-metrics"
+        },
+        "durationMs": 0,
+        "status": "success",
+        "step": "t1.evaluate",
+        "toolUsed": "coa-evaluate-metrics"
+      }
+    ]
+  }
+}

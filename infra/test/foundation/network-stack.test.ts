@@ -450,7 +450,6 @@ describe("NetworkStack", () => {
   });
 
   describe("SPARQL source egress", () => {
-    const GRAPH_ON = { graph_sources: "on" };
     const sparqlSgs = (template: Template) =>
       Object.values(template.findResources("AWS::EC2::SecurityGroup")).filter(
         (r: any) =>
@@ -458,23 +457,12 @@ describe("NetworkStack", () => {
           "Graph source SPARQL endpoint egress security group",
       );
 
-    it("keeps an inert SPARQL egress SG, with no 8182 peer rule, when graph sources are off", () => {
-      const template = buildStack({
-        jdbc_peer_vpc_id: "vpc-0peer123",
-        jdbc_peer_cidrs: "10.50.0.0/16",
-      });
-      // Kept so turning the switch off never drops an export in use; see
-      // graph-sources-switch-exports.test.ts.
-      expect(sparqlSgs(template)).toHaveLength(1);
-      expect(JSON.stringify(template.toJSON())).not.toContain("RDF_SPARQL");
-    });
-
-    it("creates the SPARQL egress SG when graph sources are on", () => {
-      expect(sparqlSgs(buildStack(GRAPH_ON))).toHaveLength(1);
+    it("creates the SPARQL egress SG", () => {
+      expect(sparqlSgs(buildStack())).toHaveLength(1);
     });
 
     it("opens only 8182 egress, to the VPC CIDR, on a dedicated SG", () => {
-      const template = buildStack(GRAPH_ON);
+      const template = buildStack();
       const sg = Object.values(
         template.findResources("AWS::EC2::SecurityGroup"),
       ).find(
@@ -496,7 +484,6 @@ describe("NetworkStack", () => {
 
     it("adds 8182 egress to each peered and transit-gateway CIDR", () => {
       const template = buildStack({
-        ...GRAPH_ON,
         jdbc_peer_vpc_id: "vpc-0peer123",
         jdbc_peer_cidrs: "10.50.0.0/16,10.51.0.0/16",
         jdbc_tgw_id: "tgw-0abc",
@@ -522,7 +509,7 @@ describe("NetworkStack", () => {
     });
 
     it("leaves the shared Lambda SG without a public 8182 rule", () => {
-      const template = buildStack(GRAPH_ON);
+      const template = buildStack();
       const lambdaSg = Object.values(
         template.findResources("AWS::EC2::SecurityGroup"),
       ).find(
@@ -689,5 +676,108 @@ describe("validateVpcCidr", () => {
         peerCidrs: ["10.41.0.0/16"],
       }),
     ).not.toThrow();
+  });
+});
+
+describe("NetworkStack vpc_subnet_ids pinning", () => {
+  const VPC_ID = "vpc-0123456789abcdef0";
+
+  // What `Vpc.fromLookup` reads from the context: a small primary block plus
+  // larger subnets from secondary blocks.
+  const LOOKUP = {
+    vpcId: VPC_ID,
+    vpcCidrBlock: "10.0.0.0/24",
+    availabilityZones: ["us-east-1a", "us-east-1b"],
+    subnetGroups: [
+      {
+        name: "Private",
+        type: "Private",
+        subnets: [
+          ["subnet-0a1", "10.0.0.0/26", "us-east-1a"],
+          ["subnet-0b1", "10.0.0.64/26", "us-east-1b"],
+          ["subnet-0a2", "10.1.4.0/24", "us-east-1a"],
+          ["subnet-0b2", "10.1.5.0/24", "us-east-1b"],
+          ["subnet-0c3", "100.64.0.0/24", "us-east-1a"],
+        ].map(([subnetId, cidr, availabilityZone]) => ({
+          subnetId,
+          cidr,
+          availabilityZone,
+          routeTableId: `rtb-${subnetId}`,
+        })),
+      },
+    ],
+  };
+
+  /** Context key the VPC lookup reads, taken from a placeholder synth. */
+  function lookupKey(): string {
+    const app = new cdk.App({
+      context: { ...IMPORTED_VPC, vpc_id: VPC_ID },
+    });
+    new NetworkStack(app, "Probe", { env: TEST_ENV });
+    const missing = app.synth().manifest.missing ?? [];
+    const lookup = missing.find((m) => m.provider === "vpc-provider");
+    if (!lookup) {
+      throw new Error("expected a pending VPC lookup");
+    }
+    return lookup.key;
+  }
+
+  function importedNetwork(
+    subnetIds: string | undefined,
+    seedLookup = true,
+  ): NetworkStack {
+    const app = new cdk.App({
+      context: {
+        ...IMPORTED_VPC,
+        vpc_id: VPC_ID,
+        ...(subnetIds === undefined ? {} : { vpc_subnet_ids: subnetIds }),
+        ...(seedLookup ? { [lookupKey()]: LOOKUP } : {}),
+      },
+    });
+    return new NetworkStack(app, "TestNetwork", { env: TEST_ENV });
+  }
+
+  /** Subnet IDs the stack publishes for workloads outside this app. */
+  function publishedSubnetIds(network: NetworkStack): unknown {
+    const params = Template.fromStack(network).findResources(
+      "AWS::SSM::Parameter",
+      {
+        Properties: {
+          Name: Match.stringLikeRegexp("/network/private-subnet-ids$"),
+        },
+      },
+    );
+    return Object.values(params).map((p) => p.Properties.Value);
+  }
+
+  it("keeps every looked-up private subnet without vpc_subnet_ids", () => {
+    const network = importedNetwork(undefined);
+    expect(network.vpc.vpcCidrBlock).toBe("10.0.0.0/24");
+    expect(publishedSubnetIds(network)).toEqual([
+      "subnet-0a1,subnet-0b1,subnet-0a2,subnet-0b2,subnet-0c3",
+    ]);
+  });
+
+  it("pins workloads to the listed subnets and keeps the primary CIDR", () => {
+    const network = importedNetwork("subnet-0a2, subnet-0b2");
+    expect(network.vpc.vpcId).toBe(VPC_ID);
+    expect(network.vpc.vpcCidrBlock).toBe("10.0.0.0/24");
+    expect(network.vpc.availabilityZones).toEqual(["us-east-1a", "us-east-1b"]);
+    expect(publishedSubnetIds(network)).toEqual(["subnet-0a2,subnet-0b2"]);
+  });
+
+  it("throws when a listed subnet is not a private subnet of the VPC", () => {
+    expect(() => importedNetwork("subnet-0a2,subnet-0zz")).toThrow(
+      /matched 1 private subnet\(s\) in VPC vpc-0123456789abcdef0/,
+    );
+  });
+
+  it("skips pinning on the placeholder pass before the lookup resolves", () => {
+    expect(() => importedNetwork("subnet-0zz", false)).not.toThrow();
+  });
+
+  it("pins subnets from unrelated secondary CIDR blocks", () => {
+    const network = importedNetwork("subnet-0a2,subnet-0c3");
+    expect(publishedSubnetIds(network)).toEqual(["subnet-0a2,subnet-0c3"]);
   });
 });

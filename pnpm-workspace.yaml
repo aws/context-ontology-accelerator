@@ -3,6 +3,7 @@ packages:
   - "packages/web-app"
   - "packages/mcp-proxy"
   - "infra"
+  - "examples/affinity-graph"
   - "tests/cdk"
   - "benchmarks/dashboard"
   - "benchmarks/external-comparators"
@@ -88,9 +89,10 @@ overrides:
   react-router: 7.18.4
   react-router-dom: 7.18.4
   tmp: 0.2.7
-  # vite 6.4.4 — launch-editor command-injection / fs.allow bypass fixes in the
-  # dev server (GHSA, HIGH). Same minor line as web-app's ^6.4.3.
-  vite: 6.4.4
+  # vite 6.4.5 — launch-editor command-injection / fs.allow bypass fixes in the
+  # dev server (GHSA, HIGH), plus an HTML-entity server.fs bypass fixed in 6.4.5
+  # (GHSA-8g5g-mxqh-grgj / CVE-2026-118662, MEDIUM). Same minor line as web-app's ^6.4.3.
+  vite: 6.4.5
   ws: 8.21.0
   # Dependabot CVE transitive bumps (upgrade-only; scoped to avoid cross-major downgrades)
   nanoid@3: 3.3.19
@@ -109,6 +111,10 @@ overrides:
   # source-map-js <1.2.2 — event-loop DoS (GHSA-68fv-2mgg-jv7q, HIGH). Transitive
   # via vite/postcss in web-app. 1.2.2 is the patched floor; same major.
   "source-map-js@<1.2.2": 1.2.2
+  # fast-xml-parser <5.12.0 — ReDoS in the DOCTYPE/entity parser
+  # (GHSA-474x-hrwr-fgx4 / CVE-2026-126066, LOW). Transitive via @aws-sdk/xml-builder
+  # (loose ^5 range). 5.12.0 is the patched floor; same major.
+  "fast-xml-parser@<5.12.0": 5.12.0
   # handlebars <4.7.10 — critical RCE (GHSA-p8wg-vrv2-v86f, GHSA-8r5x-fm3f-whwj); via ts-jest.
   "handlebars@<4.7.10": 4.7.10
   # sprintf-js <=1.1.3 — DoS via unbounded padding (GHSA-hp3w-g68c-fv3c), no patched

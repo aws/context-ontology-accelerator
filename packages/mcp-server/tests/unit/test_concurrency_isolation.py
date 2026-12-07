@@ -33,8 +33,8 @@ class TestConcurrencyIsolation:
         profile_b = {"namespace": "hr", "userId": "user-b", "globalRoles": ["viewer"]}
 
         await asyncio.gather(
-            execute_query(mock_cm, "revenue", "sales", profile_a, "token-a"),
-            execute_query(mock_cm, "headcount", "hr", profile_b, "token-b"),
+            execute_query(mock_cm, "revenue", "sales", profile_a, "token-a", request_id="req-a"),
+            execute_query(mock_cm, "headcount", "hr", profile_b, "token-b", request_id="req-b"),
         )
 
         assert len(captured_calls) == 2

@@ -105,6 +105,26 @@ class TestUpdateNamespace:
 
         assert resp["statusCode"] == 400
 
+    def test_namespace_removed_before_updated_item_is_read(self):
+        from coa_control_plane.namespace.update_handler import handler
+
+        dao = MagicMock()
+        dao.get.side_effect = [_NS_ITEM, None]
+        with patch(f"{MODULE}._get_ns_dao", return_value=dao):
+            resp = handler(
+                {
+                    "pathParameters": {"namespaceId": _NS_ITEM["namespaceId"]},
+                    "body": json.dumps({"displayName": "New Name"}),
+                    "httpMethod": "PUT",
+                    "resource": "/namespaces/{namespaceId}",
+                },
+                None,
+            )
+
+        assert resp["statusCode"] == 404
+        assert json.loads(resp["body"])["message"] == "Namespace not found"
+        dao.update.assert_called_once()
+
 
 @pytest.mark.unit
 class TestNamespaceLanguageImmutable:

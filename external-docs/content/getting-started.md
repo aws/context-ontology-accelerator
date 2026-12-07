@@ -63,11 +63,12 @@ All stacks use context-driven configuration via `CoaStack` base class:
 | `project_tag`              | `semantic-context` | AWS `Project` tag value                                        |
 | `vpc_id`                   | (none)             | Import an existing VPC instead of creating one. See [Deploying into an existing VPC](deploying.md#deploying-into-an-existing-vpc) |
 | `aoss_vpc_endpoint_id`     | (none)             | Required with `vpc_id`: the VPC's OpenSearch Serverless `aoss-data` interface endpoint |
+| `vpc_subnet_ids`           | (none)             | With `vpc_id`: comma-separated private subnet IDs to pin every workload to, e.g. larger secondary-CIDR subnets when the VPC's primary subnets are too small. JDBC sources outside the primary CIDR block need their ranges in `jdbc_peer_cidrs` |
 | `aoss_max_ocu`             | `96`               | Max OCU capacity for OpenSearch Serverless (indexing + search); `SCL_AOSS_MAX_OCU` with `make deploy-dev` |
 | `aoss_min_ocu`             | `2`                | Min OCU capacity for OpenSearch Serverless (indexing + search); `SCL_AOSS_MIN_OCU` with `make deploy-dev`. Set to `0` for scale-to-zero — see below |
 | `api_throttle_rate_limit`  | `50`               | API Gateway stage requests-per-second rate limit               |
 | `api_throttle_burst_limit` | `100`              | API Gateway stage burst capacity                               |
-| `lambda_reserved_concurrency` | `5`             | Reserved concurrency for the VKG-reload and doc-preprocessing Lambdas; `0` disables reserving (needed on reduced Lambda-quota accounts) |
+| `lambda_reserved_concurrency` | `5`             | Reserved concurrency for the VKG-reload Lambda; `0` disables reserving (needed on reduced Lambda-quota accounts) |
 | `serve_nl2sql_graph_expand` | (unset — on)    | Tier-2 flat NL→SQL ontology foreign-key expansion; `false` turns it off. See [Deploying](deploying.md#tier-2-nlsql-ontology-foreign-key-expansion) |
 | `serve_nl2sql_graph_expand_max_tables` | (unset — `8`) | How many walked tables the expansion may append to the NL→SQL prompt; `0` appends none |
 | `prefer_ipv4`              | `true`             | Python service images prefer IPv4 over IPv6; `false` keeps the IPv6-first order. See [Deploying](deploying.md#ipv4-preference-in-the-service-images) |

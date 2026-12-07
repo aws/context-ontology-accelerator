@@ -22,10 +22,13 @@ from coa_serve.tier2.sql_firewall import FirewallResult
 from coa_serve.tier2.strategy import StrategyContext, StrategyOption
 from coa_serve.trace import TraceCollector
 
+from .sparql_fakes import CLAIM_PK as _CLAIM_PK
+from .sparql_fakes import NEPTUNE_HOST as _HOST
+from .sparql_fakes import graph_source as _source
+
 pytestmark = pytest.mark.unit
 
 _NS = "ns-graph"
-_HOST = "db.cluster-abc.us-east-1.neptune.amazonaws.com"
 _G = "https://example.test/ns/acme/data"
 _SPARQL = "PREFIX ex: <http://example.org/o#>\nSELECT ?ticket ?title WHERE { ?ticket a ex:Ticket ; ex:title ?title }"
 
@@ -45,19 +48,6 @@ def _platform_cluster(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 _NS_ID = "ns-graph-id"
-_CLAIM_PK = "GRAPHCLUSTER#us-east-1#cluster-RES1"
-
-
-def _source(source_id="src-g1", *, sub_type="RDF_SPARQL", queryable=True, status=None, **config):
-    return {
-        "sourceId": source_id,
-        "namespaceId": _NS_ID,
-        "graphClusterClaim": _CLAIM_PK,
-        "sourceSubType": sub_type,
-        "queryable": queryable,
-        "status": status or ("APPROVED" if queryable else "REGISTERED"),
-        "configuration": json.dumps({"store": "neptune", "dataEndpoint": _HOST, **config}),
-    }
 
 
 def _translation(sparql=_SPARQL, *, valid=True, classes=None, steps=None):
@@ -212,6 +202,13 @@ class TestRouting:
         h = _Harness(sole=None)
         assert await h.resolve() is None
         assert h.steps()["t2.sparql.failed"].detail["reason"] == "sparql_strategy_no_data_endpoint"
+
+    async def test_a_registry_outage_is_traced_apart_from_a_missing_endpoint(self):
+        """A throttled sources table is no endpoint to query, but the trace names the outage, not a missing source."""
+        h = _Harness(sole=_source("src-only"))
+        h.registry.find_sole_graph_source.side_effect = RuntimeError("throttled")
+        assert await h.resolve() is None
+        assert h.steps()["t2.sparql.failed"].detail["reason"] == "sparql_registry_unavailable"
         h.client.query.assert_not_awaited()
 
     @pytest.mark.parametrize("pinned", [False, True], ids=["sole-source", "pinned-source"])
@@ -488,7 +485,7 @@ class TestBindingsToRows:
 
 
 class TestNoLeakOnEndpointFailure:
-    """MAIN_CATCHUP_SEC MC-1: a SPARQL endpoint failure reaches every caller's trace without its error text.
+    """A SPARQL endpoint failure reaches every caller's trace without its error text.
 
     The httpx message names the cluster endpoint URL (and can carry more). The trace step gets a generic message
     (client_error_detail: the exception type) plus a correlation id; the text goes to the log only, with the same id.

@@ -1,0 +1,122 @@
+{
+  "captured": "2026-10-21 from the coa-dev EvaluateMetrics route (metric Lambda at 64f4265), demo user's id token",
+  "replies": {
+    "sql_single": {
+      "call": {
+        "entity": "household",
+        "metrics": ["member_count"],
+        "segments": [
+          {"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": 0.8}}
+        ]
+      },
+      "status": 200,
+      "body": {
+        "status": "ok",
+        "value": 9,
+        "answerExecutions": 1,
+        "query": "SELECT COUNT(DISTINCT f.household_id) AS member_count\nFROM households f\nWHERE EXISTS (SELECT 1 FROM app_scores s0 WHERE s0.household_id = f.household_id AND s0.target = 'https://example.test/affinity/id/app/youtube' AND s0.score > CAST('0.8' AS DECIMAL(1, 1)))"
+      }
+    },
+    "sql_grouped": {
+      "call": {
+        "entity": "household",
+        "metrics": ["member_count"],
+        "segments": [
+          {"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": 0.5}},
+          {"segment": "genreAffinity", "params": {"genre": "https://example.test/affinity/id/genre/sports", "minScore": 0.5}}
+        ],
+        "groupBy": [{"field": "households.dma"}]
+      },
+      "status": 200,
+      "body": {
+        "status": "ok",
+        "groups": [
+          {"key": "Hill Country", "value": 1},
+          {"key": "Lakeside", "value": 2},
+          {"key": "Metro East", "value": 1},
+          {"key": "Metro West", "value": 2}
+        ],
+        "answerExecutions": 1,
+        "query": "SELECT GROUPING(f.dma) AS is_total, f.dma AS group_key, COUNT(DISTINCT f.household_id) AS member_count\nFROM households f\nWHERE EXISTS (SELECT 1 FROM app_scores s0 WHERE s0.household_id = f.household_id AND s0.target = 'https://example.test/affinity/id/app/youtube' AND s0.score > CAST('0.5' AS DECIMAL(1, 1))) AND EXISTS (SELECT 1 FROM genre_scores s1 WHERE s1.household_id = f.household_id AND s1.target = 'https://example.test/affinity/id/genre/sports' AND s1.score > CAST('0.5' AS DECIMAL(1, 1)))\nGROUP BY GROUPING SETS ((f.dma), ())\nORDER BY is_total DESC, group_key NULLS LAST\nLIMIT 1002"
+      }
+    },
+    "sql_refusal": {
+      "call": {
+        "entity": "household",
+        "metrics": ["member_count"],
+        "segments": [
+          {"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": 0.8}},
+          {"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": 0.8}},
+          {"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": 0.8}},
+          {"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": 0.8}},
+          {"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": 0.8}},
+          {"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": 0.8}},
+          {"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": 0.8}},
+          {"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": 0.8}},
+          {"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": 0.8}}
+        ]
+      },
+      "status": 200,
+      "body": {"status": "refused", "code": "unsupported_composition", "answerExecutions": 0, "profileVersion": "0.1.0"}
+    },
+    "graph_single": {
+      "call": {
+        "entity": "household",
+        "metrics": ["member_count"],
+        "segments": [
+          {"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": 0.8}}
+        ]
+      },
+      "status": 200,
+      "body": {
+        "status": "ok",
+        "value": 9,
+        "answerExecutions": 1,
+        "query": "SELECT (COUNT(DISTINCT ?member) AS ?count) (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE {\n  GRAPH <https://example.test/affinity/graph> {\n    ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> .\n    FILTER EXISTS { VALUES (?c0_v1 ?c0_v3) { (<https://example.test/affinity/id/app/youtube> \"0.8\"^^<http://www.w3.org/2001/XMLSchema#decimal>) } ?member <https://example.test/affinity/schema/appAffinity> ?c0_v0 . ?c0_v0 <https://example.test/affinity/schema/target> ?c0_v1 . ?c0_v0 <https://example.test/affinity/schema/score> ?c0_v4 . FILTER (isNumeric(?c0_v4) && ?c0_v4 > ?c0_v3) }\n  }\n}\nLIMIT 1"
+      }
+    },
+    "graph_grouped": {
+      "call": {
+        "entity": "household",
+        "metrics": ["member_count"],
+        "segments": [
+          {"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": 0.5}},
+          {"segment": "genreAffinity", "params": {"genre": "https://example.test/affinity/id/genre/sports", "minScore": 0.5}}
+        ],
+        "groupBy": [{"field": "households.dma"}]
+      },
+      "status": 200,
+      "body": {
+        "status": "ok",
+        "groups": [
+          {"key": "Hill Country", "value": 1},
+          {"key": "Lakeside", "value": 2},
+          {"key": "Metro East", "value": 1},
+          {"key": "Metro West", "value": 2}
+        ],
+        "overlap": false,
+        "answerExecutions": 1,
+        "query": "SELECT ?d ?count ?invalid ?allMembers ?allInvalid ?dimMembers WHERE {\n  { { SELECT (COUNT(DISTINCT ?member) AS ?allMembers) (SUM(IF(isIRI(?member), 0, 1)) AS ?allInvalid) WHERE { GRAPH <https://example.test/affinity/graph> { ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> . VALUES (?t_c0_v1 ?t_c0_v3) { (<https://example.test/affinity/id/app/youtube> \"0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>) } ?member <https://example.test/affinity/schema/appAffinity> ?t_c0_v0 . ?t_c0_v0 <https://example.test/affinity/schema/target> ?t_c0_v1 . ?t_c0_v0 <https://example.test/affinity/schema/score> ?t_c0_v4 . FILTER (isNumeric(?t_c0_v4) && ?t_c0_v4 > ?t_c0_v3) VALUES (?t_c1_v1 ?t_c1_v3) { (<https://example.test/affinity/id/genre/sports> \"0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>) } ?member <https://example.test/affinity/schema/genreAffinity> ?t_c1_v0 . ?t_c1_v0 <https://example.test/affinity/schema/target> ?t_c1_v1 . ?t_c1_v0 <https://example.test/affinity/schema/score> ?t_c1_v4 . FILTER (isNumeric(?t_c1_v4) && ?t_c1_v4 > ?t_c1_v3) } } } { SELECT (COUNT(DISTINCT ?member) AS ?dimMembers) WHERE { GRAPH <https://example.test/affinity/graph> { ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> . VALUES (?m_c0_v1 ?m_c0_v3) { (<https://example.test/affinity/id/app/youtube> \"0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>) } ?member <https://example.test/affinity/schema/appAffinity> ?m_c0_v0 . ?m_c0_v0 <https://example.test/affinity/schema/target> ?m_c0_v1 . ?m_c0_v0 <https://example.test/affinity/schema/score> ?m_c0_v4 . FILTER (isNumeric(?m_c0_v4) && ?m_c0_v4 > ?m_c0_v3) VALUES (?m_c1_v1 ?m_c1_v3) { (<https://example.test/affinity/id/genre/sports> \"0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>) } ?member <https://example.test/affinity/schema/genreAffinity> ?m_c1_v0 . ?m_c1_v0 <https://example.test/affinity/schema/target> ?m_c1_v1 . ?m_c1_v0 <https://example.test/affinity/schema/score> ?m_c1_v4 . FILTER (isNumeric(?m_c1_v4) && ?m_c1_v4 > ?m_c1_v3) ?member <https://example.test/affinity/schema/dma> ?m_d . } } } }\n  UNION\n  { { SELECT ?d (COUNT(DISTINCT ?member) AS ?count) (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE { GRAPH <https://example.test/affinity/graph> { ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> . VALUES (?c0_v1 ?c0_v3) { (<https://example.test/affinity/id/app/youtube> \"0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>) } ?member <https://example.test/affinity/schema/appAffinity> ?c0_v0 . ?c0_v0 <https://example.test/affinity/schema/target> ?c0_v1 . ?c0_v0 <https://example.test/affinity/schema/score> ?c0_v4 . FILTER (isNumeric(?c0_v4) && ?c0_v4 > ?c0_v3) VALUES (?c1_v1 ?c1_v3) { (<https://example.test/affinity/id/genre/sports> \"0.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>) } ?member <https://example.test/affinity/schema/genreAffinity> ?c1_v0 . ?c1_v0 <https://example.test/affinity/schema/target> ?c1_v1 . ?c1_v0 <https://example.test/affinity/schema/score> ?c1_v4 . FILTER (isNumeric(?c1_v4) && ?c1_v4 > ?c1_v3) ?member <https://example.test/affinity/schema/dma> ?d . } } GROUP BY ?d } }\n}\nORDER BY ?d LIMIT 102"
+      }
+    },
+    "graph_refusal": {
+      "call": {
+        "entity": "household",
+        "metrics": ["member_count"],
+        "segments": [
+          {"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": 0.8}},
+          {"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": 0.8}},
+          {"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": 0.8}},
+          {"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": 0.8}},
+          {"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": 0.8}},
+          {"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": 0.8}},
+          {"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": 0.8}},
+          {"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": 0.8}},
+          {"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": 0.8}}
+        ]
+      },
+      "status": 200,
+      "body": {"status": "refused", "code": "unsupported_composition", "answerExecutions": 0, "profileVersion": "0.1.0"}
+    }
+  }
+}

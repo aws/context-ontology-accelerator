@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import React from "react";
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -62,6 +62,15 @@ vi.mock("../api-hooks/use-list-sources", () => ({
 
 let mockMetrics: Array<Record<string, unknown>> = [];
 
+let mockMayAuthor = true;
+const authorChecks: string[] = [];
+vi.mock("@api-hooks/use-authoring-access", () => ({
+  useMayAuthor: (_namespaceId: string, action: string) => {
+    authorChecks.push(action);
+    return mockMayAuthor;
+  },
+}));
+
 vi.mock("../api-hooks/use-metrics", () => ({
   useListMetrics: () => ({
     data: { pages: [{ metrics: mockMetrics }] },
@@ -115,6 +124,8 @@ describe("GetNamespace", () => {
   beforeEach(() => {
     mockNamespace = { ...baseNamespace };
     mockMetrics = [];
+    mockMayAuthor = true;
+    authorChecks.length = 0;
     vi.mocked(listOntologies).mockClear();
   });
 
@@ -253,5 +264,30 @@ describe("GetNamespace", () => {
       "href",
       "/namespaces/ns-1/metrics/water_cost",
     );
+  });
+
+  it("offers no Edit to a caller who may not edit the namespace, and keeps the readable Permissions page", () => {
+    mockMayAuthor = false;
+    render(<GetNamespace />, { wrapper });
+    expect(authorChecks).toContain("manageNamespace");
+    expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+    expect(
+      screen.getByRole("button", { name: /permissions/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("names each metric's data source on the Metrics tab, or shows its id when the source is not listed", async () => {
+    mockMetrics = [
+      { name: "a", dataSourceId: "src-1", sourceTable: "t" },
+      { name: "b", dataSourceId: "src-unlisted", sourceTable: "t" },
+    ];
+    const user = userEvent.setup();
+    render(<GetNamespace />, { wrapper });
+    await user.click(screen.getByRole("tab", { name: /metrics/i }));
+    const rowA = screen.getByRole("row", { name: /^a\b/ });
+    expect(within(rowA).getByText("My Database")).toBeInTheDocument();
+    expect(within(rowA).queryByText("src-1")).toBeNull();
+    const rowB = screen.getByRole("row", { name: /^b\b/ });
+    expect(within(rowB).getByText("src-unlisted")).toBeInTheDocument();
   });
 });

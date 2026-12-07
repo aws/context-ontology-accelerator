@@ -1,0 +1,111 @@
+{
+ "monthly_revenue": {
+  "ai_context": {
+   "examples": [
+    "revenue last month"
+   ],
+   "instructions": "Completed orders only.",
+   "synonyms": [
+    "revenue",
+    "sales"
+   ]
+  },
+  "data_source_id": "ds-1",
+  "default_time_grain": "MONTH",
+  "description": "Total revenue from completed orders",
+  "expression_dialects": [
+   {
+    "dialect": "POSTGRESQL",
+    "expression": "SELECT SUM(total_amount) FROM sales.orders WHERE status = 'done'"
+   },
+   {
+    "dialect": "POSTGRESQL",
+    "expression": "SELECT SUM(total_amount) FROM sales.orders WHERE status = 'done'"
+   }
+  ],
+  "fragment": null,
+  "name": "monthly_revenue",
+  "ontology_concepts": [
+   "urn:ex:Order"
+  ],
+  "return_type": "decimal",
+  "source_table": "sales.orders",
+  "unit": "USD"
+ },
+ "order_count": {
+  "ai_context": null,
+  "data_source_id": "ds-1",
+  "default_time_grain": null,
+  "description": "Orders placed",
+  "expression_dialects": [
+   {
+    "dialect": "POSTGRESQL",
+    "expression": "SELECT COUNT(order_id) FROM sales.orders"
+   }
+  ],
+  "fragment": null,
+  "name": "order_count",
+  "ontology_concepts": [],
+  "return_type": null,
+  "source_table": "sales.orders",
+  "unit": null
+ },
+ "paid_with": {
+  "ai_context": null,
+  "data_source_id": "ds-1",
+  "default_time_grain": null,
+  "description": "Customers who paid with a payment type",
+  "expression_dialects": [],
+  "fragment": {
+   "dimension_joins": {},
+   "dimensions": {
+    "state": "c.customer_state"
+   },
+   "filters": [
+    {
+     "column": "o.payment_type",
+     "op": "eq",
+     "param": "payment_type",
+     "value": null
+    }
+   ],
+   "joins": [
+    {
+     "alias": "o",
+     "on": [
+      {
+       "left": "o.customer_id",
+       "right": "c.customer_id"
+      }
+     ],
+     "relationship": "one_to_many",
+     "table": "orders"
+    }
+   ],
+   "measures": [],
+   "member_key": "c.customer_unique_id",
+   "numeric": [],
+   "parameters": [
+    {
+     "allowed_values": [],
+     "default": null,
+     "entity_class": "payment_type",
+     "maximum": null,
+     "minimum": null,
+     "name": "payment_type",
+     "omit_when_negated": false,
+     "type": "entity"
+    }
+   ],
+   "presets": {},
+   "subject": [
+    "customers"
+   ]
+  },
+  "name": "paid_with",
+  "ontology_concepts": [],
+  "return_type": null,
+  "source_table": "customers",
+  "unit": null
+ }
+}

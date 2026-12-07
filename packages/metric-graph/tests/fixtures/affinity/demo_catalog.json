@@ -1,0 +1,221 @@
+{
+ "_comment": "Affinity demo: libs/common governed-model documents in legacy.import_namespace form; register the source affinity_graph (RDF_SPARQL, SPARQL 1.1) first. Graph: graph.nt (graph IRI https://example.test/affinity/graph). Synthetic data, illustrative names only; scores compare strictly (>), appAffinityAtLeast with >=.",
+ "source": {
+  "sourceId": "affinity_graph",
+  "sourceSubType": "RDF_SPARQL",
+  "graph": "https://example.test/affinity/graph",
+  "dataFile": "graph.nt"
+ },
+ "documents": [
+  {
+   "kind": "dataset",
+   "key": "households",
+   "document": {
+    "name": "households",
+    "source": {
+     "dataSourceId": "affinity_graph",
+     "graphClass": "https://example.test/affinity/schema/Household"
+    },
+    "primaryKey": [
+     "household"
+    ],
+    "fields": [
+     {
+      "name": "household",
+      "datatype": "iri"
+     },
+     {
+      "name": "dma",
+      "datatype": "string",
+      "expr": {
+       "predicate": "https://example.test/affinity/schema/dma"
+      },
+      "dimension": true
+     }
+    ]
+   }
+  },
+  {
+   "kind": "entity",
+   "key": "household",
+   "document": {
+    "name": "household",
+    "identity": {
+     "kind": "RDF_IRI",
+     "class": "https://example.test/affinity/schema/Household",
+     "memberVariable": "member"
+    },
+    "dimensions": [
+     "households.dma"
+    ]
+   }
+  },
+  {
+   "kind": "segment",
+   "key": "appAffinity",
+   "document": {
+    "name": "appAffinity",
+    "scope": {
+     "entityId": "household"
+    },
+    "parameters": [
+     {
+      "name": "app",
+      "type": "entity",
+      "entityClass": "https://example.test/affinity/schema/App"
+     },
+     {
+      "name": "minScore",
+      "type": "number",
+      "minimum": "0",
+      "maximum": "1",
+      "default": "0.5",
+      "operator": ">"
+     }
+    ],
+    "absence": "no_row_or_edge",
+    "body": {
+     "sparql": {
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "text": "?member <https://example.test/affinity/schema/appAffinity> ?a . ?a <https://example.test/affinity/schema/target> ?app . ?a <https://example.test/affinity/schema/score> ?score . FILTER (?score > ?minScore)"
+     }
+    }
+   }
+  },
+  {
+   "kind": "segment",
+   "key": "brandAffinity",
+   "document": {
+    "name": "brandAffinity",
+    "scope": {
+     "entityId": "household"
+    },
+    "parameters": [
+     {
+      "name": "brand",
+      "type": "entity",
+      "entityClass": "https://example.test/affinity/schema/Brand"
+     },
+     {
+      "name": "minScore",
+      "type": "number",
+      "minimum": "0",
+      "maximum": "1",
+      "default": "0.5",
+      "operator": ">"
+     }
+    ],
+    "absence": "no_row_or_edge",
+    "body": {
+     "sparql": {
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "text": "?member <https://example.test/affinity/schema/brandAffinity> ?a . ?a <https://example.test/affinity/schema/target> ?brand . ?a <https://example.test/affinity/schema/score> ?score . FILTER (?score > ?minScore)"
+     }
+    }
+   }
+  },
+  {
+   "kind": "segment",
+   "key": "genreAffinity",
+   "document": {
+    "name": "genreAffinity",
+    "scope": {
+     "entityId": "household"
+    },
+    "parameters": [
+     {
+      "name": "genre",
+      "type": "entity",
+      "entityClass": "https://example.test/affinity/schema/Genre"
+     },
+     {
+      "name": "minScore",
+      "type": "number",
+      "minimum": "0",
+      "maximum": "1",
+      "default": "0.5",
+      "operator": ">"
+     }
+    ],
+    "absence": "no_row_or_edge",
+    "body": {
+     "sparql": {
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "text": "?member <https://example.test/affinity/schema/genreAffinity> ?a . ?a <https://example.test/affinity/schema/target> ?genre . ?a <https://example.test/affinity/schema/score> ?score . FILTER (?score > ?minScore)"
+     }
+    }
+   }
+  },
+  {
+   "kind": "segment",
+   "key": "networkAffinity",
+   "document": {
+    "name": "networkAffinity",
+    "scope": {
+     "entityId": "household"
+    },
+    "parameters": [
+     {
+      "name": "network",
+      "type": "entity",
+      "entityClass": "https://example.test/affinity/schema/Network"
+     },
+     {
+      "name": "minScore",
+      "type": "number",
+      "minimum": "0",
+      "maximum": "1",
+      "default": "0.5",
+      "operator": ">"
+     }
+    ],
+    "absence": "no_row_or_edge",
+    "body": {
+     "sparql": {
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "text": "?member <https://example.test/affinity/schema/networkAffinity> ?a . ?a <https://example.test/affinity/schema/target> ?network . ?a <https://example.test/affinity/schema/score> ?score . FILTER (?score > ?minScore)"
+     }
+    }
+   }
+  },
+  {
+   "kind": "segment",
+   "key": "appAffinityAtLeast",
+   "document": {
+    "name": "appAffinityAtLeast",
+    "scope": {
+     "entityId": "household"
+    },
+    "parameters": [
+     {
+      "name": "app",
+      "type": "entity",
+      "entityClass": "https://example.test/affinity/schema/App"
+     },
+     {
+      "name": "minScore",
+      "type": "number",
+      "minimum": "0",
+      "maximum": "1",
+      "default": "0.5",
+      "operator": ">=",
+      "operatorOverride": true
+     }
+    ],
+    "absence": "no_row_or_edge",
+    "body": {
+     "sparql": {
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "text": "?member <https://example.test/affinity/schema/appAffinity> ?a . ?a <https://example.test/affinity/schema/target> ?app . ?a <https://example.test/affinity/schema/score> ?score . FILTER (?score >= ?minScore)"
+     }
+    }
+   }
+  }
+ ],
+ "loss": []
+}

@@ -19,6 +19,10 @@ class StepId(StrEnum):
     T1_AUTHORIZE = "t1.authorize"
     T1_FIREWALL = "t1.firewall"
     T1_EXECUTE = "t1.execute"
+    # Tier 1 — a structured request answered by the EvaluateMetrics route
+    T1_EVALUATE = "t1.evaluate"
+    # Tier 1 — a typed question bound to an EvaluateMetrics call over the graph catalog
+    T1_GRAPH_MATCH = "t1.graph_match"
 
     # Query embedding (shared across tiers)
     QUERY_EMBED = "query.embed"
@@ -69,11 +73,17 @@ class StepId(StrEnum):
     # Response
     RESPONSE_ASSEMBLE = "response.assemble"
 
+    # SHACL runtime validation — informational, non-blocking
+    SHACL_VALIDATE = "shacl_validate"
+    # SHACL per-request blocking — withholds violating rows
+    SHACL_BLOCKING = "shacl_blocking"
+
 
 TOOL_FOR_STEP: dict[str, str] = {
     StepId.T1_AUTHORIZE: "cedar",
     StepId.T1_FIREWALL: "sql-firewall",
     StepId.T1_EXECUTE: "sql-engine",
+    StepId.T1_EVALUATE: "coa-evaluate-metrics",
     StepId.QUERY_EMBED: "bedrock",
     StepId.T2_SQL_GENERATE: "bedrock",
     StepId.T2_SQL_AUTHORIZE: "cedar",
@@ -95,4 +105,6 @@ TOOL_FOR_STEP: dict[str, str] = {
     StepId.T3_GRAPH_TRAVERSE: "neptune",
     StepId.T3_SYNTHESIZE: "bedrock",
     StepId.T3_GUARDRAIL: "bedrock-guardrail",
+    StepId.SHACL_VALIDATE: "pyshacl",
+    StepId.SHACL_BLOCKING: "pyshacl",
 }

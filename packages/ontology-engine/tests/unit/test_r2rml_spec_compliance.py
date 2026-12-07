@@ -1769,11 +1769,8 @@ class TestProvenanceAnnotations:
     def test_table_name_carries_the_real_table_name_for_a_connector_backed_source(self, strategy):
         """``rr:tableName`` carries the name the source actually has, never a rewritten one.
 
-        Ontop loads the VKG from this value, so the table part must be the source's own
-        name. A connector-backed source is the one where that cannot be repaired
-        downstream: serve applies its Glue-crawled-name rewrite to every OTHER sub-type, and
-        skips these (``CONNECTOR_BACKED_SUB_TYPES``), so whatever lands here is what reaches
-        the connector. The `{schema}_{table}` crawler shape in particular must not appear.
+        Ontop loads the VKG from this value and serve sends it on unchanged, so the table
+        part must be the source's own name.
 
         A unique name is emitted bare, per :func:`logical_table_names`; the shared-name case
         below covers the qualified form.

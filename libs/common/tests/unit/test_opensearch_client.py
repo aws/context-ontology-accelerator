@@ -338,6 +338,38 @@ class TestOssRetry:
         assert calls["n"] == retry_mod.OSS_MAX_RETRIES + 1
 
 
+class TestRetriesPerClient:
+    """A client built with ``max_retries`` retries that many times, in our wrapper and in opensearch-py's transport."""
+
+    def _client(self, raw: MagicMock, **kwargs) -> AossVectorClient:
+        with patch.object(client_mod, "_build_signed_client", return_value=raw) as build:
+            c = AossVectorClient(endpoint="https://x.aoss.us-west-2.on.aws", region="us-west-2", **kwargs)
+            c._c()
+        self.build = build
+        return c
+
+    def test_no_retries_raises_the_first_transient_fault(self):
+        raw = MagicMock()
+        raw.index.side_effect = TransportError(503, "unavailable")
+        c = self._client(raw, max_retries=0, timeout=3)
+        with pytest.raises(TransportError):
+            c.index_document("idx", {"a": 1})
+        assert raw.index.call_count == 1
+        self.build.assert_called_once_with("https://x.aoss.us-west-2.on.aws", "us-west-2", 3, 0)
+
+    def test_the_signed_client_passes_the_retries_to_the_transport(self):
+        with (
+            patch.object(client_mod.boto3, "Session") as session,
+            patch.object(client_mod, "OpenSearch") as opensearch,
+        ):
+            session.return_value.get_credentials.return_value = MagicMock()
+            client_mod._build_signed_client("https://x.aoss.us-west-2.on.aws", "us-west-2", 3, 0)
+            client_mod._build_signed_client("https://x.aoss.us-west-2.on.aws", "us-west-2", 3, None)
+        first, second = opensearch.call_args_list
+        assert first.kwargs["max_retries"] == 0 and first.kwargs["timeout"] == 3
+        assert "max_retries" not in second.kwargs
+
+
 class TestBulkWithRetry:
     """bulk_with_retry now inspects helpers.bulk's (ok_count, errors) return
     (raise_on_error=False) rather than catching BulkIndexError, so an exhausted
@@ -783,6 +815,26 @@ class TestTransportSplit:
         assert seen["action"] == "search" and seen["index"] == "idx"
         assert hits[0]["entity_uri"] == "u"
 
+    def test_exact_knn_search_pads_the_vector_and_keeps_the_filter(self):
+        seen = {}
+
+        def transport(action, index, body):
+            seen.update(index=index, body=body)
+            return {"hits": {"hits": [{"_id": "c1", "_score": 0.4, "_source": {"value": "t"}}]}}
+
+        c = AossVectorClient(transport=transport, dimensions=4)
+        hits = c.exact_knn_search("chunk_x", [0.1, 0.2], top_k=3, filters=[{"term": {"k": "v"}}], source=["value"])
+        script_score = seen["body"]["query"]["bool"]["must"][0]["script_score"]
+        assert script_score["query"] == {"bool": {"filter": [{"term": {"k": "v"}}]}}
+        assert script_score["script"]["source"] == "knn_score"
+        assert script_score["script"]["params"] == {
+            "field": "embedding",
+            "query_value": [0.1, 0.2, 0.0, 0.0],
+            "space_type": "l2",
+        }
+        assert seen["body"]["size"] == 3 and seen["body"]["_source"] == ["value"]
+        assert hits == [{"value": "t", "_score": 0.4, "_id": "c1"}]
+
     def test_proxy_client_writes_raise(self):
         c = AossVectorClient(transport=lambda a, i, b: {}, dimensions=4)
         with pytest.raises(RuntimeError):
@@ -863,3 +915,18 @@ class TestMissingIndexReadsEmpty:
         c, fake = _client_raising(NotFoundError(404, "index_not_found_exception", {}))
         c.filter_search("gone-idx", [{"term": {"ontology_id": "o"}}])
         fake.indices.create.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("text", "unsupported"),
+    [
+        ("RequestError(400, 'search_phase_execution_exception', 'Engine [NMSLIB] does not support filters')", True),
+        ("Internal search error: ENGINE [nmslib] DOES NOT SUPPORT FILTERS", True),
+        ("RequestError(400, 'parsing_exception', 'unknown query [knn]')", False),
+        ("", False),
+    ],
+)
+def test_knn_filter_unsupported_recognises_the_nmslib_refusal(text, unsupported):
+    from coa_common.opensearch import knn_filter_unsupported
+
+    assert knn_filter_unsupported(text) is unsupported

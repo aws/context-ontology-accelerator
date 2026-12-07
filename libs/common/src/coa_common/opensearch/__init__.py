@@ -72,6 +72,7 @@ from coa_common.opensearch.client import (
     DeleteIncompleteError,
     IncompatibleEngineError,
     build_index_mapping,
+    knn_filter_unsupported,
 )
 from coa_common.opensearch.retry import (
     OSS_MAX_BACKOFF_S,
@@ -89,6 +90,7 @@ __all__ = [
     "DeleteIncompleteError",
     "IncompatibleEngineError",
     "build_index_mapping",
+    "knn_filter_unsupported",
     "OSS_RETRY_STATUS",
     "OSS_MAX_RETRIES",
     "OSS_MAX_BACKOFF_S",

@@ -32,6 +32,18 @@ from . import strands_fake
 from .strands_fake import install_fake_strands, uninstall_fake_strands
 from .test_sql_agent import _build, _generate_and_execute, _run
 
+
+@pytest.fixture(autouse=True)
+def _bedrock_role_session(monkeypatch):
+    """Serve calls Bedrock only through its dedicated role, which these tests don't assume.
+
+    The SQL agent gets a stand-in session and the GraphRAG retriever skips binding the role's
+    credentials, so the usage accounting under test runs as it does in a deployed serve.
+    """
+    monkeypatch.setattr("coa_serve.agents.sql_agent.bedrock_session", lambda region: MagicMock())
+    monkeypatch.setattr("coa_serve.lexical.baseline_retriever._use_bedrock_role", lambda config: None)
+
+
 pytestmark = pytest.mark.unit
 
 SONNET = "us.anthropic.claude-sonnet-5"
@@ -496,7 +508,7 @@ class TestLexicalRetrieverBinding:
         engine = MagicMock()
         engine.retrieve.side_effect = fake_retrieve
         retriever._engines[(None, "x")] = engine
-        retriever._get_engine = lambda namespace, strategy: engine
+        retriever._get_engine = lambda namespace, strategy, view=None: engine
         tracker = LlmUsageTracker()
 
         await start_tracked_task(retriever.retrieve("q", "ns"), tracker)
@@ -520,7 +532,7 @@ class TestLexicalRetrieverBinding:
 
         engine = MagicMock()
         engine.retrieve.side_effect = slow_retrieve
-        retriever._get_engine = lambda namespace, strategy: engine
+        retriever._get_engine = lambda namespace, strategy, view=None: engine
         tracker = LlmUsageTracker()
 
         result = await start_tracked_task(retriever.retrieve("q", "ns"), tracker)
@@ -544,7 +556,7 @@ class TestLexicalRetrieverBinding:
         retriever._executor.submit(release.wait, 5)  # another request holds the only worker
         engine = MagicMock()
         engine.retrieve.return_value = []
-        retriever._get_engine = lambda namespace, strategy: engine
+        retriever._get_engine = lambda namespace, strategy, view=None: engine
         tracker = LlmUsageTracker()
 
         await start_tracked_task(retriever.retrieve("q", "ns"), tracker)
@@ -563,7 +575,7 @@ class TestLexicalRetrieverBinding:
         retriever = BaselineLexicalRetriever("neptune-db://x", "aoss://y")
         engine = MagicMock()
         engine.retrieve.return_value = []
-        retriever._get_engine = lambda namespace, strategy: engine
+        retriever._get_engine = lambda namespace, strategy, view=None: engine
         tracker = LlmUsageTracker()
 
         await start_tracked_task(retriever.retrieve("q", "ns"), tracker)

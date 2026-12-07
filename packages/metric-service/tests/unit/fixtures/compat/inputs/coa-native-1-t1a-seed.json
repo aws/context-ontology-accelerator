@@ -1,0 +1,819 @@
+{
+  "documents": [
+    {
+      "document": {
+        "fields": [
+          {
+            "datatype": "iri",
+            "name": "affinity"
+          },
+          {
+            "datatype": "iri",
+            "entityClass": "https://example.test/affinity/schema/App",
+            "expr": {
+              "predicate": "https://example.test/affinity/schema/target"
+            },
+            "filterable": true,
+            "name": "target"
+          },
+          {
+            "datatype": "decimal",
+            "expr": {
+              "predicate": "https://example.test/affinity/schema/score"
+            },
+            "name": "score",
+            "scale": 2
+          }
+        ],
+        "name": "app_affinity_records",
+        "primaryKey": [
+          "affinity"
+        ],
+        "source": {
+          "dataSourceId": "affinity_graph",
+          "graphClass": "https://example.test/affinity/schema/Affinity"
+        }
+      },
+      "key": "app_affinity_records",
+      "kind": "dataset"
+    },
+    {
+      "document": {
+        "fields": [
+          {
+            "datatype": "iri",
+            "name": "affinity"
+          },
+          {
+            "datatype": "iri",
+            "entityClass": "https://example.test/affinity/schema/Brand",
+            "expr": {
+              "predicate": "https://example.test/affinity/schema/target"
+            },
+            "filterable": true,
+            "name": "target"
+          },
+          {
+            "datatype": "decimal",
+            "expr": {
+              "predicate": "https://example.test/affinity/schema/score"
+            },
+            "name": "score",
+            "scale": 2
+          }
+        ],
+        "name": "brand_affinity_records",
+        "primaryKey": [
+          "affinity"
+        ],
+        "source": {
+          "dataSourceId": "affinity_graph",
+          "graphClass": "https://example.test/affinity/schema/Affinity"
+        }
+      },
+      "key": "brand_affinity_records",
+      "kind": "dataset"
+    },
+    {
+      "document": {
+        "fields": [
+          {
+            "datatype": "iri",
+            "name": "affinity"
+          },
+          {
+            "datatype": "iri",
+            "entityClass": "https://example.test/affinity/schema/Genre",
+            "expr": {
+              "predicate": "https://example.test/affinity/schema/target"
+            },
+            "filterable": true,
+            "name": "target"
+          },
+          {
+            "datatype": "decimal",
+            "expr": {
+              "predicate": "https://example.test/affinity/schema/score"
+            },
+            "name": "score",
+            "scale": 2
+          }
+        ],
+        "name": "genre_affinity_records",
+        "primaryKey": [
+          "affinity"
+        ],
+        "source": {
+          "dataSourceId": "affinity_graph",
+          "graphClass": "https://example.test/affinity/schema/Affinity"
+        }
+      },
+      "key": "genre_affinity_records",
+      "kind": "dataset"
+    },
+    {
+      "document": {
+        "fields": [
+          {
+            "datatype": "iri",
+            "name": "household"
+          },
+          {
+            "datatype": "string",
+            "dimension": true,
+            "expr": {
+              "predicate": "https://example.test/affinity/schema/dma"
+            },
+            "name": "dma"
+          }
+        ],
+        "name": "households",
+        "primaryKey": [
+          "household"
+        ],
+        "source": {
+          "dataSourceId": "affinity_graph",
+          "graphClass": "https://example.test/affinity/schema/Household"
+        }
+      },
+      "key": "households",
+      "kind": "dataset"
+    },
+    {
+      "document": {
+        "fields": [
+          {
+            "datatype": "iri",
+            "name": "affinity"
+          },
+          {
+            "datatype": "iri",
+            "entityClass": "https://example.test/affinity/schema/Network",
+            "expr": {
+              "predicate": "https://example.test/affinity/schema/target"
+            },
+            "filterable": true,
+            "name": "target"
+          },
+          {
+            "datatype": "decimal",
+            "expr": {
+              "predicate": "https://example.test/affinity/schema/score"
+            },
+            "name": "score",
+            "scale": 2
+          }
+        ],
+        "name": "network_affinity_records",
+        "primaryKey": [
+          "affinity"
+        ],
+        "source": {
+          "dataSourceId": "affinity_graph",
+          "graphClass": "https://example.test/affinity/schema/Affinity"
+        }
+      },
+      "key": "network_affinity_records",
+      "kind": "dataset"
+    },
+    {
+      "document": {
+        "cardinality": "MANY_TO_ONE",
+        "from": "app_affinity_records",
+        "graph": {
+          "direction": "OBJECT_TO_SUBJECT",
+          "predicate": "https://example.test/affinity/schema/appAffinity"
+        },
+        "name": "app_affinity_of",
+        "to": "households"
+      },
+      "key": "app_affinity_of",
+      "kind": "relationship"
+    },
+    {
+      "document": {
+        "cardinality": "MANY_TO_ONE",
+        "from": "brand_affinity_records",
+        "graph": {
+          "direction": "OBJECT_TO_SUBJECT",
+          "predicate": "https://example.test/affinity/schema/brandAffinity"
+        },
+        "name": "brand_affinity_of",
+        "to": "households"
+      },
+      "key": "brand_affinity_of",
+      "kind": "relationship"
+    },
+    {
+      "document": {
+        "cardinality": "MANY_TO_ONE",
+        "from": "genre_affinity_records",
+        "graph": {
+          "direction": "OBJECT_TO_SUBJECT",
+          "predicate": "https://example.test/affinity/schema/genreAffinity"
+        },
+        "name": "genre_affinity_of",
+        "to": "households"
+      },
+      "key": "genre_affinity_of",
+      "kind": "relationship"
+    },
+    {
+      "document": {
+        "cardinality": "MANY_TO_ONE",
+        "from": "network_affinity_records",
+        "graph": {
+          "direction": "OBJECT_TO_SUBJECT",
+          "predicate": "https://example.test/affinity/schema/networkAffinity"
+        },
+        "name": "network_affinity_of",
+        "to": "households"
+      },
+      "key": "network_affinity_of",
+      "kind": "relationship"
+    },
+    {
+      "document": {
+        "dimensions": [
+          "households.dma"
+        ],
+        "identity": {
+          "class": "https://example.test/affinity/schema/Household",
+          "kind": "RDF_IRI",
+          "memberVariable": "member"
+        },
+        "matching": {
+          "numeric": [],
+          "subject": []
+        },
+        "name": "household"
+      },
+      "key": "household",
+      "kind": "entity"
+    },
+    {
+      "document": {
+        "absence": "no_row_or_edge",
+        "body": {
+          "sparql": {
+            "filters": [
+              {
+                "op": "GT",
+                "value": {
+                  "param": "minScore"
+                },
+                "var": "score"
+              }
+            ],
+            "languageVersion": "1.1",
+            "memberVariable": "member",
+            "pattern": [
+              {
+                "o": {
+                  "var": "a"
+                },
+                "p": "https://example.test/affinity/schema/appAffinity",
+                "s": {
+                  "var": "member"
+                }
+              },
+              {
+                "o": {
+                  "param": "app"
+                },
+                "p": "https://example.test/affinity/schema/target",
+                "s": {
+                  "var": "a"
+                }
+              },
+              {
+                "o": {
+                  "var": "score"
+                },
+                "p": "https://example.test/affinity/schema/score",
+                "s": {
+                  "var": "a"
+                }
+              }
+            ]
+          }
+        },
+        "name": "appAffinity",
+        "parameters": [
+          {
+            "entityClass": "https://example.test/affinity/schema/App",
+            "name": "app",
+            "type": "entity"
+          },
+          {
+            "default": "0.5",
+            "maximum": "1",
+            "minimum": "0",
+            "name": "minScore",
+            "operator": ">",
+            "type": "number"
+          }
+        ],
+        "presets": {},
+        "scope": {
+          "entityId": "household"
+        }
+      },
+      "key": "appAffinity",
+      "kind": "segment"
+    },
+    {
+      "document": {
+        "absence": "no_row_or_edge",
+        "body": {
+          "sparql": {
+            "filters": [
+              {
+                "op": "GTE",
+                "value": {
+                  "param": "minScore"
+                },
+                "var": "score"
+              }
+            ],
+            "languageVersion": "1.1",
+            "memberVariable": "member",
+            "pattern": [
+              {
+                "o": {
+                  "var": "a"
+                },
+                "p": "https://example.test/affinity/schema/appAffinity",
+                "s": {
+                  "var": "member"
+                }
+              },
+              {
+                "o": {
+                  "param": "app"
+                },
+                "p": "https://example.test/affinity/schema/target",
+                "s": {
+                  "var": "a"
+                }
+              },
+              {
+                "o": {
+                  "var": "score"
+                },
+                "p": "https://example.test/affinity/schema/score",
+                "s": {
+                  "var": "a"
+                }
+              }
+            ]
+          }
+        },
+        "name": "appAffinityAtLeast",
+        "parameters": [
+          {
+            "entityClass": "https://example.test/affinity/schema/App",
+            "name": "app",
+            "type": "entity"
+          },
+          {
+            "default": "0.5",
+            "maximum": "1",
+            "minimum": "0",
+            "name": "minScore",
+            "operator": ">=",
+            "operatorOverride": true,
+            "type": "number"
+          }
+        ],
+        "presets": {},
+        "scope": {
+          "entityId": "household"
+        }
+      },
+      "key": "appAffinityAtLeast",
+      "kind": "segment"
+    },
+    {
+      "document": {
+        "absence": "no_row_or_edge",
+        "body": {
+          "sparql": {
+            "filters": [
+              {
+                "op": "GT",
+                "value": {
+                  "param": "minScore"
+                },
+                "var": "score"
+              }
+            ],
+            "languageVersion": "1.1",
+            "memberVariable": "member",
+            "pattern": [
+              {
+                "o": {
+                  "var": "a"
+                },
+                "p": "https://example.test/affinity/schema/brandAffinity",
+                "s": {
+                  "var": "member"
+                }
+              },
+              {
+                "o": {
+                  "param": "brand"
+                },
+                "p": "https://example.test/affinity/schema/target",
+                "s": {
+                  "var": "a"
+                }
+              },
+              {
+                "o": {
+                  "var": "score"
+                },
+                "p": "https://example.test/affinity/schema/score",
+                "s": {
+                  "var": "a"
+                }
+              }
+            ]
+          }
+        },
+        "name": "brandAffinity",
+        "parameters": [
+          {
+            "entityClass": "https://example.test/affinity/schema/Brand",
+            "name": "brand",
+            "type": "entity"
+          },
+          {
+            "default": "0.5",
+            "maximum": "1",
+            "minimum": "0",
+            "name": "minScore",
+            "operator": ">",
+            "type": "number"
+          }
+        ],
+        "presets": {},
+        "scope": {
+          "entityId": "household"
+        }
+      },
+      "key": "brandAffinity",
+      "kind": "segment"
+    },
+    {
+      "document": {
+        "absence": "no_row_or_edge",
+        "body": {
+          "sparql": {
+            "filters": [
+              {
+                "op": "GT",
+                "value": {
+                  "param": "minScore"
+                },
+                "var": "score"
+              }
+            ],
+            "languageVersion": "1.1",
+            "memberVariable": "member",
+            "pattern": [
+              {
+                "o": {
+                  "var": "a"
+                },
+                "p": "https://example.test/affinity/schema/genreAffinity",
+                "s": {
+                  "var": "member"
+                }
+              },
+              {
+                "o": {
+                  "param": "genre"
+                },
+                "p": "https://example.test/affinity/schema/target",
+                "s": {
+                  "var": "a"
+                }
+              },
+              {
+                "o": {
+                  "var": "score"
+                },
+                "p": "https://example.test/affinity/schema/score",
+                "s": {
+                  "var": "a"
+                }
+              }
+            ]
+          }
+        },
+        "name": "genreAffinity",
+        "parameters": [
+          {
+            "entityClass": "https://example.test/affinity/schema/Genre",
+            "name": "genre",
+            "type": "entity"
+          },
+          {
+            "default": "0.5",
+            "maximum": "1",
+            "minimum": "0",
+            "name": "minScore",
+            "operator": ">",
+            "type": "number"
+          }
+        ],
+        "presets": {},
+        "scope": {
+          "entityId": "household"
+        }
+      },
+      "key": "genreAffinity",
+      "kind": "segment"
+    },
+    {
+      "document": {
+        "absence": "no_row_or_edge",
+        "body": {
+          "sparql": {
+            "filters": [
+              {
+                "op": "GT",
+                "value": {
+                  "param": "minScore"
+                },
+                "var": "score"
+              }
+            ],
+            "languageVersion": "1.1",
+            "memberVariable": "member",
+            "pattern": [
+              {
+                "o": {
+                  "var": "a"
+                },
+                "p": "https://example.test/affinity/schema/networkAffinity",
+                "s": {
+                  "var": "member"
+                }
+              },
+              {
+                "o": {
+                  "param": "network"
+                },
+                "p": "https://example.test/affinity/schema/target",
+                "s": {
+                  "var": "a"
+                }
+              },
+              {
+                "o": {
+                  "var": "score"
+                },
+                "p": "https://example.test/affinity/schema/score",
+                "s": {
+                  "var": "a"
+                }
+              }
+            ]
+          }
+        },
+        "name": "networkAffinity",
+        "parameters": [
+          {
+            "entityClass": "https://example.test/affinity/schema/Network",
+            "name": "network",
+            "type": "entity"
+          },
+          {
+            "default": "0.5",
+            "maximum": "1",
+            "minimum": "0",
+            "name": "minScore",
+            "operator": ">",
+            "type": "number"
+          }
+        ],
+        "presets": {},
+        "scope": {
+          "entityId": "household"
+        }
+      },
+      "key": "networkAffinity",
+      "kind": "segment"
+    },
+    {
+      "document": {
+        "allowedFilters": [
+          "app_affinity_records.target"
+        ],
+        "dataset": "app_affinity_records",
+        "description": "The average app affinity score of one app, over every household's record for it (T1A).",
+        "measure": {
+          "agg": "AVG",
+          "field": "app_affinity_records.score"
+        },
+        "name": "app_affinity_score_avg",
+        "scale": 4
+      },
+      "key": "01JT1AAPPAVG00000000000000",
+      "kind": "metric"
+    },
+    {
+      "document": {
+        "allowedFilters": [
+          "app_affinity_records.target"
+        ],
+        "dataset": "app_affinity_records",
+        "description": "The highest app affinity score of one app, over every household's record for it (T1A).",
+        "measure": {
+          "agg": "MAX",
+          "field": "app_affinity_records.score"
+        },
+        "name": "app_affinity_score_max"
+      },
+      "key": "01JT1AAPPMAX00000000000000",
+      "kind": "metric"
+    },
+    {
+      "document": {
+        "allowedFilters": [
+          "app_affinity_records.target"
+        ],
+        "dataset": "app_affinity_records",
+        "description": "The lowest app affinity score of one app, over every household's record for it (T1A).",
+        "measure": {
+          "agg": "MIN",
+          "field": "app_affinity_records.score"
+        },
+        "name": "app_affinity_score_min"
+      },
+      "key": "01JT1AAPPMIN00000000000000",
+      "kind": "metric"
+    },
+    {
+      "document": {
+        "allowedFilters": [
+          "brand_affinity_records.target"
+        ],
+        "dataset": "brand_affinity_records",
+        "description": "The average brand affinity score of one brand, over every household's record for it (T1A).",
+        "measure": {
+          "agg": "AVG",
+          "field": "brand_affinity_records.score"
+        },
+        "name": "brand_affinity_score_avg",
+        "scale": 4
+      },
+      "key": "01JT1ABRANDAVG000000000000",
+      "kind": "metric"
+    },
+    {
+      "document": {
+        "allowedFilters": [
+          "brand_affinity_records.target"
+        ],
+        "dataset": "brand_affinity_records",
+        "description": "The highest brand affinity score of one brand, over every household's record for it (T1A).",
+        "measure": {
+          "agg": "MAX",
+          "field": "brand_affinity_records.score"
+        },
+        "name": "brand_affinity_score_max"
+      },
+      "key": "01JT1ABRANDMAX000000000000",
+      "kind": "metric"
+    },
+    {
+      "document": {
+        "allowedFilters": [
+          "brand_affinity_records.target"
+        ],
+        "dataset": "brand_affinity_records",
+        "description": "The lowest brand affinity score of one brand, over every household's record for it (T1A).",
+        "measure": {
+          "agg": "MIN",
+          "field": "brand_affinity_records.score"
+        },
+        "name": "brand_affinity_score_min"
+      },
+      "key": "01JT1ABRANDMIN000000000000",
+      "kind": "metric"
+    },
+    {
+      "document": {
+        "allowedFilters": [
+          "genre_affinity_records.target"
+        ],
+        "dataset": "genre_affinity_records",
+        "description": "The average genre affinity score of one genre, over every household's record for it (T1A).",
+        "measure": {
+          "agg": "AVG",
+          "field": "genre_affinity_records.score"
+        },
+        "name": "genre_affinity_score_avg",
+        "scale": 4
+      },
+      "key": "01JT1AGENREAVG000000000000",
+      "kind": "metric"
+    },
+    {
+      "document": {
+        "allowedFilters": [
+          "genre_affinity_records.target"
+        ],
+        "dataset": "genre_affinity_records",
+        "description": "The highest genre affinity score of one genre, over every household's record for it (T1A).",
+        "measure": {
+          "agg": "MAX",
+          "field": "genre_affinity_records.score"
+        },
+        "name": "genre_affinity_score_max"
+      },
+      "key": "01JT1AGENREMAX000000000000",
+      "kind": "metric"
+    },
+    {
+      "document": {
+        "allowedFilters": [
+          "genre_affinity_records.target"
+        ],
+        "dataset": "genre_affinity_records",
+        "description": "The lowest genre affinity score of one genre, over every household's record for it (T1A).",
+        "measure": {
+          "agg": "MIN",
+          "field": "genre_affinity_records.score"
+        },
+        "name": "genre_affinity_score_min"
+      },
+      "key": "01JT1AGENREMIN000000000000",
+      "kind": "metric"
+    },
+    {
+      "document": {
+        "allowedFilters": [
+          "network_affinity_records.target"
+        ],
+        "dataset": "network_affinity_records",
+        "description": "The average network affinity score of one network, over every household's record for it (T1A).",
+        "measure": {
+          "agg": "AVG",
+          "field": "network_affinity_records.score"
+        },
+        "name": "network_affinity_score_avg",
+        "scale": 4
+      },
+      "key": "01JT1ANETWORKAVG0000000000",
+      "kind": "metric"
+    },
+    {
+      "document": {
+        "allowedFilters": [
+          "network_affinity_records.target"
+        ],
+        "dataset": "network_affinity_records",
+        "description": "The highest network affinity score of one network, over every household's record for it (T1A).",
+        "measure": {
+          "agg": "MAX",
+          "field": "network_affinity_records.score"
+        },
+        "name": "network_affinity_score_max"
+      },
+      "key": "01JT1ANETWORKMAX0000000000",
+      "kind": "metric"
+    },
+    {
+      "document": {
+        "allowedFilters": [
+          "network_affinity_records.target"
+        ],
+        "dataset": "network_affinity_records",
+        "description": "The lowest network affinity score of one network, over every household's record for it (T1A).",
+        "measure": {
+          "agg": "MIN",
+          "field": "network_affinity_records.score"
+        },
+        "name": "network_affinity_score_min"
+      },
+      "key": "01JT1ANETWORKMIN0000000000",
+      "kind": "metric"
+    }
+  ],
+  "format": "coa-native-governed-model",
+  "formatVersion": 1,
+  "loss": [],
+  "name": "GOLDEN",
+  "schema": "urn:coa:schema:governed-model:1",
+  "sources": [
+    {
+      "dataSourceId": "affinity_graph",
+      "name": "affinity_graph",
+      "sourceSubType": "RDF_SPARQL"
+    }
+  ]
+}

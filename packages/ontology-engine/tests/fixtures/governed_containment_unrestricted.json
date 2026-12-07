@@ -1,0 +1,272 @@
+{
+ "class-measured": [
+  200,
+  {
+   "alt_labels": [],
+   "comments": [],
+   "edges": [
+    {
+     "direction": "incoming",
+     "neighbor": {
+      "kind": "class",
+      "label": "revenue",
+      "uri": "urn:coa:3f2b8c1e-4d5a-4b6c-8d7e-9f0a1b2c3d4e:metric:revenue"
+     },
+     "predicate": "urn:coa:vocab#governedMetricFor",
+     "predicate_label": "governedMetricFor"
+    },
+    {
+     "direction": "incoming",
+     "neighbor": {
+      "kind": "datatype-property",
+      "label": "revenue band",
+      "uri": "https://example.org/shop#revenue_band"
+     },
+     "predicate": "http://www.w3.org/2000/01/rdf-schema#domain",
+     "predicate_label": "domain"
+    }
+   ],
+   "graph_uris": [
+    "https://ontology-workbench.local/3f2b8c1e-4d5a-4b6c-8d7e-9f0a1b2c3d4e/https%3A%2F%2Fexample.org%2Fshop%23",
+    "https://ontology-workbench.local/3f2b8c1e-4d5a-4b6c-8d7e-9f0a1b2c3d4e/urn%3Acoa%3Avocab%23GovernedMetrics"
+   ],
+   "is_mapped": false,
+   "kind": "class",
+   "labels": [
+    "Customer"
+   ],
+   "namespace": "3f2b8c1e-4d5a-4b6c-8d7e-9f0a1b2c3d4e",
+   "superseded": {},
+   "types": [
+    "http://www.w3.org/2002/07/owl#Class"
+   ],
+   "uri": "https://example.org/shop#Customer"
+  }
+ ],
+ "class-metric": [
+  200,
+  {
+   "alt_labels": [],
+   "comments": [
+    "Total revenue"
+   ],
+   "edges": [
+    {
+     "direction": "outgoing",
+     "neighbor": {
+      "kind": "class",
+      "label": "Governed Metric",
+      "uri": "urn:coa:vocab#GovernedMetric"
+     },
+     "predicate": "http://www.w3.org/2000/01/rdf-schema#subClassOf",
+     "predicate_label": "subClassOf"
+    },
+    {
+     "direction": "outgoing",
+     "neighbor": {
+      "kind": "class",
+      "label": "Customer",
+      "uri": "https://example.org/shop#Customer"
+     },
+     "predicate": "urn:coa:vocab#governedMetricFor",
+     "predicate_label": "governedMetricFor"
+    }
+   ],
+   "graph_uris": [
+    "https://ontology-workbench.local/3f2b8c1e-4d5a-4b6c-8d7e-9f0a1b2c3d4e/urn%3Acoa%3Avocab%23GovernedMetrics"
+   ],
+   "is_mapped": false,
+   "kind": "class",
+   "labels": [
+    "revenue"
+   ],
+   "namespace": "3f2b8c1e-4d5a-4b6c-8d7e-9f0a1b2c3d4e",
+   "superseded": {},
+   "types": [
+    "http://www.w3.org/2002/07/owl#Class"
+   ],
+   "uri": "urn:coa:3f2b8c1e-4d5a-4b6c-8d7e-9f0a1b2c3d4e:metric:revenue"
+  }
+ ],
+ "class-missing": [
+  404,
+  {
+   "detail": "No triples found for this URI in the namespace."
+  }
+ ],
+ "embeddings-by-entity-metric": [
+  200,
+  [
+   {
+    "created_at": "",
+    "dimensions": 2,
+    "embedding_type": "lexical",
+    "entity_type": "metric",
+    "entity_uri": "urn:coa:3f2b8c1e-4d5a-4b6c-8d7e-9f0a1b2c3d4e:metric:revenue",
+    "id": "",
+    "model_id": "m",
+    "ontology_id": "urn:coa:vocab#GovernedMetrics",
+    "text": null,
+    "vector": [
+     1.0,
+     0.0
+    ]
+   }
+  ]
+ ],
+ "embeddings-search-class": [
+  200,
+  [
+   {
+    "created_at": "",
+    "dimensions": 2,
+    "embedding_type": "lexical",
+    "entity_type": "class",
+    "entity_uri": "https://example.org/shop#Customer",
+    "id": "",
+    "model_id": "m",
+    "ontology_id": "https://example.org/shop#",
+    "text": null,
+    "vector": [
+     1.0,
+     0.0
+    ]
+   }
+  ]
+ ],
+ "object-property-governed": [
+  200,
+  {
+   "alt_labels": [],
+   "comments": [],
+   "edges": [],
+   "graph_uris": [
+    "https://ontology-workbench.local/3f2b8c1e-4d5a-4b6c-8d7e-9f0a1b2c3d4e/urn%3Acoa%3Avocab%23GovernedMetrics"
+   ],
+   "is_mapped": false,
+   "kind": "object-property",
+   "labels": [
+    "governed metric for"
+   ],
+   "namespace": "3f2b8c1e-4d5a-4b6c-8d7e-9f0a1b2c3d4e",
+   "superseded": {},
+   "types": [
+    "http://www.w3.org/2002/07/owl#ObjectProperty"
+   ],
+   "uri": "urn:coa:vocab#governedMetricFor"
+  }
+ ],
+ "schema": [
+  200,
+  {
+   "classes": [
+    {
+     "description": "",
+     "label": "Customer",
+     "parentClass": "",
+     "properties": [
+      {
+       "description": "",
+       "label": "revenue band",
+       "range": "",
+       "uri": "https://example.org/shop#revenue_band"
+      }
+     ],
+     "uri": "https://example.org/shop#Customer"
+    },
+    {
+     "description": "",
+     "label": "Governed Metric",
+     "parentClass": "",
+     "properties": [],
+     "uri": "urn:coa:vocab#GovernedMetric"
+    },
+    {
+     "description": "",
+     "label": "Order",
+     "parentClass": "",
+     "properties": [],
+     "uri": "https://example.org/shop#Order"
+    },
+    {
+     "description": "Total revenue",
+     "label": "revenue",
+     "parentClass": "urn:coa:vocab#GovernedMetric",
+     "properties": [],
+     "uri": "urn:coa:3f2b8c1e-4d5a-4b6c-8d7e-9f0a1b2c3d4e:metric:revenue"
+    }
+   ],
+   "namespace": "3f2b8c1e-4d5a-4b6c-8d7e-9f0a1b2c3d4e",
+   "ontologyVersion": ""
+  }
+ ],
+ "search": [
+  200,
+  {
+   "hits": [
+    {
+     "graph_uris": [
+      "https://ontology-workbench.local/3f2b8c1e-4d5a-4b6c-8d7e-9f0a1b2c3d4e/urn%3Acoa%3Avocab%23GovernedMetrics"
+     ],
+     "kind": "class",
+     "label": "revenue",
+     "uri": "urn:coa:3f2b8c1e-4d5a-4b6c-8d7e-9f0a1b2c3d4e:metric:revenue"
+    },
+    {
+     "graph_uris": [
+      "https://ontology-workbench.local/3f2b8c1e-4d5a-4b6c-8d7e-9f0a1b2c3d4e/https%3A%2F%2Fexample.org%2Fshop%23"
+     ],
+     "kind": "datatype-property",
+     "label": "revenue band",
+     "uri": "https://example.org/shop#revenue_band"
+    }
+   ],
+   "total_count": 2
+  }
+ ],
+ "vertex-metric": [
+  200,
+  {
+   "alt_labels": [],
+   "comments": [
+    "Total revenue"
+   ],
+   "edges": [
+    {
+     "direction": "outgoing",
+     "neighbor": {
+      "kind": "class",
+      "label": "Governed Metric",
+      "uri": "urn:coa:vocab#GovernedMetric"
+     },
+     "predicate": "http://www.w3.org/2000/01/rdf-schema#subClassOf",
+     "predicate_label": "subClassOf"
+    },
+    {
+     "direction": "outgoing",
+     "neighbor": {
+      "kind": "class",
+      "label": "Customer",
+      "uri": "https://example.org/shop#Customer"
+     },
+     "predicate": "urn:coa:vocab#governedMetricFor",
+     "predicate_label": "governedMetricFor"
+    }
+   ],
+   "graph_uris": [
+    "https://ontology-workbench.local/3f2b8c1e-4d5a-4b6c-8d7e-9f0a1b2c3d4e/urn%3Acoa%3Avocab%23GovernedMetrics"
+   ],
+   "is_mapped": false,
+   "kind": "unknown",
+   "labels": [
+    "revenue"
+   ],
+   "namespace": "3f2b8c1e-4d5a-4b6c-8d7e-9f0a1b2c3d4e",
+   "superseded": {},
+   "types": [
+    "http://www.w3.org/2002/07/owl#Class"
+   ],
+   "uri": "urn:coa:3f2b8c1e-4d5a-4b6c-8d7e-9f0a1b2c3d4e:metric:revenue"
+  }
+ ]
+}

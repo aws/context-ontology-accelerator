@@ -1,0 +1,66 @@
+{
+ "measures": {
+  "total_minutes": {
+   "aggregate": "SUM",
+   "fact": "https://example.test/tv/schema/watched",
+   "value": "https://example.test/tv/schema/minutes",
+   "valueScale": 0,
+   "timeDimension": "events.started_at",
+   "timezone": "America/New_York",
+   "timeSemantics": "EVENT",
+   "defaultTimeGrain": "MONTH",
+   "allowedDimensions": [
+    "households.dma",
+    "events.started_at"
+   ]
+  },
+  "avg_minutes": {
+   "aggregate": "AVG",
+   "fact": "https://example.test/tv/schema/watched",
+   "value": "https://example.test/tv/schema/minutes",
+   "valueScale": 0,
+   "timeDimension": "events.started_at",
+   "timezone": "America/New_York",
+   "timeSemantics": "EVENT",
+   "defaultTimeGrain": "MONTH",
+   "allowedDimensions": [
+    "households.dma",
+    "events.started_at"
+   ]
+  },
+  "view_count": {
+   "aggregate": "COUNT_FACTS",
+   "fact": "https://example.test/tv/schema/watched",
+   "timeDimension": "events.started_at",
+   "timezone": "America/New_York",
+   "timeSemantics": "EVENT",
+   "defaultTimeGrain": "MONTH"
+  }
+ },
+ "dimensions": {
+  "households.dma": {
+   "predicate": "https://example.test/tv/schema/dma"
+  },
+  "viewers.age_band": {
+   "predicate": "https://example.test/tv/schema/ageBand",
+   "through": "https://example.test/tv/schema/hasViewer"
+  }
+ },
+ "timeFields": {
+  "events.started_at": {
+   "predicate": "https://example.test/tv/schema/startedAt",
+   "datatype": "dateTime",
+   "grains": [
+    "MONTH",
+    "QUARTER",
+    "YEAR"
+   ],
+   "defaultGrain": "MONTH",
+   "bucketYears": [
+    2026,
+    2027
+   ]
+  }
+ },
+ "memberClass": "https://example.test/tv/schema/Household"
+}

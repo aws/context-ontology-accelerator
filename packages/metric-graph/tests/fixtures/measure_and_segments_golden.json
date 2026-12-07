@@ -1,0 +1,82 @@
+{
+ "requests": {
+  "sum_ungrouped": {
+   "segments": [
+    {
+     "segment": "interest",
+     "params": {
+      "topic": "https://example.test/fm/id/jazz"
+     }
+    },
+    {
+     "segment": "buyers"
+    }
+   ],
+   "metrics": [
+    "sum_amount"
+   ]
+  },
+  "sum_by_region": {
+   "segments": [
+    {
+     "segment": "interest",
+     "params": {
+      "topic": "https://example.test/fm/id/jazz"
+     }
+    },
+    {
+     "segment": "buyers"
+    }
+   ],
+   "metrics": [
+    "sum_amount"
+   ],
+   "groupBy": [
+    {
+     "field": "region"
+    }
+   ]
+  },
+  "members_by_region": {
+   "segments": [
+    {
+     "segment": "interest",
+     "params": {
+      "topic": "https://example.test/fm/id/jazz"
+     }
+    },
+    {
+     "segment": "buyers"
+    }
+   ],
+   "metrics": [
+    "member_count"
+   ],
+   "groupBy": [
+    {
+     "field": "region"
+    }
+   ]
+  },
+  "count_one": {
+   "segments": [
+    {
+     "segment": "interest",
+     "params": {
+      "topic": "https://example.test/fm/id/jazz"
+     }
+    }
+   ],
+   "metrics": [
+    "order_count"
+   ]
+  }
+ },
+ "queries": {
+  "sum_ungrouped": "SELECT (SUM(IF(isNumeric(?v), ?v, 0)) AS ?sum) (COUNT(?v) AS ?n) (COUNT(*) AS ?rows) (COUNT(DISTINCT ?f) AS ?facts) (SUM(IF(DATATYPE(?v) IN (<http://www.w3.org/2001/XMLSchema#decimal>) && REGEX(STR(?v), \"^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$\"), 0, 1)) AS ?nonNumeric) (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE {\n  GRAPH <https://example.test/fm/graph> {\n    ?member <https://example.test/fm/schema/placed> ?f .\n    ?f <https://example.test/fm/schema/amount> ?v .\n    FILTER EXISTS { ?member <https://example.test/fm/schema/affinity> ?c0_v0 . ?c0_v0 <https://example.test/fm/schema/target> <https://example.test/fm/id/jazz> . }\n    FILTER EXISTS { ?member <https://example.test/fm/schema/placed> ?c1_v1 . }\n  }\n}\nLIMIT 1",
+  "sum_by_region": "SELECT ?d ?sum ?n ?rows ?facts ?nonNumeric ?invalid ?allFacts ?anyFacts ?anyInvalid WHERE {\n  { { SELECT (COUNT(DISTINCT ?t_f) AS ?allFacts) WHERE { GRAPH <https://example.test/fm/graph> { ?member <https://example.test/fm/schema/placed> ?t_f . ?t_f <https://example.test/fm/schema/amount> ?t_v . ?member <https://example.test/fm/schema/region> ?t_d . FILTER EXISTS { ?member <https://example.test/fm/schema/affinity> ?t_c0_v0 . ?t_c0_v0 <https://example.test/fm/schema/target> <https://example.test/fm/id/jazz> . } FILTER EXISTS { ?member <https://example.test/fm/schema/placed> ?t_c1_v1 . } } } } { SELECT (COUNT(DISTINCT ?a_f) AS ?anyFacts) (SUM(IF(isIRI(?member), 0, 1)) AS ?anyInvalid) WHERE { GRAPH <https://example.test/fm/graph> { ?member <https://example.test/fm/schema/placed> ?a_f . ?a_f <https://example.test/fm/schema/amount> ?a_v . FILTER EXISTS { ?member <https://example.test/fm/schema/affinity> ?a_c0_v0 . ?a_c0_v0 <https://example.test/fm/schema/target> <https://example.test/fm/id/jazz> . } FILTER EXISTS { ?member <https://example.test/fm/schema/placed> ?a_c1_v1 . } } } } }\n  UNION\n  { { SELECT ?d (SUM(IF(isNumeric(?v), ?v, 0)) AS ?sum) (COUNT(?v) AS ?n) (COUNT(*) AS ?rows) (COUNT(DISTINCT ?f) AS ?facts) (SUM(IF(DATATYPE(?v) IN (<http://www.w3.org/2001/XMLSchema#decimal>) && REGEX(STR(?v), \"^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$\"), 0, 1)) AS ?nonNumeric) (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE { GRAPH <https://example.test/fm/graph> { ?member <https://example.test/fm/schema/placed> ?f . ?f <https://example.test/fm/schema/amount> ?v . ?member <https://example.test/fm/schema/region> ?d . FILTER EXISTS { ?member <https://example.test/fm/schema/affinity> ?c0_v0 . ?c0_v0 <https://example.test/fm/schema/target> <https://example.test/fm/id/jazz> . } FILTER EXISTS { ?member <https://example.test/fm/schema/placed> ?c1_v1 . } } } GROUP BY ?d } }\n}\nORDER BY ?d LIMIT 1002",
+  "members_by_region": "SELECT ?d ?count ?invalid ?allMembers ?allInvalid ?dimMembers WHERE {\n  { { SELECT (COUNT(DISTINCT ?member) AS ?allMembers) (SUM(IF(isIRI(?member), 0, 1)) AS ?allInvalid) WHERE { GRAPH <https://example.test/fm/graph> { ?member <https://example.test/fm/schema/affinity> ?t_c0_v0 . ?t_c0_v0 <https://example.test/fm/schema/target> <https://example.test/fm/id/jazz> . ?member <https://example.test/fm/schema/placed> ?t_c1_v1 . } } } { SELECT (COUNT(DISTINCT ?member) AS ?dimMembers) WHERE { GRAPH <https://example.test/fm/graph> { ?member <https://example.test/fm/schema/affinity> ?m_c0_v0 . ?m_c0_v0 <https://example.test/fm/schema/target> <https://example.test/fm/id/jazz> . ?member <https://example.test/fm/schema/placed> ?m_c1_v1 . ?member <https://example.test/fm/schema/region> ?m_d . } } } }\n  UNION\n  { { SELECT ?d (COUNT(DISTINCT ?member) AS ?count) (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE { GRAPH <https://example.test/fm/graph> { ?member <https://example.test/fm/schema/affinity> ?c0_v0 . ?c0_v0 <https://example.test/fm/schema/target> <https://example.test/fm/id/jazz> . ?member <https://example.test/fm/schema/placed> ?c1_v1 . ?member <https://example.test/fm/schema/region> ?d . } } GROUP BY ?d } }\n}\nORDER BY ?d LIMIT 1002",
+  "count_one": "SELECT (COUNT(*) AS ?rows) (COUNT(DISTINCT ?f) AS ?facts) (SUM(IF(isIRI(?member), 0, 1)) AS ?invalid) WHERE {\n  GRAPH <https://example.test/fm/graph> {\n    ?member <https://example.test/fm/schema/placed> ?f .\n    FILTER EXISTS { ?member <https://example.test/fm/schema/affinity> ?c0_v0 . ?c0_v0 <https://example.test/fm/schema/target> <https://example.test/fm/id/jazz> . }\n  }\n}\nLIMIT 1"
+ },
+ "head": "2a339014c486e2990c1a9cb660d5a7bcf8d3224e"
+}

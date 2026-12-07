@@ -69,10 +69,6 @@ vi.mock("@components/graph/turtleToGraph", () => ({
   turtleToGraph: () => ({ nodes: [], edges: [] }),
 }));
 
-vi.mock("./ConstraintPanel", () => ({
-  ConstraintPanel: () => null,
-}));
-
 interface ProposalEntitiesPanelStubProps {
   readonly fullTurtle?: string | null;
   readonly onUpdateTurtle?: (updatedTurtle: string) => void;
@@ -137,6 +133,18 @@ function renderProposalDetail() {
         />
       </Routes>
     </MemoryRouter>,
+  );
+}
+
+/**
+ * Save changes from the header's Actions menu: with grounding and Turtle edits
+ * mixed, the unsaved-edits notice (and its Save changes) gives way to the
+ * notice that asks which edits to save.
+ */
+async function saveFromActionsMenu(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(screen.getByRole("button", { name: "Actions" }));
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Save changes" }),
   );
 }
 
@@ -208,7 +216,7 @@ describe("ProposalDetailPage save safety", () => {
       await screen.findByRole("button", { name: "Mark grounding novel" }),
     );
     await user.click(screen.getByRole("button", { name: "Edit Turtle" }));
-    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await saveFromActionsMenu(user);
 
     expect(
       await screen.findByText(
@@ -228,7 +236,7 @@ describe("ProposalDetailPage save safety", () => {
       await screen.findByRole("button", { name: "Mark grounding novel" }),
     );
     await user.click(screen.getByRole("button", { name: "Edit Turtle" }));
-    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await saveFromActionsMenu(user);
     expect(
       await screen.findByText(
         "Grounding overrides and Turtle edits must be saved separately",
@@ -262,7 +270,7 @@ describe("ProposalDetailPage save safety", () => {
       await screen.findByRole("button", { name: "Mark grounding novel" }),
     );
     await user.click(screen.getByRole("button", { name: "Edit Turtle" }));
-    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await saveFromActionsMenu(user);
     expect(
       await screen.findByText(
         "Grounding overrides and Turtle edits must be saved separately",

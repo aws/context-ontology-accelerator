@@ -11,7 +11,8 @@ import pytest
 import sqlglot
 import sqlglot.errors
 from coa_serve.clients.base import QueryResult
-from coa_serve.clients.composite_executor import CompositeQueryExecutor
+from coa_serve.clients.composite_executor import CompositeQueryExecutor, PreparedQueryPlan, SourceRouteError
+from coa_serve.clients.redshift_data import RedshiftDataAPIExecutor
 from coa_serve.clients.sources_registry import SourcesRegistry, SQLNamespaceScope
 from coa_serve.tier2.sql_firewall import NamespaceSQLScopeError
 
@@ -38,16 +39,19 @@ def _jdbc_registry(engine: str = "POSTGRESQL"):
 
     reg = AsyncMock()
     record = {
+        "sourceId": "mydb",
         "sourceType": "DATABASE",
         "sourceSubType": "JDBC_DATABASE",
         "queryEngine": "JDBC",
         "queryable": True,
+        "status": "ACTIVE",
         "credentialSecretArn": "arn:secret",
         "discoveredSchemas": ["mydb", "public", "sales", "crm", "orders", "customers"],
     }
     if engine:
         record["configuration"] = json.dumps({"engine": engine})
     reg.get_source.return_value = record
+    reg.admission_source.return_value = record
     # parse_configuration is a synchronous @staticmethod — use the real impl so
     # dialect resolution parses the blob exactly as production does (an
     # AsyncMock would return an unawaited coroutine and break the JSON parse).
@@ -71,10 +75,12 @@ def _databricks_registry(queryable=True):
 
     reg = AsyncMock()
     reg.get_source.return_value = {
+        "sourceId": "dbx",
         "sourceType": "DATABASE",
         "sourceSubType": "DATABRICKS_SQL_WAREHOUSE",
         "queryEngine": "ATHENA",
         "queryable": queryable,
+        "status": "ACTIVE",
         "athenaDataCatalogName": "coadevds_dbx1",
         "athenaDatabase": "coa_dbx_test",
         "discoveredSchemas": ["coa_dbx_test"],
@@ -87,6 +93,8 @@ def _databricks_registry(queryable=True):
             }
         ),
     }
+    reg.admission_source.return_value = reg.get_source.return_value
+    reg.find_sole_database_source.return_value = reg.get_source.return_value
     reg.parse_configuration = SourcesRegistry.parse_configuration
     return reg
 
@@ -95,11 +103,15 @@ def _glue_registry(queryable=True):
     """Registry mock returning a REAL-shaped Glue source (sourceType=DATABASE, queryEngine=ATHENA)."""
     reg = AsyncMock()
     reg.get_source.return_value = {
+        "sourceId": "mydb",
         "sourceType": "DATABASE",
         "sourceSubType": "GLUE_DATABASE",
         "queryEngine": "ATHENA",
         "queryable": queryable,
+        "status": "ACTIVE",
     }
+    reg.admission_source.return_value = reg.get_source.return_value
+    reg.find_sole_database_source.return_value = reg.get_source.return_value
     return reg
 
 
@@ -124,6 +136,40 @@ class _RealSignatureAthena:
 
 @pytest.mark.unit
 class TestCompositeDispatch:
+    async def test_redshift_final_plan_submits_the_strongly_admitted_target(self):
+        registry = _glue_registry()
+        strong = {
+            **registry.admission_source.return_value,
+            "sourceId": "mydb",
+            "queryEngine": "REDSHIFT",
+            "queryable": True,
+            "status": "ACTIVE",
+            "redshiftWorkgroup": "new-workgroup",
+            "athenaDatabase": "new_database",
+        }
+        registry.admission_source.return_value = strong
+        registry.parse_configuration = SourcesRegistry.parse_configuration
+        redshift = object.__new__(RedshiftDataAPIExecutor)
+        redshift.execute_prepared = AsyncMock(return_value=QueryResult([], [], 0, False, 1))  # type: ignore[method-assign]
+        comp = CompositeQueryExecutor(
+            athena_executor=_make_executor("athena"),
+            sources_registry=registry,
+            redshift_executor=redshift,
+        )
+        plan = PreparedQueryPlan(
+            sql="SELECT id FROM new_database.orders LIMIT 7",
+            dialect="redshift",
+            route="redshift",
+            data_source_id="mydb",
+            source_fingerprint=comp._source_fingerprint(strong, route="redshift"),
+        )
+
+        await comp.execute_metric_plan(plan, namespace="ns", max_rows=7)
+
+        redshift.execute_prepared.assert_awaited_once()
+        assert redshift.execute_prepared.await_args.kwargs["workgroup"] == "new-workgroup"
+        assert redshift.execute_prepared.await_args.kwargs["glue_database"] == "new_database"
+
     async def test_no_jdbc_executor_always_athena(self):
         """Without a JDBC executor, every query (even single-source) → Athena."""
         athena = _make_executor("athena")
@@ -142,6 +188,93 @@ class TestCompositeDispatch:
         jdbc.execute.assert_awaited_once()
         athena.execute.assert_not_awaited()
         assert result.rows[0]["engine"] == "jdbc"
+
+    @pytest.mark.parametrize("data_source_id", ["mydb", ""])
+    @pytest.mark.parametrize(
+        "sealed",
+        [
+            "WITH x AS (SELECT 1 AS id) SELECT id FROM x\nLIMIT 7",
+            (
+                "WITH RECURSIVE x AS (SELECT 1 AS id UNION ALL "
+                "SELECT id + 1 FROM x WHERE id < 2) SELECT id FROM x\nLIMIT 7"
+            ),
+            "WITH x AS (WITH y AS (SELECT 1 AS id) SELECT id FROM y) SELECT id FROM x\nLIMIT 7",
+            "SELECT * FROM (VALUES (1), (2)) AS v(id)\nLIMIT 7",
+            "SELECT * FROM UNNEST(ARRAY[1, 2]) AS u(id)\nLIMIT 7",
+            "SELECT * FROM TABLE(system.query(query => 'SELECT 1'))\nLIMIT 7",
+        ],
+        ids=["cte", "recursive-cte", "nested-cte", "values", "unnest", "table-function"],
+    )
+    async def test_route_less_sql_stays_byte_exact_on_athena_even_with_jdbc_available(self, data_source_id, sealed):
+        athena = _make_executor("athena")
+        jdbc = _make_executor("jdbc")
+        registry = _jdbc_registry()
+        registry.find_sole_database_source.return_value = {
+            **registry.get_source.return_value,
+            "sourceId": "mydb",
+        }
+        comp = CompositeQueryExecutor(
+            athena_executor=athena,
+            source_db_executor=jdbc,
+            sources_registry=registry,
+        )
+
+        await comp.execute(sealed, namespace="ns", data_source_id=data_source_id, max_rows=7)
+
+        jdbc.execute.assert_not_awaited()
+        assert athena.execute.await_args.args[0] == sealed
+
+    async def test_explicit_jdbc_dispatch_uses_strong_admission_record_not_eventual_read(self):
+        athena = _make_executor("athena")
+        jdbc = _make_executor("jdbc")
+        registry = _jdbc_registry()
+        registry.get_source.return_value = {**registry.get_source.return_value, "queryable": False}
+        comp = CompositeQueryExecutor(
+            athena_executor=athena,
+            source_db_executor=jdbc,
+            sources_registry=registry,
+        )
+
+        await comp.execute("SELECT id FROM public.orders", namespace="ns", data_source_id="mydb")
+
+        jdbc.execute.assert_awaited_once()
+        athena.execute.assert_not_awaited()
+        registry.admission_source.assert_awaited_once_with("ns", "mydb")
+        registry.get_source.assert_not_awaited()
+
+    async def test_explicit_jdbc_dispatch_refuses_lifecycle_drift_before_submission(self):
+        athena = _make_executor("athena")
+        jdbc = _make_executor("jdbc")
+        registry = _jdbc_registry()
+        registry.admission_source.return_value = {
+            **registry.admission_source.return_value,
+            "status": "DELETING",
+        }
+        comp = CompositeQueryExecutor(
+            athena_executor=athena,
+            source_db_executor=jdbc,
+            sources_registry=registry,
+        )
+
+        with pytest.raises(SourceRouteError, match="source route is not queryable"):
+            await comp.execute("SELECT id FROM public.orders", namespace="ns", data_source_id="mydb")
+
+        jdbc.execute.assert_not_awaited()
+        athena.execute.assert_not_awaited()
+
+    @pytest.mark.parametrize("status", ["DELETING", "DELETE_FAILED", "deleting"])
+    async def test_leaving_jdbc_source_not_queried_directly(self, status):
+        """A source being deleted (DELETING / DELETE_FAILED) must not answer on the
+        direct-JDBC route even while its row lingers with queryable still set."""
+        athena = _make_executor("athena")
+        jdbc = _make_executor("jdbc")
+        reg = _jdbc_registry()
+        reg.admission_source.return_value = {**reg.admission_source.return_value, "status": status}
+        comp = CompositeQueryExecutor(athena_executor=athena, source_db_executor=jdbc, sources_registry=reg)
+        with pytest.raises(SourceRouteError, match="source route is not queryable"):
+            await comp.execute("SELECT id FROM mydb.public.orders", namespace="ns", data_source_id="mydb")
+        jdbc.execute.assert_not_awaited()
+        athena.execute.assert_not_awaited()
 
     async def test_two_part_single_source_multi_schema_routes_jdbc(self):
         """Two-part ``schema.table`` names over two schemas are single-source and
@@ -217,15 +350,21 @@ class TestCompositeDispatch:
         athena.execute.assert_awaited_once()
         jdbc.execute.assert_not_awaited()
 
-    async def test_jdbc_not_yet_queryable_routes_athena(self):
-        """A JDBC source not yet provisioned (queryable=False) → Athena until ready."""
+    async def test_jdbc_not_yet_queryable_is_refused(self):
+        """A JDBC source not yet provisioned cannot drift onto another engine."""
         athena = _make_executor("athena")
         jdbc = _make_executor("jdbc")
         reg = AsyncMock()
-        reg.get_source.return_value = {"sourceType": "DATABASE", "queryEngine": "JDBC", "queryable": False}
+        reg.admission_source.return_value = {
+            "sourceId": "mydb",
+            "sourceType": "DATABASE",
+            "queryEngine": "JDBC",
+            "queryable": False,
+        }
         comp = CompositeQueryExecutor(athena_executor=athena, source_db_executor=jdbc, sources_registry=reg)
-        await comp.execute("SELECT id FROM mydb.public.orders", namespace="ns", data_source_id="mydb")
-        athena.execute.assert_awaited_once()
+        with pytest.raises(SourceRouteError, match="source route is not queryable"):
+            await comp.execute("SELECT id FROM mydb.public.orders", namespace="ns", data_source_id="mydb")
+        athena.execute.assert_not_awaited()
         jdbc.execute.assert_not_awaited()
 
     async def test_cross_source_routes_athena(self):
@@ -259,16 +398,24 @@ class TestCompositeDispatch:
         jdbc.execute.assert_not_awaited()
 
     async def test_bare_table_with_explicit_source_routes_jdbc(self):
-        """Bare tables + explicit data_source_id → JDBC (NL-to-SQL retrieval-based resolution)."""
+        """Bare tables + explicit data_source_id → JDBC (NL-to-SQL retrieval-based
+        resolution). With a single onboarded schema the bare name is qualified to
+        it before dispatch, so it cannot resolve outside the onboarded schema."""
         athena = _make_executor("athena")
         jdbc = _make_executor("jdbc")
-        comp = CompositeQueryExecutor(
-            athena_executor=athena, source_db_executor=jdbc, sources_registry=_jdbc_registry()
-        )
+        reg = _jdbc_registry()
+        reg.get_source.return_value["discoveredSchemas"] = ["public"]
+        comp = CompositeQueryExecutor(athena_executor=athena, source_db_executor=jdbc, sources_registry=reg)
         result = await comp.execute("SELECT id FROM orders", namespace="ns", data_source_id="src-uuid")
         jdbc.execute.assert_awaited_once()
         athena.execute.assert_not_awaited()
         assert result.rows[0]["engine"] == "jdbc"
+        import sqlglot
+        from coa_serve.tier2.table_qualifier import real_tables
+
+        received_sql = jdbc.execute.call_args.args[0]
+        parsed = sqlglot.parse_one(received_sql, read="postgres")
+        assert [t.db for t in real_tables(parsed)] == ["public"]
 
     async def test_bare_table_no_source_id_no_registry_routes_athena(self):
         """Bare table SQL + no source ID + no registry → Athena."""
@@ -467,6 +614,7 @@ class TestJdbcRouteNamespaceScopeAuthorization:
             "queryEngine": "JDBC",
             "queryable": True,
             "sourceId": "only-source",
+            "discoveredSchemas": ["public"],
         }
         reg.parse_configuration = SourcesRegistry.parse_configuration
         comp = CompositeQueryExecutor(athena_executor=athena, source_db_executor=jdbc, sources_registry=reg)
@@ -561,8 +709,8 @@ class TestJdbcRouteNamespaceScopeAuthorization:
         received_sql = jdbc.execute.call_args.args[0]
         assert "CHARINDEX" in received_sql.upper()
 
-    async def test_jdbc_explicit_source_does_single_get_source_lookup(self):
-        """The explicit-source JDBC path calls get_source exactly once."""
+    async def test_jdbc_explicit_source_does_single_strong_admission_lookup(self):
+        """The explicit-source JDBC path performs one strong route read."""
         athena = _RealSignatureAthena()
         jdbc = _make_executor("jdbc")
         reg = _jdbc_registry("REDSHIFT")
@@ -573,8 +721,8 @@ class TestJdbcRouteNamespaceScopeAuthorization:
             data_source_id="mydb",
         )
         jdbc.execute.assert_awaited_once()
-        # Exactly one get_source round-trip for the whole dispatch (gate + dialect reuse it).
-        assert reg.get_source.await_count == 1
+        assert reg.admission_source.await_count == 1
+        reg.get_source.assert_not_awaited()
 
     async def test_jdbc_sole_source_does_no_extra_get_source_lookup(self):
         """perf guard: the sole-source fallback resolves via
@@ -590,6 +738,7 @@ class TestJdbcRouteNamespaceScopeAuthorization:
             "queryable": True,
             "sourceId": "only-source",
             "configuration": '{"engine": "REDSHIFT"}',
+            "discoveredSchemas": ["public"],
         }
         reg.find_sole_database_source.return_value = sole
         reg.parse_configuration = SourcesRegistry.parse_configuration
@@ -762,6 +911,7 @@ def _redshift_glue_registry(queryable=True, source_id="src-redshift"):
         "athenaDatabase": "insurance_lake",
     }
     reg.get_source.return_value = record
+    reg.admission_source.return_value = record
     reg.find_sole_database_source.return_value = record
     return reg
 
@@ -835,7 +985,7 @@ class TestRedshiftDispatch:
         athena.execute.assert_awaited_once()
         redshift.execute.assert_not_awaited()
 
-    async def test_redshift_not_yet_queryable_falls_back_to_athena(self):
+    async def test_explicit_redshift_not_yet_queryable_is_refused(self):
         athena = _make_executor("athena")
         redshift = _make_executor("redshift")
         comp = CompositeQueryExecutor(
@@ -843,26 +993,28 @@ class TestRedshiftDispatch:
             redshift_executor=redshift,
             sources_registry=_redshift_glue_registry(queryable=False),
         )
-        await comp.execute(
-            "SELECT id FROM awsdatacatalog.insurance_lake.claims",
-            namespace="ns",
-            data_source_id="src-redshift",
-        )
-        athena.execute.assert_awaited_once()
+        with pytest.raises(SourceRouteError, match="source route is not queryable"):
+            await comp.execute(
+                "SELECT id FROM awsdatacatalog.insurance_lake.claims",
+                namespace="ns",
+                data_source_id="src-redshift",
+            )
+        athena.execute.assert_not_awaited()
         redshift.execute.assert_not_awaited()
 
-    async def test_redshift_registry_error_fails_safe_to_athena(self):
+    async def test_explicit_redshift_registry_error_is_refused(self):
         athena = _make_executor("athena")
         redshift = _make_executor("redshift")
         reg = AsyncMock()
-        reg.get_source.side_effect = RuntimeError("ddb throttled")
+        reg.admission_source.side_effect = RuntimeError("ddb throttled")
         comp = CompositeQueryExecutor(athena_executor=athena, redshift_executor=redshift, sources_registry=reg)
-        await comp.execute(
-            "SELECT id FROM awsdatacatalog.insurance_lake.claims",
-            namespace="ns",
-            data_source_id="src-redshift",
-        )
-        athena.execute.assert_awaited_once()
+        with pytest.raises(SourceRouteError, match="source route is unavailable"):
+            await comp.execute(
+                "SELECT id FROM awsdatacatalog.insurance_lake.claims",
+                namespace="ns",
+                data_source_id="src-redshift",
+            )
+        athena.execute.assert_not_awaited()
         redshift.execute.assert_not_awaited()
 
     async def test_cross_catalog_sql_never_routes_redshift(self):

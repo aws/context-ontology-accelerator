@@ -63,11 +63,20 @@ test.describe("metrics: display label", () => {
     const nameLine = row.getByText(name, { exact: true });
     await expect(link).toBeVisible();
     await expect(nameLine).toBeVisible();
+    await expect(
+      page.getByRole("main").getByText(name, { exact: true }),
+    ).toHaveCount(1);
     const linkBox = await link.boundingBox();
     const nameBox = await nameLine.boundingBox();
     expect(nameBox?.y ?? 0).toBeGreaterThanOrEqual(
       (linkBox?.y ?? 0) + (linkBox?.height ?? 0) - 1,
     );
+
+    await page.goto(`/namespaces/${namespaceId}`);
+    await page.getByRole("tab", { name: /metrics/i }).click();
+    await expect(
+      page.getByRole("main").getByText(name, { exact: true }),
+    ).toHaveCount(1);
 
     // Clearing the field removes the label: the name is the heading again.
     await metricsPage.editLabel(namespaceId, name, "");

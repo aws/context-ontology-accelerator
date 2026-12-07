@@ -22,6 +22,14 @@ from tests.shared.snowflake_gating import (
 
 pytestmark = pytest.mark.unit
 
+# A realistic Snowflake error 090073: the account resource monitor is out of
+# credit quota. Defined once so the recognition test and the skip-message test
+# cover the same message and cannot drift apart.
+_RESOURCE_MONITOR_ERROR = (
+    "ProgrammingError: 090073 (22000): Warehouse 'TEST_WH' cannot be resumed because "
+    "resource monitor 'ACCOUNT_RM' has exceeded its quota."
+)
+
 
 @pytest.mark.parametrize(
     "message",
@@ -31,6 +39,7 @@ pytestmark = pytest.mark.unit
         "Account is suspended due to lack of a payment method",
         "The account has been locked",
         "User access is disabled",
+        _RESOURCE_MONITOR_ERROR,
     ],
 )
 def test_account_level_failures_are_recognised(message: str) -> None:
@@ -75,6 +84,22 @@ def test_skip_helper_skips_only_on_account_failure() -> None:
     with pytest.raises(pytest.skip.Exception) as excinfo:
         _skip_if_account_unavailable("Your trial has ended")
     assert "Snowflake account unavailable" in str(excinfo.value)
+    # The trial branch must keep its own re-point advice and must NOT leak the
+    # resource-monitor quota advice; otherwise widening the branch condition or
+    # dropping the trial text would go unnoticed (both branches print the line above).
+    assert "Re-point SNOWFLAKE_HOST" in str(excinfo.value)
+    assert "credit quota" not in str(excinfo.value)
 
     # A genuine failure returns cleanly so the caller's assertion runs and fails.
     assert _skip_if_account_unavailable("InvalidInputException: [WAREHOUSE are missing in the request object]") is None
+
+
+def test_an_exhausted_resource_monitor_skips_with_the_quota_action() -> None:
+    """The skip names the fix: raise or reset the monitor's quota, not a lapsed trial."""
+    with pytest.raises(pytest.skip.Exception, match="credit quota"):
+        _skip_if_account_unavailable(_RESOURCE_MONITOR_ERROR)
+
+
+def test_a_warehouse_that_cannot_resume_for_another_reason_still_fails() -> None:
+    """Only the resource-monitor case is tolerated; a warehouse problem of ours stays red."""
+    assert _account_unavailable_reason("Warehouse 'TEST_WH' cannot be resumed: insufficient privileges") is None

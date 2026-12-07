@@ -4,11 +4,13 @@
 set -euo pipefail
 
 # VKG Translation Service Entrypoint
-# Downloads ontology + mappings from S3, starts Ontop in endpoint mode
-# with an in-memory H2 (no real DB), then starts the translation API facade.
+# Downloads ontology + mappings from S3 by EXACT KEY, screens the mapping,
+# starts Ontop in endpoint mode over an H2 (schema only, no real DB) connected
+# as a NON-ADMIN user, then starts the translation API facade.
 #
-# If ontology files are missing from S3, the service starts in degraded mode
-# (returns 503 on /sparql/translate, but container stays alive for ECS health checks).
+# If ontology files are missing, or the mapping fails its check, the service
+# starts in degraded mode (returns 503 on /sparql/translate, but the container
+# stays alive for ECS health checks).
 
 ONTOLOGY_BUCKET="${ONTOLOGY_BUCKET:?ONTOLOGY_BUCKET is required}"
 ONTOLOGY_PREFIX="${ONTOLOGY_PREFIX:-ontologies/}"
@@ -18,99 +20,215 @@ NAMESPACE="${NAMESPACE:?NAMESPACE is required — each VKG instance serves exact
 
 VERSION="${VERSION:-latest}"
 
+# .obda mappings carry a SQL `source` line per map, so they cannot go through the
+# RDF mapping check below and defeat the "no mapping carries its own SQL"
+# premise. They are OFF by default; an operator who still needs one sets
+# VKG_ALLOW_OBDA=true and accepts that only the non-admin H2 connection, not the
+# mapping check, stands between an .obda source line and H2. See README "OBDA
+# mappings (opt-in)".
+ALLOW_OBDA="${VKG_ALLOW_OBDA:-false}"
+
 ARTIFACT_DIR="/app/ontology"
 S3_PATH="s3://${ONTOLOGY_BUCKET}/${ONTOLOGY_PREFIX}${NAMESPACE}/${VERSION}"
+# The same location expressed as an S3 key prefix (no bucket, no scheme) for
+# head-object probes of optional objects.
+S3_KEY_PREFIX="${ONTOLOGY_PREFIX}${NAMESPACE}/${VERSION}"
 
 echo "[VKG] Bucket: ${ONTOLOGY_BUCKET}"
 echo "[VKG] S3 path: ${S3_PATH}/"
 echo "[VKG] API port: ${ENDPOINT_PORT}, Ontop port: ${ONTOP_PORT}"
 
-# Download all artifacts from S3 (with retry — transient S3 failures shouldn't
-# leave the container permanently degraded per REL11-BP03).
-echo "[VKG] Downloading artifacts..."
-S3_DOWNLOAD_OK=false
-S3_MAX_ATTEMPTS=3
-S3_ATTEMPT=1
-S3_DELAY=2
+mkdir -p "${ARTIFACT_DIR}"
 
-while [ $S3_ATTEMPT -le $S3_MAX_ATTEMPTS ]; do
-  if aws s3 cp "${S3_PATH}/" "${ARTIFACT_DIR}/" --recursive 2>/tmp/s3_error.log; then
-    S3_DOWNLOAD_OK=true
-    break
-  fi
-  if [ $S3_ATTEMPT -lt $S3_MAX_ATTEMPTS ]; then
-    echo "[VKG] WARN: S3 download attempt ${S3_ATTEMPT}/${S3_MAX_ATTEMPTS} failed — retrying in ${S3_DELAY}s"
-    cat /tmp/s3_error.log 2>/dev/null
-    sleep $S3_DELAY
-    S3_DELAY=$((S3_DELAY * 2))
-  else
-    echo "[VKG] ERROR: S3 download details:"
-    cat /tmp/s3_error.log 2>/dev/null
-  fi
-  S3_ATTEMPT=$((S3_ATTEMPT + 1))
-done
-
-if [ "${S3_DOWNLOAD_OK}" != "true" ]; then
-  echo "[VKG] WARN: Failed to download from S3 after ${S3_MAX_ATTEMPTS} attempts — starting in degraded mode"
-  echo "[VKG] Upload ontology files to ${S3_PATH}/ and restart the task"
+# Start the degraded facade and replace this process. The container stays up for
+# ECS health checks and returns 503 on translate until the artifacts are fixed.
+start_degraded() {
+  echo "[VKG] $1 — starting in degraded mode"
   exec python3 /app/translate-server.py --port "${ENDPOINT_PORT}" --ontop-port "${ONTOP_PORT}" --ontology-version "none"
-fi
+}
 
-# Detect ontology file by extension (supports .ttl, .owl)
-ONTOLOGY_FILE=$(find "${ARTIFACT_DIR}" -maxdepth 1 \( -name "*.ttl" -o -name "*.owl" \) ! -name "*.obda" | head -1)
-if [ -z "${ONTOLOGY_FILE}" ]; then
-  echo "[VKG] WARN: No ontology file found — starting in degraded mode"
-  exec python3 /app/translate-server.py --port "${ENDPOINT_PORT}" --ontop-port "${ONTOP_PORT}" --ontology-version "none"
-fi
+# Fetch ONE object by exact key (no `aws s3 cp --recursive` of the whole prefix:
+# that copied every object a bucket-prefix writer could land there, and the file
+# Ontop loaded was then chosen by extension from the result). Retries transient
+# S3 failures (REL11-BP03). Returns 0 on success, 1 on failure.
+fetch_key() {
+  local key="$1" dest="$2"
+  local attempt=1 delay=2
+  while [ "${attempt}" -le 3 ]; do
+    if aws s3 cp "${S3_PATH}/${key}" "${dest}" 2>/tmp/s3_error.log; then
+      return 0
+    fi
+    if [ "${attempt}" -lt 3 ]; then
+      echo "[VKG] WARN: fetch of ${key} attempt ${attempt}/3 failed — retrying in ${delay}s"
+      cat /tmp/s3_error.log 2>/dev/null || true
+      sleep "${delay}"
+      delay=$((delay * 2))
+    else
+      echo "[VKG] ERROR: fetch of ${key} failed:"
+      cat /tmp/s3_error.log 2>/dev/null || true
+    fi
+    attempt=$((attempt + 1))
+  done
+  return 1
+}
 
-# Detect mappings file by extension (supports .obda, .r2rml)
-MAPPINGS_FILE=$(find "${ARTIFACT_DIR}" -maxdepth 1 \( -name "*.obda" -o -name "*.r2rml" \) | head -1)
+# Does an object exist in S3? Distinguishes a confirmed absence from a failure
+# to tell, so an OPTIONAL object is only treated as "not published" when S3 says
+# so, never because of a transient fault. Prints nothing; returns:
+#   0 = the object exists,
+#   1 = the object is confirmed absent (head-object reported 404 / NoSuchKey),
+#   2 = could not tell (throttling, 5xx, an IAM/network blip, ...).
+key_exists() {
+  local key="$1"
+  if aws s3api head-object --bucket "${ONTOLOGY_BUCKET}" --key "${S3_KEY_PREFIX}/${key}" \
+    >/dev/null 2>/tmp/head_error.log; then
+    return 0
+  fi
+  if grep -qiE '404|Not Found|NoSuchKey' /tmp/head_error.log; then
+    return 1
+  fi
+  return 2
+}
+
+# --- Ontology (required) -----------------------------------------------------
+# Fixed key: the ontology engine writes exactly ontologies/<ns>/<ver>/ontology.ttl.
+echo "[VKG] Downloading ontology.ttl..."
+if ! fetch_key "ontology.ttl" "${ARTIFACT_DIR}/ontology.ttl"; then
+  start_degraded "Could not download ontology.ttl"
+fi
+ONTOLOGY_FILE="${ARTIFACT_DIR}/ontology.ttl"
+
+# --- Mapping (required, by exact key) ----------------------------------------
+# Prefer the published R2RML (mappings.r2rml). Only fall back to mappings.obda
+# when explicitly allowed; never scan the prefix for *.obda / *.r2rml.
+echo "[VKG] Downloading mappings.r2rml..."
+MAPPINGS_FILE=""
+MAPPINGS_IS_OBDA=false
+if fetch_key "mappings.r2rml" "${ARTIFACT_DIR}/mappings.r2rml"; then
+  MAPPINGS_FILE="${ARTIFACT_DIR}/mappings.r2rml"
+elif [ "${ALLOW_OBDA}" = "true" ]; then
+  echo "[VKG] mappings.r2rml not found; VKG_ALLOW_OBDA=true — trying mappings.obda"
+  if fetch_key "mappings.obda" "${ARTIFACT_DIR}/mappings.obda"; then
+    MAPPINGS_FILE="${ARTIFACT_DIR}/mappings.obda"
+    MAPPINGS_IS_OBDA=true
+    echo "[VKG] WARN: loading an .obda mapping — it is NOT screened for SQL; only the"
+    echo "[VKG] WARN: non-admin H2 connection limits what its source SQL can do."
+  fi
+fi
 if [ -z "${MAPPINGS_FILE}" ]; then
-  echo "[VKG] WARN: No mappings file found — starting in degraded mode"
-  exec python3 /app/translate-server.py --port "${ENDPOINT_PORT}" --ontop-port "${ONTOP_PORT}" --ontology-version "none"
+  start_degraded "No mapping found (mappings.r2rml by exact key)"
 fi
+
+# --- Schema (optional, by exact key) -----------------------------------------
+# schema.sql is genuinely optional: a namespace whose maps are all table-backed
+# with no extra DDL legitimately has none. But "absent" and "download failed"
+# must NOT look the same. If a transient S3 fault (throttling, 5xx, an IAM or
+# network blip) were taken for "no schema", the container would boot a 'healthy'
+# Ontop over an empty H2 whose mapped tables do not exist and silently answer
+# nothing — where the required-key path would have gone degraded. So confirm the
+# object's state with head-object first: only a real 404 / NoSuchKey means "no
+# schema" (no retries, no ERROR line for that normal case); a present object is
+# fetched, and any other outcome goes to degraded mode like the required keys.
+SCHEMA_FILE=""
+echo "[VKG] Checking for schema.sql (optional)..."
+SCHEMA_STATUS=0
+key_exists "schema.sql" || SCHEMA_STATUS=$?
+case "${SCHEMA_STATUS}" in
+  0)
+    echo "[VKG] Downloading schema.sql..."
+    if fetch_key "schema.sql" "${ARTIFACT_DIR}/schema.sql"; then
+      SCHEMA_FILE="${ARTIFACT_DIR}/schema.sql"
+    else
+      start_degraded "schema.sql exists in S3 but could not be downloaded"
+    fi
+    ;;
+  1)
+    echo "[VKG] No schema.sql published (optional) — continuing without it"
+    ;;
+  *)
+    echo "[VKG] Could not determine whether schema.sql exists:"
+    cat /tmp/head_error.log 2>/dev/null || true
+    start_degraded "Could not check S3 for the optional schema.sql"
+    ;;
+esac
 
 echo "[VKG] Ontology: ${ONTOLOGY_FILE}"
 echo "[VKG] Mappings: ${MAPPINGS_FILE}"
 
-# Load the Ontop validation schema (optional - for Ontop metadata extraction).
-#
-# Fixed filename: the ontology engine writes exactly one artifact under this key.
-# Globbing for "*.sql" would also pick up any other .sql object someone can land
-# in the namespace prefix, and "head -1" would pick it non-deterministically.
+# --- Initialise H2 and the non-admin Ontop user ------------------------------
+# H2 makes the user that CREATES a database its administrator, and FILE_READ /
+# FILE_WRITE / CREATE ALIAS / RUNSCRIPT are admin-only. So the admin step below
+# runs on EVERY start — even with no schema.sql — to create the file DB as `sa`,
+# create a read-only user for Ontop, and load the schema with least privilege.
+# Ontop then connects as that read-only user (see ontop.properties), so the
+# database it talks to was created by someone else and it is not an admin.
 H2_DB_PATH="/app/ontology/vkgdb"
-H2_URL="jdbc:h2:${H2_DB_PATH};DB_CLOSE_DELAY=-1"
+# No DB_CLOSE_DELAY: it is admin-only, and the DB is a file, so each step opens
+# the same file and the state persists between them without it.
+H2_URL="jdbc:h2:${H2_DB_PATH}"
 H2_CLASSPATH="/opt/ontop/lib/*:/opt/ontop/jdbc/*"
-SCHEMA_FILE="${ARTIFACT_DIR}/schema.sql"
+ONTOP_DB_USER="VKG_ONTOP"
+# Fresh random password per task; nothing outside this container needs it.
+# Alphanumerics only so it cannot terminate the SQL string literal it lands in.
+ONTOP_DB_PASSWORD="$(head -c 32 /dev/urandom | base64 | tr -cd 'A-Za-z0-9')"
 
-if [ -f "${SCHEMA_FILE}" ]; then
-  echo "[VKG] Loading schema: ${SCHEMA_FILE}"
-  # load-schema.sh runs the untrusted half of the script as a non-admin H2 user;
-  # see the header there for why that split is a security boundary.
-  if ! /app/load-schema.sh "${SCHEMA_FILE}" "${H2_DB_PATH}" "${H2_CLASSPATH}" 2>/tmp/schema_error.log; then
-    echo "[VKG] WARN: Cannot load schema file ${SCHEMA_FILE} — starting in degraded mode"
-    echo "[VKG] Schema error details:"
-    cat /tmp/schema_error.log 2>/dev/null
-    echo "[VKG] Fix the file in s3://${ONTOLOGY_BUCKET}/${ONTOLOGY_PREFIX}${NAMESPACE}/${VERSION}/ and restart the task"
-    exec python3 /app/translate-server.py --port "${ENDPOINT_PORT}" --ontop-port "${ONTOP_PORT}" --ontology-version "none"
-  fi
+echo "[VKG] Initialising H2 (admin bootstrap + read-only user)..."
+# load-schema.sh runs the admin bootstrap as `sa` and the schema DDL as a
+# non-admin loader; see the header there for why that split is a security
+# boundary. It always runs so the DB and the read-only user exist even when no
+# schema.sql was published.
+if ! /app/load-schema.sh "${SCHEMA_FILE}" "${H2_DB_PATH}" "${H2_CLASSPATH}" "${ONTOP_DB_USER}" "${ONTOP_DB_PASSWORD}" \
+  2>/tmp/schema_error.log; then
+  echo "[VKG] Schema/H2 init error details:"
+  cat /tmp/schema_error.log 2>/dev/null || true
+  echo "[VKG] Fix the files in ${S3_PATH}/ and restart the task"
+  start_degraded "H2 initialisation / schema load failed"
 fi
 
-# Generate Ontop properties.
-# This connection stays admin, which is safe only because no mapping can carry
-# its own SQL: an rr:sqlQuery view is refused on edit, on accept and when the
-# mapping is published, so Ontop runs only SQL it generates from rr:tableName
-# mappings, never a script from the artifact bucket. Admitting views would turn
-# this into admin SQL. It also needs DB_CLOSE_DELAY, which a non-admin user cannot set.
+# --- Screen the mapping before Ontop loads it (container's own check) ---------
+# Ontop reads an rr:sqlQuery view's SQL and runs part of it against H2, and an
+# rr:tableName literal is spliced verbatim into the schema.sql the ontology
+# engine generates for H2 (load-schema.sh then feeds that schema.sql to H2), so
+# a mapping is untrusted input to those H2 sinks. The ontology engine refuses a
+# view or a non-identifier tableName on edit and on accept, refuses or drops one
+# when it publishes a version, and refuses to deploy a version that holds one (a
+# rollback included), but this container is handed a file, not a promise. So
+# parse the mapping here too, refuse a view, a non-identifier tableName or an
+# unparseable file, and hand Ontop the re-serialised graph that was checked,
+# not the original text. .obda cannot be parsed as RDF, so it is loaded as-is
+# (gated by VKG_ALLOW_OBDA above).
+if [ "${MAPPINGS_IS_OBDA}" != "true" ]; then
+  CHECKED_MAPPINGS="${ARTIFACT_DIR}/mappings.checked.ttl"
+  if ! python3 /app/check-mapping.py "${MAPPINGS_FILE}" "${CHECKED_MAPPINGS}" 2>/tmp/mapping_error.log; then
+    echo "[VKG] Mapping check rejected ${MAPPINGS_FILE}:"
+    cat /tmp/mapping_error.log 2>/dev/null || true
+    start_degraded "Mapping failed its safety check"
+  fi
+  MAPPINGS_FILE="${CHECKED_MAPPINGS}"
+  echo "[VKG] Mapping checked; Ontop will load ${MAPPINGS_FILE}"
+fi
+
+# --- Ontop properties --------------------------------------------------------
+# Ontop connects as the NON-ADMIN read-only user, never `sa`: FILE_READ /
+# FILE_WRITE / CREATE ALIAS / RUNSCRIPT are then refused on this connection even
+# if some mapping text reaches H2. allowRetrievingBlackBoxViewMetadataFromDB is
+# pinned false so Ontop never queries the DB for a view's columns (defaults to
+# false in ontop-5.5.0, the Dockerfile pin; pinned here so the path stays closed
+# if the upstream default changes).
 cat > "${ARTIFACT_DIR}/ontop.properties" <<EOF
 jdbc.url=${H2_URL}
 jdbc.driver=org.h2.Driver
-jdbc.user=sa
-jdbc.password=
+jdbc.user=${ONTOP_DB_USER}
+jdbc.password=${ONTOP_DB_PASSWORD}
+ontop.allowRetrievingBlackBoxViewMetadataFromDB=false
 EOF
 
 # Extract ontology version
-ONTOLOGY_VERSION=$(grep -oP 'owl:versionInfo\s+"?\K[^";\s]+' "${ONTOLOGY_FILE}" 2>/dev/null || echo "${VERSION}")
+# Snapshots are canonical N-Triples (full IRIs); hand-written Turtle uses the owl: prefix.
+# `|| true`: under pipefail, sed dying on SIGPIPE (head -n1 closed early) or an unreadable
+# file must fall back to ${VERSION}, not abort the entrypoint.
+ONTOLOGY_VERSION=$(sed -nE 's/.*(owl:versionInfo|<http:\/\/www\.w3\.org\/2002\/07\/owl#versionInfo>)[[:space:]]+"?([^";[:space:]]+).*/\2/p' "${ONTOLOGY_FILE}" 2>/dev/null | head -n1 || true)
+ONTOLOGY_VERSION=${ONTOLOGY_VERSION:-${VERSION}}
 export ONTOLOGY_VERSION ONTOP_PORT
 echo "[VKG] Ontology version: ${ONTOLOGY_VERSION}"
 

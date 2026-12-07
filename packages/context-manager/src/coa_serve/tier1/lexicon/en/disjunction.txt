@@ -1,0 +1,2 @@
+# Disjunction — not representable as one AND of conditions -> decline.
+or

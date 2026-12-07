@@ -1,6 +1,6 @@
 # Role & Permission Management Guide
 
-The Context Ontology Accelerator uses a two-layer authorization model: **Cedar policies** control which API actions a user can perform, and optional **data-level restrictions** on grants control which tables and columns they can query.
+The Context Ontology Accelerator uses a two-layer authorization model: **Cedar policies** control which API actions a user can perform, and optional **data-level restrictions** on grants control which tables, columns and metrics they can access.
 
 !!! tip "Full request/response schemas"
     For the complete request/response schema for every grants/roles
@@ -107,14 +107,42 @@ Create calls are retry-safe with an optional `clientToken` — see [Retrying Cre
 You can restrict **what data** a user can query by adding optional override
 fields (`tableAllowlist`, `columnDenylist`, `allowedMetrics`) to the same
 **CreateGrant** request. These restrictions are enforced independently of
-Cedar (at query execution time by the SQL Firewall) — see the
-[API Reference](#/api-reference) for the exact field types.
+Cedar: the SQL Firewall checks table and column access during query execution;
+metric API, MCP and Serve boundaries check metric access before revealing or
+changing metrics. See the [API Reference](#/api-reference) for the exact field
+types.
 
 | Field | Type | Effect |
 |-------|------|--------|
 | `tableAllowlist` | `list[string]` | Only these tables can be queried. Any other table reference is denied, and other tables' names are left out of the query trace and response metadata. |
-| `columnDenylist` | `map[string, list[string]]` | These columns cannot be projected. `SELECT *` on a restricted table is denied, and so is a whole-row reference such as `SELECT to_json(c) FROM customers c` or a column alias list such as `FROM customers AS c(id, s)`. For a graph (`RDF_SPARQL`) source, key the entry by the source id and list full predicate IRIs; see [Denying predicates of a graph source](sources.md#denying-predicates-of-a-graph-source). |
-| `allowedMetrics` | `list[string]` | Only these metric IDs can be evaluated. |
+| `columnDenylist` | `map[string, list[string]]` | These columns cannot be projected. `SELECT *` on a restricted table is denied, and so is a whole-row reference such as `SELECT to_json(c) FROM customers c`, a column alias list such as `FROM customers AS c(id, s)`, or a qualified name that is not a real column of the table (e.g. `c.row_to_json`), which PostgreSQL/Redshift would run as a function call on the row. To decide this, the firewall reads the restricted table's columns from the source scan, so a table named in a `columnDenylist` must have been scanned; a column added since the last scan is queryable after a rescan plus the cache TTL (`SCL_TABLE_COLUMNS_TTL_S`, default 120 s). For a graph (`RDF_SPARQL`) source, key the entry by the source id and list full predicate IRIs; see [Denying predicates of a graph source](sources.md#denying-predicates-of-a-graph-source). |
+| `allowedMetrics` | `list[string]` | Only these metrics (by name or existing metric id; a governed segment also by id) may be read, evaluated or written through the metric API, console and MCP. Other metrics read as absent; create, update, validate and import of an ungranted target return generic 403 before checking existence. `[]` denies all metrics. See [Deploying → Metric grants](deploying.md#metric-grants-allowedmetrics). |
+
+Add a new metric name to the grant before creating or importing it. An existing
+ID authorizes its current name, and does not authorize renaming it to an
+ungranted name. An import that supplies an explicit ID and name must be
+authorized for both. Metric ID aliases do not grant same-named segments.
+A permitted existing ID can be an imported non-ULID key. Because names and IDs
+share one string list, key-shaped entries (including apparent names) are
+resolved in one bounded lookup of the current namespace's objects.
+A missing list contributes no restriction; a declared empty
+list contributes deny-all. If the grant cannot be read, requests fail closed
+with 503. Local MCP requires authenticated caller context and otherwise
+receives 403.
+
+A restricted caller can poll an async import it queued under a strictly
+enforced metric grant while that entire admission grant remains permitted.
+The API returns its status and progress, with free-text errors and warnings
+withheld because they lack per-metric provenance. Revoking any part of the
+admission grant hides the job, even if that permission was unused by the
+import. Legacy jobs, jobs owned by another user, and jobs queued without a
+strict restricted admission grant read as absent.
+
+Integrity checks on segment, dataset, entity and relationship mutations remain
+in force. Their `in_use` refusal uses one fixed generic message, with no
+dependent names, IDs or counts. The difference between success and refusal
+(409 on delete) is authorized one-bit feedback that something depends on the
+object, even when the dependent is outside the caller's metric grant.
 
 A table entry can be a bare name or `database.table`:
 
@@ -165,7 +193,7 @@ Two rules, one per layer:
   actions broadly — `platform-viewer` permits `query`, `translateQuery`,
   `searchDocuments`, `traverseGraph` and the read actions across *all* namespaces,
   and `platform-admin` permits every action on every resource.
-- **Layer 2 (SQL firewall) is data-level and most-restrictive.** Restrictions
+- **Layer 2 (data restrictions) is most-restrictive.** Restrictions
   **accumulate and never dissolve**:
   - `columnDenylist` — a column is denied if **any** grant on that namespace denies
     it.

@@ -40,4 +40,30 @@ describe("buildOptions", () => {
       options: { includeDebugInfo: true },
     });
   });
+
+  it("sends answersClarification only for a reply", () => {
+    expect(
+      buildOptions("standard", undefined, undefined, { id: "clr_1" }),
+    ).toEqual({
+      options: {
+        mode: "standard",
+        includeDebugInfo: true,
+        answersClarification: { id: "clr_1" },
+      },
+    });
+    expect(
+      buildOptions(undefined, undefined, undefined, {
+        id: "clr_1",
+        text: "net",
+      }),
+    ).toEqual({
+      options: {
+        includeDebugInfo: true,
+        answersClarification: { id: "clr_1", text: "net" },
+      },
+    });
+    expect(buildOptions("standard")).not.toHaveProperty(
+      "options.answersClarification",
+    );
+  });
 });

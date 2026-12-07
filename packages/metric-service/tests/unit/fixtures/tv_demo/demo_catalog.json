@@ -1,0 +1,282 @@
+{
+ "_comment": "The TV demo catalog: libs/common governed-model documents in legacy.import_namespace form {documents:[{kind,key,document}], loss:[]}; register the source tv_graph (RDF_SPARQL, SPARQL 1.1) first. Graph: demo_graph.nt (graph IRI https://example.test/tv/graph). Same catalog as run_demo.py's prototype inputs (demo/prototype/). Uses timeSemantics and timezone.",
+ "source": {
+  "sourceId": "tv_graph",
+  "sourceSubType": "RDF_SPARQL",
+  "graph": "https://example.test/tv/graph",
+  "dataFile": "demo_graph.nt"
+ },
+ "documents": [
+  {
+   "kind": "dataset",
+   "key": "households",
+   "document": {
+    "name": "households",
+    "source": {
+     "dataSourceId": "tv_graph",
+     "graphClass": "https://example.test/tv/schema/Household"
+    },
+    "primaryKey": [
+     "household"
+    ],
+    "fields": [
+     {
+      "name": "household",
+      "datatype": "iri"
+     },
+     {
+      "name": "dma",
+      "datatype": "string",
+      "expr": {
+       "predicate": "https://example.test/tv/schema/dma"
+      },
+      "dimension": true,
+      "filterable": true
+     }
+    ]
+   }
+  },
+  {
+   "kind": "dataset",
+   "key": "viewers",
+   "document": {
+    "name": "viewers",
+    "source": {
+     "dataSourceId": "tv_graph",
+     "graphClass": "https://example.test/tv/schema/Viewer"
+    },
+    "primaryKey": [
+     "viewer"
+    ],
+    "fields": [
+     {
+      "name": "viewer",
+      "datatype": "iri"
+     },
+     {
+      "name": "age_band",
+      "datatype": "string",
+      "expr": {
+       "predicate": "https://example.test/tv/schema/ageBand"
+      },
+      "dimension": true
+     }
+    ]
+   }
+  },
+  {
+   "kind": "dataset",
+   "key": "shows",
+   "document": {
+    "name": "shows",
+    "source": {
+     "dataSourceId": "tv_graph",
+     "graphClass": "https://example.test/tv/schema/Show"
+    },
+    "primaryKey": [
+     "show"
+    ],
+    "fields": [
+     {
+      "name": "show",
+      "datatype": "iri"
+     },
+     {
+      "name": "genre",
+      "datatype": "iri",
+      "expr": {
+       "predicate": "https://example.test/tv/schema/genre"
+      },
+      "dimension": true,
+      "filterable": true
+     }
+    ]
+   }
+  },
+  {
+   "kind": "dataset",
+   "key": "events",
+   "document": {
+    "name": "events",
+    "source": {
+     "dataSourceId": "tv_graph",
+     "graphClass": "https://example.test/tv/schema/ViewingEvent"
+    },
+    "primaryKey": [
+     "event"
+    ],
+    "fields": [
+     {
+      "name": "event",
+      "datatype": "iri"
+     },
+     {
+      "name": "minutes",
+      "datatype": "decimal",
+      "expr": {
+       "predicate": "https://example.test/tv/schema/minutes"
+      }
+     },
+     {
+      "name": "started_at",
+      "datatype": "dateTime",
+      "expr": {
+       "predicate": "https://example.test/tv/schema/startedAt"
+      },
+      "dimension": {
+       "isTime": true,
+       "grains": [
+        "MONTH",
+        "QUARTER",
+        "YEAR"
+       ],
+       "defaultGrain": "MONTH"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "kind": "relationship",
+   "key": "events_to_households",
+   "document": {
+    "name": "events_to_households",
+    "from": "events",
+    "to": "households",
+    "cardinality": "MANY_TO_ONE",
+    "graph": {
+     "predicate": "https://example.test/tv/schema/watched",
+     "direction": "OBJECT_TO_SUBJECT"
+    }
+   }
+  },
+  {
+   "kind": "relationship",
+   "key": "events_to_shows",
+   "document": {
+    "name": "events_to_shows",
+    "from": "events",
+    "to": "shows",
+    "cardinality": "MANY_TO_ONE",
+    "graph": {
+     "predicate": "https://example.test/tv/schema/content",
+     "direction": "SUBJECT_TO_OBJECT"
+    }
+   }
+  },
+  {
+   "kind": "relationship",
+   "key": "viewers_to_households",
+   "document": {
+    "name": "viewers_to_households",
+    "from": "viewers",
+    "to": "households",
+    "cardinality": "MANY_TO_ONE",
+    "graph": {
+     "predicate": "https://example.test/tv/schema/hasViewer",
+     "direction": "OBJECT_TO_SUBJECT"
+    }
+   }
+  },
+  {
+   "kind": "entity",
+   "key": "household",
+   "document": {
+    "name": "household",
+    "identity": {
+     "kind": "RDF_IRI",
+     "class": "https://example.test/tv/schema/Household",
+     "memberVariable": "member"
+    },
+    "dimensions": [
+     "households.dma"
+    ]
+   }
+  },
+  {
+   "kind": "segment",
+   "key": "watched_genre",
+   "document": {
+    "name": "watched_genre",
+    "scope": {
+     "entityId": "household"
+    },
+    "parameters": [
+     {
+      "name": "genre",
+      "type": "entity",
+      "entityClass": "https://example.test/tv/schema/Genre",
+      "allowedValues": [
+       "https://example.test/tv/id/genre/cooking",
+       "https://example.test/tv/id/genre/drama",
+       "https://example.test/tv/id/genre/sports"
+      ]
+     },
+     {
+      "name": "minMinutes",
+      "type": "number",
+      "minimum": "0",
+      "maximum": "600",
+      "default": "30",
+      "operator": ">=",
+      "operatorOverride": true
+     }
+    ],
+    "presets": {
+     "heavy viewers": {
+      "minMinutes": "120"
+     }
+    },
+    "body": {
+     "sparql": {
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "text": "?member <https://example.test/tv/schema/watched> ?event . ?event <https://example.test/tv/schema/content> ?show . ?show <https://example.test/tv/schema/genre> ?genre . ?event <https://example.test/tv/schema/minutes> ?minutes . FILTER (?minutes >= ?minMinutes)"
+     }
+    },
+    "absence": "no_row_or_edge"
+   }
+  },
+  {
+   "kind": "metric",
+   "key": "total_minutes",
+   "document": {
+    "name": "total_minutes",
+    "dataset": "events",
+    "measure": {
+     "agg": "SUM",
+     "field": "events.minutes"
+    },
+    "timeDimension": "events.started_at",
+    "timeSemantics": "EVENT",
+    "timezone": "America/New_York",
+    "defaultTimeGrain": "MONTH",
+    "allowedDimensions": [
+     "households.dma",
+     "events.started_at"
+    ]
+   }
+  },
+  {
+   "kind": "metric",
+   "key": "avg_minutes",
+   "document": {
+    "name": "avg_minutes",
+    "dataset": "events",
+    "measure": {
+     "agg": "AVG",
+     "field": "events.minutes"
+    },
+    "timeDimension": "events.started_at",
+    "timeSemantics": "EVENT",
+    "timezone": "America/New_York",
+    "defaultTimeGrain": "MONTH",
+    "allowedDimensions": [
+     "households.dma",
+     "events.started_at"
+    ]
+   }
+  }
+ ],
+ "loss": []
+}

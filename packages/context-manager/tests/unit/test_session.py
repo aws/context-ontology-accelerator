@@ -9,6 +9,13 @@ import pytest
 from coa_serve.session import SessionManager
 
 
+@pytest.fixture(autouse=True)
+def _role_session():
+    """The memory client runs on the dedicated role's session; here a stand-in, never AWS."""
+    with patch("coa_serve.session.bedrock_session"):
+        yield
+
+
 @pytest.fixture
 def mock_memory_session():
     """Create a mock MemorySession."""

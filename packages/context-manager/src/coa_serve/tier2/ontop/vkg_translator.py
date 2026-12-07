@@ -22,20 +22,125 @@ per-source catalog/schema lookup (athena.py ``_resolve_catalog_and_database``).
 
 from __future__ import annotations
 
+import hashlib
+import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
+import sqlglot
 import structlog
 
-from ...clients.base import QueryExecutor, QueryResult
-from ...clients.vkg import SparqlProjection, VKGClient, VKGResult
+from ...clients.base import QueryExecutor, QueryResult, unknown_column
+from ...clients.ttl_cache import TtlLruCache
+from ...clients.vkg import SparqlProjection, VKGClient, VKGResult, VKGUnavailableError
 from ...identity import display_principal
-from ..sql_firewall import FirewallResult, SQLFirewall, tables_visible_to
-from ..table_qualifier import SourceLookup, distinct_datasources, prepare_execution_sql
+from ...served_version import VERSION_RE, ServedVersionReader
+from ...trace import client_error_detail
+from ..sql_firewall import (
+    FirewallResult,
+    SQLFirewall,
+    UnsafeSQLError,
+    masked_sql,
+    tables_visible_to,
+    truncate_for_log,
+)
+from ..table_qualifier import SourceLookup, distinct_datasources, prepare_execution_sql, real_tables
 
 logger = structlog.get_logger(__name__)
+
+#: ``Tier2Result.error`` when the VKG compiled against another ontology version than
+#: the one Neptune serves (a reload still in progress, or one that failed).
+VKG_VERSION_SKEW = "vkg_version_skew"
+
+#: ``Tier2Result.error`` when the translation reads no table (:func:`reads_no_table`) and the
+#: caller asked ``resolve`` to refuse it.
+VKG_NO_MAPPING = "vkg_no_mapping"
+
+#: ``Tier2Result.error`` when the engine refused the SQL for reading a column its table does not
+#: have: a re-scan removed it while the deployed version still maps it. Not a translation problem,
+#: so the code holds no "vkg" (the Ontop strategy asks the model for another query on those).
+QUERY_COLUMN_MISSING = "query_column_missing"
+
+_EMPTY_PLAN = re.compile(r"^EMPTY \[", re.MULTILINE)
+
+# How long a confirmed version skew is kept per namespace (:meth:`VKGTranslator.known_skew`):
+# short, so Ontop answers again within this long of the VKG loading the deployed version.
+_SKEW_TTL_S = 30.0
+_SKEW_NAMESPACES = 512
+
+
+def reads_no_table(vkg_result: VKGResult) -> bool:
+    """Whether the VKG answered what Ontop returns for a query that no table mapping matches.
+
+    Ontop proves such a query empty from the mappings alone. It returns its empty plan (``ans1(x)``
+    then ``EMPTY [x]``), which holds no SQL, so the VKG passes it on as it is; for an aggregate it
+    returns the one-row placeholder ``SELECT 1 AS uselessVariable FROM (SELECT 1) AS tdummy`` instead,
+    the aggregate's value a constant in its plan (both measured on Ontop 5.5.0). Neither reads a
+    table. An ``ASK`` over a mapped class also selects ``uselessVariable``, from that class's table.
+    """
+    if vkg_result.source_table_refs:
+        return False
+    sql = vkg_result.sql
+    return bool(_EMPTY_PLAN.search(sql)) or ("uselessVariable" in sql and "tdummy" in sql)
+
+
+def _missing_column(error: Exception, sql: str) -> MissingColumn | None:
+    """The column ``sql`` failed on because its table does not have it, read from ``error``; else ``None``.
+
+    The table is the one the alias or table name in front of the column stands for in ``sql``,
+    the statement handed to the executor. Best effort: it stays ``None`` when the engine wrote no
+    name, or when ``sql`` gives that name to no table or to more than one (an executor can rename
+    an alias before the statement runs).
+    """
+    found = unknown_column(error)
+    if found is None:
+        return None
+    qualifier, column = found
+    return MissingColumn(column=column, table=_aliased_table(sql, qualifier) if qualifier else None)
+
+
+def _aliased_table(sql: str, name: str) -> str | None:
+    """The one table ``name`` stands for in ``sql`` (as Trino, ignoring case), else ``None``."""
+    try:
+        parsed = sqlglot.parse_one(sql, read="trino")
+        tables = {t.name for t in real_tables(parsed) if t.alias_or_name.lower() == name.lower()}
+    except Exception:  # noqa: BLE001 - the column is still named without its table
+        return None
+    return tables.pop() if len(tables) == 1 else None
+
+
+_MAX_RULE_CHARS = 200
+
+
+def _log_rejection(sql: str, namespace: str, *, kind: str, rule: str) -> None:
+    """Log a firewall rejection of Ontop-compiled SQL so its rule can be found and fixed.
+
+    ``kind`` is ``unsafe`` (any ``UnsafeSQLError`` from the firewall's safety
+    checks, ``SQLFirewall.validate``) or ``denied`` (the grant or policy refused it).
+    The SQL is logged with its strings, numbers and comments masked
+    (:func:`masked_sql`); identifiers stay. ``shape_sha256`` is the first 16 hex
+    characters of a SHA-256 over the whole masked SQL (before it is cut for the
+    log), so it groups statements that differ only in their values and cannot be
+    used to confirm a guessed value. Logs only: the trace a caller can see carries
+    neither the rule nor the SQL. Never raises: it is diagnostics and must not
+    change the result.
+    """
+    try:
+        full = masked_sql(sql)
+        logger.warning(
+            "tier2_vkg_firewall_rejected",
+            namespace=namespace,
+            kind=kind,
+            rule=rule[:_MAX_RULE_CHARS],
+            sql_masked=truncate_for_log(full),
+            sql_len=len(sql),
+            shape_sha256=hashlib.sha256(full.encode()).hexdigest()[:16],
+        )
+    except Exception as exc:  # noqa: BLE001 — a logging failure must not change the firewall's result
+        logger.warning("tier2_vkg_firewall_log_failed", namespace=namespace, error_type=type(exc).__name__)
 
 
 class Tier2Step(StrEnum):
@@ -69,6 +174,15 @@ class TraceStep:
     detail: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class MissingColumn:
+    """The column behind ``QUERY_COLUMN_MISSING``, as the engine named it."""
+
+    column: str
+    #: The table, read from the SQL's aliases; ``None`` when they do not tell.
+    table: str | None = None
+
+
 @dataclass
 class Tier2Result:
     """Full result of the Tier 2 VKG resolution pipeline."""
@@ -78,10 +192,15 @@ class Tier2Result:
     firewall_result: FirewallResult | None = None
     trace_steps: list[TraceStep] = field(default_factory=list)
     error: str | None = None
-    #: The statement actually handed to the executor — i.e. ``vkg_result.sql`` after
-    #: the firewall's rewrite AND cross-source qualification, as opposed to Ontop's
-    #: raw translate output. ``None`` when the pipeline never reached execution.
+    #: The statement that ran: the executor's own when it reports one (with the row cap,
+    #: dialect and table names it applied), else the one handed to it — i.e.
+    #: ``vkg_result.sql`` after the firewall's rewrite AND cross-source qualification,
+    #: as opposed to Ontop's raw translate output. ``None`` when the pipeline never
+    #: reached execution.
     executed_sql: str | None = None
+    #: With ``QUERY_COLUMN_MISSING``, the column; else ``None``. Its names are the source
+    #: schema's, so the trace steps never carry them.
+    missing_column: MissingColumn | None = None
 
 
 class VKGTranslator:
@@ -98,6 +217,8 @@ class VKGTranslator:
         firewall: SQLFirewall,
         query_executor: QueryExecutor,
         sources_registry: SourceLookup | None = None,
+        served_versions: ServedVersionReader | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ):
         """Configure the VKG endpoint, firewall, and query executor.
 
@@ -108,14 +229,35 @@ class VKGTranslator:
             sources_registry: Optional registry used ONLY to look up the Athena
                 catalog name of each datasource when a query spans more than one
                 (see :mod:`..table_qualifier`).
+            served_versions: Optional reader of the ontology version Neptune serves.
+                When wired, a translation compiled against another version is
+                refused (see :meth:`_version_skew`); without it nothing is compared.
+            clock: Monotonic clock of the kept version skews; injectable for tests.
         """
         self._vkg_endpoint = vkg_endpoint
         self._firewall = firewall
         self._executor = query_executor
         self._sources = sources_registry
+        self._served_versions = served_versions
         self._clients: dict[str, VKGClient] = {}
+        # The trace detail of each namespace's last confirmed skew (see known_skew).
+        self._skews: TtlLruCache[str, dict[str, str]] = TtlLruCache(
+            ttl_s=_SKEW_TTL_S, max_size=_SKEW_NAMESPACES, time_fn=clock
+        )
 
     _MAX_CACHED_CLIENTS = 64
+
+    def known_skew(self, namespace: str) -> dict[str, str] | None:
+        """Return the trace detail of a version skew confirmed for ``namespace`` in the last 30 s, else ``None``.
+
+        For a caller that would pay for a translation before it learns of the skew (the
+        Ontop strategy's vector search and LLM call). :meth:`resolve` does not consult it:
+        the query console translates each query, so it sees the new version as soon as the
+        VKG has loaded it. A skew is forgotten on time alone, so a reload that lands is
+        noticed within 30 s.
+        """
+        kept = self._skews.get(namespace)
+        return dict(kept) if kept is not None else None
 
     def _resolve_client(self, namespace: str) -> VKGClient:
         """Resolve a VKGClient for the given namespace.
@@ -148,15 +290,30 @@ class VKGTranslator:
         profile: dict[str, Any] | None = None,
         max_rows: int = 1000,
         timeout_seconds: int = 60,
+        trace_steps: list[TraceStep] | None = None,
+        refuse_without_table: bool = False,
     ) -> Tier2Result:
         """Run the full Tier 2 pipeline: translate -> firewall -> execute.
 
-        ``data_source_id`` may be empty for a cross-source query.
+        ``data_source_id`` may be empty for a cross-source query. The steps are appended
+        to ``trace_steps`` (a new list by default) as each one finishes, so that a caller
+        that stops waiting can tell how far the query got. ``refuse_without_table`` stops
+        with ``vkg_no_mapping`` when the translation reads no table
+        (:func:`reads_no_table`), before the firewall and the executor. The query console
+        and the Ontop strategy ask for it: the firewall refuses a statement that reads no
+        table to a caller without ``viewSource``.
+
+        The result's ``error`` is ``vkg_unavailable`` when the VKG could not be reached or
+        was not ready, ``vkg_translation_error`` when it could not translate the query,
+        ``vkg_version_skew`` when it translated against another ontology version than the
+        one Neptune serves, ``vkg_no_mapping`` as ``refuse_without_table`` says, and
+        ``query_column_missing`` (with ``missing_column``) when the engine refused the SQL
+        for reading a column its table does not have.
         """
         from ...query_utils import validate_namespace
 
         validate_namespace(namespace)
-        trace: list[TraceStep] = []
+        trace: list[TraceStep] = [] if trace_steps is None else trace_steps
 
         # Step 1: VKG Translation (SPARQL -> SQL)
         start = time.perf_counter()
@@ -165,6 +322,7 @@ class VKGTranslator:
         try:
             vkg_client = self._resolve_client(namespace)
             vkg_result = await vkg_client.translate(sparql, namespace=namespace)
+            compile_ms = int((time.perf_counter() - start) * 1000)
             routing = vkg_result.datasource_routing or {}
             routing_sources = sorted({v.get("datasourceId", "") for v in routing.values()} - {""})
             # No SQL text: the compiled SQL carries query-time literal values
@@ -175,15 +333,17 @@ class VKGTranslator:
                 routing_tables=len(vkg_result.datasource_routing),
                 routing_sources=routing_sources,
             )
+            skew = await self._version_skew(namespace, vkg_result.ontology_version)
             trace.append(
                 TraceStep(
                     step=Tier2Step.VKG_COMPILE,
-                    status=Tier2Status.OK,
-                    duration_ms=int((time.perf_counter() - start) * 1000),
+                    status=Tier2Status.ERROR if skew else Tier2Status.OK,
+                    duration_ms=compile_ms,
                     # Recorded before the firewall runs, and replayed into the
                     # client-visible trace on non-deny error paths too, so list
                     # only the tables the grant's ``tableAllowlist`` permits.
-                    detail={
+                    detail=skew
+                    or {
                         "dialect": vkg_result.dialect,
                         "tables": tables_visible_to(vkg_result.source_table_refs, profile),
                     },
@@ -198,7 +358,17 @@ class VKGTranslator:
                     detail={"error": type(e).__name__},
                 )
             )
-            return Tier2Result(query_result=None, trace_steps=trace, error="vkg_translation_error")
+            error = "vkg_unavailable" if isinstance(e, VKGUnavailableError) else "vkg_translation_error"
+            return Tier2Result(query_result=None, trace_steps=trace, error=error)
+
+        if skew:
+            # Not a SPARQL problem, so not worth a retry: the SQL was compiled against
+            # another mapping and runs nowhere, and Ontop's next answer is the same.
+            return Tier2Result(query_result=None, vkg_result=vkg_result, trace_steps=trace, error=VKG_VERSION_SKEW)
+
+        if refuse_without_table and reads_no_table(vkg_result):
+            # Ontop answered from the mappings alone: there is no SQL to authorize or run.
+            return Tier2Result(query_result=None, vkg_result=vkg_result, trace_steps=trace, error=VKG_NO_MAPPING)
 
         if vkg_result.ontology_version == "unknown":
             logger.warning(
@@ -230,25 +400,33 @@ class VKGTranslator:
                     detail={"denied": fw_result.denied},
                 )
             )
-            if fw_result.denied:
-                return Tier2Result(
-                    query_result=None,
-                    vkg_result=vkg_result,
-                    firewall_result=fw_result,
-                    trace_steps=trace,
-                    error=f"Firewall denied: {fw_result.reason}",
-                )
         except Exception as e:
             fw_ms = int((time.perf_counter() - start) * 1000)
+            # The rule goes to the log only: trace steps reach the client, and an
+            # exception message must not (client_error_detail).
+            if isinstance(e, UnsafeSQLError):
+                _log_rejection(vkg_result.sql, namespace, kind="unsafe", rule=str(e))
+            else:
+                logger.warning("tier2_vkg_firewall_failed", namespace=namespace, error_type=type(e).__name__)
             trace.append(
                 TraceStep(
                     step=Tier2Step.SQL_FIREWALL,
                     status=Tier2Status.ERROR,
                     duration_ms=fw_ms,
-                    detail={"error": type(e).__name__},
+                    detail=client_error_detail(e),
                 )
             )
             return Tier2Result(query_result=None, vkg_result=vkg_result, trace_steps=trace, error="firewall_error")
+        # Outside the try: a denial stays a denial whatever its logging does.
+        if fw_result.denied:
+            _log_rejection(vkg_result.sql, namespace, kind="denied", rule=fw_result.reason or "")
+            return Tier2Result(
+                query_result=None,
+                vkg_result=vkg_result,
+                firewall_result=fw_result,
+                trace_steps=trace,
+                error=f"Firewall denied: {fw_result.reason}",
+            )
 
         # Step 3: Query Execution
         # Resolve the target data source. An explicit caller-provided ID takes
@@ -304,6 +482,8 @@ class VKGTranslator:
             # Capture the executing engine BEFORE projection: _project_to_sparql may
             # return a fresh QueryResult that does not carry it forward.
             executed_engine = getattr(query_result, "engine", "") or "unknown"
+            # The engine's own statement, captured before projection for the same reason.
+            executed_sql = getattr(query_result, "sql", "") or authorized_sql
             # Project raw SQL result to SPARQL solution (if projection metadata available)
             if vkg_result.projection:
                 query_result = self._project_to_sparql(query_result, vkg_result.projection)
@@ -321,20 +501,34 @@ class VKGTranslator:
             )
         except Exception as e:
             logger.warning("tier2_query_execute_failed", error=str(e))
+            missing = None if isinstance(e, TimeoutError) else _missing_column(e, authorized_sql)
+            detail = {"error": type(e).__name__}
+            if missing is not None:
+                # Why, without the table or column: the trace reaches the client.
+                detail["reason"] = "column_missing"
             trace.append(
                 TraceStep(
                     step=Tier2Step.QUERY_EXECUTE,
                     status=Tier2Status.ERROR,
                     duration_ms=int((time.perf_counter() - start) * 1000),
-                    detail={"error": type(e).__name__},
+                    detail=detail,
                 )
             )
+            if isinstance(e, TimeoutError):
+                # The executors' own deadlines raise TimeoutError subclasses; keeping
+                # them apart lets the caller answer "too slow" rather than "failed".
+                error = "query_timeout"
+            elif missing is not None:
+                error = QUERY_COLUMN_MISSING
+            else:
+                error = "query_execution_error"
             return Tier2Result(
                 query_result=None,
                 vkg_result=vkg_result,
                 firewall_result=fw_result,
                 trace_steps=trace,
-                error="query_execution_error",
+                error=error,
+                missing_column=missing,
             )
 
         return Tier2Result(
@@ -342,8 +536,45 @@ class VKGTranslator:
             vkg_result=vkg_result,
             firewall_result=fw_result,
             trace_steps=trace,
-            executed_sql=authorized_sql,
+            executed_sql=executed_sql,
         )
+
+    async def _version_skew(self, namespace: str, vkg_version: str) -> dict[str, str] | None:
+        """Return the trace detail of a version skew, or ``None`` when there is none to report.
+
+        After a deploy the VKG task reloads on its own while Neptune already serves
+        the new version, and after a failed reload the old task keeps serving. The
+        VKG reports the ``owl:versionInfo`` of the ontology it loaded.
+        Compared only when both sides name one published version (``vN``): the VKG
+        may report ``unknown``, ``none`` or ``latest``, a namespace accepted before
+        versions has none, and a failed read of Neptune decides nothing. A mismatch
+        with the kept read is confirmed on a fresh one, since the VKG can finish
+        reloading before a read from before the deploy expires. A confirmed skew is
+        kept for :meth:`known_skew`. Never raises.
+        """
+        if self._served_versions is None or not VERSION_RE.match(vkg_version or ""):
+            return None
+        try:
+            served = await self._served_versions.versions(namespace)
+            if len(served) == 1 and vkg_version not in served:
+                served = await self._served_versions.versions(namespace, fresh=True)
+        except Exception as e:  # noqa: BLE001 - an unreadable version must not fail the query
+            logger.warning("vkg_version_check_skipped", namespace=namespace, error=type(e).__name__)
+            return None
+        if len(served) != 1 or vkg_version in served:
+            return None
+        (ontology_version,) = served
+        logger.warning(
+            "vkg_version_skew", namespace=namespace, vkg_version=vkg_version, ontology_version=ontology_version
+        )
+        detail = {
+            "error": VKG_VERSION_SKEW,
+            "reason": f"The VKG still serves {vkg_version}; the ontology is {ontology_version}.",
+            "vkgVersion": vkg_version,
+            "ontologyVersion": ontology_version,
+        }
+        self._skews.set(namespace, dict(detail))
+        return detail
 
     def _resolve_data_source(self, explicit_id: str, vkg_result: VKGResult) -> str:
         """Determine which data source to execute against.
@@ -406,7 +637,8 @@ class VKGTranslator:
         """Project raw SQL result to SPARQL solution.
 
         Maps SQL column aliases to SPARQL variable names and drops columns
-        not in the SELECT. Handles DISTINCT deduplication when required.
+        not in the SELECT. A variable Ontop bound to a constant takes that
+        value in every row. Handles DISTINCT deduplication when required.
 
         If any SPARQL variable's alias is absent from the result columns, the
         raw result is returned unchanged: reading a missing key would yield a
@@ -420,6 +652,8 @@ class VKGTranslator:
         # Resolve every variable to a real result column up front.
         resolved: dict[str, str] = {}
         for var in columns:
+            if var in proj.var_to_constant:
+                continue
             alias = proj.var_to_column.get(var, var)
             # Exact match must be tried first: by_lower collapses columns that
             # differ only in case (last wins), so a lower-only lookup against a
@@ -442,8 +676,10 @@ class VKGTranslator:
         seen: set[tuple[Any, ...]] = set()
 
         for row in qr.rows:
-            # Read each SPARQL var's value via its SQL alias
-            projected = {var: row.get(resolved[var]) for var in columns}
+            # Read each SPARQL var's value via its SQL alias, or take its constant
+            projected = {
+                var: row.get(resolved[var]) if var in resolved else proj.var_to_constant[var] for var in columns
+            }
 
             # Dedupe only for SELECT DISTINCT; plain SELECT is a bag
             if proj.distinct:

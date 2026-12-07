@@ -22,7 +22,8 @@ from coa_serve.clients.athena import (
     AthenaQueryExecutor,
 )
 from coa_serve.clients.sources_registry import SQLNamespaceScope
-from coa_serve.tier2.sql_firewall import UnsafeSQLError
+from coa_serve.tier2.cedar_authorizer import NullCedarAuthorizer
+from coa_serve.tier2.sql_firewall import SQLFirewall, UnsafeSQLError
 from coa_serve.tier2.table_qualifier import real_tables
 
 
@@ -52,8 +53,8 @@ class TestAthenaExecution:
                 "ResultSet": {
                     "ResultSetMetadata": {
                         "ColumnInfo": [
-                            {"Name": "id"},
-                            {"Name": "name"},
+                            {"Name": "id", "Type": "bigint"},
+                            {"Name": "name", "Type": "varchar"},
                         ]
                     },
                     "Rows": [
@@ -74,9 +75,26 @@ class TestAthenaExecution:
 
             assert result.row_count == 2
             assert result.columns == ["id", "name"]
-            assert result.rows[0]["id"] == "1"
+            assert result.rows[0]["id"] == "1"  # rows stay strings for existing consumers
             assert result.rows[0]["name"] == "Alice"
+            assert result.column_types == {"id": "bigint", "name": "varchar"}
             assert result.truncated is False
+
+    async def test_the_result_names_the_statement_athena_ran(self):
+        """The console showed the SQL from before the executor capped it."""
+        with patch("boto3.client") as mock_boto, patch("boto3.resource"):
+            mock_athena = MagicMock()
+            mock_boto.return_value = mock_athena
+            mock_athena.start_query_execution.return_value = {"QueryExecutionId": "qid-1"}
+            mock_athena.get_query_execution.return_value = {"QueryExecution": {"Status": {"State": "SUCCEEDED"}}}
+            mock_athena.get_query_results.return_value = {
+                "ResultSet": {"ResultSetMetadata": {"ColumnInfo": [{"Name": "id"}]}, "Rows": []}
+            }
+            executor = AthenaQueryExecutor(region="us-east-1", sources_table="t")
+            result = await executor.execute("SELECT id FROM person", namespace="demo", database="db", max_rows=1001)
+
+        sent = mock_athena.start_query_execution.call_args.kwargs["QueryString"]
+        assert result.sql == sent and sent.endswith("LIMIT 1001")
 
     async def test_invalid_timeout_raises(self):
         with patch("boto3.client"), patch("boto3.resource"):
@@ -105,6 +123,29 @@ class TestAthenaExecution:
                 "DROP TABLE users",
                 namespace="demo",
             )
+
+    async def test_prepared_statement_is_submitted_byte_for_byte(self):
+        prepared = 'SELECT V1_t."amount" AS "v1" FROM "cat"."sales"."orders" AS V1_t ORDER BY V1_t."amount" LIMIT 7'
+        with patch("boto3.client") as mock_boto, patch("boto3.resource"):
+            athena_client = MagicMock()
+            mock_boto.return_value = athena_client
+            athena_client.start_query_execution.return_value = {"QueryExecutionId": "qid-prepared"}
+            athena_client.get_query_execution.return_value = {"QueryExecution": {"Status": {"State": "SUCCEEDED"}}}
+            athena_client.get_query_results.return_value = {
+                "ResultSet": {"ResultSetMetadata": {"ColumnInfo": []}, "Rows": []}
+            }
+            executor = AthenaQueryExecutor(region="us-east-1", sources_table="t")
+        executor._sources.sql_namespace_scope = AsyncMock(
+            return_value=SQLNamespaceScope(
+                native_databases=frozenset(),
+                federated_catalog_schemas=frozenset({("cat", "sales")}),
+            )
+        )
+
+        await executor.execute(prepared, namespace="demo", max_rows=7)
+
+        assert athena_client.start_query_execution.call_args.kwargs["QueryString"] == prepared
+        executor._sources.sql_namespace_scope.assert_awaited_once_with("demo", fresh=True)
 
     async def test_foreign_qualified_database_is_denied_before_submission(self):
         with patch("boto3.client") as mock_boto, patch("boto3.resource"):
@@ -180,40 +221,6 @@ class TestAthenaExecution:
 
 
 @pytest.mark.unit
-class TestTableNameRewrite:
-    """Test _rewrite_table_names_for_federation."""
-
-    def test_strips_schema_prefix_and_quotes(self):
-        result = AthenaQueryExecutor._rewrite_table_names_for_federation(
-            "SELECT COUNT(*) AS v0 FROM BIRD_PUBLIC_INCOME AS V1", "public"
-        )
-        assert '"income"' in result
-        assert "BIRD_PUBLIC_INCOME" not in result
-
-    def test_handles_multiple_tables(self):
-        sql = "SELECT a.id, b.name FROM BIRD_PUBLIC_INCOME AS a JOIN BIRD_PUBLIC_MAJOR AS b ON a.id = b.id"
-        result = AthenaQueryExecutor._rewrite_table_names_for_federation(sql, "public")
-        assert '"income"' in result
-        assert '"major"' in result
-        assert "BIRD_PUBLIC" not in result
-
-    def test_no_match_leaves_sql_unchanged(self):
-        sql = "SELECT 1 FROM some_table"
-        result = AthenaQueryExecutor._rewrite_table_names_for_federation(sql, "public")
-        assert result == sql
-
-    def test_preserves_column_references(self):
-        sql = "SELECT V1.AMOUNT FROM BIRD_PUBLIC_INCOME AS V1 WHERE V1.AMOUNT > 100"
-        result = AthenaQueryExecutor._rewrite_table_names_for_federation(sql, "public")
-        assert result == 'SELECT V1.AMOUNT FROM "income" AS V1 WHERE V1.AMOUNT > 100'
-
-    def test_invalid_sql_returns_original(self):
-        sql = "NOT VALID SQL {{{"
-        result = AthenaQueryExecutor._rewrite_table_names_for_federation(sql, "public")
-        assert result == sql
-
-
-@pytest.mark.unit
 class TestTableAliasDisambiguation:
     """Test _disambiguate_table_aliases.
 
@@ -250,9 +257,20 @@ class TestTableAliasDisambiguation:
         assert result.lower().count("total_amount") == self.ONTOP_SQL.lower().count("total_amount")
         assert "order_id" in result and "order_ts" in result
 
-    def test_no_collision_leaves_sql_untouched(self):
+    @pytest.mark.parametrize(
+        "case_sql",
+        [
+            pytest.param(
+                'SELECT V1."amount" AS "v0" FROM "orders" AS V1 ORDER BY V1."amount" DESC',
+                id="no_collision_leaves_sql_untouched",
+            ),
+            pytest.param("NOT VALID SQL {{{", id="invalid_sql_returns_original"),
+            pytest.param('SELECT "amount" AS "v1" FROM "orders"', id="unaliased_tables_are_left_alone"),
+        ],
+    )
+    def test_no_collision_leaves_sql_untouched_cases(self, case_sql):
         # V1 vs v0 — the numbers do not meet, so nothing needs repairing.
-        sql = 'SELECT V1."amount" AS "v0" FROM "orders" AS V1 ORDER BY V1."amount" DESC'
+        sql = case_sql
         assert AthenaQueryExecutor._disambiguate_table_aliases(sql) == sql
 
     def test_collision_is_detected_across_case(self):
@@ -279,38 +297,73 @@ class TestTableAliasDisambiguation:
         assert "V1." not in result
         assert "V2." not in result
 
-    def test_invalid_sql_returns_original(self):
-        sql = "NOT VALID SQL {{{"
-        assert AthenaQueryExecutor._disambiguate_table_aliases(sql) == sql
+    def test_nested_distinct_aliases_are_repaired_within_each_select_scope(self):
+        sql = (
+            'SELECT V1."outer_amount" AS "v1" FROM "outer_orders" AS V1 '
+            'WHERE EXISTS (SELECT V2."inner_id" AS "v2" FROM "inner_orders" AS V2 '
+            'WHERE V2."outer_id" = V1."outer_id") ORDER BY V1."outer_amount"'
+        )
+        prepared = AthenaQueryExecutor.prepare_sql(sql, 7)
 
-    def test_unaliased_tables_are_left_alone(self):
-        sql = 'SELECT "amount" AS "v1" FROM "orders"'
-        assert AthenaQueryExecutor._disambiguate_table_aliases(sql) == sql
+        assert 'V1_t."outer_amount"' in prepared
+        assert 'V2_t."inner_id"' in prepared
+        assert 'V2_t."outer_id" = V1_t."outer_id"' in prepared
+        assert prepared.upper().count("LIMIT 7") == 1
+        assert AthenaQueryExecutor.prepare_sql(prepared, 7) == prepared
+
+    def test_nested_alias_reuse_is_repaired_within_each_select_scope(self):
+        sql = (
+            'SELECT V1."outer_amount" AS "v1" FROM "outer_orders" AS V1 '
+            'WHERE EXISTS (SELECT V1."inner_id" AS "v1" FROM "inner_orders" AS V1 '
+            'WHERE V1."outer_id" = V1."inner_id") ORDER BY V1."outer_amount"'
+        )
+        prepared = AthenaQueryExecutor.prepare_sql(sql, 7)
+
+        assert prepared == (
+            'SELECT V1_t."outer_amount" AS "v1" FROM "outer_orders" AS V1_t '
+            'WHERE EXISTS(SELECT V1_t."inner_id" AS "v1" FROM "inner_orders" AS V1_t '
+            'WHERE V1_t."outer_id" = V1_t."inner_id") ORDER BY V1_t."outer_amount" LIMIT 7'
+        )
+        assert prepared.upper().count("LIMIT 7") == 1
+        assert AthenaQueryExecutor.prepare_sql(prepared, 7) == prepared
 
 
 @pytest.mark.unit
 class TestFederationFailureExplanation:
     """Test _explain_federation_failure."""
 
-    def test_invoke_denial_names_the_grant_and_the_role(self):
-        exc = AthenaQueryError("Athena query FAILED: Insufficient permissions to execute the query.")
+    @pytest.mark.parametrize(
+        ("case_exc", "expected_text", "case_expected_text", "case_expected_text_2", "case_expected_text_3"),
+        [
+            pytest.param(
+                "Athena query FAILED: Insufficient permissions to execute the query.",
+                "lambda:InvokeFunction",
+                "serve runtime role",
+                "coa:connector",
+                "scldevds_abc123",
+                id="invoke_denial_names_the_grant_and_the_role",
+            ),
+            # SSE-KMS with a tagged key is mandatory, so the hint must name both.
+            pytest.param(
+                "Athena query FAILED: Access Denied (Service: Amazon S3; Status Code: 403; "
+                "Error Code: AccessDenied; Request ID: ABC)",
+                "s3:GetObject",
+                "connectors/<connectorId>/spills/",
+                "coa:connector-spill",
+                "kms:Decrypt",
+                id="spill_denial_names_the_bucket_policy_and_prefix",
+            ),
+        ],
+    )
+    def test_invoke_denial_names_the_grant_and_the_role_cases(
+        self, case_exc, expected_text, case_expected_text, case_expected_text_2, case_expected_text_3
+    ):
+        exc = AthenaQueryError(case_exc)
         result = AthenaQueryExecutor._explain_federation_failure(exc, "scldevds_abc123")
-        assert "lambda:InvokeFunction" in str(result)
-        assert "serve runtime role" in str(result)
-        assert "coa:connector" in str(result)
-        assert "scldevds_abc123" in str(result)
-
-    def test_spill_denial_names_the_bucket_policy_and_prefix(self):
-        exc = AthenaQueryError(
-            "Athena query FAILED: Access Denied (Service: Amazon S3; Status Code: 403; "
-            "Error Code: AccessDenied; Request ID: ABC)"
-        )
-        result = AthenaQueryExecutor._explain_federation_failure(exc, "scldevds_abc123")
-        assert "s3:GetObject" in str(result)
-        assert "connectors/<connectorId>/spills/" in str(result)
-        # SSE-KMS with a tagged key is mandatory, so the hint must name both.
-        assert "coa:connector-spill" in str(result)
-        assert "kms:Decrypt" in str(result)
+        assert expected_text in str(result)
+        assert case_expected_text in str(result)
+        assert case_expected_text_2 in str(result)
+        assert case_expected_text_3 in str(result)
 
     def test_the_original_message_is_preserved(self):
         # Operators grep for Athena's own wording, and the request id is the only
@@ -336,9 +389,7 @@ class TestFullyQualifiedSQLSkipsCatalogResolution:
 
     A statement whose every table carries its own catalog is context-independent
     (verified live: it succeeds with a nonexistent context Database and with no
-    context at all). Resolving ONE catalog for it is meaningless, and
-    ``_rewrite_table_names_for_federation`` — which strips one source's schema
-    prefix — would corrupt the names it was never meant to see.
+    context at all), so resolving ONE catalog for it is meaningless.
     """
 
     def _mock_athena(self, mock_boto):
@@ -392,7 +443,7 @@ class TestFullyQualifiedSQLSkipsCatalogResolution:
             executor = AthenaQueryExecutor(region="us-east-1", sources_table="coa-sources")
 
         # Namespace-scope authorization runs on every qualified reference, so grant a
-        # scope covering exactly the two refs the qualifier wrote; the no-rewrite
+        # scope covering exactly the two refs the qualifier wrote; the verbatim
         # invariant below is then what is under test.
         executor._sources.sql_namespace_scope = AsyncMock(
             return_value=SQLNamespaceScope(
@@ -420,18 +471,19 @@ class TestFullyQualifiedSQLSkipsCatalogResolution:
             mock_athena = self._mock_athena(mock_boto)
             mock_table = MagicMock()
             mock_res.return_value.Table.return_value = mock_table
-            mock_table.query.return_value = {
-                "Items": [
-                    {
-                        "sourceType": "DATABASE",
-                        "athenaDataCatalogName": "scldevds_abc123",
-                        "discoveredSchemas": ["public"],
-                        "queryable": True,
-                        "configuration": json.dumps({}),
-                    }
-                ]
+            source = {
+                "sourceId": "S1",
+                "sourceType": "DATABASE",
+                "athenaDataCatalogName": "scldevds_abc123",
+                "discoveredSchemas": ["public"],
+                "queryable": True,
+                "status": "ACTIVE",
+                "configuration": json.dumps({}),
             }
-            mock_table.get_item.return_value = {"Item": None}
+            mock_table.query.return_value = {"Items": [source]}
+            mock_table.get_item.side_effect = lambda **kwargs: (
+                {"Item": source} if kwargs.get("ConsistentRead") is True else {"Item": None}
+            )
             executor = AthenaQueryExecutor(region="us-east-1", sources_table="coa-sources")
 
         await executor.execute("SELECT COUNT(*) AS cnt FROM claims", namespace="ns-123")
@@ -439,6 +491,7 @@ class TestFullyQualifiedSQLSkipsCatalogResolution:
         ctx = mock_athena.start_query_execution.call_args[1]["QueryExecutionContext"]
         assert ctx["Catalog"] == "scldevds_abc123"
         assert ctx["Database"] == "public"
+        assert any(call.kwargs.get("ConsistentRead") is True for call in mock_table.get_item.call_args_list)
 
 
 @pytest.mark.unit
@@ -455,18 +508,21 @@ class TestFederatedCatalogResolution:
             mock_table = MagicMock()
             mock_res.return_value.Table.return_value = mock_table
 
-            mock_table.query.return_value = {
-                "Items": [
-                    {
-                        "sourceType": "DATABASE",
-                        "athenaDataCatalogName": "scldevds_abc123",
-                        "discoveredSchemas": ["public", "analytics"],
-                        "queryable": True,
-                        "configuration": json.dumps({"schemaName": "ignored"}),
-                    }
-                ]
+            source = {
+                "sourceId": "S1",
+                "sourceType": "DATABASE",
+                "athenaDataCatalogName": "scldevds_abc123",
+                "discoveredSchemas": ["public", "analytics"],
+                "queryable": True,
+                "status": "ACTIVE",
+                "configuration": json.dumps({"schemaName": "ignored"}),
             }
-            mock_table.get_item.return_value = {"Item": {"athenaWorkgroupName": f"{RESOURCE_PREFIX}-dev-ns-123"}}
+            mock_table.query.return_value = {"Items": [source]}
+            mock_table.get_item.side_effect = lambda **kwargs: (
+                {"Item": source}
+                if kwargs.get("ConsistentRead") is True
+                else {"Item": {"athenaWorkgroupName": f"{RESOURCE_PREFIX}-dev-ns-123"}}
+            )
             mock_athena.start_query_execution.return_value = {"QueryExecutionId": "qid-fed"}
             mock_athena.get_query_execution.return_value = {"QueryExecution": {"Status": {"State": "SUCCEEDED"}}}
             mock_athena.get_query_results.return_value = {
@@ -483,18 +539,18 @@ class TestFederatedCatalogResolution:
             executor._sources._table_name = "coa-sources"
 
         result = await executor.execute(
-            "SELECT COUNT(*) FROM BIRD_PUBLIC_INCOME",
+            "SELECT COUNT(*) FROM income",
             namespace="ns-123",
         )
 
         call_kwargs = mock_athena.start_query_execution.call_args[1]
         assert call_kwargs["QueryExecutionContext"]["Catalog"] == "scldevds_abc123"
         assert call_kwargs["QueryExecutionContext"]["Database"] == "public"
-        assert '"income"' in call_kwargs["QueryString"]
         assert result.row_count == 1
+        assert any(call.kwargs.get("ConsistentRead") is True for call in mock_table.get_item.call_args_list)
 
-    async def test_not_queryable_source_falls_back(self):
-        """When queryable is explicitly False, falls back to default database."""
+    async def test_not_queryable_source_is_refused(self):
+        """When queryable is explicitly False, no query is submitted."""
         import json
 
         with patch("boto3.client") as mock_boto, patch("boto3.resource") as mock_res:
@@ -526,11 +582,49 @@ class TestFederatedCatalogResolution:
             with patch.dict("os.environ", {"ATHENA_DATABASE": "fallback_db"}):
                 executor = AthenaQueryExecutor(region="us-west-2", sources_table="coa-sources")
 
-        await executor.execute("SELECT 1 as x", namespace="ns-123")
+        with pytest.raises(AthenaQueryError, match="source is not queryable"):
+            await executor.execute("SELECT 1 as x", namespace="ns-123")
+        mock_athena.start_query_execution.assert_not_called()
 
-        call_kwargs = mock_athena.start_query_execution.call_args[1]
-        assert call_kwargs["QueryExecutionContext"]["Database"] == "fallback_db"
-        assert call_kwargs["QueryExecutionContext"]["Catalog"] == "AwsDataCatalog"
+    @pytest.mark.parametrize("status", ["DELETING", "DELETE_FAILED"])
+    async def test_leaving_source_is_refused(self, status):
+        """A source being deleted (DELETING / DELETE_FAILED) is not addressed on the
+        Athena federation route even while its row lingers queryable."""
+        import json
+
+        with patch("boto3.client") as mock_boto, patch("boto3.resource") as mock_res:
+            mock_athena = MagicMock()
+            mock_boto.return_value = mock_athena
+            mock_table = MagicMock()
+            mock_res.return_value.Table.return_value = mock_table
+
+            mock_table.query.return_value = {
+                "Items": [
+                    {
+                        "sourceType": "DATABASE",
+                        "athenaDataCatalogName": "scldevds_abc123",
+                        "queryable": True,
+                        "status": status,
+                        "configuration": json.dumps({}),
+                    }
+                ]
+            }
+            mock_table.get_item.return_value = {"Item": None}
+            mock_athena.start_query_execution.return_value = {"QueryExecutionId": "qid-leaving"}
+            mock_athena.get_query_execution.return_value = {"QueryExecution": {"Status": {"State": "SUCCEEDED"}}}
+            mock_athena.get_query_results.return_value = {
+                "ResultSet": {
+                    "ResultSetMetadata": {"ColumnInfo": [{"Name": "x"}]},
+                    "Rows": [{"Data": [{"VarCharValue": "x"}]}],
+                }
+            }
+
+            with patch.dict("os.environ", {"ATHENA_DATABASE": "fallback_db"}):
+                executor = AthenaQueryExecutor(region="us-west-2", sources_table="coa-sources")
+
+        with pytest.raises(AthenaQueryError, match="source is not queryable"):
+            await executor.execute("SELECT 1 as x", namespace="ns-123")
+        mock_athena.start_query_execution.assert_not_called()
 
     async def test_glue_source_uses_athena_database(self):
         """Glue native source uses athenaDatabase field."""
@@ -542,15 +636,16 @@ class TestFederatedCatalogResolution:
             mock_table = MagicMock()
             mock_res.return_value.Table.return_value = mock_table
 
-            mock_table.get_item.return_value = {
-                "Item": {
-                    "sourceType": "DATABASE",
-                    "sourceSubType": "GLUE_DATABASE",
-                    "athenaDatabase": "my_glue_db",
-                    "queryable": True,
-                    "configuration": json.dumps({"databaseName": "ignored"}),
-                }
+            source = {
+                "sourceId": "src-glue",
+                "sourceType": "DATABASE",
+                "sourceSubType": "GLUE_DATABASE",
+                "athenaDatabase": "my_glue_db",
+                "queryable": True,
+                "configuration": json.dumps({"databaseName": "ignored"}),
             }
+            mock_table.query.return_value = {"Items": [source]}
+            mock_table.get_item.return_value = {"Item": source}
             mock_athena.start_query_execution.return_value = {"QueryExecutionId": "qid-g"}
             mock_athena.get_query_execution.return_value = {"QueryExecution": {"Status": {"State": "SUCCEEDED"}}}
             mock_athena.get_query_results.return_value = {
@@ -583,9 +678,14 @@ class TestAthenaDatabaseResolution:
             mock_table = MagicMock()
             mock_res.return_value.Table.return_value = mock_table
 
-            mock_table.get_item.return_value = {
-                "Item": {"configuration": json.dumps({"databaseName": "bird_test_db_catalog"})}
+            source = {
+                "sourceId": "src-456",
+                "sourceType": "DATABASE",
+                "queryable": True,
+                "configuration": json.dumps({"databaseName": "bird_test_db_catalog"}),
             }
+            mock_table.query.return_value = {"Items": [source]}
+            mock_table.get_item.return_value = {"Item": source}
             mock_athena.start_query_execution.return_value = {"QueryExecutionId": "qid-1"}
             mock_athena.get_query_execution.return_value = {"QueryExecution": {"Status": {"State": "SUCCEEDED"}}}
             mock_athena.get_query_results.return_value = {
@@ -715,8 +815,8 @@ class TestAthenaDatabaseResolution:
         ctx = mock_athena.start_query_execution.call_args[1]["QueryExecutionContext"]
         assert ctx["Database"] == executor._default_database
 
-    async def test_falls_back_to_env_var_when_ddb_empty(self):
-        """When DDB lookup returns nothing, falls back to ATHENA_DATABASE env var."""
+    async def test_refuses_when_the_requested_source_is_missing(self):
+        """An unresolved source must not run against the root catalog's default database."""
         with patch("boto3.client") as mock_boto, patch("boto3.resource") as mock_res:
             mock_athena = MagicMock()
             mock_boto.return_value = mock_athena
@@ -724,6 +824,7 @@ class TestAthenaDatabaseResolution:
             mock_res.return_value.Table.return_value = mock_table
 
             mock_table.get_item.return_value = {"Item": None}
+            mock_table.query.return_value = {"Items": []}
             mock_athena.start_query_execution.return_value = {"QueryExecutionId": "qid-2"}
             mock_athena.get_query_execution.return_value = {"QueryExecution": {"Status": {"State": "SUCCEEDED"}}}
             mock_athena.get_query_results.return_value = {
@@ -736,14 +837,163 @@ class TestAthenaDatabaseResolution:
             with patch.dict("os.environ", {"ATHENA_DATABASE": "fallback_db"}):
                 executor = AthenaQueryExecutor(region="us-west-2", sources_table="coa-sources")
 
-            await executor.execute(
-                "SELECT 1 as x",
-                namespace="ns-123",
-                data_source_id="missing-source",
-            )
+            with pytest.raises(AthenaQueryError, match="source.*not found"):
+                await executor.execute(
+                    "SELECT 1 as x",
+                    namespace="ns-123",
+                    data_source_id="missing-source",
+                )
 
-        call_kwargs = mock_athena.start_query_execution.call_args[1]
-        assert call_kwargs["QueryExecutionContext"]["Database"] == "fallback_db"
+        mock_athena.start_query_execution.assert_not_called()
+
+    async def test_refuses_when_source_inventory_is_unavailable(self):
+        sources = MagicMock()
+        sources.available = False
+        with patch("boto3.client"):
+            executor = AthenaQueryExecutor(region="us-west-2", sources_registry=sources)
+
+        with pytest.raises(AthenaQueryError, match="source inventory is unavailable"):
+            await executor._resolve_catalog_and_database("ns-123", "S1", "")
+
+    async def test_refuses_an_explicit_source_when_inventory_is_truncated(self):
+        with patch("boto3.client") as mock_boto, patch("boto3.resource") as mock_res:
+            mock_athena = MagicMock()
+            mock_boto.return_value = mock_athena
+            mock_table = MagicMock()
+            mock_res.return_value.Table.return_value = mock_table
+            mock_table.query.return_value = {
+                "Items": [
+                    {
+                        "sourceId": "S1",
+                        "sourceType": "DATABASE",
+                        "queryable": True,
+                        "athenaDatabase": "sales",
+                    }
+                ],
+                "LastEvaluatedKey": {"PK": "NS#ns-123", "SK": "SRC#S1"},
+            }
+            mock_table.get_item.return_value = {
+                "Item": {
+                    "sourceId": "S1",
+                    "sourceType": "DATABASE",
+                    "queryable": True,
+                    "athenaDatabase": "sales",
+                }
+            }
+            executor = AthenaQueryExecutor(region="us-west-2", sources_table="coa-sources")
+
+        with pytest.raises(AthenaQueryError, match="inventory.*incomplete"):
+            await executor.execute(
+                "SELECT COUNT(*) FROM orders",
+                namespace="ns-123",
+                data_source_id="S1",
+            )
+        mock_athena.start_query_execution.assert_not_called()
+
+    async def test_refuses_source_without_database_metadata_before_submission(self):
+        sources = MagicMock()
+        sources.available = True
+        source = {"sourceId": "S1", "sourceType": "DATABASE", "queryable": True}
+        sources.admission_source_inventory = AsyncMock(return_value=[source])
+        sources.admission_source = AsyncMock(return_value=source)
+        sources.parse_configuration.return_value = {}
+        with patch("boto3.client") as mock_boto:
+            executor = AthenaQueryExecutor(region="us-west-2", sources_registry=sources)
+
+        with pytest.raises(AthenaQueryError, match="database metadata"):
+            await executor.execute("SELECT COUNT(*) FROM orders", namespace="ns-123", data_source_id="S1")
+        mock_boto.return_value.start_query_execution.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            {"sourceId": "other", "sourceType": "DATABASE", "queryable": True, "athenaDatabase": "sales"},
+            {"sourceId": "S1", "sourceType": "DATABASE", "athenaDatabase": "sales"},
+        ],
+        ids=["source-id-mismatch", "queryable-unknown"],
+    )
+    async def test_refuses_unproven_explicit_source_identity_or_queryable_state(self, source):
+        sources = MagicMock()
+        sources.available = True
+        sources.admission_source_inventory = AsyncMock(return_value=[source])
+        sources.admission_source = AsyncMock(return_value=source)
+        with patch("boto3.client"):
+            executor = AthenaQueryExecutor(region="us-west-2", sources_registry=sources)
+
+        with pytest.raises(AthenaQueryError):
+            await executor._resolve_catalog_and_database("ns-123", "S1", "")
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            {"sourceId": "S1", "queryable": False},
+            {"sourceId": "S1", "queryable": True, "status": "DELETING"},
+        ],
+    )
+    async def test_refuses_when_the_requested_source_is_not_queryable(self, source):
+        sources = MagicMock()
+        sources.available = True
+        source = {"sourceType": "DATABASE", **source}
+        sources.admission_source_inventory = AsyncMock(return_value=[source])
+        sources.admission_source = AsyncMock(return_value=source)
+        with patch("boto3.client"):
+            executor = AthenaQueryExecutor(region="us-west-2", sources_registry=sources)
+
+        with pytest.raises(AthenaQueryError, match="source is not queryable"):
+            await executor._resolve_catalog_and_database("ns-123", "S1", "")
+
+    async def test_cached_active_source_is_refused_when_strong_admission_read_is_leaving(self):
+        cached = {
+            "sourceId": "S1",
+            "sourceType": "DATABASE",
+            "queryable": True,
+            "status": "ACTIVE",
+            "athenaDatabase": "sales",
+        }
+        fresh = {**cached, "status": "DELETING"}
+        sources = MagicMock()
+        sources.available = True
+        sources.admission_source_inventory = AsyncMock(return_value=[cached])
+        sources.admission_source = AsyncMock(return_value=fresh)
+        with patch("boto3.client"):
+            executor = AthenaQueryExecutor(region="us-west-2", sources_registry=sources)
+
+        with pytest.raises(AthenaQueryError, match="source is not queryable"):
+            await executor._resolve_catalog_and_database("ns-123", "S1", "")
+
+        sources.admission_source.assert_awaited_once_with("ns-123", "S1")
+
+    async def test_unqualified_source_uniqueness_uses_uncached_admission_inventory(self):
+        cached = {
+            "sourceId": "S1",
+            "sourceType": "DATABASE",
+            "queryable": True,
+            "status": "ACTIVE",
+            "athenaDatabase": "sales",
+        }
+        added = {
+            "sourceId": "S2",
+            "sourceType": "DATABASE",
+            "queryable": True,
+            "status": "ACTIVE",
+            "athenaDatabase": "sales_archive",
+        }
+        sources = MagicMock()
+        sources.available = True
+        sources.list_sources = AsyncMock(return_value=[cached])
+        sources.admission_source_inventory = AsyncMock(return_value=[cached, added])
+        sources.admission_source = AsyncMock(return_value=cached)
+        sources.lookup_source = AsyncMock(return_value=cached)
+        with patch("boto3.client"):
+            executor = AthenaQueryExecutor(region="us-west-2", sources_registry=sources)
+
+        with pytest.raises(AthenaQueryError, match="ambiguous source"):
+            await executor._resolve_catalog_and_database("ns-123", "", "")
+
+        sources.admission_source_inventory.assert_awaited_once_with("ns-123")
+        sources.admission_source.assert_not_awaited()
+        sources.list_sources.assert_not_awaited()
+        sources.lookup_source.assert_not_awaited()
 
     async def test_explicit_database_param_skips_ddb(self):
         """When database param is passed explicitly, DDB is not queried."""
@@ -939,8 +1189,7 @@ async def _start_query_kwargs(item, sql="SELECT COUNT(*) FROM orders"):
 
 @pytest.mark.unit
 class TestCustomConnectorCatalogResolution:
-    """A custom-connector source resolves its own Lambda-backed catalog, and must
-    NOT be put through the Glue-crawler name rewrite."""
+    """A custom-connector source resolves its own Lambda-backed catalog."""
 
     async def _execute(self, item, sql="SELECT COUNT(*) FROM orders"):
         return await _start_query_kwargs(item, sql)
@@ -959,9 +1208,7 @@ class TestCustomConnectorCatalogResolution:
         assert kwargs["QueryExecutionContext"]["Catalog"] == "coadevds_abc123"
         assert kwargs["QueryExecutionContext"]["Database"] == "widgets"
 
-    # The rewrite strips a `{database}_` substring from every table name. For a
-    # custom connector that is not a no-op but a corruption: `widgets_orders` is a
-    # real table its connector exposes, and `orders` is one it has never heard of.
+    # `widgets_orders` is a real table its connector exposes; `orders` is not.
     async def test_does_not_rewrite_a_table_name_that_starts_with_the_database(self):
         kwargs = await self._execute(
             {
@@ -976,8 +1223,6 @@ class TestCustomConnectorCatalogResolution:
         )
         assert "widgets_orders" in kwargs["QueryString"]
 
-    # The strip keeps whatever FOLLOWS the first occurrence of `{database}_`, so a
-    # database name in the MIDDLE of a table name is corrupted too.
     async def test_does_not_rewrite_a_table_name_containing_the_database_in_the_middle(self):
         kwargs = await self._execute(
             {
@@ -991,21 +1236,6 @@ class TestCustomConnectorCatalogResolution:
             sql="SELECT COUNT(*) FROM daily_widgets_orders",
         )
         assert "daily_widgets_orders" in kwargs["QueryString"]
-
-    # A federated JDBC source still gets the rewrite it exists for.
-    async def test_a_federated_jdbc_source_is_still_rewritten(self):
-        kwargs = await self._execute(
-            {
-                "sourceType": "DATABASE",
-                "sourceSubType": "JDBC_DATABASE",
-                "athenaDataCatalogName": "coadevds_abc123",
-                "glueConnectionName": "coadevds_abc123",
-                "discoveredSchemas": ["public"],
-                "queryable": True,
-            },
-            sql="SELECT COUNT(*) FROM BIRD_PUBLIC_INCOME",
-        )
-        assert '"income"' in kwargs["QueryString"]
 
     # Reachable when a scan discovers zero tables (an over-narrow filter, or a
     # connector exposing none). Falling back to a hardcoded "public" would target
@@ -1022,8 +1252,6 @@ class TestCustomConnectorCatalogResolution:
         )
         assert kwargs["QueryExecutionContext"]["Database"] == "widgets"
 
-    # A custom connector resolved through `athenaCatalog` still skips the crawled-name
-    # rewrite, which corrupts real table names.
     async def test_a_custom_connector_without_the_system_attribute_resolves_and_is_not_rewritten(self):
         kwargs = await self._execute(
             {
@@ -1040,11 +1268,8 @@ class TestCustomConnectorCatalogResolution:
         assert kwargs["QueryExecutionContext"]["Database"] == "widgets"
         assert "widgets_orders" in kwargs["QueryString"]
 
-    # ...while a federated JDBC source keeps its long-standing "public" default,
-    # where the Athena database is a PostgreSQL schema rather than the source's own
-    # database name.
-    async def test_a_federated_jdbc_source_keeps_the_public_default(self):
-        kwargs = await self._execute(
+    async def test_a_federated_jdbc_source_without_discovered_schema_is_refused(self):
+        executor, mock_athena = _executor_for_source_row(
             {
                 "sourceType": "DATABASE",
                 "sourceSubType": "JDBC_DATABASE",
@@ -1052,13 +1277,15 @@ class TestCustomConnectorCatalogResolution:
                 "queryable": True,
             }
         )
-        assert kwargs["QueryExecutionContext"]["Database"] == "public"
+        with pytest.raises(AthenaQueryError, match="database metadata"):
+            await executor.execute("SELECT COUNT(*) FROM orders", namespace="ns-123")
+        mock_athena.start_query_execution.assert_not_called()
 
     # A JDBC source's configured `databaseName` is its DATABASE, while the federated
     # catalog is keyed by SCHEMA — so the configured-database fallback that serves the
     # other two kinds must not divert this one to `postgres`.
-    async def test_a_federated_jdbc_source_ignores_its_configured_database_name(self):
-        kwargs = await self._execute(
+    async def test_a_federated_jdbc_source_does_not_treat_database_name_as_schema(self):
+        executor, mock_athena = _executor_for_source_row(
             {
                 "sourceType": "DATABASE",
                 "sourceSubType": "JDBC_DATABASE",
@@ -1067,16 +1294,16 @@ class TestCustomConnectorCatalogResolution:
                 "queryable": True,
             }
         )
-        assert kwargs["QueryExecutionContext"]["Database"] == "public"
+        with pytest.raises(AthenaQueryError, match="database metadata"):
+            await executor.execute("SELECT COUNT(*) FROM orders", namespace="ns-123")
+        mock_athena.start_query_execution.assert_not_called()
 
 
 @pytest.mark.unit
 class TestDatabricksCatalogResolution:
     """A Databricks SQL Warehouse source must be resolved exactly as a custom connector is.
 
-    Mirrors every case in ``TestCustomConnectorCatalogResolution``. An exact
-    ``sourceSubType == "CUSTOM_CONNECTOR"`` gate fails OPEN here: the rewrite runs and
-    silently corrupts table names before they reach the connector.
+    Mirrors every case in ``TestCustomConnectorCatalogResolution``.
     """
 
     _SUB_TYPE = "DATABRICKS_SQL_WAREHOUSE"
@@ -1098,9 +1325,23 @@ class TestDatabricksCatalogResolution:
         assert kwargs["QueryExecutionContext"]["Catalog"] == "coadevds_dbx123"
         assert kwargs["QueryExecutionContext"]["Database"] == "sales"
 
-    # `sales_orders` CONTAINS its own schema name, so the rewrite would strip `sales_`
-    # and send `orders` — a Unity Catalog table the warehouse does not have.
-    async def test_databricks_table_name_containing_its_schema_name_is_not_rewritten(self):
+    # `sales_orders` contains its own schema name and must reach the warehouse as is.
+    @pytest.mark.parametrize(
+        ("sql", "expected_text"),
+        [
+            pytest.param(
+                "SELECT COUNT(*) FROM sales_orders",
+                "sales_orders",
+                id="databricks_table_name_containing_its_schema_name_is_not_rewritten",
+            ),
+            pytest.param(
+                "SELECT COUNT(*) FROM daily_sales_orders",
+                "daily_sales_orders",
+                id="databricks_table_name_with_its_schema_name_in_the_middle_is_not_rewritten",
+            ),
+        ],
+    )
+    async def test_databricks_table_name(self, sql, expected_text):
         kwargs = await self._execute(
             {
                 "sourceType": "DATABASE",
@@ -1110,41 +1351,40 @@ class TestDatabricksCatalogResolution:
                 "discoveredSchemas": ["sales"],
                 "queryable": True,
             },
-            sql="SELECT COUNT(*) FROM sales_orders",
+            sql=sql,
         )
-        assert "sales_orders" in kwargs["QueryString"]
+        assert expected_text in kwargs["QueryString"]
         assert '"orders"' not in kwargs["QueryString"]
 
-    # `daily_sales_orders` and `sales_orders` both collapse to `orders`, which is how
-    # two distinct tables become one wrong answer.
-    async def test_databricks_table_name_with_its_schema_name_in_the_middle_is_not_rewritten(self):
+    @pytest.mark.parametrize(
+        ("value_5", "athena_database", "expected"),
+        [
+            pytest.param(
+                "athenaDatabase",
+                "sales",
+                "sales",
+                id="databricks_falls_back_to_the_configured_database_when_none_were_discovered",
+            ),
+            pytest.param(
+                "configuration",
+                '{"databaseName": "coa_dbx_test"}',
+                "coa_dbx_test",
+                id="databricks_falls_back_to_its_configured_database_not_public",
+            ),
+        ],
+    )
+    async def test_databricks_falls_back_to(self, value_5, athena_database, expected):
         kwargs = await self._execute(
             {
                 "sourceType": "DATABASE",
                 "sourceSubType": self._SUB_TYPE,
                 "athenaDataCatalogName": "coadevds_dbx123",
-                "athenaDatabase": "sales",
-                "discoveredSchemas": ["sales"],
-                "queryable": True,
-            },
-            sql="SELECT COUNT(*) FROM daily_sales_orders",
-        )
-        assert "daily_sales_orders" in kwargs["QueryString"]
-        assert '"orders"' not in kwargs["QueryString"]
-
-    async def test_databricks_falls_back_to_the_configured_database_when_none_were_discovered(self):
-        kwargs = await self._execute(
-            {
-                "sourceType": "DATABASE",
-                "sourceSubType": self._SUB_TYPE,
-                "athenaDataCatalogName": "coadevds_dbx123",
-                "athenaDatabase": "sales",
+                value_5: athena_database,
                 "queryable": True,
             }
         )
-        assert kwargs["QueryExecutionContext"]["Database"] == "sales"
+        assert kwargs["QueryExecutionContext"]["Database"] == expected
 
-    # Taking the `athenaCatalog` fallback must not drag the rewrite along with it.
     async def test_a_databricks_source_without_the_system_attribute_resolves_and_is_not_rewritten(self):
         kwargs = await self._execute(
             {
@@ -1161,22 +1401,8 @@ class TestDatabricksCatalogResolution:
         assert kwargs["QueryExecutionContext"]["Database"] == "sales"
         assert "sales_orders" in kwargs["QueryString"]
 
-    # `public` is the default schema of the engines the federated-JDBC path serves, and
-    # is not a name a SQL Warehouse answers to.
-    async def test_databricks_falls_back_to_its_configured_database_not_public(self):
-        kwargs = await self._execute(
-            {
-                "sourceType": "DATABASE",
-                "sourceSubType": self._SUB_TYPE,
-                "athenaDataCatalogName": "coadevds_dbx123",
-                "configuration": '{"databaseName": "coa_dbx_test"}',
-                "queryable": True,
-            }
-        )
-        assert kwargs["QueryExecutionContext"]["Database"] == "coa_dbx_test"
-
-    async def test_databricks_source_that_is_not_queryable_is_skipped(self):
-        kwargs = await self._execute(
+    async def test_databricks_source_that_is_not_queryable_is_refused(self):
+        executor, mock_athena = _executor_for_source_row(
             {
                 "sourceType": "DATABASE",
                 "sourceSubType": self._SUB_TYPE,
@@ -1186,7 +1412,9 @@ class TestDatabricksCatalogResolution:
                 "queryable": False,
             }
         )
-        assert kwargs["QueryExecutionContext"].get("Catalog") in (None, "AwsDataCatalog")
+        with pytest.raises(AthenaQueryError, match="source is not queryable"):
+            await executor.execute("SELECT COUNT(*) FROM orders", namespace="ns-123")
+        mock_athena.start_query_execution.assert_not_called()
 
     # The log is the only place this resolution is observable in a deployment, so the
     # two connector-backed sub-types must not share a label.
@@ -1251,8 +1479,7 @@ class TestDatabricksQualifiedReferenceScope:
 
         mock_athena.start_query_execution.assert_called_once()
         submitted = mock_athena.start_query_execution.call_args[1]["QueryString"]
-        # The qualifier survives to Athena, and the table name is not stripped on the
-        # way (the rewrite is off for this sub-type).
+        # The qualifier and the table name survive to Athena.
         assert "coadevds_dbx1" in submitted
         assert "sales_orders" in submitted
 
@@ -1343,12 +1570,8 @@ class TestLegacySystemCatalogGlueRows:
         )
         assert kwargs["QueryExecutionContext"]["Database"] == "sales"
 
-    async def test_an_unrecognised_sub_type_falls_to_the_federated_default(self):
-        """A sub-type that does not exist yet cannot be assumed to record a database its
-        own catalog answers to, so it takes the federated-JDBC default rather than having
-        its configured value guessed at.
-        """
-        kwargs = await self._execute(
+    async def test_an_unrecognised_sub_type_without_discovered_schema_is_refused(self):
+        executor, mock_athena = _executor_for_source_row(
             {
                 "sourceType": "DATABASE",
                 "sourceSubType": "SOME_FUTURE_WAREHOUSE",
@@ -1357,7 +1580,9 @@ class TestLegacySystemCatalogGlueRows:
                 "queryable": True,
             }
         )
-        assert kwargs["QueryExecutionContext"]["Database"] == "public"
+        with pytest.raises(AthenaQueryError, match="database metadata"):
+            await executor.execute("SELECT COUNT(*) FROM orders", namespace="ns-123")
+        mock_athena.start_query_execution.assert_not_called()
 
 
 @pytest.mark.unit
@@ -1432,12 +1657,7 @@ class TestNestedGlueCatalogResolution:
         assert kwargs["QueryExecutionContext"]["Catalog"] == "AwsDataCatalog"
         assert kwargs["QueryExecutionContext"]["Database"] == "configured_db"
 
-    # The rewrite strips a `{database}_` substring from every table name. A native
-    # Glue source's R2RML names are generated from Glue table metadata, so they
-    # already ARE the catalog's own names — there is no crawler-added prefix to
-    # strip, and stripping one corrupts any table whose name begins with its
-    # database name. `sales_orders` in database `sales` is a real table here, not a
-    # prefixed alias for `orders`.
+    # `sales_orders` in database `sales` is a real table, not a prefixed alias for `orders`.
     async def test_a_nested_glue_source_is_not_rewritten(self):
         kwargs = await self._execute(
             {
@@ -1451,21 +1671,6 @@ class TestNestedGlueCatalogResolution:
             sql="SELECT COUNT(*) FROM sales_orders",
         )
         assert "sales_orders" in kwargs["QueryString"]
-
-    # ...while a genuinely federated JDBC source keeps the rewrite, which is the path
-    # it was written for. Guards against fixing the above by disabling it everywhere.
-    async def test_a_federated_jdbc_source_still_gets_the_rewrite(self):
-        kwargs = await self._execute(
-            {
-                "sourceType": "DATABASE",
-                "sourceSubType": "JDBC_DATABASE",
-                "athenaDataCatalogName": "coadevds_abc123",
-                "discoveredSchemas": ["sales"],
-                "queryable": True,
-            },
-            sql="SELECT COUNT(*) FROM BIRD_SALES_ORDERS",
-        )
-        assert '"orders"' in kwargs["QueryString"]
 
 
 @pytest.mark.unit
@@ -1484,3 +1689,114 @@ def test_every_database_sub_type_but_native_glue_has_a_catalog_resolution_label(
         "'glue_nested'. Add each to _CATALOG_PATH_LABELS in coa_serve.clients.athena."
     )
     assert set(_CATALOG_PATH_LABELS) >= CONNECTOR_BACKED_SUB_TYPES
+
+
+async def _until(predicate, timeout: float = 2.0) -> None:
+    """Wait for a background executor call to land (the stop is submitted, not awaited)."""
+    import asyncio
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not predicate() and loop.time() < deadline:
+        await asyncio.sleep(0.02)
+
+
+@pytest.mark.unit
+class TestAthenaStopsAbandonedQueries:
+    """A query nobody waits for any more is stopped, so it frees its slot of the account quota."""
+
+    def _executor(self, state: str):
+        mock_athena = MagicMock()
+        mock_athena.start_query_execution.return_value = {"QueryExecutionId": "qid-run"}
+        mock_athena.get_query_execution.return_value = {"QueryExecution": {"Status": {"State": state}}}
+        mock_athena.get_query_results.return_value = {
+            "ResultSet": {
+                "ResultSetMetadata": {"ColumnInfo": [{"Name": "n"}]},
+                "Rows": [{"Data": [{"VarCharValue": "n"}]}],
+            }
+        }
+        with patch("boto3.client", return_value=mock_athena), patch("boto3.resource"):
+            # Stopping is opt-in (``stop_on_timeout``); serve opts in, as this does.
+            executor = AthenaQueryExecutor(region="us-east-1", sources_table="t", stop_on_timeout=True)
+        return executor, mock_athena
+
+    async def test_timeout_stops_the_query(self):
+        from coa_serve.clients.athena import AthenaTimeoutError
+
+        executor, athena = self._executor("RUNNING")
+        with pytest.raises(AthenaTimeoutError):
+            await executor.execute("SELECT 1 AS n", namespace="demo", database="mydb", timeout_seconds=1)
+
+        await _until(lambda: athena.stop_query_execution.called)
+        athena.stop_query_execution.assert_called_once_with(QueryExecutionId="qid-run")
+
+    async def test_a_caller_that_stops_waiting_stops_the_query(self):
+        import asyncio
+
+        executor, athena = self._executor("RUNNING")
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(
+                executor.execute("SELECT 1 AS n", namespace="demo", database="mydb", timeout_seconds=30),
+                timeout=0.5,
+            )
+
+        await _until(lambda: athena.stop_query_execution.called)
+        athena.stop_query_execution.assert_called_once_with(QueryExecutionId="qid-run")
+
+    async def test_a_failed_stop_does_not_hide_the_timeout(self):
+        from coa_serve.clients.athena import AthenaTimeoutError
+
+        executor, athena = self._executor("RUNNING")
+        athena.stop_query_execution.side_effect = RuntimeError("AccessDenied")
+        with pytest.raises(AthenaTimeoutError):
+            await executor.execute("SELECT 1 AS n", namespace="demo", database="mydb", timeout_seconds=1)
+        await _until(lambda: athena.stop_query_execution.called)
+
+    async def test_a_finished_query_is_not_stopped(self):
+        executor, athena = self._executor("SUCCEEDED")
+        await executor.execute("SELECT 1 AS n", namespace="demo", database="mydb", timeout_seconds=5)
+        athena.stop_query_execution.assert_not_called()
+
+
+def _federated_jdbc_row(schema: str) -> dict[str, object]:
+    return {
+        "sourceType": "DATABASE",
+        "sourceSubType": "JDBC_DATABASE",
+        "athenaDataCatalogName": "coadevds_abc123",
+        "discoveredSchemas": [schema],
+        "queryable": True,
+    }
+
+
+def _sent_tables(mock_athena: MagicMock) -> set[str]:
+    sent = mock_athena.start_query_execution.call_args[1]["QueryString"]
+    return {t.name for t in real_tables(sqlglot.parse_one(sent, dialect="trino"))}
+
+
+@pytest.mark.unit
+class TestFederatedJdbcTableNames:
+    """A federated JDBC query reaches Athena naming the tables the firewall authorized."""
+
+    @pytest.mark.parametrize(
+        ("schema", "table"),
+        [("public", "public_holidays"), ("sales", "sales_orders"), ("public", "daily_public_events")],
+    )
+    async def test_execute_table_name_containing_schema_sent_unchanged(self, schema, table):
+        executor, mock_athena = _executor_for_source_row(_federated_jdbc_row(schema))
+
+        await executor.execute(f"SELECT COUNT(*) FROM {table}", namespace="ns-123")
+
+        assert _sent_tables(mock_athena) == {table}
+
+    async def test_execute_firewall_allowed_query_runs_against_the_authorized_table(self):
+        # The firewall allows this because `public_customers` has no denylist entry.
+        sql = "SELECT ssn FROM public_customers"
+        result = SQLFirewall(cedar_authorizer=NullCedarAuthorizer()).evaluate(
+            sql, profile={"columnDenylist": {"customers": ["ssn"]}}, namespace="ns-123"
+        )
+        assert not result.denied, result.reason
+        executor, mock_athena = _executor_for_source_row(_federated_jdbc_row("public"))
+
+        await executor.execute(result.authorized_sql, namespace="ns-123")
+
+        assert _sent_tables(mock_athena) == {"public_customers"}

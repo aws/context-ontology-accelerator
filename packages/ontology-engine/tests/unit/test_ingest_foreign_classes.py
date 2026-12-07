@@ -182,8 +182,7 @@ def test_ingest_ontology_r2rml_mapped_class_outside_namespace_is_kept_and_mapped
     assert _projected(graph_store)["http://example.org/other#Orders"]["is_mapped"] is True
 
 
-def test_ingest_ontology_graph_bound_class_outside_namespace_is_kept_and_mapped(monkeypatch):
-    monkeypatch.setenv("GRAPH_SOURCES_ENABLED", "true")
+def test_ingest_ontology_graph_bound_class_outside_namespace_is_kept_and_mapped():
     ttl = """
     @prefix rdfs:       <http://www.w3.org/2000/01/rdf-schema#> .
     @prefix coa_import: <http://coa.amazon.com/vocab/coa_import#> .

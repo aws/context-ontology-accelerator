@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { render, screen } from "@testing-library/react";
-import { ChatBubble } from "./ChatBubble";
+import { ChatBubble, ResultTable } from "./ChatBubble";
 
 describe("ChatBubble", () => {
   const baseProps = {
@@ -150,6 +150,210 @@ describe("ChatBubble", () => {
       expect(screen.getByText("The loss ratio is 71.3%")).toBeInTheDocument();
     });
 
+    it("renders the SHACL denial explanation under the answer when present", () => {
+      const explainResponse = {
+        ...response,
+        synthesizedAnswer: "1 claim flagged: C004",
+        trace: [
+          {
+            step: "shacl_validate",
+            status: "success",
+            durationMs: 8,
+            detail: {
+              violationCount: 2,
+              shaclExplanation: {
+                explanation:
+                  "Claim C004 was flagged because the $15,000 amount exceeds the $8,000 coverage limit.",
+                violation_summary:
+                  "C004 exceeds net coverage limit (ClaimsFlatC004Shape).",
+              },
+            },
+          },
+        ],
+      };
+      render(
+        <ChatBubble
+          role="assistant"
+          state="success"
+          {...baseProps}
+          response={explainResponse}
+        />,
+      );
+      expect(
+        screen.getByText("Why this result was flagged"),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          "Claim C004 was flagged because the $15,000 amount exceeds the $8,000 coverage limit.",
+        ),
+      ).toBeInTheDocument();
+      // The technical "Validation details" panel is a developer diagnostic,
+      // default OFF (VITE_SHACL_DEV_TRACE unset) — it must NOT render for an
+      // end user, so neither the panel header nor the internal summary appears.
+      expect(screen.queryByText("Validation details")).not.toBeInTheDocument();
+      expect(
+        screen.queryByText(
+          "C004 exceeds net coverage limit (ClaimsFlatC004Shape).",
+        ),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByText(
+          /Technical summary of the rules that flagged this result/i,
+        ),
+      ).not.toBeInTheDocument();
+    });
+
+    it("renders the technical Validation details panel when VITE_SHACL_DEV_TRACE=true", () => {
+      vi.stubEnv("VITE_SHACL_DEV_TRACE", "true");
+      const explainResponse = {
+        ...response,
+        synthesizedAnswer: "1 claim flagged: C004",
+        trace: [
+          {
+            step: "shacl_validate",
+            status: "success",
+            durationMs: 8,
+            detail: {
+              violationCount: 2,
+              shaclExplanation: {
+                explanation:
+                  "Claim C004 was flagged because the $15,000 amount exceeds the $8,000 coverage limit.",
+                violation_summary:
+                  "C004 exceeds net coverage limit (ClaimsFlatC004Shape).",
+              },
+            },
+          },
+        ],
+      };
+      render(
+        <ChatBubble
+          role="assistant"
+          state="success"
+          {...baseProps}
+          response={explainResponse}
+        />,
+      );
+      // plain-language explanation still present (always on)
+      expect(
+        screen.getByText("Why this result was flagged"),
+      ).toBeInTheDocument();
+      // with the dev flag on, the technical panel + its internal summary render
+      expect(screen.getByText("Validation details")).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          "C004 exceeds net coverage limit (ClaimsFlatC004Shape).",
+        ),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          /Technical summary of the rules that flagged this result/i,
+        ),
+      ).toBeInTheDocument();
+      vi.unstubAllEnvs();
+    });
+
+    it("renders the answer-faithfulness caveat when the gate reports a contradiction", () => {
+      const contradictory = {
+        ...response,
+        synthesizedAnswer: "Request TR-1002 is approved and may proceed.",
+        trace: [
+          {
+            step: "shacl_validate",
+            status: "success",
+            durationMs: 8,
+            detail: {
+              violationCount: 5,
+              source: "tier3-graph",
+              answerFaithfulness: {
+                verdict: "contradictory",
+                rationale:
+                  "Answer indicates approval for entity that failed SHACL validation: req-TR-1002-bad.",
+                contradictingEntities: ["req-TR-1002-bad"],
+              },
+            },
+          },
+        ],
+      };
+      render(
+        <ChatBubble
+          role="assistant"
+          state="success"
+          {...baseProps}
+          response={contradictory}
+        />,
+      );
+      expect(
+        screen.getByText("This answer may not be trustworthy"),
+      ).toBeInTheDocument();
+      // names the specific contradicting entity so the reviewer knows what to check
+      expect(screen.getByText(/req-TR-1002-bad/)).toBeInTheDocument();
+      // Vocabulary guardrail: the CUSTOMER-FACING trust banner must say
+      // "rule", never leak the internal term "SHACL". (The gated
+      // "Internal developer view" drill-down may still say SHACL — it's labeled
+      // not-for-customers — so scope this assertion to the trust Alert body.)
+      expect(
+        screen.getByText(/rule\s+validation found blocking violations/i),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByText(/but SHACL validation found blocking/i),
+      ).not.toBeInTheDocument();
+    });
+
+    it("does not render the faithfulness caveat when the verdict is consistent", () => {
+      const consistent = {
+        ...response,
+        synthesizedAnswer: "Request TR-1002 is declined.",
+        trace: [
+          {
+            step: "shacl_validate",
+            status: "success",
+            durationMs: 8,
+            detail: {
+              violationCount: 5,
+              source: "tier3-graph",
+              answerFaithfulness: { verdict: "consistent" },
+            },
+          },
+        ],
+      };
+      render(
+        <ChatBubble
+          role="assistant"
+          state="success"
+          {...baseProps}
+          response={consistent}
+        />,
+      );
+      expect(
+        screen.queryByText("This answer may not be trustworthy"),
+      ).not.toBeInTheDocument();
+    });
+
+    it("does not render the explanation panel when shaclExplanation is absent", () => {
+      const noExplain = {
+        ...response,
+        trace: [
+          {
+            step: "shacl_validate",
+            status: "success",
+            durationMs: 8,
+            detail: { violationCount: 0 },
+          },
+        ],
+      };
+      render(
+        <ChatBubble
+          role="assistant"
+          state="success"
+          {...baseProps}
+          response={noExplain}
+        />,
+      );
+      expect(
+        screen.queryByText("Why this result was flagged"),
+      ).not.toBeInTheDocument();
+    });
+
     it("renders table when resultRows are present", () => {
       const tableResponse = {
         ...response,
@@ -203,7 +407,16 @@ describe("ChatBubble", () => {
       expect(screen.getByText("Show trace")).toBeInTheDocument();
     });
 
-    it("does not render 'Show trace' button when onRationaleClick is not provided", () => {
+    it.each([
+      [
+        "does not render 'Show trace' button when onRationaleClick is not provided",
+        "Show trace",
+      ],
+      [
+        "does not render compiled artifacts when neither sparql nor query present",
+        "Compiled artifacts",
+      ],
+    ] as const)("%s", (_title, actual) => {
       render(
         <ChatBubble
           role="assistant"
@@ -212,7 +425,7 @@ describe("ChatBubble", () => {
           response={response}
         />,
       );
-      expect(screen.queryByText("Show trace")).not.toBeInTheDocument();
+      expect(screen.queryByText(actual)).not.toBeInTheDocument();
     });
 
     it("renders copy button", () => {
@@ -395,17 +608,30 @@ describe("ChatBubble", () => {
       ).not.toBeInTheDocument();
     });
 
-    it("names the REDSHIFT engine in the caption when the trace engine tag is redshift", () => {
+    it.each([
+      [
+        "names the REDSHIFT engine in the caption when the trace engine tag is redshift",
+        "t1.execute",
+        "redshift",
+        "The SQL Redshift executed.",
+      ],
+      [
+        "names the JDBC engine in the caption when the trace engine tag is jdbc",
+        "t2.sql.execute",
+        "jdbc",
+        "The SQL the JDBC engine executed.",
+      ],
+    ] as const)("%s", (_title, caseStep, caseEngine, actual) => {
       const artifactsResponse = {
         ...response,
         tier: 1,
         queryUsed: "SELECT COUNT(*) FROM claims",
         trace: [
           {
-            step: "t1.execute",
+            step: caseStep,
             status: "success",
             durationMs: 5,
-            detail: { engine: "redshift" },
+            detail: { engine: caseEngine },
           },
         ],
       };
@@ -417,36 +643,7 @@ describe("ChatBubble", () => {
           response={artifactsResponse}
         />,
       );
-      expect(
-        screen.getByText("The SQL Redshift executed."),
-      ).toBeInTheDocument();
-    });
-
-    it("names the JDBC engine in the caption when the trace engine tag is jdbc", () => {
-      const artifactsResponse = {
-        ...response,
-        tier: 1,
-        queryUsed: "SELECT COUNT(*) FROM claims",
-        trace: [
-          {
-            step: "t2.sql.execute",
-            status: "success",
-            durationMs: 5,
-            detail: { engine: "jdbc" },
-          },
-        ],
-      };
-      render(
-        <ChatBubble
-          role="assistant"
-          state="success"
-          {...baseProps}
-          response={artifactsResponse}
-        />,
-      );
-      expect(
-        screen.getByText("The SQL the JDBC engine executed."),
-      ).toBeInTheDocument();
+      expect(screen.getByText(actual)).toBeInTheDocument();
     });
 
     it("falls back to a neutral engine label when no trace engine tag is present", () => {
@@ -469,18 +666,6 @@ describe("ChatBubble", () => {
       expect(
         screen.queryByText(/SPARQL/i, { selector: "*" }),
       ).not.toBeInTheDocument();
-    });
-
-    it("does not render compiled artifacts when neither sparql nor query present", () => {
-      render(
-        <ChatBubble
-          role="assistant"
-          state="success"
-          {...baseProps}
-          response={response}
-        />,
-      );
-      expect(screen.queryByText("Compiled artifacts")).not.toBeInTheDocument();
     });
 
     it("returns null when response is undefined in success state", () => {
@@ -569,5 +754,28 @@ describe("ChatBubble", () => {
       const textContentDiv = container.querySelector('[class*="text-content"]');
       expect(textContentDiv).not.toBeNull();
     });
+  });
+});
+
+describe("ResultTable flagged marks", () => {
+  const rows = Array.from({ length: 60 }, (_, i) => ({ id: `row-${i}` }));
+
+  it("marks a shown row listed in flaggedRows even with no warning for it", () => {
+    render(<ResultTable rows={rows} flagged={new Set([49])} />);
+    expect(screen.getAllByText("Flagged").length).toBe(2); // header + one mark
+  });
+
+  it("says more rows were flagged than marked when the list is capped", () => {
+    render(<ResultTable rows={rows} flagged={new Set([1])} moreFlagged />);
+    expect(
+      screen.getByText("More rows were flagged than are marked here."),
+    ).toBeInTheDocument();
+  });
+
+  it("says nothing extra when every flagged row is listed", () => {
+    render(<ResultTable rows={rows} flagged={new Set([1])} />);
+    expect(
+      screen.queryByText("More rows were flagged than are marked here."),
+    ).toBeNull();
   });
 });

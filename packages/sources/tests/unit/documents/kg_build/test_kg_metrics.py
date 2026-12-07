@@ -29,6 +29,7 @@ from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
 import pytest
+import structlog
 
 _PM_MODULE = "graphrag_toolkit.lexical_graph.indexing.progress_monitor"
 
@@ -297,6 +298,135 @@ class TestHeartbeat:
         assert len(beats) >= 2
         assert beats[1]["chunks_llm_delta"] == 0
         assert beats[1]["chunks_llm"] == 5
+
+    def test_beat_runs_with_the_callers_log_context(self, km):
+        """The task binds run_id/generation; heartbeat lines must carry them too."""
+        seen: list[dict] = []
+
+        def capture(event, **kwargs):
+            if event == "kg_build heartbeat":
+                seen.append(structlog.contextvars.get_contextvars())
+
+        structlog.contextvars.bind_contextvars(run_id="4a7c45c7-a837-4d4d-85c9-e2edc4c52f03", generation=3)
+        try:
+            with (
+                patch.object(km, "HEARTBEAT_INTERVAL_SECONDS", 0.01),
+                patch.object(km.logger, "info", side_effect=capture),
+            ):
+                stop = km.start_heartbeat(namespace_id="ns", doc_source_id="ds")
+                deadline = time.time() + 5
+                while time.time() < deadline and not seen:
+                    time.sleep(0.01)
+                stop.set()
+        finally:
+            structlog.contextvars.unbind_contextvars("run_id", "generation")
+
+        assert seen, "heartbeat never emitted a liveness line"
+        assert seen[0]["run_id"] == "4a7c45c7-a837-4d4d-85c9-e2edc4c52f03"
+        assert seen[0]["generation"] == 3
+
+
+def _wait_for(predicate, timeout: float = 5.0) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline and not predicate():
+        time.sleep(0.01)
+
+
+class TestHeartbeatSelfFence:
+    """Each beat re-checks the run fence and ends the task once it is lost."""
+
+    def test_lost_fence_ends_the_task_and_beating(self, km):
+        beats: list[str] = []
+        lost = threading.Event()
+        on_lost = MagicMock(side_effect=lost.set)
+        with (
+            patch.object(km, "HEARTBEAT_INTERVAL_SECONDS", 0.01),
+            patch.object(km.logger, "info", side_effect=lambda e, **kw: beats.append(e)),
+        ):
+            stop = km.start_heartbeat(
+                namespace_id="ns", doc_source_id="ds", fence_check=lambda: False, on_fence_lost=on_lost
+            )
+            assert lost.wait(5), "a lost fence never ended the task"
+            time.sleep(0.1)
+            stop.set()
+
+        on_lost.assert_called_once_with()
+        assert beats.count("kg_build heartbeat") == 1, "the beat went on after ending the task"
+
+    def test_fence_that_holds_is_checked_every_beat(self, km):
+        checks: list[int] = []
+        on_lost = MagicMock()
+        with patch.object(km, "HEARTBEAT_INTERVAL_SECONDS", 0.01):
+            stop = km.start_heartbeat(
+                namespace_id="ns",
+                doc_source_id="ds",
+                fence_check=lambda: checks.append(1) or True,
+                on_fence_lost=on_lost,
+            )
+            _wait_for(lambda: len(checks) >= 3)
+            stop.set()
+
+        assert len(checks) >= 3
+        on_lost.assert_not_called()
+
+    def test_failed_fence_read_does_not_end_the_task(self, km):
+        # A transient read error is not a lost fence; the next beat checks again.
+        outcomes = iter([RuntimeError("throttled"), True, True])
+        checks: list[int] = []
+
+        def check() -> bool:
+            checks.append(1)
+            outcome = next(outcomes, True)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        on_lost = MagicMock()
+        with patch.object(km, "HEARTBEAT_INTERVAL_SECONDS", 0.01):
+            stop = km.start_heartbeat(namespace_id="ns", doc_source_id="ds", fence_check=check, on_fence_lost=on_lost)
+            _wait_for(lambda: len(checks) >= 3)
+            stop.set()
+
+        assert len(checks) >= 3
+        on_lost.assert_not_called()
+
+    def test_fence_lost_after_the_build_finished_is_left_to_the_commit(self, km):
+        # The build set stop while the read was in flight: its own fenced commit decides.
+        on_lost = MagicMock()
+        holder: dict[str, threading.Event] = {}
+        ready, checked = threading.Event(), threading.Event()
+
+        def check() -> bool:
+            ready.wait(5)
+            holder["stop"].set()
+            checked.set()
+            return False
+
+        with patch.object(km, "HEARTBEAT_INTERVAL_SECONDS", 0.01):
+            holder["stop"] = km.start_heartbeat(
+                namespace_id="ns", doc_source_id="ds", fence_check=check, on_fence_lost=on_lost
+            )
+            ready.set()
+            assert checked.wait(5)
+            time.sleep(0.1)
+
+        on_lost.assert_not_called()
+
+    def test_disabled_heartbeat_says_the_self_fence_is_off(self, km):
+        with (
+            patch.object(km, "HEARTBEAT_INTERVAL_SECONDS", 0),
+            patch.object(km.logger, "warning") as warning,
+        ):
+            km.start_heartbeat(namespace_id="ns", doc_source_id="ds", fence_check=lambda: True)
+
+        warning.assert_called_once()
+        assert "self-fence is off" in warning.call_args.args[0]
+
+    def test_default_on_fence_lost_ends_the_process(self, km):
+        with patch.object(km.os, "_exit") as exit_:
+            km._exit_process()
+
+        exit_.assert_called_once_with(1)
 
 
 class TestRssMb:

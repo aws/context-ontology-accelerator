@@ -18,6 +18,7 @@ from coa_serve.tier2.strategy import (
     StructuredQueryTier,
     is_not_answerable_result,
     not_answerable_kind,
+    not_answerable_reason,
 )
 from coa_serve.trace import TraceCollector
 
@@ -148,6 +149,17 @@ def test_kind_is_read_from_the_prefix():
     assert not_answerable_kind(_result([{"answer": "42"}])) is None
 
 
+def test_reason_strips_the_sentinel_prefix():
+    # The reason shown to the user is the writer's explanation without the NOT_ANSWERABLE_<KIND>: tag.
+    assert (
+        not_answerable_reason(_result(RANGE_ROW, sql=RANGE_SQL))
+        == "March 2031 is outside the data; the plan covers 2026-01 to 2029-12"
+    )
+    assert not_answerable_reason(_result(FIELD_ROW)) == "no cost field for service job"
+    # Not a refusal shape (ordinary SQL): no reason to show.
+    assert not_answerable_reason(_result([{"answer": "42"}], sql="SELECT 1 AS answer")) == ""
+
+
 def test_the_unkinded_prefix_is_not_a_refusal():
     # The prompts now ask for a kind; a bare NOT_ANSWERABLE: row is treated as ordinary data.
     sql = "SELECT 'NOT_ANSWERABLE: no cost field for service job' AS answer"
@@ -207,3 +219,64 @@ async def test_low_confidence_ordinary_row_still_falls_to_tier_3():
 
     assert response.result.tier == 3
     assert parts["knowledge_retriever"].resolve.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confidence", [0.1, 0.9])
+async def test_refusal_is_returned_as_plain_text_not_a_sentinel_row(confidence):
+    # A kept refusal must come back as a refusal: the reason in plain synthesized text with
+    # the NOT_ANSWERABLE_ prefix stripped, no fake result row, and zero confidence whatever
+    # the writer self-reported — never a one-row table showing the raw sentinel.
+    registry = _registry_with_composition(has_structured_source=True, has_unstructured_source=False)
+    orch, parts = _make_orchestrator(sources_registry=registry, return_parts=True)
+    parts["strategy_resolve"].return_value = _result(RANGE_ROW, sql=RANGE_SQL, confidence=confidence)
+    response = await orch.resolve(InvokeRequest(query="What was planned for March 2031?", namespace="demo"))
+
+    result = response.result
+    assert result.tier == 2
+    assert result.synthesized_answer == "March 2031 is outside the data; the plan covers 2026-01 to 2029-12"
+    assert not result.result_rows
+    assert result.confidence.score == 0.0
+    assert "NOT_ANSWERABLE" not in (result.synthesized_answer or "")
+
+
+@pytest.mark.unit
+def test_a_field_refusal_reads_as_a_sentence():
+    from coa_serve.response_assembler import refusal_sentence
+
+    text = refusal_sentence("no travel reimbursement policy field for expense", "field")
+    assert text == (
+        "The data in this namespace has no information that answers this question. "
+        "(no travel reimbursement policy field for expense)"
+    )
+    assert refusal_sentence("March 2031 is outside the data", "range") == "March 2031 is outside the data"
+    assert "NOT_ANSWERABLE" not in text
+
+
+_LEAKY_REASON = "March 2031 is outside the data; fact_orders_daily covers 2019-01 to 2024-12"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("view_source", "leaks"), [(False, False), (True, True)])
+async def test_refusal_reason_redacts_table_names_for_a_caller_without_view_source(view_source, leaks):
+    # The writer names the table in its refusal. Without viewSource the answer must not carry it:
+    # the refusal is answer text with no result row, so the response scrub has nothing to match.
+    from dataclasses import replace
+
+    from coa_serve.schema_visibility import SchemaVisibility, schema_visibility_scope
+
+    registry = _registry_with_composition(has_structured_source=True, has_unstructured_source=False)
+    orch, parts = _make_orchestrator(sources_registry=registry, return_parts=True)
+    sql = f"SELECT 'NOT_ANSWERABLE_RANGE: {_LEAKY_REASON}' AS answer"
+    refusal = _result([{"answer": f"NOT_ANSWERABLE_RANGE: {_LEAKY_REASON}"}], sql=sql, confidence=0.9)
+    parts["strategy_resolve"].return_value = replace(
+        refusal, retrieved_tables=["fact_orders_daily"], expanded_tables=["fact_orders_daily"]
+    )
+    with schema_visibility_scope("demo", SchemaVisibility(source=view_source, ontology=True)):
+        response = await orch.resolve(InvokeRequest(query="What were orders in March 2031?", namespace="demo"))
+
+    answer = response.result.synthesized_answer or ""
+    assert ("fact_orders_daily" in answer) is leaks
+    assert "2019-01 to 2024-12" in answer
+    if not leaks:
+        assert "[redacted] covers" in answer

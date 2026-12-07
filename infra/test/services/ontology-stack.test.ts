@@ -38,6 +38,7 @@ function renderOntology(
     bedrockInductionLlmModelId?: string;
     bedrockChatModelId?: string;
     bedrockGroundingLlmModelId?: string;
+    bedrockRuleModelId?: string;
   },
   id: string,
   extraContext: Record<string, unknown> = {},
@@ -59,6 +60,11 @@ function renderOntology(
       ),
       smusDomainId: "dzd-test123",
       allowedOrigin: "https://test.example.com",
+      resourceRoleMappingsTable: cdk.aws_dynamodb.Table.fromTableName(
+        network,
+        `${id}Rrm`,
+        "coa-dev-resource-role-mappings",
+      ),
       ...props,
     }),
   );
@@ -90,7 +96,8 @@ describe("OntologyStack model IDs from deploy config", () => {
         bedrockEmbedDimensions: 512,
         bedrockInductionLlmModelId: "jp.anthropic.claude-sonnet-4-6",
         bedrockChatModelId: "jp.anthropic.claude-haiku-4-5-20251001-v1:0",
-        bedrockGroundingLlmModelId: "jp.anthropic.claude-haiku-4-5-20251001-v1:0",
+        bedrockGroundingLlmModelId:
+          "jp.anthropic.claude-haiku-4-5-20251001-v1:0",
       },
       "CfgOntology",
     );
@@ -120,7 +127,29 @@ describe("OntologyStack model IDs from deploy config", () => {
     expect(envValue(t, "LLM_MODEL_ID")).toBe("us.anthropic.claude-sonnet-5");
   });
 
-  test("grounding model defaults to the chat model, independently overridable", () => {
+  test("NL->rule model: Opus 5.5 by default, independently overridable", () => {
+    // Default: BEDROCK_RULE_MODEL_ID is Opus 5.5 and is DISTINCT from the chat
+    // model (the NL->rule path must not silently fall back to Haiku-class chat).
+    const def = renderOntology({}, "RuleDefaultOntology");
+    expect(envValue(def, "BEDROCK_RULE_MODEL_ID")).toBe(
+      "us.anthropic.claude-opus-5-5",
+    );
+    expect(envValue(def, "BEDROCK_RULE_MODEL_ID")).not.toBe(
+      envValue(def, "BEDROCK_CHAT_MODEL_ID"),
+    );
+
+    // Override reaches the container (non-US deploys need an in-region profile
+    // because the default `us.` Opus profile is US-only).
+    const ovr = renderOntology(
+      { bedrockRuleModelId: "eu.anthropic.claude-opus-5-5" },
+      "RuleOverrideOntology",
+    );
+    expect(envValue(ovr, "BEDROCK_RULE_MODEL_ID")).toBe(
+      "eu.anthropic.claude-opus-5-5",
+    );
+  });
+
+  test("grounding model defaults to the chat model, independently overridable (GH #236)", () => {
     // Unset: grounding follows the chat (Haiku) model, not the induction model.
     const def = renderOntology({}, "GroundDefaultOntology");
     expect(envValue(def, "GROUNDING_LLM_MODEL_ID")).toBe(
@@ -134,7 +163,8 @@ describe("OntologyStack model IDs from deploy config", () => {
     const ovr = renderOntology(
       {
         bedrockChatModelId: "us.anthropic.claude-haiku-4-5-20251001-v1:0",
-        bedrockGroundingLlmModelId: "jp.anthropic.claude-haiku-4-5-20251001-v1:0",
+        bedrockGroundingLlmModelId:
+          "jp.anthropic.claude-haiku-4-5-20251001-v1:0",
       },
       "GroundOverrideOntology",
     );
@@ -154,7 +184,8 @@ describe("OntologyStack model IDs from deploy config", () => {
         bedrockInductionLlmModelId: "jp.anthropic.claude-sonnet-4-6",
         bedrockChatModelId: "jp.anthropic.claude-haiku-4-5-20251001-v1:0",
         // Grounding distinct from chat → it gets its own dimension.
-        bedrockGroundingLlmModelId: "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+        bedrockGroundingLlmModelId:
+          "global.anthropic.claude-haiku-4-5-20251001-v1:0",
       },
       "DashOntology",
     );
@@ -195,7 +226,8 @@ describe("OntologyStack model IDs from deploy config", () => {
     const ovr = renderOntology(
       {
         bedrockChatModelId: "us.anthropic.claude-haiku-4-5-20251001-v1:0",
-        bedrockGroundingLlmModelId: "jp.anthropic.claude-haiku-4-5-20251001-v1:0",
+        bedrockGroundingLlmModelId:
+          "jp.anthropic.claude-haiku-4-5-20251001-v1:0",
       },
       "CostGroundingOntology",
     );
@@ -252,28 +284,6 @@ describe("OntologyStack OoPS! endpoint is opt-in", () => {
   });
 });
 
-describe("OntologyStack graph-sources switch", () => {
-  const lambdaEnvs = (t: Template) =>
-    Object.values(t.findResources("AWS::Lambda::Function")).map(
-      (f: any) => f.Properties.Environment?.Variables ?? {},
-    );
-
-  test("off (the default) sets GRAPH_SOURCES_ENABLED nowhere", () => {
-    const t = renderOntology({}, "GraphOff");
-    expect(containerEnv(t).some((e) => e.Name === "GRAPH_SOURCES_ENABLED")).toBe(
-      false,
-    );
-    for (const env of lambdaEnvs(t)) {
-      expect(env).not.toHaveProperty("GRAPH_SOURCES_ENABLED");
-    }
-  });
-
-  test("on reaches the ontology-engine container, which runs ontology import", () => {
-    const t = renderOntology({}, "GraphOn", { graph_sources: "on" });
-    expect(envValue(t, "GRAPH_SOURCES_ENABLED")).toBe("true");
-  });
-});
-
 describe("OntologyStack", () => {
   let template: Template;
 
@@ -296,6 +306,11 @@ describe("OntologyStack", () => {
         ),
         smusDomainId: "dzd-test123",
         allowedOrigin: "https://test.example.com",
+        resourceRoleMappingsTable: cdk.aws_dynamodb.Table.fromTableName(
+          network,
+          "TestRrm",
+          "coa-dev-resource-role-mappings",
+        ),
       }),
     );
   });
@@ -418,6 +433,22 @@ describe("OntologyStack", () => {
     });
   });
 
+  test("task role cannot write or delete over openCypher, only read", () => {
+    const statements = Object.values(
+      template.findResources("AWS::IAM::Policy"),
+    ).flatMap((p) => p.Properties.PolicyDocument.Statement);
+    const deny = statements.filter((s) => s.Sid === "NoOpenCypherWrites");
+    expect(deny).toHaveLength(1);
+    expect(deny[0].Effect).toBe("Deny");
+    expect(deny[0].Action).toEqual([
+      "neptune-db:WriteDataViaQuery",
+      "neptune-db:DeleteDataViaQuery",
+    ]);
+    expect(deny[0].Condition).toEqual({
+      StringEquals: { "neptune-db:QueryLanguage": "OpenCypher" },
+    });
+  });
+
   test("api proxy DescribeTable is scoped to the sources table, not *", () => {
     const statements = Object.values(
       template.findResources("AWS::IAM::Policy"),
@@ -442,6 +473,22 @@ describe("OntologyStack", () => {
         ]),
       }),
     });
+  });
+
+  test("task role reads only the guardrail id at runtime", () => {
+    // The retrieval guardrail's id and version reach the container at deploy
+    // time (no-bedrock-guardrails.test.ts), so the role reads neither.
+    const statements = Object.values(
+      template.findResources("AWS::IAM::Policy"),
+    ).flatMap((p) => p.Properties.PolicyDocument.Statement);
+    const reads = statements.filter((s) =>
+      [s.Action].flat().some((a: string) => a.startsWith("ssm:")),
+    );
+    expect(reads).toHaveLength(1);
+    expect(reads[0].Action).toBe("ssm:GetParameter");
+    expect(JSON.stringify(reads[0].Resource)).toMatch(
+      /parameter\/[^/"]+\/bedrock\/guardrail-id"/,
+    );
   });
 
   test("task role has DataZone access", () => {

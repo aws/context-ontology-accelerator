@@ -4,7 +4,7 @@
 # the bundle needs libs/common's runtime deps; they are listed here because the
 # Lambda has no package requirements of its own.
 cedarpy>=4.8.0
-pydantic>=2.13.4
+pydantic>=2.14.2
 pydantic-settings>=2.0
 structlog>=24.0
 cryptography>=50.0.2

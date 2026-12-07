@@ -69,12 +69,35 @@ class TestGuardrailConfigProvider:
                 "/bedrock/guardrail-id": "gr-input",
                 "/bedrock/retrieval-guardrail-id": "gr-retrieval",
                 "/bedrock/retrieval-guardrail-version": "7",
+                "/bedrock/explain-guardrail-id": "gr-explain",
             }
         )
         p = _provider(ssm, _FakeClock())
         assert p.guardrail_id() == "gr-input"
         assert p.retrieval_guardrail_id() == "gr-retrieval"
         assert p.retrieval_guardrail_version() == "7"
+        assert p.explain_guardrail_id() == "gr-explain"
+
+    def test_explain_guardrail_ttl_expiry_adopts_new_value(self):
+        """An operator's SSM edit to explain-guardrail-id converges within the TTL
+        with no redeploy — the whole point of routing it through the hot provider."""
+        ssm = _FakeSsm({"/bedrock/explain-guardrail-id": ""})
+        clock = _FakeClock()
+        p = _provider(ssm, clock, ttl_s=60)
+        # Unset at startup → explainer stays fail-closed.
+        assert p.explain_guardrail_id() == ""
+        # Operator provisions the guardrail; still within TTL → old (empty) value.
+        ssm.values["/bedrock/explain-guardrail-id"] = "gr-explain"
+        clock.advance(59)
+        assert p.explain_guardrail_id() == ""
+        # Past TTL → refresh picks up the new value with no restart.
+        clock.advance(2)
+        assert p.explain_guardrail_id() == "gr-explain"
+
+    def test_explain_guardrail_none_sentinel_normalized(self):
+        ssm = _FakeSsm({"/bedrock/explain-guardrail-id": "none"})
+        p = _provider(ssm, _FakeClock())
+        assert p.explain_guardrail_id() == ""
 
     def test_within_ttl_served_from_cache_no_extra_ssm_reads(self):
         ssm = _FakeSsm({"/bedrock/guardrail-id": "gr-1"})
@@ -346,16 +369,24 @@ class TestMainWiringGuarantee:
         assert agentic, "build_agentic_retriever must receive guardrail_id_provider (agentic path)"
 
     def test_retrieval_screener_receives_the_provider(self):
-        """The GuardrailScreener construction passes the retrieval provider callables."""
+        """The retrieval screener is built on the dedicated Bedrock role and passed the retrieval provider callables."""
         import ast
 
         tree = ast.parse(self._main_source())
-        wired = False
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "GuardrailScreener":
-                kwargs = {kw.arg for kw in node.keywords if kw.arg}
-                wired = "guardrail_id_provider" in kwargs and "guardrail_version_provider" in kwargs
-        assert wired, "GuardrailScreener must receive guardrail_id_provider + guardrail_version_provider"
+        calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id in {"role_screener", "GuardrailScreener"}
+        ]  # fmt: skip
+        # Every screener (retrieval, and the routed answers' output screener) runs on the dedicated role.
+        assert calls and {c.func.id for c in calls} == {"role_screener"}, "every screener uses role_screener"
+        retrieval = [
+            c for c in calls if any(kw.arg == "guardrail_version_provider" for kw in c.keywords)
+        ]  # fmt: skip
+        assert len(retrieval) == 1, "exactly one screener carries the retrieval guardrail's version provider"
+        kwargs = {kw.arg for kw in retrieval[0].keywords if kw.arg}
+        assert {"guardrail_id_provider", "guardrail_version_provider"} <= kwargs, kwargs
 
 
 class _CountingSsm:

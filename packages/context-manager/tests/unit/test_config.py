@@ -28,9 +28,11 @@ class TestLoadConfig:
         assert isinstance(config, ServiceConfig)
         assert config.guardrail_id == "gr-12345"
         assert config.retrieval_guardrail_id == "gr-12345"
+        assert config.explain_guardrail_id == "gr-12345"
         mock_ssm.get_parameter.assert_any_call(Name="/coa/bedrock/guardrail-id")
         mock_ssm.get_parameter.assert_any_call(Name="/coa/bedrock/retrieval-guardrail-id")
         mock_ssm.get_parameter.assert_any_call(Name="/coa/bedrock/retrieval-guardrail-version")
+        mock_ssm.get_parameter.assert_any_call(Name="/coa/bedrock/explain-guardrail-id")
 
     @patch("coa_serve.config.boto3")
     def test_missing_ssm_parameter_returns_empty_in_local(self, mock_boto3):
@@ -44,27 +46,21 @@ class TestLoadConfig:
         config = load_config()
         assert config.guardrail_id == ""
 
+    @pytest.mark.parametrize(
+        ("code", "message"),
+        [
+            # Guardrail SSM param missing is not fatal — enforcement is at Synthesizer level.
+            pytest.param("ParameterNotFound", "not found", id="missing_ssm_parameter_returns_empty_guardrail"),
+            # SSM access errors are non-fatal for guardrail (enforcement at Synthesizer).
+            pytest.param("AccessDeniedException", "denied", id="ssm_access_denied_returns_empty_guardrail"),
+        ],
+    )
     @patch.dict("os.environ", {"ENVIRONMENT": "production"})
     @patch("coa_serve.config.boto3")
-    def test_missing_ssm_parameter_returns_empty_guardrail(self, mock_boto3):
-        """Guardrail SSM param missing is not fatal — enforcement is at Synthesizer level."""
+    def test_returns_empty_guardrail(self, mock_boto3, code, message):
         mock_ssm = MagicMock()
         mock_ssm.get_parameter.side_effect = ClientError(
-            {"Error": {"Code": "ParameterNotFound", "Message": "not found"}},
-            "GetParameter",
-        )
-        mock_boto3.client.return_value = mock_ssm
-
-        config = load_config()
-        assert config.guardrail_id == ""
-
-    @patch.dict("os.environ", {"ENVIRONMENT": "production"})
-    @patch("coa_serve.config.boto3")
-    def test_ssm_access_denied_returns_empty_guardrail(self, mock_boto3):
-        """SSM access errors are non-fatal for guardrail (enforcement at Synthesizer)."""
-        mock_ssm = MagicMock()
-        mock_ssm.get_parameter.side_effect = ClientError(
-            {"Error": {"Code": "AccessDeniedException", "Message": "denied"}},
+            {"Error": {"Code": code, "Message": message}},
             "GetParameter",
         )
         mock_boto3.client.return_value = mock_ssm
@@ -194,6 +190,29 @@ class TestLoadConfig:
 
 
 @pytest.mark.unit
+class TestShaclBlockOnSkipConfig:
+    """Fail-closed-on-skip policy (shacl_block_on_skip) defaults ON and
+    is env-overridable."""
+
+    @patch("coa_serve.config.boto3")
+    def test_block_on_skip_defaults_true(self, mock_boto3):
+        mock_ssm = MagicMock()
+        mock_ssm.get_parameter.return_value = {"Parameter": {"Value": "gr-test"}}
+        mock_boto3.client.return_value = mock_ssm
+
+        assert load_config().shacl_block_on_skip is True
+
+    @patch.dict("os.environ", {"SHACL_BLOCK_ON_SKIP": "false"})
+    @patch("coa_serve.config.boto3")
+    def test_block_on_skip_env_override_false(self, mock_boto3):
+        mock_ssm = MagicMock()
+        mock_ssm.get_parameter.return_value = {"Parameter": {"Value": "gr-test"}}
+        mock_boto3.client.return_value = mock_ssm
+
+        assert load_config().shacl_block_on_skip is False
+
+
+@pytest.mark.unit
 class TestDeepReasoningBudgetConfig:
     """Deep-reasoning Tier-3 budget knobs, including the synthesis reserve."""
 
@@ -259,6 +278,41 @@ class TestDeepReasoningBudgetConfig:
 
         config = load_config()
         assert config.deep_reasoning_synthesis_reserve_s == 20
+
+    @pytest.mark.parametrize(
+        "env,mode",
+        [
+            ({}, "spacy"),
+            ({"TIER1_MATCHER_MODE": "spacy"}, "spacy"),
+            ({"TIER1_MATCHER_MODE": "llm"}, "llm"),
+            ({"TIER1_MATCHER_MODE": "cascade"}, "cascade"),
+            ({"TIER1_MATCHER_MODE": "gpt"}, "spacy"),
+        ],
+    )
+    @patch("coa_serve.config.boto3")
+    def test_tier1_matcher_mode(self, mock_boto3, env, mode):
+        """The one Tier 1 LLM switch: off ("spacy") by default, "cascade" turns it on; an unknown value falls
+        back to the default rather than disabling Tier 1. "llm" is internal, not a deployment choice."""
+        mock_boto3.client.return_value.get_parameter.return_value = {"Parameter": {"Value": "gr-test"}}
+        with patch.dict("os.environ", env) as environ:
+            if "TIER1_MATCHER_MODE" not in env:
+                environ.pop("TIER1_MATCHER_MODE", None)  # the runner's own switch must not decide the default
+            assert load_config().tier1_matcher_mode == mode
+
+    @pytest.mark.parametrize(
+        "env,model",
+        [
+            ({}, "us.anthropic.claude-sonnet-5"),
+            ({"TIER1_MATCHER_MODEL_ID": "us.anthropic.claude-sonnet-5-5"}, "us.anthropic.claude-sonnet-5-5"),
+        ],
+    )
+    @patch("coa_serve.config.boto3")
+    def test_tier1_matcher_model_defaults_to_sonnet(self, mock_boto3, env, model):
+        mock_boto3.client.return_value.get_parameter.return_value = {"Parameter": {"Value": "gr-test"}}
+        with patch.dict("os.environ", env) as environ:
+            if "TIER1_MATCHER_MODEL_ID" not in env:
+                environ.pop("TIER1_MATCHER_MODEL_ID", None)
+            assert load_config().tier1_matcher_model_id == model
 
     @patch.dict("os.environ", {"TIER3_STRATEGY": "agentic"})
     @patch("coa_serve.config.boto3")
@@ -670,3 +724,222 @@ class TestValidLexicalRetrieverStrategiesFallback:
             config = load_config()
 
         assert config.lexical_retriever_strategy == "chunk_based_semantic"
+
+
+@pytest.mark.unit
+class TestShaclGraphValidationFlag:
+    """Namespace-graph check switch: SHACL_GRAPH_VALIDATION_ENABLED, default ON."""
+
+    @patch("coa_serve.config.boto3")
+    def test_defaults_on(self, mock_boto3):
+        mock_ssm = MagicMock()
+        mock_ssm.get_parameter.return_value = {"Parameter": {"Value": "gr-test"}}
+        mock_boto3.client.return_value = mock_ssm
+
+        assert load_config().shacl_graph_validation_enabled is True
+
+    @patch.dict("os.environ", {"SHACL_GRAPH_VALIDATION_ENABLED": "true"})
+    @patch("coa_serve.config.boto3")
+    def test_env_true_enables(self, mock_boto3):
+        mock_ssm = MagicMock()
+        mock_ssm.get_parameter.return_value = {"Parameter": {"Value": "gr-test"}}
+        mock_boto3.client.return_value = mock_ssm
+
+        assert load_config().shacl_graph_validation_enabled is True
+
+    @patch.dict("os.environ", {"SHACL_GRAPH_VALIDATION_ENABLED": "FALSE"})
+    @patch("coa_serve.config.boto3")
+    def test_env_false_disables(self, mock_boto3):
+        mock_ssm = MagicMock()
+        mock_ssm.get_parameter.return_value = {"Parameter": {"Value": "gr-test"}}
+        mock_boto3.client.return_value = mock_ssm
+
+        assert load_config().shacl_graph_validation_enabled is False
+
+    @patch.dict("os.environ", {"SHACL_GRAPH_VALIDATION_ENABLED": "garbage"})
+    @patch("coa_serve.config.boto3")
+    def test_env_unrecognized_stays_on(self, mock_boto3):
+        # Default-on, flip-to-false semantics: only 0/false/no disable, so an
+        # unset/typo'd deploy context leaves the graph check ENABLED.
+        mock_ssm = MagicMock()
+        mock_ssm.get_parameter.return_value = {"Parameter": {"Value": "gr-test"}}
+        mock_boto3.client.return_value = mock_ssm
+
+        assert load_config().shacl_graph_validation_enabled is True
+
+
+@pytest.mark.unit
+class TestShaclDrValidationFlag:
+    """Deep-Reasoning row check switch: SHACL_DR_VALIDATION_ENABLED, default ON.
+
+    Same default-on/flip-to-false parsing as the global SHACL_VALIDATION_ENABLED.
+    """
+
+    @patch("coa_serve.config.boto3")
+    def test_defaults_on_when_unset(self, mock_boto3):
+        mock_ssm = MagicMock()
+        mock_ssm.get_parameter.return_value = {"Parameter": {"Value": "gr-test"}}
+        mock_boto3.client.return_value = mock_ssm
+
+        assert load_config().shacl_dr_validation_enabled is True
+
+    @patch.dict("os.environ", {"SHACL_DR_VALIDATION_ENABLED": "false"})
+    @patch("coa_serve.config.boto3")
+    def test_env_false_disables(self, mock_boto3):
+        mock_ssm = MagicMock()
+        mock_ssm.get_parameter.return_value = {"Parameter": {"Value": "gr-test"}}
+        mock_boto3.client.return_value = mock_ssm
+
+        assert load_config().shacl_dr_validation_enabled is False
+
+    @patch.dict("os.environ", {"SHACL_DR_VALIDATION_ENABLED": "NO"})
+    @patch("coa_serve.config.boto3")
+    def test_env_no_disables_case_insensitive(self, mock_boto3):
+        mock_ssm = MagicMock()
+        mock_ssm.get_parameter.return_value = {"Parameter": {"Value": "gr-test"}}
+        mock_boto3.client.return_value = mock_ssm
+
+        assert load_config().shacl_dr_validation_enabled is False
+
+    @patch.dict("os.environ", {"SHACL_DR_VALIDATION_ENABLED": "garbage"})
+    @patch("coa_serve.config.boto3")
+    def test_env_unrecognized_stays_on(self, mock_boto3):
+        # Default-on lever: anything other than 0/false/no leaves validation ON, so
+        # a typo can never silently DISABLE the DR row check (fail-safe toward validating).
+        mock_ssm = MagicMock()
+        mock_ssm.get_parameter.return_value = {"Parameter": {"Value": "gr-test"}}
+        mock_boto3.client.return_value = mock_ssm
+
+        assert load_config().shacl_dr_validation_enabled is True
+
+
+@pytest.mark.unit
+class TestShaclMaxValidationWork:
+    """Cumulative-work breaker budget: SHACL_MAX_VALIDATION_WORK, default 40,000."""
+
+    @patch("coa_serve.config.boto3")
+    def test_default(self, mock_boto3):
+        mock_ssm = MagicMock()
+        mock_ssm.get_parameter.return_value = {"Parameter": {"Value": "gr-test"}}
+        mock_boto3.client.return_value = mock_ssm
+
+        assert load_config().shacl_max_validation_work == 40_000
+
+    @patch.dict("os.environ", {"SHACL_MAX_VALIDATION_WORK": "500000"})
+    @patch("coa_serve.config.boto3")
+    def test_env_override(self, mock_boto3):
+        mock_ssm = MagicMock()
+        mock_ssm.get_parameter.return_value = {"Parameter": {"Value": "gr-test"}}
+        mock_boto3.client.return_value = mock_ssm
+
+        assert load_config().shacl_max_validation_work == 500_000
+
+    @patch.dict("os.environ", {"SHACL_MAX_VALIDATION_WORK": "0"})
+    @patch("coa_serve.config.boto3")
+    def test_env_zero_disables_breaker(self, mock_boto3):
+        # 0 is in range [0, 1e9] and disables the breaker (the row cap still applies).
+        mock_ssm = MagicMock()
+        mock_ssm.get_parameter.return_value = {"Parameter": {"Value": "gr-test"}}
+        mock_boto3.client.return_value = mock_ssm
+
+        assert load_config().shacl_max_validation_work == 0
+
+    @patch.dict("os.environ", {"SHACL_MAX_VALIDATION_WORK": "garbage"})
+    @patch("coa_serve.config.boto3")
+    def test_env_invalid_falls_back_to_default(self, mock_boto3):
+        mock_ssm = MagicMock()
+        mock_ssm.get_parameter.return_value = {"Parameter": {"Value": "gr-test"}}
+        mock_boto3.client.return_value = mock_ssm
+
+        assert load_config().shacl_max_validation_work == 40_000
+
+
+@pytest.mark.unit
+class TestRouterEnabledConfig:
+    """ROUTER_ENABLED is the routing rollback switch: on unless set false."""
+
+    @staticmethod
+    def _load(monkeypatch, value: str | None):
+        if value is None:
+            monkeypatch.delenv("ROUTER_ENABLED", raising=False)
+        else:
+            monkeypatch.setenv("ROUTER_ENABLED", value)
+        with patch("coa_serve.config.boto3") as mock_boto3:
+            mock_ssm = MagicMock()
+            mock_ssm.get_parameter.return_value = {"Parameter": {"Value": "gr-test"}}
+            mock_boto3.client.return_value = mock_ssm
+            return load_config()
+
+    @pytest.mark.parametrize(("value", "expected"), [(None, True), ("true", True), ("false", False), ("0", False)])
+    def test_router_enabled(self, monkeypatch, value, expected):
+        assert self._load(monkeypatch, value).router_enabled is expected
+
+
+@pytest.mark.unit
+class TestRoutingSwitchConfig:
+    """The routed-serve switches are validated at startup; a bad value keeps the default."""
+
+    @staticmethod
+    def _load(monkeypatch, **env: str):
+        for name in (
+            "ROUTED_SQL_MODE",
+            "ROUTED_SQL_AGENT_BELOW",
+            "SPECULATIVE_DEEP_REASONING",
+            "EXHAUSTIVE_SINGLE_TIER",
+            "ROUTED_EXHAUSTIVE_DEEP",
+            "TIER3_EXHAUSTIVE_TOP_K",
+        ):
+            monkeypatch.delenv(name, raising=False)
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        with patch("coa_serve.config.boto3") as mock_boto3:
+            mock_ssm = MagicMock()
+            mock_ssm.get_parameter.return_value = {"Parameter": {"Value": "gr-test"}}
+            mock_boto3.client.return_value = mock_ssm
+            return load_config()
+
+    def test_defaults(self, monkeypatch):
+        config = self._load(monkeypatch)
+        assert config.routed_sql_mode == "writer_first"
+        assert config.routed_sql_agent_below == 0.6
+        assert config.speculative_deep_reasoning is True
+        assert config.exhaustive_single_tier is True
+        assert config.routed_exhaustive_deep is False
+        assert config.tier3_exhaustive_top_k == 50
+
+    def test_valid_values_are_read(self, monkeypatch):
+        config = self._load(
+            monkeypatch,
+            ROUTED_SQL_MODE="Agent",
+            ROUTED_SQL_AGENT_BELOW="0.4",
+            SPECULATIVE_DEEP_REASONING="off",
+            EXHAUSTIVE_SINGLE_TIER="false",
+            ROUTED_EXHAUSTIVE_DEEP="on",
+            TIER3_EXHAUSTIVE_TOP_K="100",
+        )
+        assert config.routed_sql_mode == "agent"
+        assert config.routed_sql_agent_below == 0.4
+        assert config.speculative_deep_reasoning is False
+        assert config.exhaustive_single_tier is False
+        assert config.routed_exhaustive_deep is True
+        assert config.tier3_exhaustive_top_k == 100
+
+    @pytest.mark.parametrize(
+        ("name", "value", "field", "default"),
+        [
+            ("ROUTED_SQL_MODE", "writer-first", "routed_sql_mode", "writer_first"),
+            ("ROUTED_SQL_AGENT_BELOW", "abc", "routed_sql_agent_below", 0.6),
+            ("ROUTED_SQL_AGENT_BELOW", "1.5", "routed_sql_agent_below", 0.6),
+            ("SPECULATIVE_DEEP_REASONING", "maybe", "speculative_deep_reasoning", True),
+            ("EXHAUSTIVE_SINGLE_TIER", "of", "exhaustive_single_tier", True),
+            ("ROUTED_EXHAUSTIVE_DEEP", "2", "routed_exhaustive_deep", False),
+            ("TIER3_EXHAUSTIVE_TOP_K", "0", "tier3_exhaustive_top_k", 50),
+            ("TIER3_EXHAUSTIVE_TOP_K", "500", "tier3_exhaustive_top_k", 50),
+            ("TIER3_EXHAUSTIVE_TOP_K", "fifty", "tier3_exhaustive_top_k", 50),
+        ],
+    )
+    def test_a_bad_value_logs_and_keeps_the_default(self, monkeypatch, name, value, field, default):
+        with structlog.testing.capture_logs() as logs:
+            config = self._load(monkeypatch, **{name: value})
+        assert getattr(config, field) == default
+        assert any(entry.get("name") == name for entry in logs)

@@ -9,6 +9,8 @@ import {
   getInferConstraintsJob,
   loadFoundationalOntology,
   getOntologyIngestStatus,
+  getOntologyVersion,
+  listOntologyVersions,
 } from "./ontology-engine";
 import type { ApiClient } from "@components/ApiClientProvider";
 
@@ -281,5 +283,41 @@ describe("foundational load (async 202 + ingest-status poll)", () => {
     );
     expect(job.status).toBe("completed");
     expect(job.result?.classCount).toBe(800);
+  });
+});
+
+describe("ontology versions", () => {
+  function client(get: ReturnType<typeof vi.fn>): ApiClient {
+    return { get, post: vi.fn(), put: vi.fn(), del: vi.fn() };
+  }
+
+  it("checks a version's mapping against the source catalog only when asked", async () => {
+    const get = vi.fn().mockResolvedValue({});
+    const api = client(get);
+
+    await getOntologyVersion(api, "ns 1", 3);
+    await getOntologyVersion(api, "ns 1", 3, { checkCatalog: false });
+    await getOntologyVersion(api, "ns 1", 3, { checkCatalog: true });
+
+    expect(get.mock.calls).toEqual([
+      ["/namespaces/ns%201/ontology/versions/3"],
+      ["/namespaces/ns%201/ontology/versions/3"],
+      ["/namespaces/ns%201/ontology/versions/3?checkCatalog=true"],
+    ]);
+  });
+
+  it("keeps the flag of a namespace that serves an ontology from before versions", async () => {
+    const get = vi.fn().mockResolvedValue({
+      versions: [],
+      activeVersion: null,
+      latestDeployment: null,
+      servesUnversionedOntology: true,
+    });
+
+    const list = await listOntologyVersions(client(get), "ns");
+
+    expect(get).toHaveBeenCalledWith("/namespaces/ns/ontology/versions");
+    expect(list.versions).toEqual([]);
+    expect(list.servesUnversionedOntology).toBe(true);
   });
 });

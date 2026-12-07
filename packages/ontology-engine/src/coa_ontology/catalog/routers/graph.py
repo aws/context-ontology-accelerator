@@ -51,6 +51,7 @@ from coa_ontology.catalog.graph_schemas import (
     GraphVertex,
 )
 from coa_ontology.catalog.namespace_language import label_preference_for
+from coa_ontology.catalog.reserved import refuse_reserved
 from coa_ontology.query_params import require_enum_value
 from coa_ontology.stores import build_stores
 from coa_ontology.stores.base import GraphStore
@@ -176,6 +177,7 @@ def search_entities(
     if len(q) > _MAX_SEARCH_QUERY_LENGTH:
         raise HTTPException(400, f"q must be at most {_MAX_SEARCH_QUERY_LENGTH} characters")
     require_enum_value("kind", kind, _GraphVertexKind)
+    refuse_reserved(ontology_id)  # excluding the governed graph stays allowed
     if ontology_id and exclude_ontology_id:
         raise HTTPException(400, "Cannot use both ontology_id and exclude_ontology_id")
     if exclude_ontology_id is not None and not exclude_ontology_id.strip():
@@ -252,6 +254,7 @@ def get_ontology_overview(
         raise HTTPException(400, f"offset must be between 0 and {_MAX_OVERVIEW_OFFSET}")
     if limit is not None and not 1 <= limit <= _MAX_OVERVIEW_LIMIT:
         raise HTTPException(400, f"limit must be between 1 and {_MAX_OVERVIEW_LIMIT}")
+    refuse_reserved(ontology_id)
     graph = _graph(namespace)
     preference = label_preference_for(namespace)
     try:

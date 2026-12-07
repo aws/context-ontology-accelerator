@@ -12,10 +12,8 @@ import { StorageStack } from "../../lib/stacks/foundation/storage-stack";
 import { SourcesStack } from "../../lib/stacks/services/sources-stack";
 import { expectAossGrantsCoveredByDataPolicies } from "../utils/aoss-access-assertions";
 import { expectEveryTaskCanPullGuardDutyAgent } from "../utils/guardduty-agent-assertions";
-import {
-  expectNoVendoredPipSbom,
-  expectPipUninstalledLast,
-} from "../utils/pip-sbom-assertions";
+import { expectNoVendoredPipSbom } from "../utils/pip-sbom-assertions";
+import { DEFAULT_VISION_MODEL_ID } from "../../lib/constants";
 
 // Mock bundlePython to avoid fingerprinting the entire repo root during tests.
 jest.mock("../../lib/utils/python-bundling", () => ({
@@ -65,7 +63,7 @@ describe("SourcesStack", () => {
   });
 
   it("lets every task execution role pull the GuardDuty Fargate agent", () => {
-    expectEveryTaskCanPullGuardDutyAgent(template, 2, TEST_ENV.region);
+    expectEveryTaskCanPullGuardDutyAgent(template, 3, TEST_ENV.region);
   });
 
   it("names every aoss:APIAccessAll role in an AOSS data-access policy", () => {
@@ -723,6 +721,23 @@ describe("SourcesStack", () => {
       expect(condition.StringEquals).toBeUndefined();
     });
 
+    // The connector-binding re-check at scan time reads the connector Lambda's
+    // `<prefix>:namespace` tag. Account stays a wildcard (the connector is in the
+    // customer's account) and region is pinned, exactly like the invoke grant;
+    // ListTags is read-only, so it carries no `aws:CalledVia` condition.
+    it("grants the discovery role lambda:ListTags for the connector-binding re-check", () => {
+      expect(
+        discoveryStatements().find(
+          (s: any) => s.Sid === "CustomConnectorBindingTagRead",
+        ),
+      ).toEqual({
+        Sid: "CustomConnectorBindingTagRead",
+        Effect: "Allow",
+        Action: "lambda:ListTags",
+        Resource: "arn:aws:lambda:us-east-1:*:function:*",
+      });
+    });
+
     // Spill is a record-path mechanism; discovery's entire Athena surface
     // (SHOW/DESCRIBE) is metadata-handler traffic that never spills. Granting it
     // here would widen a second role for no functional gain.
@@ -822,6 +837,23 @@ describe("SourcesStack", () => {
                 Match.stringLikeRegexp(":database/\\*$"),
                 Match.stringLikeRegexp(":table/\\*/\\*$"),
               ]),
+            }),
+          ]),
+        },
+      });
+    });
+
+    // The federation step re-checks the connector binding before marking a
+    // CUSTOM_CONNECTOR source queryable, so this role reads the connector
+    // Lambda's `<prefix>:namespace` tag like discovery and the sources API do.
+    it("grants the federation provisioner lambda:ListTags for the connector-binding re-check", () => {
+      template.hasResourceProperties("AWS::IAM::Policy", {
+        PolicyDocument: {
+          Statement: Match.arrayWith([
+            Match.objectLike({
+              Sid: "CustomConnectorBindingTagRead",
+              Action: "lambda:ListTags",
+              Resource: "arn:aws:lambda:us-east-1:*:function:*",
             }),
           ]),
         },
@@ -1166,6 +1198,17 @@ describe("SourcesStack", () => {
       expect(stmt.Resource).toBe(
         "arn:aws:athena:us-east-1:123456789012:datacatalog/coadevds_*",
       );
+    });
+
+    // The create-time connector-binding check reads the connector Lambda's
+    // `<prefix>:namespace` tag. Account-wildcard (the connector is in the
+    // customer's account) and region-pinned, read-only, matching the discovery
+    // and federation roles that run the same check.
+    it("grants the sources-api role lambda:ListTags for the connector-binding check", () => {
+      const stmt = statementWithSid("CustomConnectorBindingTagRead");
+      expect(stmt.Effect).toBe("Allow");
+      expect(stmt.Action).toBe("lambda:ListTags");
+      expect(stmt.Resource).toBe("arn:aws:lambda:us-east-1:*:function:*");
     });
 
     // Already shipped and covering what the new create-time validation needs:
@@ -1520,6 +1563,16 @@ describe("SourcesStack", () => {
       ).toBe(false);
     });
 
+    it("encrypts the workgroup's query results with SSE-S3", () => {
+      template.hasResourceProperties("AWS::Athena::WorkGroup", {
+        WorkGroupConfiguration: {
+          ResultConfiguration: {
+            EncryptionConfiguration: { EncryptionOption: "SSE_S3" },
+          },
+        },
+      });
+    });
+
     it("pins the discovery Lambda to it", () => {
       template.hasResourceProperties("AWS::Lambda::Function", {
         FunctionName: Match.stringLikeRegexp("sources-db-connector$"),
@@ -1576,62 +1629,23 @@ describe("SourcesStack", () => {
     });
   });
 
-  describe("graph sources off (the default): main's template", () => {
-    const functionsEnv = () =>
-      Object.values(template.findResources("AWS::Lambda::Function")).map(
-        (f: any) => [
-          f.Properties.FunctionName,
-          f.Properties.Environment?.Variables ?? {},
-        ],
-      ) as [unknown, Record<string, unknown>][];
-
-    it("has no graph-verify function or queues", () => {
-      const names = JSON.stringify([
-        ...Object.values(template.findResources("AWS::Lambda::Function")).map(
-          (f: any) => f.Properties.FunctionName,
-        ),
-        ...Object.values(template.findResources("AWS::SQS::Queue")).map(
-          (q: any) => q.Properties.QueueName,
-        ),
-      ]);
-      expect(names).not.toContain("graph-verify");
-      expect(JSON.stringify(template.toJSON())).not.toContain(
-        "SparqlSourceEgressSG",
-      );
-    });
-
-    it("has no graph-verify IAM statements", () => {
-      const statements = JSON.stringify(
-        Object.values(template.findResources("AWS::IAM::Policy")).map(
-          (p: any) => p.Properties.PolicyDocument.Statement,
-        ),
-      );
-      expect(statements).not.toContain("GraphVerify");
-      expect(statements).not.toContain("neptune-db:GetEngineStatus");
-    });
-
-    it("has no cluster-claim release metric filters or alarm", () => {
-      expect(JSON.stringify(template.toJSON())).not.toContain(
-        "GraphClusterClaimReleaseFailed",
-      );
-      expect(
-        JSON.stringify(template.findResources("AWS::Logs::MetricFilter")),
-      ).not.toContain("graph_cluster_claim_release_failed");
-    });
-
-    it("sets neither GRAPH_VERIFY_QUEUE_URL nor GRAPH_SOURCES_ENABLED on any function", () => {
-      for (const [, env] of functionsEnv()) {
-        expect(env).not.toHaveProperty("GRAPH_VERIFY_QUEUE_URL");
-        expect(env).not.toHaveProperty("GRAPH_SOURCES_ENABLED");
-      }
-    });
+  it("has the graph-verify function and queue", () => {
+    const names = JSON.stringify([
+      ...Object.values(template.findResources("AWS::Lambda::Function")).map(
+        (f: any) => f.Properties.FunctionName,
+      ),
+      ...Object.values(template.findResources("AWS::SQS::Queue")).map(
+        (q: any) => q.Properties.QueueName,
+      ),
+    ]);
+    expect(names).toMatch(/sources-graph-verify"/);
+    expect(names).toMatch(/sources-graph-verify-queue"/);
   });
 
   describe("Graph-verify pipeline (RDF_SPARQL reachability)", () => {
-    // Synthesized with the switch on; the outer template is the default (off).
     let template: Template;
     beforeAll(() => {
-      template = synthSources({ graph_sources: "on" });
+      template = synthSources();
     });
 
     const resourceNamed = (type: string, prop: string, pattern: RegExp) => {
@@ -1720,19 +1734,63 @@ describe("SourcesStack", () => {
       expect(JSON.stringify(mapping.Properties.FunctionName)).toContain(fnId);
     });
 
-    it("may only call GetEngineStatus, on this account's clusters in this region", () => {
-      const [, fn] = verifyFn();
-      const neptune = statementsOfRole(
-        fn.Properties.Role["Fn::GetAtt"][0],
-      ).filter((s: any) => JSON.stringify(s.Action).includes("neptune-db:"));
-      expect(neptune).toHaveLength(1);
+    /** The clusters the verify may probe: its neptune-db statement's resources, each as JSON (none without one). */
+    const probedClusters = (t: Template): string[] => {
+      const [, fn] = Object.entries(
+        t.findResources("AWS::Lambda::Function"),
+      ).find(([, f]: [string, any]) =>
+        /sources-graph-verify$/.test(f.Properties.FunctionName ?? ""),
+      )! as [string, any];
+      const neptune = Object.values(t.findResources("AWS::IAM::Policy"))
+        .filter((p: any) =>
+          p.Properties.Roles?.some(
+            (r: any) => r.Ref === fn.Properties.Role["Fn::GetAtt"][0],
+          ),
+        )
+        .flatMap((p: any) => p.Properties.PolicyDocument.Statement)
+        .filter((s: any) => JSON.stringify(s.Action).includes("neptune-db:"));
+      expect(neptune.length).toBeLessThanOrEqual(1);
+      if (neptune.length === 0) return [];
       expect(neptune[0].Action).toBe("neptune-db:GetEngineStatus");
-      const resource = JSON.stringify(neptune[0].Resource);
-      expect(resource).not.toBe('"*"');
+      return [neptune[0].Resource]
+        .flat()
+        .map((r: unknown) => JSON.stringify(r));
+    };
+    const sourcesWith = (context: Record<string, string>): Template => {
+      const app = new cdk.App({
+        context: { ...TEST_CONTEXT, ...context },
+      });
+      const network = new NetworkStack(app, "TestNetwork", { env: TEST_ENV });
+      const storage = new StorageStack(app, "TestStorage", {
+        network,
+        env: TEST_ENV,
+      });
+      return Template.fromStack(
+        new SourcesStack(app, "TestSources", {
+          network,
+          storage,
+          env: TEST_ENV,
+        }),
+      );
+    };
+
+    it("may probe no cluster without a demo graph or a listed one: the platform cluster is always refused", () => {
+      expect(probedClusters(template)).toEqual([]);
+    });
+
+    it("also probes each cluster graph_source_neptune_clusters names, in this account and region only", () => {
+      const clusters = probedClusters(
+        sourcesWith({
+          graph_source_neptune_clusters: "cluster-AAAAAAAAAAAAAAAAAAAAAAAAAA",
+        }),
+      );
+      expect(clusters).toHaveLength(1);
+      expect(clusters.join()).not.toContain("TestStorage");
       // The verify refuses a source that signs for another region, so the grant does not reach one.
-      expect(resource).not.toContain("neptune-db:*:");
-      expect(resource).toContain("AWS::Region");
-      expect(resource).toContain("AWS::AccountId");
+      expect(clusters[0]).toContain("cluster-AAAAAAAAAAAAAAAAAAAAAAAAAA/*");
+      expect(clusters[0]).toContain("AWS::Region");
+      expect(clusters[0]).toContain("AWS::AccountId");
+      expect(clusters.join()).not.toContain(":*/*");
     });
 
     it("may list this account's Neptune clusters and their endpoints in its own region, to confine the probe", () => {
@@ -1767,23 +1825,8 @@ describe("SourcesStack", () => {
       const id =
         fn.Properties.Environment.Variables.PLATFORM_NEPTUNE_CLUSTER_ID;
       // The storage stack's fixed dbClusterIdentifier, not an import (see
-      // graph-sources-switch-exports.test.ts).
+      // graph-source-egress-exports.test.ts).
       expect(id).toBe("coa-dev-neptune");
-    });
-
-    it("turns graph sources on in the Sources API and graph-verify runtimes", () => {
-      const [, fn] = verifyFn();
-      const [, api] = resourceNamed(
-        "AWS::Lambda::Function",
-        "FunctionName",
-        /-sources-api$/,
-      );
-      expect(fn.Properties.Environment.Variables.GRAPH_SOURCES_ENABLED).toBe(
-        "true",
-      );
-      expect(api.Properties.Environment.Variables.GRAPH_SOURCES_ENABLED).toBe(
-        "true",
-      );
     });
 
     it("lets the Sources API enqueue verifies (env + SendMessage)", () => {
@@ -2100,7 +2143,11 @@ describe("SourcesStack", () => {
     // `db-connector-role-arn` left this set: it and serve's runtime role are read by a
     // connector stack deployed from a separate CDK app, where they become IAM grants, so
     // there the shared name fails OPEN. A future change env-scoping the rest of the
-    // platform's parameters starts by moving the three names below.
+    // platform's parameters starts by moving the env-less names below.
+    //
+    // `doc-preprocessing-role-arn` (vision PDF hardening) joined the env-less set as the
+    // preprocessing task's sibling of `db-enrichment-role-arn`. The fail-closed argument
+    // above has not been re-made for it: its own assume grant is the bare `{prefix}-*`.
     it("keeps the remaining role parameters on one env-less convention", () => {
       const names = Object.values(template.findResources("AWS::SSM::Parameter"))
         .map((p) => String(p.Properties?.Name ?? ""))
@@ -2110,12 +2157,21 @@ describe("SourcesStack", () => {
         "/coa/dev/sources/db-connector-role-arn",
         "/coa/sources/api-role-arn",
         "/coa/sources/db-enrichment-role-arn",
+        "/coa/sources/doc-preprocessing-role-arn",
         "/coa/sources/federation-provisioner-role-arn",
       ]);
       for (const name of names) {
         if (name.endsWith("/db-connector-role-arn")) continue;
         expect(name).not.toContain("/dev/");
       }
+    });
+
+    it("publishes the document preprocessing task role for cross-account trust", () => {
+      template.hasResourceProperties("AWS::SSM::Parameter", {
+        Name: "/coa/sources/doc-preprocessing-role-arn",
+        Type: "String",
+        Description: "Sources document preprocessing ECS task role ARN",
+      });
     });
   });
 
@@ -2213,6 +2269,163 @@ describe("SourcesStack", () => {
       expect(body).toContain("AWS/States");
       expect(body).toContain("ExecutionsFailed");
       expect(body).toContain("ExecutionTime");
+    });
+
+    describe("vision model telemetry", () => {
+      interface Widget {
+        type: string;
+        properties: {
+          title?: string;
+          markdown?: string;
+          metrics?: unknown[][];
+        };
+      }
+
+      /** Dashboard widgets, with every CloudFormation token rendered as "TOKEN". */
+      const widgetsOf = (t: Template): Widget[] => {
+        const dashboards = t.findResources("AWS::CloudWatch::Dashboard", {
+          Properties: {
+            DashboardName: Match.stringLikeRegexp("sources-structured-scan$"),
+          },
+        });
+        const [dashboard] = Object.values(dashboards);
+        const body = dashboard.Properties.DashboardBody;
+        const parts: unknown[] = body["Fn::Join"]
+          ? body["Fn::Join"][1]
+          : [body];
+        const rendered = parts
+          .map((p) => (typeof p === "string" ? p : "TOKEN"))
+          .join("");
+        return JSON.parse(rendered).widgets;
+      };
+
+      const withTitle = (widgets: Widget[], pattern: RegExp): Widget => {
+        const found = widgets.filter((w) =>
+          pattern.test(w.properties.title ?? ""),
+        );
+        expect(found).toHaveLength(1);
+        return found[0];
+      };
+
+      /** [namespace, metric, dimension, value] of each plain metric in a widget. */
+      const plainMetrics = (widget: Widget): string[][] =>
+        (widget.properties.metrics ?? [])
+          .filter((m) => typeof m[0] === "string" && m[0] !== "...")
+          .map((m) => m.slice(0, 4) as string[]);
+
+      const expressions = (widget: Widget): string[] =>
+        (widget.properties.metrics ?? []).flatMap((m) =>
+          m.flatMap((part) =>
+            part !== null &&
+            typeof part === "object" &&
+            "expression" in part &&
+            typeof part.expression === "string"
+              ? [part.expression]
+              : [],
+          ),
+        );
+
+      const renderWithVisionModel = (visionModelId: string): Template => {
+        const app = new cdk.App({ context: TEST_CONTEXT });
+        const network = new NetworkStack(app, "VisNetwork", { env: TEST_ENV });
+        const storage = new StorageStack(app, "VisStorage", {
+          network,
+          env: TEST_ENV,
+        });
+        return Template.fromStack(
+          new SourcesStack(app, "VisSources", {
+            network,
+            storage,
+            env: TEST_ENV,
+            visionModelId,
+          }),
+        );
+      };
+
+      const visionModel = "global.anthropic.claude-sonnet-5-5";
+
+      it("charts invocations and every error class for the vision model", () => {
+        const widget = withTitle(
+          widgetsOf(template),
+          /^Vision model invocations/,
+        );
+        expect(plainMetrics(widget)).toEqual(
+          expect.arrayContaining(
+            [
+              "Invocations",
+              "InvocationThrottles",
+              "InvocationClientErrors",
+              "InvocationServerErrors",
+            ].map((name) => ["AWS/Bedrock", name, "ModelId", visionModel]),
+          ),
+        );
+      });
+
+      it("charts the vision model's input and output tokens", () => {
+        const widget = withTitle(widgetsOf(template), /^Vision model tokens/);
+        expect(plainMetrics(widget)).toEqual([
+          ["AWS/Bedrock", "InputTokenCount", "ModelId", visionModel],
+          ["AWS/Bedrock", "OutputTokenCount", "ModelId", visionModel],
+        ]);
+      });
+
+      it("prices the default vision model from its tokens", () => {
+        // Global on-demand list price of Claude Sonnet 5.5: $2.00 per 1M input
+        // and $10.00 per 1M output tokens.
+        const widget = withTitle(
+          widgetsOf(template),
+          /^Estimated vision model cost/,
+        );
+        expect(expressions(widget)).toEqual(["vi*0.002/1000 + vo*0.01/1000"]);
+        expect(plainMetrics(widget)).toEqual([
+          ["AWS/Bedrock", "InputTokenCount", "ModelId", visionModel],
+          ["AWS/Bedrock", "OutputTokenCount", "ModelId", visionModel],
+        ]);
+      });
+
+      it("sums the preprocessing task's own vision metrics across sources", () => {
+        const widget = withTitle(
+          widgetsOf(template),
+          /^Vision page reads by the preprocessing task/,
+        );
+        expect(expressions(widget).sort()).toEqual(
+          ["VisionInputTokens", "VisionInvocations", "VisionOutputTokens"].map(
+            (name) =>
+              `SUM(SEARCH('{COA/Sources,NamespaceId,SourceId} MetricName="${name}"', 'Sum', 300))`,
+          ),
+        );
+      });
+
+      it("follows a configured vision model and estimates no cost without a list price", () => {
+        const widgets = widgetsOf(
+          renderWithVisionModel("us.anthropic.claude-sonnet-4-6"),
+        );
+        expect(
+          plainMetrics(withTitle(widgets, /^Vision model tokens/)),
+        ).toEqual([
+          [
+            "AWS/Bedrock",
+            "InputTokenCount",
+            "ModelId",
+            "us.anthropic.claude-sonnet-4-6",
+          ],
+          [
+            "AWS/Bedrock",
+            "OutputTokenCount",
+            "ModelId",
+            "us.anthropic.claude-sonnet-4-6",
+          ],
+        ]);
+        expect(
+          widgets.filter((w) =>
+            /^Estimated vision model cost/.test(w.properties.title ?? ""),
+          ),
+        ).toHaveLength(0);
+        const notes = widgets
+          .map((w) => w.properties.markdown ?? "")
+          .filter((m) => m.includes("us.anthropic.claude-sonnet-4-6"));
+        expect(notes.join("\n")).toContain("No list price");
+      });
     });
 
     it("declares overlay match rate as pending #114 instead of charting a metric", () => {
@@ -2368,27 +2581,35 @@ describe("SourcesStack", () => {
       ]);
     });
 
-    it("carries only the bounded issues fields out of preprocessing, never the full array", () => {
+    it("keeps the unbounded issues array out of the state payload entirely", () => {
       const definition = stateMachineDefinition();
-      // The preprocess resultSelector and the DDB write must reference the
-      // bounded fields the handler now returns, not the unbounded issues array
-      // that blew the 256 KB state-payload limit.
-      expect(definition).toContain("issues_preview");
-      expect(definition).toContain("issues_s3_key");
-      expect(definition).toContain("preprocessingIssuesS3Key");
-      expect(definition).toContain("preprocessingIssuesTruncated");
-      // The raw unbounded array must not be persisted whole.
+      // The task writes the bounded issues fields to DynamoDB itself
+      // (test_handler.py::TestEcsMain), so the definition references none.
       expect(definition).not.toContain(
         "States.JsonToString($.preprocessResult.issues)",
       );
-      // issues_truncated must persist as a SUBSTITUTED boolean ("BOOL.$"), not a
-      // literal path. booleanFromJsonPath given a raw string emits {"BOOL":"$.x"}
-      // in aws-cdk-lib 2.260.0, which CreateStateMachine rejects; the stringAt()
-      // wrapper makes it "BOOL.$". Normalize escaped quotes before matching since
-      // the definition is a JSON-stringified Fn::Join.
+      expect(definition).not.toContain("$.preprocessResult.issues");
+      // The preprocess step passes nothing back into the state: an ECS RUN_JOB
+      // task with a null ResultPath cannot re-introduce an unbounded payload.
       const flat = definition.replace(/\\+"/g, '"');
-      expect(flat).toContain('"BOOL.$":"$.preprocessResult.issues_truncated"');
-      expect(flat).not.toMatch(/"BOOL":"\$\./);
+      expect(flat).toContain('"SourcesPreProcessing":{');
+      // Lazy match: the first "ResultPath" after the state's own Retry/Catch
+      // blocks is the state-level one, and it must be null.
+      expect(flat).toMatch(/"SourcesPreProcessing":\{.*?"ResultPath":null/);
+    });
+
+    it("gives preprocessing a catchable timeout below the ingestion execution ceiling", () => {
+      const machines = template.findResources(
+        "AWS::StepFunctions::StateMachine",
+      );
+      const definition = JSON.stringify(Object.values(machines)).replace(
+        /\\/g,
+        "",
+      );
+
+      expect(definition).toContain('"SourcesPreProcessing":{');
+      expect(definition).toContain('"TimeoutSeconds":28800');
+      expect(definition).toContain('"TimeoutSeconds":86400');
     });
   });
 
@@ -2428,11 +2649,7 @@ describe("SourcesStack", () => {
 
     it("routes every task failure to DocUpdateStatusFailed", () => {
       const states = docIngestionStates();
-      for (const name of [
-        "SourcesPreProcessing",
-        "SourcesSavePreprocessingResults",
-        "SourcesKGBuild",
-      ]) {
+      for (const name of ["SourcesPreProcessing", "SourcesKGBuild"]) {
         expect(states[name].Catch).toEqual([
           {
             ErrorEquals: ["States.ALL"],
@@ -2445,14 +2662,19 @@ describe("SourcesStack", () => {
 
     it("writes the generic failure only while the source exists and is not SCAN_FAILED yet", () => {
       const params = docIngestionStates().DocUpdateStatusFailed.Parameters;
+      // The run fence comes first; see "Document ingestion run fence".
       expect(params?.ConditionExpression).toBe(
-        "attribute_exists(PK) AND #s <> :s",
+        "#r = :r AND #g = :g AND #c = :none AND (attribute_not_exists(#committed) OR #committed <> :r) AND (attribute_exists(PK) AND #s <> :s)",
       );
       expect(params?.UpdateExpression).toBe("SET #s = :s, #u = :u, #e = :e");
       expect(params?.ExpressionAttributeNames).toEqual({
         "#s": "status",
         "#u": "updatedAt",
         "#e": "errorMessage",
+        "#r": "currentRunId",
+        "#g": "ingestionGeneration",
+        "#c": "cancellationState",
+        "#committed": "committedRunId",
       });
       expect(params?.ExpressionAttributeValues).toMatchObject({
         ":s": { S: "SCAN_FAILED" },
@@ -2487,18 +2709,6 @@ describe("SourcesStack", () => {
           BackoffRate: 2,
         },
       ]);
-    });
-
-    it("leaves the other status writes unconditional", () => {
-      const states = docIngestionStates();
-      // A new run must always take the source to SCANNING, which is what lets
-      // DocUpdateStatusFailed read a SCAN_FAILED as this run's own write.
-      expect(
-        states.DocUpdateStatusIngesting.Parameters?.ConditionExpression,
-      ).toBeUndefined();
-      expect(
-        states.DocUpdateStatusCompleted.Parameters?.ConditionExpression,
-      ).toBeUndefined();
     });
   });
 
@@ -2616,16 +2826,49 @@ describe("SourcesStack", () => {
     it("scopes the reaper rule to the db-scan state machine ARN", () => {
       // The rule must fire only for the db-scan pipeline, not any state machine.
       const rules = template.findResources("AWS::Events::Rule");
-      const reaperRule = Object.values(rules).find(
-        (r: any) =>
-          r.Properties?.EventPattern?.detail?.stateMachineArn !== undefined,
-      ) as any;
+      const reaperRule = Object.entries(rules).find(([id]) =>
+        id.includes("DbScanReaperRule"),
+      )?.[1] as any;
       expect(reaperRule).toBeDefined();
       expect(
         JSON.stringify(
           reaperRule.Properties.EventPattern.detail.stateMachineArn,
         ),
       ).toContain("DbScanStateMachine");
+    });
+
+    it("releases document admission slots on every terminal status", () => {
+      const rules = template.findResources("AWS::Events::Rule");
+      const docRule = Object.entries(rules).find(([id]) =>
+        id.includes("DocIngestionReaperRule"),
+      )?.[1] as any;
+
+      expect(docRule).toBeDefined();
+      expect(docRule.Properties.EventPattern.detail.status).toEqual([
+        "SUCCEEDED",
+        "TIMED_OUT",
+        "ABORTED",
+        "FAILED",
+      ]);
+      expect(
+        JSON.stringify(docRule.Properties.EventPattern.detail.stateMachineArn),
+      ).toContain("SourcesDocIngestionStateMachine");
+      expect(docRule.Properties.Targets).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ Arn: expect.anything() }),
+        ]),
+      );
+    });
+
+    it("passes the document state machine ARN to the shared reaper", () => {
+      template.hasResourceProperties("AWS::Lambda::Function", {
+        FunctionName: Match.stringLikeRegexp(".*sources-db-scan-reaper$"),
+        Environment: {
+          Variables: Match.objectLike({
+            DOC_INGESTION_STATE_MACHINE_ARN: Match.anyValue(),
+          }),
+        },
+      });
     });
 
     // Build a fresh SourcesStack with an extra context override, so the
@@ -2703,7 +2946,23 @@ describe("SourcesStack", () => {
     });
   });
 
-  describe("KG Build Observability", () => {
+  describe("Document task observability", () => {
+    it("enables Container Insights on preprocessing so render memory is measurable", () => {
+      const clusters = template.findResources("AWS::ECS::Cluster");
+      const preprocessingCluster = Object.values(clusters).find((c: any) =>
+        String(c.Properties?.ClusterName ?? "").includes(
+          "sources-doc-preprocessing-cluster",
+        ),
+      ) as any;
+
+      expect(preprocessingCluster).toBeDefined();
+      expect(preprocessingCluster.Properties.ClusterSettings).toEqual(
+        expect.arrayContaining([
+          { Name: "containerInsights", Value: "enabled" },
+        ]),
+      );
+    });
+
     it("enables Container Insights on the kg-build cluster so task memory is measurable", () => {
       // Without this, a task killed with no exit code leaves no memory data and
       // an OOM cannot be confirmed or ruled out.
@@ -2742,6 +3001,250 @@ describe("SourcesStack", () => {
           { Name: "DEPENDENCY_LOG_LEVEL", Value: "INFO" },
         ]),
       );
+    });
+  });
+
+  describe("Document ingestion — preprocessing task, trigger IAM, reaper delivery", () => {
+    /**
+     * The doc-ingestion definition as parsed ASL. CloudFormation tokens inside
+     * the Fn::Join become "__TOKEN_<n>__" strings; ``resolve`` maps one back.
+     */
+    const docIngestion = () => {
+      const machines = template.findResources(
+        "AWS::StepFunctions::StateMachine",
+      );
+      const machine = Object.values(machines).find((m: any) =>
+        String(m.Properties?.StateMachineName ?? "").includes(
+          "sources-doc-ingestion-pipeline",
+        ),
+      ) as any;
+      expect(machine).toBeDefined();
+      const body = machine.Properties.DefinitionString;
+      const parts: unknown[] = body["Fn::Join"] ? body["Fn::Join"][1] : [body];
+      const tokens: unknown[] = [];
+      const rendered = parts
+        .map((p) =>
+          typeof p === "string" ? p : `__TOKEN_${tokens.push(p) - 1}__`,
+        )
+        .join("");
+      const resolve = (value: string): unknown => {
+        const match = /^__TOKEN_(\d+)__$/.exec(value);
+        return match ? tokens[Number(match[1])] : value;
+      };
+      return { states: JSON.parse(rendered).States, resolve };
+    };
+
+    it("passes the cross-account bucket and role to the preprocessing task", () => {
+      // Without them the task lists the platform bucket in its entirety and
+      // reports every namespace's staging output as the customer's documents.
+      const { states } = docIngestion();
+      const env =
+        states.SourcesPreProcessing.Parameters.Overrides.ContainerOverrides[0]
+          .Environment;
+      expect(env).toEqual(
+        expect.arrayContaining([
+          { Name: "SOURCE_BUCKET_ARN", "Value.$": "$.source_bucket_arn_str" },
+          { Name: "ROLE_ARN", "Value.$": "$.role_arn_str" },
+        ]),
+      );
+    });
+
+    it("runs preprocessing in private subnets, with no public IP, in the task security group", () => {
+      const { states, resolve } = docIngestion();
+      const network =
+        states.SourcesPreProcessing.Parameters.NetworkConfiguration
+          .AwsvpcConfiguration;
+      const kgNetwork =
+        states.SourcesKGBuild.Parameters.NetworkConfiguration
+          .AwsvpcConfiguration;
+      // CDK writes AssignPublicIp only as ENABLED (assignPublicIp: true); an
+      // absent field is RunTask's default, DISABLED.
+      expect(network.AssignPublicIp).not.toBe("ENABLED");
+      const subnets = network.Subnets.map(resolve);
+      expect(subnets.length).toBeGreaterThan(0);
+      for (const subnet of subnets) {
+        expect(JSON.stringify(subnet)).toMatch(/PrivateSubnet/);
+      }
+      expect(network.SecurityGroups.map(resolve)).toEqual(
+        kgNetwork.SecurityGroups.map(resolve),
+      );
+    });
+
+    it("retries preprocessing only on ECS launch errors, with the timeout on that state", () => {
+      const { states } = docIngestion();
+      const preprocessing = states.SourcesPreProcessing;
+      expect(preprocessing.Retry).toEqual([
+        expect.objectContaining({
+          ErrorEquals: ["ECS.ServiceException", "ECS.AmazonECSException"],
+        }),
+      ]);
+      expect(preprocessing.TimeoutSeconds).toBe(28800);
+    });
+
+    it("pins every ECS image built from source to linux/amd64", () => {
+      // The template cannot show this: tests use the ECR images. An arm64 build
+      // host otherwise produces an image the x86_64 task cannot exec.
+      const source = fs.readFileSync(
+        path.join(__dirname, "../../lib/stacks/services/sources-stack.ts"),
+        "utf8",
+      );
+      const calls = source.split("ContainerImage.fromAsset(").slice(1);
+      expect(calls.length).toBeGreaterThanOrEqual(3);
+      for (const call of calls) {
+        const options = call.slice(0, call.indexOf("})"));
+        expect(options).toContain("platform: Platform.LINUX_AMD64");
+      }
+    });
+
+    it("lets the preprocessing task publish custom metrics to COA/Sources only", () => {
+      const taskDef = Object.values(
+        template.findResources("AWS::ECS::TaskDefinition"),
+      ).find((d) =>
+        JSON.stringify(d.Properties?.Family ?? "").includes(
+          "sources-doc-preprocessing",
+        ),
+      );
+      expect(taskDef).toBeDefined();
+      const roleId = taskDef!.Properties.TaskRoleArn["Fn::GetAtt"][0];
+      const putMetricData = Object.values(
+        template.findResources("AWS::IAM::Policy"),
+      )
+        .filter((p) => JSON.stringify(p.Properties.Roles).includes(roleId))
+        .flatMap((p) => p.Properties.PolicyDocument.Statement)
+        .filter((s: { Action: unknown }) =>
+          [s.Action].flat().includes("cloudwatch:PutMetricData"),
+        );
+      expect(putMetricData).toEqual([
+        expect.objectContaining({
+          Effect: "Allow",
+          Action: "cloudwatch:PutMetricData",
+          Resource: "*",
+          Condition: {
+            StringEquals: { "cloudwatch:namespace": "COA/Sources" },
+          },
+        }),
+      ]);
+    });
+
+    it("lets the trigger touch only the admission semaphore item of the sources table", () => {
+      const functions = template.findResources("AWS::Lambda::Function");
+      const trigger = Object.values(functions).find((f: any) =>
+        /sources-doc-ingestion-trigger$/.test(
+          String(f.Properties?.FunctionName ?? ""),
+        ),
+      ) as any;
+      expect(trigger).toBeDefined();
+      const roleId = trigger.Properties.Role["Fn::GetAtt"][0];
+      const sourcesTableId = Object.keys(
+        template.findResources("AWS::DynamoDB::Table"),
+      ).find((id) => id.startsWith("SourcesTable"));
+      expect(sourcesTableId).toBeDefined();
+
+      const statements = Object.values(
+        template.findResources("AWS::IAM::Policy"),
+      )
+        .filter((p: any) => JSON.stringify(p.Properties.Roles).includes(roleId))
+        .flatMap((p: any) => p.Properties.PolicyDocument.Statement);
+      const onSourcesTable = statements.filter((s: any) =>
+        JSON.stringify(s.Resource).includes(sourcesTableId!),
+      );
+
+      // The semaphore grant, and the run-fenced source-item update (NS#
+      // partitions only), pinned in "Document ingestion trigger IAM".
+      expect(onSourcesTable).toHaveLength(2);
+      const [grant] = onSourcesTable.filter((s: any) =>
+        JSON.stringify(s.Condition ?? {}).includes("SYSTEM#DOC_INGESTION"),
+      );
+      expect([grant.Action].flat().sort()).toEqual([
+        "dynamodb:GetItem",
+        "dynamodb:UpdateItem",
+      ]);
+      expect(grant.Condition).toEqual({
+        "ForAllValues:StringEquals": {
+          "dynamodb:LeadingKeys": ["SYSTEM#DOC_INGESTION"],
+        },
+      });
+    });
+
+    it("scopes the trigger to the semaphore key the Python code writes", () => {
+      const constants = fs.readFileSync(
+        path.join(
+          __dirname,
+          "../../../libs/common/src/coa_common/constants.py",
+        ),
+        "utf8",
+      );
+      const match = /DOC_INGESTION_SEMAPHORE_PK: str = "([^"]+)"/.exec(
+        constants,
+      );
+      expect(match).not.toBeNull();
+      expect(
+        JSON.stringify(template.findResources("AWS::IAM::Policy")),
+      ).toContain(`"dynamodb:LeadingKeys":["${match![1]}"]`);
+    });
+
+    it("routes reaper events it fails to handle to the failure queue", () => {
+      // EventBridge invokes the reaper asynchronously. The target's DLQ only
+      // catches failures to invoke it; an error the reaper raises is Lambda's
+      // to retry and then route, through the function's on-failure destination.
+      const queues = template.findResources("AWS::SQS::Queue");
+      const failureQueueId = Object.entries(queues).find(([, q]: any) =>
+        String(q.Properties?.QueueName ?? "").endsWith(
+          "sources-reaper-failures",
+        ),
+      )?.[0];
+      expect(failureQueueId).toBeDefined();
+
+      const functions = template.findResources("AWS::Lambda::Function");
+      const reaperId = Object.entries(functions).find(([, f]: any) =>
+        String(f.Properties?.FunctionName ?? "").endsWith(
+          "sources-db-scan-reaper",
+        ),
+      )?.[0];
+      expect(reaperId).toBeDefined();
+
+      template.hasResourceProperties("AWS::Lambda::EventInvokeConfig", {
+        FunctionName: { Ref: reaperId },
+        MaximumRetryAttempts: 2,
+        MaximumEventAgeInSeconds: 21600,
+        DestinationConfig: {
+          OnFailure: {
+            Destination: { "Fn::GetAtt": [failureQueueId, "Arn"] },
+          },
+        },
+      });
+
+      const rules = template.findResources("AWS::Events::Rule");
+      const queuePolicy = Object.values(
+        template.findResources("AWS::SQS::QueuePolicy"),
+      ).find((p: any) =>
+        JSON.stringify(p.Properties.Queues).includes(failureQueueId!),
+      ) as any;
+      expect(queuePolicy).toBeDefined();
+      const policyText = JSON.stringify(
+        queuePolicy.Properties.PolicyDocument.Statement,
+      );
+      for (const ruleId of ["DbScanReaperRule", "DocIngestionReaperRule"]) {
+        const [logicalId, rule] = (Object.entries(rules).find(([id]) =>
+          id.startsWith(ruleId),
+        ) ?? []) as [string, any];
+        expect(rule).toBeDefined();
+        const [target] = rule.Properties.Targets;
+        expect(target.DeadLetterConfig).toEqual({
+          Arn: { "Fn::GetAtt": [failureQueueId, "Arn"] },
+        });
+        // No RetryPolicy: EventBridge's default (up to 24 hours of retries)
+        // applies before an event goes to the dead-letter queue.
+        expect(target.RetryPolicy).toBeUndefined();
+        // EventBridge can write to the queue only for a rule its policy names.
+        expect(policyText).toContain(`"Fn::GetAtt":["${logicalId}","Arn"]`);
+      }
+
+      template.hasResourceProperties("AWS::CloudWatch::Alarm", {
+        AlarmName: Match.stringLikeRegexp("sources-reaper-failures$"),
+        MetricName: "ApproximateNumberOfMessagesVisible",
+        Threshold: 1,
+      });
     });
   });
 
@@ -2921,6 +3424,7 @@ describe("SourcesStack", () => {
 
     for (const family of [
       "sources-db-enrichment-agent",
+      "sources-doc-preprocessing",
       "sources-doc-kg-build",
     ]) {
       it(`${family} sets AWS_DEFAULT_REGION and BEDROCK_REGION to the stack region`, () => {
@@ -2935,11 +3439,29 @@ describe("SourcesStack", () => {
         }
       });
     }
+
+    it("retries preprocessing only when ECS cannot launch or monitor the task", () => {
+      const machines = template.findResources(
+        "AWS::StepFunctions::StateMachine",
+      );
+      const definition = JSON.stringify(Object.values(machines)).replace(
+        /\\/g,
+        "",
+      );
+      const preprocessing = definition.match(
+        /"SourcesPreProcessing":\{.*?"Retry":\[(.*?)\],"Catch"/,
+      );
+      expect(preprocessing).not.toBeNull();
+      expect(preprocessing![1]).toContain("ECS.ServiceException");
+      expect(preprocessing![1]).toContain("ECS.AmazonECSException");
+      expect(preprocessing![1]).not.toContain("States.ALL");
+    });
   });
 
   describe("Bedrock model IDs from deploy config", () => {
     const renderWithModels = (models: {
       bedrockChatModelId?: string;
+      visionModelId?: string;
       bedrockEmbedModelId?: string;
       bedrockEmbedDimensions?: number;
     }) => {
@@ -2983,6 +3505,92 @@ describe("SourcesStack", () => {
       expect(JSON.stringify(env.BEDROCK_MODEL_ARN)).toContain(
         "inference-profile/jp.anthropic.claude-haiku-4-5-20251001-v1:0",
       );
+    });
+
+    it("sets the PDF vision model from deployment config", () => {
+      const t = renderWithModels({
+        visionModelId: "jp.anthropic.claude-sonnet-4-6",
+      });
+      const taskDefs = Object.values(
+        t.findResources("AWS::ECS::TaskDefinition"),
+      );
+      const preprocessing = taskDefs
+        .flatMap((d) => d.Properties?.ContainerDefinitions ?? [])
+        .find((container: { Environment?: Array<{ Name: string }> }) =>
+          (container.Environment ?? []).some(
+            (entry) => entry.Name === "VISION_MODEL_ID",
+          ),
+        ) as
+        | { Environment?: Array<{ Name: string; Value: unknown }> }
+        | undefined;
+      const visionModel = (preprocessing?.Environment ?? []).find(
+        (entry) => entry.Name === "VISION_MODEL_ID",
+      );
+      expect(visionModel?.Value).toBe("jp.anthropic.claude-sonnet-4-6");
+    });
+
+    /** Resources of every bedrock:InvokeModel statement on the preprocessing task role. */
+    const preprocessingInvokeResources = (t: Template): unknown[][] => {
+      const taskDefs = t.findResources("AWS::ECS::TaskDefinition");
+      const taskDef = Object.values(taskDefs).find((d) =>
+        JSON.stringify(d.Properties?.Family ?? "").includes(
+          "sources-doc-preprocessing",
+        ),
+      );
+      expect(taskDef).toBeDefined();
+      const roleId = taskDef!.Properties.TaskRoleArn["Fn::GetAtt"][0];
+      return Object.values(t.findResources("AWS::IAM::Policy"))
+        .filter((p) => JSON.stringify(p.Properties.Roles).includes(roleId))
+        .flatMap((p) => p.Properties.PolicyDocument.Statement)
+        .filter((s: { Action: unknown }) =>
+          [s.Action].flat().includes("bedrock:InvokeModel"),
+        )
+        .map((s: { Resource: unknown }) => [s.Resource].flat());
+    };
+
+    it("scopes the preprocessing InvokeModel grant to the default vision model", () => {
+      expect(DEFAULT_VISION_MODEL_ID).toBe(
+        "global.anthropic.claude-sonnet-5-5",
+      );
+      expect(preprocessingInvokeResources(renderWithModels({}))).toEqual([
+        [
+          "arn:aws:bedrock:us-east-1:123456789012:inference-profile/global.anthropic.claude-sonnet-5-5",
+          "arn:aws:bedrock:*::foundation-model/anthropic.claude-sonnet-5-5",
+        ],
+      ]);
+    });
+
+    it("scopes the preprocessing InvokeModel grant to a configured vision profile", () => {
+      // A us. profile, because the test stacks deploy to us-east-1 and synth
+      // rejects a profile that region cannot invoke.
+      const t = renderWithModels({
+        visionModelId: "us.anthropic.claude-sonnet-4-6",
+      });
+      expect(preprocessingInvokeResources(t)).toEqual([
+        [
+          "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-6",
+          "arn:aws:bedrock:*::foundation-model/anthropic.claude-sonnet-4-6",
+        ],
+      ]);
+    });
+
+    it("scopes the preprocessing InvokeModel grant to a configured bare model id", () => {
+      const t = renderWithModels({
+        visionModelId: "anthropic.claude-sonnet-5-5",
+      });
+      expect(preprocessingInvokeResources(t)).toEqual([
+        [
+          "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-5-5",
+        ],
+      ]);
+    });
+
+    it("grants the preprocessing task no Bedrock model wildcard", () => {
+      for (const resources of preprocessingInvokeResources(template)) {
+        for (const arn of resources) {
+          expect(JSON.stringify(arn)).not.toMatch(/\/\*"$/);
+        }
+      }
     });
 
     it("sets the embedding model on the KG-build container so it stops using the Python default", () => {
@@ -3043,36 +3651,245 @@ describe("SourcesStack", () => {
     });
   });
 
-  describe("Preprocessing Lambda reserved concurrency", () => {
-    it("reserves the default concurrency (5) when unset", () => {
+  describe("Ingestion concurrency — the settings that actually bind", () => {
+    /** Reads the env of one container by a marker variable only it defines. */
+    const envOf = (marker: string): Record<string, string> => {
+      const defs = template.findResources("AWS::ECS::TaskDefinition");
+      for (const def of Object.values(defs)) {
+        const container = (def as any).Properties.ContainerDefinitions[0];
+        const env: Array<{ Name: string; Value: string }> =
+          container.Environment ?? [];
+        if (env.some((e) => e.Name === marker)) {
+          return Object.fromEntries(env.map((e) => [e.Name, e.Value]));
+        }
+      }
+      throw new Error(`no task definition defines ${marker}`);
+    };
+
+    it("defaults vision page reads to 25 at once", () => {
+      // One ingestion at 60 could exceed a default tokens-per-minute quota, and
+      // doc_ingestion_max_concurrency lets two run at once.
+      const env = envOf("VISION_CONCURRENCY");
+      expect(env.VISION_CONCURRENCY).toBe("25");
+    });
+
+    it("sets extraction threads-per-worker, not just workers", () => {
+      // Extraction concurrency is workers x threads-per-worker; unset threads
+      // fall back to the toolkit default of 4.
+      const env = envOf("EXTRACTION_NUM_WORKERS");
+      expect(env.EXTRACTION_NUM_THREADS_PER_WORKER).toBeDefined();
+      const concurrency =
+        Number(env.EXTRACTION_NUM_WORKERS) *
+        Number(env.EXTRACTION_NUM_THREADS_PER_WORKER);
+      expect(concurrency).toBeGreaterThanOrEqual(64);
+    });
+
+    it("keeps AOSS bulk writes small enough to stay under the circuit breaker", () => {
+      // Faster extraction pushes proportionally harder on these writes; the
+      // toolkit default of 25 tripped a 429 circuit_breaking_exception at low OCU.
+      const env = envOf("EXTRACTION_NUM_WORKERS");
+      expect(Number(env.BUILD_BATCH_WRITE_SIZE)).toBeLessThanOrEqual(10);
+    });
+
+    it("sets the vision model on the task definition, not per execution", () => {
+      // A caller-supplied model id would bypass the deployment's configuration.
+      const env = envOf("VISION_CONCURRENCY");
+      expect(env.VISION_MODEL_ID).toBeDefined();
+      // A literal, not a Step Functions placeholder resolved per execution.
+      expect(env.VISION_MODEL_ID).not.toMatch(/States\.|\$\./);
+    });
+
+    it("does not let the state machine override the vision model", () => {
+      // PDF_TEXT_EXTRACTION is a per-source choice and does come from the input.
+      const states = JSON.stringify(
+        template.findResources("AWS::StepFunctions::StateMachine"),
+      );
+      expect(states).not.toContain("extraction_config.vision_model_id");
+      expect(states).toContain("extraction_config.pdf_text_extraction");
+    });
+
+    it("leaves the per-page output ceiling unset so the code's default applies", () => {
+      // The default lives with _VISION_MAX_TOKENS; a copy here would drift.
+      const env = envOf("VISION_CONCURRENCY");
+      expect(env.VISION_MAX_TOKENS).toBeUndefined();
+    });
+
+    it("bounds cumulative vision output retained for one PDF", () => {
+      const env = envOf("VISION_CONCURRENCY");
+      expect(env.VISION_MAX_OUTPUT_BYTES_PER_PDF).toBe(
+        String(128 * 1024 * 1024),
+      );
+    });
+
+    it("bounds active document workflows before ECS tasks are launched", () => {
       template.hasResourceProperties("AWS::Lambda::Function", {
-        FunctionName: Match.stringLikeRegexp("sources-doc-preprocessing$"),
-        ReservedConcurrentExecutions: 5,
+        FunctionName: Match.stringLikeRegexp(
+          ".*sources-doc-ingestion-trigger$",
+        ),
+        Environment: {
+          Variables: Match.objectLike({
+            SOURCES_TABLE: Match.anyValue(),
+            INGESTION_QUEUE_URL: Match.anyValue(),
+            MAX_ACTIVE_EXECUTIONS: "2",
+            ADMISSION_RETRY_DELAY_SECONDS: "60",
+          }),
+        },
       });
     });
 
-    it("omits the reservation when lambda_reserved_concurrency=0", () => {
-      const app = new cdk.App({
-        context: { ...TEST_CONTEXT, lambda_reserved_concurrency: 0 },
+    const triggerStatements = (): any[] =>
+      Object.values(template.findResources("AWS::IAM::Policy"))
+        .filter((res: any) =>
+          JSON.stringify(res.Properties.Roles).includes(
+            "SourcesDocIngestionTriggerFn",
+          ),
+        )
+        .flatMap((res: any) => res.Properties.PolicyDocument.Statement);
+
+    it("can reconcile leaked admission slots against execution state", () => {
+      const describes = triggerStatements().some(
+        (st) =>
+          st.Effect === "Allow" &&
+          [st.Action].flat().includes("states:DescribeExecution"),
+      );
+      expect(describes).toBe(true);
+    });
+
+    it("lets the trigger re-send a deferred message to the ingestion queue", () => {
+      // Without it every deferral fails with AccessDenied and the message
+      // goes to the DLQ instead of waiting for capacity.
+      const [queueId] = Object.keys(
+        template.findResources("AWS::SQS::Queue"),
+      ).filter((id) => id.startsWith("SourcesDocIngestionQueue"));
+      expect(queueId).toBeDefined();
+      const sendsToQueue = triggerStatements().some(
+        (st) =>
+          st.Effect === "Allow" &&
+          [st.Action].flat().includes("sqs:SendMessage") &&
+          JSON.stringify(st.Resource).includes(queueId),
+      );
+      expect(sendsToQueue).toBe(true);
+    });
+
+    it("alarms when slot reconciliation keeps failing", () => {
+      // Each deferral is a fresh message, so neither queue age nor the DLQ
+      // shows ingestion stalled behind slots it cannot check.
+      template.hasResourceProperties("AWS::Logs::MetricFilter", {
+        FilterPattern: Match.stringLikeRegexp(
+          "ingestion_slot_reconciliation_failed",
+        ),
+        MetricTransformations: [
+          Match.objectLike({
+            MetricName: "DocIngestionSlotReconciliationFailed",
+          }),
+        ],
       });
-      const network = new NetworkStack(app, "NoResNetwork", { env: TEST_ENV });
-      const storage = new StorageStack(app, "NoResStorage", {
+      template.hasResourceProperties("AWS::CloudWatch::Alarm", {
+        MetricName: "DocIngestionSlotReconciliationFailed",
+        EvaluationPeriods: 3,
+        DatapointsToAlarm: 3,
+        TreatMissingData: "notBreaching",
+      });
+    });
+  });
+
+  describe("vision_max_tokens context override", () => {
+    // Only ever set to go LOWER: Bedrock rejects a maxTokens above the model's own
+    // limit, so a visionModelId with a smaller output ceiling needs this lowered to
+    // match.
+    const envWithContext = (
+      context: Record<string, unknown>,
+      marker = "VISION_CONCURRENCY",
+    ): Record<string, string> => {
+      const app = new cdk.App({ context: { ...TEST_CONTEXT, ...context } });
+      const network = new NetworkStack(app, "CtxNetwork", { env: TEST_ENV });
+      const storage = new StorageStack(app, "CtxStorage", {
         network,
         env: TEST_ENV,
       });
-      const t = Template.fromStack(
-        new SourcesStack(app, "NoResSources", {
+      const ctxTemplate = Template.fromStack(
+        new SourcesStack(app, "CtxSources", {
           network,
           storage,
           allowedOrigin: "https://test.example.com",
           env: TEST_ENV,
         }),
       );
-      t.hasResourceProperties("AWS::Lambda::Function", {
-        FunctionName: Match.stringLikeRegexp("sources-doc-preprocessing$"),
-        ReservedConcurrentExecutions: Match.absent(),
-      });
+      const defs = ctxTemplate.findResources("AWS::ECS::TaskDefinition");
+      for (const def of Object.values(defs)) {
+        const container = (def as any).Properties.ContainerDefinitions[0];
+        const env: Array<{ Name: string; Value: string }> =
+          container.Environment ?? [];
+        if (env.some((e) => e.Name === marker)) {
+          return Object.fromEntries(env.map((e) => [e.Name, e.Value]));
+        }
+      }
+      throw new Error(`no task definition defines ${marker}`);
+    };
+
+    it("reaches the preprocessing task when set", () => {
+      const env = envWithContext({ vision_max_tokens: 8192 });
+      expect(env.VISION_MAX_TOKENS).toBe("8192");
     });
+
+    it("is stringified, since a number would fail the ECS env contract", () => {
+      const env = envWithContext({ vision_max_tokens: 8192 });
+      expect(typeof env.VISION_MAX_TOKENS).toBe("string");
+    });
+
+    it("stringifies numeric concurrency context values", () => {
+      const context = {
+        vision_concurrency: 20,
+        extraction_num_threads_per_worker: 8,
+      };
+      const env = envWithContext(context);
+      const kgEnv = envWithContext(context, "EXTRACTION_NUM_WORKERS");
+      expect(env.VISION_CONCURRENCY).toBe("20");
+      expect(kgEnv.EXTRACTION_NUM_THREADS_PER_WORKER).toBe("8");
+    });
+
+    it("lets vision_concurrency raise the default", () => {
+      const env = envWithContext({ vision_concurrency: 60 });
+      expect(env.VISION_CONCURRENCY).toBe("60");
+    });
+
+    it("supports an operator override for the cumulative PDF output budget", () => {
+      const env = envWithContext({ vision_max_output_mb_per_pdf: 32 });
+      expect(env.VISION_MAX_OUTPUT_BYTES_PER_PDF).toBe(
+        String(32 * 1024 * 1024),
+      );
+    });
+
+    it.each([
+      ["vision_concurrency", 0],
+      ["vision_max_tokens", -1],
+      ["vision_page_limit", 0],
+      ["vision_max_output_mb_per_pdf", 0],
+      ["doc_ingestion_max_concurrency", 0],
+      ["extraction_num_threads_per_worker", "many"],
+    ])(
+      "rejects invalid %s at synth instead of changing its meaning",
+      (key, value) => {
+        expect(() => envWithContext({ [key]: value })).toThrow(
+          `${key} must be a positive integer`,
+        );
+      },
+    );
+
+    it.each([
+      ["vision_max_tokens", 128000],
+      ["vision_concurrency", 256],
+    ])(
+      "rejects %s above the %d the preprocessing task accepts",
+      (key, maximum) => {
+        // The task validates these when it imports, before it can report an
+        // error on the source, so a larger value would fail every run.
+        expect(() => envWithContext({ [key]: maximum + 1 })).toThrow(
+          `${key} must be at most ${maximum}`,
+        );
+        expect(() => envWithContext({ [key]: maximum })).not.toThrow();
+      },
+    );
   });
 
   describe("Preprocessing bucket authorization IAM", () => {
@@ -3094,6 +3911,13 @@ describe("SourcesStack", () => {
         .filter((st) => st.Effect === "Allow")
         .flatMap((st) => (Array.isArray(st.Action) ? st.Action : [st.Action]));
       expect(acts).toContain("s3:GetBucketTagging");
+    });
+
+    it("grants deletion of prior staging snapshots", () => {
+      const acts = preprocessingStatements()
+        .filter((st) => st.Effect === "Allow")
+        .flatMap((st) => (Array.isArray(st.Action) ? st.Action : [st.Action]));
+      expect(acts).toContain("s3:DeleteObject*");
     });
 
     it("denies the platform's own buckets outright", () => {
@@ -3488,6 +4312,59 @@ describe("SourcesStack", () => {
         },
       });
     });
+
+    it("lets the consumer and the delete worker remove an orphaned trigger", () => {
+      const policies = Object.values(
+        template.findResources("AWS::IAM::Policy"),
+      ) as any[];
+      const fnNamed = (suffix: string): any => {
+        const fn = Object.values(
+          template.findResources("AWS::Lambda::Function"),
+        ).find((f: any) =>
+          String(f.Properties?.FunctionName ?? "").endsWith(suffix),
+        );
+        expect(fn).toBeDefined();
+        return fn;
+      };
+      const statementsOf = (fn: any): any[] => {
+        const roleId = fn.Properties.Role["Fn::GetAtt"][0];
+        return policies
+          .filter((p) => p.Properties.Roles?.some((r: any) => r.Ref === roleId))
+          .flatMap((p) => p.Properties.PolicyDocument.Statement);
+      };
+      const manage = policies
+        .flatMap((p) => p.Properties.PolicyDocument.Statement)
+        .find((st: any) => st.Sid === "ManageGlueEventRules");
+      expect(manage).toBeDefined();
+
+      for (const suffix of [
+        "sources-glue-event-rescan",
+        "sources-delete-worker",
+      ]) {
+        const fn = fnNamed(suffix);
+        expect(
+          fn.Properties.Environment.Variables.GLUE_EVENT_RULE_PREFIX,
+        ).toBeDefined();
+        const remove = statementsOf(fn).find(
+          (st) => st.Sid === "RemoveGlueEventRules",
+        );
+        expect(remove?.Action).toEqual([
+          "events:DeleteRule",
+          "events:RemoveTargets",
+        ]);
+        expect(remove?.Resource).toEqual(manage.Resource);
+      }
+
+      const worker = fnNamed("sources-delete-worker");
+      expect(
+        worker.Properties.Environment.Variables.RESCAN_SCHEDULE_GROUP,
+      ).toBeDefined();
+      const del = statementsOf(worker).find(
+        (st) => st.Sid === "DeleteRescanSchedules",
+      );
+      expect(del?.Action).toBe("scheduler:DeleteSchedule");
+      expect(JSON.stringify(del?.Resource)).toContain("sources-rescan/*");
+    });
   });
 
   describe("Source Deletion Worker (async database-source delete)", () => {
@@ -3606,6 +4483,869 @@ describe("SourcesStack", () => {
       for (const role of roles) {
         expect(role.startsWith("coa-dev-datasource-access-")).toBe(false);
       }
+    });
+  });
+
+  /**
+   * The rendered Amazon States Language of one state machine, by name.
+   * DefinitionString renders as Fn::Join of literal JSON fragments and tokens
+   * (table names, ARNs) that sit inside JSON strings, so replacing each token
+   * with a placeholder leaves parseable JSON. Tests check named states rather
+   * than substrings, which would pass while one state lost its condition.
+   */
+  interface AslState {
+    readonly Type?: string;
+    readonly Parameters?: Record<string, unknown>;
+    readonly Next?: string;
+    readonly End?: boolean;
+    readonly Default?: string;
+    readonly Choices?: Record<string, unknown>[];
+    readonly Catch?: { ErrorEquals: string[]; Next: string }[];
+    readonly Retry?: {
+      ErrorEquals: string[];
+      IntervalSeconds?: number;
+      MaxAttempts?: number;
+      BackoffRate?: number;
+    }[];
+    readonly Error?: string;
+    readonly Cause?: string;
+  }
+  interface AslDefinition {
+    readonly StartAt: string;
+    readonly States: Record<string, AslState>;
+  }
+  const aslOf = (machineName: string): AslDefinition => {
+    const machines = template.findResources("AWS::StepFunctions::StateMachine");
+    const match = Object.values(machines).find((m) =>
+      String(m.Properties?.StateMachineName ?? "").endsWith(machineName),
+    );
+    expect(match).toBeDefined();
+    const definition = match!.Properties.DefinitionString;
+    const json =
+      typeof definition === "string"
+        ? definition
+        : (definition["Fn::Join"][1] as unknown[])
+            .map((part) => (typeof part === "string" ? part : "TOKEN"))
+            .join("");
+    return JSON.parse(json);
+  };
+  const aslStatesOf = (machineName: string): Record<string, AslState> =>
+    aslOf(machineName).States;
+  /** Names of the DynamoDB tasks of one state machine. */
+  const dynamoStatesOf = (machineName: string): string[] =>
+    Object.entries(aslStatesOf(machineName))
+      // The partition in the task ARN is a token, so match after it.
+      .filter(([, s]) => JSON.stringify(s).includes(":states:::dynamodb:"))
+      .map(([name]) => name)
+      .sort();
+
+  describe("Document ingestion trigger IAM", () => {
+    interface PolicyStatement {
+      readonly Action: string | string[];
+      readonly Resource: unknown;
+      readonly Condition?: unknown;
+    }
+    const triggerStatements = (): PolicyStatement[] => {
+      const policies = template.findResources("AWS::IAM::Policy");
+      const policy = Object.entries(policies).find(([id]) =>
+        id.startsWith("SourcesDocIngestionTriggerFnServiceRoleDefaultPolicy"),
+      );
+      expect(policy).toBeDefined();
+      return policy![1].Properties.PolicyDocument.Statement;
+    };
+    const actionsOf = (s: PolicyStatement): string[] =>
+      Array.isArray(s.Action) ? s.Action : [s.Action];
+    const sourcesTableLogicalId = (): string => {
+      const tables = template.findResources("AWS::DynamoDB::Table");
+      const id = Object.keys(tables).find((k) => k.startsWith("SourcesTable"));
+      expect(id).toBeDefined();
+      return id!;
+    };
+
+    it("may update only the sources table item, not its indexes", () => {
+      // The trigger also reads the namespace item (ReadNamespaceLanguage,
+      // GetItem only); this test pins the sources-table write.
+      // The admission semaphore grant (SYSTEM#DOC_INGESTION) is pinned in
+      // "Document ingestion — preprocessing task, trigger IAM, reaper delivery".
+      const updates = triggerStatements().filter(
+        (s) =>
+          actionsOf(s).some(
+            (a) => a.startsWith("dynamodb:") && a !== "dynamodb:GetItem",
+          ) &&
+          !JSON.stringify(s.Condition ?? {}).includes("SYSTEM#DOC_INGESTION"),
+      );
+      expect(updates).toHaveLength(1);
+      expect(actionsOf(updates[0])).toEqual(["dynamodb:UpdateItem"]);
+      expect(updates[0].Resource).toEqual({
+        "Fn::GetAtt": [sourcesTableLogicalId(), "Arn"],
+      });
+      expect(updates[0].Condition).toEqual({
+        "ForAllValues:StringLike": { "dynamodb:LeadingKeys": ["NS#*"] },
+      });
+    });
+
+    it("may stop only executions of the ingestion state machine", () => {
+      const machines = template.findResources(
+        "AWS::StepFunctions::StateMachine",
+      );
+      const machineId = (name: string): string => {
+        const id = Object.keys(machines).find((k) =>
+          String(machines[k].Properties?.StateMachineName ?? "").endsWith(name),
+        );
+        expect(id).toBeDefined();
+        return id!;
+      };
+      const stops = triggerStatements().filter((s) =>
+        actionsOf(s).includes("states:StopExecution"),
+      );
+      expect(stops).toHaveLength(1);
+      expect(actionsOf(stops[0])).toEqual(["states:StopExecution"]);
+      // Rendered as arn:<partition>:states:<region>:<account>:execution:<machine name>:*,
+      // the machine name split out of the ingestion machine's own ARN.
+      const resource = JSON.stringify(stops[0].Resource);
+      expect(resource).toContain(":execution:");
+      expect(resource).toContain(
+        `{"Ref":"${machineId("sources-doc-ingestion-pipeline")}"}`,
+      );
+      expect(resource).not.toContain(
+        machineId("sources-doc-deletion-pipeline"),
+      );
+    });
+
+    it("keeps StartExecution on the ingestion state machine and adds nothing broader", () => {
+      const all = triggerStatements().flatMap(actionsOf);
+      expect(all).toContain("states:StartExecution");
+      for (const action of all) {
+        expect(action).not.toMatch(/\*$/);
+      }
+    });
+
+    it("tells the trigger which table holds the source item", () => {
+      template.hasResourceProperties("AWS::Lambda::Function", {
+        FunctionName: Match.stringLikeRegexp(
+          ".*sources-doc-ingestion-trigger$",
+        ),
+        Environment: {
+          Variables: Match.objectLike({
+            SOURCES_TABLE: { Ref: sourcesTableLogicalId() },
+          }),
+        },
+      });
+    });
+  });
+
+  describe("Document ingestion dead-letter recovery", () => {
+    const logicalId = (type: string, prefix: string): string => {
+      const id = Object.keys(template.findResources(type)).find((k) =>
+        k.startsWith(prefix),
+      );
+      expect(id).toBeDefined();
+      return id!;
+    };
+    const recoveryStatements = (): any[] =>
+      Object.values(template.findResources("AWS::IAM::Policy"))
+        .filter((res: any) =>
+          JSON.stringify(res.Properties.Roles).includes(
+            "DocIngestionDlqRecoveryFn",
+          ),
+        )
+        .flatMap((res: any) => res.Properties.PolicyDocument.Statement);
+
+    it("gives a message the poller missed back within minutes, several times", () => {
+      // Each poller miss counts as a receive and hides the message for the
+      // whole visibility timeout; 3 misses 15 minutes apart stranded sources.
+      template.hasResourceProperties("AWS::SQS::Queue", {
+        QueueName: Match.stringLikeRegexp(".*sources-doc-ingestion-queue$"),
+        VisibilityTimeout: 180,
+        RedrivePolicy: Match.objectLike({ maxReceiveCount: 10 }),
+      });
+    });
+
+    it("runs outside the VPC within the DLQ's visibility timeout", () => {
+      const fns = template.findResources("AWS::Lambda::Function", {
+        Properties: {
+          FunctionName: Match.stringLikeRegexp(
+            ".*sources-doc-ingestion-dlq-recovery$",
+          ),
+        },
+      });
+      const [fn] = Object.values(fns);
+      expect(fn).toBeDefined();
+      expect(fn.Properties.VpcConfig).toBeUndefined();
+      expect(fn.Properties).toMatchObject({
+        Runtime: "python3.12",
+        Architectures: ["arm64"],
+        Handler: "index.handler",
+        Timeout: 25,
+        Environment: {
+          Variables: {
+            DOC_INGESTION_QUEUE_URL: {
+              Ref: logicalId("AWS::SQS::Queue", "SourcesDocIngestionQueue"),
+            },
+            SOURCES_TABLE: {
+              Ref: logicalId("AWS::DynamoDB::Table", "SourcesTable"),
+            },
+          },
+        },
+      });
+    });
+
+    it("reads the ingestion DLQ one message at a time", () => {
+      template.hasResourceProperties("AWS::Lambda::EventSourceMapping", {
+        EventSourceArn: {
+          "Fn::GetAtt": [
+            logicalId("AWS::SQS::Queue", "SourcesDocIngestionDLQ"),
+            "Arn",
+          ],
+        },
+        FunctionName: {
+          Ref: logicalId("AWS::Lambda::Function", "DocIngestionDlqRecoveryFn"),
+        },
+        BatchSize: 1,
+      });
+    });
+
+    it("may redrive to the ingestion queue and update only source items", () => {
+      const queueId = logicalId("AWS::SQS::Queue", "SourcesDocIngestionQueue");
+      const statements = recoveryStatements();
+      expect(
+        statements.some(
+          (st) =>
+            [st.Action].flat().includes("sqs:SendMessage") &&
+            JSON.stringify(st.Resource).includes(queueId),
+        ),
+      ).toBe(true);
+      const ddb = statements.filter((st) =>
+        [st.Action].flat().some((a: string) => a.startsWith("dynamodb:")),
+      );
+      expect(ddb).toHaveLength(1);
+      expect(ddb[0]).toMatchObject({
+        Action: "dynamodb:UpdateItem",
+        Resource: {
+          "Fn::GetAtt": [
+            logicalId("AWS::DynamoDB::Table", "SourcesTable"),
+            "Arn",
+          ],
+        },
+        Condition: {
+          "ForAllValues:StringLike": { "dynamodb:LeadingKeys": ["NS#*"] },
+        },
+      });
+    });
+
+    it("alarms on the function's faults", () => {
+      const fnRef = JSON.stringify({
+        Ref: logicalId("AWS::Lambda::Function", "DocIngestionDlqRecoveryFn"),
+      });
+      const alarms = Object.values(
+        template.findResources("AWS::CloudWatch::Alarm"),
+      ).filter((a: any) => JSON.stringify(a.Properties).includes(fnRef));
+      expect(
+        alarms.some((a: any) =>
+          JSON.stringify(a.Properties).includes('"Errors"'),
+        ),
+      ).toBe(true);
+    });
+  });
+
+  /**
+   * Deletion writes carry their own fence: each DELETE attempt owns a
+   * deletionRunId, and the workflow's
+   * writes land only for that attempt.
+   */
+  describe("Document deletion fence", () => {
+    const deletion = () => aslStatesOf("sources-doc-deletion-pipeline");
+
+    it.each(["DocUpdateStatusDeleteFailed", "SourcesDocDeleteDdbRecord"])(
+      "%s writes only for the same deletion attempt",
+      (stateName) => {
+        const params = deletion()[stateName].Parameters!;
+        expect(params.ConditionExpression).toBe(
+          "#s = :deleting AND #dr = :delete_run",
+        );
+        expect(params.ExpressionAttributeNames).toMatchObject({
+          "#s": "status",
+          "#dr": "deletionRunId",
+        });
+        expect(params.ExpressionAttributeValues).toMatchObject({
+          ":deleting": { S: "DELETING" },
+          ":delete_run": { "S.$": "$.deletion_run_id" },
+        });
+      },
+    );
+
+    it("does not apply the ingestion run fence to deletion writes", () => {
+      // DELETING removes currentRunId, so a run-fenced DELETE_FAILED write
+      // could never land and a failed deletion would stay DELETING.
+      const failed = deletion().DocUpdateStatusDeleteFailed.Parameters!;
+      expect(String(failed.ConditionExpression)).not.toContain("#r = :r");
+    });
+  });
+
+  /**
+   * Run identity and write fences. Every write the ingestion workflow makes
+   * to the source item is
+   * conditional on the run, so a superseded, cancelled or deleted run changes
+   * nothing.
+   */
+  describe("Document ingestion run fence", () => {
+    const RUN_FENCE = "#r = :r AND #g = :g AND #c = :none";
+    const RUN_FENCE_NAMES = {
+      "#r": "currentRunId",
+      "#g": "ingestionGeneration",
+      "#c": "cancellationState",
+    };
+    const ingestion = () => aslStatesOf("sources-doc-ingestion-pipeline");
+
+    it.each(["DocUpdateStatusIngesting", "DocUpdateStatusFailed"])(
+      "%s writes only under the run fence",
+      (stateName) => {
+        const params = ingestion()[stateName].Parameters!;
+        expect(String(params.ConditionExpression)).toContain(RUN_FENCE);
+        expect(params.ExpressionAttributeNames).toMatchObject(RUN_FENCE_NAMES);
+        expect(params.ExpressionAttributeValues).toMatchObject({
+          ":r": { "S.$": "$.run_id" },
+          ":g": { "N.$": "States.Format('{}', $.ingestion_generation)" },
+          ":none": { S: "NONE" },
+        });
+      },
+    );
+
+    it("lets only a run that has not started enter SCANNING", () => {
+      const params = ingestion().DocUpdateStatusIngesting.Parameters!;
+      expect(params.ConditionExpression).toBe(
+        `${RUN_FENCE} AND #s = :expected`,
+      );
+      expect(params.ExpressionAttributeValues).toMatchObject({
+        ":expected": { S: "REGISTERED" },
+      });
+    });
+
+    it("does not overwrite a successful commit when the task acknowledgement is lost", () => {
+      const params = ingestion().DocUpdateStatusFailed.Parameters!;
+      expect(params.ConditionExpression).toBe(
+        `${RUN_FENCE} AND (attribute_not_exists(#committed) OR #committed <> :r) AND (attribute_exists(PK) AND #s <> :s)`,
+      );
+      expect(params.ExpressionAttributeNames).toMatchObject({
+        "#committed": "committedRunId",
+      });
+      expect(params.ExpressionAttributeValues).toMatchObject({
+        ":r": { "S.$": "$.run_id" },
+      });
+    });
+
+    it("never retries a refused condition when recording SCAN_FAILED", () => {
+      // The full retry policy is pinned under "Document Ingestion State
+      // Machine — failure reason"; a refused run fence is not retried either.
+      const retry = ingestion().DocUpdateStatusFailed.Retry;
+      expect(retry?.[0]).toEqual({
+        ErrorEquals: ["DynamoDB.ConditionalCheckFailedException"],
+        MaxAttempts: 0,
+      });
+      expect(ingestion().DocUpdateStatusIngesting.Retry).toBeUndefined();
+    });
+
+    it("fences every DynamoDB write in the ingestion workflow", () => {
+      // A DynamoDB task added later without the fence fails here. The
+      // partition in the task ARN is a token, so match after it.
+      const writes = Object.entries(ingestion()).filter(([, s]) =>
+        JSON.stringify(s).includes(":states:::dynamodb:"),
+      );
+      // COMPLETED is the KG task's commit and the preprocessing task writes
+      // its own summary under the fence (preprocessing/handler.py), so the
+      // workflow has two writes.
+      expect(writes.length).toBe(2);
+      for (const [, state] of writes) {
+        expect(String(state.Parameters!.ConditionExpression)).toContain(
+          RUN_FENCE,
+        );
+      }
+    });
+
+    it("leaves COMPLETED to the KG build task's commit", () => {
+      // The task commits the run itself: COMPLETED is set in the same fenced
+      // update as committedRunId, so the workflow writes no COMPLETED and
+      // ends with the task.
+      const states = ingestion();
+      expect(states.DocUpdateStatusCompleted).toBeUndefined();
+      expect(states.SourcesKGBuild.End).toBe(true);
+      expect(states.SourcesKGBuild.Next).toBeUndefined();
+      expect(JSON.stringify(states)).not.toContain('"COMPLETED"');
+      // A failed task still reaches the fenced SCAN_FAILED write.
+      expect(states.SourcesKGBuild.Catch).toEqual([
+        expect.objectContaining({
+          ErrorEquals: ["States.ALL"],
+          Next: "DocUpdateStatusFailed",
+        }),
+      ]);
+    });
+
+    it("hands the run identity to the preprocessing task", () => {
+      const params = ingestion().SourcesPreProcessing.Parameters as {
+        Overrides: {
+          ContainerOverrides: { Environment: { Name: string }[] }[];
+        };
+      };
+      const env = params.Overrides.ContainerOverrides[0].Environment;
+      expect(env).toEqual(
+        expect.arrayContaining([
+          { Name: "RUN_ID", "Value.$": "$.run_id" },
+          {
+            Name: "INGESTION_GENERATION",
+            "Value.$": "States.Format('{}', $.ingestion_generation)",
+          },
+        ]),
+      );
+    });
+
+    it("hands the KG build task the run's own staging prefix", () => {
+      const pass = ingestion().SourcesStagingPrefix as {
+        Parameters?: Record<string, unknown>;
+      };
+      expect(pass.Parameters).toEqual({
+        "staging_prefix.$":
+          "States.Format('{}/staging/{}/{}/', $.namespace_id, $.doc_source_id, $.run_id)",
+      });
+    });
+
+    it("hands the run identity to the KG build task", () => {
+      const params = ingestion().SourcesKGBuild.Parameters as {
+        Overrides: {
+          ContainerOverrides: { Environment: { Name: string }[] }[];
+        };
+      };
+      const env = params.Overrides.ContainerOverrides[0].Environment;
+      expect(env).toEqual(
+        expect.arrayContaining([
+          { Name: "RUN_ID", "Value.$": "$.run_id" },
+          {
+            Name: "INGESTION_GENERATION",
+            "Value.$": "States.Format('{}', $.ingestion_generation)",
+          },
+        ]),
+      );
+    });
+  });
+
+  /**
+   * Run cleanup workflow for a stop:
+   * wait, delete the run's graph rows and verify, delete the run's staging,
+   * then SCAN_STOPPED. Every source write goes through the fenced cleanup
+   * Lambda, and every way the workflow can end without success ends the
+   * source STOP_FAILED.
+   */
+  describe("Document run cleanup workflow", () => {
+    const CLEANUP = "sources-doc-run-cleanup";
+    interface PolicyStatement {
+      readonly Action: string | string[];
+      readonly Resource: unknown;
+      readonly Effect?: string;
+    }
+    const statementsOf = (policyPrefix: string): PolicyStatement[] => {
+      const policies = template.findResources("AWS::IAM::Policy");
+      return Object.entries(policies)
+        .filter(([id]) => id.startsWith(policyPrefix))
+        .flatMap(([, p]) => p.Properties.PolicyDocument.Statement);
+    };
+    const actionsOf = (s: PolicyStatement): string[] =>
+      Array.isArray(s.Action) ? s.Action : [s.Action];
+    const logicalIdOf = (type: string, predicate: (r: any) => boolean) => {
+      const resources = template.findResources(type);
+      const id = Object.keys(resources).find((k) => predicate(resources[k]));
+      expect(id).toBeDefined();
+      return id!;
+    };
+    const machineId = (name: string) =>
+      logicalIdOf("AWS::StepFunctions::StateMachine", (m) =>
+        String(m.Properties?.StateMachineName ?? "").endsWith(name),
+      );
+
+    it("waits, cleans the graph, deletes staging, then finalizes, in that order", () => {
+      const asl = aslOf(CLEANUP);
+      expect(asl.StartAt).toBe("DocRunCleanupQuiescence");
+      const states = asl.States;
+      expect(states.DocRunCleanupQuiescence).toMatchObject({
+        Type: "Wait",
+        Seconds: 300,
+        Next: "SourcesDocRunGraphCleanup",
+      });
+      expect(states.SourcesDocRunGraphCleanup.Next).toBe(
+        "SourcesDocRunDeleteStaging",
+      );
+      expect(states.SourcesDocRunDeleteStaging.Next).toBe(
+        "SourcesDocRunFinalizeStop",
+      );
+      expect(states.SourcesDocRunFinalizeStop.End).toBe(true);
+    });
+
+    it("runs the run-scoped graph cleanup module for the stopped run only", () => {
+      const params = aslStatesOf(CLEANUP).SourcesDocRunGraphCleanup
+        .Parameters as unknown as {
+        Overrides: {
+          ContainerOverrides: {
+            Command: string[];
+            Environment: Record<string, string>[];
+          }[];
+        };
+      };
+      const override = params.Overrides.ContainerOverrides[0];
+      expect(override.Command).toEqual([
+        "python",
+        "-m",
+        "coa_sources.documents.kg_build.run_graph_cleanup",
+      ]);
+      expect(override.Environment).toEqual(
+        expect.arrayContaining([
+          { Name: "CLEANUP_RUN_ID", "Value.$": "$.run_id" },
+          { Name: "DOC_SOURCE_ID", "Value.$": "$.doc_source_id" },
+        ]),
+      );
+      // RUN_JOB: the workflow waits for the task, so a failed verification fails the step.
+      expect(
+        JSON.stringify(aslStatesOf(CLEANUP).SourcesDocRunGraphCleanup),
+      ).toContain("ecs:runTask.sync");
+    });
+
+    it("sends each cleanup step the run, generation and attempt it is fenced on", () => {
+      for (const [state, action] of [
+        ["SourcesDocRunDeleteStaging", "delete_staging"],
+        ["SourcesDocRunFinalizeStop", "finalize_stop"],
+        ["SourcesDocRunRecordStopFailed", "fail_stop"],
+      ]) {
+        const payload = (
+          aslStatesOf(CLEANUP)[state].Parameters as Record<string, any>
+        ).Payload;
+        expect(payload).toMatchObject({
+          action,
+          "run_id.$": "$.run_id",
+          "ingestion_generation.$": "$.ingestion_generation",
+          "cleanup_attempt.$": "$.cleanup_attempt",
+        });
+      }
+    });
+
+    it("retries a staging prefix that refills for longer than a preprocessing invocation", () => {
+      const retry = aslStatesOf(CLEANUP).SourcesDocRunDeleteStaging.Retry!;
+      const staging = retry.findIndex((r) =>
+        r.ErrorEquals.includes("StagingNotEmptyError"),
+      );
+      const catchAll = retry.findIndex((r) =>
+        r.ErrorEquals.includes("States.ALL"),
+      );
+      // Step Functions uses the first matching retrier.
+      expect(staging).toBeGreaterThanOrEqual(0);
+      expect(staging).toBeLessThan(catchAll);
+      expect(retry[staging]).toMatchObject({
+        ErrorEquals: ["StagingNotEmptyError"],
+        IntervalSeconds: 60,
+        BackoffRate: 2,
+        MaxAttempts: 5,
+      });
+      // 60 + 120 + 240 + 480 + 960 s between the attempts: past the
+      // preprocessing Lambda's 15-minute timeout.
+      expect(retry[retry.length - 1].ErrorEquals).toEqual(["States.ALL"]);
+    });
+
+    it("records STOP_FAILED from every step that can fail", () => {
+      const states = aslStatesOf(CLEANUP);
+      for (const state of [
+        "SourcesDocRunGraphCleanup",
+        "SourcesDocRunDeleteStaging",
+        "SourcesDocRunFinalizeStop",
+      ]) {
+        expect(states[state].Catch).toEqual([
+          expect.objectContaining({
+            ErrorEquals: ["States.ALL"],
+            Next: "SourcesDocRunRecordStopFailed",
+          }),
+        ]);
+      }
+      expect(states.SourcesDocRunRecordStopFailed.Next).toBe(
+        "DocRunCleanupFailed",
+      );
+      expect(states.DocRunCleanupFailed.Type).toBe("Fail");
+    });
+
+    it("writes the source only through the fenced cleanup Lambda", () => {
+      expect(dynamoStatesOf(CLEANUP)).toEqual([]);
+    });
+
+    it("reaps every cleanup that closes without success", () => {
+      template.hasResourceProperties("AWS::Events::Rule", {
+        EventPattern: {
+          source: ["aws.states"],
+          "detail-type": ["Step Functions Execution Status Change"],
+          detail: {
+            stateMachineArn: [{ Ref: machineId(CLEANUP) }],
+            status: ["TIMED_OUT", "ABORTED", "FAILED"],
+          },
+        },
+        Targets: [
+          Match.objectLike({
+            Arn: {
+              "Fn::GetAtt": [
+                logicalIdOf("AWS::Lambda::Function", (f) =>
+                  String(f.Properties?.FunctionName ?? "").endsWith(
+                    "sources-doc-run-cleanup",
+                  ),
+                ),
+                "Arn",
+              ],
+            },
+          }),
+        ],
+      });
+    });
+
+    it("keeps reaper events it could not process in a dead-letter queue", () => {
+      const dlq = logicalIdOf("AWS::SQS::Queue", (q) =>
+        String(q.Properties?.QueueName ?? "").endsWith(
+          "sources-doc-run-cleanup-reaper-dlq",
+        ),
+      );
+      template.hasResourceProperties("AWS::Events::Rule", {
+        Targets: [
+          Match.objectLike({
+            DeadLetterConfig: { Arn: { "Fn::GetAtt": [dlq, "Arn"] } },
+            RetryPolicy: Match.objectLike({ MaximumRetryAttempts: 4 }),
+          }),
+        ],
+      });
+      template.hasResourceProperties("AWS::Lambda::Function", {
+        FunctionName: Match.stringLikeRegexp(".*sources-doc-run-cleanup$"),
+        DeadLetterConfig: { TargetArn: { "Fn::GetAtt": [dlq, "Arn"] } },
+      });
+      template.hasResourceProperties("AWS::CloudWatch::Alarm", {
+        MetricName: "ApproximateNumberOfMessagesVisible",
+        Dimensions: [
+          { Name: "QueueName", Value: { "Fn::GetAtt": [dlq, "QueueName"] } },
+        ],
+        Threshold: 1,
+      });
+    });
+
+    it("lets the cleanup Lambda read and update only the source item and delete only staging", () => {
+      const statements = statementsOf(
+        "SourcesDocRunCleanupFnServiceRoleDefaultPolicy",
+      );
+      const ddb = statements.filter((s) =>
+        actionsOf(s).some((a) => a.startsWith("dynamodb:")),
+      );
+      expect(ddb).toHaveLength(1);
+      expect(actionsOf(ddb[0]).sort()).toEqual([
+        "dynamodb:GetItem",
+        "dynamodb:UpdateItem",
+      ]);
+      expect(JSON.stringify(ddb[0].Resource)).not.toContain("/index/");
+      const deletes = statements.filter((s) =>
+        actionsOf(s).some((a) => a.startsWith("s3:DeleteObject")),
+      );
+      expect(deletes).toHaveLength(1);
+      // The sources-data bucket is versioned and the cleanup removes every
+      // version and delete marker under the run's staging prefix, so it needs
+      // DeleteObjectVersion as well as DeleteObject.
+      expect(actionsOf(deletes[0]).sort()).toEqual([
+        "s3:DeleteObject",
+        "s3:DeleteObjectVersion",
+      ]);
+      // Exactly one object ARN, pinned to UUID namespace and run segments, not
+      // any key with a "staging" segment, nor a source's pre-run flat staging.
+      // Asserting the single resource and its exact suffix catches a second,
+      // broader resource (e.g. bucketArn/*) added to the same statement.
+      const uuid = "????????-????-????-????-????????????";
+      const deleteResources = Array.isArray(deletes[0].Resource)
+        ? deletes[0].Resource
+        : [deletes[0].Resource];
+      expect(deleteResources).toHaveLength(1);
+      // arnForObjects renders as Fn::Join ["", [<bucket ARN>, "/<suffix>"]];
+      // assert the suffix tail exactly, so a broader object pattern would fail.
+      const deleteJoinParts = (deleteResources[0] as any)["Fn::Join"][1];
+      expect(deleteJoinParts[deleteJoinParts.length - 1]).toBe(
+        `/${uuid}/staging/*/${uuid}/*`,
+      );
+      // No object reads; listing only under staging prefixes. Version listing
+      // (ListBucketVersions) is needed because the bucket is versioned and the
+      // cleanup enumerates versions to delete them.
+      expect(statements.flatMap(actionsOf)).not.toContain("s3:GetObject*");
+      const lists = statements.filter((s) =>
+        actionsOf(s).some((a) => a.startsWith("s3:ListBucket")),
+      );
+      expect(lists).toHaveLength(1);
+      expect(actionsOf(lists[0]).sort()).toEqual([
+        "s3:ListBucket",
+        "s3:ListBucketVersions",
+      ]);
+      expect((lists[0] as any).Condition).toEqual({
+        StringLike: {
+          "s3:prefix": ["????????-????-????-????-????????????/staging/*"],
+        },
+      });
+    });
+
+    it("lets the sources API stop only ingestion executions and start only the cleanup", () => {
+      const statements = statementsOf("SourcesApiFnServiceRoleDefaultPolicy");
+      const stops = statements.filter((s) =>
+        actionsOf(s).includes("states:StopExecution"),
+      );
+      expect(stops).toHaveLength(1);
+      expect(actionsOf(stops[0])).toEqual(["states:StopExecution"]);
+      const stopResource = JSON.stringify(stops[0].Resource);
+      expect(stopResource).toContain(":execution:");
+      expect(stopResource).toContain(
+        `{"Ref":"${machineId("sources-doc-ingestion-pipeline")}"}`,
+      );
+      const starts = statements.filter((s) =>
+        actionsOf(s).includes("states:StartExecution"),
+      );
+      const startTargets = JSON.stringify(starts.map((s) => s.Resource));
+      expect(startTargets).toContain(`"Ref":"${machineId(CLEANUP)}"`);
+      expect(
+        statements.flatMap(actionsOf).filter((a) => a.startsWith("states:")),
+      ).not.toContain("states:ListExecutions");
+      const describes = statements.filter((s) =>
+        actionsOf(s).includes("states:DescribeExecution"),
+      );
+      expect(describes).toHaveLength(1);
+      const describeResource = JSON.stringify(describes[0].Resource);
+      expect(describeResource).toContain(":execution:");
+      expect(describeResource).toContain(`{"Ref":"${machineId(CLEANUP)}"}`);
+      template.hasResourceProperties("AWS::Lambda::Function", {
+        FunctionName: Match.stringLikeRegexp(".*sources-api$"),
+        Environment: {
+          Variables: Match.objectLike({
+            RUN_CLEANUP_STATE_MACHINE_ARN: { Ref: machineId(CLEANUP) },
+          }),
+        },
+      });
+    });
+
+    it.each([
+      ["RunCleanupFailed", "Sum", 1],
+      ["StopFailed", "Sum", 1],
+      ["StopToQuiescentSeconds", "p95", 1800],
+      ["RunCleanupStartFailed", "Sum", 1],
+      ["StopFinalizeFailed", "Sum", 1],
+    ])("alarms on %s", (metricName, statistic, threshold) => {
+      template.hasResourceProperties("AWS::CloudWatch::Alarm", {
+        MetricName: metricName,
+        Namespace: "COA/Sources",
+        ExtendedStatistic: statistic === "p95" ? "p95" : Match.absent(),
+        Threshold: threshold,
+        TreatMissingData: "notBreaching",
+      });
+    });
+
+    it("bounds the graph step below the state machine timeout", () => {
+      expect(
+        (aslStatesOf(CLEANUP).SourcesDocRunGraphCleanup as Record<string, any>)
+          .TimeoutSeconds,
+      ).toBe(90 * 60);
+    });
+
+    it("times the execution out only after every state's own worst case", () => {
+      // A state that times out is caught and records STOP_FAILED. An execution
+      // that timed out first would leave the ECS delete running while a
+      // retried stop starts another one.
+      const asl = aslOf(CLEANUP) as unknown as {
+        TimeoutSeconds: number;
+        States: Record<
+          string,
+          AslState & { TimeoutSeconds?: number; Seconds?: number }
+        >;
+      };
+      const functions = template.findResources("AWS::Lambda::Function");
+      const fn = Object.values(functions).find((f) =>
+        String(f.Properties?.FunctionName ?? "").endsWith(CLEANUP),
+      );
+      const fnTimeout = Number(fn!.Properties.Timeout);
+      // Service errors of the call that starts the work: only their waits count.
+      const startOnly = (errors: string[]) =>
+        errors.every((e) => e.startsWith("ECS.") || e.startsWith("Lambda."));
+      const worstCase = (state: AslState, attempt: number) =>
+        (state.Retry ?? []).reduce((total, r) => {
+          let wait = r.IntervalSeconds ?? 1;
+          for (let i = 0; i < (r.MaxAttempts ?? 3); i++) {
+            total += wait + (startOnly(r.ErrorEquals) ? 0 : attempt);
+            wait *= r.BackoffRate ?? 2;
+          }
+          return total;
+        }, attempt);
+      const s = asl.States;
+      const total =
+        s.DocRunCleanupQuiescence.Seconds! +
+        worstCase(
+          s.SourcesDocRunGraphCleanup,
+          s.SourcesDocRunGraphCleanup.TimeoutSeconds!,
+        ) +
+        worstCase(s.SourcesDocRunDeleteStaging, fnTimeout) +
+        worstCase(s.SourcesDocRunFinalizeStop, fnTimeout) +
+        worstCase(s.SourcesDocRunRecordStopFailed, fnTimeout);
+      // 2 x 90 min for the graph task alone is past the old 2 h bound.
+      expect(total).toBeGreaterThan(3 * 3600);
+      expect(asl.TimeoutSeconds).toBeGreaterThan(total);
+    });
+
+    it("alarms on cleanups that time out or are aborted, which no catch sees", () => {
+      const alarms = template.findResources("AWS::CloudWatch::Alarm");
+      const alarm = Object.values(alarms).find((a) =>
+        String(a.Properties?.AlarmName ?? "").endsWith(
+          "sources-run-cleanup-timed-out-or-aborted",
+        ),
+      );
+      expect(alarm).toBeDefined();
+      const metricNames = (alarm!.Properties.Metrics as any[])
+        .filter((m) => m.MetricStat)
+        .map((m) => m.MetricStat.Metric.MetricName)
+        .sort();
+      expect(metricNames).toEqual(["ExecutionsAborted", "ExecutionsTimedOut"]);
+    });
+
+    it("alarms on fenced write rejections summed over the writers", () => {
+      const alarms = template.findResources("AWS::CloudWatch::Alarm");
+      const fenced = Object.values(alarms).find((a) =>
+        String(a.Properties?.AlarmName ?? "").endsWith(
+          "sources-fenced-write-rejected",
+        ),
+      );
+      expect(fenced).toBeDefined();
+      const writers = (fenced!.Properties.Metrics as any[])
+        .filter((m) => m.MetricStat)
+        .map((m) => m.MetricStat.Metric.Dimensions[0].Value)
+        .sort();
+      expect(writers).toEqual(["RunCleanup", "StopApi", "kg_build"]);
+    });
+
+    it("counts the KG build task's rejected fenced writes from its log line", () => {
+      template.hasResourceProperties("AWS::Logs::MetricFilter", {
+        FilterPattern: '{ $.event = "fenced_write_rejected" }',
+        MetricTransformations: [
+          Match.objectLike({
+            MetricName: "FencedWriteRejected",
+            MetricNamespace: "COA/Sources",
+            Dimensions: [{ Key: "Writer", Value: "$.writer" }],
+          }),
+        ],
+      });
+    });
+
+    it("refuses a quiescence wait that the stopped task could outlast", () => {
+      const app = new cdk.App({
+        context: { ...TEST_CONTEXT, docRunCleanupQuiescenceSeconds: 60 },
+      });
+      const network = new NetworkStack(app, "TestNetworkQ", { env: TEST_ENV });
+      const storage = new StorageStack(app, "TestStorageQ", {
+        network,
+        env: TEST_ENV,
+      });
+      expect(
+        () =>
+          new SourcesStack(app, "TestSourcesQ", {
+            network,
+            storage,
+            allowedOrigin: "https://test.example.com",
+            env: TEST_ENV,
+          }),
+      ).toThrow(/docRunCleanupQuiescenceSeconds must be an integer above 90/);
     });
   });
 });
@@ -3790,8 +5530,8 @@ describe("kg-build Dockerfile CVE hygiene", () => {
   });
 });
 
-// The preprocessing image builds on the Lambda Python base, whose only pip is
-// removed after the last install: nothing runs it at runtime.
+// The preprocessing image shares the AL2023 base and pip handling of the
+// kg-build image above.
 describe("preprocessing Dockerfile CVE hygiene", () => {
   const dockerfile = fs.readFileSync(
     path.join(
@@ -3808,8 +5548,8 @@ describe("preprocessing Dockerfile CVE hygiene", () => {
     "utf8",
   );
 
-  test("uninstalls pip after its last use and checks it is gone", () => {
-    expectPipUninstalledLast(dockerfile);
+  test("never ships a pip with a vendored SBOM", () => {
+    expectNoVendoredPipSbom(dockerfile);
   });
 });
 

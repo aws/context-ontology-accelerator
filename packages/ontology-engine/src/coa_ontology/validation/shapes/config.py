@@ -11,8 +11,11 @@ human-reviewable constraints and SHACL Turtle output. Three sources feed it:
 """
 
 import logging
+import re
 from enum import StrEnum
 
+import structlog
+from coa_common.shacl.safety import check_pattern, screen_shapes_graph, screen_shapes_turtle
 from pydantic import BaseModel
 from rdflib import XSD, BNode, Graph, Literal, Namespace, URIRef
 from rdflib.namespace import RDF
@@ -34,11 +37,16 @@ from coa_ontology.inducer.strategies.base import (
 )
 from coa_ontology.inducer.strategies.base import simple_fk_constraints as _simple_fk_constraints
 from coa_ontology.inducer.strategies.base import table_identity as _table_identity
-from coa_ontology.inducer.strategies.base import xsd_for as _xsd_for
+from coa_ontology.inducer.strategies.base import xsd_for_column as _xsd_for_column
 
 SH = Namespace("http://www.w3.org/ns/shacl#")
 
-_log = logging.getLogger(__name__)
+logger = structlog.get_logger(__name__)
+# The FK-target degrade warning is asserted by the R2RML spec-compliance suite
+# via caplog, which only captures stdlib logging records (see the sibling
+# base._parent_tmap test). Emit that one event through a stdlib logger — same
+# event name + extra fields as base.py — so the contract test can see it.
+_stdlib_log = logging.getLogger(__name__)
 
 
 # ── Data models ───────────────────────────────────────────────────────────
@@ -50,10 +58,20 @@ class ConstraintType(StrEnum):
     Must cover the FULL vocabulary the LLM inference prompt emits (see
     nl_generator._INFER_SYSTEM), not just the SHACL-compilable subset — the
     LLM legitimately returns ``temporal``/``enum``/``cross_field`` and they
-    must validate. ``compile_to_shacl`` only emits SHACL for the structural
-    types below (required/unique/positive/reference/datatype/pattern); the
-    semantic ones (temporal/enum/cross_field/custom) are advisory metadata
-    surfaced to the user and skipped by the compiler.
+    must validate.
+
+    Three tiers, NOT two (an earlier version of this docstring wrongly called
+    ``enum`` advisory while ``compile_to_shacl`` was compiling it):
+      * value CONSTRAINTS compiled by ``compile_to_shacl`` — required, unique,
+        positive, reference, datatype, pattern, **enum**;
+      * RULES compiled by ``compile_rules_to_shacl`` — temporal, cross_field,
+        but ONLY with a recognized ``operator`` + ``other_property`` IRI;
+      * genuinely ADVISORY — ``custom``, plus any temporal/cross_field whose
+        params are under-specified (downgraded to ``custom`` on ingest).
+
+    "Advisory" means the compiler emits nothing, so nothing is ever checked.
+    The UI must say so (``isEnforceable`` in ConstraintPanel.tsx); a steward
+    turns advisory intent into enforcement via the rules paste box.
     """
 
     # SHACL-compilable (structural)
@@ -63,10 +81,25 @@ class ConstraintType(StrEnum):
     REFERENCE = "reference"
     DATATYPE = "datatype"
     PATTERN = "pattern"
-    # Advisory (LLM-inferred semantic rules; not compiled to SHACL today)
-    TEMPORAL = "temporal"
+    # Compiled to sh:in by compile_to_shacl -- an allowed-value set is decidable
+    # from a single projected value, so it is a value CONSTRAINT, not a rule.
     ENUM = "enum"
+    # Value CONSTRAINTS compiled by compile_to_shacl . Each is
+    # decidable from a single projected value, so they sit beside enum/positive
+    # in the value-constraint tier -- NOT the rules compiler:
+    #   RANGE_MIN -> sh:minInclusive ; params {"min_inclusive": <num>}
+    #   RANGE_MAX -> sh:maxInclusive ; params {"max_inclusive": <num>}
+    #   HAS_VALUE -> sh:hasValue     ; params {"value": <literal>, "datatype"?: <xsd iri>}
+    RANGE_MIN = "range_min"
+    RANGE_MAX = "range_max"
+    HAS_VALUE = "has_value"
+    # Compiled to sh:sparql by compile_rules_to_shacl, but ONLY when params carry
+    # a recognized `operator` plus an `other_property` IRI; under-specified ones
+    # stay advisory (nl_generator downgrades those to CUSTOM on ingest).
+    TEMPORAL = "temporal"
     CROSS_FIELD = "cross_field"
+    # Never compiled: free-text domain intent, advisory metadata only. A steward
+    # makes it real via the custom_rules_turtle paste box.
     CUSTOM = "custom"
 
 
@@ -209,7 +242,7 @@ def generate_config_from_db(tables, uri_prefix: str) -> ConstraintConfig:
                     # mapping emits as a literal — a false-positive violation on
                     # every row. Degrade to the datatype constraint, mirroring the
                     # ontology's range and the R2RML parentTriplesMap.
-                    _log.warning(
+                    _stdlib_log.warning(
                         "fk_target_out_of_run_degraded_to_literal",
                         extra={"referrer": table.name, "target": fk_target_name, "schema": target_schema},
                     )
@@ -266,7 +299,15 @@ def generate_config_from_db(tables, uri_prefix: str) -> ConstraintConfig:
                         )
                     )
                 else:
-                    xsd_type = str(_xsd_for(col.dataType))
+                    # Name-AWARE datatype: MUST match the rr:datatype that build_r2rml
+                    # emits for this column (base.py uses xsd_for_column at every
+                    # rr:datatype site). If sh:datatype were derived name-BLIND here,
+                    # a numerically-named text column (total_amount, rate, score, ...)
+                    # would carry sh:datatype xsd:string while the row literal is typed
+                    # xsd:decimal, so DatatypeConstraintComponent would flag every
+                    # conforming row. Keeping both halves on xsd_for_column keeps them
+                    # in lock-step.
+                    xsd_type = str(_xsd_for_column(col.dataType, col.name))
                     constraints.append(
                         PropertyConstraint(
                             property_path=prop_path,
@@ -287,6 +328,58 @@ def generate_config_from_db(tables, uri_prefix: str) -> ConstraintConfig:
 # ── SHACL compilation ─────────────────────────────────────────────────────
 
 
+def _numeric_enum_tokens(members: list) -> list[str] | None:
+    """Return canonical numeric SPARQL tokens if EVERY member is numeric, else None.
+
+    A numeric enum cannot be expressed as ``sh:in``. pyshacl's
+    ``sh:in`` uses TERM (lexical+datatype) equality, so an allowed ``2`` never
+    matches a row literal serialized as ``"2"^^xsd:decimal`` (or ``"2.0"``).
+    ``sh:hasValue`` and SPARQL ``IN(...)`` share the same defect (rdflib's ``IN``
+    does not do value-space comparison for xsd:decimal). The only operator that
+    compares in value space across integer/decimal is ``=`` / ``!=``. So when all
+    members are numeric we emit a ``sh:sparql`` ``!=``-chain instead (see the ENUM
+    branch). Returns the members as validated numeric literal tokens (safe to
+    interpolate into SPARQL — each is re-parsed through ``float`` so no arbitrary
+    string can reach the query), or ``None`` when any member is non-numeric (the
+    dominant string-enum case keeps ``sh:in``).
+    """
+    if not members:
+        return None
+    tokens: list[str] = []
+    for m in members:
+        if isinstance(m, bool):  # bool is a subclass of int; not a numeric enum value
+            return None
+        try:
+            f = float(str(m).strip())
+        except (TypeError, ValueError):
+            return None
+        if f != f or f in (float("inf"), float("-inf")):  # reject NaN/inf
+            return None
+        # Canonical token: keep an integral value integral (2.0 -> "2"), else the
+        # decimal lexical. Either form compares correctly under SPARQL numeric '='.
+        tokens.append(str(int(f)) if f.is_integer() else repr(f))
+    return tokens
+
+
+def _rdf_list(g: Graph, members: list) -> BNode:
+    """Build an RDF collection (rdf:first/rdf:rest/rdf:nil) and return its head.
+
+    Used to emit ``sh:in`` value lists. The sole caller guards a non-empty
+    ``members``, so the head is always a fresh blank node.
+    """
+    head: BNode = BNode()
+    node: BNode = head
+    for i, m in enumerate(members):
+        g.add((node, RDF.first, m))
+        if i < len(members) - 1:
+            nxt = BNode()
+            g.add((node, RDF.rest, nxt))
+            node = nxt
+        else:
+            g.add((node, RDF.rest, RDF.nil))
+    return head
+
+
 def compile_to_shacl(config: ConstraintConfig, uri_prefix: str, custom_turtle: str | None = None) -> str:
     """Compile a ConstraintConfig into SHACL Turtle.
 
@@ -299,6 +392,14 @@ def compile_to_shacl(config: ConstraintConfig, uri_prefix: str, custom_turtle: s
     g.bind("xsd", XSD)
 
     for cls in config.classes:
+        # Guard every interpolated IRI (mirrors compile_rules_to_shacl): a
+        # malformed class_uri/property_path/target_class/xsd_type from a
+        # user-edited config would otherwise make g.serialize() raise — a 500 at
+        # the /compile-constraints preview and a silent whole-artifact no-write
+        # at accept time. Skip the offending item (leave advisory) instead.
+        if not _is_valid_iri(cls.class_uri):
+            logger.warning("shacl_compile_skip_invalid_class_uri", class_uri=cls.class_uri)
+            continue
         shape_uri = URIRef(cls.class_uri + "Shape")
         class_uri = URIRef(cls.class_uri)
 
@@ -307,6 +408,13 @@ def compile_to_shacl(config: ConstraintConfig, uri_prefix: str, custom_turtle: s
 
         for pc in cls.constraints:
             if not pc.enabled:
+                continue
+
+            if not _is_valid_iri(pc.property_path):
+                logger.warning(
+                    "shacl_compile_skip_invalid_property_path",
+                    property_path=pc.property_path,
+                )
                 continue
 
             prop_uri = URIRef(pc.property_path)
@@ -324,21 +432,295 @@ def compile_to_shacl(config: ConstraintConfig, uri_prefix: str, custom_turtle: s
                 g.add((prop_shape, SH.minExclusive, Literal(min_val)))
             elif pc.constraint_type == ConstraintType.REFERENCE:
                 target = pc.params.get("target_class")
-                if target:
+                if target and _is_valid_iri(target):
                     g.add((prop_shape, SH.nodeKind, SH.IRI))
                     g.add((prop_shape, SH["class"], URIRef(target)))
+                elif target:
+                    logger.warning("shacl_compile_skip_invalid_target_class", target_class=target)
             elif pc.constraint_type == ConstraintType.DATATYPE:
                 xsd_type = pc.params.get("xsd_type")
-                if xsd_type:
+                if xsd_type and _is_valid_iri(xsd_type):
                     g.add((prop_shape, SH.datatype, URIRef(xsd_type)))
+                elif xsd_type:
+                    logger.warning("shacl_compile_skip_invalid_xsd_type", xsd_type=xsd_type)
             elif pc.constraint_type == ConstraintType.PATTERN:
                 pattern = pc.params.get("regex")
                 if pattern:
-                    g.add((prop_shape, SH.pattern, Literal(pattern)))
+                    # Rules are pattern-checked when created, updated or imported;
+                    # one stored before that check (or edited outside the API)
+                    # that RE2 cannot run is skipped here rather than shipped in a
+                    # shape serve would refuse to load. Publish reports the skip.
+                    if check_pattern(pattern) is None:
+                        g.add((prop_shape, SH.pattern, Literal(pattern)))
+                    else:
+                        logger.warning(
+                            "shacl_compile_skip_invalid_pattern",
+                            property=pc.property_name,
+                        )
+            elif pc.constraint_type == ConstraintType.ENUM:
+                # The nl_generator prompt instructs the LLM to emit enum
+                # members under the key "values" (see nl_generator.py), but this
+                # compiler historically read "allowed_values" — so every inferred
+                # enum produced an EMPTY sh:in and validated nothing. Accept both,
+                # preferring the prompt's "values" and falling back to the legacy
+                # "allowed_values" for any rule persisted under the old key.
+                allowed = pc.params.get("values")
+                if allowed is None:
+                    allowed = pc.params.get("allowed_values")
+                if allowed:
+                    # Sh:in uses pyshacl TERM (lexical+datatype)
+                    # equality. For a STRING enum both the member and the row
+                    # literal are xsd:string, so sh:in is correct and cheap — keep
+                    # it. For a NUMERIC enum, the datatype fix makes the row
+                    # literal xsd:decimal/integer and Turtle canonicalizes members
+                    # ("2" -> "2.0"), so NO xsd:string or xsd:decimal sh:in member
+                    # ever term-matches "2"^^xsd:decimal (sh:hasValue and SPARQL
+                    # IN(...) share the defect). Emit a sh:sparql "!=" chain, the
+                    # one operator that compares in value space across
+                    # integer/decimal, so an allowed 2 matches a row 2 / 2.0 / 2.00.
+                    numeric = _numeric_enum_tokens(list(allowed))
+                    if numeric is not None:
+                        # Violation = the value differs (numeric '=') from EVERY
+                        # allowed member. Tokens are re-parsed floats, never raw
+                        # user strings, so nothing injectable reaches the query.
+                        conds = " && ".join(f"?value != {tok}" for tok in numeric)
+                        query = f"SELECT $this ?value WHERE {{ $this {prop_uri.n3()} ?value . FILTER({conds}) }}"
+                        sparql_node = BNode()
+                        g.add((prop_shape, SH.sparql, sparql_node))
+                        g.add((sparql_node, SH.select, Literal(query)))
+                        g.add(
+                            (
+                                sparql_node,
+                                SH.message,
+                                Literal(f"{pc.property_name} is not one of the allowed values"),
+                            )
+                        )
+                    else:
+                        members = [Literal(str(v), datatype=XSD.string) for v in allowed]
+                        g.add((prop_shape, SH["in"], _rdf_list(g, members)))
+            elif pc.constraint_type == ConstraintType.RANGE_MIN:
+                # sh:minInclusive (value >= bound). A lower bound is
+                # decidable from a single projected value, so it is a value
+                # constraint. Validate the bound is numeric before emitting;
+                # a bad/missing param is logged + skipped (parity with PATTERN /
+                # DATATYPE) rather than crashing the whole compile.
+                bound = pc.params.get("min_inclusive")
+                if isinstance(bound, (int, float)) and not isinstance(bound, bool):
+                    g.add((prop_shape, SH.minInclusive, Literal(bound)))
+                else:
+                    logger.warning(
+                        "shacl_compile_skip_invalid_min_inclusive",
+                        property=pc.property_name,
+                        value=bound,
+                    )
+            elif pc.constraint_type == ConstraintType.RANGE_MAX:
+                # sh:maxInclusive (value <= bound), mirrors RANGE_MIN.
+                bound = pc.params.get("max_inclusive")
+                if isinstance(bound, (int, float)) and not isinstance(bound, bool):
+                    g.add((prop_shape, SH.maxInclusive, Literal(bound)))
+                else:
+                    logger.warning(
+                        "shacl_compile_skip_invalid_max_inclusive",
+                        property=pc.property_name,
+                        value=bound,
+                    )
+            elif pc.constraint_type == ConstraintType.HAS_VALUE:
+                # sh:hasValue (the property MUST carry exactly this value).
+                # An optional `datatype` (validated as an absolute IRI, like the
+                # DATATYPE branch) types the literal; otherwise rdflib infers it.
+                # A missing `value` key is logged + skipped, never a KeyError.
+                if "value" in pc.params:
+                    dt = pc.params.get("datatype")
+                    lit = (
+                        Literal(pc.params["value"], datatype=URIRef(dt))
+                        if dt and _is_valid_iri(dt)
+                        else Literal(pc.params["value"])
+                    )
+                    g.add((prop_shape, SH.hasValue, lit))
+                else:
+                    logger.warning(
+                        "shacl_compile_skip_missing_has_value",
+                        property=pc.property_name,
+                    )
 
     result = g.serialize(format="turtle")
 
     if custom_turtle and custom_turtle.strip():
+        # Parse-validate and screen the COMBINED document before appending: the
+        # paste may rely on prefixes declared in the generated half, and it is the
+        # combined artifact that serve must be able to load (and re-screens).
+        combined = Graph()
+        try:
+            combined.parse(data=result + "\n\n" + custom_turtle.strip() + "\n", format="turtle")
+        except Exception as e:
+            raise ValueError(f"custom_turtle is not valid Turtle: {e}") from e
+        screen_shapes_graph(combined)
         result += "\n\n# ── Custom shapes (user-supplied) ──\n" + custom_turtle.strip() + "\n"
 
+    return result
+
+
+# ── SHACL-AF rules compilation (cross-field / temporal) ───────────────────
+
+# SPARQL comparison operator for each structured rule operator. Both temporal and
+# cross_field rules compare THIS node's property to ANOTHER property on the same
+# node; the operator names match SHACL's sh:lessThan family for familiarity.
+_RULE_SPARQL_OP = {
+    "lessThan": "<",
+    "lessThanOrEquals": "<=",
+    "greaterThan": ">",
+    "greaterThanOrEquals": ">=",
+    "equals": "=",
+    "notEquals": "!=",
+}
+
+
+# A property reference is interpolated into a ``sh:sparql`` SELECT as ``<{iri}>``.
+# Only accept a well-formed absolute IRI so a malformed or adversarial value can
+# neither break out of the ``<...>`` delimiter (SPARQL-injection hygiene) nor
+# silently emit a rule that fails to parse at serve time. Deliberately strict: no
+# spaces, angle brackets, quotes, braces or control chars, and a scheme prefix.
+_ABSOLUTE_IRI_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:[^\s<>\"{}|\\^`]+$")
+
+
+def _is_valid_iri(value: object) -> bool:
+    """True when ``value`` is a well-formed absolute IRI safe to embed in ``<...>``."""
+    return isinstance(value, str) and bool(_ABSOLUTE_IRI_RE.match(value))
+
+
+def screen_custom_sparql_paste(turtle: str) -> None:
+    """Refuse a pasted SHACL document that uses anything outside the rule allowlist.
+
+    Delegates to the shared allowlist screen (``coa_common.shacl.safety``), the
+    same one serve applies when it loads a published artifact: SHACL Core, plain
+    ``sh:sparql`` constraints and ``sh:SPARQLRule`` (CONSTRUCT) / ``sh:TripleRule``
+    only, every embedded query parsed and its algebra checked, and every pattern
+    checked with RE2. Raises ``ValueError`` with a readable reason. Invalid Turtle
+    also raises ``ValueError``. No-op for empty input.
+    """
+    if not turtle or not turtle.strip():
+        return
+    screen_shapes_turtle(turtle)
+
+
+def compile_rules_to_shacl(config: ConstraintConfig, uri_prefix: str, custom_rules_turtle: str | None = None) -> str:
+    """Compile the *rule* constraint types into a SHACL-AF rules Turtle graph.
+
+    ``temporal`` and ``cross_field`` rules compare one property of a node to
+    ANOTHER property of the same node — logic a single property-shape cannot
+    express — so they are emitted as **``sh:sparql`` constraints** (a SHACL-AF
+    feature; the serve ``shacl_rules`` plugin runs pyshacl with ``advanced=True``
+    which evaluates them). Each needs STRUCTURED operands in ``params``:
+
+        {"other_property": "<property_uri>", "operator": "lessThan"}
+
+    (``operator`` ∈ lessThan/lessThanOrEquals/greaterThan/greaterThanOrEquals/
+    equals/notEquals). A rule whose params lack a recognized operator + other
+    property is **skipped** (it stays advisory) rather than guessed — free-text
+    ``custom`` rules and under-specified temporal/cross_field rules are NOT
+    fabricated into SPARQL.
+
+    ``custom_rules_turtle`` is steward-authored SHACL-AF Turtle (``sh:sparql``
+    CHECK constraints and/or ``sh:rule`` inference rules) appended verbatim,
+    mirroring ``compile_to_shacl``'s ``custom_turtle``. Unlike that one it is
+    **parse-validated first**: a syntactically invalid paste RAISES so the
+    preview endpoint can answer 400. (The accept-time caller keeps its
+    best-effort contract by catching, so a bad paste cannot strand an accept.)
+    ``sh:rule`` is passed through unchanged — the compiler never GENERATES a
+    ``sh:rule`` from structured params; inference rules enter only by paste.
+
+    Returns an empty string only when there is nothing at all to publish (no
+    compilable rule AND no custom paste), so the producer writes no
+    ``rules_shacl.ttl``. A custom paste alone is enough to emit the artifact.
+    """
+    g = Graph()
+    ns = Namespace(uri_prefix)
+    g.bind("sh", SH)
+    g.bind("ind", ns)
+    g.bind("xsd", XSD)
+
+    emitted = 0
+    for cls in config.classes:
+        shape_uri = URIRef(cls.class_uri + "RuleShape")
+        class_uri = URIRef(cls.class_uri)
+        shape_added = False
+
+        for pc in cls.constraints:
+            if not pc.enabled:
+                continue
+            if pc.constraint_type not in (ConstraintType.TEMPORAL, ConstraintType.CROSS_FIELD):
+                continue
+            other = pc.params.get("other_property")
+            op = pc.params.get("operator")
+            sparql_op = _RULE_SPARQL_OP.get(op) if op else None
+            if not other or sparql_op is None:
+                # Under-specified: leave advisory, do not fabricate a rule.
+                continue
+            # Both property references are interpolated into a sh:sparql SELECT as
+            # <iri>; reject anything that is not a well-formed absolute IRI so a
+            # malformed/adversarial value cannot break out of the delimiter or emit
+            # a rule that fails to parse at serve time. Skip → stays advisory.
+            this_p = pc.property_path
+            if not _is_valid_iri(this_p) or not _is_valid_iri(other):
+                continue
+
+            if not shape_added:
+                g.add((shape_uri, RDF.type, SH.NodeShape))
+                g.add((shape_uri, SH.targetClass, class_uri))
+                shape_added = True
+
+            # A SPARQL constraint reporting the node as a violation when the
+            # comparison FAILS. By default both properties bind off $this (same
+            # node); the constraint flags nodes where NOT (this_p op other).
+            #
+            # When params carry an `other_subject_path` (a validated
+            # absolute IRI), the compared `other` property lives on a RELATED
+            # node reached by ONE property hop from $this, not on $this itself —
+            # e.g. a request's permittedUse vs its trust's permitsTuition. The
+            # SELECT then hops one edge ($this -hop-> ?other_node) before reading
+            # `other`. A malformed/relative hop is rejected (stays advisory),
+            # never fabricated into a broken/injected SELECT. Still a plain
+            # read-only SELECT, one hop longer — the SERVICE/UPDATE denylist
+            # screen and read-only contract are unchanged (no new attack surface).
+            hop = pc.params.get("other_subject_path")
+            if hop is not None:
+                if not _is_valid_iri(hop):
+                    # Under-specified / adversarial hop: leave advisory.
+                    continue
+                select = (
+                    "SELECT $this ?value WHERE { "
+                    f"$this <{this_p}> ?value . "
+                    f"$this <{hop}> ?other_node . "
+                    f"?other_node <{other}> ?other . "
+                    f"FILTER (!(?value {sparql_op} ?other)) }}"
+                )
+            else:
+                select = (
+                    "SELECT $this ?value WHERE { "
+                    f"$this <{this_p}> ?value . "
+                    f"$this <{other}> ?other . "
+                    f"FILTER (!(?value {sparql_op} ?other)) }}"
+                )
+            constraint = BNode()
+            g.add((shape_uri, SH.sparql, constraint))
+            g.add((constraint, SH.message, Literal(pc.description or f"{pc.property_name}: rule violated")))
+            g.add((constraint, SH.select, Literal(select)))
+            g.add((constraint, SH.prefixes, ns[""]))
+            emitted += 1
+
+    # Parse-validate the paste BEFORE deciding what to emit, so an invalid paste
+    # fails loudly (preview → 400) instead of publishing a rules artifact that
+    # pyshacl would reject at query time. Validated as a standalone graph: the
+    # compiled rules above are already well-formed by construction.
+    custom = (custom_rules_turtle or "").strip()
+    if custom:
+        # Write-boundary screen (raises ValueError for invalid Turtle too).
+        screen_custom_sparql_paste(custom)
+
+    if emitted == 0 and not custom:
+        return ""
+
+    result = g.serialize(format="turtle") if emitted else ""
+    if custom:
+        result += "\n\n# ── Custom rules (user-supplied) ──\n" + custom + "\n"
     return result

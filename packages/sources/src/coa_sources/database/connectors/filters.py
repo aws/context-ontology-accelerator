@@ -46,6 +46,33 @@ def split_glob_list(pattern: str) -> list[str]:
     return [p.strip() for p in parts if p.strip()]
 
 
+# Athena federation (the Lambda-backed connectors used for Snowflake, Oracle,
+# and the other JDBC engines that serve queries through Athena rather than a
+# direct driver) can only address a table or column whose name is a plain ASCII
+# identifier. A name carrying anything else (a non-ASCII character such as a
+# Japanese identifier, punctuation such as ``#`` / ``-`` / ``$``, or a space)
+# is discoverable (Glue stores it) but every federated query that references it
+# fails, so the table is effectively unqueryable through that engine.
+#
+# ponytail: conservative subset ``[A-Za-z0-9_]``. Athena itself can address
+# more via double-quoting, but the federation connectors reject such names even
+# when quoted. Widen per engine once a connector is confirmed to round-trip a
+# character.
+_ATHENA_FEDERATION_IDENTIFIER = re.compile(r"[A-Za-z0-9_]+")
+
+
+def athena_federation_addressable(name: str) -> bool:
+    """True when ``name`` can be referenced in an Athena-federated query.
+
+    Applies to table and column names on Athena-federated engines only
+    (Snowflake, Oracle, and the other JDBC sub-types whose ``queryEngine``
+    resolves to ``ATHENA``). Direct-driver engines quote identifiers themselves
+    and are unaffected. Empty, non-ASCII, or punctuation/space-bearing names are
+    not addressable.
+    """
+    return _ATHENA_FEDERATION_IDENTIFIER.fullmatch(name) is not None
+
+
 def compile_filter(pattern: str | None, field_name: str) -> re.Pattern[str] | None:
     """Compile an optional filter to a full-match regex; return None if no pattern.
 

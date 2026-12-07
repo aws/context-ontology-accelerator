@@ -5,9 +5,11 @@
 
 from __future__ import annotations
 
+import json
 from unittest.mock import MagicMock, patch
 
 import pytest
+from botocore.config import Config
 from coa_common.metadata_store import MetadataStoreError, SMUSClient
 from coa_common.metadata_store.base import AssetResult
 
@@ -40,8 +42,12 @@ class TestSMUSClientInit:
             session_name="my-session",
         )
 
-        mock_boto3.client.assert_called_once_with("sts", region_name="us-east-1")
+        assert mock_boto3.client.call_count == 1
+        assert mock_boto3.client.call_args.args == ("sts",)
+        assert mock_boto3.client.call_args.kwargs["region_name"] == "us-east-1"
         sts.assume_role.assert_called_once_with(RoleArn="arn:aws:iam::123:role/r", RoleSessionName="my-session")
+        # No session policy asked for: none is sent, so the session keeps the role's own permissions.
+        assert "Policy" not in sts.assume_role.call_args.kwargs
         mock_boto3.Session.assert_called_once_with(
             aws_access_key_id="AK",
             aws_secret_access_key="SK",
@@ -50,6 +56,69 @@ class TestSMUSClientInit:
         )
         # DataZone client comes from the scoped session, not the default chain
         assert client._client is datazone
+
+    @patch("coa_common.metadata_store.smus.boto3")
+    def test_session_policy_reaches_sts_verbatim(self, mock_boto3):
+        """The read-only session policy is what keeps serve's use of the project-access role read-only.
+
+        That role also holds CreateAsset / DeleteAsset / DeleteProject, so a refactor
+        that drops the ``Policy`` kwarg silently widens the session to all of them.
+        Asserted on the exact argument, not on the caller passing something.
+        """
+        sts = MagicMock()
+        sts.assume_role.return_value = {
+            "Credentials": {"AccessKeyId": "AK", "SecretAccessKey": "SK", "SessionToken": "TOK"}
+        }
+        mock_boto3.client.return_value = sts
+        mock_boto3.Session.return_value = MagicMock()
+        policy = json.dumps(
+            {
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Effect": "Allow",
+                        "Action": ["datazone:Search", "datazone:GetAsset"],
+                        "Resource": "arn:aws:datazone:us-east-1:123:domain/dzd-1",
+                    }
+                ],
+            }
+        )
+
+        SMUSClient(
+            domain_id=DOMAIN,
+            region_name="us-east-1",
+            assume_role_arn="arn:aws:iam::123:role/r",
+            session_name="serve-table-columns",
+            session_policy=policy,
+        )
+
+        assert sts.assume_role.call_args.kwargs["Policy"] == policy
+        sent = json.loads(sts.assume_role.call_args.kwargs["Policy"])
+        actions = {a for stmt in sent["Statement"] for a in stmt["Action"]}
+        assert actions == {"datazone:Search", "datazone:GetAsset"}, actions
+
+    @patch("coa_common.metadata_store.smus.boto3")
+    def test_an_explicit_config_reaches_both_clients(self, mock_boto3):
+        # A request-path caller needs its own timeouts and retry count on STS as well
+        # as DataZone; the write paths' adaptive 10 attempts would outlast the request.
+        sts = MagicMock()
+        sts.assume_role.return_value = {
+            "Credentials": {"AccessKeyId": "AK", "SecretAccessKey": "SK", "SessionToken": "TOK"}
+        }
+        session = MagicMock()
+        mock_boto3.client.return_value = sts
+        mock_boto3.Session.return_value = session
+        config = Config(connect_timeout=2, read_timeout=3, retries={"max_attempts": 2, "mode": "standard"})
+
+        SMUSClient(
+            domain_id=DOMAIN,
+            region_name="us-east-1",
+            assume_role_arn="arn:aws:iam::123:role/r",
+            config=config,
+        )
+
+        assert mock_boto3.client.call_args.kwargs["config"] is config
+        assert session.client.call_args.kwargs["config"] is config
 
     @patch("coa_common.metadata_store.smus.boto3")
     def test_no_assume_role_uses_default_client(self, mock_boto3):

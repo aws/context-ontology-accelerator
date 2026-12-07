@@ -15,41 +15,64 @@ import contextlib
 import math
 import os
 import re
+import threading
 import time
 import uuid
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import structlog
 from bedrock_agentcore.runtime import BedrockAgentCoreApp
 from coa_common.constants import validate_query_text
+from coa_common.guardrail_metrics import COMPONENT_SERVE_RETRIEVAL
 from coa_common.label_language import LabelPreference
 from coa_common.language_tags import LanguageTagError
 from coa_common.logging import setup_logging
-from coa_common.sparql_config import graph_sources_enabled
+from coa_common.metrics import emit_metric
+from coa_common.shacl import warm_sparql_parser
 from pydantic import ValidationError
 
+from . import structured_request
 from .clients.athena import AthenaQueryExecutor
-from .clients.bedrock import BedrockLLMClient
+from .clients.bedrock import BedrockLLMClient, role_screener
+from .clients.bedrock_role import BedrockRoleUnavailable
 from .clients.composite_executor import CompositeQueryExecutor
 from .clients.neptune import NeptuneGraphClient
 from .clients.opensearch import OpenSearchVectorClient
 from .clients.sparql_clients import SparqlClientCache
-from .config import ServiceConfig, load_config
+from .config import ServiceConfig, graph_tier1_enabled, load_config
 from .exceptions import (
     AccessDeniedError,
     DataSourceUnavailableError,
+    GrantUnreadableError,
     NamespaceNotFoundError,
     NoResultError,
     QueryTranslationError,
     ServeError,
 )
 from .guardrail_config import GuardrailConfigProvider, build_guardrail_config_provider
-from .identity import extract_jwt_identity, resolve_principal, resolve_user_id
+from .identity import (
+    body_identity_allowed,
+    extract_jwt_identity,
+    refuse_body_identity_when_deployed,
+    resolve_principal,
+    resolve_user_id,
+)
 from .llm_usage import LlmUsageTracker, start_tracked_task
+from .metric_grant_names import resolve_names
 from .models import InvokeRequest, LlmUsageMetrics, TraceStep
 from .namespace_language import bind_label_preference
 from .orchestrator import Orchestrator
+from .preflight import SystemPreflight, Tier1Preflight, Tier2Preflight, Tier3Preflight
 from .role_resolver import ResolvedProfile, resolve_profile
+from .router import (
+    BedrockIntentClassifier,
+    BedrockTaskComposer,
+    BedrockTaskPlanner,
+    MetricResolverMatcher,
+    Router,
+)
+from .run_scope import bind_run_scope, require_run_scope, unbind_run_scope
 from .schema_visibility import (
     NO_VISIBILITY,
     SchemaVisibility,
@@ -61,6 +84,7 @@ from .schema_visibility import (
     scrub_trace_step,
     scrub_translate_response,
 )
+from .served_version import ServedVersionReader
 from .session import SessionManager
 from .session_actions import (
     handle_create_session,
@@ -70,22 +94,44 @@ from .session_actions import (
     handle_list_sessions,
 )
 from .session_metadata import SessionMetadataStore
+from .session_metric_grant import readable_history
+from .sql_execution import SqlExecutionService
 from .sse_emitter import SSEEmitter
 from .step_ids import StepId
+from .tier1.graph import GraphTier1
+from .tier1.graph.catalog import GraphCatalogReader
+from .tier1.graph.labels import GraphLabelReader
+from .tier1.matcher import get_matcher as tier1_get_matcher
+from .tier1.matcher import spacy as tier1_spacy_matcher
 from .tier1.metric_resolver import MetricResolver
+from .tier1.value_index import MAX_VALUES, SqlValueIndex, typed_rows
 from .tier2.nl_to_sql.agentic_strategy import AgenticStrategy
 from .tier2.nl_to_sql.sql_generator import SQLGenerator
 from .tier2.nl_to_sql.strategy import NLtoSQLStrategy
+from .tier2.ontop.comparison_spacing import space_comparisons
 from .tier2.ontop.nl_to_sparql import NLtoSPARQL
 from .tier2.ontop.sparql_example_loader import FewShotExampleLoader
+from .tier2.ontop.sparql_guard import MAX_SPARQL_CHARS, SparqlRefused, parse_vkg_sparql, vkg_terms
+from .tier2.ontop.sparql_validator import SPARQLValidator
 from .tier2.ontop.strategy import OntopStrategy
-from .tier2.ontop.vkg_translator import VKGTranslator
+from .tier2.ontop.vkg_translator import (
+    QUERY_COLUMN_MISSING,
+    VKG_NO_MAPPING,
+    VKG_VERSION_SKEW,
+    MissingColumn,
+    VKGTranslator,
+)
+from .tier2.ontop.vkg_translator import TraceStep as Tier2TraceStep
 from .tier2.skip.aoss_provenance import AossProvenanceEvaluator
 from .tier2.sparql.nl_to_sparql import NativeNLtoSPARQL
 from .tier2.sparql.strategy import SparqlStrategy
 from .tier2.sql_firewall import SQLFirewall
 from .tier2.strategy import StrategyOption, StructuredQueryTier
+from .tier2.table_columns import request_columns_scope
+from .tier2.unmapped_terms import UnmappedTermsReader
+from .tier3.agentic.tools.document_tool import ReadDocumentTool, document_ref
 from .tier3.graph_traverser import GraphTraverser, is_traversable_uri
+from .tier3.hybrid import BedrockHybridSplitter, HybridPlanDeps
 from .tier3.knowledge_retriever import (
     KnowledgeRetriever,
     _supporting_content_from_chunk,
@@ -111,17 +157,33 @@ async def _lifespan(_app):
         await _sparql_client_cache.aclose()
 
 
+# ALLOW_BODY_IDENTITY is for local runs only: a deployed runtime with it on does not start.
+refuse_body_identity_when_deployed()
 app = BedrockAgentCoreApp(lifespan=_lifespan)
 
 _config: ServiceConfig | None = None
 _guardrail_provider: GuardrailConfigProvider | None = None
 _orchestrator: Orchestrator | None = None
+_metric_grant_graph: NeptuneGraphClient | None = None
 _session_manager: SessionManager | None = None
 _session_metadata: SessionMetadataStore | None = None
 _sources_registry: SourcesRegistry | None = None
 _nl_to_sparql: NLtoSPARQL | None = None
+_vkg_translator: VKGTranslator | None = None
+# Checks the classes and properties of a query console query against the namespace's graph.
+_sparql_validator: SPARQLValidator | None = None
+# Builds the Tier 3 retrievers only the query path uses, set by _ensure_initialized and
+# None once _ensure_query_path_initialized has run it.
+_query_path_builder: Callable[[], None] | None = None
+_structured_client: structured_request.EvaluateMetricsClient | None = None
 _sparql_client_cache: SparqlClientCache | None = None
 _init_lock = asyncio.Lock()
+
+# The isolated actions use neither the Tier 3 lexical retriever nor the deep-reasoning
+# retriever, so they do not wait for them to be built. Every other request builds them
+# first, as before: the session actions come from the web app on the runtime session
+# that its queries reuse.
+_ISOLATED_ACTIONS = ("translate", "kbSearch", "graphTraverse", "sparqlQuery")
 
 # Hard upper bound on the per-request transport budget: max(10, min(env, 300)).
 # The 300s cap is a deliberate ceiling — even a misconfigured RESOLVE_TIMEOUT_S
@@ -150,6 +212,57 @@ def _build_deadline(request) -> Deadline:
 _NAMESPACE_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$")
 
 
+def _build_value_index(firewall: SQLFirewall, query_executor: object) -> SqlValueIndex:
+    """Value index for the Tier-1 fragment path, reading through firewall + executor."""
+    service = SqlExecutionService(firewall, query_executor)
+
+    async def run_sql(sql: str, namespace: str, data_source_id: str, profile: dict) -> list[dict] | None:
+        # Authorized as the CALLER — the firewall fails closed without roles, and a
+        # principal must only bind values it could itself read.
+        outcome = await service.execute(
+            sql,
+            namespace=namespace,
+            profile=profile,
+            data_source_id=data_source_id,
+            max_rows=MAX_VALUES,
+            timeout_seconds=10,  # a value lookup must not hold the request for the 35s query budget
+        )
+        if not outcome.ok:
+            # A failed or denied read is not an empty column: the index keeps it only for its partial TTL.
+            logger.warning("value_index_read_failed", namespace=namespace, status=outcome.status.value)
+            return None
+        return typed_rows(outcome.rows, outcome.column_types)
+
+    return SqlValueIndex(run_sql)
+
+
+def _start_spacy_warm_up(matcher_mode: str) -> threading.Thread:
+    """Load spaCy off the request path: the fragment path is its one user.
+
+    The matcher's lock makes a first query that arrives mid-load wait for this load instead of starting a second one.
+    """
+    thread = threading.Thread(
+        target=tier1_spacy_matcher.warm_up,
+        kwargs={"entities": matcher_mode != "spacy"},
+        name="spacy-warm-up",
+        daemon=True,
+    )
+    thread.start()
+    return thread
+
+
+def _build_graph_tier1(sources_registry: SourcesRegistry) -> GraphTier1 | None:
+    """Graph Tier 1 on the configured EvaluateMetrics route when SERVE_GRAPH_TIER1 is on."""
+    if not graph_tier1_enabled():
+        return None
+    try:
+        client = structured_request.client_from_env()
+    except structured_request.StructuredRequestsUnavailableError:
+        logger.warning("graph_tier1_unavailable", reason=f"{structured_request.API_URL_ENV} is not a usable route")
+        return None
+    return GraphTier1(client, GraphCatalogReader(client), GraphLabelReader(sources_registry))
+
+
 def _register_sparql_strategy(
     strategies: list,
     *,
@@ -161,18 +274,15 @@ def _register_sparql_strategy(
     vector_client,
     oss_ontology_index: str,
     firewall: SQLFirewall,
-) -> SparqlStrategy | None:
-    """Register the native SPARQL strategy when the graph-sources switch is on.
+) -> SparqlStrategy:
+    """Register the native SPARQL strategy just before Ontop.
 
-    Ships dark: with the switch off the list is untouched. Inserted just before Ontop,
-    so in a mixed namespace the default chain runs NL→SQL, then NL→SPARQL, then
+    In a mixed namespace the default chain runs NL→SQL, then NL→SPARQL, then
     Ontop: Ontop answers from the SQL mappings with a low measured accuracy. The
     runner only selects it for a namespace that has a graph source, or a request
     that pins it. ``firewall`` is the SQL strategies' own, so Cedar admits the same
     principals to the graph path as to the SQL path.
     """
-    if not graph_sources_enabled():
-        return None
     strategy = SparqlStrategy(
         translator=NativeNLtoSPARQL(
             graph_client=graph_client,
@@ -194,16 +304,41 @@ def _register_sparql_strategy(
     return strategy
 
 
+def _build_session_manager(config: ServiceConfig) -> SessionManager | None:
+    """Conversation memory when MEMORY_ID is set and serve has its dedicated Bedrock role.
+
+    Without the role, memory is off (no AgentCore call on any other credentials) but serve still initializes:
+    Tier 1 answers need no model.
+    """
+    if not config.memory_id:
+        return None
+    try:
+        return SessionManager(memory_id=config.memory_id, region=config.bedrock_region)
+    except BedrockRoleUnavailable as e:
+        logger.warning("session_memory_unavailable", error=str(e))
+        return None
+
+
 async def _ensure_initialized():
-    """Initialize config and orchestrator on first request."""
+    """Initialize config and orchestrator on first request.
+
+    The Tier 3 lexical retriever and the deep-reasoning retriever (with its tool registry)
+    are left to ``_ensure_query_path_initialized``: building them imports graphrag-toolkit,
+    which takes seconds on a new runtime session, and the isolated actions use neither.
+    """
     global _config, _guardrail_provider, _orchestrator, _session_manager
-    global _session_metadata, _sources_registry, _nl_to_sparql, _sparql_client_cache
+    global _metric_grant_graph
+    global _session_metadata, _sources_registry, _nl_to_sparql, _vkg_translator, _sparql_validator
+    global _query_path_builder, _sparql_client_cache
     if _orchestrator is not None:
         return
     async with _init_lock:
         if _orchestrator is not None:
             return
         config = await asyncio.to_thread(load_config)
+        # rdflib's first SPARQL parse is not thread-safe; make it here, once,
+        # before any request can parse a query on a worker thread.
+        await asyncio.to_thread(warm_sparql_parser)
 
         # The guardrail SSM parameters can change under a running container, so they
         # are read through a short-TTL provider (see guardrail_config). prime() does
@@ -213,12 +348,8 @@ async def _ensure_initialized():
         await asyncio.to_thread(guardrail_provider.prime)
         _guardrail_provider = guardrail_provider
 
-        # Session manager (optional — requires MEMORY_ID)
-        if config.memory_id:
-            _session_manager = SessionManager(
-                memory_id=config.memory_id,
-                region=config.bedrock_region,
-            )
+        # Session manager (optional — requires MEMORY_ID and the dedicated Bedrock role)
+        _session_manager = _build_session_manager(config)
 
         # Session metadata store (optional — requires SESSION_METADATA_TABLE)
         if config.session_metadata_table:
@@ -229,6 +360,7 @@ async def _ensure_initialized():
 
         # Build client layer
         neptune_client = NeptuneGraphClient(endpoint=config.neptune_endpoint)
+        _metric_grant_graph = neptune_client
         opensearch_client = OpenSearchVectorClient(endpoint=config.opensearch_endpoint)
         bedrock_client = BedrockLLMClient(model_id=config.bedrock_model_id, region=config.bedrock_region)
         # Imports llama-index (about 1s): off the event loop, and a broken install fails init.
@@ -243,7 +375,12 @@ async def _ensure_initialized():
             region=config.bedrock_region,
         )
         _sources_registry = sources_registry
-        athena_executor = AthenaQueryExecutor(region=config.bedrock_region, sources_registry=sources_registry)
+        # With a sources table, a reader that asks for the committed-run view
+        # outside a request scope gets an unavailable one instead of reading every run.
+        require_run_scope(sources_registry.available)
+        athena_executor = AthenaQueryExecutor(
+            region=config.bedrock_region, sources_registry=sources_registry, stop_on_timeout=True
+        )
 
         # Single-vs-cross-source dispatcher. Direct JDBC is the default fast path
         # for single-source queries (one catalog, all-qualified tables, a resolvable
@@ -308,6 +445,15 @@ async def _ensure_initialized():
             bucket=os.environ.get("ONTOLOGY_BUCKET", ""),
             region=config.bedrock_region,
         )
+        # The ontology version Neptune serves, read at most once a minute per
+        # namespace: a VKG translation is refused while the VKG still serves another
+        # version, and the deep-reasoning ontology lookup reloads after a deploy. One
+        # reader, so both see a new version at the same moment.
+        served_versions = ServedVersionReader(neptune_client)
+        # The terms no table maps, which both Tier 2 writers are told so that they
+        # decline a question about one instead of answering it with a stand-in. One
+        # reader, read at most once a minute per namespace, so both list the same terms.
+        unmapped_terms = UnmappedTermsReader(neptune_client)
         nl_to_sparql = NLtoSPARQL(
             graph_client=neptune_client,
             llm_client=bedrock_client,
@@ -316,6 +462,7 @@ async def _ensure_initialized():
             # enrich Tier-2 metric context with full Neptune metric defs.
             metric_resolver=metric_resolver,
             few_shot_loader=few_shot_loader,
+            unmapped_terms=unmapped_terms,
         )
         _nl_to_sparql = nl_to_sparql
         firewall = SQLFirewall()
@@ -324,7 +471,10 @@ async def _ensure_initialized():
             firewall=firewall,
             query_executor=query_executor,
             sources_registry=sources_registry,
+            served_versions=served_versions,
         )
+        _vkg_translator = vkg_translator
+        _sparql_validator = SPARQLValidator(neptune_client)
         vector_retriever = VectorRetriever(vector_client=opensearch_client)
         graph_traverser = GraphTraverser(graph_client=neptune_client)
 
@@ -333,13 +483,11 @@ async def _ensure_initialized():
         # if retrieval guardrail not configured, screening is skipped.
         chunk_screener = None
         if config.retrieval_guardrail_id:
-            from coa_common.guardrail_metrics import COMPONENT_SERVE_RETRIEVAL
-            from coa_common.guardrail_screener import GuardrailScreener
-
-            chunk_screener = GuardrailScreener(
+            # ApplyGuardrail runs on the dedicated Bedrock role, like every other Bedrock call of serve.
+            chunk_screener = role_screener(
+                config.bedrock_region,
                 guardrail_id=config.retrieval_guardrail_id,
                 guardrail_version=config.retrieval_guardrail_version,
-                region=config.bedrock_region,
                 # Serve emits guardrail decision metrics as stdout EMF — no
                 # PutMetricData grant needed on the serve runtime role.
                 component=COMPONENT_SERVE_RETRIEVAL,
@@ -359,16 +507,12 @@ async def _ensure_initialized():
             chunk_screener=chunk_screener,
         )
 
-        # Lexical baseline retriever — only when TIER3_STRATEGY="lexical-baseline"
-        from .clients.factory import build_lexical_retriever
-
-        lexical_retriever = build_lexical_retriever(config)
-
+        # build_query_path below adds the lexical baseline retriever.
         knowledge_retriever = KnowledgeRetriever(
             vector_retriever=vector_retriever,
             graph_traverser=graph_traverser,
             synthesizer=synthesizer,
-            lexical_retriever=lexical_retriever,
+            exhaustive_top_k=config.tier3_exhaustive_top_k,
         )
 
         # NL-to-SQL: Direct SQL generation via LLM with ontology retrieval + FK expansion
@@ -377,6 +521,7 @@ async def _ensure_initialized():
             vector_client=opensearch_client,
             guardrail_id=config.guardrail_id,
             guardrail_id_provider=guardrail_provider.guardrail_id,
+            unmapped_terms=unmapped_terms,
         )
 
         # Tier 2 strategies
@@ -386,6 +531,7 @@ async def _ensure_initialized():
             vkg_translator=vkg_translator,
             vector_client=opensearch_client,
             oss_ontology_index=oss_ontology_index,
+            metric_resolver=metric_resolver,
         )
         nl_to_sql_strategy = NLtoSQLStrategy(
             sql_generator=sql_generator,
@@ -426,47 +572,8 @@ async def _ensure_initialized():
             oss_ontology_index=oss_ontology_index,
             firewall=firewall,
         )
-        _sparql_client_cache = sparql_strategy.client_cache if sparql_strategy is not None else None
+        _sparql_client_cache = sparql_strategy.client_cache
         structured_query_tier = StructuredQueryTier(strategies=strategies)
-
-        # Deep-reasoning Tier 3 path. Imported here so the serve module import stays
-        # graphrag-free; a construction failure only logs a warning.
-        #
-        # Built AFTER structured_query_tier so the agentic registry can expose the
-        # nl_to_sql tool over the same Tier-2 engine; per-namespace composition
-        # gating withholds it at request time on document-only namespaces.
-        agentic_retriever = None
-        try:
-            from .clients.base import ClientSet
-            from .tier3.agentic.factory import build_agentic_retriever, build_stop_signal_config
-            from .tier3.agentic.planner import BedrockStepPlanner
-
-            agentic_clients = ClientSet(
-                graph=neptune_client,
-                vector=opensearch_client,
-                llm=bedrock_client,
-                query_executor=query_executor,
-            )
-            step_planner = BedrockStepPlanner(
-                bedrock_client,
-                guardrail_id=config.guardrail_id or None,
-                guardrail_id_provider=guardrail_provider.guardrail_id,
-                stop_signals=build_stop_signal_config(config),
-            )
-            agentic_retriever = build_agentic_retriever(
-                config,
-                agentic_clients,
-                step_planner,
-                structured_query_tier=structured_query_tier,
-                guardrail_id_provider=guardrail_provider.guardrail_id,
-                # Scopes the read_document tool to each namespace's DOCUMENTS sources.
-                sources_registry=sources_registry,
-                # Screens the document evidence the SQL writer gets (sqlWithEvidence),
-                # as Standard mode screens retrieved chunks before its answer step.
-                chunk_screener=chunk_screener,
-            )
-        except Exception as exc:
-            logger.warning("agentic_retriever_unavailable", error=type(exc).__name__, error_msg=str(exc)[:200])
 
         # Per-query Tier-2 pruning for MIXED namespaces (which namespace-level
         # source-composition gating cannot rule out). On by default; set
@@ -479,7 +586,111 @@ async def _ensure_initialized():
                 oss_ontology_index=oss_ontology_index,
             )
 
-        _orchestrator = Orchestrator(
+        # Runtime SHACL validation of Tier-1/Tier-2 result rows. Built from
+        # SHACL_ARTIFACTS_BUCKET (its own variable, so setting it does not also
+        # turn on the few-shot loader); None (no-op) when unset. Always-on unless
+        # the kill switch is off; per-request blocking mode
+        # (SHACL_BLOCKING default + options.shaclBlocking override) drops violating
+        # rows and records a shacl_blocking trace step.
+        from .shacl import build_shacl_validator
+        from .shacl.artifact_reader import SHACL_BUCKET_ENV
+        from .shacl.metrics import EmfShaclMetrics
+
+        shacl_validator = build_shacl_validator(
+            bucket=os.environ.get(SHACL_BUCKET_ENV, ""),
+            max_validation_work=config.shacl_max_validation_work,
+        )
+        shacl_metrics = EmfShaclMetrics(namespace_dim="COA/Serve") if shacl_validator is not None else None
+        # Intelligent router: an unpinned request resolves through one routed plan
+        # (metric fast path, else one classifier call), reusing the embed /
+        # vector / retriever / screener clients the tiers already use. The metric
+        # matcher rides today's MetricResolver behind the MetricResolverMatcher
+        # adapter, kept behind the MetricMatcher protocol so a richer matcher can
+        # replace it. The per-tier preflights share the Tier-1 resolver and the
+        # Tier-2 skip evaluator, so reconcile reads the same deterministic skips
+        # the cascade would.
+        router = Router(
+            embed=bedrock_client.embed,
+            matcher=MetricResolverMatcher(metric_resolver),
+            classifier=BedrockIntentClassifier(
+                bedrock_client,
+                model_id=config.router_model_id or None,
+                guardrail_id=config.guardrail_id or None,
+                guardrail_id_provider=guardrail_provider.guardrail_id,
+            ),
+            tier1_preflight=Tier1Preflight(metric_resolver),
+            tier2_preflight=Tier2Preflight(tier2_skip_evaluator),
+            tier3_preflight=Tier3Preflight(),
+            doc_min_score=config.doc_signal_min_score,
+            doc_standout_margin=config.doc_signal_standout_margin,
+            vector_client=opensearch_client,
+            ontology_index=oss_ontology_index or None,
+            document_retriever=vector_retriever,
+            screener=chunk_screener,
+            embed_model=bedrock_client.embed_model_id,
+            exhaustive_single_tier=config.exhaustive_single_tier,
+        )
+        system_preflight = SystemPreflight(sources_registry)
+
+        # Task plans: the planner decomposes a multi-step question (one fast-model
+        # call, grounded and guarded like the classifier) and the composer writes
+        # one answer over the sub-answers (the chat model, for answer quality).
+        task_planner = BedrockTaskPlanner(
+            bedrock_client,
+            model_id=config.router_model_id or None,
+            guardrail_id=config.guardrail_id or None,
+            guardrail_id_provider=guardrail_provider.guardrail_id,
+        )
+        # Hybrid plans: one guarded call splits the question into a column-only SQL
+        # question and the report condition; every SQL candidate's report is then
+        # read by its id (scoped to the namespace's DOCUMENTS sources), screened
+        # with the retrieval guardrail and checked by one fast-model probe.
+        hybrid_plan = HybridPlanDeps(
+            splitter=BedrockHybridSplitter(
+                bedrock_client,
+                model_id=config.router_model_id or None,
+                guardrail_id=config.guardrail_id or None,
+                guardrail_id_provider=guardrail_provider.guardrail_id,
+            ),
+            retriever=vector_retriever,
+            probe_llm=bedrock_client,
+            read_tool=ReadDocumentTool(sources_registry),
+            key_of=document_ref,
+            screener=chunk_screener,
+            probe_model_id=config.router_model_id or None,
+            guardrail_id=config.guardrail_id or None,
+            guardrail_id_provider=guardrail_provider.guardrail_id,
+        )
+        task_composer = BedrockTaskComposer(
+            bedrock_client,
+            guardrail_id=config.guardrail_id or None,
+            guardrail_id_provider=guardrail_provider.guardrail_id,
+        )
+
+        # Serve output guardrail for a compound or task answer, which is assembled
+        # without a synthesis call so Bedrock never screened it (the task composer's
+        # own answer is screened by its converse; this also covers its no-LLM
+        # per-step fallback and every compound join). An ApplyGuardrail OUTPUT call
+        # on the serve guardrail, at the same version the converse path uses
+        # (BEDROCK_GUARDRAIL_VERSION). Fail CLOSED — this is the only screening the
+        # joined/composed answer gets, so a screener error withholds it rather than
+        # returning it unscreened (see Orchestrator._screen_output). ponytail: reuses
+        # the serve-retrieval metrics component; a dedicated output component is a
+        # STEP-15 telemetry item.
+        # Built even when no guardrail is configured at start: the id is read live
+        # from the provider on every screen, so a guardrail an operator enables in
+        # SSM later screens these answers without a redeploy (see _screen_output).
+        # ApplyGuardrail runs on the dedicated Bedrock role, like the retrieval screener.
+        output_screener = role_screener(
+            config.bedrock_region,
+            guardrail_id=config.guardrail_id or "",
+            component=COMPONENT_SERVE_RETRIEVAL,
+            metrics_transport="emf",
+            guardrail_id_provider=guardrail_provider.guardrail_id,
+        )
+
+        # build_query_path below adds the deep-reasoning retriever.
+        orchestrator = Orchestrator(
             metric_resolver=metric_resolver,
             knowledge_retriever=knowledge_retriever,
             query_executor=query_executor,
@@ -498,11 +709,108 @@ async def _ensure_initialized():
             # from matched concept URIs instead of the ASCII keyword branch.
             vector_client=opensearch_client,
             oss_ontology_index=oss_ontology_index,
-            agentic_retriever=agentic_retriever,
             tier3_deep_reasoning_default=(config.tier3_strategy == "deep-reasoning"),
             tier1_metric_timeout_s=config.tier1_metric_timeout_s,
+            # Fragment (composed-metric) path: values resolve exactly against a
+            # per-namespace SELECT DISTINCT index, run through the same firewall.
+            value_provider=_build_value_index(firewall, query_executor),
+            # The one Tier 1 LLM switch: "cascade" (on) or "spacy" (off, no model client used).
+            fragment_matcher=tier1_get_matcher(
+                config.tier1_matcher_mode,
+                llm=bedrock_client,
+                model_id=config.tier1_matcher_model_id,
+                guardrail_id_provider=guardrail_provider.guardrail_id,
+            ),
+            graph_tier1=_build_graph_tier1(sources_registry),
+            shacl_validator=shacl_validator,
+            shacl_blocking=config.shacl_blocking,
+            shacl_block_on_skip=config.shacl_block_on_skip,
+            shacl_validation_enabled=config.shacl_validation_enabled,
+            shacl_timeout_s=config.shacl_timeout_s,
+            shacl_max_validation_rows=config.shacl_max_validation_rows,
+            shacl_max_graph_triples=config.shacl_max_graph_triples,
+            shacl_executor_workers=config.shacl_executor_workers,
+            shacl_graph_validation_enabled=config.shacl_graph_validation_enabled,
+            shacl_dr_validation_enabled=config.shacl_dr_validation_enabled,
+            shacl_explain_guardrail_id=config.explain_guardrail_id,
+            shacl_explain_guardrail_id_provider=guardrail_provider.explain_guardrail_id,
+            metrics=shacl_metrics,
+            # ROUTER_ENABLED=false: no router, so resolve() runs the tier cascade.
+            router=router if config.router_enabled else None,
+            system_preflight=system_preflight if config.router_enabled else None,
+            task_planner=task_planner,
+            task_composer=task_composer,
+            output_screener=output_screener,
+            hybrid_plan=hybrid_plan,
+            routed_sql_mode=config.routed_sql_mode,
+            routed_sql_agent_below=config.routed_sql_agent_below,
+            routed_exhaustive_deep=config.routed_exhaustive_deep,
+            speculative_deep_reasoning=config.speculative_deep_reasoning,
+            hybrid_fallback_reserve_s=float(config.deep_reasoning_time_budget_s) + 5.0,
         )
+
+        # What only the query path uses, built by the first request that is not an isolated
+        # action (_ensure_query_path_initialized).
+        def build_query_path() -> None:
+            # Lexical baseline retriever (graphrag-toolkit): the default Tier 3 engine under
+            # TIER3_STRATEGY="lexical-baseline", and what a request's options.retrieverStrategy runs.
+            from .clients.factory import build_lexical_retriever
+
+            knowledge_retriever.set_lexical_retriever(build_lexical_retriever(config))
+
+            # Deep-reasoning Tier 3 path. Its registry's strategy tools wrap a lexical
+            # retriever of their own, so building it imports graphrag-toolkit too.
+            # Imported here so the serve module import stays graphrag-free; a
+            # construction failure only logs a warning.
+            #
+            # Built AFTER structured_query_tier so the agentic registry can expose the
+            # nl_to_sql tool over the same Tier-2 engine; per-namespace composition
+            # gating withholds it at request time on document-only namespaces.
+            agentic_retriever = None
+            try:
+                from .clients.base import ClientSet
+                from .tier3.agentic.factory import build_agentic_retriever, build_stop_signal_config
+                from .tier3.agentic.planner import BedrockStepPlanner
+
+                agentic_clients = ClientSet(
+                    graph=neptune_client,
+                    vector=opensearch_client,
+                    llm=bedrock_client,
+                    query_executor=query_executor,
+                )
+                step_planner = BedrockStepPlanner(
+                    bedrock_client,
+                    guardrail_id=config.guardrail_id or None,
+                    guardrail_id_provider=guardrail_provider.guardrail_id,
+                    stop_signals=build_stop_signal_config(config),
+                )
+                agentic_retriever = build_agentic_retriever(
+                    config,
+                    agentic_clients,
+                    step_planner,
+                    structured_query_tier=structured_query_tier,
+                    guardrail_id_provider=guardrail_provider.guardrail_id,
+                    # Its ontology lookup reloads when this reader sees a new version.
+                    served_versions=served_versions,
+                    # Scopes the read_document tool to each namespace's DOCUMENTS sources.
+                    sources_registry=sources_registry,
+                    # Screens the deep-reasoning synthesis context (retrieved chunks
+                    # and graph statements), the planner's working answer, and the SQL
+                    # writer's evidence (sqlWithEvidence), as Standard mode screens
+                    # retrieved chunks before its answer step.
+                    chunk_screener=chunk_screener,
+                    # metric_lookup runs governed metrics with Tier 1's resolver and checks.
+                    metric_resolver=metric_resolver,
+                    firewall=firewall,
+                )
+            except Exception as exc:
+                logger.warning("agentic_retriever_unavailable", error=type(exc).__name__, error_msg=str(exc)[:200])
+            orchestrator.set_agentic_retriever(agentic_retriever)
+
+        _orchestrator = orchestrator
+        _query_path_builder = build_query_path
         _config = config
+        _start_spacy_warm_up(config.tier1_matcher_mode)
         logger.info(
             "context_manager_initialized",
             guardrail_configured=bool(config.guardrail_id),
@@ -510,17 +818,59 @@ async def _ensure_initialized():
         )
 
 
+async def _ensure_query_path_initialized() -> None:
+    """Build the Tier 3 lexical retriever and the deep-reasoning retriever once, for the query path.
+
+    Runs after ``_ensure_initialized``, which leaves both to it. A build that raises is tried
+    again by the next request that needs it, as a failed ``_ensure_initialized`` is.
+    """
+    global _query_path_builder
+    if _query_path_builder is None:
+        return
+    async with _init_lock:
+        if _query_path_builder is None:
+            return
+        _query_path_builder()
+        _query_path_builder = None
+
+
 def _format_validation_errors(e: ValidationError) -> list[dict]:
     """Return field-level errors without leaking constraint internals."""
     errors = []
     for err in e.errors():
-        errors.append(
-            {
-                "field": ".".join(str(loc) for loc in err["loc"]),
-                "type": err["type"],
-            }
-        )
+        field = ".".join(str(loc) for loc in err["loc"])
+        # An options check names the option it rejected ("Invalid mode ..."); report
+        # it as ``options.<name>``, never the rejected value.
+        named = _OPTION_ERROR_RE.match(str(err.get("msg", "")))
+        if field == "options" and named:
+            field = f"options.{named.group(1)}"
+        errors.append({"field": field, "type": err["type"]})
     return errors
+
+
+_OPTION_ERROR_RE = re.compile(r"^(?:Value error, )?Invalid ([A-Za-z][A-Za-z0-9]*)\b")
+# The session id serve hands out, and the only shape it reads back (as the MCP tool checks).
+_SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$")
+
+
+def _invalid_payload(details: list[dict], request_id: str, *, stream: bool) -> dict:
+    """A 400 for a malformed request, naming the fields (never their values).
+
+    A streaming caller gets it as a typed ``error`` event, like every other event.
+    """
+    fields = sorted({str(d["field"]) for d in details if d.get("field")})
+    message = "Invalid request payload" + (f": {', '.join(fields)}" if fields else "")
+    if stream:
+        event = SSEEmitter(request_id).format_error("ValidationError", message, 400)
+        event["payload"]["details"] = details
+        return event
+    return {
+        "error": "ValidationError",
+        "message": message,
+        "details": details,
+        "requestId": request_id,
+        "statusCode": 400,
+    }
 
 
 def _error(status_code: int, message: str, request_id: str) -> dict:
@@ -557,11 +907,9 @@ async def _handle_translate(payload: dict, request_id: str) -> dict:
     if result.trace_steps:
         trace.add_dicts(result.trace_steps)
 
-    if not result.sparql:
-        raise QueryTranslationError("Could not generate SPARQL for this query")
-
+    # No SPARQL for a well-formed query is an empty result (like kbSearch/graphTraverse), not a 400.
     return {
-        "sparqlQuery": result.sparql,
+        "sparqlQuery": result.sparql or "",
         "confidence": {"score": result.confidence, "rationale": ""},
         "trace": trace.steps_serializable,
         # Null by design: translation never touches the VKG, so no ontology
@@ -633,6 +981,181 @@ def _parse_kb_search_options(options: Any) -> tuple[int, float | None]:
     return top_k, min_score
 
 
+SPARQL_MAX_ROWS = 1000
+SPARQL_TIMEOUT_S = 20
+# The slice of a request's budget the columnDenylist scan-column load may take
+# (:func:`~.tier2.table_columns.request_columns_scope`). Past it the firewall denies
+# the names whose columns did not arrive, which is the same fail-closed outcome as a
+# table the scan never recorded.
+COLUMNS_LOAD_BUDGET_S = 5.0
+# How long the console waits for the namespace's graph to check a query's terms; then the VKG decides.
+SPARQL_TERMS_TIMEOUT_S = 3
+VKG_UNAVAILABLE = "The namespace's VKG is not running or not ready; deploy a version or try again later"
+NO_TABLE_MATCHES = "No table mapping matches this query, so the VKG cannot answer it."
+COLUMN_MISSING_REMEDY = (
+    "The deployed ontology version still maps it: re-scan the source and deploy a version that does not map it."
+)
+
+
+def _column_missing_message(missing: MissingColumn | None, view_source: bool) -> str:
+    """The console's refusal of a query that reads a column the source no longer has.
+
+    The table and column are the source schema's, so they are named only to a caller who may
+    see it (``viewSource``); the table is left out when the SQL's aliases did not tell it.
+    """
+    if view_source and missing is not None:
+        name = f"{missing.table}.{missing.column}" if missing.table else missing.column
+        return f"Column {name} is not in the source, so the query cannot run. {COLUMN_MISSING_REMEDY}"
+    return f"A column this query reads is not in the source, so the query cannot run. {COLUMN_MISSING_REMEDY}"
+
+
+def _plain_value(value: Any) -> Any:
+    return value if value is None or isinstance(value, (str, int, float, bool)) else str(value)
+
+
+def _check_console_sparql(sparql: Any) -> tuple[str, str, list[str], list[str]]:
+    """The form of the console's query, the query the VKG gets, and the classes and properties every answer needs.
+
+    Raises :class:`SparqlRefused` as the guard does. The terms are read from the guard's parse, so
+    the query is parsed once; the spacing changes no term. The caller runs this in a thread: rdflib
+    takes about 0.7 s to parse 8,000 characters of a long ``IN`` list, and on the event loop that
+    would hold every other request of serve.
+    """
+    form, parsed = parse_vkg_sparql(sparql)
+    classes, properties = vkg_terms(parsed)
+    # Ontop's parser would read <2000&&?y> in FILTER(?y<2000&&?y>1900) as an IRI: the VKG gets the comparison spaced.
+    return form, space_comparisons(sparql), classes, properties
+
+
+async def _refuse_vkg_terms(classes: list[str], properties: list[str], namespace: str) -> str | None:
+    """Why the VKG cannot answer the classes and properties every answer of the query needs, from the graph.
+
+    ``None`` refuses nothing, also when the graph does not answer in time: the VKG then decides,
+    as before.
+    """
+    if _sparql_validator is None or not (classes or properties):
+        return None
+    try:
+        return await asyncio.wait_for(
+            _sparql_validator.refuse_vkg_terms(classes, properties, namespace, timeout_s=SPARQL_TERMS_TIMEOUT_S),
+            timeout=SPARQL_TERMS_TIMEOUT_S,
+        )
+    except TimeoutError:
+        logger.warning("vkg_terms_check_timeout", namespace=namespace)
+        return None
+
+
+async def _handle_sparql_query(payload: dict, request_id: str, profile: ResolvedProfile | None) -> dict:
+    """Run the caller's own SPARQL over the namespace's VKG (the Ontology designer query console).
+
+    The namespace admission gate has run. The console is an ontology tool, so a caller without
+    ``viewOntology`` is refused before the query is read, as the data layer's authorizer
+    refuses RunSparqlQuery: its refusals name the ontology's classes and properties. The query
+    is checked (``SELECT`` or ``ASK``, no graphs of its own, and the VKG can answer the classes
+    and properties every answer needs), then the VKG pipeline translates it, the SQL firewall
+    applies the caller's grants and the SQL runs, at most 1,000 rows in 20 s. A query that no
+    table mapping matches is refused like a term the VKG cannot answer, not reported as a
+    failure to run. So is one the engine refuses for reading a column its table does not have
+    (a re-scan removed it while the deployed version still maps it); the refusal names the
+    table and column only to a caller with ``viewSource``. The executed SQL names the source
+    schema, so it is returned only to a caller who also holds ``viewSource``. Both rights come
+    from the schema visibility the query path uses
+    (ADR: decompose-viewnamespace-schema-visibility), which fails closed: on an evaluation
+    error the console is refused.
+    """
+    namespace = payload.get("namespace", "")
+    if not namespace or profile is None:
+        return _error(400, "namespace required", request_id)
+    started = time.monotonic()
+    caller = _action_profile(namespace, profile)
+    vis = await _schema_visibility(namespace, caller)
+    if not vis.ontology:
+        logger.info("sparql_query_denied", namespace=namespace, request_id=request_id, reason="view_ontology")
+        raise AccessDeniedError("viewOntology is required to run SPARQL over the namespace's ontology")
+    try:
+        form, sparql, classes, properties = await asyncio.to_thread(_check_console_sparql, payload.get("sparql"))
+    except SparqlRefused as e:
+        return {"error": "ValidationError", "message": str(e), "requestId": request_id, "statusCode": 400}
+    if _vkg_translator is None:
+        raise DataSourceUnavailableError("The virtual knowledge graph is not configured")
+    refusal = await _refuse_vkg_terms(classes, properties, namespace)
+    if refusal:
+        return {"error": "ValidationError", "message": refusal, "requestId": request_id, "statusCode": 400}
+    # The checks' time (the parse and the graph's) comes out of the 25 s, which leaves the data
+    # layer and the API (29 s) room to answer.
+    budget = SPARQL_TIMEOUT_S + 5 - (time.monotonic() - started)
+    steps: list[Tier2TraceStep] = []
+    try:
+        # In the visibility's scope, so the SQL firewall's check for a source-blind caller
+        # reuses this decision rather than asking Cedar again. The scan-column load gets a
+        # slice of this handler's own budget, and the query budget is recomputed after it,
+        # so a slow DataZone cannot push the request past the 29 s the API allows.
+        async with request_columns_scope(namespace, caller, min(COLUMNS_LOAD_BUDGET_S, max(0.0, budget))):
+            budget = SPARQL_TIMEOUT_S + 5 - (time.monotonic() - started)
+            with schema_visibility_scope(namespace, vis):
+                result = await asyncio.wait_for(
+                    _vkg_translator.resolve(
+                        sparql,
+                        namespace=namespace,
+                        profile=caller,
+                        # One row more than is shown: Athena and Redshift cap the SQL at the rows asked
+                        # for and then see no more, so only the extra row tells that there were more.
+                        max_rows=SPARQL_MAX_ROWS + 1,
+                        timeout_seconds=SPARQL_TIMEOUT_S,
+                        trace_steps=steps,
+                        refuse_without_table=True,
+                    ),
+                    timeout=budget,
+                )
+    except TimeoutError:
+        if not steps:  # still waiting for the VKG to translate it: the query never ran
+            return _error(503, VKG_UNAVAILABLE, request_id)
+        return _error(504, f"The query did not finish within {SPARQL_TIMEOUT_S} seconds", request_id)
+    if result.firewall_result is not None and result.firewall_result.denied:
+        raise AccessDeniedError(result.firewall_result.reason)
+    if result.error == "vkg_unavailable":
+        return _error(503, VKG_UNAVAILABLE, request_id)
+    if result.error == VKG_VERSION_SKEW:
+        # The VKG is still on the previous version's mapping (reloading, or the reload
+        # failed): not ready for this version, as above, so retryable.
+        reason = next((s.detail["reason"] for s in steps if s.detail.get("error") == VKG_VERSION_SKEW), "")
+        return _error(503, f"{reason} Try again once it has loaded the deployed version.".strip(), request_id)
+    if result.error == "vkg_translation_error":
+        raise QueryTranslationError("The VKG could not translate the query; check its classes and properties")
+    if result.error == VKG_NO_MAPPING:
+        # Ontop's empty plan or its no-table placeholder: a query problem, not a data source down.
+        return {"error": "ValidationError", "message": NO_TABLE_MATCHES, "requestId": request_id, "statusCode": 400}
+    if result.error == QUERY_COLUMN_MISSING:
+        # The source is up, but a re-scan removed a column the deployed version still maps.
+        message = _column_missing_message(result.missing_column, vis.source)
+        return {"error": "ValidationError", "message": message, "requestId": request_id, "statusCode": 400}
+    if result.error == "query_timeout":
+        return _error(504, f"The query did not finish within {SPARQL_TIMEOUT_S} seconds", request_id)
+    if result.error or result.query_result is None:
+        logger.warning("sparql_query_failed", namespace=namespace, error=result.error, request_id=request_id)
+        raise DataSourceUnavailableError("The query could not run")
+    qr = result.query_result
+    if form == "ASK":
+        columns, rows, truncated = ["result"], [[bool(qr.rows)]], False
+    else:
+        columns = list(qr.columns)
+        rows = [[_plain_value(row.get(c)) for c in columns] for row in qr.rows[:SPARQL_MAX_ROWS]]
+        truncated = bool(qr.truncated) or len(qr.rows) > SPARQL_MAX_ROWS
+    # The SQL names the physical schema: only for a caller who may see the source schema
+    # (viewSource), as queryUsed on the query path. Unlike there, no includeDebugInfo opt-in:
+    # the console shows the SQL it ran.
+    return {
+        "form": form,
+        "columns": columns,
+        "rows": rows,
+        "rowCount": len(rows),
+        "truncated": truncated,
+        "executedSql": result.executed_sql if vis.source else None,
+        "requestId": request_id,
+        "statusCode": 200,
+    }
+
+
 async def _handle_kb_search(payload: dict, request_id: str) -> dict:
     """Vector search in OpenSearch — returns matching document chunks."""
     namespace = payload.get("namespace", "")
@@ -671,6 +1194,8 @@ async def _handle_kb_search(payload: dict, request_id: str) -> dict:
             vector_retriever.search(embedding, namespace, top_k=top_k, max_top_k=KB_SEARCH_MAX_TOP_K),
             timeout=RESOLVE_TIMEOUT_S,
         )
+        if getattr(chunks, "source_inventory_unavailable", False):
+            raise DataSourceUnavailableError("Document sources for this namespace are unavailable")
         if min_score is not None:
             # Exact, not approximate: k-NN returns the top_k highest-scoring chunks,
             # so every chunk at or above the threshold that could have been returned
@@ -772,7 +1297,8 @@ def _parse_graph_traverse_options(options: Any) -> tuple[str, int, int, str, tup
 async def _handle_graph_traverse(payload: dict, request_id: str, profile: ResolvedProfile | None = None) -> dict:
     """Graph traversal in Neptune — returns entities and relationships.
 
-    A caller whose grant declares ``allowedMetrics`` traverses without the governed-metrics graph.
+    A caller whose grant declares ``allowedMetrics`` traverses without the governed-metrics graph, permitted metrics
+    included, so no metric name it may not read comes back through an edge to the start class.
     """
     namespace = payload.get("namespace", "")
     if not namespace:
@@ -853,6 +1379,7 @@ async def _setup_streaming_session(
     session_user_id: str,
     namespace: str,
     query: str,
+    profile: dict,
 ) -> tuple[str | None, list[dict[str, str]] | None]:
     """Create or resume a session for streaming mode.
 
@@ -886,7 +1413,7 @@ async def _setup_streaming_session(
         namespace_id=namespace,
         session_id=session_id,
     )
-    return sid, conversation_history
+    return sid, readable_history(conversation_history, restricted=profile.get("allowedMetrics") is not None)
 
 
 async def _persist_turn(
@@ -967,27 +1494,37 @@ async def _schema_visibility(namespace: str, profile: dict) -> SchemaVisibility:
 async def _replay_visibility(
     payload: dict, namespace: str, jwt_user_id: str | None, jwt_email: str | None, jwt_groups: list[str] | None
 ) -> SchemaVisibility:
-    """The caller's CURRENT schema rights on a session's namespace, for replaying it.
+    """Current schema rights for replay; inability to resolve them withholds all schema."""
+    try:
+        visibility, _ = await _replay_access(payload, namespace, jwt_user_id, jwt_email, jwt_groups)
+        return visibility
+    except GrantUnreadableError:
+        return NO_VISIBILITY
 
-    Stored turns are re-scrubbed with these rights, so a turn saved before the
-    scrub existed, or while the caller held a schema-visible role, cannot be
-    replayed with schema. Fails closed (all schema withheld) when the namespace
-    or the caller's roles cannot be resolved.
+
+async def _replay_access(
+    payload: dict, namespace: str, jwt_user_id: str | None, jwt_email: str | None, jwt_groups: list[str] | None
+) -> tuple[SchemaVisibility, bool]:
+    """Return the caller's current (schema visibility, metric restriction) for session replay.
+
+    Stored turns are re-scrubbed with these rights. A missing namespace or principal returns
+    (NO_VISIBILITY, True). A grant-lookup failure raises GrantUnreadableError (503), refusing replay.
+    Use _replay_visibility for the degrade-to-blind behavior.
     """
     blind = NO_VISIBILITY
     if not namespace:
-        return blind
+        return blind, True
     try:
         user_id, groups = resolve_principal(payload.get("profile", {}) or {}, jwt_user_id, jwt_email, jwt_groups)
         if not user_id:
-            return blind
+            return blind, True
         resolved = await asyncio.to_thread(resolve_profile, user_id, groups, namespace=namespace, email=jwt_email)
     except Exception:
         logger.warning("session_replay_visibility_unresolved", namespace=namespace, exc_info=True)
-        return blind
+        raise GrantUnreadableError("Unable to verify current metric permissions") from None
     profile: dict = {"namespace": namespace}
     resolved.inject_into(profile)
-    return await _schema_visibility(namespace, profile)
+    return await _schema_visibility(namespace, profile), resolved.allowed_metrics is not None
 
 
 def _action_profile(namespace: str, resolved_profile: ResolvedProfile | None) -> dict:
@@ -998,29 +1535,67 @@ def _action_profile(namespace: str, resolved_profile: ResolvedProfile | None) ->
     return profile
 
 
-async def _handle_blocking_query(request, request_id: str):
+def _resolver_or_tiers(resolve):
+    """``resolve`` when a structured request supplied one, else the orchestrator's tiered resolution."""
+    if resolve is not None:
+        return resolve
+    if _orchestrator is None:
+        raise RuntimeError("serve is not initialized")
+    return _orchestrator.resolve
+
+
+async def _handle_blocking_query(
+    request, request_id: str, resolve=None, *, payload: dict | None = None, session_user_id: str | None = None
+):
     """Non-streaming query resolution. Yields a single result dict.
 
     The caller's schema visibility is resolved once here and published for the
     resolution (``SCHEMA_BLIND`` for the synthesizer, the decision itself for the
     orchestrator's artifact gates and the firewall), then reset.
+
+    A request that carries ``sessionId`` (an MCP caller continuing a conversation),
+    or asks for one with ``startSession: true``, gets the same session handling as
+    the streaming path: the session is created or resumed with the same ownership
+    check, its last turns are passed to the resolution, the turn is persisted, and
+    the envelope returns the ``sessionId``. Other blocking callers start none.
     """
     schema_vis = await _schema_visibility(request.namespace, request.profile)
-    with schema_visibility_scope(request.namespace, schema_vis):
-        async with contextlib.aclosing(_resolve_blocking(request, request_id, schema_vis)) as events:
-            async for event in events:
-                yield event
+    async with request_columns_scope(request.namespace, request.profile, COLUMNS_LOAD_BUDGET_S):
+        with schema_visibility_scope(request.namespace, schema_vis):
+            events = _resolve_blocking(
+                request, request_id, schema_vis, resolve, payload=payload or {}, session_user_id=session_user_id
+            )
+            async with contextlib.aclosing(events) as stream:
+                async for event in stream:
+                    yield event
 
 
-async def _resolve_blocking(request, request_id: str, schema_vis: SchemaVisibility):
+async def _resolve_blocking(
+    request,
+    request_id: str,
+    schema_vis: SchemaVisibility,
+    resolve=None,
+    *,
+    payload: dict | None = None,
+    session_user_id: str | None = None,
+):
     """Body of :func:`_handle_blocking_query`, run inside the visibility scope."""
+    resolve = _resolver_or_tiers(resolve)
     resolve_start = time.perf_counter()
     tracker = _llm_usage_tracker(request)
-    try:
-        response = await asyncio.wait_for(
-            start_tracked_task(_orchestrator.resolve(request, deadline=_build_deadline(request)), tracker),
-            timeout=RESOLVE_TIMEOUT_S,
+    session_id: str | None = None
+    conversation_history: list[dict[str, str]] | None = None
+    if payload and (payload.get("sessionId") or payload.get("startSession") is True) and session_user_id:
+        session_id, conversation_history = await _setup_streaming_session(
+            payload=payload,
+            session_user_id=session_user_id,
+            namespace=request.namespace,
+            query=request.query,
+            profile=request.profile,
         )
+    try:
+        resolution = resolve(request, deadline=_build_deadline(request), conversation_history=conversation_history)
+        response = await asyncio.wait_for(start_tracked_task(resolution, tracker), timeout=RESOLVE_TIMEOUT_S)
     except TimeoutError:
         total_ms = int((time.perf_counter() - resolve_start) * 1000)
         logger.error("orchestrator_timeout", namespace=request.namespace, request_id=request_id)
@@ -1080,13 +1655,18 @@ async def _resolve_blocking(request, request_id: str, schema_vis: SchemaVisibili
     response.result.metadata = {**(response.result.metadata or {}), "totalMs": total_ms}
     response.result.llm_usage = _llm_usage_metrics(tracker)
     response.requestId = request_id
+    if session_id:
+        response.sessionId = session_id
     # Results-only for a schema-blind caller: withhold every schema-bearing
-    # field, not only the SQL/SPARQL artifacts.
+    # field, not only the SQL/SPARQL artifacts. Scrubbed before the turn is
+    # persisted, as on the streaming path.
     scrub_query_result(response.result, schema_vis)
     yield response.model_dump(by_alias=True, exclude_none=True, mode="json")
+    if session_id and session_user_id:
+        await _persist_streamed_turn(session_user_id, session_id, request, response, request_id)
 
 
-async def _handle_streaming_query(payload: dict, request, request_id: str, session_user_id: str):
+async def _handle_streaming_query(payload: dict, request, request_id: str, session_user_id: str, resolve=None):
     """Streaming SSE query resolution. Yields SSE event strings.
 
     Visibility is resolved before any step is streamed (a step's detail can name
@@ -1094,21 +1674,38 @@ async def _handle_streaming_query(payload: dict, request, request_id: str, sessi
     for the resolution as in :func:`_handle_blocking_query`.
     """
     schema_vis = await _schema_visibility(request.namespace, request.profile)
-    with schema_visibility_scope(request.namespace, schema_vis):
-        stream = _stream_query(payload, request, request_id, session_user_id, schema_vis)
-        async with contextlib.aclosing(stream) as events:
-            async for event in events:
-                yield event
+    async with request_columns_scope(request.namespace, request.profile, COLUMNS_LOAD_BUDGET_S):
+        with schema_visibility_scope(request.namespace, schema_vis):
+            stream = _stream_query(payload, request, request_id, session_user_id, schema_vis, resolve)
+            async with contextlib.aclosing(stream) as events:
+                async for event in events:
+                    yield event
 
 
-async def _stream_query(payload: dict, request, request_id: str, session_user_id: str, schema_vis: SchemaVisibility):
+async def _stream_query(
+    payload: dict, request, request_id: str, session_user_id: str, schema_vis: SchemaVisibility, resolve=None
+):
     """Body of :func:`_handle_streaming_query`, run inside the visibility scope."""
-    session_id, conversation_history = await _setup_streaming_session(
-        payload=payload,
-        session_user_id=session_user_id,
-        namespace=request.namespace,
-        query=request.query,
-    )
+    resolve = _resolver_or_tiers(resolve)
+    session_id, conversation_history = (None, None)
+    try:
+        session_id, conversation_history = await _setup_streaming_session(
+            payload=payload,
+            session_user_id=session_user_id,
+            namespace=request.namespace,
+            query=request.query,
+            profile=request.profile,
+        )
+    except Exception as exc:
+        # Session setup runs before any event is emitted and makes its own
+        # Memory/metadata calls, which can hit a transient connection drop. A
+        # failure here must still produce a terminal SSE error event rather than
+        # escape the generator — AgentCore would otherwise close the stream with
+        # no terminal event (a silent cut the web app and harness cannot tell
+        # apart from a successful-but-empty response).
+        logger.error("sse_session_setup_failed", request_id=request_id, error_type=type(exc).__name__, exc_info=True)
+        yield SSEEmitter(request_id).format_error("InternalError", "Query resolution failed", 500)
+        return
 
     emitter = SSEEmitter(request_id, session_id)
 
@@ -1129,7 +1726,7 @@ async def _stream_query(payload: dict, request, request_id: str, session_user_id
     async def _run_resolve():
         try:
             response = await asyncio.wait_for(
-                _orchestrator.resolve(
+                resolve(
                     request,
                     trace=trace,
                     on_token=on_token,
@@ -1139,19 +1736,31 @@ async def _stream_query(payload: dict, request, request_id: str, session_user_id
                 timeout=RESOLVE_TIMEOUT_S,
             )
             await trace.flush()
-            emitter.done()
             return response
         except AccessDeniedError:
             # Authorization denials must not leak the trace steps that led to the
             # denial: a T1_FIREWALL step's detail names the restricted tables.
             # `discard()` cancels pending step-emit tasks without delivering.
             trace.discard()
-            emitter.close()
             raise
         except Exception:
-            await trace.flush()
-            emitter.close()
+            # Best-effort: deliver the steps collected before the failure. A
+            # flush error here must NOT skip the sentinel queued in `finally` —
+            # if it did, the drain loop below would await a sentinel that never
+            # arrives and the request would hang with no terminal SSE event
+            # until the transport idle-times out (the silent cut observed on a
+            # Tier-3 connection drop).
+            try:
+                await trace.flush()
+            except Exception:
+                logger.warning("sse_trace_flush_failed", request_id=request_id, exc_info=True)
             raise
+        finally:
+            # Always unblock emitter.stream() exactly once, however this
+            # coroutine exits (return, handled error, or cancellation). The
+            # post-stream block then awaits resolve_task and turns any
+            # exception into a terminal error event.
+            emitter.close()
 
     resolve_task = start_tracked_task(_run_resolve(), tracker)
 
@@ -1176,43 +1785,120 @@ async def _stream_query(payload: dict, request, request_id: str, session_user_id
         # replayed session cannot surface what the live response withheld.
         scrub_query_result(response.result, schema_vis)
         yield emitter.format_done(response.result)
-
-        if _session_manager and session_user_id and session_id:
-            await _persist_turn(
-                session_user_id=session_user_id,
-                session_id=session_id,
-                query=request.query,
-                namespace=request.namespace,
-                response=response,
-                request_id=request_id,
-            )
-    except TimeoutError:
-        total_ms = int((time.perf_counter() - resolve_start) * 1000)
-        logger.error("sse_timeout", request_id=request_id, total_ms=total_ms)
-        yield emitter.format_error(
-            "TimeoutError", "Query resolution timed out", 504, llm_usage=_llm_usage_payload(tracker)
-        )
-    except AccessDeniedError as e:
-        logger.warning("sse_access_denied", request_id=request_id, reason=e.reason)
-        yield emitter.format_error("AccessDenied", "Access denied", 403, llm_usage=_llm_usage_payload(tracker))
-    except NoResultError as e:
-        logger.info("sse_no_result", request_id=request_id, tier=e.tier)
-        yield emitter.format_error("NoResult", e.message, e.status_code, llm_usage=_llm_usage_payload(tracker))
-    except ServeError as e:
-        logger.warning("sse_serve_error", request_id=request_id, error_type=e.error_type, message=e.message)
-        yield emitter.format_error(
-            e.error_type,
-            client_error_message(e.error_type, e.message, schema_vis),
-            e.status_code,
-            llm_usage=_llm_usage_payload(tracker),
-        )
+        await _persist_streamed_turn(session_user_id, session_id, request, response, request_id)
     except asyncio.CancelledError:
         logger.info("sse_resolve_cancelled", request_id=request_id)
     except Exception as exc:
-        logger.error("sse_resolve_error", request_id=request_id, error_type=type(exc).__name__, exc_info=True)
-        yield emitter.format_error(
-            "InternalError", "Query resolution failed", 500, llm_usage=_llm_usage_payload(tracker)
+        yield _sse_failure(exc, emitter, request_id, resolve_start, tracker, schema_vis)
+
+
+async def _persist_streamed_turn(session_user_id: str, session_id: str, request, response, request_id: str) -> None:
+    """Persist a streamed turn when the request belongs to a session."""
+    if _session_manager and session_user_id and session_id:
+        await _persist_turn(
+            session_user_id=session_user_id,
+            session_id=session_id,
+            query=request.query,
+            namespace=request.namespace,
+            response=response,
+            request_id=request_id,
         )
+
+
+def _sse_failure(
+    exc: Exception,
+    emitter: SSEEmitter,
+    request_id: str,
+    resolve_start: float,
+    tracker: LlmUsageTracker | None,
+    schema_vis: SchemaVisibility,
+) -> str:
+    """The SSE error event a failed resolution ends the stream with, logged by kind, carrying its LLM usage.
+
+    A serve error's message is shown as ``client_error_message`` allows for the caller's schema rights.
+    """
+    llm_usage = _llm_usage_payload(tracker)
+    if isinstance(exc, TimeoutError):
+        total_ms = int((time.perf_counter() - resolve_start) * 1000)
+        logger.error("sse_timeout", request_id=request_id, total_ms=total_ms)
+        return emitter.format_error("TimeoutError", "Query resolution timed out", 504, llm_usage=llm_usage)
+    if isinstance(exc, AccessDeniedError):
+        logger.warning("sse_access_denied", request_id=request_id, reason=exc.reason)
+        return emitter.format_error("AccessDenied", "Access denied", 403, llm_usage=llm_usage)
+    if isinstance(exc, NoResultError):
+        logger.info("sse_no_result", request_id=request_id, tier=exc.tier)
+        return emitter.format_error("NoResult", exc.message, exc.status_code, llm_usage=llm_usage)
+    if isinstance(exc, ServeError):
+        logger.warning("sse_serve_error", request_id=request_id, error_type=exc.error_type, message=exc.message)
+        return emitter.format_error(
+            exc.error_type,
+            client_error_message(exc.error_type, exc.message, schema_vis),
+            exc.status_code,
+            llm_usage=llm_usage,
+            rejection_code=getattr(exc, "rejection_code", None),
+        )
+    logger.error("sse_resolve_error", request_id=request_id, error_type=type(exc).__name__, exc_info=True)
+    return emitter.format_error("InternalError", "Query resolution failed", 500, llm_usage=llm_usage)
+
+
+def _request_resolver(structured_call: dict | None, context):
+    """The resolver for a request: the structured route, the tiers with the caller's token, or None.
+
+    A structured request goes to the EvaluateMetrics route. Otherwise, with graph Tier 1 on, the tiers get the
+    caller's bearer token (graph Tier 1 sends it to EvaluateMetrics); with it off, None keeps the plain tiers.
+    """
+    if structured_call is not None:
+        return _structured_resolver(structured_call, context)
+    return _tiers_with_caller_token(context) if graph_tier1_enabled() else None
+
+
+def _tiers_with_caller_token(context):
+    """The tiered resolution with the caller's bearer token, which graph Tier 1 sends to EvaluateMetrics."""
+    authorization = structured_request.bearer(context)
+
+    async def resolve(request, trace=None, on_token=None, conversation_history=None, deadline=None):
+        return await _resolver_or_tiers(None)(
+            request,
+            trace=trace,
+            on_token=on_token,
+            conversation_history=conversation_history,
+            deadline=deadline,
+            authorization=authorization,
+        )
+
+    return resolve
+
+
+def _structured_resolver(call: dict, context):
+    """A resolver with the orchestrator's signature that answers ``call`` through the EvaluateMetrics route."""
+    authorization = structured_request.bearer(context)
+
+    async def resolve(request, trace=None, on_token=None, conversation_history=None, deadline=None):
+        global _structured_client
+        if _structured_client is None:
+            _structured_client = structured_request.client_from_env()
+        budget = None if deadline is None else deadline.remaining_s()
+        # The artifact gates: without an orchestrator there is no Cedar decision, so nothing is shown.
+        include_sql, include_sparql = (
+            _orchestrator.artifact_gates_for(request) if _orchestrator is not None else (False, False)
+        )
+        trace = trace if trace is not None else TraceCollector()
+        response = await structured_request.resolve(
+            _structured_client,
+            request,
+            call,
+            authorization,
+            trace,
+            budget,
+            include_sql=include_sql is True,
+            include_sparql=include_sparql is True,
+        )
+        if _orchestrator is None:
+            return response
+        # The engine's rows are not validated: recorded, and withheld under blocking.
+        return await _orchestrator.guard_unvalidated_answer(response, request.options, request.namespace, trace)
+
+    return resolve
 
 
 async def _bind_namespace_label_preference(
@@ -1285,7 +1971,7 @@ async def _authorize_namespace_access(
         back so the query path can reuse it instead of resolving a second time.
         ``(None, error_dict)`` when rejected — the caller must yield ``error_dict``
         and stop. A policy deny is a 403; an inability to evaluate the policy
-        (grant lookup failed) is a retryable 502, so a transient DynamoDB fault
+        (grant lookup failed) is a retryable 503, so a transient DynamoDB fault
         is not reported to every caller as a permissions change.
     """
     upstream_user_id, upstream_groups = resolve_principal(payload_profile, jwt_user_id, jwt_email, jwt_groups)
@@ -1294,13 +1980,23 @@ async def _authorize_namespace_access(
         resolved = await asyncio.to_thread(
             resolve_profile, upstream_user_id, upstream_groups, namespace=namespace, email=jwt_email
         )
+    except GrantUnreadableError as exc:
+        # The grant exists but can't be read: fail closed (503), as metric-service's strict mode does, so a malformed
+        # grant is never read as no restriction. The EMF line names the metric the metric API's grant-read alarm
+        # watches, but it reaches that alarm only if CloudWatch extracts EMF from this runtime's log group, which is
+        # not shown.
+        logger.warning("metric_grant_read_failed", namespace=namespace, request_id=request_id, exc_info=True)
+        emit_metric("COA/MetricService", "MetricGrantReadFailed", 1, unit="Count")
+        return None, exc.to_dict(request_id)
     except Exception:
         # A grant-lookup failure must never widen access — reject rather than
         # dispatch retrieval with an unresolved (empty) profile. Reported as a
-        # retryable 502 (not 403) because the caller's permissions are unknown,
-        # not denied: a DynamoDB blip must not look like mass access revocation.
+        # retryable 503 because the caller's permissions are unknown,
+        # not denied: a DynamoDB blip must not look like mass access revocation. Counted on the grant-read metric
+        # all the same, so a throttled grant table is counted, not only logged.
         logger.warning("namespace_authz_resolve_failed", namespace=namespace, request_id=request_id, exc_info=True)
-        return None, DataSourceUnavailableError("Unable to verify access").to_dict(request_id)
+        emit_metric("COA/MetricService", "MetricGrantReadFailed", 1, unit="Count")
+        return None, GrantUnreadableError("Unable to verify access").to_dict(request_id)
 
     gate_profile: dict[str, Any] = {}
     resolved.inject_into(gate_profile)
@@ -1314,7 +2010,23 @@ async def _authorize_namespace_access(
         )
         return None, AccessDeniedError(decision.reason or "not permitted to query this namespace").to_dict(request_id)
 
+    try:
+        async with asyncio.timeout(10):
+            resolved.metric_name_aliases = await resolve_names(resolved.allowed_metrics, namespace, _metric_grant_graph)
+    except Exception:
+        logger.warning("metric_grant_name_resolution_failed", namespace=namespace, request_id=request_id, exc_info=True)
+        emit_metric("COA/MetricService", "MetricGrantReadFailed", 1, unit="Count")
+        return None, GrantUnreadableError("Unable to verify current metric permissions").to_dict(request_id)
     return resolved, None
+
+
+async def _resolve_unscoped_profile(user_id: str, groups: list[str], namespace: str, email: str) -> ResolvedProfile:
+    """The caller's profile when no namespace gate ran; a failed grant read is counted, as the gate counts its own."""
+    try:
+        return await asyncio.to_thread(resolve_profile, user_id, groups, namespace=namespace, email=email)
+    except Exception:
+        emit_metric("COA/MetricService", "MetricGrantReadFailed", 1, unit="Count")
+        raise
 
 
 @app.entrypoint
@@ -1332,8 +2044,11 @@ async def invoke(payload: dict, context=None):
     """
     logger.info("invoke_entry", has_context=context is not None, payload_keys=list(payload.keys()) if payload else [])
 
+    action = payload.get("action")
     try:
         await _ensure_initialized()
+        if action not in _ISOLATED_ACTIONS:
+            await _ensure_query_path_initialized()
     except Exception as e:
         logger.error("invoke_init_failed", error=str(e))
         yield {"error": "InternalError", "message": "Initialization failed", "statusCode": 500}
@@ -1344,13 +2059,28 @@ async def invoke(payload: dict, context=None):
         return
 
     request_id = payload.get("requestId") or str(uuid.uuid4())
+    # A scope is bound below only for a namespace request; never inherit one.
+    unbind_run_scope()
 
     # See identity.py for the full trust model explanation.
     _jwt_user_id, _jwt_email, _jwt_groups = extract_jwt_identity(context)
     if not context:
         logger.info("invoke_no_context", payload_keys=list(payload.keys()))
+    # Every action acts for a caller: without a token identity there is none, unless a
+    # local run (ALLOW_BODY_IDENTITY=true) lets the body name one.
+    if not (_jwt_user_id or _jwt_email) and not body_identity_allowed():
+        logger.warning("invoke_no_identity", action=action, request_id=request_id)
+        if payload.get("stream"):  # the Playground reads only typed SSE events
+            yield SSEEmitter(request_id).format_error("Unauthorized", "A signed-in identity is required", 401)
+        else:
+            yield {
+                "error": "Unauthorized",
+                "message": "A signed-in identity is required",
+                "requestId": request_id,
+                "statusCode": 401,
+            }
+        return
 
-    action = payload.get("action")
     if action == "getRecentSession" and _session_metadata:
         user_id = resolve_user_id(payload, _jwt_user_id, _jwt_email)
         if not user_id:
@@ -1363,8 +2093,16 @@ async def invoke(payload: dict, context=None):
             return
         recent = await handle_get_recent_session(payload, request_id, user_id, _session_metadata, _session_manager)
         if recent.get("messages"):
-            vis = await _replay_visibility(payload, recent.get("namespace", ""), _jwt_user_id, _jwt_email, _jwt_groups)
-            recent["messages"] = scrub_session_messages(recent["messages"], vis)
+            try:
+                vis, restricted = await _replay_access(
+                    payload, recent.get("namespace", ""), _jwt_user_id, _jwt_email, _jwt_groups
+                )
+            except GrantUnreadableError as error:
+                yield error.to_dict(request_id)
+                return
+            recent["messages"] = scrub_session_messages(
+                readable_history(recent["messages"], restricted=restricted), vis
+            )
         yield recent
         return
 
@@ -1375,8 +2113,14 @@ async def invoke(payload: dict, context=None):
             namespace = payload.get("namespace", "")
             if not namespace and _session_metadata:
                 namespace = await _session_metadata.get_session_namespace(user_id, payload.get("sessionId", "")) or ""
-            vis = await _replay_visibility(payload, namespace, _jwt_user_id, _jwt_email, _jwt_groups)
-            history["messages"] = scrub_session_messages(history["messages"], vis)
+            try:
+                vis, restricted = await _replay_access(payload, namespace, _jwt_user_id, _jwt_email, _jwt_groups)
+            except GrantUnreadableError as error:
+                yield error.to_dict(request_id)
+                return
+            history["messages"] = scrub_session_messages(
+                readable_history(history["messages"], restricted=restricted), vis
+            )
         yield history
         return
 
@@ -1392,7 +2136,7 @@ async def invoke(payload: dict, context=None):
 
     if action == "deleteSession" and _session_metadata:
         user_id = resolve_user_id(payload, _jwt_user_id, _jwt_email)
-        yield await handle_delete_session(payload, request_id, user_id, _session_metadata)
+        yield await handle_delete_session(payload, request_id, user_id, _session_metadata, _session_manager)
         return
 
     # Strip injectable ROLE fields only. Keep identity fields (userId, groups,
@@ -1409,10 +2153,27 @@ async def invoke(payload: dict, context=None):
         try:
             payload["query"] = validate_query_text(payload.get("query"))
         except ValueError:
+            yield _invalid_payload(
+                [{"field": "query", "type": "value_error"}], request_id, stream=bool(payload.get("stream"))
+            )
+            return
+    if action is None and payload.get("sessionId") is not None:
+        session_id = payload.get("sessionId")
+        if not isinstance(session_id, str) or not _SESSION_ID_RE.fullmatch(session_id):
+            yield _invalid_payload(
+                [{"field": "sessionId", "type": "pattern_mismatch"}], request_id, stream=bool(payload.get("stream"))
+            )
+            return
+
+    # The sparqlQuery action carries a query too: refuse a missing or oversized one
+    # before any backend call. The handler parses and checks it in full.
+    if action == "sparqlQuery":
+        sparql = payload.get("sparql")
+        if not isinstance(sparql, str) or not sparql.strip() or len(sparql) > MAX_SPARQL_CHARS:
             yield {
                 "error": "ValidationError",
                 "message": "Invalid request payload",
-                "details": [{"field": "query", "type": "value_error"}],
+                "details": [{"field": "sparql", "type": "value_error"}],
                 "requestId": request_id,
                 "statusCode": 400,
             }
@@ -1450,6 +2211,9 @@ async def invoke(payload: dict, context=None):
         if language_error is not None:
             yield language_error
             return
+        # Document readers return only committed runs.
+        if _sources_registry.available:
+            bind_run_scope(namespace, _sources_registry.run_visibility)
 
     # Single namespace admission gate (see _authorize_namespace_access). Session
     # CRUD actions returned above and are not gated (they are user-scoped). The
@@ -1498,6 +2262,9 @@ async def invoke(payload: dict, context=None):
             )
             yield scrub_graph_traverse_response(traversed, vis)
             return
+        if action == "sparqlQuery":
+            yield await _handle_sparql_query(payload, request_id, resolved_profile)
+            return
     except ServeError as e:
         yield e.to_dict(request_id)
         return
@@ -1511,15 +2278,24 @@ async def invoke(payload: dict, context=None):
         )
     except ValidationError as e:
         logger.info("invoke_validation_error", errors=e.error_count(), request_id=request_id)
-        yield {
-            "error": "ValidationError",
-            "message": "Invalid request payload",
-            "details": _format_validation_errors(e),
-            "requestId": request_id,
-            "statusCode": 400,
-        }
+        yield _invalid_payload(_format_validation_errors(e), request_id, stream=bool(payload.get("stream")))
         return
 
+    # The optional structured request (a Playground sample prompt) is answered by the
+    # EvaluateMetrics route instead of the tiers; a body without it resolves as before.
+    try:
+        structured_call = structured_request.structured_call(payload)
+    except ValueError:
+        yield _invalid_payload(
+            [{"field": structured_request.FIELD, "type": "type_error"}], request_id, stream=bool(payload.get("stream"))
+        )
+        return
+    resolve = _request_resolver(structured_call, context)
+
+    # JWT identity is authoritative when present. The request
+    # body is attacker-controlled for direct callers (Playground SSE), so we must
+    # NOT trust profile.userId/groups over the cryptographically-validated JWT.
+    # profile.* values are only used as fallback when no JWT is forwarded.
     upstream_user_id, upstream_groups = resolve_principal(request.profile, _jwt_user_id, _jwt_email, _jwt_groups)
     _reserved_keys = (
         "userId",
@@ -1551,15 +2327,14 @@ async def invoke(payload: dict, context=None):
         # request), so this is the non-namespace-scoped fallback. Threaded for the
         # same reason as the gate's own lookup: resolve_profile does blocking
         # DynamoDB I/O and must not run on the event loop.
-        resolved = await asyncio.to_thread(
-            resolve_profile, upstream_user_id, upstream_groups, namespace=request.namespace, email=_jwt_email
-        )
+        resolved = await _resolve_unscoped_profile(upstream_user_id, upstream_groups, request.namespace, _jwt_email)
         resolved.inject_into(request.profile)
 
     logger.info(
         "invoke",
         namespace=request.namespace,
         query_length=len(request.query),
+        structured=structured_call is not None,
         request_id=request_id,
     )
 
@@ -1571,17 +2346,28 @@ async def invoke(payload: dict, context=None):
     # resolve path (merge_contextvars) carry it without threading it through.
     structlog.contextvars.bind_contextvars(request_id=request_id)
     try:
+        session_user_id = _jwt_user_id or upstream_user_id
         if not stream_mode:
-            async for event in _handle_blocking_query(request, request_id):
+            async for event in _handle_blocking_query(
+                request, request_id, resolve, payload=payload, session_user_id=session_user_id
+            ):
                 yield event
             return
 
-        session_user_id = _jwt_user_id or upstream_user_id
-        async for event in _handle_streaming_query(payload, request, request_id, session_user_id):
-            yield event
+        try:
+            async for event in _handle_streaming_query(payload, request, request_id, session_user_id, resolve):
+                yield event
+        except Exception as exc:
+            # Last-resort terminal event. _stream_query emits a terminal
+            # done/error on every known path; this guards any unforeseen escape
+            # so the client always receives a terminal SSE error event instead
+            # of a silently truncated stream.
+            logger.error("sse_stream_unhandled", request_id=request_id, error_type=type(exc).__name__, exc_info=True)
+            yield SSEEmitter(request_id).format_error("InternalError", "Query resolution failed", 500)
     finally:
         structlog.contextvars.unbind_contextvars("request_id")
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=8080)
+    # A local run that trusts the body (ALLOW_BODY_IDENTITY) listens on this machine only.
+    app.run(host="127.0.0.1" if body_identity_allowed() else "0.0.0.0", port=8080)

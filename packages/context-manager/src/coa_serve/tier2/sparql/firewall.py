@@ -41,7 +41,8 @@ Rules:
   caller gives ``query_timeout_ms``, the query's WHERE group carries Neptune's
   ``queryTimeout`` hint, so the store aborts the query itself. The query may name no
   Neptune hint of its own, so this one is the only one; the short ``CONSTRUCT WHERE``
-  form, whose pattern is its template, is refused.
+  form, whose pattern is its template, is refused. Without an engine deadline, unbounded
+  property paths (``*`` or ``+``) are refused and regex operations require short literal patterns.
 
 F2 and F5 are each checked three ways, and any one refuses: on the algebra, on the
 parse tree, and on the query text itself (a ``SERVICE`` keyword anywhere; a
@@ -66,6 +67,7 @@ import structlog
 from coa_common.sparql_config import NAMED_GRAPH_IRI_RE
 from pyparsing import ParseResults
 from rdflib import BNode, Literal, URIRef, Variable
+from rdflib.namespace import XSD
 from rdflib.paths import AlternativePath, InvPath, MulPath, NegatedPath, SequencePath
 from rdflib.plugins.sparql import prepareQuery
 from rdflib.plugins.sparql.algebra import translatePName, translatePrologue, traverse
@@ -311,7 +313,7 @@ def _matching_brace(masked: str, open_at: int) -> int:
     raise UnsafeSPARQLError(FirewallRule.FAIL_CLOSED, "Unbalanced braces in SPARQL")
 
 
-def _field(node: CompValue | None, key: str):
+def _field(node: dict | None, key: str):
     """``node[key]``, or ``None`` when absent.
 
     Not ``CompValue.get``: for a missing key it falls back to variable lookup and
@@ -446,8 +448,9 @@ class SPARQLFirewall:
         if _names_a_hint(text, algebra):
             raise UnsafeSPARQLError(FirewallRule.WORK_BOUND, "Engine query hints are not allowed")
         _refuse_escapes_outside_literals(text)  # F4: names must be compared as the engine reads them
-        _refuse_relative_iris(text)  # F4: so must IRIs
-        _refuse_repeated_prefix_labels(text)  # F4: and prefixed names
+        tree = _tree_of(text)
+        _refuse_repeated_prefix_labels(tree)
+        submitted = _check_iris(tree)
         self._check_patterns(text, algebra, named_graph, submitted=True)  # F5, F2, F4
         if form == QueryForm.DESCRIBE:
             raise UnsafeSPARQLError(
@@ -466,6 +469,7 @@ class SPARQLFirewall:
             _check_denied_predicates(algebra, denied_predicates)  # F7, on the algebra
             # and on the parse tree, which keeps the patterns rdflib's translation can lose
             _check_denied_predicates(_expanded_tree(_tree_of(text)), denied_predicates)
+        _check_work_bound(submitted, query_timeout_ms)
         if query_timeout_ms is not None:
             text = self._with_timeout(text, form, named_graph, limit, query_timeout_ms)  # F6
         variables = tuple(str(v) for v in _field(algebra, "PV") or []) if form == QueryForm.SELECT else ()
@@ -588,7 +592,13 @@ class SPARQLFirewall:
         if brace is None:
             raise UnsafeSPARQLError(FirewallRule.FAIL_CLOSED, "WHERE group not found")
         hint = _timeout_hint(timeout_ms)
-        hinted = f"{text[: brace + 1]} {hint} {text[brace + 1 :]}"
+        where = _field(_tree_of(text)[1], "where")
+        if isinstance(where, CompValue) and where.name == "SubSelect":
+            # SPARQL's whole-group SubSelect admits no sibling triple. Nest it in a group before adding the hint.
+            close = _matching_brace(masked, brace)
+            hinted = f"{text[: brace + 1]} {hint} {{{text[brace + 1 : close]}}}{text[close:]}"
+        else:
+            hinted = f"{text[: brace + 1]} {hint} {text[brace + 1 :]}"
         algebra = _algebra_of(hinted)
         if algebra is None or algebra.name != form.value:
             raise UnsafeSPARQLError(FirewallRule.FAIL_CLOSED, "Query with the timeout does not parse")
@@ -642,7 +652,7 @@ class SPARQLFirewall:
         if algebra.name != form.value:
             raise UnsafeSPARQLError(FirewallRule.FAIL_CLOSED, "Rewritten query changed form")
         _refuse_escapes_outside_literals(text)
-        _refuse_relative_iris(text)
+        _check_iris(_tree_of(text))
         cls._check_patterns(text, algebra, named_graph)  # F5, F2, F4
         cls._check_scope(algebra, named_graph)
         cls._check_bound(algebra, limit)  # F3
@@ -685,32 +695,78 @@ _SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
 _DOT_SEGMENT_RE = re.compile(r"/\.\.?(?:/|#|\?|$)")
 
 
-def _refuse_relative_iris(text: str) -> None:
+def _check_iris(tree: ParseResults) -> CompValue:
     """Refuse BASE, IRIs without a scheme and IRIs with dot segments, read from the parse tree.
 
     A relative IRI resolves against a base the checks never compare, and an engine that removes
     dot segments reads ``x/../o#title`` as ``o#title``. Read from the parse tree, so words such as
     ``base:name`` and comparisons such as ``?n<5&&?m>3`` are not mistaken for either.
     """
-    tree = _tree_of(text)
     prologue = tree[0] if len(tree) else []
     if any(isinstance(decl, CompValue) and decl.name == "Base" for decl in prologue):
         raise UnsafeSPARQLError(FirewallRule.FAIL_CLOSED, "BASE is not allowed")
     for iri in _iris(tree):
         if not _SCHEME_RE.match(iri):
             raise UnsafeSPARQLError(FirewallRule.FAIL_CLOSED, "Relative IRIs are not allowed")
-    for iri in _iris(_expanded_tree(tree)):
+    expanded = _expanded_tree(tree)
+    for iri in _iris(expanded):
         if _DOT_SEGMENT_RE.search(iri):
             raise UnsafeSPARQLError(FirewallRule.FAIL_CLOSED, "IRIs with dot segments are not allowed")
+    return expanded
 
 
-def _refuse_repeated_prefix_labels(text: str) -> None:
+_REGEX_METACHARACTERS = frozenset(r"\.^$*+?{}[]()|")
+
+
+def _string_argument(node: CompValue, key: str) -> str | None:
+    # Only unwrap the precedence groups surrounding a plain literal, never an expression operator.
+    value = _field(node, key)
+    for group in ("ConditionalOr", "ConditionalAnd", "Relational", "Additive", "Multiplicative"):
+        if isinstance(value, CompValue) and value.name == group + "Expression" and value.keys() == {"expr"}:
+            value = value["expr"]
+    return (
+        str(value)
+        if isinstance(value, Literal) and not value.language and value.datatype in (None, XSD.string)
+        else None
+    )
+
+
+def _literal_regex(node: CompValue) -> bool:
+    pattern = _string_argument(node, "pattern")
+    flags = _string_argument(node, "flags") if "flags" in node else ""
+    if pattern is None or flags is None or len(flags) > 4 or set(flags) - set("imsx"):
+        return False
+    literal = pattern.removeprefix("^").removesuffix("$")
+    if not (0 < len(literal) <= 128 and literal.isprintable()) or _REGEX_METACHARACTERS.intersection(literal):
+        return False
+    if "x" in flags and ("#" in literal or any(char.isspace() for char in literal)):
+        return False
+    if node.name == "Builtin_REPLACE":
+        replacement = _string_argument(node, "replacement")
+        return (
+            replacement is not None and len(replacement) <= len(literal) and not {"$", "\\"}.intersection(replacement)
+        )
+    return True
+
+
+def _check_work_bound(tree: CompValue, timeout_ms: int | None) -> None:
+    if timeout_ms is not None:
+        if type(timeout_ms) is not int or timeout_ms < 1:
+            raise UnsafeSPARQLError(FirewallRule.WORK_BOUND, "The server-side timeout must be positive milliseconds")
+        return
+    for node in _walk(tree):
+        if node.name == "PathElt" and _field(node, "mod") in ("*", "+"):
+            raise UnsafeSPARQLError(FirewallRule.WORK_BOUND, "Unbounded property paths require a server-side timeout")
+        if node.name in {"Builtin_REGEX", "Builtin_REPLACE"} and not _literal_regex(node):
+            raise UnsafeSPARQLError(FirewallRule.WORK_BOUND, "This regex operation requires a server-side timeout")
+
+
+def _refuse_repeated_prefix_labels(tree: ParseResults) -> None:
     """Refuse a prologue that declares one prefix label twice.
 
     rdflib keeps the last declaration and an engine may keep the first, so the checks and the
     engine could expand ``ex:title`` to different IRIs.
     """
-    tree = _tree_of(text)
     labels = [decl.get("prefix") or "" for decl in (tree[0] if len(tree) else []) if decl.name == "PrefixDecl"]
     if len(labels) != len(set(labels)):
         raise UnsafeSPARQLError(FirewallRule.FAIL_CLOSED, "A prefix label declared twice is not allowed")

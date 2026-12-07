@@ -1,0 +1,3 @@
+# Existential quantifiers: "any activity" names a concept with no value (a no-op).
+any
+every

@@ -28,6 +28,15 @@ vi.mock("../api-hooks/use-source-name-by-id", () => ({
   useSourceNameById: () => new Map<string, string>(),
 }));
 
+// The detail page also reads the Evaluate catalog and the Definition text.
+vi.mock("../api-hooks/use-evaluate-metrics", () => ({
+  useEvaluateCatalog: () => ({ data: undefined }),
+}));
+vi.mock("../api-hooks/use-graph-definitions", () => ({
+  definitionTextPath: () => "",
+  useDefinitionText: () => ({ data: undefined }),
+}));
+
 function storedMetric(extra: Record<string, unknown> = {}) {
   return {
     name: "revenue_total",

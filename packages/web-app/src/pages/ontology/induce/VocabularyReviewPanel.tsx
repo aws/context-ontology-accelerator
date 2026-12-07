@@ -303,7 +303,10 @@ export function VocabularyReviewPanel({
         ? t("Add language to {term}", { term: termName(action.concept) })
         : t("Add variant to {term}", { term: termName(action.concept) });
 
-  const canApply = !stale && draftValue.trim().length > 0;
+  // The page can make the proposal read-only while the dialog is open (an
+  // accept finishes, or the Ontology designer takes over the proposal), and
+  // the panel's own buttons are gone by then; Apply stops as well.
+  const canApply = !isReadOnly && !stale && draftValue.trim().length > 0;
 
   const submitOnEnter = (event: CustomEvent<EnterKeyDetail>) => {
     if (isSubmitEnter(event.detail)) submit();
@@ -402,7 +405,14 @@ export function VocabularyReviewPanel({
           }
         >
           <SpaceBetween size="s">
-            {stale && (
+            {isReadOnly && (
+              <Alert type="warning">
+                {t(
+                  "This proposal can no longer be edited here. Close this dialog.",
+                )}
+              </Alert>
+            )}
+            {stale && !isReadOnly && (
               <Alert type="warning">
                 {t(
                   "The proposal changed while this dialog was open. Close it and try again.",

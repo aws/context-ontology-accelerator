@@ -9,13 +9,17 @@ this module performs the full acceptance pipeline that is shared by:
 
   - ``POST /ontologies/import`` (file upload)
   - ``POST /ontologies/import-from-url`` (URL fetch)
-  - ``POST /ontology/proposals/{id}/accept`` (inducer output)
+  - foundational-ontology loads
+
+Proposal accept does not use it: accept publishes an ontology version, and a
+deployment (:mod:`coa_ontology.versions.deploy`) materializes it, reusing this
+module's projection and embedding helpers.
 
 Pipeline steps (see :func:`ingest_ontology` for details):
 
   1. Parse the payload with rdflib, resolving the actual format.
   2. Resolve the ontology's identifier (``ontology_id``) — the value
-     comes from the caller when known (proposal accept, explicit
+     comes from the caller when known (foundational load, explicit
      import with ``uri=...``) or is derived from the Turtle's
      ``owl:Ontology`` subject.
   3. (Optional) Run tier-1 validators on the parsed graph.
@@ -34,20 +38,29 @@ callers can echo the summary in HTTP responses without re-deriving it.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
 import time
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from collections.abc import Callable, Container, Iterable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
 import defusedxml
 import rdflib.plugins.parsers.rdfxml as _rdfxml_parser
+import rdflib.plugins.shared.jsonld.context as _jsonld_context
 from coa_common import DEFAULT_EMBED_MODEL_ID
-from coa_common.constants import IMPORT_VOCAB_URI, VOCAB_URI, StructuredBackend
-from coa_common.sparql_config import graph_sources_enabled
+from coa_common.constants import (
+    GOVERNED_VOCAB_URI,
+    IMPORT_VOCAB_URI,
+    VOCAB_URI,
+    StructuredBackend,
+    is_reserved_ontology_id,
+    split_sql_ident_path,
+)
+from coa_common.ontology_class_text import FIELD_SEPARATOR, TABLE_FIELD, class_text_field
 from defusedxml.expatreader import DefusedExpatParser
 from rdflib import OWL, RDF, RDFS, Graph, Namespace, URIRef
 from rdflib.collection import Collection
@@ -318,6 +331,60 @@ class IngestParseError(IngestError):
     """Payload was not valid RDF in the declared / detected format. → 422."""
 
 
+class RemoteJsonLdContextError(IngestParseError):
+    """A JSON-LD payload names a context to load from elsewhere. → 422."""
+
+
+# ── Security: JSON-LD contexts by reference (SSRF, CWE-918) ─────
+# rdflib's JSON-LD parser loads every @context given by reference (an IRI or a
+# path, alone or in a list, at any depth, scoped contexts included) and every
+# @import, over the network or from a local file. That read has none of the
+# fetch route's public-address check, address pinning or size cap, so a payload
+# could make the engine call an internal endpoint or read a file. Only inline
+# contexts may parse; rdflib has no switch for this (its security notes say
+# resources referenced by @context values will be loaded). The check below gives
+# the caller a clear refusal; the loader override after it is the guarantee for
+# any shape the check might not foresee.
+def _context_references(value: Any) -> Iterable[str]:
+    """Every string in an @context value, through lists at any depth, as rdflib reads them."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, str):
+            yield item
+
+
+def refuse_remote_jsonld_contexts(text: str) -> None:
+    """Raise RemoteJsonLdContextError if parsing ``text`` as JSON-LD would load another document."""
+    try:
+        document = json.loads(text)
+    except ValueError:
+        return  # not JSON: the JSON-LD parse itself fails, and loads nothing
+    pending: list[Any] = [document]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, list):
+            pending.extend(node)
+        elif isinstance(node, dict):
+            for key, value in node.items():
+                if key == "@import":
+                    raise RemoteJsonLdContextError("JSON-LD @import is not supported: inline the context")
+                if key == "@context" and any(True for _ in _context_references(value)):
+                    raise RemoteJsonLdContextError("A JSON-LD @context given by reference is not supported: inline it")
+                pending.append(value)
+
+
+def _refuse_context_load(*_args: Any, **_kwargs: Any) -> Any:
+    raise RemoteJsonLdContextError("A JSON-LD @context given by reference is not supported: inline it")
+
+
+# rdflib's JSON-LD context module fetches every referenced context through this one
+# name (the parser reads the document itself through its own import, untouched).
+_jsonld_context.source_to_json = _refuse_context_load
+
+
 class IngestValidationError(IngestError):
     """Tier-1 validation found blocking issues. → 422.
 
@@ -366,7 +433,32 @@ class IngestMetadata:
     platform_foundational: bool = False
 
 
-def _class_datasource_map_from_r2rml(r2rml_content: bytes | str | None) -> dict[str, str]:
+_RR = Namespace("http://www.w3.org/ns/r2rml#")
+
+
+def _parse_r2rml(r2rml_content: bytes | str | Graph | None, what: str) -> Graph | None:
+    """Parse an R2RML mapping; None when there is none or it does not parse (logged, never raised).
+
+    A mapping that is already parsed is returned as it is, so a caller that derives several
+    things from one mapping parses it once and hands the graph to each helper below.
+    """
+    if isinstance(r2rml_content, Graph):
+        return r2rml_content
+    if not r2rml_content:
+        return None
+    text = r2rml_content.decode("utf-8") if isinstance(r2rml_content, bytes) else r2rml_content
+    if not text.strip():
+        return None
+    try:
+        rg = Graph()
+        rg.parse(data=text, format="turtle")
+    except Exception as e:  # noqa: BLE001 (malformed R2RML must not fail ingest)
+        log.warning("r2rml parse failed while deriving %s: %s", what, e)
+        return None
+    return rg
+
+
+def _class_datasource_map_from_r2rml(r2rml_content: bytes | str | Graph | None) -> dict[str, str]:
     """Map each R2RML-mapped class URI → its datasource-id, parsed from R2RML.
 
     Traversal (per the R2RML the inducer emits)::
@@ -407,21 +499,12 @@ def _class_datasource_map_from_r2rml(r2rml_content: bytes | str | None) -> dict[
     Returns an empty dict when ``r2rml_content`` is None/empty or unparseable
     (fail-soft: a class with no derivable mapping is simply treated as unmapped).
     """
-    if not r2rml_content:
-        return {}
-    text = r2rml_content.decode("utf-8") if isinstance(r2rml_content, bytes) else r2rml_content
-    if not text.strip():
+    rg = _parse_r2rml(r2rml_content, "class-to-datasource map")
+    if rg is None:
         return {}
 
-    rr = Namespace("http://www.w3.org/ns/r2rml#")
+    rr = _RR
     scl = Namespace(VOCAB_URI)
-    try:
-        rg = Graph()
-        rg.parse(data=text, format="turtle")
-    except Exception as e:  # noqa: BLE001 — malformed R2RML must not fail ingest
-        log.warning("r2rml parse failed while deriving class→datasource map: %s", e)
-        return {}
-
     mapping: dict[str, str] = {}
     for tmap in rg.subjects(RDF.type, rr.TriplesMap):
         ds_id = str(rg.value(tmap, scl.datasourceId) or "")
@@ -438,92 +521,288 @@ def _class_datasource_map_from_r2rml(r2rml_content: bytes | str | None) -> dict[
     return mapping
 
 
-def _unquote_sql_identifier(literal: str) -> str:
-    """Bare name of a possibly schema-qualified, SQL-delimited identifier.
+def _pom_predicates(rg: Graph, pom: Any) -> list[str]:
+    """The properties a PredicateObjectMap maps: ``rr:predicate``, and the ``rr:constant`` of ``rr:predicateMap``."""
+    named = [str(p) for p in rg.objects(pom, _RR.predicate)]
+    return named + [str(c) for pm in rg.objects(pom, _RR.predicateMap) for c in rg.objects(pm, _RR.constant)]
 
-    ``"orders"`` -> ``orders``; ``"sales"."orders"`` -> ``orders``; ``a""b`` keeps
-    its escaped quote as ``a"b``. The last dotted segment is returned because the
-    NL->SQL context has always named a table by its bare name (the serve side keys
-    routing on it and qualifies per data source itself).
+
+def _mapped_predicates_from_r2rml(r2rml_content: bytes | str | Graph | None) -> set[str]:
+    """Return every property some PredicateObjectMap of the R2RML maps.
+
+    A property is mapped when an ``rr:predicateObjectMap`` names it with
+    ``rr:predicate``, or with an ``rr:predicateMap`` whose ``rr:constant`` is the
+    property. :func:`projection_specs` marks an attribute or relationship that is not
+    in this set when one of its domains (or, for a relationship, one of its ranges) is
+    mapped. Empty
+    when there is no R2RML or it does not parse.
     """
-    segments: list[str] = []
-    buf: list[str] = []
-    quoted = False
-    i = 0
-    while i < len(literal):
-        ch = literal[i]
-        if ch == '"':
-            if quoted and i + 1 < len(literal) and literal[i + 1] == '"':
-                buf.append('"')
-                i += 2
-                continue
-            quoted = not quoted
-        elif ch == "." and not quoted:
-            segments.append("".join(buf))
-            buf = []
-        else:
-            buf.append(ch)
-        i += 1
-    segments.append("".join(buf))
-    return segments[-1].strip()
+    rg = _parse_r2rml(r2rml_content, "mapped predicates")
+    if rg is None:
+        return set()
+    return {p for pom in set(rg.objects(None, _RR.predicateObjectMap)) for p in _pom_predicates(rg, pom)}
 
 
-def _physical_names_from_r2rml(r2rml_content: bytes | str | None) -> tuple[dict[str, str], dict[str, str]]:
-    """Physical table and column names the R2RML maps each class and property to.
+def _bare_sql_name(literal: Any) -> str:
+    """The unquoted last segment of an ``rr:tableName`` or ``rr:column`` (``"sales"."orders"`` gives ``orders``).
 
-    Returns ``(class URI -> bare table name, property URI -> column name)``. Only
-    unambiguous entries are returned:
-
-    * a class backed by ``rr:sqlQuery`` (no ``rr:tableName``) is left out — it is a
-      derived relation, not a table NL->SQL can name;
-    * a class mapped to more than one distinct table, or a property mapped to more
-      than one distinct column, is left out rather than pinned to an arbitrary one.
-
-    Callers fall back to the OWL label for anything not in the maps, which is the
-    behaviour before this existed. Fail-soft like
-    :func:`_class_datasource_map_from_r2rml`: unparseable R2RML yields empty maps.
+    Stripped: whitespace around a name or around its qualifying dot (``"sales" . "orders"``) is the
+    mapping's layout, not part of the identifier, and these names are written into the documents and
+    into ``coa:physicalName`` as they are.
     """
-    if not r2rml_content:
-        return {}, {}
-    text = r2rml_content.decode("utf-8") if isinstance(r2rml_content, bytes) else r2rml_content
-    if not text.strip():
-        return {}, {}
-    rr = Namespace("http://www.w3.org/ns/r2rml#")
-    try:
-        rg = Graph()
-        rg.parse(data=text, format="turtle")
-    except Exception as e:  # noqa: BLE001 — malformed R2RML must not fail ingest
-        log.warning("r2rml parse failed while deriving physical names: %s", e)
-        return {}, {}
+    return split_sql_ident_path(str(literal))[-1].strip()
 
-    tables: dict[str, set[str]] = {}
-    columns: dict[str, set[str]] = {}
-    for tmap in rg.subjects(RDF.type, rr.TriplesMap):
-        table = ""
-        for logical in rg.objects(tmap, rr.logicalTable):
-            name = rg.value(logical, rr.tableName)
-            if name is not None:
-                table = _unquote_sql_identifier(str(name))
-        for subj_map in rg.objects(tmap, rr.subjectMap):
-            for cls_uri in rg.objects(subj_map, rr["class"]):
-                tables.setdefault(str(cls_uri), set()).add(table)
-        for pom in rg.objects(tmap, rr.predicateObjectMap):
-            predicates = list(rg.objects(pom, rr.predicate))
-            for pmap in rg.objects(pom, rr.predicateMap):
-                const = rg.value(pmap, rr.constant)
-                if const is not None:
-                    predicates.append(const)
-            for omap in rg.objects(pom, rr.objectMap):
-                column = rg.value(omap, rr.column)
-                if column is None:
-                    continue
-                for pred in predicates:
-                    columns.setdefault(str(pred), set()).add(_unquote_sql_identifier(str(column)))
 
-    # "" in a class's set means one of its TriplesMaps has no rr:tableName (rr:sqlQuery).
-    class_tables = {cls: next(iter(names)) for cls, names in tables.items() if len(names) == 1 and "" not in names}
-    prop_columns = {prop: next(iter(cols)) for prop, cols in columns.items() if len(cols) == 1 and next(iter(cols))}
-    return class_tables, prop_columns
+@dataclass(frozen=True)
+class PhysicalNames:
+    """The tables and columns an R2RML mapping reads, keyed by the class each TriplesMap maps.
+
+    ``tables`` holds, per class IRI, the table of each of its TriplesMaps: the
+    unquoted last segment of ``rr:tableName`` (the form ``logical_table_names``
+    writes), or ``""`` for a map with no ``rr:tableName``. ``columns`` holds, per
+    class IRI, every property its TriplesMaps map, with the unquoted ``rr:column``
+    of the object map, or ``""`` when the object map reads no column (a join, an
+    IRI template). ``property_columns`` holds, per property IRI, the unquoted
+    column of every PredicateObjectMap that maps it, with ``""`` for one whose
+    object reads no column. ``joins`` holds, per class IRI, every relationship its
+    TriplesMaps map through a join (``rr:parentTriplesMap``), with the classes of
+    the joined maps, and ``property_classes``, per property IRI, the classes whose
+    TriplesMaps map it: where the mapping puts a property, which a domain or range
+    moved up to a parent no longer says.
+    """
+
+    tables: dict[str, set[str]] = field(default_factory=dict)
+    columns: dict[str, dict[str, str]] = field(default_factory=dict)
+    property_columns: dict[str, set[str]] = field(default_factory=dict)
+    joins: dict[str, dict[str, set[str]]] = field(default_factory=dict)
+    property_classes: dict[str, set[str]] = field(default_factory=dict)
+
+    def table_of(self, class_iri: str) -> str:
+        """The table of a class read from exactly one table, else ``""``."""
+        tables = self.tables.get(class_iri, set())
+        return next(iter(tables)) if len(tables) == 1 else ""
+
+    def column_of(self, property_iri: str) -> str:
+        """The column of a property all of whose PredicateObjectMaps read that one column, else ``""``."""
+        columns = self.property_columns.get(property_iri, set())
+        return next(iter(columns)) if len(columns) == 1 else ""
+
+    def joined_classes(self, property_iri: str) -> set[str]:
+        """The classes of the maps the joins of a relationship reach, from every class that maps it."""
+        return {
+            target
+            for cls in self.property_classes.get(property_iri, ())
+            for target in self.joins.get(cls, {}).get(property_iri, ())
+        }
+
+
+def _physical_names_from_r2rml(r2rml_content: bytes | str | Graph | None) -> PhysicalNames:
+    """Read the physical table and column names of every mapped class from the R2RML.
+
+    The NL-to-SQL class documents (:func:`_accumulate_embeddings`) name tables and
+    columns this way, so a label edit cannot rename the table or column the SQL
+    writer uses, and deploy writes the same names into the graph as
+    ``coa:physicalName`` (:func:`projection_specs`). Empty when there is no R2RML or
+    it does not parse.
+
+    A logical table that is an ``rr:sqlQuery`` names no table, since a derived
+    relation is not a table NL-to-SQL can name, and a class read from several tables
+    or a property read from several columns names none either rather than one of
+    them arbitrarily; such a term keeps its label.
+    """
+    names = PhysicalNames()
+    rg = _parse_r2rml(r2rml_content, "physical names")
+    if rg is None:
+        return names
+    reads: dict[Any, tuple[set[str], list[str]]] = {}
+
+    def read_by(pom: Any) -> tuple[set[str], list[str]]:
+        """The columns a PredicateObjectMap's object reads (``""`` for one that reads none) and what it maps."""
+        if pom not in reads:
+            read: set[str] = set()
+            for om in rg.objects(pom, _RR.objectMap):
+                read |= {_bare_sql_name(c) for c in rg.objects(om, _RR.column)} or {""}
+            if not read or (pom, _RR.object, None) in rg:
+                read.add("")  # a constant object reads no column
+            reads[pom] = (read, _pom_predicates(rg, pom))
+        return reads[pom]
+
+    for tmap in rg.subjects(RDF.type, _RR.TriplesMap):
+        classes = {str(c) for sm in rg.objects(tmap, _RR.subjectMap) for c in rg.objects(sm, _RR["class"])}
+        if not classes:
+            continue
+        tables = sorted(
+            _bare_sql_name(t) for lt in rg.objects(tmap, _RR.logicalTable) for t in rg.objects(lt, _RR.tableName)
+        )
+        columns: dict[str, str] = {}
+        joined: dict[str, set[str]] = {}
+        for pom in sorted(rg.objects(tmap, _RR.predicateObjectMap), key=str):
+            read, predicates = read_by(pom)
+            column = min(read - {""}, default="")
+            targets = {
+                str(c)
+                for om in rg.objects(pom, _RR.objectMap)
+                for parent in rg.objects(om, _RR.parentTriplesMap)
+                for sm in rg.objects(parent, _RR.subjectMap)
+                for c in rg.objects(sm, _RR["class"])
+            }
+            for predicate in predicates:
+                if not columns.get(predicate):
+                    columns[predicate] = column
+                if targets:
+                    joined.setdefault(predicate, set()).update(targets)
+        for cls in classes:
+            names.tables.setdefault(cls, set()).add(tables[0] if tables else "")
+            mapped = names.columns.setdefault(cls, {})
+            for predicate, column in columns.items():
+                if not mapped.get(predicate):
+                    mapped[predicate] = column
+                names.property_classes.setdefault(predicate, set()).add(cls)
+            for predicate, targets in joined.items():
+                names.joins.setdefault(cls, {}).setdefault(predicate, set()).update(targets)
+    # Per property across the mapping, of the TriplesMaps it types, as the pass above and the
+    # designer's check (``ops.triples_maps_of_class``) read it: an untyped node is no table of
+    # the ontology, and a column it names must not blank out a name a TriplesMap does give.
+    for tmap in rg.subjects(RDF.type, _RR.TriplesMap):
+        for pom in rg.objects(tmap, _RR.predicateObjectMap):
+            read, predicates = read_by(pom)
+            for predicate in predicates:
+                names.property_columns.setdefault(predicate, set()).update(read)
+    return names
+
+
+def schema_subjects(g: Graph) -> tuple[set[URIRef], set[URIRef], set[URIRef]]:
+    """Return the named classes, object properties and datatype properties of ``g``.
+
+    Only NAMED subjects count. Foundational ontologies like FIBO declare
+    anonymous (blank-node) class expressions (anonymous owl:Restriction /
+    owl:unionOf constructs typed as owl:Class), which have no IRI to catalog or
+    ground against; projecting them aborted whole module ingests.
+    """
+
+    def _named(subjects: Iterable[Any]) -> set[URIRef]:
+        return {s for s in subjects if isinstance(s, URIRef)}
+
+    classes = _named(g.subjects(RDF.type, OWL.Class)) | _named(g.subjects(RDF.type, RDFS.Class))
+    dt_props = _named(g.subjects(RDF.type, OWL.DatatypeProperty))
+    obj_props = (
+        _named(g.subjects(RDF.type, OWL.ObjectProperty))
+        | _named(g.subjects(RDF.type, RDF.Property))
+        | _named(g.subjects(RDF.type, OWL.AnnotationProperty))
+        | _named(g.subjects(RDF.type, OWL.FunctionalProperty))
+    ) - dt_props
+    return classes, obj_props, dt_props
+
+
+def projection_specs(
+    g: Graph,
+    classes: set[URIRef],
+    obj_props: set[URIRef],
+    dt_props: set[URIRef],
+    class_to_datasource: dict[str, str],
+    *,
+    mapped_predicates: Container[str],
+    physical_names: PhysicalNames | None = None,
+    class_to_graphsource: dict[str, str] | None = None,
+    declared_classes: set[URIRef] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build the ``store_classes_batch`` / ``store_properties_batch`` payloads for ``g``.
+
+    Only ``classes`` get a class spec. A superclass, domain or range, and a mapped
+    domain or range, may be any class in ``declared_classes``, which defaults to
+    ``classes``: a platform foundational load catalogs only its own classes
+    (:func:`_catalog_classes`) and keeps its edges to the others.
+
+    A class is ``is_mapped`` when it is a key of ``class_to_datasource``: R2RML
+    map membership, see :func:`_class_datasource_map_from_r2rml`. An attribute
+    (``owl:DatatypeProperty``) or relationship (``owl:ObjectProperty``) is
+    ``unmapped`` when no PredicateObjectMap maps it (it is not in
+    ``mapped_predicates``, see :func:`_mapped_predicates_from_r2rml`) although one
+    of its ``rdfs:domain`` classes is mapped or, for a relationship, one of its
+    ``rdfs:range`` classes: an attribute or relationship added to a mapped class, or
+    a relationship into one, without a column or join behind it, which Tier 2 must
+    not offer. The range counts because the NL-to-SQL foreign-key walk follows a
+    relationship from both ends. Other property kinds (a term typed only
+    ``rdf:Property``, ``owl:AnnotationProperty`` or ``owl:FunctionalProperty``) are
+    never offered to Tier 2 and are not marked, as the designer's check does not
+    list them.
+
+    A class is also ``is_mapped`` when it is a key of ``class_to_graphsource``: an
+    import bound it to a graph source (:func:`_class_graphsource_map_from_payload`).
+    Only such a class's spec carries ``query_backend`` and ``data_source_id``
+    (:func:`_graph_class_markers`). ``unmapped`` reads ``class_to_datasource`` alone:
+    a graph class has no R2RML, so no property is marked for being on one or
+    reaching one.
+
+    ``physical_name`` is the name ``physical_names`` (:func:`_physical_names_from_r2rml`)
+    gives a class read from exactly one table (that table) or a datatype property
+    all of whose PredicateObjectMaps read one column (that column); ``""`` for every
+    other term, and for every term without ``physical_names``.
+
+    ``mapped_domains`` and ``mapped_ranges`` say where the mapping puts a mapped
+    attribute or relationship when its ``rdfs:domain`` or ``rdfs:range`` says
+    otherwise, as after the designer moved one up to a parent of its mapped class:
+    the classes whose TriplesMaps map it, and for a relationship the classes of the
+    maps its joins reach (``rr:parentTriplesMap``; an IRI template names none). Both
+    are empty when the domains (or ranges) are exactly those classes, so an unedited
+    induction records none. Serve's NL-to-SQL foreign-key walk places the property
+    by them, since a parent's table does not hold that column or join.
+    """
+    names = physical_names or PhysicalNames()
+    graph_map = class_to_graphsource or {}
+    edge_classes = classes if declared_classes is None else declared_classes
+
+    def any_mapped(prop_uri: URIRef, axis: URIRef) -> bool:
+        return any(str(o) in class_to_datasource for o in g.objects(prop_uri, axis))
+
+    def placed(declared: list[str], by_mapping: set[str]) -> list[str]:
+        """The classes the mapping puts a property on (or joins it to), when its domain (or range) says otherwise."""
+        among = sorted(c for c in by_mapping if URIRef(c) in edge_classes)
+        return among if among and set(declared) != set(among) else []
+
+    class_specs: list[dict[str, Any]] = [
+        {
+            "class_uri": str(cls_uri),
+            "labels": [str(o) for o in g.objects(cls_uri, RDFS.label)],
+            "comments": _definitions(g, cls_uri),
+            "super_classes": [str(o) for o in g.objects(cls_uri, RDFS.subClassOf) if o in edge_classes],
+            "is_mapped": str(cls_uri) in class_to_datasource or str(cls_uri) in graph_map,
+            "physical_name": names.table_of(str(cls_uri)),
+            # Graph markers ride only on graph classes, so a SQL spec keeps the exact
+            # keys every GraphStore.store_class already accepts.
+            **_graph_class_markers(graph_map.get(str(cls_uri))),
+        }
+        for cls_uri in classes
+    ]
+    prop_specs: list[dict[str, Any]] = []
+    for prop_uri in obj_props | dt_props:
+        prop_defs = _definitions(g, prop_uri)
+        # Attributes and relationships only: the kinds serve offers and the designer's check lists.
+        relationship = prop_uri in obj_props and (prop_uri, RDF.type, OWL.ObjectProperty) in g
+        on_mapped_class = (prop_uri in dt_props or relationship) and (
+            any_mapped(prop_uri, RDFS.domain) or (relationship and any_mapped(prop_uri, RDFS.range))
+        )
+        domains = [str(o) for o in g.objects(prop_uri, RDFS.domain) if o in edge_classes]
+        ranges = [str(o) for o in g.objects(prop_uri, RDFS.range) if o in edge_classes]
+        attribute_or_relationship = prop_uri in dt_props or relationship
+        prop_specs.append(
+            {
+                "prop_uri": str(prop_uri),
+                "label": str(next(g.objects(prop_uri, RDFS.label), "")),
+                "comment": prop_defs[0] if prop_defs else "",
+                "domains": domains,
+                "ranges": ranges,
+                "unmapped": str(prop_uri) not in mapped_predicates and on_mapped_class,
+                "physical_name": names.column_of(str(prop_uri)) if prop_uri in dt_props else "",
+                "mapped_domains": (
+                    placed(domains, names.property_classes.get(str(prop_uri), set()))
+                    if attribute_or_relationship
+                    else []
+                ),
+                "mapped_ranges": placed(ranges, names.joined_classes(str(prop_uri))) if relationship else [],
+            }
+        )
+    return class_specs, prop_specs
 
 
 # ── Graph (RDF_SPARQL) binding channel ──────────────────────────────────────
@@ -536,11 +815,6 @@ def _physical_names_from_r2rml(r2rml_content: bytes | str | None) -> tuple[dict[
 # removed before the bulk load so it never reaches the queryable graph.
 _DATA_SOURCE_NAME = URIRef(f"{IMPORT_VOCAB_URI}dataSourceName")
 _GRAPH_BINDING_VALIDATOR = "graph_source_binding"
-_GRAPH_SOURCES_DISABLED_MESSAGE = (
-    "This ontology binds a class to a graph source (coa_import:dataSourceName), but graph sources "
-    "are turned off in this deployment. Remove the coa_import:dataSourceName statements, or redeploy "
-    "with -c graph_sources=on (SCL_GRAPH_SOURCES=on make deploy-dev)."
-)
 
 
 def _graph_binding_finding(code: str, message: str, subject: str, source_name: str | None) -> ValidationFinding:
@@ -623,22 +897,16 @@ def _class_graphsource_map_from_payload(
     R2RML TriplesMap (a class is answered by exactly one backend), and every name
     that does not resolve to exactly one registered graph source in ``namespace``.
     Any of these rejects the whole import — a graph class is never half-bound.
-    With the deploy-time ``graph_sources`` switch off, any directive rejects it.
 
     Raises:
         IngestValidationError: one class-attributed finding per problem (→ 422).
         IngestStoreError: the sources table could not be read (→ 502).
     """
     subjects = set(g.subjects(_DATA_SOURCE_NAME, None))
-    if subjects and not graph_sources_enabled():
-        finding = _graph_binding_finding(
-            "graph_sources_disabled", _GRAPH_SOURCES_DISABLED_MESSAGE, min(map(str, subjects)), None
-        )
-        raise IngestValidationError(_GRAPH_SOURCES_DISABLED_MESSAGE, findings=[finding])
 
     findings: list[ValidationFinding] = []
     names_by_class: dict[str, str] = {}
-    for subject in subjects:
+    for subject in sorted(subjects, key=str):
         values = [str(o).strip() for o in g.objects(subject, _DATA_SOURCE_NAME)]
         problem = _graph_binding_problem(str(subject), values, subject in classes, class_to_datasource)
         if problem is not None:
@@ -674,9 +942,6 @@ def _refuse_existing_backend_conflicts(
     The payload check only sees this import's R2RML; this one reads the classes other
     imports (or earlier appends) already mapped, so a class never ends up in both the
     SQL and the SPARQL T-Box. Stores without the lookup carry no markers to compare.
-    It runs whatever the graph-sources switch says: unlike main, which has no graph
-    classes, an import must not hand SQL a class bound to a graph source while the
-    switch was on.
 
     Raises:
         IngestValidationError: one class-attributed finding per conflict (→ 422).
@@ -690,12 +955,11 @@ def _refuse_existing_backend_conflicts(
         existing = lookup(incoming, namespace)
     except Exception as e:
         # Its own event, apart from the router's ontology_ingest_store_failed: this 502 means
-        # only the check's read failed, which can now happen with graph sources off too.
+        # only the check's read failed.
         log.warning(
-            "ontology_backend_lookup_failed (namespace=%s classes=%d graph_sources_enabled=%s error=%s)",
+            "ontology_backend_lookup_failed (namespace=%s classes=%d error=%s)",
             namespace,
             len(incoming),
-            graph_sources_enabled(),
             type(e).__name__,
         )
         raise IngestStoreError(f"existing class backend lookup failed: {e}") from e
@@ -784,9 +1048,9 @@ def ingest_ontology(
 
     - **Append** (``allow_append=True``): the ontology is allowed to
       already exist; the incoming payload is merged into the existing
-      per-ontology named graph. This is the mode the proposal-accept
-      flow uses so multiple induced proposals can be merged under a
-      single user-chosen target ontology URI. Specifically:
+      per-ontology named graph. The foundational-ontology load uses this
+      mode, and the pre-versioning proposal accept used it to merge
+      several induced proposals under one target ontology URI. Specifically:
 
         * ``create_ontology`` is skipped when the target already
           exists (otherwise it would duplicate the ``dct:created``
@@ -845,9 +1109,13 @@ def ingest_ontology(
     last_err: Exception | None = None
     for fmt in candidates:
         try:
+            if fmt == "json-ld":
+                refuse_remote_jsonld_contexts(text)
             g.parse(data=text, format=fmt)
             last_err = None
             break
+        except RemoteJsonLdContextError:
+            raise
         except Exception as e:  # noqa: BLE001 — try the next candidate format
             last_err = e
     if last_err is not None:
@@ -864,47 +1132,38 @@ def ingest_ontology(
     # the serve gate and force an unbacked class into the structured-query prompt.
     # Strip them here so only store_class can (re)emit them. The coa_import:
     # directive is NOT stripped here — it is consumed below, then removed (step 6).
-    stripped_markers = _strip_server_markers(g)
+    # ``coa:physicalName``, the table or column serve's foreign-key walk names a
+    # mapped term by, and ``coa:mappedDomain`` / ``coa:mappedRange``, where it places
+    # one, are derived from the R2RML the same way and stripped with them. The
+    # governed-metric vocabulary goes too: only metric-service writes governed metrics.
+    stripped_markers = _strip_derived_markers(g)
     if stripped_markers:
         log.warning(
-            "ingest: stripped %d caller-supplied coa: trust-marker triple(s) — isMapped/queryBackend/"
-            "dataSourceId are server-derived only (ontology_id=%s namespace=%s)",
+            "ingest: stripped %d caller-supplied coa:isMapped, coa:physicalName, coa:mappedDomain, "
+            "coa:mappedRange, coa:queryBackend, coa:dataSourceId or governed-metric triple(s); they are "
+            "server-derived only (ontology_id=%s namespace=%s)",
             stripped_markers,
             md.ontology_id or "?",
             namespace,
         )
 
     # ── 2. Resolve ontology_id ──────────────────────────────────────────
-    ontology_id = md.ontology_id or _extract_ontology_iri(g)
-    if not ontology_id:
-        raise IngestParseError(
-            "Could not determine ontology_id — no owl:Ontology subject in the "
-            "payload and no ontology_id supplied by the caller."
-        )
-
-    # Only project NAMED classes/properties. Foundational ontologies like
-    # FIBO declare anonymous (blank-node) class expressions — anonymous
-    # owl:Restriction / owl:unionOf constructs typed as owl:Class — which
-    # have no IRI to catalog or ground against. Including them caused
-    # store_class to throw on the blank-node id and abort the entire
-    # module ingest (FIBO Contracts / ClientsAndAccounts loaded 0 classes).
-    def _named(subjects):
-        return {s for s in subjects if isinstance(s, URIRef)}
+    ontology_id = _resolve_ontology_id(md.ontology_id, g)
 
     # Edges may point at any declared class; ``classes`` (what is cataloged) is narrowed below.
-    declared_classes = _named(g.subjects(RDF.type, OWL.Class)) | _named(g.subjects(RDF.type, RDFS.Class))
-    dt_props = _named(g.subjects(RDF.type, OWL.DatatypeProperty))
-    obj_props = (
-        _named(g.subjects(RDF.type, OWL.ObjectProperty))
-        | _named(g.subjects(RDF.type, RDF.Property))
-        | _named(g.subjects(RDF.type, OWL.AnnotationProperty))
-        | _named(g.subjects(RDF.type, OWL.FunctionalProperty))
-    ) - dt_props
+    declared_classes, obj_props, dt_props = schema_subjects(g)
 
     title = md.title or _first_literal(g, ontology_id, RDFS.label) or _local_name(ontology_id)
     description = md.description or _first_literal(g, ontology_id, RDFS.comment)
 
-    class_to_datasource: dict[str, str] = _class_datasource_map_from_r2rml(r2rml_content)
+    # The R2RML mapping is parsed once. It decides which classes are mapped and
+    # which properties of a mapped class carry the ``coa:isMapped false`` marker (no
+    # PredicateObjectMap behind them), and gives the NL-to-SQL class documents, and
+    # the ``coa:physicalName`` markers, their table and column names.
+    mapping = _parse_r2rml(r2rml_content, "class markers, property markers and table names")
+    class_to_datasource: dict[str, str] = _class_datasource_map_from_r2rml(mapping)
+    mapped_predicates = _mapped_predicates_from_r2rml(mapping)
+    physical_names = _physical_names_from_r2rml(mapping)
     # The graph twin: classes bound to a registered RDF_SPARQL source by name. Empty
     # for every ontology without the directive, so SQL and legacy imports are
     # unaffected. Validated before ANY write, so a bad binding rejects the import
@@ -1010,19 +1269,17 @@ def ingest_ontology(
     # Batch the class projection into a few chunked INSERTs when the backend
     # supports it (Neptune DB), instead of one HTTP round-trip per class. Falls
     # back to per-class store_class for backends without the batch method (NA).
-    class_specs: list[dict[str, Any]] = [
-        {
-            "class_uri": str(cls_uri),
-            "labels": [str(o) for o in g.objects(cls_uri, RDFS.label)],
-            "comments": _definitions(g, cls_uri),
-            "super_classes": [str(o) for o in g.objects(cls_uri, RDFS.subClassOf) if o in declared_classes],
-            "is_mapped": str(cls_uri) in class_to_datasource or str(cls_uri) in class_to_graphsource,
-            # Graph markers ride only on graph classes, so a SQL spec keeps the exact
-            # keys every GraphStore.store_class already accepts.
-            **_graph_class_markers(class_to_graphsource.get(str(cls_uri))),
-        }
-        for cls_uri in classes
-    ]
+    class_specs, prop_specs = projection_specs(
+        g,
+        classes,
+        obj_props,
+        dt_props,
+        class_to_datasource,
+        mapped_predicates=mapped_predicates,
+        physical_names=physical_names,
+        class_to_graphsource=class_to_graphsource,
+        declared_classes=declared_classes,
+    )
     # Roll back the ontology on any class/property projection failure — but ONLY
     # on a fresh ingest (an append's pre-existing state is live and must not be
     # wiped on a transient failure). Neptune DB has no multi-statement
@@ -1067,18 +1324,6 @@ def ingest_ontology(
             namespace,
         )
 
-    prop_specs: list[dict[str, Any]] = []
-    for prop_uri in obj_props | dt_props:
-        prop_defs = _definitions(g, prop_uri)
-        prop_specs.append(
-            {
-                "prop_uri": str(prop_uri),
-                "label": str(next(g.objects(prop_uri, RDFS.label), "")),
-                "comment": prop_defs[0] if prop_defs else "",
-                "domains": [str(o) for o in g.objects(prop_uri, RDFS.domain) if o in declared_classes],
-                "ranges": [str(o) for o in g.objects(prop_uri, RDFS.range) if o in declared_classes],
-            }
-        )
     # Same fresh-ingest rollback as the class projection above: a partial
     # property write (batch chunk or per-item loop failing partway) must not
     # leave a half-projected ontology behind.
@@ -1160,7 +1405,7 @@ def ingest_ontology(
         # by _class_graphsource_map_from_payload).
         class_to_datasource={**class_to_datasource, **class_to_graphsource},
         class_to_graphsource=class_to_graphsource,
-        physical_names=_physical_names_from_r2rml(r2rml_content),
+        physical_names=physical_names,
     )
     log.info(
         "ingest: step3 accumulate_embeddings %.0fms (%s)",
@@ -1305,10 +1550,10 @@ def wait_for_embeddings_searchable(
 
     ``on_progress(searchable, total)`` — optional, called once per iteration that
     observes FORWARD PROGRESS. Because this wait has no total wall-clock cap, a
-    large-but-healthy sync can outlive the proposal stale-sweep's window; the
-    accept worker passes a callback that heartbeats the proposal so a live sync is
-    never mistaken for a dead worker and swept out from under itself. Callback
-    errors are swallowed: a failed heartbeat must not abort a healthy wait.
+    large-but-healthy sync can outlive a stale-sweep's window; the deployment
+    passes a callback that checkpoints it (refreshing its deploy lock) so a live
+    sync is never mistaken for a dead worker and swept out from under itself.
+    Callback errors are swallowed: a failed heartbeat must not abort a healthy wait.
 
     Never raises — a probe error is treated as "no progress this iteration"
     and retried until the stall deadline. Returns ``False`` on a genuine stall.
@@ -1321,10 +1566,10 @@ def wait_for_embeddings_searchable(
     STILL not searchable, that is an index that will not converge (a dropped
     write that slipped past acknowledgement, or an index-health problem), NOT a
     write that simply hasn't happened yet. Callers on a correctness-critical
-    path (proposal accept) MUST treat ``False`` as fatal rather than "lagged"
-    (see :func:`_run_accept_proposal`). The bool return is retained because
-    non-critical callers legitimately proceed on a slow index, but the meaning
-    of ``False`` is "did not converge", not "fine, just slow".
+    path (deploying an ontology version) MUST treat ``False`` as fatal rather
+    than "lagged" (see :mod:`coa_ontology.versions.deploy`). The bool return is
+    retained because non-critical callers legitimately proceed on a slow index,
+    but the meaning of ``False`` is "did not converge", not "fine, just slow".
     ``expected_uris`` is the exact list returned under ``embeddings.entity_uris``
     by :func:`ingest_ontology`.
     """
@@ -1519,9 +1764,9 @@ def ingest_ontology_and_wait(
     Returns the :func:`ingest_ontology` result dict unchanged, so callers keep
     reading ``result["registry"]`` / ``result["embeddings"]`` exactly as before.
 
-    Note: proposal acceptance deliberately does NOT route through here — it
-    owns its own status machine (``accepting`` → ``embeddings_sync`` →
-    ``accepted``) and calls :func:`wait_for_embeddings_searchable` directly.
+    Note: deploying an ontology version deliberately does NOT route through
+    here: it computes and replaces the embeddings itself and calls
+    :func:`wait_for_embeddings_searchable` directly.
     """
     result = ingest_ontology(
         graph_store=graph_store,
@@ -1644,7 +1889,7 @@ def _accumulate_embeddings(
     dt_props: set,
     namespace: str,
     class_to_datasource: dict[str, str] | None = None,
-    physical_names: tuple[dict[str, str], dict[str, str]] | None = None,
+    physical_names: PhysicalNames | None = None,
     before_store: Callable[[], None] | None = None,
     class_to_graphsource: dict[str, str] | None = None,
 ) -> dict:
@@ -1659,11 +1904,11 @@ def _accumulate_embeddings(
     backends that shard by namespace (OpenSearch index, Neptune
     Analytics namespace-scoped vertex) write into the correct bucket.
 
-    ``physical_names`` is ``(class URI -> table, property URI -> column)`` from the
-    R2RML (:func:`_physical_names_from_r2rml`). NL->SQL executes the names written
-    after ``Table:`` and in ``Columns:``, so those come from the R2RML; the OWL
-    label is added as ``Business name`` only where it differs. Without it,
-    or for an entry the R2RML does not resolve, the label is used as before.
+    ``physical_names`` (:func:`_physical_names_from_r2rml`) makes the document of
+    each mapped class follow its R2RML; see ``_class_text_for``. NL-to-SQL executes
+    the names written after ``Table:`` and in ``Columns:``, so those come from the
+    mapping and not from a label a steward edited. Without it every class
+    document is built from the TBox alone.
 
     Each column comment is cut to ``_MAX_COLUMN_COMMENT_EMBED_CHARS`` characters in
     the embedded text and to ``_MAX_COLUMN_COMMENT_CHARS`` in the stored
@@ -1709,23 +1954,44 @@ def _accumulate_embeddings(
     # induced class). A class present in the map is R2RML-mapped; its ds-id
     # string is written to ``data_source_id`` for the serve NL->SQL filter.
     ds_map = class_to_datasource or {}
-    table_of, column_of = physical_names or ({}, {})
 
-    def _table_name(cls_uri) -> str:
-        """The executable table name: R2RML's, else the OWL label."""
-        return table_of.get(str(cls_uri)) or _label_of(cls_uri)
+    def _mapped_columns(cls_uri) -> dict[str, str] | None:
+        """Property IRI -> physical column ("" for none) for every property a mapped class's TriplesMaps map.
 
-    def _column_name(prop_uri) -> str:
-        """The executable column name: R2RML's, else the OWL label."""
-        return column_of.get(str(prop_uri)) or _label_of(prop_uri)
+        None when no mapping was given or no TriplesMap maps the class: its document
+        then lists every property of the class, as before mappings were read here.
+        Mapped means the mapping maps it, not ``ds_map``: a subjectMap can name several
+        classes, of which ``_class_datasource_map_from_r2rml`` keeps one while
+        ``projection_specs`` names the table of every one of them, and the document and
+        that ``coa:physicalName`` must not disagree.
+        """
+        return physical_names.columns.get(str(cls_uri)) if physical_names else None
 
-    def _business_name(uri, physical: str) -> str:
-        """The OWL label when it names the entity differently from its physical name."""
-        label = _label_of(uri)
-        return label if label != physical else ""
+    def _table_of(cls_uri) -> str:
+        """The physical table of a mapped class read from exactly one table, else ""."""
+        return physical_names.table_of(str(cls_uri)) if physical_names else ""
+
+    def _join_target(cls_uri, prop_uri, prop_range) -> str:
+        """The table (else label) a relationship of a mapped class joins to, by its mapping.
+
+        A join names the class it reaches (``rr:parentTriplesMap``), which a range moved
+        up to a parent no longer is; the range is used when it is one of them. Without
+        a join (an IRI template) only a mapped range names a table.
+        """
+        targets = physical_names.joins.get(str(cls_uri), {}).get(str(prop_uri), set()) if physical_names else set()
+        if targets:
+            target = URIRef(str(prop_range) if prop_range is not None and str(prop_range) in targets else min(targets))
+            return _table_of(target) or _label_of(target)
+        if prop_range is not None and str(prop_range) in ds_map:
+            return _table_of(prop_range) or _label_of(prop_range)
+        return ""  # an unmapped range is no table to join to
+
+    def _other_labels(uri, name: str) -> list[str]:
+        """The term's labels that differ from its physical ``name``, sorted."""
+        return sorted({str(o) for o in graph.objects(uri, RDFS.label)} - {name})
 
     def _mapped_parents(cls_uri) -> list[str]:
-        """Table names of this class's ``rdfs:subClassOf`` parents that are mapped tables.
+        """Tables of this class's ``rdfs:subClassOf`` parents that are mapped tables.
 
         Mirrors the Ontop context's mapped-parent gate: a grounded class's
         foundational parent (FIBO, Schema.org) has no table behind it, and naming
@@ -1733,85 +1999,129 @@ def _accumulate_embeddings(
         Restriction blank nodes (cardinality axioms) are not parents and are skipped.
         """
         return sorted(
-            _table_name(parent)
+            _table_of(parent) or _label_of(parent)
             for parent in graph.objects(cls_uri, RDFS.subClassOf)
             if isinstance(parent, URIRef) and str(parent) in ds_map and parent != cls_uri
         )
 
-    def _primary_key(cls_uri) -> list[str]:
+    def _primary_key(cls_uri, columns: dict[str, str]) -> list[str]:
         """Column names of the class's ``owl:hasKey`` — the key Ontop's mapping uses."""
         key_list = graph.value(cls_uri, OWL.hasKey)
         if key_list is None:
             return []
-        return [_column_name(prop) for prop in Collection(graph, key_list)]
+        return [columns.get(str(prop)) or _label_of(prop) for prop in Collection(graph, key_list)]
 
-    def _term_hints(subject) -> str:
-        """Bracketed synonyms / glossary terms / tags for one column or relationship."""
-        hints = []
-        for title, values in (
+    def _hints(*kinds: tuple[str, list[str]]) -> str:
+        """Bracketed ``title: a, b`` kinds, each capped, as the Ontop context writes them; "" when all are empty."""
+        hints = [f"{title}: {', '.join(values[:_MAX_TERMS_PER_HINT])}" for title, values in kinds if values]
+        return f" [{'; '.join(hints)}]" if hints else ""
+
+    def _term_hints(subject, labels: Iterable[str] = ()) -> str:
+        """Bracketed label / synonyms / glossary terms / tags for one column or relationship.
+
+        ``labels`` are the column's TBox labels where they differ from its physical
+        name, so the user's words reach the SQL writer without renaming the column.
+        """
+        return _hints(
+            ("label", list(labels)),
             ("synonyms", _literals(subject, SKOS.altLabel)),
             ("glossary", _literals(subject, GLOSSARY_TERM)),
             ("tags", _literals(subject, TAG)),
-        ):
-            if values:
-                hints.append(f"{title}: {', '.join(values[:_MAX_TERMS_PER_HINT])}")
-        return f" [{'; '.join(hints)}]" if hints else ""
+        )
 
     def _class_text_for(cls_uri) -> tuple[str, str]:
         """Build structured class text, returning ``(embed_text, context_text)``.
 
         ``embed_text`` is EMBEDDED for retrieval: names, description, synonyms,
         relationships and columns with their comments, plus the table's glossary
-        terms. It deliberately omits per-column hints: enrichment fills
+        terms. It deliberately omits all but one per-column hint: enrichment fills
         synonyms, glossary terms and tags for nearly every column, and the vector
         input is cut at 8000 characters, so per-column hints would push a wide
-        table's last columns out of the vector.
+        table's last columns out of the vector. The one per-column hint it carries
+        is the label of a column the mapping names otherwise, which only an
+        ontology a steward relabelled has.
 
         ``context_text`` is stored, not embedded, for the serve NL→SQL prompt. It
         adds everything the Ontop context also carries: tags, the mapped parent
         class, the primary key, per-column synonyms / glossary terms / tags, and
         each column's type and ``allowed values: [...]``.
+
+        For a mapped class, with ``physical_names`` given, the document follows the
+        R2RML: it lists only the attributes and relationships one of the class's
+        TriplesMaps maps, also those whose domain is another class (a parent the
+        designer moved one up to), and names a relationship's target by the class
+        its join reaches, else by its range when that class is mapped. When the
+        class reads exactly one table, tables and columns carry
+        their physical names; a label that differs goes into ``Synonyms`` (the
+        table) or a ``label:`` hint (a column), in both texts, and the ``Table:``
+        head stays when the class lists no column or relationship. A class read
+        from several tables keeps its labels, which is what the designer's check
+        tells the steward it does (``studio.checks._attribute_column``).
         """
-        name = _table_name(cls_uri)
-        business_name = _business_name(cls_uri, name)
+        table = _table_of(cls_uri)
+        mapped = _mapped_columns(cls_uri)
+        columns = mapped if table and mapped else {}
+        name = table or _label_of(cls_uri)
         description = str(graph.value(cls_uri, RDFS.comment) or "")
         synonyms = [str(o) for o in graph.objects(cls_uri, SKOS.altLabel)]
+        if table:
+            synonyms = [lbl for lbl in _other_labels(cls_uri, table) if lbl not in synonyms] + synonyms
         glossary_terms = _literals(cls_uri, GLOSSARY_TERM)
         tags = _literals(cls_uri, TAG)
         parents = _mapped_parents(cls_uri)
-        primary_key = _primary_key(cls_uri)
+        primary_key = _primary_key(cls_uri, columns)
 
         # (label, target, comment, hints)
         obj_props_list: list[tuple[str, str, str, str]] = []
-        # (column, business name, dtype, comment, distinct_values, hints, context comment cap or None)
-        data_props_list: list[tuple[str, str, str, str, list[str], str, int | None]] = []
+        # (label, dtype, comment, distinct_values, label hint, hints, context comment cap or None)
+        data_props_list: list[tuple[str, str, str, list[str], str, str, int | None]] = []
 
-        for prop_uri in graph.subjects(RDFS.domain, cls_uri):
+        props = list(graph.subjects(RDFS.domain, cls_uri))
+        if mapped is not None:
+            # Placed by the mapping: what the class's maps map is a column or join of its table even when its
+            # domain is another class (a parent it was moved up to, say), listed after the others.
+            listed = set(props)
+            props += sorted((URIRef(p) for p in mapped if URIRef(p) not in listed), key=str)
+        for prop_uri in props:
+            if mapped is not None and str(prop_uri) not in mapped:
+                continue  # no column or join behind it, so structured queries cannot use it
             prop_label = _label_of(prop_uri)
             prop_comment = str(graph.value(prop_uri, RDFS.comment) or "")
             prop_range = graph.value(prop_uri, RDFS.range)
 
             if (prop_uri, RDF.type, OWL.ObjectProperty) in graph:
-                range_label = _table_name(prop_range) if prop_range else ""
+                if mapped is None:
+                    range_label = _label_of(prop_range) if prop_range else ""
+                else:
+                    range_label = _join_target(cls_uri, prop_uri, prop_range)
                 obj_props_list.append((prop_label, range_label, prop_comment, _term_hints(prop_uri)))
             elif (prop_uri, RDF.type, OWL.DatatypeProperty) in graph:
                 dtype = str(prop_range).split("#")[-1] if prop_range else "string"
                 distinct_vals = [str(o) for o in graph.objects(prop_uri, _SCL_NS.distinctValues)]
-                column = _column_name(prop_uri)
-                business = _business_name(prop_uri, column)
+                column = columns.get(str(prop_uri), "")
+                labels = _other_labels(prop_uri, column) if column else []
+                hints = _term_hints(prop_uri, labels)
                 context_cap = None if (prop_uri, DEFINITION_SOURCE, None) in graph else _MAX_COLUMN_COMMENT_CHARS
                 data_props_list.append(
-                    (column, business, dtype, prop_comment, distinct_vals, _term_hints(prop_uri), context_cap)
+                    (
+                        column or prop_label,
+                        dtype,
+                        prop_comment,
+                        distinct_vals,
+                        _hints(("label", labels)),
+                        hints,
+                        context_cap,
+                    )
                 )
 
-        if not data_props_list and not obj_props_list:
+        if not data_props_list and not obj_props_list and not table:
             thin = _text_for(cls_uri)
             return thin, thin
 
         def _head(*, rich: bool) -> list[str]:
-            parts = [f"Table: {name}"]
-            if business_name:
-                parts.append(f"Business name: {business_name}")
+            # Serve reads the table back (coa_common.ontology_class_text). A label that differs from
+            # the table is one of the synonyms below, so no ``Business name`` field is written.
+            parts = [class_text_field(TABLE_FIELD, name)]
             if description:
                 parts.append(f"Description: {description}")
             if synonyms:
@@ -1843,15 +2153,15 @@ def _accumulate_embeddings(
             # rich=True → generation context: adds type, steward terms and allowed
             # values so the LLM writes correct casts and WHERE literals, and keeps
             # the comment up to _MAX_COLUMN_COMMENT_CHARS (a bridge-written one whole).
-            # A column whose OWL label differs from its physical name carries
-            # the label as "business name"; the name before ":" is what SQL executes.
+            # The label of a column the mapping names otherwise is in both texts:
+            # only a renamed column has one, and the vector is the only place a question
+            # phrased in the steward's word for it can match.
             return ", ".join(
-                (f"{column}:{dtype}" if rich else column)
-                + (f" (business name: {business})" if business else "")
+                (f"{label}:{dtype}" if rich else label)
                 + (f" ({comment[: (context_cap if rich else _MAX_COLUMN_COMMENT_EMBED_CHARS)]})" if comment else "")
-                + (hints if rich else "")
+                + (hints if rich else label_hint)
                 + (f" allowed values: [{', '.join(vals[:20])}]" if rich and vals else "")
-                for column, business, dtype, comment, vals, hints, context_cap in data_props_list
+                for label, dtype, comment, vals, label_hint, hints, context_cap in data_props_list
             )
 
         embed_parts = _head(rich=False)
@@ -1860,8 +2170,8 @@ def _accumulate_embeddings(
             embed_parts.append(f"Columns: {_cols(rich=False)}")
             context_parts.append(f"Columns: {_cols(rich=True)}")
 
-        embed_text = " | ".join(embed_parts)
-        context_text = " | ".join(context_parts)
+        embed_text = FIELD_SEPARATOR.join(embed_parts)
+        context_text = FIELD_SEPARATOR.join(context_parts)
         return embed_text, context_text
 
     graph_map = class_to_graphsource or {}
@@ -1957,8 +2267,8 @@ def _accumulate_embeddings(
             "index": index_name,
             # Exact list of entity URIs the store ACKNOWLEDGED writing to the
             # vector index in this call (not merely submitted). Callers (notably
-            # proposal-accept) use it to block until every one is searchable,
-            # closing the AOSS consistency window.
+            # the version deployment) use it to block until every one is
+            # searchable, closing the AOSS consistency window.
             "entity_uris": acked_uris,
         }
     except Exception as e:
@@ -2007,23 +2317,70 @@ def _strip_dangling_bnode_objects(g: Graph) -> int:
     return removed
 
 
-_SERVER_MARKER_PREDICATES = tuple(URIRef(f"{VOCAB_URI}{name}") for name in ("isMapped", "queryBackend", "dataSourceId"))
+# The markers only the server writes, never a payload: the projection from the R2RML
+# (see :func:`projection_specs`) writes the first four, and an import that resolves a
+# class's ``coa_import:dataSourceName`` writes the graph markers ``coa:queryBackend``
+# and ``coa:dataSourceId`` (see :func:`_graph_class_markers`) along with its
+# ``coa:isMapped``.
+_DERIVED_MARKERS = tuple(
+    URIRef(f"{VOCAB_URI}{name}")
+    for name in ("isMapped", "physicalName", "mappedDomain", "mappedRange", "queryBackend", "dataSourceId")
+)
 
 
-def _strip_server_markers(g: Graph) -> int:
-    """Remove every caller-supplied server-derived ``coa:`` trust marker from a payload.
+def _resolve_ontology_id(declared: str | None, g: Graph) -> str:
+    """The caller's ontology_id, else the payload's owl:Ontology IRI; never the governed-metrics id."""
+    ontology_id = declared or _extract_ontology_iri(g)
+    if not ontology_id:
+        raise IngestParseError(
+            "Could not determine ontology_id — no owl:Ontology subject in the "
+            "payload and no ontology_id supplied by the caller."
+        )
+    if is_reserved_ontology_id(ontology_id):
+        raise IngestParseError(
+            f"ontology_id {ontology_id!r} is reserved for the namespace's governed metrics; import under another id"
+        )
+    return ontology_id
 
-    ``coa:isMapped`` / ``coa:queryBackend`` / ``coa:dataSourceId`` are what the serve
-    Tier-2 gate matches and routes on (see the caller); each must be emitted ONLY by
-    ``store_class`` from a server-side derivation — never accepted from caller Turtle.
+
+_GOVERNED_METRIC_CLASS = URIRef(f"{GOVERNED_VOCAB_URI}GovernedMetric")
+
+
+def _strip_derived_markers(g: Graph) -> int:
+    """Remove every server-derived ``coa:`` marker triple in :data:`_DERIVED_MARKERS`, and the governed vocabulary.
+
+    Those are ``coa:isMapped``, ``coa:physicalName``, ``coa:mappedDomain``,
+    ``coa:mappedRange``, ``coa:queryBackend`` and ``coa:dataSourceId``.
+
+    ``coa:isMapped`` is a server-derived TRUST-BOUNDARY marker (see the caller):
+    the serve Tier-2 filter matches it to decide a class is structured-answerable,
+    or that a property is not. It must be emitted ONLY by the projection from the
+    R2RML mapping (``store_class`` writes "true" on a mapped class, ``store_property``
+    writes "false" on a property that no PredicateObjectMap maps although one of its
+    domains, or for a relationship one of its ranges, is mapped) or, on a graph
+    class, from a resolved ``coa_import:dataSourceName``, and never accepted from
+    caller-supplied Turtle.
+    ``coa:physicalName`` (the table of a mapped class, the column of a mapped
+    attribute) names what serve's foreign-key walk tells the SQL writer, and
+    ``coa:mappedDomain`` / ``coa:mappedRange`` (the classes a mapping puts a property
+    on and joins it to) place what it lists, so they are derived the same way.
+    ``coa:queryBackend`` / ``coa:dataSourceId`` are what the serve Tier-2 gate routes
+    a graph class on; ``store_class`` emits them only from a resolved
+    ``coa_import:dataSourceName``, never from caller Turtle.
+    Governed-vocabulary triples go too, and every ``rdfs:subClassOf`` the governed-metric class: Tier 1
+    loads governed metrics from that vocabulary, so only metric-service may write it.
     Returns the number of triples removed.
     """
-    removed = 0
-    for pred in _SERVER_MARKER_PREDICATES:
-        for triple in list(g.triples((None, pred, None))):
-            g.remove(triple)
-            removed += 1
-    return removed
+    triples = [
+        t
+        for t in g
+        if t[1] in _DERIVED_MARKERS
+        or str(t[1]).startswith(GOVERNED_VOCAB_URI)
+        or (t[1] == RDFS.subClassOf and t[2] == _GOVERNED_METRIC_CLASS)
+    ]
+    for triple in triples:
+        g.remove(triple)
+    return len(triples)
 
 
 def _strip_import_directives(g: Graph) -> int:

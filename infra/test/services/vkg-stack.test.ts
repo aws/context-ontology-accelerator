@@ -346,17 +346,131 @@ describe("VkgStack", () => {
     expect(Object.keys(services).length).toBe(0);
   });
 
-  test("task role has S3 read access for ontology artifacts", () => {
-    template.hasResourceProperties("AWS::IAM::Policy", {
+  test("no shared task role reads the ontology bucket (per-namespace roles only)", () => {
+    // The old shared grant — ontologyBucket.grantRead(taskRole, "ontologies/*")
+    // — let every namespace's task read every namespace's prefix. It is gone:
+    // no inline IAM policy in the stack references the ontology prefix at all,
+    // except the reload Lambda's own s3:ListBucket on ontologies/*/latest/*,
+    // which reads no object.
+    const policies = template.findResources("AWS::IAM::Policy");
+    for (const [id, policy] of Object.entries(policies)) {
+      if (id.startsWith("VkgReloadFnServiceRoleDefaultPolicy")) continue;
+      const doc = (
+        policy as { Properties: { PolicyDocument: unknown } }
+      ).Properties.PolicyDocument;
+      expect(JSON.stringify(doc)).not.toContain("ontologies/");
+    }
+    const reloadOnPrefix = reloadStatements(template).filter((st) =>
+      JSON.stringify(st).includes("ontologies/"),
+    );
+    expect(reloadOnPrefix.map((st) => st.Action)).toEqual(["s3:ListBucket"]);
+  });
+
+  test("caps per-namespace task roles with a read-only ontology permissions boundary", () => {
+    template.hasResourceProperties("AWS::IAM::ManagedPolicy", {
+      ManagedPolicyName: `${PREFIX}-vkg-task-boundary`,
       PolicyDocument: {
         Statement: Match.arrayWith([
           Match.objectLike({
-            Action: Match.arrayWith(["s3:GetObject*", "s3:GetBucket*"]),
+            Sid: "OntologyObjectRead",
+            Action: "s3:GetObject",
             Effect: "Allow",
+          }),
+          Match.objectLike({
+            Sid: "OntologyBucketList",
+            Action: "s3:ListBucket",
+            Effect: "Allow",
+            Condition: { StringLike: { "s3:prefix": ["ontologies/*"] } },
           }),
         ]),
       },
     });
+  });
+
+  test("reload Lambda creates per-namespace task roles only under the strict prefix and only with the boundary", () => {
+    // The boundary managed policy's logical id, so the CreateRole condition and
+    // the Lambda env var can be asserted to reference exactly this policy.
+    const boundaryIds = Object.keys(
+      template.findResources("AWS::IAM::ManagedPolicy", {
+        Properties: { ManagedPolicyName: `${PREFIX}-vkg-task-boundary` },
+      }),
+    );
+    expect(boundaryIds).toHaveLength(1);
+    const boundaryRef = { Ref: boundaryIds[0] };
+
+    const createRole = reloadStatements(template).filter((st) =>
+      JSON.stringify(st.Action).includes("iam:CreateRole"),
+    );
+    expect(createRole).toHaveLength(1);
+    const st = createRole[0];
+    const resource = JSON.stringify(st.Resource);
+    expect(resource).toContain(":role/");
+    expect(resource).toContain("-vkg-task-*");
+    const cond = st.Condition as { StringEquals: Record<string, unknown> };
+    // The condition must name the boundary policy itself, not merely exist: every
+    // role the Lambda creates is capped by the read-only ontology boundary.
+    expect(cond.StringEquals["iam:PermissionsBoundary"]).toEqual(boundaryRef);
+    // CreateRole with tags is also authorized as iam:TagRole, whose request has
+    // no iam:PermissionsBoundary key: in the boundary statement every CreateRole
+    // was denied. TagRole has its own statement, on the same roles, for the two
+    // tag keys the Lambda writes.
+    expect(st.Action).toEqual("iam:CreateRole");
+    const tagRole = reloadStatements(template).filter((s) =>
+      JSON.stringify(s.Action).includes("iam:TagRole"),
+    );
+    expect(tagRole).toHaveLength(1);
+    expect(tagRole[0].Action).toEqual("iam:TagRole");
+    expect(JSON.stringify(tagRole[0].Resource)).toEqual(resource);
+    expect(tagRole[0].Condition).toEqual({
+      "ForAllValues:StringEquals": { "aws:TagKeys": ["component", "namespace"] },
+    });
+
+    // The Lambda sends that same policy as PermissionsBoundary at runtime. If the
+    // gating condition and the env value ever named different policies, every
+    // CreateRole would be denied; pin them to the one Ref.
+    const reloadFns = Object.values(
+      template.findResources("AWS::Lambda::Function"),
+    ).filter(
+      (fn) =>
+        (
+          fn as {
+            Properties: {
+              Environment?: { Variables?: Record<string, unknown> };
+            };
+          }
+        ).Properties.Environment?.Variables?.VKG_TASK_ROLE_BOUNDARY_ARN !==
+        undefined,
+    );
+    expect(reloadFns).toHaveLength(1);
+    const envValue = (
+      reloadFns[0] as {
+        Properties: { Environment: { Variables: Record<string, unknown> } };
+      }
+    ).Properties.Environment.Variables.VKG_TASK_ROLE_BOUNDARY_ARN;
+    expect(envValue).toEqual(boundaryRef);
+  });
+
+  test("reload Lambda passes only the per-namespace task role prefix (not a shared role) to ECS tasks", () => {
+    const passRole = reloadStatements(template).filter((st) =>
+      JSON.stringify(st.Action).includes("iam:PassRole"),
+    );
+    expect(passRole).toHaveLength(1);
+    const resource = JSON.stringify(passRole[0].Resource);
+    expect(resource).toContain("-vkg-task-*");
+    const cond = passRole[0].Condition as {
+      StringEquals: Record<string, string>;
+    };
+    expect(cond.StringEquals["iam:PassedToService"]).toBe(
+      "ecs-tasks.amazonaws.com",
+    );
+  });
+
+  test("reload Lambda may attach the namespace-scoped inline policy only to those roles", () => {
+    const putPolicy = reloadStatements(template).filter((st) =>
+      JSON.stringify(st.Action).includes("iam:PutRolePolicy"),
+    );
+    expect(putPolicy).toHaveLength(1);
+    expect(JSON.stringify(putPolicy[0].Resource)).toContain("-vkg-task-*");
   });
 
   test("creates a reload-failure alarm on the undimensioned ReloadFailed roll-up metric", () => {
@@ -505,7 +619,7 @@ describe("VkgStack", () => {
     Template.fromStack(stack).hasResourceProperties("AWS::Events::Rule", {
       EventPattern: {
         source: ["sclz.ontology"],
-        "detail-type": ["ontology.published"],
+        "detail-type": ["ontology.deployed", "ontology.published"],
       },
     });
   });
@@ -536,6 +650,63 @@ describe("VkgStack", () => {
           }),
         ]),
       },
+    });
+  });
+
+  test("reload Lambda may invoke only itself (sweep fan-out)", () => {
+    template.hasResourceProperties("AWS::IAM::Policy", {
+      Roles: [{ Ref: Match.stringLikeRegexp("VkgReloadFn") }],
+      PolicyDocument: {
+        Statement: Match.arrayWith([
+          // The sweep invokes the function once per namespace. The ARN is built
+          // from the function's literal name: its own GetAtt Arn in the policy
+          // of the role it runs as would be a circular dependency.
+          Match.objectLike({
+            Action: "lambda:InvokeFunction",
+            Effect: "Allow",
+            Resource: {
+              "Fn::Join": [
+                "",
+                Match.arrayWith([`:function:${PREFIX}-vkg-reload`]),
+              ],
+            },
+          }),
+        ]),
+      },
+    });
+  });
+
+  test("reload Lambda may list only the latest/ prefixes of the ontology bucket", () => {
+    template.hasResourceProperties("AWS::IAM::Policy", {
+      Roles: [{ Ref: Match.stringLikeRegexp("VkgReloadFn") }],
+      PolicyDocument: {
+        Statement: Match.arrayWith([
+          // The handler decides reload vs scale-to-zero from the files in
+          // ontologies/{ns}/latest/ (ListObjectsV2 is authorized as s3:ListBucket).
+          Match.objectLike({
+            Action: "s3:ListBucket",
+            Effect: "Allow",
+            // The ontology bucket's own ARN (exported from its stack), not "*"
+            // or an object ARN.
+            Resource: {
+              "Fn::ImportValue": Match.stringLikeRegexp(
+                "OntologyBucket\\w*Arn",
+              ),
+            },
+            Condition: {
+              StringLike: { "s3:prefix": ["ontologies/*/latest/*"] },
+            },
+          }),
+        ]),
+      },
+    });
+  });
+
+  test("reload rule fires on ontology.deployed and the legacy ontology.published", () => {
+    renderVkgWithContext({}).hasResourceProperties("AWS::Events::Rule", {
+      EventPattern: Match.objectLike({
+        "detail-type": ["ontology.deployed", "ontology.published"],
+      }),
     });
   });
 
@@ -600,6 +771,16 @@ describe("VkgStack", () => {
     expect(updateProps(a1)).not.toContain("deployId");
   });
 
+  test("the rollout payload carries a reconcile revision, so an upgrade re-runs the sweep once", () => {
+    // Bumping it changes the custom resource's properties on the first deploy of
+    // a version even when the image is unchanged. At 2 that sweep moves each
+    // service still on the shared template role, which no longer reads the
+    // ontology bucket, onto its own task role.
+    expect(updateProps(rolloutResource(template))).toMatch(
+      /reconcile\W+:2[,}]/,
+    );
+  });
+
   test("a CI image tag runs the rollout on every deploy, since the tag may be reused", () => {
     // `{repo}:{name}-latest` is pushed again for each build, so the URI does
     // not change when the image does. A per-synth deploy id changes the
@@ -662,6 +843,99 @@ describe("VkgStack", () => {
     const resource = JSON.stringify(ecrStatements[0].Resource);
     expect(resource).toContain("container-assets");
     expect(resource).not.toContain('"*"');
+  });
+
+  // ── Per-namespace auto-scaling ────────────────────────────────────
+
+  test("the reload Lambda may create only the ECS auto-scaling service-linked role", () => {
+    // Application Auto Scaling creates the role on the first RegisterScalableTarget
+    // in an account, with the caller's permissions (fresh accounts failed without it).
+    const slr = reloadStatements(template).filter((st) =>
+      JSON.stringify(st.Action).includes("iam:CreateServiceLinkedRole"),
+    );
+    expect(slr).toEqual([
+      {
+        Action: "iam:CreateServiceLinkedRole",
+        Effect: "Allow",
+        Resource: {
+          "Fn::Join": [
+            "",
+            [
+              "arn:aws:iam::",
+              { Ref: "AWS::AccountId" },
+              ":role/aws-service-role/ecs.application-autoscaling.amazonaws.com/AWSServiceRoleForApplicationAutoScaling_ECSService",
+            ],
+          ],
+        },
+        Condition: {
+          StringEquals: {
+            "iam:AWSServiceName": "ecs.application-autoscaling.amazonaws.com",
+          },
+        },
+      },
+    ]);
+  });
+
+  test("the stack does not create the service-linked role itself (it may already exist)", () => {
+    template.resourceCountIs("AWS::IAM::ServiceLinkedRole", 0);
+  });
+
+  test("the reload Lambda may manage only its services' target-tracking alarms", () => {
+    const alarmStatements = reloadStatements(template).filter((st) =>
+      JSON.stringify(st.Action).includes("Alarm"),
+    );
+    expect(alarmStatements).toEqual([
+      {
+        Action: [
+          "cloudwatch:PutMetricAlarm",
+          "cloudwatch:DescribeAlarms",
+          "cloudwatch:DeleteAlarms",
+        ],
+        Effect: "Allow",
+        Resource: {
+          "Fn::Join": [
+            "",
+            [
+              "arn:aws:cloudwatch:",
+              { Ref: "AWS::Region" },
+              ":",
+              { Ref: "AWS::AccountId" },
+              ":alarm:TargetTracking-service/",
+              { Ref: logicalIdOf(template, "AWS::ECS::Cluster", "VkgCluster") },
+              `/${PREFIX}-vkg-*`,
+            ],
+          ],
+        },
+      },
+    ]);
+  });
+
+  test("the reload Lambda may look up existing scaling (no resource type, so *)", () => {
+    const describe = reloadStatements(template).filter((st) =>
+      JSON.stringify(st.Action).includes("application-autoscaling:Describe"),
+    );
+    expect(describe).toEqual([
+      {
+        Action: [
+          "application-autoscaling:DescribeScalableTargets",
+          "application-autoscaling:DescribeScalingPolicies",
+        ],
+        Effect: "Allow",
+        Resource: "*",
+      },
+    ]);
+  });
+
+  test("alarms when a namespace's auto-scaling could not be configured", () => {
+    template.hasResourceProperties("AWS::CloudWatch::Alarm", {
+      AlarmName: `${PREFIX}-vkg-autoscaling-failed`,
+      Namespace: "COA/VKG",
+      MetricName: "AutoScalingFailed",
+      Statistic: "Sum",
+      Threshold: 1,
+      ComparisonOperator: "GreaterThanOrEqualToThreshold",
+      TreatMissingData: "notBreaching",
+    });
   });
 
   test("the reload Lambda may list and describe tasks only in the VKG cluster", () => {

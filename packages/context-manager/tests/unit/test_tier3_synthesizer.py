@@ -18,7 +18,7 @@ from coa_common.guardrail_screener import GuardrailScreener, GuardrailScreenerEr
 from coa_serve.clients.base import ConverseResult
 from coa_serve.tier3.chunk_screener import screen_chunks
 from coa_serve.tier3.graph_traverser import GraphEntity
-from coa_serve.tier3.synthesizer import Synthesizer
+from coa_serve.tier3.synthesizer import Synthesizer, diversify_by_document
 from coa_serve.tier3.vector_retriever import ChunkResult
 
 _MARKER_RE = re.compile(r"datamarked with the token '([0-9a-f]+)'")
@@ -176,6 +176,99 @@ class TestSynthesizerConfidence:
         synth = Synthesizer(mock_bedrock, guardrail_id="gr-123")
         result = await synth.synthesize("q", [], [])
         assert result.confidence == 0.8
+
+
+@pytest.mark.unit
+class TestSynthesizerNoAnswer:
+    """The [NO_ANSWER] marker: parsed into could_not_answer, stripped from the answer,
+    and the refusal's confidence held honestly low."""
+
+    async def test_marker_sets_flag_and_is_stripped(self, mock_bedrock):
+        mock_bedrock.converse.return_value = ConverseResult(
+            text="I cannot answer this question from the provided documents.\n[NO_ANSWER]\n[CONFIDENCE: 0.9]"
+        )
+        synth = Synthesizer(mock_bedrock, guardrail_id="gr-123")
+        result = await synth.synthesize("Who won the 2022 World Cup?", [_make_chunk()], [])
+        assert result.could_not_answer is True
+        assert "[NO_ANSWER]" not in result.answer
+        assert "[CONFIDENCE" not in result.answer
+        assert result.answer == "I cannot answer this question from the provided documents."
+        # A refusal is never High confidence, whatever the model self-rated.
+        assert result.confidence <= 0.2
+
+    async def test_normal_answer_does_not_set_flag(self, mock_bedrock):
+        mock_bedrock.converse.return_value = ConverseResult(text="The SLA is 10 business days. [CONFIDENCE: 0.9]")
+        synth = Synthesizer(mock_bedrock, guardrail_id="gr-123")
+        result = await synth.synthesize("What is the SLA?", [_make_chunk()], [])
+        assert result.could_not_answer is False
+        assert result.confidence == pytest.approx(0.9)
+
+    async def test_partial_answer_does_not_set_flag(self, mock_bedrock):
+        # A partial answer carries no marker, so it is treated as an answer.
+        mock_bedrock.converse.return_value = ConverseResult(
+            text="The filings give only the nine-month figure of $5M. [CONFIDENCE: 0.6]"
+        )
+        synth = Synthesizer(mock_bedrock, guardrail_id="gr-123")
+        result = await synth.synthesize("full-year and nine-month figures?", [_make_chunk()], [])
+        assert result.could_not_answer is False
+        assert result.confidence == pytest.approx(0.6)
+
+    def test_no_answer_requirement_in_system_instruction(self):
+        instruction = Synthesizer._build_system_instruction(
+            Synthesizer.__new__(Synthesizer), nonce="abc123", marker="MK"
+        )
+        assert "[NO_ANSWER]" in instruction
+
+
+@pytest.mark.unit
+class TestSynthesizerInsufficientContext:
+    """The [INSUFFICIENT_CONTEXT] marker: the hedge case. Relevant passages were
+    retrieved but lacked the fact asked for, so the answer hedges. Parsed into
+    ``insufficient_context``, stripped from the answer, confidence held low. A correct
+    bounded answer (documents cover only part of what was asked and the model reports
+    that part) must NOT carry it."""
+
+    async def test_marker_sets_flag_and_is_stripped(self, mock_bedrock):
+        mock_bedrock.converse.return_value = ConverseResult(
+            text="The latest figure is not available in the provided excerpts; "
+            "the most recent one shown is for Q2.\n[INSUFFICIENT_CONTEXT]\n[CONFIDENCE: 0.8]"
+        )
+        synth = Synthesizer(mock_bedrock, guardrail_id="gr-123")
+        result = await synth.synthesize("What was the gross margin in the latest 10-Q?", [_make_chunk()], [])
+        assert result.insufficient_context is True
+        assert result.could_not_answer is False
+        assert "[INSUFFICIENT_CONTEXT]" not in result.answer
+        assert "[CONFIDENCE" not in result.answer
+        # A self-marked insufficiency hedge is never High confidence.
+        assert result.confidence <= 0.2
+
+    async def test_correct_bounded_answer_does_not_set_flag(self, mock_bedrock):
+        # The documents cover only part of what was asked and the model reports that part
+        # with its value: a complete answer to what the documents support, not a hedge.
+        mock_bedrock.converse.return_value = ConverseResult(
+            text="The filings give only the nine-month figure of $5M; the full-year figure "
+            "is not in the filings. [CONFIDENCE: 0.6]"
+        )
+        synth = Synthesizer(mock_bedrock, guardrail_id="gr-123")
+        result = await synth.synthesize("full-year and nine-month figures?", [_make_chunk()], [])
+        assert result.insufficient_context is False
+        assert result.could_not_answer is False
+        assert result.confidence == pytest.approx(0.6)
+
+    async def test_normal_answer_does_not_set_flag(self, mock_bedrock):
+        mock_bedrock.converse.return_value = ConverseResult(text="The SLA is 10 business days. [CONFIDENCE: 0.9]")
+        synth = Synthesizer(mock_bedrock, guardrail_id="gr-123")
+        result = await synth.synthesize("What is the SLA?", [_make_chunk()], [])
+        assert result.insufficient_context is False
+        assert result.confidence == pytest.approx(0.9)
+
+    def test_insufficient_requirement_in_system_instruction(self):
+        instruction = Synthesizer._build_system_instruction(
+            Synthesizer.__new__(Synthesizer), nonce="abc123", marker="MK"
+        )
+        assert "[INSUFFICIENT_CONTEXT]" in instruction
+        # The precise rule and the don't-escalate example are both present.
+        assert "nine-month figure" in instruction
 
 
 @pytest.mark.unit
@@ -779,6 +872,48 @@ class TestSynthesizerStreaming:
         assert "The filing process is X." in streamed
         assert result.answer == streamed.strip() or result.answer == streamed
 
+    async def test_no_answer_marker_suppressed_from_stream(self):
+        # The refusal marker, split across tokens and sitting before the trailing
+        # confidence tag, must never reach the client.
+        bedrock = self._stream_bedrock(
+            ["Cannot answer from these documents.", "\n[NO_", "ANSWER]", "\n[CONFIDENCE: 0.9]"]
+        )
+        synth = Synthesizer(bedrock, guardrail_id="gr-test")
+        emitted: list[str] = []
+
+        async def on_token(t: str) -> None:
+            emitted.append(t)
+
+        result = await synth.synthesize_stream("q", [_make_chunk()], [], on_token=on_token)
+        streamed = "".join(emitted)
+        assert "[NO_ANSWER" not in streamed, f"marker leaked to stream: {streamed!r}"
+        assert "NO_ANSWER" not in streamed, f"marker fragment leaked: {streamed!r}"
+        assert "Cannot answer from these documents." in streamed
+        assert result.could_not_answer is True
+        assert "[NO_ANSWER" not in result.answer
+        assert result.confidence <= 0.2
+
+    async def test_insufficient_context_marker_suppressed_from_stream(self):
+        # The insufficient-context marker, split across tokens and sitting before the
+        # trailing confidence tag, must never reach the client, and the hedge prose must.
+        bedrock = self._stream_bedrock(
+            ["The latest figure is not in these excerpts.", "\n[INSUFFICIENT_", "CONTEXT]", "\n[CONFIDENCE: 0.8]"]
+        )
+        synth = Synthesizer(bedrock, guardrail_id="gr-test")
+        emitted: list[str] = []
+
+        async def on_token(t: str) -> None:
+            emitted.append(t)
+
+        result = await synth.synthesize_stream("q", [_make_chunk()], [], on_token=on_token)
+        streamed = "".join(emitted)
+        assert "[INSUFFICIENT" not in streamed, f"marker leaked to stream: {streamed!r}"
+        assert "INSUFFICIENT_CONTEXT" not in streamed, f"marker fragment leaked: {streamed!r}"
+        assert "The latest figure is not in these excerpts." in streamed
+        assert result.insufficient_context is True
+        assert "[INSUFFICIENT" not in result.answer
+        assert result.confidence <= 0.2
+
 
 @pytest.mark.unit
 class TestStructuredRowBudget:
@@ -1130,3 +1265,163 @@ class TestStandardModeSourceEvidence:
         result = await synth.synthesize("What is the per-event retention?", chunks, [])
 
         assert [chunk.chunk_id for chunk in result.prompt_chunks] == [chunk.chunk_id for chunk in chunks]
+
+
+@pytest.mark.unit
+class TestAgenticScreenedChunkCap:
+    """The deep-reasoning path renders every gathered chunk (``max_prompt_chunks=None``).
+
+    Screening is one guardrail call per chunk through a small shared pool with a
+    per-chunk timeout, so an unbounded window queues calls past that timeout and
+    drops evidence fail-closed. ``max_screened_chunks`` bounds the screened — and
+    therefore rendered — window to the top-N chunks by rank when a screener is
+    configured; chunks past it are never screened and never rendered, so unscreened
+    text cannot reach the prompt. With no screener the full context is kept.
+    """
+
+    def _ten_chunks(self) -> list[ChunkResult]:
+        return [_source_chunk(f"src{i}", 1, f"chunk text {i}") for i in range(10)]
+
+    async def test_cap_bounds_screened_and_rendered_window(self, mock_bedrock):
+        screener = _blocking_screener(lambda _text: False)  # allow everything
+        synth = Synthesizer(
+            mock_bedrock,
+            guardrail_id="gr-123",
+            chunk_screener=screener,
+            max_prompt_chunks=None,
+            max_screened_chunks=3,
+        )
+
+        result = await synth.synthesize("q", self._ten_chunks(), [])
+
+        # Only the top-3 chunks by rank are screened (one guardrail call each) and
+        # rendered; without the cap all ten would be screened and rendered.
+        assert [chunk.chunk_id for chunk in result.prompt_chunks] == ["src0-1", "src1-1", "src2-1"]
+        assert screener.ascreen_texts.await_count == 3
+
+    async def test_no_screener_keeps_full_context(self, mock_bedrock):
+        synth = Synthesizer(mock_bedrock, guardrail_id="gr-123", max_prompt_chunks=None, max_screened_chunks=3)
+
+        result = await synth.synthesize("q", self._ten_chunks(), [])
+
+        # With no guardrail there is nothing to screen; the cap must not truncate the
+        # full gathered context.
+        assert len(result.prompt_chunks) == 10
+
+
+@pytest.mark.unit
+class TestDiversifyByDocument:
+    """The screened window keeps one chunk per distinct document before the cap.
+
+    An exhaustive set-aggregation answer ("which X have had Y", "list every Z")
+    is scored on the fraction of distinct matching documents it enumerates, and
+    only the screened window reaches synthesis. A whole-document ``read_document``
+    or a clustered semantic search emits several chunks for the same few
+    documents; left in rank order they fill the fixed screened window and crowd
+    the breadth search's one-chunk-per-document passages out of the answer.
+    """
+
+    def test_helper_is_a_stable_permutation(self):
+        chunks = [
+            _source_chunk("doc_a", 1),
+            _source_chunk("doc_a", 2),
+            _source_chunk("doc_b", 1),
+            _source_chunk("doc_a", 3),
+            _source_chunk("doc_c", 1),
+        ]
+        out = diversify_by_document(chunks)
+        # Same multiset of chunks, nothing dropped or duplicated.
+        assert sorted(c.chunk_id for c in out) == sorted(c.chunk_id for c in chunks)
+        # One chunk per distinct document leads (first seen, in input order), then
+        # the remaining chunks of already-seen documents follow in input order.
+        assert [c.chunk_id for c in out] == ["doc_a-1", "doc_b-1", "doc_c-1", "doc_a-2", "doc_a-3"]
+
+    def test_helper_keeps_identity_less_chunks_at_back(self):
+        no_id = ChunkResult(chunk_id="x-1", text="t", source_doc="", source_doc_name="", relevance_score=0.5)
+        chunks = [no_id, _source_chunk("doc_a", 1)]
+        assert [c.chunk_id for c in diversify_by_document(chunks)] == ["doc_a-1", "x-1"]
+
+    async def test_window_spans_distinct_documents_not_clustered_chunks(self, mock_bedrock):
+        # Six chunks of one read document rank first, then ten single-chunk
+        # documents. The screened window holds five chunks.
+        chunks = [_source_chunk("readdoc", i) for i in range(1, 7)]
+        chunks += [_source_chunk(f"doc{i}", 1) for i in range(10)]
+        screener = _blocking_screener(lambda _text: False)  # allow everything
+        synth = Synthesizer(
+            mock_bedrock,
+            guardrail_id="gr-123",
+            chunk_screener=screener,
+            max_prompt_chunks=None,
+            max_screened_chunks=5,
+        )
+
+        # The router flagged an enumeration over a document set.
+        result = await synth.synthesize("q", chunks, [], exhaustive=True)
+
+        rendered = result.prompt_chunks
+        # Five chunks screened and rendered (the cap is unchanged, so is the cost).
+        assert len(rendered) == 5
+        assert screener.ascreen_texts.await_count == 5
+        # In plain rank order the window would be readdoc-1..readdoc-5 — one document.
+        # Diversified, it spans five distinct documents, and the top-ranked chunk
+        # still leads.
+        assert len({c.source_doc for c in rendered}) == 5
+        assert rendered[0].chunk_id == "readdoc-1"
+
+    async def test_capped_path_widens_and_diversifies_for_an_exhaustive_question(self, mock_bedrock):
+        # The standard Tier 3 synthesizer keeps its 5-chunk cap, but an enumeration
+        # gets one passage per document over a wider window.
+        chunks = [_source_chunk("readdoc", i) for i in range(1, 7)]
+        chunks += [_source_chunk(f"doc{i}", 1) for i in range(10)]
+        synth = Synthesizer(mock_bedrock, guardrail_id="gr-123")  # default max_prompt_chunks=MAX_PROMPT_CHUNKS
+        result = await synth.synthesize("q", chunks, [], exhaustive=True)
+        rendered = result.prompt_chunks
+        assert len({c.source_doc for c in rendered}) == 11
+        assert rendered[0].chunk_id == "readdoc-1"
+
+    async def test_capped_path_keeps_five_chunks_when_not_exhaustive(self, mock_bedrock):
+        chunks = [_source_chunk("readdoc", i) for i in range(1, 7)]
+        chunks += [_source_chunk(f"doc{i}", 1) for i in range(10)]
+        result = await Synthesizer(mock_bedrock, guardrail_id="gr-123").synthesize("q", chunks, [])
+        assert [c.chunk_id for c in result.prompt_chunks] == [f"readdoc-{i}" for i in range(1, 6)]
+
+    async def test_window_keeps_rank_order_when_not_exhaustive(self, mock_bedrock):
+        # Same chunks, but the question is NOT an exhaustive enumeration (the default).
+        # A comparison or single-fact question answered from several passages of ONE
+        # document must keep those passages in rank order, not have them demoted so
+        # other documents can enter the fixed window.
+        chunks = [_source_chunk("readdoc", i) for i in range(1, 7)]
+        chunks += [_source_chunk(f"doc{i}", 1) for i in range(10)]
+        screener = _blocking_screener(lambda _text: False)
+        synth = Synthesizer(
+            mock_bedrock,
+            guardrail_id="gr-123",
+            chunk_screener=screener,
+            max_prompt_chunks=None,
+            max_screened_chunks=5,
+        )
+
+        result = await synth.synthesize("q", chunks, [])
+
+        rendered = result.prompt_chunks
+        assert len(rendered) == 5
+        # The window is the top-5 by rank: the one read document's first five chunks.
+        assert [c.chunk_id for c in rendered] == [f"readdoc-{i}" for i in range(1, 6)]
+        assert len({c.source_doc for c in rendered}) == 1
+
+    async def test_single_document_answer_is_unaffected(self, mock_bedrock):
+        # All chunks belong to one document: there is nothing to diversify, so the
+        # window is the same top-N by rank a non-aggregation answer relies on.
+        chunks = [_source_chunk("only", i) for i in range(1, 9)]
+        screener = _blocking_screener(lambda _text: False)
+        synth = Synthesizer(
+            mock_bedrock,
+            guardrail_id="gr-123",
+            chunk_screener=screener,
+            max_prompt_chunks=None,
+            max_screened_chunks=3,
+        )
+
+        result = await synth.synthesize("q", chunks, [])
+
+        assert [c.chunk_id for c in result.prompt_chunks] == ["only-1", "only-2", "only-3"]

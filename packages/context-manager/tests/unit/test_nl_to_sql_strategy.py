@@ -133,7 +133,7 @@ class TestNLtoSQLStrategyResolve:
 
         governed = sql_generator.generate.call_args.kwargs["governed_metric"]
         assert "claim_status_code = 'OPEN'" in governed
-        assert "'anycompany'" in governed
+        assert "anycompany" not in governed
 
     @pytest.mark.asyncio
     async def test_no_declined_metric_passes_empty_governed_metric(
@@ -624,6 +624,351 @@ class TestNLtoSQLStrategyResolve:
         _, kwargs = sql_generator.correct.call_args
         assert "ZERO rows" in kwargs["execution_error"]
         assert "Do NOT invent or alter" in kwargs["execution_error"]
+
+    # ── Zero-aggregate correction (COUNT(*) = 0 with a guessed label) ─────────
+
+    @pytest.mark.asyncio
+    async def test_zero_aggregate_with_guessed_label_probes_and_corrects(
+        self, strategy, sql_generator, firewall, query_executor
+    ):
+        # 'How many helicopter accidents were there?' → COUNT(DISTINCT ...) = 0
+        # because the model guessed acft_category='Helicopter'/ev_type='Accident'
+        # (stored HELI/ACC). The all-zero aggregate must be treated as empty, the
+        # filtered columns probed for their stored values, and those values fed to
+        # a correction that recovers the real count.
+        query_executor.resolve_target_dialect.return_value = "athena"
+        shot1 = (
+            "SELECT COUNT(DISTINCT a.ev_id) AS count_ev_id FROM aircraft a "
+            "JOIN events e ON a.ev_id = e.ev_id "
+            "WHERE a.acft_category = 'Helicopter' AND e.ev_type = 'Accident'"
+        )
+        corrected = (
+            "SELECT COUNT(DISTINCT a.ev_id) AS count_ev_id FROM aircraft a "
+            "JOIN events e ON a.ev_id = e.ev_id "
+            "WHERE a.acft_category = 'HELI' AND e.ev_type = 'ACC'"
+        )
+        sql_generator.generate.return_value = _make_nl_to_sql_result(sql=shot1)
+        sql_generator.correct.return_value = (corrected, 0.8)
+        firewall.evaluate.side_effect = [
+            _make_firewall_result(authorized_sql=shot1),  # shot 1 gate
+            _make_firewall_result(authorized_sql="SELECT DISTINCT acft_category FROM aircraft"),  # probe col 1
+            _make_firewall_result(authorized_sql="SELECT DISTINCT ev_type FROM events"),  # probe col 2
+            _make_firewall_result(authorized_sql=corrected),  # shot 2 gate
+        ]
+        query_executor.execute.side_effect = [
+            _make_exec_result(rows=[{"count_ev_id": "0"}], columns=["count_ev_id"], row_count=1),  # shot 1: zero agg
+            _make_exec_result(rows=[{"v": "HELI"}, {"v": "AIR"}, {"v": "GLI"}], row_count=3),  # acft_category domain
+            _make_exec_result(rows=[{"v": "ACC"}, {"v": "INC"}], row_count=2),  # ev_type domain
+            _make_exec_result(
+                rows=[{"count_ev_id": "171"}], columns=["count_ev_id"], row_count=1
+            ),  # shot 2: real count
+        ]
+        context = _make_context()
+
+        result = await strategy.resolve("How many helicopter accidents were there?", "ns1", context)
+
+        assert result is not None
+        assert result.rows == [{"count_ev_id": "171"}]
+        # One correction fired on the all-zero aggregate; both columns were probed.
+        sql_generator.correct.assert_called_once()
+        assert query_executor.execute.call_count == 4
+        # The probed stored codes reached the correction prompt.
+        _, kwargs = sql_generator.correct.call_args
+        feedback = kwargs["execution_error"]
+        assert "HELI" in feedback and "ACC" in feedback
+        # The corrected rows survive even though the user's word 'helicopter' was
+        # remapped to its stored code on a bounded enum column (not a dropped value).
+
+    @pytest.mark.asyncio
+    async def test_seed_path_probe_build_failure_does_not_raise(
+        self, strategy, sql_generator, firewall, query_executor, monkeypatch
+    ):
+        # A failure building the domain-probe SQL on the seed path must be logged and
+        # swallowed so the strategy still falls through to its one correction shot,
+        # rather than raising out. Fails before the seed-path probe was made
+        # best-effort like the correction-loop call.
+        import coa_serve.tier2.nl_to_sql.strategy as strat_mod
+
+        query_executor.resolve_target_dialect.return_value = "athena"
+        shot1 = (
+            "SELECT COUNT(DISTINCT a.ev_id) AS count_ev_id FROM aircraft a "
+            "JOIN events e ON a.ev_id = e.ev_id "
+            "WHERE a.acft_category = 'Helicopter' AND e.ev_type = 'Accident'"
+        )
+        corrected = (
+            "SELECT COUNT(DISTINCT a.ev_id) AS count_ev_id FROM aircraft a "
+            "JOIN events e ON a.ev_id = e.ev_id "
+            "WHERE a.acft_category = 'HELI' AND e.ev_type = 'ACC'"
+        )
+        sql_generator.generate.return_value = _make_nl_to_sql_result(sql=shot1)
+        sql_generator.correct.return_value = (corrected, 0.8)
+        firewall.evaluate.side_effect = [
+            _make_firewall_result(authorized_sql=shot1),  # shot 1 gate
+            _make_firewall_result(authorized_sql=corrected),  # shot 2 gate — no probe gate, build failed first
+        ]
+        query_executor.execute.side_effect = [
+            _make_exec_result(rows=[{"count_ev_id": "0"}], columns=["count_ev_id"], row_count=1),  # shot 1: zero agg
+            _make_exec_result(rows=[{"count_ev_id": "171"}], columns=["count_ev_id"], row_count=1),  # shot 2
+        ]
+
+        def _boom(*_a, **_k):
+            raise RuntimeError("probe build failed")
+
+        monkeypatch.setattr(strat_mod, "build_domain_probe_sql", _boom)
+
+        result = await strategy.resolve("How many helicopter accidents were there?", "ns1", _make_context())
+
+        # The build failure was swallowed (no raise); with the probe unavailable the
+        # user's words stay protected, so the remapping correction is discarded and
+        # the clean empty result is returned rather than an exception escaping.
+        assert result is not None
+        assert result.rows == [{"count_ev_id": "0"}]
+        sql_generator.correct.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_zero_aggregate_all_user_literals_stays_confident_zero(
+        self, strategy, sql_generator, firewall, query_executor
+    ):
+        # 'schools in Alameda County opened in 1850' → COUNT(*) = 0 whose only
+        # string filter is the user's own words. That is the correct answer and
+        # must be returned as-is: no probe, no correction (keeps the existing
+        # confident-empty guard).
+        query_executor.resolve_target_dialect.return_value = "athena"
+        shot1 = "SELECT COUNT(*) AS c FROM schools WHERE county = 'Alameda County' AND opened_year = 1850"
+        sql_generator.generate.return_value = _make_nl_to_sql_result(sql=shot1)
+        firewall.evaluate.return_value = _make_firewall_result(authorized_sql=shot1)
+        query_executor.execute.return_value = _make_exec_result(rows=[{"c": "0"}], columns=["c"], row_count=1)
+        context = _make_context()
+
+        result = await strategy.resolve("How many schools in Alameda County opened in 1850?", "ns1", context)
+
+        assert result is not None
+        assert result.rows == [{"c": "0"}]
+        sql_generator.correct.assert_not_called()
+        assert query_executor.execute.call_count == 1
+        exec_ok = [s for s in context.trace.steps if s.step == "t2.sql.execute" and s.status == "success"]
+        assert exec_ok and exec_ok[-1].detail.get("deterministicEmpty") is True
+        assert exec_ok[-1].detail.get("zeroAggregate") is True
+
+    @pytest.mark.asyncio
+    async def test_high_cardinality_probe_column_keeps_user_value_protected(
+        self, strategy, sql_generator, firewall, query_executor
+    ):
+        # A guessed status literal empties the result, but the user's own entity
+        # name sits on a HIGH-cardinality column. That column is not offered for
+        # remapping, so dropping the user's value in the correction discards the
+        # fabricated rows (the anti-fabrication guard stays intact).
+        query_executor.resolve_target_dialect.return_value = "athena"
+        shot1 = "SELECT COUNT(*) AS c FROM orders WHERE customer = 'Acme' AND region = 'North'"
+        corrected = "SELECT COUNT(*) AS c FROM orders WHERE customer = 'Acme Holdings' AND region = 'East'"
+        sql_generator.generate.return_value = _make_nl_to_sql_result(sql=shot1)
+        sql_generator.correct.return_value = (corrected, 0.8)
+        # 26 distinct customers → above the enum ceiling → not an enum domain.
+        many_customers = [{"v": f"cust{i}"} for i in range(26)]
+        firewall.evaluate.side_effect = [
+            _make_firewall_result(authorized_sql=shot1),
+            _make_firewall_result(authorized_sql="SELECT DISTINCT customer FROM orders"),
+            _make_firewall_result(authorized_sql="SELECT DISTINCT region FROM orders"),
+            _make_firewall_result(authorized_sql=corrected),
+        ]
+        query_executor.execute.side_effect = [
+            _make_exec_result(rows=[{"c": "0"}], columns=["c"], row_count=1),  # shot 1: zero agg
+            _make_exec_result(rows=many_customers, row_count=26),  # customer: high-cardinality
+            _make_exec_result(rows=[{"v": "East"}, {"v": "West"}], row_count=2),  # region: enum
+            _make_exec_result(rows=[{"c": "99"}], columns=["c"], row_count=1),  # shot 2: fabricated rows
+        ]
+        context = _make_context()
+
+        # 'Acme' is the user's word; 'North' is a model-added (guessed) filter, so
+        # the correction fires — but 'Acme' sits on a high-cardinality column and
+        # stays protected.
+        result = await strategy.resolve("How many orders for Acme?", "ns1", context)
+
+        assert result is not None
+        # The correction changed 'Acme' → 'Acme Holdings' on a non-enum column, so
+        # its rows are discarded and the verified-empty first result is returned.
+        assert result.rows == [{"c": "0"}]
+        dropped = [
+            s
+            for s in context.trace.steps
+            if s.step == "t2.sql.execute" and isinstance(s.detail, dict) and s.detail.get("userValueDropped")
+        ]
+        assert dropped, "expected the correction's rows to be discarded as a dropped user value"
+
+    @pytest.mark.asyncio
+    async def test_zero_count_whose_filter_value_is_stored_is_returned_unchanged(
+        self, strategy, sql_generator, firewall, query_executor
+    ):
+        # 'Blue' is a stored value of the small team enum, so the filters are right
+        # and 0 is the real answer: no correction may swap or drop the team filter.
+        query_executor.resolve_target_dialect.return_value = "athena"
+        shot1 = "SELECT COUNT(*) AS c FROM tickets WHERE team = 'Blue' AND status = 'Opened'"
+        sql_generator.generate.return_value = _make_nl_to_sql_result(sql=shot1)
+        sql_generator.correct.return_value = ("SELECT COUNT(*) AS c FROM tickets WHERE status = 'Opened'", 0.8)
+        firewall.evaluate.side_effect = [
+            _make_firewall_result(authorized_sql=shot1),
+            _make_firewall_result(authorized_sql="SELECT DISTINCT team FROM tickets"),
+            _make_firewall_result(authorized_sql="SELECT DISTINCT status FROM tickets"),
+        ]
+        query_executor.execute.side_effect = [
+            _make_exec_result(rows=[{"c": "0"}], columns=["c"], row_count=1),
+            _make_exec_result(rows=[{"v": "Blue"}, {"v": "Red"}], row_count=2),
+            _make_exec_result(rows=[{"v": "Opened"}, {"v": "Closed"}], row_count=2),
+        ]
+
+        result = await strategy.resolve("How many blue team tickets?", "ns1", _make_context())
+
+        assert result is not None
+        assert result.rows == [{"c": "0"}]
+        sql_generator.correct.assert_not_called()
+        # Each probe gets a short bound of its own, not the main query's timeout.
+        probe_timeouts = [c.kwargs["timeout_seconds"] for c in query_executor.execute.call_args_list[1:]]
+        assert probe_timeouts and all(t <= 3 for t in probe_timeouts)
+
+    @pytest.mark.asyncio
+    async def test_an_unprobed_filter_in_a_join_still_gets_the_correction(
+        self, strategy, sql_generator, firewall, query_executor
+    ):
+        # The reviewer's case: 'Blue' is stored, but the unqualified status filter in
+        # the join cannot be tied to one table, so it is never probed. A made-up
+        # 'Clsoed' could be what emptied the result, so the correction must run.
+        query_executor.resolve_target_dialect.return_value = "athena"
+        shot1 = (
+            "SELECT COUNT(*) AS c FROM tickets t JOIN teams m ON t.team_id = m.id "
+            "WHERE m.name = 'Blue' AND status = 'Clsoed'"
+        )
+        corrected = (
+            "SELECT COUNT(*) AS c FROM tickets t JOIN teams m ON t.team_id = m.id "
+            "WHERE m.name = 'Blue' AND t.status = 'Closed'"
+        )
+        sql_generator.generate.return_value = _make_nl_to_sql_result(sql=shot1)
+        sql_generator.correct.return_value = (corrected, 0.8)
+        firewall.evaluate.side_effect = [
+            _make_firewall_result(authorized_sql=shot1),
+            _make_firewall_result(authorized_sql="SELECT DISTINCT name FROM teams"),
+            _make_firewall_result(authorized_sql=corrected),
+        ]
+        query_executor.execute.side_effect = [
+            _make_exec_result(rows=[{"c": "0"}], columns=["c"], row_count=1),
+            _make_exec_result(rows=[{"v": "Blue"}, {"v": "Red"}], row_count=2),
+            _make_exec_result(rows=[{"c": "4"}], columns=["c"], row_count=1),
+        ]
+
+        result = await strategy.resolve("How many closed blue team tickets?", "ns1", _make_context())
+
+        sql_generator.correct.assert_called_once()
+        assert result is not None and result.rows == [{"c": "4"}]
+
+    @pytest.mark.asyncio
+    async def test_a_range_filter_next_to_stored_values_still_gets_the_correction(
+        self, strategy, sql_generator, firewall, query_executor
+    ):
+        # Every string filter is stored, but the date range is never probed and could
+        # be what emptied the result, so the correction must still run.
+        query_executor.resolve_target_dialect.return_value = "athena"
+        shot1 = "SELECT COUNT(*) AS c FROM tickets WHERE team = 'Blue' AND opened >= '2031-01-01'"
+        corrected = "SELECT COUNT(*) AS c FROM tickets WHERE team = 'Blue' AND opened >= '2021-01-01'"
+        sql_generator.generate.return_value = _make_nl_to_sql_result(sql=shot1)
+        sql_generator.correct.return_value = (corrected, 0.8)
+        firewall.evaluate.side_effect = [
+            _make_firewall_result(authorized_sql=shot1),
+            _make_firewall_result(authorized_sql="SELECT DISTINCT team FROM tickets"),
+            _make_firewall_result(authorized_sql=corrected),
+        ]
+        query_executor.execute.side_effect = [
+            _make_exec_result(rows=[{"c": "0"}], columns=["c"], row_count=1),
+            _make_exec_result(rows=[{"v": "Blue"}, {"v": "Red"}], row_count=2),
+            _make_exec_result(rows=[{"c": "7"}], columns=["c"], row_count=1),
+        ]
+
+        await strategy.resolve("How many blue team tickets this year?", "ns1", _make_context())
+
+        sql_generator.correct.assert_called_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("shot1", "probe_sql", "stored"),
+        [
+            # Every string literal is stored, but the join key could be what emptied the result.
+            (
+                "SELECT COUNT(*) AS c FROM accounts a JOIN billing b ON a.id = b.wrong_key WHERE a.status = 'ACTIVE'",
+                "SELECT DISTINCT status FROM accounts",
+                ["ACTIVE", "CLOSED"],
+            ),
+            # The literal is stored, but the test is on a function of the column.
+            (
+                "SELECT COUNT(*) AS c FROM tickets WHERE year(opened) = 2031 AND team = 'Blue'",
+                "SELECT DISTINCT team FROM tickets",
+                ["Blue", "Red"],
+            ),
+            # The engines compare strings case-sensitively: 'heli' matched nothing although 'HELI' is stored.
+            (
+                "SELECT COUNT(*) AS c FROM aircraft WHERE acft_category = 'heli'",
+                "SELECT DISTINCT acft_category FROM aircraft",
+                ["HELI", "AIR"],
+            ),
+        ],
+        ids=["join", "function", "case"],
+    )
+    async def test_a_stored_literal_does_not_make_an_unproved_empty_answer_final(
+        self, strategy, sql_generator, firewall, query_executor, shot1, probe_sql, stored
+    ):
+        query_executor.resolve_target_dialect.return_value = "athena"
+        corrected = shot1.replace("COUNT(*) AS c", "COUNT(*) AS c ")
+        sql_generator.generate.return_value = _make_nl_to_sql_result(sql=shot1)
+        sql_generator.correct.return_value = (corrected, 0.8)
+        firewall.evaluate.side_effect = [
+            _make_firewall_result(authorized_sql=shot1),
+            _make_firewall_result(authorized_sql=probe_sql),
+            _make_firewall_result(authorized_sql=corrected),
+        ]
+        query_executor.execute.side_effect = [
+            _make_exec_result(rows=[{"c": "0"}], columns=["c"], row_count=1),
+            _make_exec_result(rows=[{"v": v} for v in stored], row_count=len(stored)),
+            _make_exec_result(rows=[{"c": "3"}], columns=["c"], row_count=1),
+        ]
+
+        await strategy.resolve("How many?", "ns1", _make_context())
+
+        sql_generator.correct.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_same_column_name_on_two_tables_keeps_the_high_cardinality_value_protected(
+        self, strategy, sql_generator, firewall, query_executor
+    ):
+        # region.name is a small enum, customer.name is not. The user's 'Acme' sits
+        # on customer.name, so it stays protected even though region.name was probed
+        # as an enum: a correction that changes it is discarded.
+        query_executor.resolve_target_dialect.return_value = "athena"
+        shot1 = (
+            "SELECT COUNT(*) AS c FROM orders o JOIN region r ON o.rid = r.id JOIN customer c ON o.cid = c.id "
+            "WHERE r.name = 'Nort' AND c.name = 'Acme'"
+        )
+        corrected = (
+            "SELECT COUNT(*) AS c FROM orders o JOIN region r ON o.rid = r.id JOIN customer c ON o.cid = c.id "
+            "WHERE r.name = 'North' AND c.name = 'Acme Holdings'"
+        )
+        sql_generator.generate.return_value = _make_nl_to_sql_result(sql=shot1)
+        sql_generator.correct.return_value = (corrected, 0.8)
+        firewall.evaluate.side_effect = [
+            _make_firewall_result(authorized_sql=shot1),
+            _make_firewall_result(authorized_sql="SELECT DISTINCT name FROM region"),
+            _make_firewall_result(authorized_sql="SELECT DISTINCT name FROM customer"),
+            _make_firewall_result(authorized_sql=corrected),
+        ]
+        query_executor.execute.side_effect = [
+            _make_exec_result(rows=[{"c": "0"}], columns=["c"], row_count=1),
+            _make_exec_result(rows=[{"v": "North"}, {"v": "South"}], row_count=2),
+            _make_exec_result(rows=[{"v": f"cust{i}"} for i in range(26)], row_count=26),
+            _make_exec_result(rows=[{"c": "7"}], columns=["c"], row_count=1),
+        ]
+
+        result = await strategy.resolve("How many orders for Acme?", "ns1", _make_context())
+
+        assert result is not None
+        assert result.rows == [{"c": "0"}]
+        _, kwargs = sql_generator.correct.call_args
+        assert "region.name" in kwargs["execution_error"]
 
     @pytest.mark.asyncio
     async def test_max_shots_one_disables_correction(self, sql_generator, firewall, query_executor):
@@ -1579,6 +1924,63 @@ class TestNLtoSQLVote:
         assert [c.args[0] for c in query_executor.execute.await_args_list].count(s1) == 1
 
     @pytest.mark.asyncio
+    async def test_zero_rows_with_a_derived_literal_next_to_a_user_value_self_corrects(
+        self, strategy, sql_generator, firewall, query_executor
+    ):
+        # 'AK' is the user's value, but 'Accident' is the model's guess at a
+        # category the data stores as 'ACC'. The empty result may be the guess's
+        # fault, so one correction runs, told to keep the user's values.
+        good = "SELECT a.acft_make FROM aircraft a JOIN events e ON a.ev_id = e.ev_id WHERE e.ev_state = 'AK'"
+        bad = good + " AND e.ev_type = 'Accident'"
+        sql_generator.generate.return_value = _make_nl_to_sql_result(sql=bad)
+        sql_generator.correct.return_value = (good, 0.8)
+        firewall.evaluate.side_effect = [
+            _make_firewall_result(authorized_sql=bad),
+            _make_firewall_result(authorized_sql=good),
+        ]
+        query_executor.execute.side_effect = [
+            _make_exec_result(rows=[], row_count=0),
+            _make_exec_result(rows=[{"acft_make": "BEECH"}], row_count=1),
+        ]
+        context = _make_context()
+
+        result = await strategy.resolve('Most common aircraft make in accidents in "AK" in 2008?', "ns1", context)
+
+        assert result is not None and result.row_count == 1
+        sql_generator.correct.assert_called_once()
+        assert (
+            "Keep every value taken from the user's question"
+            in sql_generator.correct.call_args.kwargs["execution_error"]
+        )
+
+    @pytest.mark.asyncio
+    async def test_correction_that_drops_a_user_value_is_discarded(
+        self, strategy, sql_generator, firewall, query_executor
+    ):
+        # The correction removed the user's 'AK' filter and returned rows for every
+        # state. Those rows answer a different question, so the empty result stands.
+        good = "SELECT a.acft_make FROM aircraft a JOIN events e ON a.ev_id = e.ev_id WHERE e.ev_state = 'AK'"
+        bad = good + " AND e.ev_type = 'Accident'"
+        widened = "SELECT a.acft_make FROM aircraft a JOIN events e ON a.ev_id = e.ev_id"
+        sql_generator.generate.return_value = _make_nl_to_sql_result(sql=bad)
+        sql_generator.correct.return_value = (widened, 0.8)
+        firewall.evaluate.side_effect = [
+            _make_firewall_result(authorized_sql=bad),
+            _make_firewall_result(authorized_sql=widened),
+        ]
+        query_executor.execute.side_effect = [
+            _make_exec_result(rows=[], row_count=0),
+            _make_exec_result(rows=[{"acft_make": "CESSNA"}], row_count=1),
+        ]
+        context = _make_context()
+
+        result = await strategy.resolve("Most common aircraft make in accidents in AK in 2008?", "ns1", context)
+
+        assert result is not None and result.row_count == 0
+        dropped = [s for s in context.trace.steps if s.step == "t2.sql.execute" and s.detail.get("userValueDropped")]
+        assert dropped
+
+    @pytest.mark.asyncio
     async def test_empty_majority_with_user_literal_is_the_answer(self, strategy, sql_generator, query_executor, wire):
         s0 = "SELECT * FROM customers WHERE name = 'Zyxcorp'"
         s1 = "SELECT id FROM customers WHERE name = 'Zyxcorp'"
@@ -1803,3 +2205,65 @@ class TestNLtoSQLStrategyWriterOptions:
         gen = sql_generator.generate.call_args.kwargs
         assert gen["evidence"] == "E" * 500 and gen["evidence_max_chars"] == 500
         assert gen["writer"] == WriterOptions()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("sql", "query", "expected"),
+    [
+        ("SELECT * FROM c WHERE name = 'Zyxcorp'", "Show the customer Zyxcorp", True),
+        ("SELECT * FROM c WHERE name = 'ZYXCORP'", "show zyxcorp", True),  # re-cased
+        ("SELECT * FROM e WHERE st = 'AK' AND t = 'Accident'", "accidents in AK", False),  # derived literal
+        ("SELECT * FROM e WHERE t = 'Accident'", "how many accidents", False),  # not a whole word
+        ("SELECT * FROM e WHERE st = 'AK' AND city = 'Sitka'", "AK accidents near Sitka", True),
+        ("SELECT count(*) FROM e", "how many", False),
+    ],
+)
+def test_user_supplied_literal_needs_every_literal_from_the_question(sql, query, expected):
+    from coa_serve.tier2.nl_to_sql.strategy import _user_supplied_literal_in_sql
+
+    assert _user_supplied_literal_in_sql(sql, query) is expected
+
+
+@pytest.mark.unit
+class TestNLtoSQLStrategyFailureCategory:
+    """A federation identifier rejection is named on the trace, never echoed."""
+
+    def _strategy(self, error: Exception):
+        sql_generator = AsyncMock()
+        sql_generator.generate.return_value = _make_nl_to_sql_result()
+        firewall = MagicMock()
+        firewall.evaluate.return_value = _make_firewall_result()
+        query_executor = AsyncMock()
+        query_executor.execute.side_effect = error
+        return NLtoSQLStrategy(
+            sql_generator=sql_generator,
+            firewall=firewall,
+            query_executor=query_executor,
+            oss_ontology_index="test-index",
+            max_shots=1,
+        )
+
+    @pytest.mark.asyncio
+    async def test_federation_rejection_is_recorded_on_execute_step_and_context(self):
+        error = RuntimeError(
+            "Athena query FAILED: HIVE_METASTORE_ERROR: Unsupported Federation Resource - "
+            "Invalid table or column names. T_売上集計"
+        )
+        context = _make_context()
+
+        assert await self._strategy(error).resolve("query", "ns1", context) is None
+
+        exec_errors = [s.detail for s in context.trace.steps if s.step == "t2.sql.execute" and s.status == "error"]
+        assert exec_errors == [{"error": "RuntimeError", "shot": 1, "failureCategory": "FEDERATION_INVALID_IDENTIFIER"}]
+        assert context.last_failure_category == "FEDERATION_INVALID_IDENTIFIER"
+
+    @pytest.mark.asyncio
+    async def test_other_errors_set_no_category(self):
+        context = _make_context()
+
+        assert await self._strategy(RuntimeError("Database connection lost")).resolve("query", "ns1", context) is None
+
+        exec_errors = [s.detail for s in context.trace.steps if s.step == "t2.sql.execute" and s.status == "error"]
+        assert exec_errors == [{"error": "RuntimeError", "shot": 1}]
+        assert context.last_failure_category is None

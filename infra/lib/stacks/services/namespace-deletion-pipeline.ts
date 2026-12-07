@@ -58,6 +58,8 @@ export interface NamespaceDeletionPipelineProps {
 
   /** sources-api Lambda function name (cross-Lambda invoke target). */
   readonly sourcesApiFnName: string;
+  /** Sources table name — DeleteSources removes the namespace's own rows there. */
+  readonly sourcesTableName: string;
   /** metric-api Lambda function name (cross-Lambda invoke target). */
   readonly metricApiFnName: string;
 
@@ -129,6 +131,7 @@ export class NamespaceDeletionPipeline extends Construct {
       timeout: cdk.Duration.minutes(10),
       environment: {
         SOURCES_API_FN_NAME: props.sourcesApiFnName,
+        SOURCES_TABLE: props.sourcesTableName,
         ...(props.opensearchEndpoint && {
           OSS_ENDPOINT: props.opensearchEndpoint,
         }),
@@ -140,6 +143,27 @@ export class NamespaceDeletionPipeline extends Construct {
         resources: [
           `arn:aws:lambda:${region}:${account}:function:${props.sourcesApiFnName}`,
         ],
+      }),
+    );
+
+    // The rows no source delete removes: the namespace's NS#<ns>/XSRC_LOCK item
+    // and its SECRETDEST#<ns> secret bindings.
+    deleteSourcesFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: "NamespaceSourceRows",
+        actions: [
+          "dynamodb:DeleteItem",
+          "dynamodb:BatchWriteItem",
+          "dynamodb:Query",
+        ],
+        resources: [
+          `arn:aws:dynamodb:${region}:${account}:table/${props.sourcesTableName}`,
+        ],
+        conditions: {
+          "ForAllValues:StringLike": {
+            "dynamodb:LeadingKeys": ["NS#*", "SECRETDEST#*"],
+          },
+        },
       }),
     );
 
@@ -324,6 +348,24 @@ export class NamespaceDeletionPipeline extends Construct {
         }),
       );
     }
+    // Delete the namespace's own per-namespace VKG task role (created by the
+    // reload Lambda) and its inline policy. Scoped to the strict role-name
+    // prefix, so it can touch no role outside the per-namespace VKG set.
+    // Granted without a VKG cluster too: the handler deletes the role before it
+    // checks for a cluster (teardown_vkg_service in cleanup.py) and fails
+    // DeletePlatform on any error other than NoSuchEntity, AccessDenied included.
+    deletePlatformFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: [
+          "iam:ListRolePolicies",
+          "iam:DeleteRolePolicy",
+          "iam:DeleteRole",
+        ],
+        resources: [
+          `arn:aws:iam::${account}:role/${props.resourcePrefix.replace(/-+$/, "")}-vkg-task-*`,
+        ],
+      }),
+    );
     if (props.cloudMapNamespaceId) {
       deletePlatformFn.addToRolePolicy(
         new iam.PolicyStatement({

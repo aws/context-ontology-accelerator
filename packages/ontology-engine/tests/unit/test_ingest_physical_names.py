@@ -1,9 +1,11 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""NL->SQL class text names tables and columns by their R2RML physical names.
+"""NL-to-SQL class text names tables and columns by their R2RML physical names.
 
 When an ontology's ``rdfs:label`` differs from the database identifier, the class
-text uses the R2RML physical names and keeps the label as a business name.
+text takes the table and column names from the R2RML (``_physical_names_from_r2rml``,
+with ``_bare_sql_name`` unquoting each identifier) and keeps the label for retrieval:
+as ``Synonyms: ...`` for a table and as a ``[label: ...]`` hint for a column.
 """
 
 from __future__ import annotations
@@ -11,10 +13,12 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 
 import pytest
+from coa_common.ontology_class_text import ClassTextHead, read_class_text_head
 from coa_ontology.catalog.ingest import (
+    PhysicalNames,
     _accumulate_embeddings,
+    _bare_sql_name,
     _physical_names_from_r2rml,
-    _unquote_sql_identifier,
 )
 from rdflib import OWL, RDF, RDFS, XSD, BNode, Graph, Literal, Namespace
 from rdflib.collection import Collection
@@ -45,26 +49,46 @@ R2RML = f"""
     rr:subjectMap [ rr:class ex:Derived ; rr:template "d/{{x}}" ] .
 """
 
+# The same mapping with order_id read by an IRI template instead of a column: the
+# mapping names no column for the attribute, so neither does the class document.
+NO_COLUMN_R2RML = R2RML.replace(
+    'rr:predicate ex:orderId ; rr:objectMap [ rr:column "\\"order_id\\"" ]',
+    'rr:predicate ex:orderId ; rr:objectMap [ rr:template "o/{order_id}" ; rr:termType rr:IRI ]',
+)
+assert NO_COLUMN_R2RML != R2RML, "the order_id object map moved; fix NO_COLUMN_R2RML"
 
-def test_unquote_sql_identifier():
-    assert _unquote_sql_identifier('"orders"') == "orders"
-    assert _unquote_sql_identifier('"sales"."orders"') == "orders"
-    assert _unquote_sql_identifier("public.lot") == "lot"
-    assert _unquote_sql_identifier('"a.b"') == "a.b"
-    assert _unquote_sql_identifier('"say ""hi"""') == 'say "hi"'
-    assert _unquote_sql_identifier("受注") == "受注"
+
+def test_bare_sql_name():
+    assert _bare_sql_name('"orders"') == "orders"
+    assert _bare_sql_name('"sales"."orders"') == "orders"
+    assert _bare_sql_name("public.lot") == "lot"
+    assert _bare_sql_name('"a.b"') == "a.b"
+    assert _bare_sql_name('"say ""hi"""') == 'say "hi"'
+    assert _bare_sql_name("受注") == "受注"
+    # Layout around a name or around its qualifying dot is not part of the identifier.
+    assert _bare_sql_name('  "orders"  ') == "orders"
+    assert _bare_sql_name('"sales" . "orders"') == "orders"
 
 
 def test_physical_names_from_r2rml():
-    tables, columns = _physical_names_from_r2rml(R2RML)
-    assert tables == {str(NS.Orders): "orders", str(NS.Customers): "customers"}
-    assert columns == {
+    names = _physical_names_from_r2rml(R2RML)
+    assert names.tables == {
+        str(NS.Orders): {"orders"},
+        str(NS.Customers): {"customers"},
+        # rr:sqlQuery is a derived relation, not a table NL->SQL can name.
+        str(NS.Derived): {""},
+    }
+    assert (names.table_of(str(NS.Orders)), names.table_of(str(NS.Customers))) == ("orders", "customers")
+    assert names.table_of(str(NS.Derived)) == ""
+    assert names.column_of(str(NS.totalAmount)) == "total_amount"
+    assert names.column_of(str(NS.orderId)) == "order_id"
+    assert names.column_of(str(NS.customerName)) == "name"  # rr:predicateMap / rr:constant form
+    assert names.columns[str(NS.Orders)] == {
         str(NS.totalAmount): "total_amount",
         str(NS.orderId): "order_id",
-        str(NS.customerName): "name",  # rr:predicateMap / rr:constant form
+        str(NS.placedBy): "",  # a join reads no column
     }
-    # rr:sqlQuery is a derived relation, not a table NL->SQL can name.
-    assert str(NS.Derived) not in tables
+    assert names.joined_classes(str(NS.placedBy)) == {str(NS.Customers)}
 
 
 def test_physical_names_skip_ambiguous_mappings():
@@ -77,15 +101,17 @@ def test_physical_names_skip_ambiguous_mappings():
     rr:predicateObjectMap [ rr:predicate ex:totalAmount ; rr:objectMap [ rr:column "\\"amount\\"" ] ] .
 """
     )
-    tables, columns = _physical_names_from_r2rml(two_tables)
-    assert str(NS.Orders) not in tables
-    assert str(NS.totalAmount) not in columns
-    assert columns[str(NS.orderId)] == "order_id"
+    names = _physical_names_from_r2rml(two_tables)
+    assert names.tables[str(NS.Orders)] == {"orders", "orders_archive"}
+    assert names.table_of(str(NS.Orders)) == ""
+    assert names.property_columns[str(NS.totalAmount)] == {"total_amount", "amount"}
+    assert names.column_of(str(NS.totalAmount)) == ""
+    assert names.column_of(str(NS.orderId)) == "order_id"
 
 
 @pytest.mark.parametrize("bad", [None, "", "   ", "this is not turtle {"])
 def test_physical_names_fail_soft(bad):
-    assert _physical_names_from_r2rml(bad) == ({}, {})
+    assert _physical_names_from_r2rml(bad) == PhysicalNames()
 
 
 def _graph(labels: dict) -> Graph:
@@ -122,7 +148,7 @@ JAPANESE = {
 }
 
 
-def _texts(g: Graph, physical_names) -> tuple[str, str]:
+def _texts(g: Graph, physical_names: PhysicalNames | None) -> tuple[str, str]:
     """Run _accumulate_embeddings; return the Orders class's (context_text, embedded text)."""
     with patch("coa_ontology.bedrock_embeddings.BedrockEmbeddingClient") as bedrock_cls:
         bedrock = MagicMock()
@@ -145,7 +171,8 @@ def _texts(g: Graph, physical_names) -> tuple[str, str]:
         embedded = bedrock.embed_texts.call_args[0][0]
     for i, it in enumerate(items):
         if it["entity_uri"] == str(NS.Orders):
-            return it["context_text"], it.get("text") or embedded[i]
+            # context_text is stored only where it differs from the embedded text.
+            return it.get("context_text", it["text"]), it.get("text") or embedded[i]
     raise AssertionError("Orders not indexed")
 
 
@@ -153,17 +180,17 @@ def test_relabelled_class_text_uses_physical_names():
     context, embed = _texts(_graph(JAPANESE), _physical_names_from_r2rml(R2RML))
     head = context.split(" | ")
     assert head[0] == "Table: orders"
-    assert head[1] == "Business name: 受注"
+    assert head[1] == "Synonyms: 受注"
     assert "Primary key: order_id" in context
     assert "placed by->customers" in context
     cols = context.split(" | Columns: ", 1)[1]
-    assert "total_amount:double (business name: 合計金額)" in cols
-    assert "order_id:integer (business name: 受注番号)" in cols
+    assert "total_amount:double [label: 合計金額]" in cols
+    assert "order_id:integer [label: 受注番号]" in cols
     assert "合計金額:" not in context and "受注番号:" not in context
     # The embedded text names the same table, so serve's hit map and its context
-    # agree on the key, and keeps the business names for retrieval.
-    assert embed.startswith("Table: orders | Business name: 受注")
-    assert "total_amount (business name: 合計金額)" in embed
+    # agree on the key, and keeps the labels for retrieval.
+    assert embed.startswith("Table: orders | Synonyms: 受注")
+    assert "total_amount [label: 合計金額]" in embed
 
 
 def test_labels_equal_to_physical_names_render_as_before():
@@ -171,25 +198,28 @@ def test_labels_equal_to_physical_names_render_as_before():
     g = _graph(PHYSICAL)
     assert _texts(g, _physical_names_from_r2rml(R2RML)) == _texts(g, None)
     context, _ = _texts(g, None)
-    assert "Business name" not in context and "business name" not in context
-
-
-def test_without_r2rml_the_label_is_used():
-    context, _ = _texts(_graph(JAPANESE), None)
-    assert context.startswith("Table: 受注 | ")
-    assert "合計金額:double" in context
+    assert "Synonyms" not in context and "label:" not in context
 
 
 def test_unresolved_entries_fall_back_to_the_label():
-    tables, columns = _physical_names_from_r2rml(R2RML)
-    columns.pop(str(NS.orderId))
-    context, _ = _texts(_graph(JAPANESE), (tables, columns))
+    context, _ = _texts(_graph(JAPANESE), _physical_names_from_r2rml(NO_COLUMN_R2RML))
+    assert context.startswith("Table: orders | Synonyms: 受注")
+    # No column behind order_id, so the attribute and the key it is in keep the label.
     assert "受注番号:integer" in context
-    assert "total_amount:double (business name: 合計金額)" in context
+    assert "Primary key: 受注番号" in context
+    assert "total_amount:double [label: 合計金額]" in context
 
 
-def test_table_name_parse_matches_serve_side():
-    """Serve reads the name after ``Table: `` up to the first `` | `` (sql_generator)."""
+def test_serve_reads_the_table_back_from_the_class_text():
+    """Serve reads the stored text with coa_common's reader; it must give back what ingest wrote.
+
+    A relabelled table keeps its label as a synonym, so the head holds the table alone: no business name
+    is written, so none is read.
+    """
     context, embed = _texts(_graph(JAPANESE), _physical_names_from_r2rml(R2RML))
     for text in (context, embed):
-        assert text.split(" | ")[0].replace("Table: ", "").strip().lower() == "orders"
+        assert read_class_text_head(text) == ClassTextHead(table="orders")
+    # Labels equal to the physical names give the same head.
+    context, embed = _texts(_graph(PHYSICAL), None)
+    for text in (context, embed):
+        assert read_class_text_head(text) == ClassTextHead(table="orders")

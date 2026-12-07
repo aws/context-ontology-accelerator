@@ -7,7 +7,7 @@
     },
     "test": {
       "inputs": ["default", "^default", "smithyModels"],
-      "command": "COVERAGE_FILE=packages/context-manager/.coverage uv run pytest packages/context-manager/tests/unit -m unit -v --tb=short --cov=packages/context-manager --cov-report=term-missing --cov-report=xml:packages/context-manager/coverage.xml --cov-fail-under=85 --junitxml=packages/context-manager/junit.xml"
+      "command": "COVERAGE_FILE=packages/context-manager/.coverage uv run pytest packages/context-manager/tests/unit -m unit --tb=short --cov=packages/context-manager --cov-report=term-missing --cov-report=xml:packages/context-manager/coverage.xml --cov-fail-under=85 --junitxml=packages/context-manager/junit.xml -n 2"
     },
     "format": {
       "command": "uv run ruff format packages/context-manager"

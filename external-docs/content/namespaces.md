@@ -198,7 +198,9 @@ Before deleting, the namespace must be:
 That's the only precondition on the namespace's *contents*. The only thing
 that can still block the call is something **actively in-flight** right now
 — a source mid-scan/enrichment, an ontology induction/ingest job that hasn't
-reached a terminal state, or a metric import job still `IN_PROGRESS` — since
+reached a terminal state, a proposal being accepted, a version being
+published or deployed, an Ontology designer assistant turn,
+or a metric import job still `IN_PROGRESS` — since
 deleting a child resource out from under a job that's still writing to it
 would race. Merely *having* sources, ontologies, or metrics does not block
 deletion; those are removed by the pipeline itself.
@@ -233,7 +235,9 @@ The pipeline runs these steps in order, each with 3 retries (exponential
 backoff) before giving up:
 
 1. **Delete Sources** — deletes all data sources in the namespace via the
-   Sources API
+   Sources API, then the namespace's credential-secret bindings and
+   cross-source enrichment lock, and its document knowledge-graph vector
+   indexes
 2. **Delete Metrics** — deletes all metrics via the Metrics API
 3. **Delete Ontology** — tears down ontology graph data and artifacts via the
    ontology engine
@@ -280,9 +284,11 @@ Once a namespace is created, you can connect:
 
 ## VKG Health Monitoring
 
-When a namespace has an accepted ontology, the platform provisions a Virtual
-Knowledge Graph (VKG) service that answers graph/SPARQL queries. `GetNamespace`
-reports the current state of that service in two fields:
+Each namespace gets its own Virtual Knowledge Graph (VKG) service that answers
+graph/SPARQL queries. It is created the first time a version of the namespace's
+ontology with table mappings is deployed (see
+[Ontology versions](ontologies.md#ontology-versions)). `GetNamespace` reports
+the current state of that service in two fields:
 
 - **`vkgHealth`** — one of five `VkgHealthStatus` values (below). Surfaced in the
   namespace detail view in the web UI.
@@ -295,14 +301,23 @@ reports the current state of that service in two fields:
 | `vkgHealth` | Meaning | What to do |
 |-------------|---------|-----------|
 | `HEALTHY` | A running VKG task is passing its container health check and can answer queries. | Nothing — normal operation. |
-| `DEGRADED` | A VKG task **is running** but its container health check is failing (e.g. Ontop could not load the R2RML mappings, or the OWL2QL translation is not completing). Distinct from `UNAVAILABLE`. | Check the VKG service logs in CloudWatch, log group `/ecs/<prefix>-<env>-vkg-<namespaceId>` (see "VKG log groups" in [Considerations](deploying.md#a4-considerations)). Common causes: an under-provisioned task (see [VKG Task Sizing](deploying.md#vkg-task-sizing)) or a malformed mapping. |
-| `UNAVAILABLE` | No VKG task is running for this namespace (desired count 0, or all tasks stopped). | Trigger a reload, or check for a failed deployment / circuit-breaker rollback. |
+| `DEGRADED` | A VKG task **is running** but its container health check is failing (e.g. Ontop could not load the R2RML mappings, or the OWL2QL translation is not completing). Distinct from `UNAVAILABLE`. | Check the VKG service logs in CloudWatch, log group `/ecs/<prefix>-<env>-vkg-<namespaceId>` (see "VKG log groups" in [Considerations](deploying.md#a4-considerations)). Common causes: an under-provisioned task (see [VKG Task Sizing](deploying.md#vkg-task-sizing)); a malformed mapping or one that failed the container's safety check (an `rr:sqlQuery` view or a non-identifier `rr:tableName`); an artifact in an old shape no longer fetched (an `.obda` mapping without `VKG_ALLOW_OBDA=true`, or an ontology file not named `ontology.ttl`); or a transient S3 error fetching the optional `schema.sql`. |
+| `UNAVAILABLE` | No VKG task is running for this namespace (desired count 0, or all tasks stopped). | With the reason "VKG is scaled to zero.", see below. Otherwise trigger a reload, or check for a failed deployment / circuit-breaker rollback. |
 | `PROVISIONING` | A VKG task is starting up or a new deployment is rolling out; health is not yet confirmed. | Wait — this is transient during create/reload. |
-| `UNKNOWN` | No VKG service exists for this namespace (e.g. no accepted ontology yet), or the health could not be determined. | Expected before an ontology is accepted; otherwise verify the service was provisioned. |
+| `UNKNOWN` | No VKG service exists for this namespace (no version with table mappings has been deployed yet, for example after an accept with **Deploy immediately** cleared, or in a namespace with only document sources), or the health could not be determined. | Expected until such a version is deployed: deploy it from **Ontology › Induction › Versions**. Otherwise verify the service was provisioned. |
 
 `DEGRADED` and `UNAVAILABLE` are deliberately **disjoint**: a running-but-broken
 VKG reports `DEGRADED` (not a false `HEALTHY` and not `UNAVAILABLE`), so a
 silently-broken graph is visible rather than masked.
+
+**Scaled to zero.** `vkgHealthReason` reads "VKG is scaled to zero." when the
+VKG service was scaled down to no tasks on purpose; `vkgHealth` is then
+`UNAVAILABLE`. This is expected when the namespace has nothing for the VKG to
+load: after its induced ontology was deleted (nothing stays deployed, see
+[Ontology versions](ontologies.md#ontology-versions)), or while the deployed
+version has no table mappings. A reload does not bring it back in that case.
+Deploying a version with table mappings does: after a delete, induce again and
+accept the new proposal; by default the accept deploys the version it publishes.
 
 ## Authorization
 

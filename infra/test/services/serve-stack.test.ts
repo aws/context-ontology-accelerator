@@ -8,9 +8,17 @@ import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
 import * as ec2 from "aws-cdk-lib/aws-ec2";
 import * as lambda from "aws-cdk-lib/aws-lambda";
 import { Template, Match } from "aws-cdk-lib/assertions";
-import { ServeStack } from "../../lib/stacks/services/serve-stack";
+import {
+  ServeStack,
+  type ServeStackProps,
+  docSignalMinScore,
+  docSignalStandoutMargin,
+} from "../../lib/stacks/services/serve-stack";
 import {
   DEFAULT_BEDROCK_LLM_MODEL_ID,
+  DEFAULT_BEDROCK_ROUTER_MODEL_ID,
+  DEFAULT_DOC_SIGNAL_MIN_SCORE,
+  DEFAULT_DOC_SIGNAL_STANDOUT_MARGIN,
   DEFAULT_RESOURCE_PREFIX,
   DEFAULT_ENV,
   DEFAULT_GRAPH_URI_BASE,
@@ -32,7 +40,17 @@ const BASE_CONTEXT = {
   "aws:cdk:bundling-stacks": [],
 };
 
-function createStack(contextOverrides: Record<string, unknown> = {}): Template {
+function createStack(
+  contextOverrides: Record<string, unknown> = {},
+  props: Partial<ServeStackProps> = {},
+): Template {
+  return Template.fromStack(createServeStack(contextOverrides, props));
+}
+
+function createServeStack(
+  contextOverrides: Record<string, unknown> = {},
+  props: Partial<ServeStackProps> = {},
+): ServeStack {
   const app = new cdk.App({
     context: { ...BASE_CONTEXT, ...contextOverrides },
   });
@@ -43,6 +61,7 @@ function createStack(contextOverrides: Record<string, unknown> = {}): Template {
   const vpc = new ec2.Vpc(depStack, "Vpc", { maxAzs: 2 });
   const aossSg = new ec2.SecurityGroup(depStack, "AossSG", { vpc });
   const neptuneSg = new ec2.SecurityGroup(depStack, "NeptuneSG", { vpc });
+  const vkgSg = new ec2.SecurityGroup(depStack, "VkgSG", { vpc });
   const lambdaSg = new ec2.SecurityGroup(depStack, "LambdaSG", { vpc });
   const mkTable = (id: string) =>
     new dynamodb.Table(depStack, id, {
@@ -54,20 +73,177 @@ function createStack(contextOverrides: Record<string, unknown> = {}): Template {
     vpc,
     aossSecurityGroup: aossSg,
     neptuneSecurityGroup: neptuneSg,
+    vkgSecurityGroup: vkgSg,
     lambdaSecurityGroup: lambdaSg,
     neptuneClusterArn:
       "arn:aws:neptune-db:us-east-1:123456789012:cluster:test-cluster/*",
     neptuneEndpoint: "test-cluster.cluster-abc.us-east-1.neptune.amazonaws.com",
     ontologyBucketArn: "arn:aws:s3:::coa-dev-ontology-artifacts",
+    ontologyBucketName: "coa-dev-ontology-artifacts",
     vkgEndpoint: "http://vkg.coa-dev-services.local:8080",
     rolesTable: mkTable("Roles"),
     resourceRoleMappingsTable: mkTable("RRM"),
+    ...props,
   });
 
-  return Template.fromStack(stack);
+  return stack;
 }
 
+describe("ServeStack - SHACL runtime validation env", () => {
+  let template: Template;
+  beforeAll(() => {
+    template = createStack();
+  });
+
+  it("sets SHACL_ARTIFACTS_BUCKET on the AgentCore runtime so the SHACL validator is built", () => {
+    template.hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
+      EnvironmentVariables: Match.objectLike({
+        SHACL_ARTIFACTS_BUCKET: Match.anyValue(),
+      }),
+    });
+  });
+
+  it("does not set ONTOLOGY_BUCKET, which would also turn on the few-shot example loader", () => {
+    expect(runtimeEnv(template)).not.toHaveProperty("ONTOLOGY_BUCKET");
+  });
+
+  function runtimeEnv(t: Template): Record<string, unknown> {
+    const runtimes = t.findResources("AWS::BedrockAgentCore::Runtime");
+    const [runtime] = Object.values(runtimes);
+    const env: unknown = runtime?.Properties?.EnvironmentVariables;
+    return typeof env === "object" && env !== null ? { ...env } : {};
+  }
+
+  it("leaves the SHACL switches to the code defaults when no context is set", () => {
+    const env = runtimeEnv(template);
+    for (const name of [
+      "SHACL_VALIDATION_ENABLED",
+      "SHACL_BLOCKING",
+      "SHACL_GRAPH_VALIDATION_ENABLED",
+      "SHACL_DR_VALIDATION_ENABLED",
+      "SHACL_TIMEOUT_S",
+    ])
+      expect(env).not.toHaveProperty(name);
+  });
+
+  it("passes each SHACL switch through when its context key is set", () => {
+    const env = runtimeEnv(
+      createStack({
+        shacl_validation_enabled: "false",
+        shacl_blocking: "true",
+        shacl_graph_validation_enabled: "false",
+        shacl_dr_validation_enabled: "FALSE",
+      }),
+    );
+    expect(env).toMatchObject({
+      SHACL_VALIDATION_ENABLED: "false",
+      SHACL_BLOCKING: "true",
+      SHACL_GRAPH_VALIDATION_ENABLED: "false",
+      SHACL_DR_VALIDATION_ENABLED: "false",
+    });
+  });
+
+  it.each([
+    ["1", "true"],
+    ["yes", "true"],
+    [" True ", "true"],
+    ["0", "false"],
+    ["no", "false"],
+  ])("reads the switch value %p as %p", (raw, expected) => {
+    const env = runtimeEnv(createStack({ shacl_validation_enabled: raw }));
+    expect(env.SHACL_VALIDATION_ENABLED).toBe(expected);
+  });
+
+  it("fails synth on a switch value that is not a boolean", () => {
+    expect(() =>
+      createServeStack({ shacl_validation_enabled: "ture" }),
+    ).toThrow(/shacl_validation_enabled=ture is not a boolean/);
+  });
+
+  it("stays within the AgentCore runtime's 50 environment variables", () => {
+    expect(Object.keys(runtimeEnv(template)).length).toBeLessThanOrEqual(50);
+  });
+
+  it("fits the defaults plus every SHACL switch within the 50 variables", () => {
+    const env = runtimeEnv(
+      createStack({
+        shacl_validation_enabled: "false",
+        shacl_blocking: "true",
+        shacl_graph_validation_enabled: "false",
+        shacl_dr_validation_enabled: "false",
+      }),
+    );
+    expect(Object.keys(env).length).toBeLessThanOrEqual(50);
+  });
+});
+
 describe("ServeStack - Security Group egress", () => {
+  describe("COA-owned peers", () => {
+    let template: Template;
+    beforeAll(() => {
+      template = createStack();
+    });
+
+    /** Inline egress rules on the AgentCore security group. */
+    function agentCoreInlineEgress(): Record<string, unknown>[] {
+      const sgs = template.findResources("AWS::EC2::SecurityGroup", {
+        Properties: {
+          GroupDescription: "AgentCore Runtime - Context Manager",
+        },
+      });
+      return Object.values(sgs).flatMap(
+        (sg) => sg.Properties.SecurityGroupEgress ?? [],
+      );
+    }
+
+    it.each([
+      [8182, "NeptuneSG"],
+      [8080, "VkgSG"],
+    ])("reaches port %d by security-group reference", (port, peer) => {
+      template.hasResourceProperties("AWS::EC2::SecurityGroupEgress", {
+        GroupId: {
+          "Fn::GetAtt": [Match.stringLikeRegexp("^AgentCoreSG"), "GroupId"],
+        },
+        FromPort: port,
+        ToPort: port,
+        DestinationSecurityGroupId: {
+          "Fn::ImportValue": Match.stringLikeRegexp(peer),
+        },
+      });
+    });
+
+    // Graph sources have a CIDR-based 8182 rule for customer clusters in the VPC; COA's own peers never need one.
+    it("has no CIDR-based rule for Neptune or VKG", () => {
+      const ports = agentCoreInlineEgress()
+        .filter(
+          (rule) =>
+            !String(rule.Description).startsWith("SPARQL (graph source)"),
+        )
+        .map((rule) => rule.FromPort);
+      expect(ports).not.toContain(8182);
+      expect(ports).not.toContain(8080);
+    });
+
+    it("has a single HTTPS egress rule, to 0.0.0.0/0", () => {
+      const https = agentCoreInlineEgress().filter((r) => r.FromPort === 443);
+      expect(https).toEqual([
+        expect.objectContaining({ CidrIp: "0.0.0.0/0", ToPort: 443 }),
+      ]);
+    });
+
+    it("opens the VKG security group to the AgentCore security group", () => {
+      template.hasResourceProperties("AWS::EC2::SecurityGroupIngress", {
+        GroupId: { "Fn::ImportValue": Match.stringLikeRegexp("VkgSG") },
+        IpProtocol: "tcp",
+        FromPort: 8080,
+        ToPort: 8080,
+        SourceSecurityGroupId: {
+          "Fn::GetAtt": [Match.stringLikeRegexp("^AgentCoreSG"), "GroupId"],
+        },
+      });
+    });
+  });
+
   describe("without JDBC peer CIDRs", () => {
     let template: Template;
     beforeAll(() => {
@@ -268,6 +444,75 @@ describe("ServeStack - OE Monitoring", () => {
     const alarms = template.findResources("AWS::CloudWatch::Alarm");
     expect(Object.keys(alarms).length).toBeGreaterThanOrEqual(1);
   });
+
+  it.each(["SourceInventoryUnavailable", "StatementSourceFilterFailed"])(
+    "alarms on any %s in five minutes, quiet without data",
+    (metricName) => {
+      template.hasResourceProperties("AWS::CloudWatch::Alarm", {
+        Namespace: "COA/Serve",
+        MetricName: metricName,
+        Statistic: "Sum",
+        Period: 300,
+        Threshold: 1,
+        ComparisonOperator: "GreaterThanOrEqualToThreshold",
+        EvaluationPeriods: 1,
+        TreatMissingData: "notBreaching",
+      });
+    },
+  );
+
+  it("emits a SHACL validation-errors alarm summing the three validator error reasons", () => {
+    // MathExpression alarm: sum of validator_error + validator_timeout +
+    // validator_saturated over one 5-minute period, >= 5, missing = OK.
+    template.hasResourceProperties("AWS::CloudWatch::Alarm", {
+      ComparisonOperator: "GreaterThanOrEqualToThreshold",
+      Threshold: 5,
+      EvaluationPeriods: 1,
+      DatapointsToAlarm: 1,
+      TreatMissingData: "notBreaching",
+      Metrics: Match.arrayWith([
+        // The expression component summing the three error metrics, each wrapped
+        // in FILL(...,0) so a sparse series contributes 0 (else metric-math can go
+        // NO-DATA and the alarm silently fails to fire on a single-reason error).
+        Match.objectLike({
+          Expression: Match.stringLikeRegexp(
+            "FILL\\(err.*FILL\\(timeouts.*FILL\\(saturated",
+          ),
+        }),
+        // Each error reason is a COA/Serve ShaclValidations metric with SUM
+        // statistic and a Reason dimension.
+        Match.objectLike({
+          MetricStat: Match.objectLike({
+            Stat: "Sum",
+            Period: 300,
+            Metric: Match.objectLike({
+              Namespace: "COA/Serve",
+              MetricName: "ShaclValidations",
+              Dimensions: Match.arrayWith([
+                Match.objectLike({
+                  Name: "Reason",
+                  Value: "validator_error",
+                }),
+              ]),
+            }),
+          }),
+        }),
+      ]),
+    });
+  });
+
+  it("covers all three SHACL validator error reasons in the alarm expression", () => {
+    const alarms = template.findResources("AWS::CloudWatch::Alarm");
+    const shaclAlarm = Object.values(alarms).find((alarm) => {
+      const serialized = JSON.stringify(alarm.Properties?.Metrics ?? "");
+      return (
+        serialized.includes("validator_error") &&
+        serialized.includes("validator_timeout") &&
+        serialized.includes("validator_saturated")
+      );
+    });
+    expect(shaclAlarm).toBeDefined();
+  });
 });
 
 describe("ServeStack - Athena S3 permissions", () => {
@@ -328,6 +573,14 @@ describe("ServeStack - Athena S3 permissions", () => {
     expect(actions).toContain("s3:DeleteObject");
   });
 
+  // Serve stops an Athena query its wait gave up on (deadline or cancelled
+  // request), so the query does not keep scanning unseen.
+  it("may stop its own Athena queries", () => {
+    expect(actionsForResource(":workgroup/")).toContain(
+      "athena:StopQueryExecution",
+    );
+  });
+
   // Least privilege: the broadened S3 grants must stay scoped to the Athena
   // buckets and must not become a wildcard on all of S3.
   it("does not grant S3 wildcard actions", () => {
@@ -366,6 +619,78 @@ describe("ServeStack - Redshift execution engine IAM", () => {
         ]),
       },
     });
+  });
+
+  /**
+   * Every statement in the template's IAM policies that grants `action`. Managed
+   * policies count too: CDK moves the statements of an oversized role policy
+   * into OverflowPolicy managed policies.
+   */
+  function statementsGranting(tpl: Template, action: string): unknown[] {
+    const found: unknown[] = [];
+    const policies = [
+      ...Object.values(tpl.findResources("AWS::IAM::Policy")),
+      ...Object.values(tpl.findResources("AWS::IAM::ManagedPolicy")),
+    ];
+    for (const policy of policies) {
+      for (const statement of policy.Properties?.PolicyDocument?.Statement ??
+        []) {
+        if ([statement.Action].flat().includes(action)) found.push(statement);
+      }
+    }
+    return found;
+  }
+
+  const workgroupPrefixOf = (tpl: Template): unknown =>
+    Object.values(tpl.findResources("AWS::BedrockAgentCore::Runtime"))[0]
+      .Properties.EnvironmentVariables.ATHENA_WORKGROUP_PREFIX;
+
+  // Serve stops a query when its caller stops waiting. Stopping is disruptive, so
+  // the grant covers only the workgroups serve runs in: each namespace's own,
+  // which the namespace API names `{prefix}-{env}-{namespaceId}`, and the
+  // ATHENA_WORKGROUP_PREFIX fallback, which uses the same prefix.
+  it("stops Athena queries only in this deployment's workgroups", () => {
+    const prefix = `${DEFAULT_RESOURCE_PREFIX}-${DEFAULT_ENV}-`;
+    expect(workgroupPrefixOf(template)).toBe(prefix);
+    expect(statementsGranting(template, "athena:StopQueryExecution")).toEqual([
+      {
+        Sid: "ServeAthenaStopOwnQueries",
+        Effect: "Allow",
+        Action: "athena:StopQueryExecution",
+        Resource: `arn:aws:athena:us-east-1:123456789012:workgroup/${prefix}*`,
+      },
+    ]);
+  });
+
+  it("follows the deployment prefix when scoping the Athena stop", () => {
+    const tpl = createStack({ resource_prefix: "acme", env: "qa" });
+    expect(workgroupPrefixOf(tpl)).toBe("acme-qa-");
+    expect(statementsGranting(tpl, "athena:StopQueryExecution")).toEqual([
+      expect.objectContaining({
+        Resource: "arn:aws:athena:us-east-1:123456789012:workgroup/acme-qa-*",
+      }),
+    ]);
+  });
+
+  // Redshift Data API statement ids have no ARN, so the cancel is scoped by the
+  // statement's owner instead: only the role session that ran it, which is the
+  // serve process that cancels it.
+  it("cancels only the Redshift statements its own role session ran", () => {
+    expect(
+      statementsGranting(template, "redshift-data:CancelStatement"),
+    ).toEqual([
+      {
+        Sid: "ServeRedshiftCancelOwnStatements",
+        Effect: "Allow",
+        Action: "redshift-data:CancelStatement",
+        Resource: "*",
+        Condition: {
+          StringEquals: {
+            "redshift-data:statement-owner-iam-userid": "${aws:userid}",
+          },
+        },
+      },
+    ]);
   });
 
   it("grants redshift-serverless:GetCredentials scoped to workgroups", () => {
@@ -611,6 +936,95 @@ describe("ServeStack - query LLM model", () => {
       }),
     });
   });
+
+  it("emits ROUTER_MODEL_ID with the Haiku default when routerModelId is unset", () => {
+    createStack().hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
+      EnvironmentVariables: Match.objectLike({
+        ROUTER_MODEL_ID: DEFAULT_BEDROCK_ROUTER_MODEL_ID,
+      }),
+    });
+  });
+});
+
+describe("ServeStack - router model IAM", () => {
+  // The router calls Converse on ROUTER_MODEL_ID through an inference profile, and
+  // the profile invokes the foundation model in whichever region it routes to.
+  // Converse is authorized as bedrock:InvokeModel, granted on serve's Bedrock role;
+  // the grant must cover both, so tightening that statement later cannot silently
+  // break routing.
+  type Json = string | { [k: string]: unknown } | unknown[];
+  function render(value: Json): string {
+    if (typeof value === "string") return value;
+    if (!Array.isArray(value) && value.Ref === "AWS::AccountId")
+      return "123456789012";
+    if (!Array.isArray(value) && Array.isArray(value["Fn::Join"])) {
+      const [sep, parts] = value["Fn::Join"] as [string, Json[]];
+      return parts.map(render).join(sep);
+    }
+    return JSON.stringify(value);
+  }
+  function converseResources(template: Template): string[] {
+    const out: string[] = [];
+    for (const policy of Object.values(
+      template.findResources("AWS::IAM::Policy"),
+    )) {
+      for (const st of policy.Properties?.PolicyDocument?.Statement ?? []) {
+        const actions = [st.Action].flat();
+        if (st.Effect !== "Allow" || !actions.includes("bedrock:InvokeModel"))
+          continue;
+        out.push(...[st.Resource].flat().map((r: Json) => render(r)));
+      }
+    }
+    return out;
+  }
+  const covers = (pattern: string, arn: string) =>
+    new RegExp(
+      `^${pattern
+        .split("*")
+        .map((p) => p.replace(/[.?+^$()[\]{}|\\/]/g, "\\$&"))
+        .join(".*")}$`,
+    ).test(arn);
+
+  it("grants it with allowedOverrideModels set, when the role may invoke only named models", () => {
+    const resources = converseResources(
+      createStack(
+        {},
+        { allowedOverrideModels: ["us.anthropic.claude-sonnet-5"] },
+      ),
+    );
+    const modelId = DEFAULT_BEDROCK_ROUTER_MODEL_ID;
+    const profileArn = `arn:aws:bedrock:us-east-1:123456789012:inference-profile/${modelId}`;
+    expect(resources.some((r) => covers(r, profileArn))).toBe(true);
+  });
+
+  it("grants Converse on the router's inference profile and its foundation model", () => {
+    const resources = converseResources(createStack());
+    const modelId = DEFAULT_BEDROCK_ROUTER_MODEL_ID;
+    const profileArn = `arn:aws:bedrock:us-east-1:123456789012:inference-profile/${modelId}`;
+    const foundationArn = `arn:aws:bedrock:us-west-2::foundation-model/${modelId.replace(/^(us|eu|apac|jp|global)\./, "")}`;
+    expect(resources.some((r) => covers(r, profileArn))).toBe(true);
+    expect(resources.some((r) => covers(r, foundationArn))).toBe(true);
+  });
+});
+
+describe("ServeStack - router rollback switch", () => {
+  it("sets no ROUTER_ENABLED variable unless the context key is passed", () => {
+    const runtimes = createStack().findResources(
+      "AWS::BedrockAgentCore::Runtime",
+    );
+    for (const runtime of Object.values(runtimes)) {
+      expect(runtime.Properties.EnvironmentVariables).not.toHaveProperty(
+        "ROUTER_ENABLED",
+      );
+    }
+  });
+
+  it("passes router_enabled through to the runtime when set", () => {
+    createStack({ router_enabled: "false" }).hasResourceProperties(
+      "AWS::BedrockAgentCore::Runtime",
+      { EnvironmentVariables: Match.objectLike({ ROUTER_ENABLED: "false" }) },
+    );
+  });
 });
 
 describe("ServeStack - guardrail off switch", () => {
@@ -779,6 +1193,29 @@ describe("ServeStack - deep-reasoning budget variables", () => {
   });
 });
 
+describe("ServeStack metric integration timeout", () => {
+  it("keeps the default logging slot when the metric timeout is implicit", () => {
+    createStack().hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
+      EnvironmentVariables: Match.objectLike({
+        LOG_LEVEL: "INFO",
+        QUERY_INTEGRATION_TIMEOUT_S: Match.absent(),
+      }),
+    });
+  });
+
+  it("uses the default logging behavior and passes an extended metric timeout", () => {
+    createStack({
+      api_endpoint_type: "REGIONAL",
+      query_integration_timeout_s: "120",
+    }).hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
+      EnvironmentVariables: Match.objectLike({
+        LOG_LEVEL: Match.absent(),
+        QUERY_INTEGRATION_TIMEOUT_S: "120",
+      }),
+    });
+  });
+});
+
 describe("ServeStack - Tier-1 metric timeout", () => {
   it("passes the explicit default to the runtime", () => {
     createStack().hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
@@ -799,45 +1236,163 @@ describe("ServeStack - Tier-1 metric timeout", () => {
   });
 });
 
+describe("ServeStack - Tier-1 matcher mode", () => {
+  it("defaults to the spacy matcher, which makes no model call", () => {
+    createStack().hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
+      EnvironmentVariables: Match.objectLike({ TIER1_MATCHER_MODE: "spacy" }),
+    });
+  });
+});
+
+describe("ServeStack - document-search threshold", () => {
+  it("always emits DOC_SIGNAL_MIN_SCORE, with the calibrated default when unset", () => {
+    createStack().hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
+      EnvironmentVariables: Match.objectLike({
+        DOC_SIGNAL_MIN_SCORE: String(DEFAULT_DOC_SIGNAL_MIN_SCORE),
+      }),
+    });
+    expect(DEFAULT_DOC_SIGNAL_MIN_SCORE).toBe(0.41);
+  });
+
+  it("passes the docSignalMinScore deploy-config value to the runtime", () => {
+    createStack({}, { docSignalMinScore: 0.45 }).hasResourceProperties(
+      "AWS::BedrockAgentCore::Runtime",
+      {
+        EnvironmentVariables: Match.objectLike({
+          DOC_SIGNAL_MIN_SCORE: "0.45",
+        }),
+      },
+    );
+  });
+
+  it.each([-0.1, 1.5, Number.NaN, "0.4" as unknown as number])(
+    "rejects %p at synth",
+    (value) => {
+      expect(() => docSignalMinScore(value)).toThrow(
+        /docSignalMinScore must be a number from 0 to 1/,
+      );
+    },
+  );
+});
+
+describe("ServeStack - document standout margin", () => {
+  it("always emits DOC_SIGNAL_STANDOUT_MARGIN, with the calibrated default when unset", () => {
+    createStack().hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
+      EnvironmentVariables: Match.objectLike({
+        DOC_SIGNAL_STANDOUT_MARGIN: String(DEFAULT_DOC_SIGNAL_STANDOUT_MARGIN),
+      }),
+    });
+    expect(DEFAULT_DOC_SIGNAL_STANDOUT_MARGIN).toBe(0.02);
+  });
+
+  it("passes the docSignalStandoutMargin deploy-config value to the runtime", () => {
+    createStack({}, { docSignalStandoutMargin: 0.05 }).hasResourceProperties(
+      "AWS::BedrockAgentCore::Runtime",
+      {
+        EnvironmentVariables: Match.objectLike({
+          DOC_SIGNAL_STANDOUT_MARGIN: "0.05",
+        }),
+      },
+    );
+  });
+
+  it.each([-0.1, 1.5, Number.NaN, "0.4" as unknown as number])(
+    "rejects %p at synth",
+    (value) => {
+      expect(() => docSignalStandoutMargin(value)).toThrow(
+        /docSignalStandoutMargin must be a number from 0 to 1/,
+      );
+    },
+  );
+});
+
 describe("ServeStack - credential-secret namespace binding", () => {
-  // JDBC credential secrets are granted to the serve runtime per secret, by a
-  // resource policy whose StringLike condition matches the namespace as a whole
-  // entry in the secret's `<prefix>:namespace` tag. Same-account access is
-  // satisfied by EITHER the identity policy or the resource policy, so a broad
-  // identity grant covering those secrets makes that condition unenforceable —
-  // `{prefix}-*` matches the platform's own `{prefix}-{env}-datasource-*`
-  // credential-secret naming. Verified against a live account: unconditioned, a
-  // secret tagged for a DIFFERENT namespace was readable. Requiring the tag to be
-  // ABSENT here keeps the two mechanisms disjoint.
-  it("excludes namespace-bound secrets from the runtime's broad identity grant", () => {
+  // The serve runtime reads no platform secret by identity: this deployment creates
+  // no Secrets Manager secret of its own, and coa_serve calls GetSecretValue only on
+  // a JDBC source's credential secret (coa_serve.clients.source_db). That credential
+  // secret is reached ONLY through its own resource policy — written per secret by the
+  // federation handler with a StringLike condition matching the namespace as a whole
+  // entry in the secret's `<prefix>:namespace` tag. Same-account access is the UNION of
+  // identity and resource policy, so ANY identity GetSecretValue grant on the runtime
+  // would make that tag condition bypassable: the former `{prefix}-*` grant also matched
+  // the platform's own `{prefix}-{env}-datasource-*` credential naming, and a credential
+  // secret whose tag was removed ENTIRELY was then identity-readable for any namespace.
+  // The runtime therefore holds NO identity GetSecretValue statement at all.
+  const getSecretValueStatements = (template: Template) =>
+    Object.values(template.findResources("AWS::IAM::Policy"))
+      .flatMap((p: any) => p.Properties.PolicyDocument.Statement)
+      .filter((s: any) => {
+        if (s.Effect !== "Allow") return false;
+        const actions = Array.isArray(s.Action) ? s.Action : [s.Action];
+        return actions.includes("secretsmanager:GetSecretValue");
+      });
+
+  it("grants the runtime no identity GetSecretValue — credential secrets reach it only via each secret's resource policy", () => {
+    expect(getSecretValueStatements(createStack())).toEqual([]);
+  });
+
+  // Prefix-independent: a non-`coa` deployment must not regain an identity read path
+  // either — the former grant was `{prefix}-*`, so a prefix regression could reopen it.
+  it("grants no identity GetSecretValue on a non-coa deployment either", () => {
+    expect(
+      getSecretValueStatements(createStack({ resource_prefix: "scl" })),
+    ).toEqual([]);
+  });
+
+  // Pins the specific residual path the finding called out, independently of the first
+  // test: NO Allow statement — under ANY action, not only GetSecretValue — may name the
+  // account-wide `secret:{prefix}-*` resource that overlapped the
+  // `{prefix}-{env}-datasource-*` credential-secret naming. Filtering every Allow
+  // statement by resource (rather than reusing getSecretValueStatements) makes this fail
+  // on a broad grant such as `secretsmanager:*` on `secret:coa-*` even when the first test
+  // still passes. On the default (`coa`) deployment the synthesized ARN is a plain string,
+  // so a substring check is exact.
+  it("no Allow statement names the account-wide {prefix}- secret resource under any action", () => {
+    const template = createStack();
+    const offending = Object.values(template.findResources("AWS::IAM::Policy"))
+      .flatMap((p: any) => p.Properties.PolicyDocument.Statement)
+      .filter((s: any) => s.Effect === "Allow")
+      .filter((s: any) => {
+        const resources = Array.isArray(s.Resource) ? s.Resource : [s.Resource];
+        return resources.some(
+          (r: any) => typeof r === "string" && r.includes(":secret:coa-"),
+        );
+      });
+    expect(offending).toEqual([]);
+  });
+
+  // The direct-JDBC binding re-check (coa_common.secret_binding) reads the
+  // secret's TAGS only (DescribeSecret) before GetSecretValue. The runtime must
+  // hold that in-account grant, and it must NOT be GetSecretValue — with no
+  // identity GetSecretValue grant, the value stays gated by the per-secret
+  // tag-conditioned resource policy alone. Mirrors the sources roles' statement.
+  it("grants the runtime in-account DescribeSecret for the binding check, and not GetSecretValue on it", () => {
     const template = createStack();
     const statements = Object.values(
       template.findResources("AWS::IAM::Policy"),
     ).flatMap((p: any) => p.Properties.PolicyDocument.Statement);
-
-    const reads = statements.filter((s: any) => {
-      const actions = Array.isArray(s.Action) ? s.Action : [s.Action];
-      return actions.includes("secretsmanager:GetSecretValue");
+    const describe = statements.find(
+      (s: any) => s.Sid === "DescribeSecretForNamespaceBinding",
+    );
+    expect(describe).toMatchObject({
+      Effect: "Allow",
+      Action: "secretsmanager:DescribeSecret",
+      Resource: "arn:aws:secretsmanager:*:123456789012:secret:*",
     });
-    expect(reads).toHaveLength(1);
-    expect(reads[0].Sid).toBe("ReadPlatformSecrets");
-    expect(reads[0].Condition).toEqual({
-      Null: { "secretsmanager:ResourceTag/coa:namespace": "true" },
-    });
+    const actions = Array.isArray(describe.Action)
+      ? describe.Action
+      : [describe.Action];
+    expect(actions).not.toContain("secretsmanager:GetSecretValue");
   });
 
-  // The key is prefix-derived, so a regression to a literal `coa:namespace` would
-  // silently exclude the wrong key on a non-`coa` deployment — re-opening the gap
-  // while appearing to close it.
-  it("derives the tag key from the deployment prefix", () => {
-    const template = createStack({ resource_prefix: "scl" });
-    const statements = Object.values(
-      template.findResources("AWS::IAM::Policy"),
-    ).flatMap((p: any) => p.Properties.PolicyDocument.Statement);
-    const read = statements.find((s: any) => s.Sid === "ReadPlatformSecrets");
-    expect(read.Condition).toEqual({
-      Null: { "secretsmanager:ResourceTag/scl:namespace": "true" },
-    });
+  // The runtime derives the same `<prefix>:namespace` tag key the secret carries
+  // from SSM_PREFIX (`/<prefix>`); without it namespace_tag_key() falls back to the
+  // "coa" brand and the check reads the wrong key on a non-coa deployment.
+  it("sets SSM_PREFIX on the runtime to the deployment prefix", () => {
+    createStack({ resource_prefix: "scl" }).hasResourceProperties(
+      "AWS::BedrockAgentCore::Runtime",
+      { EnvironmentVariables: Match.objectLike({ SSM_PREFIX: "/scl" }) },
+    );
   });
 });
 
@@ -1009,6 +1564,523 @@ describe("ServeStack - Cedar policy source", () => {
       );
     }
   });
+
+  // Serve trusts a caller named in the request body only under the local-run
+  // switch ALLOW_BODY_IDENTITY; the deployed runtime must never carry it.
+  it("never sets the ALLOW_BODY_IDENTITY local-run switch", () => {
+    const runtimes = createStack().findResources(
+      "AWS::BedrockAgentCore::Runtime",
+    );
+    expect(Object.keys(runtimes).length).toBeGreaterThan(0);
+    for (const runtime of Object.values(runtimes)) {
+      expect(runtime.Properties.EnvironmentVariables).not.toHaveProperty(
+        "ALLOW_BODY_IDENTITY",
+      );
+    }
+  });
+});
+
+// Graph Tier 1 is dark unless `serve_graph_tier1` is passed, and serve reaches the
+// EvaluateMetrics route only through `serve_evaluate_api_url` (structured requests and graph Tier 1 fail closed without it).
+describe("ServeStack - graph Tier 1 and the EvaluateMetrics route", () => {
+  // The test stack is in us-east-1 (createStack), so its route is too.
+  const ROUTE = "https://abc123def4.execute-api.us-east-1.amazonaws.com/prod/";
+
+  it("sets neither SERVE_GRAPH_TIER1 nor COA_EVALUATE_API_URL unless the context keys are passed", () => {
+    const runtimes = createStack().findResources(
+      "AWS::BedrockAgentCore::Runtime",
+    );
+    for (const runtime of Object.values(runtimes)) {
+      expect(runtime.Properties.EnvironmentVariables).not.toHaveProperty(
+        "SERVE_GRAPH_TIER1",
+      );
+      expect(runtime.Properties.EnvironmentVariables).not.toHaveProperty(
+        "COA_EVALUATE_API_URL",
+      );
+    }
+  });
+
+  it("passes serve_graph_tier1 and serve_evaluate_api_url through to the runtime", () => {
+    createStack({
+      serve_graph_tier1: "true",
+      serve_evaluate_api_url: ROUTE,
+    }).hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
+      EnvironmentVariables: Match.objectLike({
+        SERVE_GRAPH_TIER1: "true",
+        COA_EVALUATE_API_URL: ROUTE,
+      }),
+    });
+  });
+
+  it.each([
+    ["not execute-api", "https://example.test/prod/"],
+    [
+      "not https",
+      "http://abc123def4.execute-api.us-east-1.amazonaws.com/prod/",
+    ],
+    [
+      "a look-alike host",
+      "https://abc123def4.execute-api.us-east-1.amazonaws.com.example.test/prod/",
+    ],
+    [
+      "another region",
+      "https://abc123def4.execute-api.us-west-2.amazonaws.com/prod/",
+    ],
+    ["no stage", "https://abc123def4.execute-api.us-east-1.amazonaws.com/"],
+    [
+      "more than a stage",
+      "https://abc123def4.execute-api.us-east-1.amazonaws.com/prod/namespaces/",
+    ],
+    [
+      "a port",
+      "https://abc123def4.execute-api.us-east-1.amazonaws.com:8443/prod/",
+    ],
+    [
+      "a query",
+      "https://abc123def4.execute-api.us-east-1.amazonaws.com/prod/?x=1",
+    ],
+  ])("refuses an EvaluateMetrics route with %s", (_, url) => {
+    expect(() => createStack({ serve_evaluate_api_url: url })).toThrow(
+      /serve_evaluate_api_url/,
+    );
+  });
+});
+
+// The Tier 1 metric refresh interval. The runtime keeps its hourly default unless
+// `serve_tier1_refresh_interval_s` is passed; coa-dev passes 60 so a console-created metric answers within a minute.
+describe("ServeStack - the Tier 1 refresh interval", () => {
+  it("sets no SERVE_TIER1_REFRESH_INTERVAL_S unless the context key is passed", () => {
+    const runtimes = createStack().findResources(
+      "AWS::BedrockAgentCore::Runtime",
+    );
+    for (const runtime of Object.values(runtimes)) {
+      expect(runtime.Properties.EnvironmentVariables).not.toHaveProperty(
+        "SERVE_TIER1_REFRESH_INTERVAL_S",
+      );
+    }
+  });
+
+  it("passes serve_tier1_refresh_interval_s through to the runtime", () => {
+    createStack({
+      serve_tier1_refresh_interval_s: "60",
+    }).hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
+      EnvironmentVariables: Match.objectLike({
+        SERVE_TIER1_REFRESH_INTERVAL_S: "60",
+      }),
+    });
+  });
+
+  it.each(["", "59", "0", "-60", "86401", "60.5", "abc", "1e3"])(
+    "refuses a refresh interval of %p (whole seconds in [60, 86400] only)",
+    (value) => {
+      expect(() =>
+        createStack({ serve_tier1_refresh_interval_s: value }),
+      ).toThrow(/serve_tier1_refresh_interval_s/);
+    },
+  );
+});
+
+describe("ServeStack with a long resource_prefix", () => {
+  it("keeps every OpenSearch Serverless name valid", () => {
+    // Long enough to shorten the proxy and serve read-only access policy names
+    // (prefix + env over 15 characters), short enough for the AgentCore memory
+    // name's own 48-character limit, which LONG_PREFIX_CONTEXT exceeds.
+    const template = createStack({
+      resource_prefix: "coa-demo-long",
+      env: "staging",
+    });
+    expectValidAossNames(template, 2);
+  });
+});
+
+describe("ServeStack - AOSS data access", () => {
+  it("names every aoss:APIAccessAll role in an AOSS data-access policy", () => {
+    expectAossGrantsCoveredByDataPolicies(createStack());
+  });
+});
+
+describe("ServeStack - RDF_SPARQL graph sources", () => {
+  const runtimeEnv = (template: Template): Record<string, unknown> => {
+    const runtimes = Object.values(
+      template.findResources("AWS::BedrockAgentCore::Runtime"),
+    ) as any[];
+    expect(runtimes).toHaveLength(1);
+    return runtimes[0].Properties.EnvironmentVariables ?? {};
+  };
+  const neptuneStatements = (template: Template) =>
+    Object.values(template.findResources("AWS::IAM::Policy"))
+      .flatMap((p: any) => p.Properties.PolicyDocument.Statement)
+      .filter((s: any) => JSON.stringify(s.Action).includes("neptune-db:"));
+  /** 8182 egress to the VPC CIDR (an import from the VPC's stack). */
+  const cidr8182Egress = (template: Template) =>
+    Object.values(template.findResources("AWS::EC2::SecurityGroup"))
+      .flatMap((sg: any) => sg.Properties.SecurityGroupEgress ?? [])
+      .filter((e: any) => e.FromPort === 8182 && typeof e.CidrIp === "object");
+  const PEER = {
+    jdbc_peer_vpc_id: "vpc-peer123",
+    jdbc_peer_cidrs: "10.20.0.0/16",
+  };
+
+  it("reaches a graph source in the VPC by CIDR", () => {
+    // A graph source is a customer cluster outside the platform Neptune SG.
+    expect(cidr8182Egress(createStack())).toEqual([
+      expect.objectContaining({
+        Description: "SPARQL (graph source) within VPC",
+        CidrIp: { "Fn::ImportValue": expect.stringMatching(/CidrBlock/) },
+      }),
+    ]);
+  });
+
+  it("no longer reads the retired serve_sparql_strategy context", () => {
+    const env = runtimeEnv(createStack({ serve_sparql_strategy: "true" }));
+    expect(env).not.toHaveProperty("SERVE_SPARQL_STRATEGY");
+  });
+
+  const PLATFORM =
+    "arn:aws:neptune-db:us-east-1:123456789012:cluster:test-cluster/*";
+  const bySid = (template: Template) =>
+    Object.fromEntries(neptuneStatements(template).map((s: any) => [s.Sid, s]));
+  /** The clusters a graph source's data may be read on: each a cluster resource id's data ARN. */
+  const sourceDataClusters = (template: Template): string[] =>
+    [bySid(template).ServeNeptuneSourceDataRead.Resource]
+      .flat()
+      .map((r: unknown) => JSON.stringify(r));
+
+  it("reads the ontology (T-Box) on the platform cluster only, and reads nothing else", () => {
+    const statements = neptuneStatements(createStack());
+    expect(bySid(createStack()).ServeNeptuneOntologyRead.Resource).toBe(
+      PLATFORM,
+    );
+    for (const s of statements) {
+      expect(s.Action).toBe("neptune-db:ReadDataViaQuery");
+    }
+  });
+
+  it("reads a graph source's data only on this deployment's own cluster", () => {
+    expect(sourceDataClusters(createStack())).toEqual([
+      JSON.stringify(PLATFORM),
+    ]);
+    const policies = bySid(createStack());
+    expect(policies.ServeNeptuneSourceDataRead.Condition).toEqual({
+      StringEquals: { "neptune-db:QueryLanguage": "Sparql" },
+    });
+    expect(policies.ServeNeptuneOntologyRead.Condition).toBeUndefined();
+  });
+
+  it("also reads it on each cluster graph_source_neptune_clusters names, and only those", () => {
+    const clusters = sourceDataClusters(
+      createStack({
+        graph_source_neptune_clusters:
+          "cluster-AAAAAAAAAAAAAAAAAAAAAAAAAA, cluster-BBBBBBBBBBBBBBBBBBBBBBBBBB",
+      }),
+    );
+    expect(clusters).toHaveLength(3);
+    expect(clusters[0]).toBe(JSON.stringify(PLATFORM));
+    expect(clusters[1]).toMatch(
+      /neptune-db:us-east-1:123456789012:cluster-AAAAAAAAAAAAAAAAAAAAAAAAAA\/\*/,
+    );
+    expect(clusters[2]).toMatch(
+      /neptune-db:us-east-1:123456789012:cluster-BBBBBBBBBBBBBBBBBBBBBBBBBB\/\*/,
+    );
+    expect(clusters.join()).not.toContain(":*/*");
+  });
+
+  it.each([
+    "*",
+    "cluster-*",
+    "coa-dev-demo-graph",
+    "arn:aws:neptune-db:us-east-1:123456789012:cluster-AAAA/*",
+    "cluster-lowercase",
+  ])("graph_source_neptune_clusters refuses %p at synth", (value) => {
+    expect(() =>
+      createStack({
+        graph_source_neptune_clusters: `cluster-OK,${value}`,
+      }),
+    ).toThrow(/graph_source_neptune_clusters/);
+  });
+
+  it("adds SPARQL egress to each peer network", () => {
+    const template = createStack(PEER);
+    template.hasResourceProperties("AWS::EC2::SecurityGroup", {
+      SecurityGroupEgress: Match.arrayWith([
+        Match.objectLike({
+          IpProtocol: "tcp",
+          FromPort: 8182,
+          ToPort: 8182,
+          CidrIp: "10.20.0.0/16",
+        }),
+      ]),
+    });
+  });
+});
+
+// Every model, embedding and memory call of serve goes through ONE dedicated role,
+// coa-dev-serve-bedrock, assumed by the serve runtime role alone; the runtime role keeps no Bedrock grant.
+describe("ServeStack - the dedicated Bedrock role", () => {
+  const template = createStack();
+  const roles = template.findResources("AWS::IAM::Role");
+  const [bedrockId, bedrock]: [string | undefined, any] = Object.entries(
+    roles,
+  ).find(
+    ([, r]) =>
+      r.Properties?.RoleName ===
+      `${DEFAULT_RESOURCE_PREFIX}-${DEFAULT_ENV}-serve-bedrock`,
+  ) ?? [undefined, undefined];
+  const runtimeId = Object.keys(roles).find((id) =>
+    id.includes("AgentCoreRuntimeExecutionRole"),
+  );
+  const policiesOf = (roleId: string | undefined) =>
+    Object.values(template.findResources("AWS::IAM::Policy"))
+      .filter((p: any) =>
+        (p.Properties?.Roles ?? []).some((r: any) => r?.Ref === roleId),
+      )
+      .flatMap((p: any) => p.Properties.PolicyDocument.Statement as any[]);
+  const list = (v: unknown) => (Array.isArray(v) ? v : [v]);
+  const profile = (id: string) =>
+    `arn:aws:bedrock:*:123456789012:inference-profile/${id}`;
+  const model = (id: string) => `arn:aws:bedrock:*::foundation-model/${id}`;
+  const queryModel = DEFAULT_BEDROCK_LLM_MODEL_ID;
+  const routed = queryModel.slice(queryModel.indexOf(".") + 1);
+  const guardrails = "arn:aws:bedrock:us-east-1:123456789012:guardrail/*";
+
+  it("exists once, named coa-dev-serve-bedrock, with a 1 h maximum session", () => {
+    expect(bedrockId).toBeDefined();
+    expect(bedrock.Properties.MaxSessionDuration).toBe(3600);
+  });
+
+  it("trusts exactly the serve runtime role, in this account", () => {
+    expect(bedrock.Properties.AssumeRolePolicyDocument.Statement).toEqual([
+      {
+        Action: "sts:AssumeRole",
+        Effect: "Allow",
+        Principal: { AWS: { "Fn::GetAtt": [runtimeId, "Arn"] } },
+        Condition: { StringEquals: { "aws:PrincipalAccount": "123456789012" } },
+      },
+    ]);
+  });
+
+  // Development retains unrestricted model selection by default.
+  const anyModel = [
+    "arn:aws:bedrock:*:123456789012:inference-profile/*",
+    "arn:aws:bedrock:*::foundation-model/*",
+  ];
+
+  it("allows any model (main's scope), the embeddings, the memory actions on this runtime's memory and ApplyGuardrail", () => {
+    const statements = policiesOf(bedrockId).map((s: any) => ({
+      Effect: s.Effect,
+      Action: list(s.Action).sort(),
+      Resource: list(s.Resource)
+        .map((r: any) => (typeof r === "string" ? r : JSON.stringify(r)))
+        .sort(),
+    }));
+    const memoryArn = JSON.stringify({
+      "Fn::GetAtt": [
+        Object.keys(template.findResources("AWS::BedrockAgentCore::Memory"))[0],
+        "MemoryArn",
+      ],
+    });
+    expect(statements).toEqual(
+      expect.arrayContaining([
+        {
+          Effect: "Allow",
+          Action: [
+            "bedrock:InvokeModel",
+            "bedrock:InvokeModelWithResponseStream",
+          ],
+          Resource: [...anyModel].sort(),
+        },
+        {
+          Effect: "Allow",
+          Action: ["bedrock:InvokeModel"],
+          Resource: [
+            model("amazon.titan-embed-text-v2:0"),
+            model("cohere.embed-v4:0"),
+            profile("us.cohere.embed-v4:0"),
+          ].sort(),
+        },
+        {
+          Effect: "Allow",
+          Action: [
+            "bedrock-agentcore:CreateEvent",
+            "bedrock-agentcore:DeleteEvent",
+            "bedrock-agentcore:GetEvent",
+            "bedrock-agentcore:ListActors",
+            "bedrock-agentcore:ListEvents",
+            "bedrock-agentcore:ListSessions",
+          ],
+          Resource: [memoryArn],
+        },
+        {
+          Effect: "Allow",
+          Action: ["bedrock:ApplyGuardrail"],
+          Resource: [guardrails],
+        },
+      ]),
+    );
+    expect(statements).toHaveLength(4);
+    const narrow = statements.filter(
+      (s) =>
+        s.Resource[0] !== guardrails &&
+        s.Resource.join() !== [...anyModel].sort().join(),
+    );
+    expect(narrow).toHaveLength(2);
+    for (const s of narrow) {
+      for (const r of s.Resource) expect(r).not.toMatch(/\/\*$|^\*$/);
+    }
+  });
+
+  // Serve screens retrieved chunks with ApplyGuardrail and sends guardrailConfig on Converse; both are authorized
+  // against the guardrail, so without this grant every screen is denied (and the chunk screener lets the chunk through).
+  it("may apply this account's guardrails in this region, and no other Bedrock action on them", () => {
+    const onGuardrails = policiesOf(bedrockId).filter((s: any) =>
+      list(s.Resource).includes(guardrails),
+    );
+    expect(onGuardrails).toEqual([
+      expect.objectContaining({
+        Effect: "Allow",
+        Action: "bedrock:ApplyGuardrail",
+      }),
+    ]);
+  });
+
+  const invokeResources = (t: Template, roleName: string, action: string) => {
+    const [roleId] = Object.entries(t.findResources("AWS::IAM::Role")).find(
+      ([, r]: [string, any]) => r.Properties?.RoleName === roleName,
+    )!;
+    return Object.values(t.findResources("AWS::IAM::Policy"))
+      .filter((p: any) =>
+        (p.Properties?.Roles ?? []).some((r: any) => r?.Ref === roleId),
+      )
+      .flatMap((p: any) => p.Properties.PolicyDocument.Statement as any[])
+      .filter((st: any) => list(st.Action).includes(action))
+      .flatMap((st: any) => list(st.Resource));
+  };
+  const roleName = `${DEFAULT_RESOURCE_PREFIX}-${DEFAULT_ENV}-serve-bedrock`;
+
+  // With a guardrail profile (the Standard tier), ApplyGuardrail must also be allowed on the profile in every
+  // destination Region. The runtime role held that grant on main; the Bedrock calls now run on this role.
+  it("may apply the guardrail profile in every Region when guardrail_profile is set, and only then", () => {
+    const profileArn =
+      "arn:aws:bedrock:*:123456789012:guardrail-profile/apac.guardrail.v1:0";
+    expect(
+      invokeResources(
+        createStack({ guardrail_profile: "apac.guardrail.v1:0" }),
+        roleName,
+        "bedrock:ApplyGuardrail",
+      ),
+    ).toEqual([guardrails, profileArn]);
+    expect(
+      invokeResources(createStack(), roleName, "bedrock:ApplyGuardrail"),
+    ).toEqual([guardrails]);
+  });
+
+  it.each([
+    ["prod", undefined],
+    ["staging", []],
+    ["prod", ["us.anthropic.claude-haiku-4-5"]],
+    ["dev", ["us.anthropic.claude-haiku-4-5"]],
+  ] as const)("scopes %s query model overrides to %j", (env, configured) => {
+    const llm = "us.example.query-v1:0";
+    const overrides = configured?.length ? [...configured] : [llm];
+    const stack = createStack(
+      { env },
+      {
+        bedrockLlmModelId: llm,
+        allowedOverrideModels: configured && [...configured],
+      },
+    );
+    stack.hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
+      EnvironmentVariables: Match.objectLike({
+        BEDROCK_MODEL_ID: llm,
+        ALLOWED_OVERRIDE_MODELS: overrides.join(","),
+      }),
+    });
+    const role = `${DEFAULT_RESOURCE_PREFIX}-${env}-serve-bedrock`;
+    // The router's model runs on this role too, so it is always granted.
+    const modelResources = [
+      ...new Set([llm, DEFAULT_BEDROCK_ROUTER_MODEL_ID, ...overrides]),
+    ].flatMap((id) => [profile(id), model(id.slice(id.indexOf(".") + 1))]);
+    expect(
+      invokeResources(
+        stack,
+        role,
+        "bedrock:InvokeModelWithResponseStream",
+      ).sort(),
+    ).toEqual(modelResources.sort());
+    const sync = invokeResources(stack, role, "bedrock:InvokeModel");
+    expect(sync).toEqual(
+      expect.arrayContaining([...modelResources, model("cohere.embed-v4:0")]),
+    );
+    for (const resource of anyModel) expect(sync).not.toContain(resource);
+  });
+
+  it.each([
+    { bedrockLlmModelId: "*" },
+    { allowedOverrideModels: ["us.example.model-?"] },
+    { bedrockEmbedModelId: "example.*" },
+  ])("rejects IAM patterns in configured model IDs %j", (props) => {
+    expect(() => createStack({ env: "prod" }, props)).toThrow(/model id/i);
+  });
+
+  // Serve embeds every query with the configured embedding model, on this role.
+  it("may invoke the configured embedding model", () => {
+    const resources = invokeResources(
+      createStack({}, { bedrockEmbedModelId: "eu.cohere.embed-v4:0" }),
+      roleName,
+      "bedrock:InvokeModel",
+    );
+    expect(resources).toEqual(
+      expect.arrayContaining([
+        profile("eu.cohere.embed-v4:0"),
+        model("cohere.embed-v4:0"),
+      ]),
+    );
+  });
+
+  it("leaves the serve runtime role no Bedrock or memory Allow, and sts:AssumeRole only on that role and the DataZone project-access role", () => {
+    const allows = policiesOf(runtimeId).filter(
+      (s: any) => s.Effect === "Allow",
+    );
+    const bedrockAllows = allows.filter((s: any) =>
+      list(s.Action).some(
+        (a: string) =>
+          a.startsWith("bedrock:") ||
+          /^bedrock-agentcore:(CreateEvent|DeleteEvent|ListEvents|GetEvent|ListSessions|ListActors|\*)$/.test(
+            a,
+          ),
+      ),
+    );
+    expect(bedrockAllows).toEqual([]);
+    const assume = allows.filter((s: any) =>
+      list(s.Action).includes("sts:AssumeRole"),
+    );
+    expect(assume).toEqual([
+      expect.objectContaining({
+        Action: "sts:AssumeRole",
+        Resource: { "Fn::GetAtt": [bedrockId, "Arn"] },
+      }),
+      expect.objectContaining({
+        Action: "sts:AssumeRole",
+        Sid: "ServeDataZoneProjectAccessAssume",
+        Resource: { Ref: expect.stringMatching(/dzprojectaccessrolearn/) },
+      }),
+    ]);
+  });
+
+  it("grants serve no DataZone action of its own: it reads scan columns only through the project-access role", () => {
+    const datazone = policiesOf(runtimeId).filter((s: any) =>
+      list(s.Action).some((a: string) => a.startsWith("datazone:")),
+    );
+    expect(datazone).toEqual([]);
+  });
+
+  it("tells serve which role to assume (COA_BEDROCK_ROLE_ARN)", () => {
+    template.hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
+      EnvironmentVariables: Match.objectLike({
+        COA_BEDROCK_ROLE_ARN: { "Fn::GetAtt": [bedrockId, "Arn"] },
+      }),
+    });
+  });
 });
 
 describe("ServeStack - teardown", () => {
@@ -1032,115 +2104,55 @@ describe("ServeStack - teardown", () => {
   });
 });
 
-describe("ServeStack with a long resource_prefix", () => {
-  it("keeps every OpenSearch Serverless name valid", () => {
-    // Long enough to shorten the proxy and serve read-only access policy names
-    // (prefix + env over 15 characters), short enough for the AgentCore memory
-    // name's own 48-character limit, which LONG_PREFIX_CONTEXT exceeds.
-    const template = createStack({
-      resource_prefix: "coa-demo-long",
-      env: "staging",
-    });
-    expectValidAossNames(template, 2);
-  });
-});
-
-describe("ServeStack - AOSS data access", () => {
-  it("names every aoss:APIAccessAll role in an AOSS data-access policy", () => {
-    expectAossGrantsCoveredByDataPolicies(createStack());
-  });
-});
-
-describe("ServeStack - RDF_SPARQL graph sources", () => {
-  const GRAPH_ON = { graph_sources: "on" };
+// The one Tier 1 LLM switch (`serve_tier1_llm_matcher`): off by default; on, the matcher uses the query model.
+describe("ServeStack - Tier 1 LLM matcher switch", () => {
   const runtimeEnv = (template: Template): Record<string, unknown> => {
     const runtimes = Object.values(
       template.findResources("AWS::BedrockAgentCore::Runtime"),
     ) as any[];
-    expect(runtimes).toHaveLength(1);
     return runtimes[0].Properties.EnvironmentVariables ?? {};
   };
-  const neptuneStatements = (template: Template) =>
-    Object.values(template.findResources("AWS::IAM::Policy"))
-      .flatMap((p: any) => p.Properties.PolicyDocument.Statement)
-      .filter((s: any) => JSON.stringify(s.Action).includes("neptune-db:"));
-  const peer8182Egress = (template: Template, cidr: string) =>
-    Object.values(template.findResources("AWS::EC2::SecurityGroup"))
-      .flatMap((sg: any) => sg.Properties.SecurityGroupEgress ?? [])
-      .filter((e: any) => e.FromPort === 8182 && e.CidrIp === cidr);
-  const PEER = {
-    jdbc_peer_vpc_id: "vpc-peer123",
-    jdbc_peer_cidrs: "10.20.0.0/16",
-  };
 
-  describe("off (the default): unchanged template", () => {
-    it("sets no graph-sources env var", () => {
-      const env = runtimeEnv(createStack());
-      expect(env).not.toHaveProperty("GRAPH_SOURCES_ENABLED");
-      expect(env).not.toHaveProperty("SERVE_SPARQL_STRATEGY");
-    });
-
-    it("grants only the platform ontology read, without a sid", () => {
-      const statements = neptuneStatements(createStack());
-      expect(statements).toEqual([
-        {
-          Action: "neptune-db:ReadDataViaQuery",
-          Effect: "Allow",
-          Resource:
-            "arn:aws:neptune-db:us-east-1:123456789012:cluster:test-cluster/*",
-        },
-      ]);
-    });
-
-    it("adds no SPARQL egress to a peer network", () => {
-      expect(peer8182Egress(createStack(PEER), "10.20.0.0/16")).toHaveLength(0);
-    });
+  it("is off by default: spaCy only, no matcher model", () => {
+    const env = runtimeEnv(createStack());
+    expect(env.TIER1_MATCHER_MODE).toBe("spacy");
+    expect(env).not.toHaveProperty("TIER1_MATCHER_MODEL_ID");
+    expect(env).not.toHaveProperty("TIER1_PLUGINS");
   });
 
-  it("turns graph sources on in the runtime when the switch is on", () => {
-    const env = runtimeEnv(createStack(GRAPH_ON));
-    expect(env.GRAPH_SOURCES_ENABLED).toBe("true");
-    expect(env).not.toHaveProperty("SERVE_SPARQL_STRATEGY");
-  });
+  it.each(["true", "True", true])(
+    "turns on with %p, with the query model",
+    (value) => {
+      const env = runtimeEnv(createStack({ serve_tier1_llm_matcher: value }));
+      expect(env.TIER1_MATCHER_MODE).toBe("cascade");
+      expect(env.TIER1_MATCHER_MODEL_ID).toBe(DEFAULT_BEDROCK_LLM_MODEL_ID);
+      expect(env.TIER1_MATCHER_MODEL_ID).toBe(env.BEDROCK_MODEL_ID);
+    },
+  );
 
-  it("no longer reads the retired serve_sparql_strategy context", () => {
-    const env = runtimeEnv(createStack({ serve_sparql_strategy: "true" }));
-    expect(env).not.toHaveProperty("SERVE_SPARQL_STRATEGY");
-    expect(env).not.toHaveProperty("GRAPH_SOURCES_ENABLED");
-  });
+  it.each(["false", " false ", false])(
+    "stays off with %p: spaCy only, no matcher model",
+    (value) => {
+      const env = runtimeEnv(createStack({ serve_tier1_llm_matcher: value }));
+      expect(env.TIER1_MATCHER_MODE).toBe("spacy");
+      expect(env).not.toHaveProperty("TIER1_MATCHER_MODEL_ID");
+    },
+  );
 
-  it("splits Neptune reads into the ontology cluster and same-account source clusters", () => {
-    const statements = neptuneStatements(createStack(GRAPH_ON));
-    const bySid = Object.fromEntries(statements.map((s: any) => [s.Sid, s]));
-    expect(bySid.ServeNeptuneOntologyRead.Resource).toBe(
-      "arn:aws:neptune-db:us-east-1:123456789012:cluster:test-cluster/*",
+  it.each(["llm", "yes", "maybe", ""])("refuses %p at synth", (value) => {
+    expect(() => createStack({ serve_tier1_llm_matcher: value })).toThrow(
+      /serve_tier1_llm_matcher must be true or false/,
     );
-    const sourceResource = JSON.stringify(
-      bySid.ServeNeptuneSourceDataRead.Resource,
-    );
-    // Same region only: the source contract refuses any other region.
-    expect(sourceResource).toContain("neptune-db:us-east-1:123456789012:*/*");
-    expect(sourceResource).not.toContain("neptune-db:*:");
-    for (const s of statements) {
-      expect(s.Action).toBe("neptune-db:ReadDataViaQuery");
-      expect(s.Resource).not.toBe("*");
-    }
   });
 
-  it("adds SPARQL egress to each peer network", () => {
-    const template = createStack({
-      ...GRAPH_ON,
-      ...PEER,
-    });
-    template.hasResourceProperties("AWS::EC2::SecurityGroup", {
-      SecurityGroupEgress: Match.arrayWith([
-        Match.objectLike({
-          IpProtocol: "tcp",
-          FromPort: 8182,
-          ToPort: 8182,
-          CidrIp: "10.20.0.0/16",
-        }),
-      ]),
-    });
-  });
+  // The key this switch replaced must not be ignored silently: -c tier1_matcher_mode=cascade would otherwise
+  // leave the LLM matcher off.
+  it.each(["spacy", "cascade", "llm"])(
+    "refuses the replaced tier1_matcher_mode=%p at synth, naming its replacement",
+    (value) => {
+      expect(() => createStack({ tier1_matcher_mode: value })).toThrow(
+        /tier1_matcher_mode is replaced by serve_tier1_llm_matcher/,
+      );
+    },
+  );
 });

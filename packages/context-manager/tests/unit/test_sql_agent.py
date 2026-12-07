@@ -16,12 +16,13 @@ import datetime
 import json
 import sys
 from decimal import Decimal
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from coa_serve.agents import SqlAgent, build_system_prompt, sql_agent
 from coa_serve.agents.sql_agent import AGENT_SYSTEM_PROMPT, INTENT_REVIEW_BLOCK
 from coa_serve.clients.base import VectorHit
+from coa_serve.clients.bedrock_role import BedrockRoleUnavailable
 from coa_serve.deadline import Deadline
 from coa_serve.sql_execution import SqlExecutionService
 from coa_serve.tier2.sql_firewall import UnsafeSQLError
@@ -31,6 +32,13 @@ from . import strands_fake
 from .strands_fake import install_fake_strands
 
 GEN_SQL = "SELECT count(*) FROM orders"
+
+
+@pytest.fixture(autouse=True)
+def role_session():
+    """The agent's model runs on the dedicated role's session; here a stand-in, never AWS."""
+    with patch("coa_serve.agents.sql_agent.bedrock_session") as role:
+        yield role
 
 
 def _hit(table: str, ds: str = "ds-1"):
@@ -158,15 +166,34 @@ class TestSqlAgentHappyPath:
         assert "max_iterations" not in strands_fake.last_agent.invoke_kwargs
 
     @pytest.mark.asyncio
-    async def test_model_and_region_reach_the_bedrock_provider(self):
+    async def test_model_and_region_reach_the_bedrock_provider(self, role_session):
+        # The region reaches the provider through the dedicated role's session for that region.
         agent, _ = _build(model_id="model-x", region="eu-west-1")
 
         install_fake_strands(lambda tools: _generate_and_execute(tools))
         await _run(agent)
 
         kwargs = strands_fake.last_agent.model.kwargs
-        assert kwargs["model_id"] == "model-x" and kwargs["region_name"] == "eu-west-1"
+        role_session.assert_called_once_with("eu-west-1")
+        assert kwargs["boto_session"] is role_session.return_value
+        assert kwargs["model_id"] == "model-x" and "region_name" not in kwargs
         assert kwargs["max_tokens"] == 4096
+
+    @pytest.mark.asyncio
+    async def test_without_the_bedrock_role_no_model_is_built_or_called(self):
+        # Fail closed: no dedicated-role credentials means no agent, not the runtime role's own.
+        agent, mocks = _build()
+        strands_fake.last_agent = None
+        install_fake_strands(lambda tools: _generate_and_execute(tools))
+        with patch(
+            "coa_serve.agents.sql_agent.bedrock_session",
+            side_effect=BedrockRoleUnavailable("COA_BEDROCK_ROLE_ARN is not set"),
+        ):
+            outcome = await _run(agent)
+
+        assert outcome.unavailable and not outcome.succeeded
+        assert strands_fake.last_agent is None
+        mocks["executor"].execute.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_exec_timeout_is_applied_per_statement(self):

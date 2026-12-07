@@ -12,15 +12,39 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Any
 
+from coa_common.fragment_contract import FragmentSpec, body_shape_error, structural_errors
+
 from coa_metrics.api.contract import check_metric_label
+from coa_metrics.api.fragment_mapping import fragment_to_dict
 from coa_metrics.api.import_job_store import MetricDisposition
 from coa_metrics.neptune_client import MetricAiContext, MetricDefinition, MetricDialect
 
-# Schema v3 adds the definition's ``label``. A plan is written as v2 when no metric
-# in the offset has a label, v3 otherwise; both are readable.
-_PLAN_SCHEMA_VERSION = 3
+# Schema versions are cumulative. v3 adds the definition's ``label`` to v2, and
+# v4 adds a fragment metric's ``fragment`` body to v3. A plan is written at the
+# lowest version that can hold it: v2 (byte-identical to what a pre-label worker
+# writes) when no metric in the offset has a label or a fragment, v3 when one has
+# a label and none has a fragment, v4 when one has a fragment, labelled or not.
+# In v4 every definition carries ``label`` (null when unset) and only a fragment
+# metric carries ``fragment``, so a SQL metric keeps v3's exact keys. This worker
+# reads all three, so jobs planned before a deploy finish after it. A ``fragment``
+# of null is accepted in any version: plans written earlier on the fragment line
+# carried it on every definition.
+#
+# After a rollback, a pre-label worker rejects a v3 plan ("unsupported offset
+# plan payload schema version 3"), so only imports that carry labels are
+# affected. The error propagates out of the handler: SQS retries the offset up
+# to the queue's maxReceiveCount, import_dlq_handler redrives it once, and on
+# the second exhaustion the job is marked FAILED with the generic
+# recovery-exhausted error. By the queue settings that is roughly three hours
+# (computed from the configuration, not measured); rolling forward again within
+# that window lets the job finish. Offsets the job had not planned yet are
+# planned by the old worker, which has no label field, so those metrics are
+# imported without their labels. A worker without fragment metrics refuses a v4
+# plan by version in the same way, before applying any of it.
+_PLAN_SCHEMA_VERSION = 4
+_PLAN_SCHEMA_VERSION_WITHOUT_FRAGMENTS = 3
 _PLAN_SCHEMA_VERSION_WITHOUT_LABELS = 2
-_READABLE_PLAN_SCHEMA_VERSIONS = frozenset({2, 3})
+_READABLE_PLAN_SCHEMA_VERSIONS = frozenset({2, 3, 4})
 _DEFINITION_KEYS_V2 = frozenset(
     {
         "name",
@@ -111,11 +135,18 @@ class OffsetPlanPayload:
 
 
 def canonical_plan_payload_bytes(plan: OffsetPlanPayload) -> bytes:
-    """Return the current-schema plan as deterministic UTF-8 JSON bytes."""
+    """Return the plan as deterministic UTF-8 JSON bytes at the lowest schema version that holds it (2, 3 or 4)."""
     if not isinstance(plan, OffsetPlanPayload):
         raise ValueError("plan must be an OffsetPlanPayload")
-    with_label = any(entry.definition is not None and entry.definition.label is not None for entry in plan.entries)
-    schema_version = _PLAN_SCHEMA_VERSION if with_label else _PLAN_SCHEMA_VERSION_WITHOUT_LABELS
+    has_fragment = any(entry.definition is not None and entry.definition.fragment for entry in plan.entries)
+    has_label = any(entry.definition is not None and entry.definition.label is not None for entry in plan.entries)
+    if has_fragment:
+        schema_version = _PLAN_SCHEMA_VERSION
+    elif has_label:
+        schema_version = _PLAN_SCHEMA_VERSION_WITHOUT_FRAGMENTS
+    else:
+        schema_version = _PLAN_SCHEMA_VERSION_WITHOUT_LABELS
+    with_label = schema_version >= _PLAN_SCHEMA_VERSION_WITHOUT_FRAGMENTS
     value = {
         "schemaVersion": schema_version,
         "offset": plan.offset,
@@ -175,7 +206,7 @@ def _serialize_definition(definition: MetricDefinition, *, with_label: bool) -> 
             "instructions": definition.ai_context.instructions,
             "examples": list(definition.ai_context.examples),
         }
-    serialized = {
+    serialized: dict[str, Any] = {
         "name": definition.name,
         "description": definition.description,
         "expressionDialects": [
@@ -193,6 +224,9 @@ def _serialize_definition(definition: MetricDefinition, *, with_label: bool) -> 
     }
     if with_label:
         serialized["label"] = definition.label
+    if definition.fragment:
+        # Only on a fragment metric (a v4 plan), so a SQL metric's definition keeps v2's or v3's exact keys.
+        serialized["fragment"] = definition.fragment.to_dict()
     return serialized
 
 
@@ -233,12 +267,25 @@ def _parse_entry(value: object, index: int, schema_version: int) -> PlannedMetri
 
 def _parse_definition(value: object, entry_index: int, schema_version: int) -> MetricDefinition:
     description = f"offset plan payload entry {entry_index} definition"
-    keys = _DEFINITION_KEYS_V2 if schema_version == 2 else _DEFINITION_KEYS_V3
+    raw_fragment = value.get("fragment") if isinstance(value, Mapping) else None
+    if isinstance(value, Mapping) and "fragment" in value:
+        value = {k: v for k, v in value.items() if k != "fragment"}
+    if raw_fragment is not None and schema_version < _PLAN_SCHEMA_VERSION:
+        raise ValueError(f"{description} fragment needs schema version {_PLAN_SCHEMA_VERSION}")
+    keys = _DEFINITION_KEYS_V2 if schema_version == _PLAN_SCHEMA_VERSION_WITHOUT_LABELS else _DEFINITION_KEYS_V3
     definition = _exact_mapping(value, keys, description)
 
+    fragment = None
+    if raw_fragment is not None:
+        if not isinstance(raw_fragment, Mapping):
+            raise ValueError(f"{description} fragment must be an object")
+        fragment = FragmentSpec.from_dict(dict(raw_fragment))
+        errors = structural_errors(fragment_to_dict(fragment) or {})  # from_dict reads leniently; this is a write
+        if errors:
+            raise ValueError(f"{description} fragment is refused: {'; '.join(errors)}")
     raw_dialects = definition["expressionDialects"]
-    if not isinstance(raw_dialects, list) or not raw_dialects:
-        raise ValueError(f"{description} expressionDialects must be a non-empty list")
+    if not isinstance(raw_dialects, list):
+        raise ValueError(f"{description} expressionDialects must be a list")
     dialects: list[MetricDialect] = []
     for dialect_index, raw_dialect in enumerate(raw_dialects):
         dialect = _exact_mapping(
@@ -292,6 +339,7 @@ def _parse_definition(value: object, entry_index: int, schema_version: int) -> M
         ontology_concepts=concepts,
         defined_by=_optional_string(definition["definedBy"], f"{description} definedBy"),
         effective_from=_optional_string(definition["effectiveFrom"], f"{description} effectiveFrom"),
+        fragment=fragment,
         label=_optional_string(definition.get("label"), f"{description} label"),
     )
     _validate_metric_definition(metric)
@@ -305,13 +353,7 @@ def _validate_metric_definition(definition: MetricDefinition) -> None:
     _string(definition.description, "definition description")
     _string(definition.data_source_id, "definition data_source_id", non_empty=True)
     _string(definition.source_table, "definition source_table", non_empty=True)
-    if not isinstance(definition.expression_dialects, list) or not definition.expression_dialects:
-        raise ValueError("definition expression_dialects must be a non-empty list")
-    for index, dialect in enumerate(definition.expression_dialects):
-        if not isinstance(dialect, MetricDialect):
-            raise ValueError(f"definition expression_dialects entry {index} must be a MetricDialect")
-        _string(dialect.dialect, f"definition expression_dialects entry {index} dialect", non_empty=True)
-        _string(dialect.expression, f"definition expression_dialects entry {index} expression", non_empty=True)
+    _validate_definition_body(definition)
     for field_name in ("default_time_grain", "unit", "return_type", "defined_by", "effective_from"):
         _optional_string(getattr(definition, field_name), f"definition {field_name}")
     label_error = check_metric_label(definition.label, "definition label")
@@ -321,12 +363,30 @@ def _validate_metric_definition(definition: MetricDefinition) -> None:
         raise ValueError("definition ontology_concepts must be a list")
     for index, concept in enumerate(definition.ontology_concepts):
         _string(concept, f"definition ontology_concepts entry {index}", non_empty=True)
-    if definition.ai_context is not None:
-        if not isinstance(definition.ai_context, MetricAiContext):
-            raise ValueError("definition ai_context must be a MetricAiContext")
-        _string_list(definition.ai_context.synonyms, "definition ai_context synonyms")
-        _string(definition.ai_context.instructions, "definition ai_context instructions")
-        _string_list(definition.ai_context.examples, "definition ai_context examples")
+    _validate_definition_ai_context(definition.ai_context)
+
+
+def _validate_definition_body(definition: MetricDefinition) -> None:
+    if not isinstance(definition.expression_dialects, list):
+        raise ValueError("definition expression_dialects must be a list")
+    shape_error = body_shape_error(bool(definition.expression_dialects), definition.fragment is not None)
+    if shape_error is not None:
+        raise ValueError(f"definition: {shape_error}")
+    for index, dialect in enumerate(definition.expression_dialects):
+        if not isinstance(dialect, MetricDialect):
+            raise ValueError(f"definition expression_dialects entry {index} must be a MetricDialect")
+        _string(dialect.dialect, f"definition expression_dialects entry {index} dialect", non_empty=True)
+        _string(dialect.expression, f"definition expression_dialects entry {index} expression", non_empty=True)
+
+
+def _validate_definition_ai_context(ai_context: MetricAiContext | None) -> None:
+    if ai_context is None:
+        return
+    if not isinstance(ai_context, MetricAiContext):
+        raise ValueError("definition ai_context must be a MetricAiContext")
+    _string_list(ai_context.synonyms, "definition ai_context synonyms")
+    _string(ai_context.instructions, "definition ai_context instructions")
+    _string_list(ai_context.examples, "definition ai_context examples")
 
 
 def _mapping_without_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

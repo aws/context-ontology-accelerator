@@ -1,0 +1,291 @@
+{
+ "client": "nl-frontend",
+ "head": "5cc95ade",
+ "bodies": {
+  "a3-003": {
+   "prompt": "People who use Netflix constantly, love watching game shows, and watch tons of nature shows",
+   "body": {
+    "entity": "household",
+    "read": "count",
+    "segments": [
+     {
+      "segment": "appAffinity",
+      "params": {
+       "app": "https://example.test/affinity/id/app/netflix",
+       "minScore": 0.8
+      }
+     },
+     {
+      "segment": "genreAffinity",
+      "params": {
+       "genre": "https://example.test/affinity/id/genre/game_show",
+       "minScore": 0.8
+      }
+     },
+     {
+      "segment": "genreAffinity",
+      "params": {
+       "genre": "https://example.test/affinity/id/genre/nature",
+       "minScore": 0.8
+      }
+     }
+    ],
+    "segmentLogic": "AND"
+   }
+  },
+  "a3-005": {
+   "prompt": "Build an audience of TV households that live on Hulu, are loyal CBS viewers, and are passionate about business and finance",
+   "body": {
+    "entity": "household",
+    "read": "count",
+    "segments": [
+     {
+      "segment": "appAffinity",
+      "params": {
+       "app": "https://example.test/affinity/id/app/hulu",
+       "minScore": 0.8
+      }
+     },
+     {
+      "segment": "networkAffinity",
+      "params": {
+       "network": "https://example.test/affinity/id/network/cbs_network",
+       "minScore": 0.8
+      }
+     },
+     {
+      "segment": "topicAffinity",
+      "params": {
+       "topic": "https://example.test/affinity/id/topic/business_and_finance",
+       "minScore": 0.8
+      }
+     }
+    ],
+    "segmentLogic": "AND"
+   }
+  },
+  "a3-007": {
+   "prompt": "Households that read a lot about personal finance, have been shown any USAA ads, and live on Max",
+   "body": {
+    "entity": "household",
+    "read": "count",
+    "segments": [
+     {
+      "segment": "topicAffinity",
+      "params": {
+       "topic": "https://example.test/affinity/id/topic/personal_finance",
+       "minScore": 0.8
+      }
+     },
+     {
+      "segment": "brandAffinity",
+      "params": {
+       "brand": "https://example.test/affinity/id/brand/usaa",
+       "minScore": 0.0
+      }
+     },
+     {
+      "segment": "appAffinity",
+      "params": {
+       "app": "https://example.test/affinity/id/app/max",
+       "minScore": 0.8
+      }
+     }
+    ],
+    "segmentLogic": "AND"
+   }
+  },
+  "a3-009": {
+   "prompt": "People who are really into tech online, use Vudu constantly, and have watched romance at least once",
+   "body": {
+    "entity": "household",
+    "read": "count",
+    "segments": [
+     {
+      "segment": "topicAffinity",
+      "params": {
+       "topic": "https://example.test/affinity/id/topic/technology_computing",
+       "minScore": 0.8
+      }
+     },
+     {
+      "segment": "appAffinity",
+      "params": {
+       "app": "https://example.test/affinity/id/app/vudu",
+       "minScore": 0.8
+      }
+     },
+     {
+      "segment": "genreAffinity",
+      "params": {
+       "genre": "https://example.test/affinity/id/genre/romance",
+       "minScore": 0.0
+      }
+     }
+    ],
+    "segmentLogic": "AND"
+   }
+  },
+  "aa-002": {
+   "prompt": "Households that regularly tune in to Discovery Channel and read a lot about home and garden",
+   "body": {
+    "entity": "household",
+    "read": "count",
+    "segments": [
+     {
+      "segment": "networkAffinity",
+      "params": {
+       "network": "https://example.test/affinity/id/network/discovery_channel",
+       "minScore": 0.5
+      }
+     },
+     {
+      "segment": "topicAffinity",
+      "params": {
+       "topic": "https://example.test/affinity/id/topic/home_garden",
+       "minScore": 0.8
+      }
+     }
+    ],
+    "segmentLogic": "AND"
+   }
+  },
+  "aa-004": {
+   "prompt": "TV households that use Plex constantly and live on Netflix",
+   "body": {
+    "entity": "household",
+    "read": "count",
+    "segments": [
+     {
+      "segment": "appAffinity",
+      "params": {
+       "app": "https://example.test/affinity/id/app/plex",
+       "minScore": 0.8
+      }
+     },
+     {
+      "segment": "appAffinity",
+      "params": {
+       "app": "https://example.test/affinity/id/app/netflix",
+       "minScore": 0.8
+      }
+     }
+    ],
+    "segmentLogic": "AND"
+   }
+  },
+  "hand-1": {
+   "prompt": "households that love comedy",
+   "body": {
+    "entity": "household",
+    "read": "count",
+    "segments": [
+     {
+      "segment": "genreAffinity",
+      "params": {
+       "genre": "https://example.test/affinity/id/genre/comedy",
+       "minScore": 0.8
+      }
+     }
+    ],
+    "segmentLogic": "AND"
+   }
+  },
+  "hand-2": {
+   "prompt": "households that love comedy or love game shows",
+   "body": {
+    "entity": "household",
+    "read": "count",
+    "segments": [
+     {
+      "segment": "genreAffinity",
+      "params": {
+       "genre": "https://example.test/affinity/id/genre/comedy",
+       "minScore": 0.8
+      }
+     },
+     {
+      "segment": "genreAffinity",
+      "params": {
+       "genre": "https://example.test/affinity/id/genre/game_show",
+       "minScore": 0.8
+      }
+     }
+    ],
+    "segmentLogic": "OR"
+   }
+  },
+  "aa-001-ex": {
+   "prompt": "households that love youtube and do not use youtube tv",
+   "body": {
+    "entity": "household",
+    "read": "count",
+    "segments": [
+     {
+      "segment": "appAffinity",
+      "params": {
+       "app": "https://example.test/affinity/id/app/youtube",
+       "minScore": 0.8
+      }
+     },
+     {
+      "segment": "appPresence",
+      "params": {
+       "app": "https://example.test/affinity/id/app/youtube_tv"
+      },
+      "polarity": "exclude"
+     }
+    ],
+    "segmentLogic": "AND"
+   }
+  },
+  "hand-3": {
+   "prompt": "households that love youtube or love drama",
+   "body": {
+    "entity": "household",
+    "read": "count",
+    "segments": [
+     {
+      "segment": "appAffinity",
+      "params": {
+       "app": "https://example.test/affinity/id/app/youtube",
+       "minScore": 0.8
+      }
+     },
+     {
+      "segment": "genreAffinity",
+      "params": {
+       "genre": "https://example.test/affinity/id/genre/drama",
+       "minScore": 0.8
+      }
+     }
+    ],
+    "segmentLogic": "OR"
+   }
+  },
+  "hand-4": {
+   "prompt": "households that love drama or love comedy",
+   "body": {
+    "entity": "household",
+    "read": "count",
+    "segments": [
+     {
+      "segment": "genreAffinity",
+      "params": {
+       "genre": "https://example.test/affinity/id/genre/drama",
+       "minScore": 0.8
+      }
+     },
+     {
+      "segment": "genreAffinity",
+      "params": {
+       "genre": "https://example.test/affinity/id/genre/comedy",
+       "minScore": 0.8
+      }
+     }
+    ],
+    "segmentLogic": "OR"
+   }
+  }
+ }
+}

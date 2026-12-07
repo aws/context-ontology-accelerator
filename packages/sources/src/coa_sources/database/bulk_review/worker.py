@@ -349,15 +349,27 @@ def _persist_terminal_state(
     When ``scan_jobs_table`` and ``decision`` are supplied, a REVIEW audit row
     is appended to the scan-jobs table AFTER the source update succeeds. That
     write is best-effort and never fails the review.
+
+    A source deleted mid-review is a normal outcome and returns quietly. Any
+    other ClientError propagates so ``handler`` re-raises and SQS redelivers.
     """
     fields: dict[str, Any] = {"status": new_status, "tablesApproved": tables_approved}
     if extra_fields:
         fields.update(extra_fields)
-    DynamoDBDAO(sources_table, region=region).update(
-        {"PK": f"NS#{namespace_id}", "SK": f"SRC#{source_id}"},
-        fields,
-        raise_on_error=False,
-    )
+    try:
+        DynamoDBDAO(sources_table, region=region).update(
+            {"PK": f"NS#{namespace_id}", "SK": f"SRC#{source_id}"},
+            fields,
+            condition="attribute_exists(PK)",
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            raise
+        logger.warning(
+            "review_terminal_state_source_gone",
+            extra={"source_id": source_id, "namespace_id": namespace_id, "new_status": new_status},
+        )
+        return
     if decision is not None:
         _write_review_scan_job(
             scan_jobs_table,
@@ -888,6 +900,7 @@ def _mark_failed(namespace_id: str, source_id: str, decision: str | None) -> Non
         DynamoDBDAO(_SOURCES_TABLE, region=_AWS_REGION).update(
             {"PK": f"NS#{namespace_id}", "SK": f"SRC#{source_id}"},
             {"status": failure_status},
+            condition="attribute_exists(PK)",
             raise_on_error=False,
         )
     except Exception:

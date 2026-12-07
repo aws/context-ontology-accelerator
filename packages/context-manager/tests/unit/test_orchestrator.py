@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -23,6 +24,12 @@ from coa_serve.tier3.agentic.retriever import AgenticRetriever
 from coa_serve.tier3.knowledge_retriever import Tier3Result
 from coa_serve.tier3.vector_retriever import ChunkResult
 from coa_serve.trace import TraceCollector
+
+
+def _asked_over_a_grant_denying_revenue(orch) -> bool:
+    """Whether the governed-metric match was asked with a grant filter that leaves out demo:revenue."""
+    args = orch._metric_resolver.match.await_args.args
+    return len(args) == 3 and not args[2](SimpleNamespace(metric_id="demo:revenue", name="revenue"))
 
 
 def _make_strategy_result(*, success=True, empty=False, confidence=0.85, ontop_assembly=True):
@@ -60,6 +67,7 @@ def _make_orchestrator(
     vector_client=None,
     oss_ontology_index=None,
     tier1_metric_timeout_s=35,
+    fragment_matcher=None,
 ):
     """Build orchestrator with mocked strategy tier.
 
@@ -73,6 +81,7 @@ def _make_orchestrator(
     """
     metric_resolver = AsyncMock()
     metric_resolver.match.return_value = MetricMatch(found=metric_found)
+    metric_resolver.list_all = MagicMock(return_value=[])  # synchronous, as MetricResolver.list_all is
     query_executor = AsyncMock()
     if metric_found:
         metric_resolver.match.return_value = MetricMatch(
@@ -138,6 +147,7 @@ def _make_orchestrator(
         vector_client=vector_client,
         oss_ontology_index=oss_ontology_index,
         tier1_metric_timeout_s=tier1_metric_timeout_s,
+        fragment_matcher=fragment_matcher,
     )
     if return_parts:
         return orch, {
@@ -478,8 +488,10 @@ class TestOrchestratorTier1:
 
     @pytest.mark.asyncio
     async def test_allowed_metrics_blocks_unauthorized_metric(self):
-        """allowedMetrics grant restriction denies execution of
-        metrics not in the list."""
+        """allowedMetrics grant restriction denies execution of metrics not in the list.
+
+        The match is asked over the grant, so a real resolver never returns revenue; this mock returns it anyway, and
+        the grant check after the match (the backstop) still denies it."""
         orch = _make_orchestrator(metric_found=True)
         orch._metric_resolver.match.return_value = MetricMatch(
             found=True,
@@ -502,14 +514,22 @@ class TestOrchestratorTier1:
             await orch.resolve(request)
 
         # Check the reason attribute (message is always "Access denied")
-        assert "revenue" in exc_info.value.reason.lower()
-        assert "allowedmetrics" in exc_info.value.reason.lower()
+        assert exc_info.value.reason == "Access denied"
+        assert _asked_over_a_grant_denying_revenue(orch)
         # Executor must not have been called
         orch._query_executor.execute.assert_not_awaited()
 
+    @pytest.mark.parametrize(
+        ("allowed_metrics", "case_allowed_metrics"),
+        [
+            # allowedMetrics match by metric_id allows execution.
+            pytest.param("demo:revenue", "demo:cost", id="allowed_metrics_allows_metric_by_id"),
+            # allowedMetrics match by metric_name allows execution.
+            pytest.param("revenue", "cost", id="allowed_metrics_allows_metric_by_name"),
+        ],
+    )
     @pytest.mark.asyncio
-    async def test_allowed_metrics_allows_metric_by_id(self):
-        """allowedMetrics match by metric_id allows execution."""
+    async def test_allowed_metrics_allows_metric_by(self, allowed_metrics, case_allowed_metrics):
         orch = _make_orchestrator(metric_found=True)
         orch._metric_resolver.match.return_value = MetricMatch(
             found=True,
@@ -524,33 +544,7 @@ class TestOrchestratorTier1:
             namespace="demo",
             profile={
                 "userId": "alice@example.com",
-                "allowedMetrics": ["demo:revenue", "demo:cost"],
-            },
-        )
-
-        response = await orch.resolve(request)
-
-        assert response.result.tier == 1
-        orch._query_executor.execute.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_allowed_metrics_allows_metric_by_name(self):
-        """allowedMetrics match by metric_name allows execution."""
-        orch = _make_orchestrator(metric_found=True)
-        orch._metric_resolver.match.return_value = MetricMatch(
-            found=True,
-            metric_id="demo:revenue",
-            metric_name="revenue",
-            sql_template="SELECT sum(amount) FROM orders",
-            columns=["total"],
-            data_source_id="ds-orders",
-        )
-        request = InvokeRequest(
-            query="What is revenue?",
-            namespace="demo",
-            profile={
-                "userId": "alice@example.com",
-                "allowedMetrics": ["revenue", "cost"],  # match by name, not id
+                "allowedMetrics": [allowed_metrics, case_allowed_metrics],
             },
         )
 
@@ -566,7 +560,8 @@ class TestOrchestratorTier1:
         This previously asserted the opposite (empty = unrestricted), which was the
         same empty-vs-absent collapse that made an empty tableAllowlist fail open in
         the SQL firewall. A grant declaring ``allowedMetrics: []`` means "no metrics
-        permitted"; absence of the key still means unrestricted — see the test below.
+        permitted"; absence of the key still means unrestricted — see the test below. The match is asked over the
+        grant; this mock returns revenue anyway, and the backstop denies it.
         """
         orch = _make_orchestrator(metric_found=True)
         orch._metric_resolver.match.return_value = MetricMatch(
@@ -589,7 +584,8 @@ class TestOrchestratorTier1:
         with pytest.raises(AccessDeniedError) as exc_info:
             await orch.resolve(request)
 
-        assert "allowedmetrics" in exc_info.value.reason.lower()
+        assert exc_info.value.reason == "Access denied"
+        assert _asked_over_a_grant_denying_revenue(orch)
         orch._query_executor.execute.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -621,10 +617,8 @@ class TestOrchestratorTier1:
         through the orchestrator, not a hand-built dict — the gap that let issue
         #53 through. Uses the REAL substitute_dimensions so the bound SQL is
         asserted end to end."""
-        from coa_serve.tier1.metric_resolver import MetricResolver
 
         orch = _make_orchestrator(metric_found=True)
-        orch._metric_resolver.substitute_dimensions = MetricResolver.substitute_dimensions
         orch._metric_resolver.match.return_value = MetricMatch(
             found=True,
             metric_name="revenue",
@@ -665,10 +659,8 @@ class TestOrchestratorTier1:
         must NOT be returned at Tier-1's confidence 1.0 just because the template
         has nowhere to bind ``region``.
         """
-        from coa_serve.tier1.metric_resolver import MetricResolver
 
         orch = _make_orchestrator(metric_found=True)
-        orch._metric_resolver.substitute_dimensions = MetricResolver.substitute_dimensions
         request = InvokeRequest(
             query="What is revenue?",
             namespace="demo",
@@ -683,14 +675,48 @@ class TestOrchestratorTier1:
         orch._query_executor.execute.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SELECT sum(amount) FROM orders -- :region",
+            "SELECT sum(amount) FROM orders /* {region} */",
+        ],
+    )
+    async def test_comment_only_dimension_never_executes_tier1(self, sql):
+        """A comment cannot satisfy the caller's requested region filter."""
+        from coa_serve.tier1.metric_resolver import MetricResolver, declared_dimensions
+
+        orch = _make_orchestrator(metric_found=True)
+        orch._metric_resolver.substitute_dimensions = MetricResolver.substitute_dimensions
+        orch._metric_resolver.match.return_value = MetricMatch(
+            found=True,
+            metric_name="revenue",
+            sql_template=sql,
+            data_source_id="ds-orders",
+            dimensions=declared_dimensions(sql),
+        )
+        request = InvokeRequest(
+            query="What is revenue?",
+            namespace="demo",
+            options={"dimensions": [{"name": "region", "value": "EMEA"}]},
+        )
+
+        response = await orch.resolve(request)
+
+        assert response.result.tier == 2
+        orch._query_executor.execute.assert_not_awaited()
+        assert any(
+            step.step == "t1.metric_match" and step.status == "dimension_substitution_failed"
+            for step in response.result.trace
+        )
+
+    @pytest.mark.asyncio
     async def test_malformed_dimensions_falls_through_not_500(self):
         """Defense in depth: a non-mapping reaching Tier-1 from an unvalidated
         internal caller fails CLOSED to Tier-2/3 instead of raising
         AttributeError → blanket 500."""
-        from coa_serve.tier1.metric_resolver import MetricResolver
 
         orch = _make_orchestrator(metric_found=True)
-        orch._metric_resolver.substitute_dimensions = MetricResolver.substitute_dimensions
         request = InvokeRequest(query="What is revenue?", namespace="demo")
         # Bypass model normalization the way an internal caller would.
         request.options["dimensions"] = [{"name": "region", "value": "EMEA"}]
@@ -716,6 +742,15 @@ class TestOrchestratorTier1:
         assert exc_info.value.status_code == 502
         failure = next(log for log in logs if log["event"] == "tier1_execute_failed")
         assert failure["timeout_seconds"] == 35
+
+    @pytest.mark.asyncio
+    async def test_executor_returning_nothing_raises_data_source_unavailable(self):
+        from coa_serve.exceptions import DataSourceUnavailableError
+
+        orch = _make_orchestrator(metric_found=True)
+        orch._query_executor.execute.return_value = None
+        with pytest.raises(DataSourceUnavailableError, match="TypeError"):
+            await orch.resolve(InvokeRequest(query="What is revenue?", namespace="demo"))
 
     @pytest.mark.asyncio
     async def test_cross_namespace_sql_reference_raises_access_denied(self):
@@ -850,11 +885,6 @@ class TestTier1ResidualQualifierGate:
         orch = _make_orchestrator(metric_found=True)
         orch._metric_resolver.match.return_value = _qualified_match(
             "north region", dimensions=["region"], sql_template="SELECT sum(amount) FROM orders WHERE region = :region"
-        )
-        # substitute_dimensions is sync; the resolver mock is an AsyncMock, so it
-        # must be stubbed explicitly or the bound SQL comes back as a coroutine.
-        orch._metric_resolver.substitute_dimensions = MagicMock(
-            return_value="SELECT sum(amount) FROM orders WHERE region = 'north'"
         )
         request = InvokeRequest(
             query="revenue for the north region",
@@ -1027,7 +1057,8 @@ class TestTier1ResidualQualifierGate:
         append a qualifier, trip the gate, and have the forbidden metric's formula +
         description forwarded into the Tier-2 prompt — using a metric they may not
         access. The decline must instead raise AccessDeniedError, exactly as the
-        clean-question path does, and Tier 2 must never be reached."""
+        clean-question path does, and Tier 2 must never be reached. The match is asked over the grant, so a real
+        resolver never returns revenue; this mock returns it anyway, and the backstop denies it."""
         orch, parts = _make_orchestrator(metric_found=True, return_parts=True)
         orch._metric_resolver.match.return_value = _qualified_match(
             "for the gold tier",
@@ -1047,7 +1078,8 @@ class TestTier1ResidualQualifierGate:
         with pytest.raises(AccessDeniedError) as exc_info:
             await orch.resolve(request)
 
-        assert "revenue" in exc_info.value.reason.lower()
+        assert exc_info.value.reason == "Access denied"
+        assert _asked_over_a_grant_denying_revenue(orch)
         # The forbidden definition must NOT have reached Tier 2.
         parts["strategy_resolve"].assert_not_awaited()
 
@@ -1096,17 +1128,17 @@ class TestOrchestratorTier3Fallback:
         # tierOverride=3 skips tier1 and tier2, goes straight to tier3
         assert response.result.tier == 3
 
+    @pytest.mark.parametrize(
+        "tier_override",
+        [
+            pytest.param(5, id="invalid_tier_override_raises"),
+            pytest.param(99, id="tier_override_99_raises"),
+        ],
+    )
     @pytest.mark.asyncio
-    async def test_invalid_tier_override_raises(self):
+    async def test_raises(self, tier_override):
         orch = _make_orchestrator()
-        request = InvokeRequest(query="test", namespace="demo", options={"tierOverride": 5})
-        with pytest.raises(ValueError, match="Invalid tierOverride"):
-            await orch.resolve(request)
-
-    @pytest.mark.asyncio
-    async def test_tier_override_99_raises(self):
-        orch = _make_orchestrator()
-        request = InvokeRequest(query="test", namespace="demo", options={"tierOverride": 99})
+        request = InvokeRequest(query="test", namespace="demo", options={"tierOverride": tier_override})
         with pytest.raises(ValueError, match="Invalid tierOverride"):
             await orch.resolve(request)
 
@@ -1551,17 +1583,17 @@ class TestTerminalAssemblyStep:
         step = _find_step(response.result.trace, "response_assembled")
         assert step is None, "response_assembled step must not be present"
 
+    @pytest.mark.parametrize(
+        ("tier2_success", "query"),
+        [
+            pytest.param(True, "Show all claims", id="tier2_no_response_assembled_step"),
+            pytest.param(False, "Explain the data model", id="tier3_no_response_assembled_step"),
+        ],
+    )
     @pytest.mark.asyncio
-    async def test_tier2_no_response_assembled_step(self):
-        orch = _make_orchestrator(tier2_success=True)
-        response = await orch.resolve(InvokeRequest(query="Show all claims", namespace="demo"))
-        step = _find_step(response.result.trace, "response_assembled")
-        assert step is None, "response_assembled step must not be present"
-
-    @pytest.mark.asyncio
-    async def test_tier3_no_response_assembled_step(self):
-        orch = _make_orchestrator(tier2_success=False)
-        response = await orch.resolve(InvokeRequest(query="Explain the data model", namespace="demo"))
+    async def test_no_response_assembled_step(self, tier2_success, query):
+        orch = _make_orchestrator(tier2_success=tier2_success)
+        response = await orch.resolve(InvokeRequest(query=query, namespace="demo"))
         step = _find_step(response.result.trace, "response_assembled")
         assert step is None, "response_assembled step must not be present"
 
@@ -1710,21 +1742,34 @@ def _spy_tier(orch):
 
 
 @pytest.mark.unit
-@pytest.mark.usefixtures("graph_sources_on")
 class TestStructuredBackendRouting:
     """Composition → which tiers run and which Tier-2 strategies are eligible."""
 
     SQL = StructuredBackend.SQL
     GRAPH = StructuredBackend.RDF_SPARQL
 
-    async def test_graph_only_namespace_skips_tier1_and_selects_graph_strategies(self):
+    async def test_graph_only_namespace_without_graph_tier1_skips_the_sql_steps(self):
+        """The SQL fragment and legacy steps need a SQL backend; with no graph route Tier 1 is gated out, as on main."""
         orch, parts = _make_orchestrator(
             metric_found=True, sources_registry=_backend_registry(self.GRAPH), return_parts=True
         )
+        tier1 = AsyncMock(side_effect=orch._run_tier1)
+        orch._run_tier1 = tier1
         spy = _spy_tier(orch)
         await orch.resolve(InvokeRequest(query="q", namespace="ns-graph"))
+        tier1.assert_not_awaited()
         parts["metric_resolver"].match.assert_not_called()
         assert spy.call_args.kwargs["structured_backends"] == {self.GRAPH}
+
+    async def test_graph_only_namespace_gives_tier3_no_structured_tools(self):
+        """Tier 3's structured tools are SQL/Ontop-backed, so a graph-only namespace withholds them."""
+        orch = _make_orchestrator(sources_registry=_backend_registry(self.GRAPH, has_unstructured_source=True))
+        orch._structured_query_tier.resolve = AsyncMock(return_value=None)
+        tier3 = AsyncMock(side_effect=NoResultError("none"))
+        orch._run_tier3 = tier3
+        with pytest.raises(NoResultError):
+            await orch.resolve(InvokeRequest(query="q", namespace="ns-graph"))
+        assert tier3.call_args.kwargs["has_structured_source"] is False
 
     async def test_mixed_namespace_keeps_tier1_and_selects_both(self):
         orch, parts = _make_orchestrator(sources_registry=_backend_registry(self.SQL, self.GRAPH), return_parts=True)
@@ -1895,7 +1940,6 @@ class TestSourceCompositionGating:
         parts["strategy_resolve"].assert_awaited()
 
     @pytest.mark.asyncio
-    @pytest.mark.usefixtures("graph_sources_on")
     async def test_explicit_tier_override_bypasses_gating(self):
         """A user tierOverride is intent — gating must not override it. tierOverride=2
         on a document-only namespace still runs Tier 2. The registry IS read, but only
@@ -1908,45 +1952,6 @@ class TestSourceCompositionGating:
         assert response.result.tier == 2
         parts["strategy_resolve"].assert_awaited()
         registry.get_source_composition.assert_awaited()
-
-    @pytest.mark.asyncio
-    @pytest.mark.usefixtures("graph_sources_off")
-    async def test_explicit_tier_override_skips_the_lookup_without_graph_sources(self):
-        """As on main: tierOverride=2 on a document-only namespace still runs Tier 2, and
-        the registry is not consulted (no backend selection to feed)."""
-        registry = _registry_with_composition(has_structured_source=False, has_unstructured_source=True)
-        orch, parts = _make_orchestrator(tier2_success=True, sources_registry=registry, return_parts=True)
-        request = InvokeRequest(query="q", namespace="doc-only", options={"tierOverride": 2})
-        response = await orch.resolve(request)
-
-        assert response.result.tier == 2
-        parts["strategy_resolve"].assert_awaited()
-        registry.get_source_composition.assert_not_called()
-
-    @pytest.mark.asyncio
-    @pytest.mark.usefixtures("graph_sources_off")
-    async def test_graph_only_namespace_skips_tier2_without_graph_sources(self):
-        """Its graph sources answer nothing, so it gates like a namespace with no
-        structured source: no empty Tier-2 pass before Tier 3."""
-        registry = _backend_registry(StructuredBackend.RDF_SPARQL, has_unstructured_source=True)
-        orch, parts = _make_orchestrator(metric_found=True, sources_registry=registry, return_parts=True)
-        spy = _spy_tier(orch)
-        response = await orch.resolve(InvokeRequest(query="q", namespace="ns-graph"))
-
-        assert response.result.tier == 3
-        parts["metric_resolver"].match.assert_not_called()
-        spy.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    @pytest.mark.usefixtures("graph_sources_off")
-    async def test_mixed_namespace_selects_only_sql_without_graph_sources(self):
-        registry = _backend_registry(StructuredBackend.SQL, StructuredBackend.RDF_SPARQL)
-        orch, parts = _make_orchestrator(sources_registry=registry, return_parts=True)
-        spy = _spy_tier(orch)
-        await orch.resolve(InvokeRequest(query="q", namespace="ns-mixed"))
-
-        parts["metric_resolver"].match.assert_awaited()
-        assert spy.call_args.kwargs["structured_backends"] == {StructuredBackend.SQL}
 
     @pytest.mark.asyncio
     async def test_no_registry_skips_nothing(self):
@@ -2011,6 +2016,37 @@ class TestTierGating:
         g = TierGating.from_composition(self._composition(has_structured_source=True, has_unstructured_source=True))
         assert g.any_skipped is False
         assert g.skipped == []
+
+    @pytest.mark.parametrize(
+        ("backends", "graph_tier1", "skip_tier1", "has_sql_backend"),
+        [
+            ({StructuredBackend.RDF_SPARQL}, True, False, False),
+            ({StructuredBackend.RDF_SPARQL}, False, True, False),
+            ({StructuredBackend.SQL}, True, False, True),
+            ({StructuredBackend.SQL}, False, False, True),
+            ({StructuredBackend.SQL, StructuredBackend.RDF_SPARQL}, True, False, True),
+            ({StructuredBackend.SQL, StructuredBackend.RDF_SPARQL}, False, False, True),
+            (set(), True, True, False),
+        ],
+    )
+    def test_tier1_needs_a_sql_backend_or_a_graph_one_with_graph_tier1(
+        self, backends, graph_tier1, skip_tier1, has_sql_backend
+    ):
+        """Tier 1 runs for a graph backend only when graph Tier 1 is configured; its SQL steps need a SQL backend."""
+        from coa_serve.clients.sources_registry import SourceComposition
+
+        g = TierGating.from_composition(
+            SourceComposition(
+                has_structured_source=bool(backends),
+                has_unstructured_source=False,
+                structured_backends=frozenset(backends),
+            ),
+            graph_tier1=graph_tier1,
+        )
+        assert (g.skip_tier1, g.has_sql_backend) == (skip_tier1, has_sql_backend)
+
+    def test_unknown_backends_keep_the_sql_default(self):
+        assert TierGating().has_sql_backend is True
 
 
 @pytest.mark.unit

@@ -5,17 +5,48 @@
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import os
+import re
+import stat
 import sys
 import time
 from collections.abc import Callable
+from enum import Enum
 from typing import Any
 
 import structlog
+from pydantic import BaseModel, ValidationError
 
-from coa_workflow_agents.clients.coa_api_client import CoaApiError, sanitized_route
+from coa_workflow_agents.clients.coa_api_client import CoaApiError, build_request, sanitized_route
 
 logger = structlog.get_logger(__name__)
+
+
+def build_model[M: BaseModel](model: type[M], label: str, /, **fields: Any) -> M:
+    """``build_request`` with a pydantic failure re-raised as a short ``ValueError`` naming each field."""
+    try:
+        return build_request(model, **fields)
+    except ValidationError as exc:
+        problems = "; ".join(f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors())
+        raise ValueError(f"invalid {label}: {problems}") from exc
+
+
+def require_name(name: str, noun: str, max_len: int = 128) -> None:
+    """Raise ``ValueError`` unless ``name`` is a string of 1 to ``max_len`` characters that is not blank."""
+    if not isinstance(name, str) or not name.strip() or len(name) > max_len:
+        raise ValueError(f"{noun} must be 1-{max_len} non-blank characters")
+
+
+def enum_arg[E: Enum](enum: type[E], value: str | None, name: str) -> E | None:
+    """``value`` as a member of the generated ``enum``, ``None`` when not given; a bad one names the argument."""
+    if value is None:
+        return None
+    try:
+        return enum(value)
+    except ValueError:
+        raise ValueError(f"{name} {value!r} is not one of {[e.value for e in enum]}") from None
 
 
 def as_list(value: Any) -> list[Any]:
@@ -99,17 +130,92 @@ def safe_relative_path(path: str, *, label: str) -> str:
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 
 
-def read_local_file(path: str, *, label: str, max_bytes: int = MAX_UPLOAD_BYTES) -> tuple[str, bytes]:
+def has_hidden_part(resolved: str) -> bool:
+    """True when a path ``safe_relative_path`` resolved has a hidden (dot) file or directory in it."""
+    relative = os.path.relpath(resolved, os.path.realpath(os.getcwd()))
+    return any(part.startswith(".") for part in relative.split(os.sep))
+
+
+def open_regular_file(path: str, flags: int) -> int:
+    """``os.open`` (new files mode 0o600) that refuses a symlink at ``path`` and anything but a regular file.
+
+    A FIFO or device in the working directory would otherwise block the thread that opens it.
+    """
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise ValueError(f"{os.path.basename(path)!r} is not a regular file")
+    return fd
+
+
+def read_local_file(
+    path: str, *, label: str, max_bytes: int = MAX_UPLOAD_BYTES, extensions: tuple[str, ...] | None = None
+) -> tuple[str, bytes]:
     """``(resolved path, bytes)`` of a sandboxed file; empty or over ``max_bytes`` raises ``ValueError``.
 
-    The bounded read is the size check, so there is no stat to race.
+    A hidden file or directory in the resolved path is refused, and so is a name outside ``extensions`` when
+    they are given: both are judged on the path that is opened, so a link retargeted after a caller's own
+    check is still refused. The bounded read is the size check, so there is no stat to race.
     """
     safe_path = safe_relative_path(path, label=label)
-    with open(safe_path, "rb") as fh:
+    if has_hidden_part(safe_path):
+        raise ValueError(f"{label} must not be a hidden file or inside a hidden directory: {path!r}")
+    if extensions is not None and not safe_path.lower().endswith(extensions):
+        raise ValueError(f"{label} must be a {' or '.join(extensions)} file: {path!r}")
+    with os.fdopen(open_regular_file(safe_path, os.O_RDONLY), "rb") as fh:
         data = fh.read(max_bytes + 1)
     if not data or len(data) > max_bytes:
         raise ValueError(f"{label} must point to a file of 1 byte to {max_bytes} bytes")
     return safe_path, data
+
+
+def write_local_file(path: str, data: bytes) -> None:
+    """Create a new regular file (mode 0o600) at a path ``safe_relative_path`` resolved, and write ``data``.
+
+    ``FileExistsError`` if the path exists; a symlink there is refused, not followed. A failed write
+    removes the partial file.
+    """
+    fd = open_regular_file(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    try:
+        try:
+            fh = os.fdopen(fd, "wb")
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
+        with fh:
+            fh.write(data)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        raise
+
+
+def refuse_existing(path: str, label: str) -> None:
+    """Raise ``ValueError`` if ``path`` exists (a link counts), so a tool never replaces a file."""
+    if os.path.lexists(path):
+        raise _exists_error(label)
+
+
+def _exists_error(label: str) -> ValueError:
+    return ValueError(f"{label} already exists; nothing is replaced. Choose a new file name")
+
+
+def write_new_local_file(path: str, data: bytes, label: str) -> None:
+    """Like ``write_local_file``, but a file created after ``refuse_existing`` checked is reported as ``ValueError``."""
+    try:
+        write_local_file(path, data)
+    except FileExistsError as exc:
+        raise _exists_error(label) from exc
+
+
+# A COA role id (``roleId``), as the role tools accept it.
+ROLE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
+
+def confirmation_code(canonical: str) -> str:
+    """The short code a destructive preview hands back: 12 hex characters of the SHA-256 of ``canonical``."""
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
 
 
 def first_present(obj: dict[str, Any], *keys: str) -> Any:

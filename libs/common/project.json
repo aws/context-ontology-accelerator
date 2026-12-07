@@ -11,7 +11,7 @@
     },
     "test": {
       "inputs": ["default", "^default", "smithyModels"],
-      "command": "COVERAGE_FILE=libs/common/.coverage uv run pytest libs/common -m unit -v --tb=short --cov=libs/common --cov-report=term-missing --cov-report=xml:libs/common/coverage.xml --cov-fail-under=80 --junitxml=libs/common/junit.xml"
+      "command": "COVERAGE_FILE=libs/common/.coverage uv run pytest libs/common -m unit --tb=short --cov=libs/common --cov-report=term-missing --cov-report=xml:libs/common/coverage.xml --cov-fail-under=80 --junitxml=libs/common/junit.xml"
     },
     "format": {
       "command": "uv run ruff format libs/common"

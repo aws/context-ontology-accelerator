@@ -1,0 +1,121 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "COA parameterized metrics prototype payload 0.1.0 (SPARQL only)",
+  "description": "Vendor payload validation only; this is not the Apache Ossie core schema.",
+  "type": "object",
+  "required": ["profile", "profileVersion", "source", "metrics"],
+  "additionalProperties": false,
+  "properties": {
+    "profile": {"const": "coa.parameterized-metrics"},
+    "profileVersion": {"const": "0.1.0"},
+    "source": {
+      "type": "object",
+      "required": ["id", "graph", "allowedPredicates"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "graph": {"$ref": "#/$defs/absoluteIri"},
+        "allowedPredicates": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "items": {"$ref": "#/$defs/absoluteIri"}
+        }
+      }
+    },
+    "metrics": {
+      "type": "array", "minItems": 0,
+      "items": {"$ref": "#/$defs/metric"}
+    }
+  },
+  "$defs": {
+    "absoluteIri": {
+      "type": "string",
+      "pattern": "^[A-Za-z][A-Za-z0-9+.-]*:\\S+$"
+    },
+    "numberParameter": {
+      "type": "object",
+      "required": ["type", "binding"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {"const": "number"},
+        "default": {"type": "number"},
+        "minimum": {"type": "number"},
+        "maximum": {"type": "number"},
+        "binding": {
+          "type": "object", "required": ["kind", "datatype"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"const": "literal"},
+            "datatype": {"const": "http://www.w3.org/2001/XMLSchema#decimal"}
+          }
+        }
+      }
+    },
+    "enumParameter": {
+      "type": "object",
+      "required": ["type", "allowedValues", "binding"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {"const": "enum"},
+        "allowedValues": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "items": {"type": "string"}
+        },
+        "default": {"type": "string"},
+        "binding": {
+          "type": "object", "required": ["kind", "datatype"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"const": "literal"},
+            "datatype": {"const": "http://www.w3.org/2001/XMLSchema#string"}
+          }
+        }
+      }
+    },
+    "entityParameter": {
+      "type": "object",
+      "required": ["type", "binding"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {"const": "entity"},
+        "default": {"$ref": "#/$defs/absoluteIri"},
+        "binding": {
+          "type": "object", "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {"kind": {"const": "iri"}}
+        }
+      }
+    },
+    "parameter": {
+      "oneOf": [
+        {"$ref": "#/$defs/numberParameter"},
+        {"$ref": "#/$defs/enumParameter"},
+        {"$ref": "#/$defs/entityParameter"}
+      ]
+    },
+    "metric": {
+      "type": "object",
+      "required": ["name", "queryBackend", "dataSourceId", "memberKey", "body", "parameters"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+        "queryBackend": {"const": "SPARQL"},
+        "dataSourceId": {"type": "string", "minLength": 1},
+        "memberKey": {"type": "string", "pattern": "^\\?[A-Za-z_][A-Za-z0-9_]*$"},
+        "entity": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+        "body": {"type": "string", "minLength": 1, "maxLength": 65536},
+        "parameters": {
+          "type": "object",
+          "propertyNames": {"pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+          "additionalProperties": {"$ref": "#/$defs/parameter"}
+        },
+        "presets": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {"type": ["number", "string"]}
+          }
+        }
+      }
+    }
+  }
+}

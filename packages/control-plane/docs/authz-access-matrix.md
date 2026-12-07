@@ -54,6 +54,7 @@ here, so this table cannot silently drift out of sync with the service again.
 | `/namespaces/{namespaceId}/sources/{sourceId}` | GET | `viewSource` | Source |
 | `/namespaces/{namespaceId}/sources/{sourceId}` | DELETE | `manageSource` | Source |
 | `/namespaces/{namespaceId}/sources/{sourceId}/rescan` | POST | `manageSource` | Source |
+| `/namespaces/{namespaceId}/sources/{sourceId}/stop` | POST | `manageSource` | Source |
 | `/namespaces/{namespaceId}/sources/{sourceId}/metadata` | PUT | `manageSource` | Source |
 | `/namespaces/{namespaceId}/sources/{sourceId}/tables` | GET | `viewSource` | Source |
 | `/namespaces/{namespaceId}/sources/{sourceId}/tables/{tableId}` | GET | `viewSource` | Source |
@@ -82,6 +83,18 @@ here, so this table cannot silently drift out of sync with the service again.
 | `/namespaces/{namespaceId}/import-osi/upload-url` | POST | `manageMetric` | Metric |
 | `/namespaces/{namespaceId}/import-jobs/{jobId}` | GET | `viewSource` | Metric |
 | `/namespaces/{namespaceId}/export-osi` | GET | `viewSource` | Metric |
+| `/namespaces/{namespaceId}/import-metrics` | POST | `manageMetric` | Metric |
+| `/namespaces/{namespaceId}/export-metrics` | GET | `viewSource` | Metric |
+| `/namespaces/{namespaceId}/evaluate-metrics` | POST | `readMetric` | Metric |
+| `/namespaces/{namespaceId}/evaluate-metrics/catalog` | GET | `readMetric` | Metric |
+| `/namespaces/{namespaceId}/segments` | GET | `readMetric` | Metric |
+| `/namespaces/{namespaceId}/segments/{segmentId}` | GET | `readMetric` | Metric |
+| `/namespaces/{namespaceId}/segments/{segmentId}` | DELETE | `manageMetric` | Metric |
+
+Evaluating metrics is a read even though it uses `POST`: it requires `readMetric`,
+while importing or validating governed-model definitions requires `manageMetric`.
+The import-job status and every export dump metric definitions (SQL and source
+tables), so they require `viewSource`; a schema-blind role is denied them.
 
 ### Ontology induction, graph & catalog
 
@@ -115,6 +128,29 @@ here, so this table cannot silently drift out of sync with the service again.
 | `/namespaces/{namespaceId}/ontology/foundational` | GET | `viewOntology` | Ontology |
 | `/namespaces/{namespaceId}/ontology/foundational/{key}/load` | POST | `manageOntology` | Ontology |
 | `/namespaces/{namespaceId}/proposals/{proposalId}/repair-datatypes` | POST | `manageOntology` | OntologyProposal |
+| `/namespaces/{namespaceId}/proposals/{proposalId}/studio` | GET | `viewOntology` | OntologyProposal |
+| `/namespaces/{namespaceId}/proposals/{proposalId}/studio` | POST | `manageOntology` | OntologyProposal |
+| `/namespaces/{namespaceId}/proposals/{proposalId}/studio/graph` | GET | `viewOntology` | OntologyProposal |
+| `/namespaces/{namespaceId}/proposals/{proposalId}/studio/term` | GET | `viewOntology` | OntologyProposal |
+| `/namespaces/{namespaceId}/proposals/{proposalId}/studio/terms` | GET | `viewOntology` | OntologyProposal |
+| `/namespaces/{namespaceId}/proposals/{proposalId}/studio/history` | GET | `viewOntology` | OntologyProposal |
+| `/namespaces/{namespaceId}/proposals/{proposalId}/studio/accept-preview` | GET | `viewOntology` | OntologyProposal |
+| `/namespaces/{namespaceId}/proposals/{proposalId}/studio/changes` | POST | `manageOntology` | OntologyProposal |
+| `/namespaces/{namespaceId}/proposals/{proposalId}/studio/undo` | POST | `manageOntology` | OntologyProposal |
+| `/namespaces/{namespaceId}/proposals/{proposalId}/studio/redo` | POST | `manageOntology` | OntologyProposal |
+| `/namespaces/{namespaceId}/proposals/{proposalId}/studio/rebase` | POST | `manageOntology` | OntologyProposal |
+| `/namespaces/{namespaceId}/proposals/{proposalId}/studio/messages` | POST | `manageOntology` | OntologyProposal |
+| `/namespaces/{namespaceId}/proposals/{proposalId}/studio/events` | GET | `viewOntology` | OntologyProposal |
+| `/namespaces/{namespaceId}/proposals/{proposalId}/studio/changesets` | GET | `viewOntology` | OntologyProposal |
+| `/namespaces/{namespaceId}/proposals/{proposalId}/studio/changesets/{changeSetId}/preview` | GET | `viewOntology` | OntologyProposal |
+| `/namespaces/{namespaceId}/proposals/{proposalId}/studio/changesets/{changeSetId}/apply` | POST | `manageOntology` | OntologyProposal |
+| `/namespaces/{namespaceId}/proposals/{proposalId}/studio/changesets/{changeSetId}/discard` | POST | `manageOntology` | OntologyProposal |
+| `/namespaces/{namespaceId}/proposals/{proposalId}/studio/checks` | GET | `viewOntology` | OntologyProposal |
+| `/namespaces/{namespaceId}/proposals/{proposalId}/studio/queries` | POST | `viewOntology` | OntologyProposal |
+| `/namespaces/{namespaceId}/proposals/{proposalId}/studio/questions/{questionId}/check` | POST | `manageOntology` | OntologyProposal |
+| `/namespaces/{namespaceId}/studio/questions` | GET | `viewOntology` | Ontology |
+| `/namespaces/{namespaceId}/studio/questions/{questionId}` | PUT, DELETE | `manageOntology` | Ontology |
+| `/namespaces/{namespaceId}/sparql` | POST | `viewOntology` | Namespace |
 | `/namespaces/{namespaceId}/graph/traverse` | POST | `traverseGraph` | Namespace |
 | `/namespaces/{namespaceId}/graph/ontology-overview` | GET | `viewOntology` | Ontology |
 | `/namespaces/{namespaceId}/schema` | GET | `viewOntology` | Namespace |
@@ -122,6 +158,32 @@ here, so this table cannot silently drift out of sync with the service again.
 | `/namespaces/{namespaceId}/graph/class` | GET | `viewOntology` | Ontology |
 | `/namespaces/{namespaceId}/graph/object-property` | GET | `viewOntology` | Ontology |
 | `/namespaces/{namespaceId}/graph/datatype-property` | GET | `viewOntology` | Ontology |
+
+### Ontology versions
+
+Reading versions and deployments is a read of the ontology, so it is
+`viewOntology`, like the other ontology reads. A version's detail also links its
+snapshot files, whose mappings and DDL name the source tables, as a proposal's
+R2RML does under `viewOntology`. Deploying a version changes what the namespace
+serves, so it is `manageOntology`, like accepting a proposal.
+
+| API Endpoint | Method | Cedar Action | Resource Type |
+|---|---|---|---|
+| `/namespaces/{namespaceId}/ontology/versions` | GET | `viewOntology` | Ontology |
+| `/namespaces/{namespaceId}/ontology/versions/{version}` | GET | `viewOntology` | Ontology |
+| `/namespaces/{namespaceId}/ontology/versions/{version}/deploy` | POST | `manageOntology` | Ontology |
+| `/namespaces/{namespaceId}/ontology/deployments/{deploymentId}` | GET | `viewOntology` | Ontology |
+
+### Data-layer query routes
+
+These `DataLayerService` routes sit on the same API and behind the same authorizer.
+
+| API Endpoint | Method | Cedar Action | Resource Type |
+|---|---|---|---|
+| `/namespaces/{namespaceId}/query` | POST | `query` | Namespace |
+| `/namespaces/{namespaceId}/sparql` | POST | `viewOntology` | Namespace |
+| `/namespaces/{namespaceId}/translate` | POST | `translateQuery` | Namespace |
+| `/namespaces/{namespaceId}/kb/search` | POST | `searchDocuments` | Namespace |
 
 Two judgement calls worth surfacing:
 
@@ -153,17 +215,23 @@ platform-only gate.
 
 !!! note "`query` and `searchDocuments`"
     The control-plane authorizer maps `POST /namespaces/{namespaceId}/query` to
-    `query` and `POST /namespaces/{namespaceId}/kb/search` to `searchDocuments`.
-    They are also evaluated on the serve / context-manager path (the
-    Playground/agent runtime), which uses its own JWT authorizer and the same
-    role model.
+    `query` and `POST /namespaces/{namespaceId}/kb/search` to `searchDocuments`
+    (the data-layer routes above). `/sparql` (RunSparqlQuery, the Ontology
+    designer's console over the deployed ontology) is an ontology tool, so here it
+    is `viewOntology`, like the draft console (`POST …/studio/queries`). They are
+    also evaluated on the serve / context-manager path (the Playground/agent
+    runtime), which uses its own JWT authorizer and the same role model, and
+    evaluates `query` for `/sparql` as well.
 
     On that path, `query` is evaluated by the **namespace admission gate** at the
     top of the runtime entrypoint — before any dispatch, and for every
     namespace-scoped surface (the Tier-1/2/3 query path plus the isolated
-    `translate` / `kbSearch` / `graphTraverse` operations) — and again at SQL
-    execution time for Tier 1/2 statements. The admission gate is what covers the
-    paths that generate no SQL (Tier-3 retrieval and synthesis). See the
+    `translate` / `kbSearch` / `graphTraverse` / `sparqlQuery` operations) — and
+    again at SQL execution time for Tier 1/2 statements and VKG SPARQL. The
+    admission gate is what covers the paths that generate no SQL (Tier-3
+    retrieval and synthesis). For `sparqlQuery` the runtime then also requires
+    `viewOntology` (403, also when it cannot be evaluated) and returns the SQL that
+    ran only with `viewSource`. See the
     [context-manager README](../../context-manager/README.md#cedar-authorization).
 
 ## Role × Action Access Matrix
@@ -200,13 +268,13 @@ holds all three, so this is behaviour-preserving for everyone else.
 |---|---|---|
 | `viewNamespace` | Namespace metadata, roles, grants — the reads the console needs | ✅ yes |
 | `viewSource` | Source **schema** reads — table/column names (`/sources…` GET rows) | ❌ no |
-| `viewOntology` | Ontology **schema** reads — class/property names (induce, proposals, ontologies, graph GET rows) | ❌ no |
+| `viewOntology` | Ontology **schema** reads — class/property names (induce, proposals, ontologies, graph GET rows; the Ontology designer, versions, deployments and competency-question GET rows; both SPARQL consoles, `POST …/studio/queries` and `POST /sparql`) | ❌ no |
 
 Enforcement points (all must agree; each fails closed unless stated):
 
 1. **Control-plane route map** (`handler.py` `_PATH_MAPPING`) — the GET rows
-   above are gated on `viewSource`/`viewOntology`; the 5 namespace
-   metadata/roles/grants reads stay on `viewNamespace`.
+   above and the two SPARQL consoles are gated on `viewSource`/`viewOntology`;
+   the 5 namespace metadata/roles/grants reads stay on `viewNamespace`.
 2. **Serve response scrub** (`context-manager` `coa_serve/schema_visibility.py`)
    — for a caller without the right, serve withholds the schema-bearing fields
    of a query response (generated SQL/SPARQL, trace step details) and redacts
@@ -214,7 +282,9 @@ Enforcement points (all must agree; each fails closed unless stated):
    and `supportingContent`; error text is sanitized the same way; replayed
    session turns are re-scrubbed with the caller's CURRENT rights; and SQL that
    references no table or only literals is refused rather than answered, so it
-   cannot be used to probe the schema.
+   cannot be used to probe the schema. RunSparqlQuery's `executedSql` (the SQL
+   the console's SPARQL became) is returned only to a caller holding
+   `viewSource`, and withheld when that cannot be decided.
 3. **MCP tool map** (`mcp-server` `grant_resolver.py` `TOOL_CEDAR_ACTION`) —
    `describe_schema` is hard-gated on `viewOntology` (pure ontology dump).
    `translate_sparql` and `graph_traversal` stay on their working-tool action

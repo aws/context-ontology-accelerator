@@ -54,6 +54,7 @@ class DynamoDBDAO(DatastoreDAO):
         *,
         projection: list[str] | None = None,
         consistent_read: bool = False,
+        raise_on_missing_table: bool = False,
     ) -> dict[str, Any] | None:
         """Fetch a single item by primary key.
 
@@ -61,6 +62,8 @@ class DynamoDBDAO(DatastoreDAO):
             key: Primary key attributes identifying the item.
             projection: Optional attribute names to project; fetches all when omitted.
             consistent_read: Read the latest committed item rather than a possibly stale replica.
+            raise_on_missing_table: Raise the ``ResourceNotFoundException`` of a missing
+                table, for a caller that acts on an absent item.
 
         Returns:
             The item as a dict, or None if it does not exist or the table is missing.
@@ -76,7 +79,7 @@ class DynamoDBDAO(DatastoreDAO):
             resp = self._table.get_item(**kwargs)
             return resp.get("Item")
         except ClientError as exc:
-            if exc.response["Error"]["Code"] == "ResourceNotFoundException":
+            if exc.response["Error"]["Code"] == "ResourceNotFoundException" and not raise_on_missing_table:
                 logger.warning(
                     "DDB get failed", extra={"table": self._table_name, "key_attrs": list(key.keys())}, exc_info=True
                 )
@@ -117,18 +120,23 @@ class DynamoDBDAO(DatastoreDAO):
         update_fields: dict[str, Any],
         *,
         remove_fields: list[str] | None = None,
+        add_to_sets: dict[str, set[str]] | None = None,
+        delete_from_sets: dict[str, set[str]] | None = None,
         condition: str | None = None,
         condition_values: dict[str, Any] | None = None,
         condition_names: dict[str, str] | None = None,
         auto_timestamp: bool = True,
         raise_on_error: bool = True,
     ) -> bool:
-        """Apply SET/REMOVE updates to an item, optionally under a condition.
+        """Apply SET/REMOVE/ADD/DELETE updates to an item, optionally under a condition.
 
         Args:
             key: Primary key attributes identifying the item.
             update_fields: Attribute name → new value pairs to SET.
             remove_fields: Attribute names to REMOVE from the item.
+            add_to_sets: String-set attribute name → members to ADD.
+            delete_from_sets: String-set attribute name → members to DELETE. A
+                set left empty is removed, as DynamoDB stores no empty sets.
             condition: Optional condition expression that must hold for the update.
             condition_values: Placeholder → value bindings for ``condition``.
             condition_names: Alias → attribute-name bindings for ``condition``.
@@ -167,6 +175,19 @@ class DynamoDBDAO(DatastoreDAO):
                 attr_names[alias] = field_name
                 remove_aliases.append(alias)
             update_expr += f" REMOVE {', '.join(remove_aliases)}"
+        for clause, alias_prefix, sets in (("ADD", "s", add_to_sets), ("DELETE", "d", delete_from_sets)):
+            if not sets:
+                continue
+            set_parts = []
+            for k, (field_name, members) in enumerate(sets.items()):
+                if not members:
+                    raise ValueError(f"{clause} for '{field_name}' needs at least one member")
+                alias = f"#{alias_prefix}{k}"
+                placeholder = f":{alias_prefix}{k}"
+                attr_names[alias] = field_name
+                attr_values[placeholder] = set(members)
+                set_parts.append(f"{alias} {placeholder}")
+            update_expr += f" {clause} {', '.join(set_parts)}"
 
         # Merge condition placeholders. Names/values for the condition expression
         # are caller-supplied to avoid colliding with the auto-generated SET aliases.

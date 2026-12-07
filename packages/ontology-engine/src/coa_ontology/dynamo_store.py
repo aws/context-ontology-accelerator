@@ -8,17 +8,25 @@ Table: ontology-engine (PK/SK single-table design, override via DYNAMODB_TABLE e
 Item patterns (namespace-prefixed for multi-tenant isolation):
   PK={namespace}#JOB#{job_id}         SK=STATUS              — induction job status + details
   PK={namespace}#PROPOSAL#{id}        SK=META                — standalone proposal record
+  PK={namespace}#STUDIOGRAPHS         SK=CLOSED              — namespace deletion began: no new designer draft graph
 
 Namespace registry patterns (one partition per namespace, sort key patterns):
   PK=NAMESPACE#{namespace}            SK=META                — namespace descriptor
   PK=NAMESPACE#{namespace}            SK=ONTOLOGY#{ontology_id}
                                                              — one per ontology in the namespace
+  PK=NAMESPACE#{namespace}            SK=VERSION#{n:06d}     : published ontology version (versions/registry.py)
+  PK=NAMESPACE#{namespace}            SK=ACTIVE              : version currently deployed (versions/registry.py)
+  PK=NAMESPACE#{namespace}            SK=DEPLOY#{id}         : one deploy / rollback attempt (versions/registry.py)
+  PK=NAMESPACE#{namespace}            SK=DEPLOYLOCK          : running-deployment lock (versions/registry.py)
 """
 
 import json
 import logging
+import math
 import os
-from collections.abc import Callable
+import random
+import time
+from collections.abc import Callable, Collection
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -228,6 +236,33 @@ def _get_table():
     return _table
 
 
+# DynamoDB refuses a plain write to an item that a transaction holds with TransactionConflictException,
+# and botocore does not retry it. The conflict lasts as long as the transaction, so a write that can meet
+# one is tried again with the jittered exponential backoff of ``studio.draft._transact``.
+CONFLICT_ATTEMPTS = 5
+CONFLICT_BACKOFF_SECONDS = 0.1
+_sleep = time.sleep  # tests patch this to skip the wait
+# Jitter only, but from the system RNG so security scanners have nothing to flag.
+_JITTER = random.SystemRandom()
+
+
+def _retry_conflicts(write: Callable[..., Any], **kwargs: Any) -> Any:
+    """``write(**kwargs)``, one plain put, update or delete, tried again while a transaction holds its item.
+
+    Up to ``CONFLICT_ATTEMPTS`` attempts in all. Any other error, or a conflict that persists, propagates.
+    """
+    attempt = 1
+    while True:
+        try:
+            return write(**kwargs)
+        except ClientError as e:
+            conflict = e.response.get("Error", {}).get("Code") == "TransactionConflictException"
+            if not conflict or attempt >= CONFLICT_ATTEMPTS:
+                raise
+        _sleep(_JITTER.uniform(0, CONFLICT_BACKOFF_SECONDS * 2 ** (attempt - 1)))
+        attempt += 1
+
+
 _dao = None
 
 
@@ -269,6 +304,12 @@ def _namespace_pk(namespace: str) -> str:
 
 def _ontology_sk(ontology_id: str) -> str:
     return f"ONTOLOGY#{ontology_id}"
+
+
+def _studio_graphs_closed_key(namespace: str) -> dict[str, str]:
+    # Namespace deletion writes it before it drops the designer draft graphs; no draft graph load starts
+    # while it exists (studio/queries.py). ``delete_all_namespace_items`` deletes it after the proposal rows.
+    return {"PK": f"{namespace}#STUDIOGRAPHS", "SK": "CLOSED"}
 
 
 # ── Per-namespace induction lock (PK={namespace}#INDUCTIONLOCK) ──────────
@@ -578,15 +619,27 @@ def _async_job_pk(namespace: str, kind: str, job_id: str) -> str:
     return f"{namespace}#ASYNCJOB#{kind}#{job_id}"
 
 
+def floats_to_decimal(obj: Any) -> Any:
+    """Recursively convert float values to Decimal for DynamoDB compatibility (NaN and infinities become None)."""
+    if isinstance(obj, float):
+        return None if math.isnan(obj) or math.isinf(obj) else Decimal(str(obj))
+    if isinstance(obj, dict):
+        return {k: floats_to_decimal(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [floats_to_decimal(i) for i in obj]
+    return obj
+
+
 def put_async_job(kind: str, job_id: str, item: dict, namespace: str = DEFAULT_NAMESPACE) -> None:
     """Persist the initial async-job record. ``item`` is the wire-shape job dict."""
     now = datetime.now(UTC).isoformat()
     # Spread ``item`` FIRST, then stamp the server-controlled fields, so a
     # caller-supplied created_at/updated_at can never override them — the
     # staleness sweep relies on updated_at being a server timestamp.
+    # A validation report's metrics are floats, which boto3 refuses.
     _get_dao().put(
         {
-            **item,
+            **floats_to_decimal(item),
             "PK": _async_job_pk(namespace, kind, job_id),
             "SK": "STATUS",
             "namespace": namespace,
@@ -602,7 +655,7 @@ def update_async_job(kind: str, job_id: str, fields: dict, namespace: str = DEFA
     """Update an async-job record (status/result/error). Reserved-word safe via the DAO."""
     _get_dao().update(
         {"PK": _async_job_pk(namespace, kind, job_id), "SK": "STATUS"},
-        {**fields, "updated_at": datetime.now(UTC).isoformat()},
+        {**floats_to_decimal(fields), "updated_at": datetime.now(UTC).isoformat()},
         auto_timestamp=False,
     )
 
@@ -629,7 +682,10 @@ def sweep_stale_record(
     on ``error_field``.
 
     ``write`` is called with the field dict and is best-effort: a DDB failure is
-    logged and swallowed so it cannot 500 the poll (the next read retries).
+    logged and swallowed so it cannot 500 the poll (the next read retries). A
+    ``ConditionalCheckFailedException`` means the row changed since it was read
+    (a conditional ``write`` lost the race to the worker finishing), which is
+    expected: it is logged at INFO and the row is returned unswept.
 
     Returns the same ``item``, mutated when swept, so callers can return it
     directly.
@@ -650,8 +706,11 @@ def sweep_stale_record(
     fields = {"status": terminal_status, error_field: error_message, **(extra_fields or {})}
     try:
         write(fields)
-    except Exception:  # noqa: BLE001 — transient write failure; next read retries the sweep
-        _log.exception("%s: failed to mark stale record as %s", label, terminal_status)
+    except Exception as e:  # noqa: BLE001 (transient write failure; next read retries the sweep)
+        if isinstance(e, ClientError) and e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            _log.info("%s: lost sweep race; row changed", label)
+        else:
+            _log.exception("%s: failed to mark stale record as %s", label, terminal_status)
         return item
     # Mirror exactly what was written to DDB onto the returned item.
     item.update(fields)
@@ -678,6 +737,39 @@ def get_async_job(kind: str, job_id: str, namespace: str = DEFAULT_NAMESPACE) ->
     if item is None:
         return None
     return _sweep_if_stale(kind, item, namespace)
+
+
+def _async_job_pk_prefix(namespace: str, kind: str) -> str:
+    """PK prefix shared by every async-job row of ``kind`` in ``namespace``."""
+    return f"{namespace}#ASYNCJOB#{kind}#"
+
+
+def count_active_async_jobs(kind: str, namespace: str = DEFAULT_NAMESPACE) -> int:
+    """Count non-terminal async jobs of ``kind`` in ``namespace``.
+
+    Replaces the old in-memory ``[j for j in _jobs.values() if ...]`` concurrency
+    guard once job records move to DynamoDB: a scan over the ``#ASYNCJOB#{kind}#``
+    partition (SK ``STATUS``) counting rows whose ``status`` is not terminal. Each
+    candidate is run through the staleness sweep so a dead-worker job that would
+    otherwise block new submissions forever is first retired to ``failed`` and
+    therefore not counted as active.
+    """
+    filter_parts = ["begins_with(PK, :pk_pfx)", "SK = :sk"]
+    values: dict[str, Any] = {
+        ":pk_pfx": _async_job_pk_prefix(namespace, kind),
+        ":sk": "STATUS",
+    }
+    kwargs: dict[str, Any] = {
+        "FilterExpression": " AND ".join(filter_parts),
+        "ExpressionAttributeValues": values,
+    }
+    items, _ = _scan_page(kwargs, None, None)
+    active = 0
+    for item in items:
+        swept = _sweep_if_stale(kind, item, namespace)
+        if str(swept.get("status", "")) not in TERMINAL_JOB_STATUSES:
+            active += 1
+    return active
 
 
 def _job_scan_kwargs(namespace: str, status: str | None, source_type: str | None) -> dict[str, Any]:
@@ -1110,6 +1202,8 @@ def get_proposal_by_id(
     hydrate_turtle: bool = True,
     hydrate_matches: bool = True,
     hydrate_constraints: bool = True,
+    *,
+    consistent: bool = False,
 ) -> dict | None:
     """Fetch a proposal's META item, hydrating S3-offloaded content.
 
@@ -1130,12 +1224,15 @@ def get_proposal_by_id(
             The detail endpoint sets it False and serves constraints out-of-band
             via a presigned S3 URL instead, because the config can exceed the
             6 MB API Gateway / Lambda response cap on wide schemas.
+        consistent: When True, read the META item strongly consistently, for a
+            check whose answer decides a write (such as whether a review ended).
 
     Returns:
         The proposal item (with matches/Turtle/constraints hydrated from S3
         when the corresponding flag is set), or None if no such proposal exists.
     """
-    resp = _get_table().get_item(Key={"PK": _proposal_pk(namespace, proposal_id), "SK": "META"})
+    read = {"ConsistentRead": True} if consistent else {}
+    resp = _get_table().get_item(Key={"PK": _proposal_pk(namespace, proposal_id), "SK": "META"}, **read)
     item = resp.get("Item")
     if not item:
         return None
@@ -1306,6 +1403,9 @@ def update_proposal(
     *,
     expected_status: str | None = None,
     expected_status_not: str | None = None,
+    expected_status_in: Collection[str] | None = None,
+    expected_studio_revision: int | None = None,
+    expected_no_studio: bool = False,
     **fields,
 ) -> None:
     """Update proposal fields.
@@ -1315,10 +1415,30 @@ def update_proposal(
     accepts cannot both spawn workers). ``expected_status_not`` applies the write
     only while the status is NOT that value (``_accept_fail`` cannot downgrade an
     ``accepted`` proposal). A failed condition raises
-    ``ConditionalCheckFailedException``. Passing both is a programming error.
+    ``ConditionalCheckFailedException``.
+
+    ``expected_status_in`` lets the write apply only while the stored status is one of several
+    (``#s IN (...)``). The proposal's own Turtle edits use it with the statuses still in review.
+
+    The three status guards are mutually exclusive: passing two is a programming error.
+
+    ``expected_studio_revision`` narrows ``expected_status`` further: the write also needs the
+    proposal's designer draft to still be at that revision (``studio.revision``). Accept uses
+    it so the revision the user reviewed is the one that is published.
+
+    ``expected_no_studio`` narrows ``expected_status`` or ``expected_status_in`` the other way: the
+    write also needs the proposal to have no designer draft (``attribute_not_exists(studio)``). The
+    Turtle edits and the accept of a proposal without a draft use it, so an open of the designer
+    that lands after their read makes them fail instead of writing past the draft.
     """
     if expected_status is not None and expected_status_not is not None:
         raise ValueError("expected_status and expected_status_not are mutually exclusive")
+    if expected_status_in is not None and (expected_status is not None or expected_status_not is not None):
+        raise ValueError("expected_status_in excludes expected_status and expected_status_not")
+    if expected_studio_revision is not None and expected_status is None:
+        raise ValueError("expected_studio_revision needs expected_status")
+    if expected_no_studio and expected_status is None and expected_status_in is None:
+        raise ValueError("expected_no_studio needs expected_status or expected_status_in")
     fields["updated_at"] = datetime.now(UTC).isoformat()
     expr_parts, values, names = [], {}, {}
     for k, v in fields.items():
@@ -1338,12 +1458,25 @@ def update_proposal(
         names["#s"] = "status"
         values[":expected_status"] = expected_status
         kwargs["ConditionExpression"] = "#s = :expected_status"
+        if expected_studio_revision is not None:
+            names["#st"] = "studio"
+            names["#rev"] = "revision"
+            values[":expected_studio_revision"] = expected_studio_revision
+            kwargs["ConditionExpression"] += " AND #st.#rev = :expected_studio_revision"
+    elif expected_status_in is not None:
+        names["#s"] = "status"
+        allowed = [f":expected_status_{i}" for i in range(len(expected_status_in))]
+        values.update(zip(allowed, expected_status_in, strict=True))
+        kwargs["ConditionExpression"] = f"#s IN ({', '.join(allowed)})"
     elif expected_status_not is not None:
         # ``attribute_not_exists`` keeps the guard correct for a legacy row that
         # predates the status field — absent status is not the forbidden value.
         names["#s"] = "status"
         values[":forbidden_status"] = expected_status_not
         kwargs["ConditionExpression"] = "attribute_not_exists(#s) OR #s <> :forbidden_status"
+    if expected_no_studio:
+        names["#st"] = "studio"
+        kwargs["ConditionExpression"] += " AND attribute_not_exists(#st)"
     if names:
         kwargs["ExpressionAttributeNames"] = names
     _get_table().update_item(**kwargs)
@@ -1351,7 +1484,7 @@ def update_proposal(
 
 # ── Namespace registry (PK=NAMESPACE#{ns}) ──────────────────────────────
 #
-# Two sort-key patterns live under ``PK=NAMESPACE#{namespace}``:
+# These sort-key patterns live under ``PK=NAMESPACE#{namespace}``:
 #
 #   SK=META                          namespace descriptor (backend, embedding
 #                                    model / dims / index, graph URI prefix,
@@ -1360,6 +1493,13 @@ def update_proposal(
 #                                    namespace, carrying the catalog-level
 #                                    metadata (uri, title, counts, graph_uri,
 #                                    embedding_index, etc.).
+#   SK=VERSION#{n:06d}               one row per published ontology version.
+#   SK=ACTIVE                        the version currently deployed.
+#   SK=DEPLOY#{deployment_id}        one row per deploy / rollback attempt.
+#   SK=DEPLOYLOCK                    the running-deployment lock.
+#
+# The last four are owned by ``coa_ontology.versions.registry``; this module only
+# deletes them with the rest of the partition (``delete_all_namespace_items``).
 #
 # This registry is the authoritative list of "what ontologies exist in
 # namespace X" — it supports a single-partition ``Query`` for the list,
@@ -1584,6 +1724,53 @@ def update_ontology_registry(namespace: str, ontology_id: str, **fields) -> dict
     return resp.get("Attributes")
 
 
+def set_ontology_delete_error(
+    namespace: str,
+    ontology_id: str,
+    error: str,
+    *,
+    delete_lock_id: str | None = None,
+    only_unstamped_delete: bool = False,
+) -> bool:
+    """Set ``delete_error`` on an existing registry row; return False when the row failed the condition.
+
+    Unlike :func:`update_ontology_registry` this never creates a row, so a delete
+    that lost a race to a finished teardown cannot leave an error-only stub behind.
+    With ``delete_lock_id`` the row must still carry it, so a worker whose delete was
+    re-issued (and the row re-flipped) cannot stamp the new attempt. With
+    ``only_unstamped_delete`` (the dead-worker sweep) the row must also still be
+    ``deleting`` with no ``delete_error``, and a None ``delete_lock_id`` means it has
+    none, so a worker that finished, failed or was re-issued meanwhile wins.
+    """
+    names = {"#de": "delete_error", "#ua": "updated_at"}
+    values: dict[str, Any] = {":de": error, ":ua": datetime.now(UTC).isoformat()}
+    condition = "attribute_exists(PK)"
+    if delete_lock_id is not None:
+        names["#lk"] = "delete_lock_id"
+        values[":lk"] = delete_lock_id
+        condition += " AND #lk = :lk"
+    elif only_unstamped_delete:
+        names["#lk"] = "delete_lock_id"
+        condition += " AND attribute_not_exists(#lk)"
+    if only_unstamped_delete:
+        names["#st"] = "status"
+        values.update({":deleting": "deleting", ":empty": ""})
+        condition += " AND #st = :deleting AND (attribute_not_exists(#de) OR #de = :empty)"
+    try:
+        _get_table().update_item(
+            Key={"PK": _namespace_pk(namespace), "SK": _ontology_sk(ontology_id)},
+            UpdateExpression="SET #de = :de, #ua = :ua",
+            ConditionExpression=condition,
+            ExpressionAttributeNames=names,
+            ExpressionAttributeValues=values,
+        )
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
+    return True
+
+
 def extend_ontology_registry(
     namespace: str,
     ontology_id: str,
@@ -1597,8 +1784,8 @@ def extend_ontology_registry(
 ) -> dict | None:
     """Atomic append / accumulate on an existing ontology registry row.
 
-    Used by the proposal-accept "append mode" so multiple proposals can
-    be merged under a single target ontology:
+    Used by the ingest "append mode" (``ingest_ontology(allow_append=True)``)
+    so repeated loads merge into a single target ontology:
 
       - ``add_*_count`` values are atomically added (DynamoDB ``ADD``)
         to the corresponding count attributes. Counts become cumulative
@@ -1693,40 +1880,87 @@ def _best_effort_delete_s3_prefix(prefix: str, context: str) -> None:
         _log.warning("S3 teardown for %s failed: %s", context, e)
 
 
-def delete_proposal(namespace: str, proposal_id: str) -> bool:
-    """Delete a proposal's DynamoDB row and its S3 artifacts.
+def delete_proposal(namespace: str, proposal_id: str, *, keep: Collection[str] = ()) -> bool:
+    """Delete a proposal's DynamoDB rows and its S3 artifacts.
 
-    Returns True if the DynamoDB row existed.
-    Removes the proposal META item (``{ns}#PROPOSAL#{id}`` / ``META``) and,
-    best-effort, every S3 object under ``proposals/{ns}/{id}/`` (ontology +
-    r2rml turtle for both ``original`` and ``latest`` versions, plus matches /
-    constraints JSON). S3 cleanup failures are logged but do not fail the
+    Returns True if the META row existed.
+    Removes every item of the proposal's partition (``{ns}#PROPOSAL#{id}``): the
+    META item and the Ontology designer rows beside it (``STUDIOCHAT``,
+    ``STUDIOCS#...``), META last. Best-effort, it also removes every S3 object
+    under ``proposals/{ns}/{id}/`` (ontology + r2rml turtle for both
+    ``original`` and ``latest`` versions, matches / constraints JSON, and the
+    designer draft and chat). S3 cleanup failures are logged but do not fail the
     delete — an orphaned S3 object is harmless, whereas a lingering DynamoDB
     row would keep the proposal visible in the catalog.
+
+    ``keep`` names sort keys of the partition to leave in place. Ontology
+    deletion keeps a designer ``STUDIOGRAPH`` row whose draft graphs could
+    not all be dropped, so the namespace purge still finds them.
     """
-    existing = _get_table().get_item(Key={"PK": _proposal_pk(namespace, proposal_id), "SK": "META"}).get("Item")
+    table = _get_table()
+    pk = _proposal_pk(namespace, proposal_id)
+    existing = table.get_item(Key={"PK": pk, "SK": "META"}).get("Item")
 
     _best_effort_delete_s3_prefix(
         f"{_S3_PROPOSALS_PREFIX}/{namespace}/{proposal_id}/", f"proposal {proposal_id} in {namespace}"
     )
 
+    query: dict[str, Any] = {
+        "KeyConditionExpression": "PK = :pk",
+        "ExpressionAttributeValues": {":pk": pk},
+        "ProjectionExpression": "PK, SK",
+    }
+    others: list[dict[str, str]] = []
+    while True:
+        page = table.query(**query)
+        others.extend(
+            {"PK": i["PK"], "SK": i["SK"]} for i in page.get("Items", []) if i["SK"] != "META" and i["SK"] not in keep
+        )
+        if "LastEvaluatedKey" not in page:
+            break
+        query["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+    with table.batch_writer() as batch:
+        for key in others:
+            batch.delete_item(Key=key)
+
     if not existing:
         return False
-    _get_table().delete_item(Key={"PK": _proposal_pk(namespace, proposal_id), "SK": "META"})
+    table.delete_item(Key={"PK": pk, "SK": "META"})
     return True
 
 
 def delete_all_namespace_items(namespace: str) -> int:
     """Delete ALL DynamoDB items belonging to a namespace.
 
-    Covers ontology registry rows, induction jobs, ingest jobs, and proposals.
+    Covers ontology registry rows, induction jobs, ingest jobs, and proposals,
+    then the Ontology designer's marker that the namespace's deletion began.
     Returns the total number of items deleted.
     """
     table = _get_table()
     deleted = 0
 
+    def delete_page(items: list[dict[str, Any]]) -> None:
+        nonlocal deleted
+        with table.batch_writer() as batch:
+            for item in items:
+                batch.delete_item(Key={"PK": item["PK"], "SK": item["SK"]})
+                deleted += 1
+
+    # NAMESPACE#{ns}: the ontology registry and the namespace's other rows. Its exact key, since the
+    # prefix has no terminator and would match NAMESPACE#{ns}2 as well.
+    query: dict[str, Any] = {
+        "KeyConditionExpression": "PK = :pk",
+        "ExpressionAttributeValues": {":pk": _namespace_pk(namespace)},
+        "ProjectionExpression": "PK, SK",
+    }
+    while True:
+        page = table.query(**query)
+        delete_page(page.get("Items", []))
+        if "LastEvaluatedKey" not in page:
+            break
+        query["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
     prefixes = [
-        _namespace_pk(namespace),  # NAMESPACE#{ns} — ontology registry
         f"{namespace}#JOB#",  # induction jobs + proposal artifacts
         proposal_pk_prefix(namespace),  # standalone proposals
         f"{namespace}#INGESTJOB#",  # async ingest jobs
@@ -1744,18 +1978,22 @@ def delete_all_namespace_items(namespace: str) -> int:
             if last_key:
                 scan_kwargs["ExclusiveStartKey"] = last_key
             resp = table.scan(**scan_kwargs)
-            items = resp.get("Items", [])
-            with table.batch_writer() as batch:
-                for item in items:
-                    batch.delete_item(Key={"PK": item["PK"], "SK": item["SK"]})
-                    deleted += 1
+            delete_page(resp.get("Items", []))
             last_key = resp.get("LastEvaluatedKey")
             if not last_key:
                 break
 
+    # The designer's marker goes after the proposal rows: without it a first query of a proposal not yet
+    # deleted could load a draft graph and track it in a row this purge then deletes, leaving the graph
+    # named nowhere. A load that the marker refuses holds it in its transaction while that runs.
+    marker = _retry_conflicts(table.delete_item, Key=_studio_graphs_closed_key(namespace), ReturnValues="ALL_OLD")
+    if marker.get("Attributes"):
+        deleted += 1
+
     # Best-effort S3 teardown of everything this namespace wrote outside DynamoDB:
-    # offloaded job manifests (put_job_datasources_s3), every proposal's turtle and
-    # matches artifacts, and custom ontology uploads. Deleting the rows above leaves
+    # offloaded job manifests (put_job_datasources_s3), every proposal's turtle,
+    # matches and constraints artifacts and its Ontology designer drafts
+    # (proposals/{ns}/{id}/studio/), and custom ontology uploads. Deleting the rows above leaves
     # nothing that can reach these objects, so they would otherwise stay forever.
     for s3_prefix, what in (
         ("jobs", "job manifests"),

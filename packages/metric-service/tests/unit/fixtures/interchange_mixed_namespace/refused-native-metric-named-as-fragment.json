@@ -1,0 +1,7 @@
+{
+ "body": {
+  "code": "duplicate_name",
+  "message": "metric 'paid_with' already exists"
+ },
+ "status": 400
+}

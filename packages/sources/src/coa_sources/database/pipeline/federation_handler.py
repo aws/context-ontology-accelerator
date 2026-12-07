@@ -36,6 +36,7 @@ from coa_common.constants import namespace_tag_condition_patterns, namespace_tag
 from coa_common.dao import DynamoDBDAO
 from coa_control_plane_server.models.source_sub_type import SourceSubType
 
+from coa_sources.database.connector_binding import ConnectorBindingError, require_connector_namespace_binding
 from coa_sources.database.connectors.glue_connection_provisioner import (
     cleanup_federated_resources,
     grant_consumer_select,
@@ -48,7 +49,7 @@ from coa_sources.database.glue_ownership import (
     GlueOwnershipError,
     assert_namespace_may_catalog,
 )
-from coa_sources.database.secret_binding import require_secret_namespace_binding
+from coa_sources.database.secret_binding import SecretNamespaceBindingError, require_secret_namespace_binding
 from coa_sources.database.sub_types import CONNECTOR_BACKED_SUB_TYPES, GRAPH_BACKED_SUB_TYPES
 
 logger = logging.getLogger(__name__)
@@ -378,6 +379,33 @@ def handler(event: dict[str, Any], context: Any = None) -> dict[str, Any]:
         return {"provisioned": False, "reason": "graph-backed"}
 
     if sub_type in CONNECTOR_BACKED_SUB_TYPES:
+        # Re-verify a CUSTOM_CONNECTOR's namespace binding from the STORED ARN before
+        # marking it queryable, mirroring the Glue branch's ownership re-check; see
+        # coa_sources.database.connector_binding. DATABRICKS_SQL_WAREHOUSE is bound
+        # through the customer's role, not a per-function tag, so only CUSTOM_CONNECTOR
+        # is re-checked.
+        if sub_type == SourceSubType.CUSTOM_CONNECTOR:
+            raw_config = item.get("configuration", "{}")
+            cc_config = json.loads(raw_config) if isinstance(raw_config, str) else (raw_config or {})
+            try:
+                require_connector_namespace_binding(cc_config.get("connectorFunctionArn"), namespace_id, datasource_id)
+            except ConnectorBindingError:
+                # Write queryable:false (serve gates on that attribute) then re-raise.
+                # If the write fails, serve keeps routing to the catalog, so log that
+                # the revocation did not land rather than let it pass unseen. The
+                # refusal itself is already logged by require_connector_namespace_binding.
+                written = _get_dao().update(
+                    key=source_key,
+                    update_fields={"queryable": False},
+                    condition="attribute_exists(PK)",
+                    raise_on_error=False,
+                )
+                if not written:
+                    logger.warning(
+                        "custom_connector_disable_failed",
+                        extra={"datasource_id": datasource_id, "namespace_id": namespace_id},
+                    )
+                raise
         # Raises on failure, matching the JDBC path: leaving queryable False after
         # a successful discovery would present as a source that scanned fine and
         # silently answers nothing. Nothing needs rolling back — the catalog
@@ -426,7 +454,51 @@ def handler(event: dict[str, Any], context: Any = None) -> dict[str, Any]:
     # Raises rather than skipping, matching this handler's fail-loudly contract:
     # a secret whose tag does not list this namespace is a refusal, not an
     # incomplete-config no-op to be silently reported as not-queryable.
-    require_secret_namespace_binding(credential_secret_arn, namespace_id, datasource_id)
+    try:
+        require_secret_namespace_binding(credential_secret_arn, namespace_id, datasource_id)
+    except SecretNamespaceBindingError as exc:
+        # A non-retryable (definite) refusal means the stored secret is no longer
+        # bound to this namespace: its tag is absent, malformed or does not list
+        # the namespace, the ARN is malformed, or DescribeSecret was refused
+        # outright. Clear `queryable` before re-raising so serve stops routing to
+        # this source at once: the state-machine failure update runs for every
+        # failed scan and so is not the place, and this check is where the refusal
+        # is known. A retryable verdict (an unresolved account, or a throttled /
+        # timed-out / 5xx DescribeSecret) is an infrastructure hiccup — leave the
+        # flag for the next scan rather than take a queryable source offline.
+        if not exc.verdict.retryable:
+            # serve gates on the stored `queryable` flag, so a clear that does not
+            # land leaves the source routable after a refusal — the case this change
+            # closes. Report it. And never let the clear's OWN failure (a
+            # BotoCoreError from update_item is not caught by the DAO) replace the
+            # binding error the operator needs to see: log it and re-raise the refusal.
+            try:
+                written = _get_dao().update(
+                    key=source_key,
+                    update_fields={"queryable": False},
+                    condition="attribute_exists(PK)",
+                    raise_on_error=False,
+                )
+            except Exception:
+                logger.exception(
+                    "federation_queryable_clear_failed",
+                    extra={
+                        "datasource_id": datasource_id,
+                        "namespace_id": namespace_id,
+                        "reason": exc.verdict.reason,
+                    },
+                )
+            else:
+                if not written:
+                    logger.warning(
+                        "federation_queryable_clear_failed",
+                        extra={
+                            "datasource_id": datasource_id,
+                            "namespace_id": namespace_id,
+                            "reason": exc.verdict.reason,
+                        },
+                    )
+        raise
 
     # Fail fast: don't provision a connection the managed connector can't
     # authenticate (e.g. a cross-account secret not yet shared with the catalog

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -109,6 +110,25 @@ class TestCreateDocumentSource:
         # Prefix is derived server-side from the uploadId, never taken from s3Prefixes.
         put_item = mock_dao.put.call_args[0][0]
         assert put_item["s3Prefixes"] == [f"{_NAMESPACE_ID}/raw/11111111-1111-4111-8111-111111111111/"]
+
+    def test_create_gives_the_first_run_one_id_on_the_source_and_in_the_message(self):
+        mock_dao = MagicMock()
+        mock_dao.query.return_value = MagicMock(items=[], last_evaluated_key=None)
+        mock_sqs = MagicMock()
+
+        with (
+            patch(f"{_DOCR}._get_dao", return_value=mock_dao),
+            patch(f"{_DOCR}._get_sqs", return_value=mock_sqs),
+            patch(f"{_DOCR}._INGESTION_QUEUE_URL", "https://sqs.us-east-1.amazonaws.com/123/ingestion-queue"),
+        ):
+            status, _ = _parse(
+                _docr._create_document_source(_make_doc_req(), _NAMESPACE_ID, _make_event(), namespace_language="en")
+            )
+
+        assert status == 201
+        run_id = mock_dao.put.call_args[0][0]["currentRunId"]
+        assert str(uuid.UUID(run_id)) == run_id
+        assert json.loads(mock_sqs.send_message.call_args[1]["MessageBody"])["run_id"] == run_id
 
     def test_create_snapshots_namespace_language_into_ingestion_input(self):
         mock_dao = MagicMock()
@@ -401,6 +421,190 @@ class TestCreateDocumentSource:
         assert put_item["s3Prefixes"] == ["data/"]
 
 
+# ===================================================================
+# _create_document_source — run 1
+# ===================================================================
+
+_RUN_FENCE = "#run = :run AND #generation = :generation AND #cancel = :none"
+
+
+@pytest.mark.unit
+class TestCreateAllocatesRunOne:
+    def _create(self, mock_sqs):
+        mock_dao = MagicMock()
+        mock_dao.query.return_value = MagicMock(items=[], last_evaluated_key=None)
+        with (
+            patch(f"{_DOCR}._get_dao", return_value=mock_dao),
+            patch(f"{_DOCR}._get_sqs", return_value=mock_sqs),
+            patch(f"{_DOCR}._INGESTION_QUEUE_URL", "https://sqs.us-east-1.amazonaws.com/123/ingestion-queue"),
+        ):
+            status, body = _parse(
+                _docr._create_document_source(_make_doc_req(), _NAMESPACE_ID, _make_event(), namespace_language="en")
+            )
+        return status, body, mock_dao
+
+    def test_create_writes_run_one_and_queues_it(self):
+        mock_sqs = MagicMock()
+
+        status, body, mock_dao = self._create(mock_sqs)
+
+        assert status == 201
+        item = mock_dao.put.call_args[0][0]
+        run_id = item["currentRunId"]
+        assert str(uuid.UUID(run_id)) == run_id
+        assert item["ingestionGeneration"] == 1
+        assert item["cancellationState"] == "NONE"
+        message = json.loads(mock_sqs.send_message.call_args.kwargs["MessageBody"])
+        assert message["run_id"] == run_id
+        assert message["ingestion_generation"] == 1
+        # The created source's detail names the run.
+        assert body["documentDetails"]["currentRunId"] == run_id
+        assert body["documentDetails"]["ingestionGeneration"] == 1
+
+    def test_each_create_gets_its_own_run(self):
+        first = self._create(MagicMock())[2].put.call_args[0][0]["currentRunId"]
+        second = self._create(MagicMock())[2].put.call_args[0][0]["currentRunId"]
+        assert first != second
+
+    def test_enqueue_failure_returns_run_one_to_scan_failed_under_the_fence(self):
+        from botocore.exceptions import ClientError
+
+        mock_sqs = MagicMock()
+        mock_sqs.send_message.side_effect = ClientError({"Error": {"Code": "SQSError"}}, "SendMessage")
+
+        status, _, mock_dao = self._create(mock_sqs)
+
+        assert status == 500
+        run_id = mock_dao.put.call_args[0][0]["currentRunId"]
+        (_, fields), kwargs = mock_dao.update.call_args
+        assert fields["status"] == "SCAN_FAILED"
+        assert kwargs["remove_fields"] == ["currentRunId"]
+        assert kwargs["condition"] == f"#status = :registered AND {_RUN_FENCE}"
+        assert kwargs["condition_values"] == {
+            ":registered": "REGISTERED",
+            ":run": run_id,
+            ":generation": 1,
+            ":none": "NONE",
+        }
+
+    def test_fenced_enqueue_failure_write_that_loses_its_condition_still_answers_500(self):
+        from botocore.exceptions import ClientError
+
+        mock_sqs = MagicMock()
+        mock_sqs.send_message.side_effect = ClientError({"Error": {"Code": "SQSError"}}, "SendMessage")
+        mock_dao = MagicMock()
+        mock_dao.query.return_value = MagicMock(items=[], last_evaluated_key=None)
+        mock_dao.update.side_effect = ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "Update")
+
+        with (
+            patch(f"{_DOCR}._get_dao", return_value=mock_dao),
+            patch(f"{_DOCR}._get_sqs", return_value=mock_sqs),
+            patch(f"{_DOCR}._INGESTION_QUEUE_URL", "https://sqs.us-east-1.amazonaws.com/123/ingestion-queue"),
+        ):
+            status, _ = _parse(
+                _docr._create_document_source(_make_doc_req(), _NAMESPACE_ID, _make_event(), namespace_language="en")
+            )
+
+        assert status == 500
+
+
+@pytest.mark.unit
+class TestCreateOntologyGuideNamespaceScoping:
+    """extractionConfig.ontologyGuide.ontologyS3Uri is read by kg-build on this
+    namespace's behalf — without this check a steward of namespace A could
+    set it to a key under namespace B's upload prefix and have kg-build hand
+    B's ontology to A's extraction job. Only a same-namespace upload key is
+    ever legitimate (the console always uploads via GetDocumentUploadUrls
+    first)."""
+
+    def test_own_namespace_key_is_accepted(self):
+        mock_dao = MagicMock()
+        mock_dao.query.return_value = MagicMock(items=[], last_evaluated_key=None)
+        mock_sqs = MagicMock()
+        req = _make_doc_req(
+            extraction_config={
+                "ontology_guide": {
+                    "ontology_s3_uri": f"{_NAMESPACE_ID}/raw/upload-1/o.ttl",
+                    "authority": "strict",
+                }
+            }
+        )
+
+        with (
+            patch(f"{_DOCR}._get_dao", return_value=mock_dao),
+            patch(f"{_DOCR}._get_sqs", return_value=mock_sqs),
+            patch(f"{_DOCR}._INGESTION_QUEUE_URL", "https://sqs.us-east-1.amazonaws.com/123/ingestion-queue"),
+        ):
+            status, body = _parse(
+                _docr._create_document_source(req, _NAMESPACE_ID, _make_event(), namespace_language="en")
+            )
+
+        assert status == 201, body
+
+    def test_another_namespaces_prefix_returns_400(self):
+        foreign_namespace = "11111111-1111-4111-8111-111111111111"
+        req = _make_doc_req(
+            extraction_config={
+                "ontology_guide": {
+                    "ontology_s3_uri": f"{foreign_namespace}/raw/upload-1/o.ttl",
+                    "authority": "align",
+                }
+            }
+        )
+
+        status, body = _parse(_docr._create_document_source(req, _NAMESPACE_ID, _make_event(), namespace_language="en"))
+
+        assert status == 400
+        assert "ontologyGuide" in body["error"]
+        # Client-safe: the rejected value itself is never echoed back.
+        assert foreign_namespace not in body["error"]
+
+    def test_full_s3_uri_returns_400(self):
+        req = _make_doc_req(
+            extraction_config={
+                "ontology_guide": {"ontology_s3_uri": "s3://some-other-bucket/x.ttl", "authority": "align"}
+            }
+        )
+
+        status, body = _parse(_docr._create_document_source(req, _NAMESPACE_ID, _make_event(), namespace_language="en"))
+
+        assert status == 400
+        assert "ontologyGuide" in body["error"]
+
+    def test_path_traversal_in_ontology_s3_uri_returns_400(self):
+        req = _make_doc_req(
+            extraction_config={
+                "ontology_guide": {
+                    "ontology_s3_uri": f"{_NAMESPACE_ID}/raw/upload-1/../../secrets.ttl",
+                    "authority": "align",
+                }
+            }
+        )
+
+        status, body = _parse(_docr._create_document_source(req, _NAMESPACE_ID, _make_event(), namespace_language="en"))
+
+        assert status == 400
+        assert "ontologyGuide" in body["error"]
+
+    def test_absent_ontology_guide_is_unaffected(self):
+        """No ontologyGuide at all must not trip this check — the overwhelming
+        majority of sources set no ontology."""
+        mock_dao = MagicMock()
+        mock_dao.query.return_value = MagicMock(items=[], last_evaluated_key=None)
+        mock_sqs = MagicMock()
+
+        with (
+            patch(f"{_DOCR}._get_dao", return_value=mock_dao),
+            patch(f"{_DOCR}._get_sqs", return_value=mock_sqs),
+            patch(f"{_DOCR}._INGESTION_QUEUE_URL", "https://sqs.us-east-1.amazonaws.com/123/ingestion-queue"),
+        ):
+            status, body = _parse(
+                _docr._create_document_source(_make_doc_req(), _NAMESPACE_ID, _make_event(), namespace_language="en")
+            )
+
+        assert status == 201, body
+
+
 @pytest.mark.unit
 class TestCreateDocumentSourceCounter:
     """The namespace ``sourceCount`` is incremented when a DOCUMENTS source is created."""
@@ -528,6 +732,48 @@ class TestHandleUploadUrls:
             event = self._make_upload_event({"files": [{"filename": "../evil.pdf", "contentType": "application/pdf"}]})
             status, body = _parse(_docr._handle_upload_urls(event, _NAMESPACE_ID))
         assert status == 400
+        # Error text must not reflect caller input (see test_client_safe_messages.py).
+        assert "evil.pdf" not in body["error"]
+
+    def test_upload_urls_slash_in_filename_names_the_character(self):
+        with patch(f"{_DOCR}._BUCKET_NAME", "test-bucket"):
+            event = self._make_upload_event({"files": [{"filename": "sub/dir.pdf", "contentType": "application/pdf"}]})
+            status, body = _parse(_docr._handle_upload_urls(event, _NAMESPACE_ID))
+        assert status == 400
+        assert "'/'" in body["error"]
+        assert "sub/dir.pdf" not in body["error"]
+
+    def test_upload_urls_dot_dot_without_slash_names_the_sequence(self):
+        with patch(f"{_DOCR}._BUCKET_NAME", "test-bucket"):
+            event = self._make_upload_event({"files": [{"filename": "a..b.pdf", "contentType": "application/pdf"}]})
+            status, body = _parse(_docr._handle_upload_urls(event, _NAMESPACE_ID))
+        assert status == 400
+        assert "'..'" in body["error"]
+
+    def test_upload_urls_leading_dot_names_the_rule(self):
+        with patch(f"{_DOCR}._BUCKET_NAME", "test-bucket"):
+            event = self._make_upload_event({"files": [{"filename": ".hidden.pdf", "contentType": "application/pdf"}]})
+            status, body = _parse(_docr._handle_upload_urls(event, _NAMESPACE_ID))
+        assert status == 400
+        assert "start with '.'" in body["error"]
+
+    def test_upload_urls_dashes_and_other_punctuation_are_allowed(self):
+        """Dashes, underscores, and dots mid-filename are NOT rejected — only
+        '/', '\\', NUL, '..', and a leading '.' are. Guards a regression where
+        a legitimate ontology filename like 'bird-omni-catalog.ttl' was
+        mistakenly suspected of failing this check."""
+        mock_s3 = MagicMock()
+        mock_s3.generate_presigned_url.return_value = "https://s3.amazonaws.com/presigned-url"
+        with (
+            patch(f"{_DOCR}._get_s3", return_value=mock_s3),
+            patch(f"{_DOCR}._BUCKET_NAME", "test-bucket"),
+        ):
+            event = self._make_upload_event(
+                {"files": [{"filename": "bird-omni-catalog.ttl", "contentType": "text/plain"}]}
+            )
+            status, body = _parse(_docr._handle_upload_urls(event, _NAMESPACE_ID))
+        assert status == 200
+        assert body["uploadUrls"][0]["filename"] == "bird-omni-catalog.ttl"
 
     def test_upload_urls_unsupported_content_type_returns_400(self):
         with patch(f"{_DOCR}._BUCKET_NAME", "test-bucket"):

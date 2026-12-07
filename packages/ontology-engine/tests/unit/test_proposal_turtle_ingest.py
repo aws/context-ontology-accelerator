@@ -1,10 +1,11 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Proposal acceptance → Turtle ingest tests.
+"""Proposal review routes: cancel, reject, update and validate.
 
-``Thread`` is patched so the accept worker runs inline. DynamoDB and
-GraphStore are stubbed; no AWS traffic.
+Accept now publishes an ontology version; its behaviour is covered by
+``test_accept_publishes_version.py`` and the ``test_versions_*`` modules.
+DynamoDB and GraphStore are stubbed; no AWS traffic.
 """
 
 from __future__ import annotations
@@ -15,16 +16,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 from botocore.exceptions import ClientError
 from coa_ontology import proposals
+from coa_ontology.studio import queries as studio_queries
 from fastapi.testclient import TestClient
 
 pytestmark = pytest.mark.unit
-
-
-@pytest.fixture(autouse=True)
-def _no_accept_backoff():
-    """Zero the accept-step backoff so retry tests do not sleep."""
-    with patch.object(proposals, "_ACCEPT_STEP_BACKOFF_SECONDS", 0):
-        yield
 
 
 class _InlineThread:
@@ -70,6 +65,8 @@ ex:age a owl:DatatypeProperty ;
 @pytest.fixture()
 def accept_client(monkeypatch):
     """FastAPI test client with Dynamo + GraphStore stubbed."""
+    # Ending a review drops its draft graph on a thread, through the designer's store, which these tests do not fake.
+    monkeypatch.setattr(studio_queries, "drop_draft_graph_later", MagicMock())
     monkeypatch.setenv("WORKBENCH_BACKEND", "opensearch_neptune")
     monkeypatch.setenv(
         "NDB_ENDPOINT",
@@ -104,20 +101,26 @@ def accept_client(monkeypatch):
         item = dynamo.get((Key["PK"], Key["SK"]), {**Key})
         values = kwargs.get("ExpressionAttributeValues", {})
         names = kwargs.get("ExpressionAttributeNames", {})
-        # Honor the two status ConditionExpressions dynamo_store emits so the
+        # Honor the status ConditionExpressions dynamo_store emits so the
         # conditional writes behave like real DDB:
         #   ``#s = :expected_status``  — the accept race guard
         #   ``attribute_not_exists(#s) OR #s <> :forbidden_status``
         #                              — _accept_fail's "never downgrade an
         #                                already-accepted proposal" guard
+        #   ``#s IN (...) AND attribute_not_exists(#st)``
+        #                              (a Turtle edit: the proposal is still in
+        #                                review and not open in the designer)
         # Any other shape is a new call site that must be modelled here.
         cond = kwargs.get("ConditionExpression")
         if cond:
             current = item.get("status")
+            in_review = [ref for ref in values if ref.startswith(":expected_status_")]
             if cond == "#s = :expected_status":
                 unmet = current != values.get(":expected_status")
             elif cond == "attribute_not_exists(#s) OR #s <> :forbidden_status":
                 unmet = current is not None and current == values.get(":forbidden_status")
+            elif cond == f"#s IN ({', '.join(in_review)}) AND attribute_not_exists(#st)":
+                unmet = current not in {values[ref] for ref in in_review} or "studio" in item
             else:
                 # Message hoisted into a local rather than inlined on the assert:
                 # ruff 0.8 (the pinned pre-commit hook) and ruff 0.15 (the
@@ -145,6 +148,15 @@ def accept_client(monkeypatch):
         dynamo[(Key["PK"], Key["SK"])] = item
 
     mock_table.update_item = MagicMock(side_effect=fake_update_item)
+
+    # Async validate/infer job rows go through ``dynamo_store._get_dao()``, not
+    # the table above; back the DAO with the same dict so they never reach AWS.
+    def fake_dao_put(item, **kwargs):
+        dynamo[(item["PK"], item["SK"])] = item
+
+    mock_dao = MagicMock()
+    mock_dao.put = MagicMock(side_effect=fake_dao_put)
+    mock_dao.get = MagicMock(side_effect=lambda key, **kwargs: dynamo.get((key["PK"], key["SK"])))
 
     # In-memory S3 stand-in: proposal Turtle/matches are offloaded to S3 and
     # only the key is stored on the DynamoDB item (avoids the 400 KB limit).
@@ -209,14 +221,10 @@ def accept_client(monkeypatch):
     with (
         patch("coa_ontology.dynamo_store._get_table", return_value=mock_table),
         patch("coa_ontology.dynamo_store._get_s3", return_value=mock_s3),
+        patch("coa_ontology.dynamo_store._get_dao", return_value=mock_dao),
         patch("coa_ontology.stores.build_stores", return_value=(mock_graph, mock_vec)),
         patch("coa_ontology.bedrock_embeddings.BedrockEmbeddingClient", return_value=mock_bedrock),
         patch("coa_ontology.proposals.Thread", _InlineThread),
-        # S3 persist reaches boto3 and Neptune; stubbed here, covered in test_s3_persistence.py.
-        patch("coa_ontology.proposals._persist_induced_to_s3", return_value=None),
-        patch("coa_ontology.proposals._reconcile_counts", return_value=None),
-        # notify_vkg calls EventBridge put_events; stub it to keep the test hermetic.
-        patch("coa_ontology.proposals._emit_ontology_published", return_value=True),
     ):
         from coa_ontology.main import app
 
@@ -228,312 +236,6 @@ def _final_status(dynamo) -> dict:
     return dynamo[("default#PROPOSAL#p-1", "META")]
 
 
-class TestProposalTurtleIngest:
-    def test_accept_loads_turtle_into_graph_store(self, accept_client):
-        http, dynamo, mock_graph, mock_vec, mock_bedrock, _s3 = accept_client
-
-        resp = http.post("/ontology/proposals/p-1/accept")
-        assert resp.status_code == 202, resp.text
-        body = resp.json()
-        # 202 carries the in-flight signal; terminal state is on the proposal.
-        assert body == {"proposal_id": "p-1", "status": "accepting"}
-
-        # Inline-thread fixture means the worker has finished by now.
-        final = _final_status(dynamo)
-        assert final["status"] == "accepted"
-
-        # Catalog projection ran — classes/properties via the batched path
-        # (one store_classes_batch / store_properties_batch carrying all items).
-        assert mock_graph.create_ontology.call_count == 1
-        assert mock_graph.store_classes_batch.call_count == 1
-        assert len(mock_graph.store_classes_batch.call_args.kwargs["classes"]) == 2  # Patient, Doctor
-        assert mock_graph.store_properties_batch.call_count == 1
-        assert len(mock_graph.store_properties_batch.call_args.kwargs["properties"]) == 2  # treats, age
-        # update_ontology called twice: once for class/property counts, once
-        # to set file_path after the turtle is cached to local disk.
-        assert mock_graph.update_ontology.call_count == 2
-
-        # Counts propagated into the first update_ontology call
-        all_update_calls = mock_graph.update_ontology.call_args_list
-        counts_update = all_update_calls[0].args[1]
-        assert counts_update["class_count"] == 2
-        assert counts_update["property_count"] == 2
-        assert counts_update["parse_status"] == "ok"
-
-        # Second call set file_path (local cache for /download)
-        file_update = all_update_calls[1].args[1]
-        assert "file_path" in file_update
-        assert file_update["file_path"].endswith(".ttl")
-
-        mock_graph.load_turtle.assert_called_once()
-        call = mock_graph.load_turtle.call_args
-        assert call.kwargs["ontology_uri"] == "https://example.com/onto"
-        assert "owl:Ontology" in call.kwargs["turtle"]
-        # We re-serialise from the parsed rdflib graph before posting
-        # (so we can strip dangling-bnode triples), so the bytes are not
-        # byte-for-byte identical to the input. Check semantic equivalence
-        # by re-parsing both and comparing triple sets.
-        from rdflib import Graph as _G
-
-        g_in, g_out = _G(), _G()
-        g_in.parse(data=TURTLE, format="turtle")
-        g_out.parse(data=call.kwargs["turtle"], format="turtle")
-        assert set(g_in) == set(g_out)
-
-        mock_bedrock.embed_texts.assert_called_once()
-        texts = mock_bedrock.embed_texts.call_args.args[0]
-        assert len(texts) == 4  # 2 classes + 2 properties
-        joined = " ".join(texts).lower()
-        assert "patient" in joined and "doctor" in joined
-        assert "treats" in joined and "age" in joined
-
-        mock_vec.store_embeddings_batch.assert_called_once()
-        items = mock_vec.store_embeddings_batch.call_args.args[0]
-        assert len(items) == 4
-        kinds = sorted((it["entity_type"], it["entity_uri"].rsplit("#", 1)[-1]) for it in items)
-        assert kinds == [
-            ("class", "Doctor"),
-            ("class", "Patient"),
-            ("property", "age"),
-            ("property", "treats"),
-        ]
-        for it in items:
-            assert it["ontology_id"] == "https://example.com/onto"
-            assert it["embedding_type"] == "lexical"
-            assert it["model_id"] == "fake-titan-v2"
-            assert isinstance(it["vector"], list) and it["vector"]
-
-    def test_accept_sets_embeddings_sync_before_waiting(self, accept_client):
-        """The proposal moves to ``embeddings_sync`` before the readiness wait
-        begins, then to ``accepted`` once the wait returns."""
-        http, dynamo, _mock_graph, _mock_vec, _mock_bedrock, _s3 = accept_client
-
-        # Capture the proposal's stored status at the instant the wait is
-        # entered — it must already be ``embeddings_sync``.
-        seen_status: dict[str, str] = {}
-
-        def _spy_wait(*, vector_store, ontology_id, namespace, expected_uris, **kw):
-            seen_status["at_wait"] = dynamo[("default#PROPOSAL#p-1", "META")]["status"]
-            return True
-
-        with patch(
-            "coa_ontology.proposals.wait_for_embeddings_searchable",
-            side_effect=_spy_wait,
-        ) as wait_mock:
-            resp = http.post("/ontology/proposals/p-1/accept")
-        assert resp.status_code == 202, resp.text
-
-        wait_mock.assert_called_once()
-        # State was flipped to embeddings_sync BEFORE the wait ran …
-        assert seen_status["at_wait"] == "embeddings_sync"
-        # … and to accepted once the worker finished.
-        assert _final_status(dynamo)["status"] == "accepted"
-
-    def test_accept_in_embeddings_sync_returns_409(self, accept_client):
-        """A re-accept while the proposal is mid embeddings-sync is rejected as
-        already-in-progress, not allowed to spawn a second worker."""
-        http, dynamo, mock_graph, _mock_vec, _mock_bedrock, _s3 = accept_client
-
-        # Pin the proposal in the embeddings_sync phase (as if a worker is
-        # currently waiting) and attempt another accept.
-        dynamo[("default#PROPOSAL#p-1", "META")]["status"] = "embeddings_sync"
-        resp = http.post("/ontology/proposals/p-1/accept")
-
-        assert resp.status_code == 409
-        # No ingest kicked off by the rejected re-accept.
-        mock_graph.load_turtle.assert_not_called()
-
-    def test_accept_is_idempotent(self, accept_client):
-        http, dynamo, mock_graph, mock_vec, mock_bedrock, _s3 = accept_client
-
-        r1 = http.post("/ontology/proposals/p-1/accept")
-        assert r1.status_code == 202
-        assert r1.json()["status"] == "accepting"
-        # Worker ran inline → proposal is now accepted in DDB.
-        assert _final_status(dynamo)["status"] == "accepted"
-
-        # Re-POST short-circuits: returns 202 with status=accepted, does not
-        # re-run ingest.
-        r2 = http.post("/ontology/proposals/p-1/accept")
-        assert r2.status_code == 202
-        assert r2.json() == {"proposal_id": "p-1", "status": "accepted"}
-        assert mock_graph.load_turtle.call_count == 1
-
-    def test_accept_race_returns_409_when_status_changed_concurrently(self, accept_client):
-        """Concurrent accepts can't both spawn workers.
-
-        A ConditionalCheckFailedException on the ``accepting`` write returns 409.
-        """
-        http, dynamo, mock_graph, mock_vec, mock_bedrock, _s3 = accept_client
-
-        from coa_ontology import dynamo_store
-
-        table = dynamo_store._get_table()
-        original_update = table.update_item.side_effect
-
-        update_call_count = {"n": 0}
-
-        def update_item_simulating_race(Key, UpdateExpression, **kwargs):
-            update_call_count["n"] += 1
-            # The first update_item call from accept_proposal is the
-            # status flip — pretend a concurrent writer beat us to it.
-            if update_call_count["n"] == 1 and kwargs.get("ConditionExpression"):
-                raise ClientError(
-                    {
-                        "Error": {
-                            "Code": "ConditionalCheckFailedException",
-                            "Message": "raced",
-                        }
-                    },
-                    "UpdateItem",
-                )
-            return original_update(Key, UpdateExpression, **kwargs)
-
-        with patch.object(table, "update_item", side_effect=update_item_simulating_race):
-            resp = http.post("/ontology/proposals/p-1/accept")
-        assert resp.status_code == 409
-        assert "concurrently" in resp.json()["detail"].lower()
-
-    def test_accept_rejects_malformed_turtle(self, accept_client):
-        """A parse failure is STRUCTURAL — the proposal itself is bad — so the
-        worker fails it immediately (no retry) to the terminal ``accept_failed``
-        state with ``accept_error`` set.
-
-        Parse failure happens inside the background worker, so the route still
-        returns 202; the user observes the failure on the next
-        ``GET /proposals/p-1`` poll and can fix the Turtle and re-accept.
-        """
-        http, dynamo, mock_graph, mock_vec, mock_bedrock, _s3 = accept_client
-        dynamo[("default#PROPOSAL#p-1", "META")]["ontology_turtle"] = "this is not turtle {{{"
-
-        resp = http.post("/ontology/proposals/p-1/accept")
-        assert resp.status_code == 202
-        assert resp.json()["status"] == "accepting"
-
-        final = _final_status(dynamo)
-        assert final["status"] == "accept_failed"
-        assert "Invalid ontology Turtle" in final["accept_error"]
-        # The bulk-load step never ran because parse failed first.
-        mock_graph.load_turtle.assert_not_called()
-
-    def test_accept_surfaces_load_turtle_failures(self, accept_client):
-        """A GSP load failure is TRANSIENT — retried, and on exhaustion the
-        proposal lands in ``accept_failed`` naming the ``ingest`` step."""
-        http, dynamo, mock_graph, mock_vec, mock_bedrock, _s3 = accept_client
-        mock_graph.load_turtle.side_effect = RuntimeError("GSP 503")
-
-        resp = http.post("/ontology/proposals/p-1/accept")
-        assert resp.status_code == 202
-
-        # Retries exhausted → terminal accept_failed; error visible on the proposal.
-        final = _final_status(dynamo)
-        assert final["status"] == "accept_failed"
-        assert "GSP 503" in final["accept_error"]
-        # Retried the configured number of attempts before giving up.
-        assert mock_graph.load_turtle.call_count == proposals._ACCEPT_STEP_MAX_ATTEMPTS
-
-        # Catalog writes happened (step 1) even though the bulk load failed.
-        assert mock_graph.create_ontology.called
-        assert mock_graph.store_classes_batch.called
-        # Embeddings were NOT attempted because GSP failed first.
-        mock_vec.store_embeddings_batch.assert_not_called()
-
-    def test_accept_raises_on_embedding_failures(self, accept_client):
-        """A persistent embedding failure (Bedrock throttled) is transient →
-        retried → terminal ``accept_failed``. Prevents silent data loss (a graph
-        accepted without searchable embeddings)."""
-        http, dynamo, mock_graph, mock_vec, mock_bedrock, _s3 = accept_client
-        mock_bedrock.embed_texts.side_effect = RuntimeError("Bedrock throttled")
-
-        resp = http.post("/ontology/proposals/p-1/accept")
-        assert resp.status_code == 202
-        final = _final_status(dynamo)
-        assert final["status"] == "accept_failed"
-        mock_vec.store_embeddings_batch.assert_not_called()
-
-
-_R2RML_PATIENT = """@prefix rr:  <http://www.w3.org/ns/r2rml#> .
-@prefix coa: <http://coa.amazon.com/vocab/coa#> .
-@prefix ex:  <https://example.com/onto#> .
-
-<https://example.com/r2rml#TM_Patient> a rr:TriplesMap ;
-    coa:datasourceId "ds-clinical-1" ;
-    rr:subjectMap [ rr:class ex:Patient ] .
-"""
-
-_R2RML_DOCTOR = """@prefix rr:  <http://www.w3.org/ns/r2rml#> .
-@prefix coa: <http://coa.amazon.com/vocab/coa#> .
-@prefix ex:  <https://example.com/onto#> .
-
-<https://example.com/r2rml#TM_Doctor> a rr:TriplesMap ;
-    coa:datasourceId "ds-clinical-2" ;
-    rr:subjectMap [ rr:class ex:Doctor ] .
-"""
-
-
-class TestAcceptProposalR2rmlWiring:
-    """The proposal's R2RML must thread from the DDB/reviewed item all the way
-    into ingest so the Tier-2 coa:isMapped marker is derived. This is the glue
-    that makes the answerability feature real; the lower-layer ingest tests call
-    ingest_ontology directly with R2RML, so this covers the accept→ingest wiring
-    and the reviewed-over-item precedence specifically.
-    """
-
-    def _is_mapped_by_class(self, mock_graph) -> dict[str, bool]:
-        # Ingest projects classes via the batched store_classes_batch(classes=[
-        # {class_uri, is_mapped, ...}]) path; read the is_mapped tag from the
-        # batch specs.
-        out: dict[str, bool] = {}
-        for call in mock_graph.store_classes_batch.call_args_list:
-            for c in call.kwargs["classes"]:
-                out[c["class_uri"]] = c.get("is_mapped")
-        return out
-
-    def test_item_r2rml_threads_into_ingest_and_tags_mapped(self, accept_client):
-        http, dynamo, mock_graph, _mock_vec, _mock_bedrock, _s3 = accept_client
-        # R2RML on the proposal item maps ONLY Patient.
-        dynamo[("default#PROPOSAL#p-1", "META")]["r2rml_turtle"] = _R2RML_PATIENT
-
-        resp = http.post("/ontology/proposals/p-1/accept")
-        assert resp.status_code == 202, resp.text
-        assert _final_status(dynamo)["status"] == "accepted"
-
-        by_class = self._is_mapped_by_class(mock_graph)
-        # Patient is the rr:class of a TriplesMap → mapped; Doctor is not.
-        assert by_class["https://example.com/onto#Patient"] is True
-        assert by_class["https://example.com/onto#Doctor"] is False
-
-    def test_no_r2rml_on_item_tags_all_unmapped(self, accept_client):
-        http, dynamo, mock_graph, _mock_vec, _mock_bedrock, _s3 = accept_client
-        # No r2rml_turtle key at all (unstructured proposal shape).
-        resp = http.post("/ontology/proposals/p-1/accept")
-        assert resp.status_code == 202
-        assert _final_status(dynamo)["status"] == "accepted"
-
-        by_class = self._is_mapped_by_class(mock_graph)
-        assert by_class["https://example.com/onto#Patient"] is False
-        assert by_class["https://example.com/onto#Doctor"] is False
-
-    def test_reviewed_r2rml_takes_precedence_over_item(self, accept_client):
-        http, dynamo, mock_graph, _mock_vec, _mock_bedrock, _s3 = accept_client
-        # Item maps Patient; the steward-REVIEWED copy instead maps Doctor.
-        # accept reads the reviewed copy via dynamo_store.get_reviewed_proposal
-        # and must prefer it → Doctor mapped, Patient not.
-        dynamo[("default#PROPOSAL#p-1", "META")]["r2rml_turtle"] = _R2RML_PATIENT
-
-        with patch(
-            "coa_ontology.dynamo_store.get_reviewed_proposal",
-            return_value={"r2rml_turtle": _R2RML_DOCTOR},
-        ):
-            resp = http.post("/ontology/proposals/p-1/accept")
-        assert resp.status_code == 202, resp.text
-        assert _final_status(dynamo)["status"] == "accepted"
-
-        by_class = self._is_mapped_by_class(mock_graph)
-        assert by_class["https://example.com/onto#Doctor"] is True
-        assert by_class["https://example.com/onto#Patient"] is False
-
-
 class TestProposalCancel:
     def test_cancel_pending_proposal(self, accept_client):
         http, dynamo, *_ = accept_client
@@ -541,6 +243,7 @@ class TestProposalCancel:
         assert resp.status_code == 200
         assert resp.json() == {"proposal_id": "p-1", "status": "cancelled"}
         assert _final_status(dynamo)["status"] == "cancelled"
+        studio_queries.drop_draft_graph_later.assert_called_once_with("default", "p-1")
 
     def test_cancel_not_found(self, accept_client):
         http, *_ = accept_client
@@ -638,6 +341,12 @@ class TestProposalUpdate:
 
 
 class TestProposalValidate:
+    @pytest.fixture(autouse=True)
+    def _no_oops_http(self):
+        """The inline worker runs tier 3; its OoPS! check would POST to oops.linkeddata.es."""
+        with patch("coa_ontology.validation.validators.tier3.OoPSValidator.validate", return_value=[]):
+            yield
+
     def test_validate_starts_job(self, accept_client):
         http, dynamo, *_ = accept_client
         resp = http.post("/ontology/proposals/p-1/validate")
@@ -714,272 +423,6 @@ class TestInductionBlockingStatuses:
     def test_does_not_block_on_resolved_states(self):
         for status in ("accepted", "rejected", "cancelled", "failed"):
             assert status not in proposals.PROPOSAL_STATUSES_BLOCKING_NEW_INDUCTION
-
-
-class TestJobStatusMirrorIsAPipelineStep:
-    """The job-status mirror is a retried, non-fatal accept step."""
-
-    def test_mirror_failure_is_retried_then_skipped_and_accept_still_succeeds(self, accept_client):
-        http, dynamo, *_ = accept_client
-        calls = {"n": 0}
-
-        def flaky_mirror(*a, **kw):
-            calls["n"] += 1
-            raise RuntimeError("DDB throttled")
-
-        with patch.object(proposals.dynamo_store, "update_job_status", side_effect=flaky_mirror):
-            resp = http.post("/ontology/proposals/p-1/accept")
-
-        assert resp.status_code == 202
-        # Non-fatal: the accept completes even though the mirror never succeeded.
-        assert _final_status(dynamo)["status"] == "accepted"
-        # ...but it was retried like a real step, not attempted once.
-        assert calls["n"] == proposals._ACCEPT_STEP_MAX_ATTEMPTS
-
-    def test_mirror_is_invoked_with_the_ingested_status(self, accept_client):
-        http, *_ = accept_client
-        with patch.object(proposals.dynamo_store, "update_job_status") as mock_mirror:
-            http.post("/ontology/proposals/p-1/accept")
-        assert any(c.args[1] == "ingested" for c in mock_mirror.call_args_list)
-
-
-class TestRunAcceptStep:
-    """Unit tests for the per-step retry/checkpoint primitive.
-
-    ``_run_accept_step`` is the core of the resilient accept pipeline: it runs
-    one step, checkpoints progress (heartbeat), retries transient failures with
-    backoff, fails structural errors immediately, and raises ``_AcceptStepError``
-    naming the step once retries are exhausted.
-    """
-
-    def test_success_checkpoints_progress_and_returns_result(self):
-        with patch.object(proposals, "dynamo_store") as mock_ds:
-            out = proposals._run_accept_step("ingest", "p-1", "ns", lambda: {"ok": 1})
-        assert out == {"ok": 1}
-        # Checkpoint written for this step (heartbeat: update_proposal bumps updated_at).
-        mock_ds.update_proposal.assert_called_once()
-        kwargs = mock_ds.update_proposal.call_args.kwargs
-        assert kwargs["accept_progress"] == {"step": "ingest", "state": "done"}
-
-    def test_false_return_is_checkpointed_skipped_not_done(self):
-        """A step that reports 'did not complete' without raising (e.g.
-        wait_for_embeddings_searchable on a stalled index) must checkpoint
-        'skipped' — recording 'done' for a step that did not run is a checkpoint
-        that lies."""
-        with patch.object(proposals, "dynamo_store") as mock_ds:
-            out = proposals._run_accept_step("embeddings_searchable", "p-1", "ns", lambda: False)
-        assert out is False
-        kwargs = mock_ds.update_proposal.call_args.kwargs
-        assert kwargs["accept_progress"] == {"step": "embeddings_searchable", "state": "skipped"}
-
-    def test_true_and_none_returns_are_checkpointed_done(self):
-        """Only an explicit False means skipped; True/None are normal success."""
-        for retval in (True, None, {"ok": 1}):
-            with patch.object(proposals, "dynamo_store") as mock_ds:
-                proposals._run_accept_step("notify_vkg", "p-1", "ns", lambda v=retval: v)
-            assert mock_ds.update_proposal.call_args.kwargs["accept_progress"]["state"] == "done"
-
-    def test_transient_error_retries_then_succeeds(self):
-        calls = {"n": 0}
-
-        def flaky():
-            calls["n"] += 1
-            if calls["n"] < 2:
-                raise RuntimeError("AOSS 503")
-            return "ok"
-
-        with patch.object(proposals, "dynamo_store"):
-            out = proposals._run_accept_step("s3_persist", "p-1", "ns", flaky)
-        assert out == "ok"
-        assert calls["n"] == 2  # failed once, succeeded on retry
-
-    def test_transient_error_exhausts_retries_and_raises_named_step(self):
-        def always_fail():
-            raise RuntimeError("Neptune down")
-
-        with (
-            patch.object(proposals, "dynamo_store") as mock_ds,
-            patch.object(proposals, "_ACCEPT_STEP_MAX_ATTEMPTS", 3),
-            pytest.raises(proposals._AcceptStepError) as ei,
-        ):
-            proposals._run_accept_step("s3_persist", "p-1", "ns", always_fail)
-        assert ei.value.step == "s3_persist"
-        assert "Neptune down" in str(ei.value)
-        # No checkpoint written when the step never succeeded.
-        mock_ds.update_proposal.assert_not_called()
-
-    def test_non_fatal_step_is_retried_then_skipped_not_raised(self):
-        """``fatal=False`` buys the SAME retry as a fatal step; only the outcome
-        of exhaustion differs (skipped + accept continues, vs _AcceptStepError).
-        """
-        calls = {"n": 0}
-
-        def always_fail():
-            calls["n"] += 1
-            raise RuntimeError("eventbridge down")
-
-        with (
-            patch.object(proposals, "dynamo_store") as mock_ds,
-            patch.object(proposals, "_ACCEPT_STEP_MAX_ATTEMPTS", 3),
-        ):
-            out = proposals._run_accept_step("notify_vkg", "p-1", "ns", always_fail, fatal=False)
-
-        assert out is False  # swallowed — the accept goes on
-        assert calls["n"] == 3  # ...but only after a real retry
-        kwargs = mock_ds.update_proposal.call_args.kwargs
-        assert kwargs["accept_progress"] == {"step": "notify_vkg", "state": "skipped"}
-
-    def test_non_fatal_step_that_recovers_on_retry_is_done_not_skipped(self):
-        """A non-fatal step that succeeds on attempt 2 is a normal success."""
-        calls = {"n": 0}
-
-        def flaky():
-            calls["n"] += 1
-            if calls["n"] < 2:
-                raise RuntimeError("transient")
-            return True
-
-        with patch.object(proposals, "dynamo_store") as mock_ds:
-            out = proposals._run_accept_step("reconcile_counts", "p-1", "ns", flaky, fatal=False)
-
-        assert out is True
-        assert calls["n"] == 2
-        assert mock_ds.update_proposal.call_args.kwargs["accept_progress"]["state"] == "done"
-
-    def test_structural_error_is_not_swallowed_by_non_fatal(self):
-        """``fatal=False`` governs EXHAUSTED RETRIES, not error classification: a
-        structural error still propagates immediately so a bad proposal can never
-        be silently skipped past."""
-        from coa_ontology.catalog.ingest import IngestParseError
-
-        with (
-            patch.object(proposals, "dynamo_store"),
-            pytest.raises(IngestParseError),
-        ):
-            proposals._run_accept_step(
-                "reconcile_counts", "p-1", "ns", lambda: (_ for _ in ()).throw(IngestParseError("nope")), fatal=False
-            )
-
-    def test_structural_error_is_not_retried(self):
-        from coa_ontology.catalog.ingest import IngestParseError
-
-        calls = {"n": 0}
-
-        def bad_turtle():
-            calls["n"] += 1
-            raise IngestParseError("nope")
-
-        with patch.object(proposals, "dynamo_store"), pytest.raises(IngestParseError):
-            proposals._run_accept_step("ingest", "p-1", "ns", bad_turtle)
-        assert calls["n"] == 1  # immediate — structural errors never retry
-
-    def test_progress_write_failure_does_not_fail_step(self):
-        with patch.object(proposals, "dynamo_store") as mock_ds:
-            mock_ds.update_proposal.side_effect = RuntimeError("DDB hiccup")
-            # Step result still returned even though the checkpoint write failed.
-            out = proposals._run_accept_step("ingest", "p-1", "ns", lambda: "done")
-        assert out == "done"
-
-
-class TestAcceptRetryAndRecovery:
-    """End-to-end: the accept worker retries transient step
-    failures, records heartbeat progress, lands on the terminal ``accept_failed``
-    state when retries are exhausted, and a failed proposal is re-acceptable and
-    converges on re-run."""
-
-    def test_transient_ingest_failure_recovers_on_retry(self, accept_client):
-        """A single transient GSP blip is retried and the accept still succeeds."""
-        http, dynamo, mock_graph, mock_vec, mock_bedrock, _s3 = accept_client
-        # Fail once, then return the fixture's realistic load result (right
-        # graph_uri) so downstream reconcile/persist mocks behave as usual.
-        ok = mock_graph.load_turtle.return_value
-        mock_graph.load_turtle.side_effect = [RuntimeError("GSP 503 (transient)"), ok]
-
-        resp = http.post("/ontology/proposals/p-1/accept")
-        assert resp.status_code == 202
-        final = _final_status(dynamo)
-        assert final["status"] == "accepted"
-        assert mock_graph.load_turtle.call_count == 2  # failed once, retried, succeeded
-
-    def test_accept_failed_records_step_in_progress(self, accept_client):
-        """On exhausted retries the proposal is ``accept_failed`` and
-        ``accept_progress`` names the failing step for diagnosis."""
-        http, dynamo, mock_graph, mock_vec, mock_bedrock, _s3 = accept_client
-        mock_graph.load_turtle.side_effect = RuntimeError("GSP down")
-
-        http.post("/ontology/proposals/p-1/accept")
-        final = _final_status(dynamo)
-        assert final["status"] == "accept_failed"
-        assert final["accept_progress"]["state"] == "failed"
-        assert final["accept_progress"]["step"] == "ingest"
-
-    def test_successful_accept_reaches_accepted_and_clears_error(self, accept_client):
-        """A clean accept ends with status == accepted and no error."""
-        http, dynamo, mock_graph, mock_vec, mock_bedrock, _s3 = accept_client
-        resp = http.post("/ontology/proposals/p-1/accept")
-        assert resp.status_code == 202
-        final = _final_status(dynamo)
-        assert final["status"] == "accepted"
-        assert final.get("accept_error", "") == ""
-        # Progress advanced through the pipeline; last checkpoint is a real step
-        # in the done state (not a failure).
-        assert final.get("accept_progress", {}).get("state") == "done"
-
-    def test_accept_failed_proposal_is_reacceptable_and_converges(self, accept_client):
-        """A proposal left in ``accept_failed`` (dead worker / prior failure) can
-        be accepted again; once the transient cause clears, re-accept converges to
-        ``accepted``."""
-        http, dynamo, mock_graph, mock_vec, mock_bedrock, _s3 = accept_client
-
-        # First attempt: permanent-for-now failure → accept_failed.
-        mock_graph.load_turtle.side_effect = RuntimeError("GSP down")
-        http.post("/ontology/proposals/p-1/accept")
-        assert _final_status(dynamo)["status"] == "accept_failed"
-
-        # Cause clears; re-accept from accept_failed must be allowed (not 409)
-        # and succeed. Clearing side_effect restores the fixture's realistic
-        # return_value (correct graph_uri) for downstream reconcile/persist.
-        mock_graph.load_turtle.side_effect = None
-        resp = http.post("/ontology/proposals/p-1/accept")
-        assert resp.status_code == 202, resp.text  # accept_failed is re-acceptable
-        assert _final_status(dynamo)["status"] == "accepted"
-
-
-class TestS3PersistStepFailure:
-    """S3 persist failures are retried and recorded on the proposal."""
-
-    def test_persist_failure_is_recorded_but_does_not_downgrade_accepted(self, accept_client):
-        """``s3_persist`` runs after ``flip_accepted``, so its failure must not downgrade
-        the status: other call sites select on ``status="accepted"`` to rebuild R2RML.
-        The failed step is still recorded.
-        """
-        http, dynamo, mock_graph, mock_vec, mock_bedrock, _s3 = accept_client
-        # Override the fixture's no-op persist stub with a hard failure.
-        with patch(
-            "coa_ontology.proposals._persist_induced_to_s3",
-            side_effect=RuntimeError("S3 PutObject 500"),
-        ):
-            resp = http.post("/ontology/proposals/p-1/accept")
-        assert resp.status_code == 202
-        final = _final_status(dynamo)
-        assert final["status"] == "accepted"  # NOT downgraded — the ontology is live
-        assert final["accept_progress"] == {"step": "s3_persist", "state": "failed"}
-        assert "S3 PutObject 500" in final["accept_error"]
-
-    def test_persist_module_function_raises_not_swallows(self):
-        """The primitive itself must propagate: a mocked S3 failure raises
-        rather than being logged-and-swallowed."""
-        with (
-            patch("boto3.client") as mock_client,
-            patch("coa_ontology.stores.neptune_db_graph._gsp_get_turtle", return_value=":X a owl:Class ."),
-            patch("coa_ontology.proposals.dynamo_store") as mock_ds,
-        ):
-            mock_ds.list_proposals.return_value = []
-            mock_s3 = MagicMock()
-            mock_s3.put_object.side_effect = RuntimeError("S3 boom")
-            mock_client.return_value = mock_s3
-            with pytest.raises(Exception, match="S3 boom"):
-                proposals._persist_induced_to_s3("http://x.org/o#", "ns", "https://graph/uri")
 
 
 class TestNaReadTimeoutBounded:

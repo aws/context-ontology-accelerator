@@ -8,7 +8,7 @@
     },
     "test": {
       "inputs": ["default", "^default", "smithyModels"],
-      "command": "COVERAGE_FILE=packages/data-layer/.coverage uv run pytest packages/data-layer/tests/unit -m unit -v --tb=short --cov=packages/data-layer/src --cov-report=term-missing --cov-report=xml:packages/data-layer/coverage.xml --cov-fail-under=80 --junitxml=packages/data-layer/junit.xml"
+      "command": "COVERAGE_FILE=packages/data-layer/.coverage uv run pytest packages/data-layer/tests/unit -m unit --tb=short --cov=packages/data-layer/src --cov-report=term-missing --cov-report=xml:packages/data-layer/coverage.xml --cov-fail-under=80 --junitxml=packages/data-layer/junit.xml"
     },
     "format": {
       "command": "uv run ruff format packages/data-layer"

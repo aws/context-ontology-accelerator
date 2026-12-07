@@ -26,13 +26,18 @@ import logging
 import os
 import time
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, TypedDict
 
 import boto3
 from opensearchpy import AWSV4SignerAuth, OpenSearch, RequestsHttpConnection
 from opensearchpy.exceptions import RequestError
 
 from coa_common.opensearch.retry import bulk_with_retry, oss_retry
+
+
+class _TransportRetryOptions(TypedDict, total=False):
+    max_retries: int
+
 
 log = logging.getLogger(__name__)
 
@@ -99,6 +104,17 @@ _TEXT_FIELDS = (
 # that resolves to NMSLIB fails every filtered query with
 # "Engine [NMSLIB] does not support filters".
 _FILTER_CAPABLE_ENGINES = frozenset({"faiss", "lucene"})
+_FILTER_UNSUPPORTED_MARKER = "does not support filters"
+
+
+def knn_filter_unsupported(error_text: str) -> bool:
+    """Whether an OpenSearch error is an index refusing a filtered k-NN query.
+
+    Takes the error text so a caller behind the search proxy, which sees only the
+    proxy's message, can classify it too.
+    """
+    return _FILTER_UNSUPPORTED_MARKER in error_text.lower()
+
 
 # Explicit Faiss/HNSW method block. Requested by default so index creation does
 # not depend on the server's (observed-unstable) method-less default engine.
@@ -222,14 +238,15 @@ Transport = Callable[[str, str, dict], dict]
 class _RetryingIndices:
     """Proxy over ``client.indices`` that retries transient AOSS faults."""
 
-    def __init__(self, indices: Any):
+    def __init__(self, indices: Any, max_retries: int | None = None):
         self._indices = indices
+        self._max_retries = max_retries
 
     def __getattr__(self, name: str) -> Callable[..., Any]:
         target = getattr(self._indices, name)
 
         def _wrapped(*args: Any, **kwargs: Any) -> Any:
-            return oss_retry(f"indices.{name}", lambda: target(*args, **kwargs))
+            return oss_retry(f"indices.{name}", lambda: target(*args, **kwargs), max_retries=self._max_retries)
 
         return _wrapped
 
@@ -244,9 +261,10 @@ class _RetryingClient:
     ``.raw`` for helpers (e.g. ``opensearchpy.helpers.bulk``) that need it.
     """
 
-    def __init__(self, client: OpenSearch):
+    def __init__(self, client: OpenSearch, max_retries: int | None = None):
         self.raw = client
-        self.indices = _RetryingIndices(client.indices)
+        self.indices = _RetryingIndices(client.indices, max_retries)
+        self._max_retries = max_retries
 
     def __getattr__(self, name: str) -> Callable[..., Any]:
         target = getattr(self.raw, name)
@@ -254,12 +272,12 @@ class _RetryingClient:
             return target
 
         def _wrapped(*args: Any, **kwargs: Any) -> Any:
-            return oss_retry(name, lambda: target(*args, **kwargs))
+            return oss_retry(name, lambda: target(*args, **kwargs), max_retries=self._max_retries)
 
         return _wrapped
 
 
-def _build_signed_client(endpoint: str, region: str, timeout: int) -> OpenSearch:
+def _build_signed_client(endpoint: str, region: str, timeout: float, max_retries: int | None) -> OpenSearch:
     host = endpoint.replace("https://", "").replace("http://", "").rstrip("/")
     credentials = boto3.Session().get_credentials()
     if credentials is None:
@@ -268,7 +286,9 @@ def _build_signed_client(endpoint: str, region: str, timeout: int) -> OpenSearch
     # each request with current creds, so a cached client survives Fargate
     # task-role token rotation. Service must be "aoss" (defaults to "es").
     auth = AWSV4SignerAuth(credentials, region, _AOSS_SERVICE)
+    transport_retries: _TransportRetryOptions = {} if max_retries is None else {"max_retries": max_retries}
     return OpenSearch(
+        **transport_retries,
         hosts=[{"host": host, "port": 443}],
         http_auth=auth,
         use_ssl=True,
@@ -304,6 +324,8 @@ class AossVectorClient:
         region: AWS region for SigV4 signing (direct transport).
         dimensions: knn_vector dimension for ``build_index_mapping``.
         timeout: opensearch-py request timeout (seconds), direct transport.
+        max_retries: transient-fault retries per operation, here and in opensearch-py's transport; None keeps
+            ``OSS_MAX_RETRIES`` and opensearch-py's default.
         transport: optional search-only proxy callable. When set, the client
             never builds a signed opensearch-py client and write/admin ops raise.
     """
@@ -314,7 +336,8 @@ class AossVectorClient:
         endpoint: str = "",
         region: str = "us-east-1",
         dimensions: int = 1024,
-        timeout: int = 60,
+        timeout: float = 60,
+        max_retries: int | None = None,
         transport: Transport | None = None,
     ):
         """Configure the AOSS client for either direct or proxy transport (see class Args)."""
@@ -322,6 +345,7 @@ class AossVectorClient:
         self.region = region
         self.dimensions = dimensions
         self.timeout = timeout
+        self.max_retries = max_retries
         self._transport = transport
         self._client: _RetryingClient | None = None
         self._ensured_indices: set[str] = set()
@@ -338,7 +362,9 @@ class AossVectorClient:
         if self._client is None:
             if not self.endpoint:
                 raise RuntimeError("AOSS endpoint not set — configure the collection endpoint")
-            self._client = _RetryingClient(_build_signed_client(self.endpoint, self.region, self.timeout))
+            self._client = _RetryingClient(
+                _build_signed_client(self.endpoint, self.region, self.timeout, self.max_retries), self.max_retries
+            )
         return self._client
 
     def raw_client(self):
@@ -660,6 +686,39 @@ class AossVectorClient:
         if clause is not None:
             knn["filter"] = clause
         body: dict[str, Any] = {"size": top_k, "query": {"knn": {"embedding": knn}}}
+        if source is not None:
+            body["_source"] = source
+        resp = self._search(index, body)
+        return [{**h.get("_source", {}), "_score": h.get("_score"), "_id": h.get("_id")} for h in _hits(resp)]
+
+    def exact_knn_search(
+        self,
+        index: str,
+        vector: list[float],
+        *,
+        top_k: int = 10,
+        filters: list[dict],
+        source: list[str] | bool | None = None,
+    ) -> list[dict]:
+        """Exact k-NN over the documents matching ``filters``, for an index that refuses ``knn.filter``.
+
+        The ``knn_score`` script scores every matching document whatever the
+        index's engine (an NMSLIB index refuses ``knn.filter``) and gives
+        the same ``l2`` score as the approximate query. The cost grows with the
+        number of matching documents. Same return shape as :meth:`knn_search`.
+        """
+        if len(vector) < self.dimensions:
+            vector = list(vector) + [0.0] * (self.dimensions - len(vector))
+        script_score = {
+            "query": _filter_clause(filters),
+            "script": {
+                "source": "knn_score",
+                "lang": "knn",
+                "params": {"field": "embedding", "query_value": vector, "space_type": "l2"},
+            },
+        }
+        # A top-level ``bool``: the only query shapes the search proxy accepts are knn, bool and match_all.
+        body: dict[str, Any] = {"size": top_k, "query": {"bool": {"must": [{"script_score": script_score}]}}}
         if source is not None:
             body["_source"] = source
         resp = self._search(index, body)

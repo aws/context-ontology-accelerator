@@ -219,7 +219,7 @@ cleanly and then fail every query against a connector that only answers to `sale
 
 ## Driver licence
 
-**This connector bundles `com.databricks:databricks-jdbc:3.4.2`, which is Apache-2.0 licensed and may
+**This connector bundles `com.databricks:databricks-jdbc:3.4.6`, which is Apache-2.0 licensed and may
 be redistributed in a Lambda deployment package.**
 
 Read that version number carefully, because Databricks publishes **two different drivers under the
@@ -234,9 +234,9 @@ same `groupId` *and* the same `artifactId`**, distinguishable only by version:
 a well-meaning dependency bump could cross between them without anyone noticing. The version is
 pinned in a named property in `pom.xml` with that warning attached.
 
-Verified from the artifacts themselves, not from documentation: the `3.4.2` POM declares
+Verified from the artifacts themselves, not from documentation: the `3.4.6` POM declares
 `Apache License, Version 2.0` and points at the GitHub repository; the `2.7.3` POM declares
-`Databricks JDBC Driver License`. The `3.4.2` jar contains no Simba code and relocates every bundled
+`Databricks JDBC Driver License`. The `3.4.6` jar contains no Simba code and relocates every bundled
 dependency under `com.databricks.internal.*`, so it introduces no class conflicts with the federation
 SDK's Arrow.
 

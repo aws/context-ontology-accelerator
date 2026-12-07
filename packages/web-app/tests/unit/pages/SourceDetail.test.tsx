@@ -17,11 +17,13 @@ const mockUseGetSourceScanJob = vi.fn();
 const mockUseListSourceScanJobs = vi.fn();
 const mockUsePutSourceRescanSchedule = vi.fn();
 const mockUsePutSourceEventRescan = vi.fn();
+const mockUseStopIngestion = vi.fn();
 
 vi.mock("@api-hooks", () => ({
   useGetSource: (...args: unknown[]) => mockUseGetSource(...args),
   useDeleteSource: (...args: unknown[]) => mockUseDeleteSource(...args),
   useRescanSource: (...args: unknown[]) => mockUseRescanSource(...args),
+  useStopIngestion: (...args: unknown[]) => mockUseStopIngestion(...args),
   useListSourceTables: (...args: unknown[]) => mockUseListSourceTables(...args),
   useApproveSource: (...args: unknown[]) => mockUseApproveSource(...args),
   useRejectSource: (...args: unknown[]) => mockUseRejectSource(...args),
@@ -57,6 +59,9 @@ vi.mock("@coa/control-plane-client", () => ({
     APPROVAL_FAILED: "APPROVAL_FAILED",
     REJECTION_FAILED: "REJECTION_FAILED",
     DELETING: "DELETING",
+    STOPPING: "STOPPING",
+    SCAN_STOPPED: "SCAN_STOPPED",
+    STOP_FAILED: "STOP_FAILED",
   },
 }));
 
@@ -133,6 +138,12 @@ function setupBaseMocks(
     mutate: vi.fn(),
     isPending: false,
     error: null,
+  });
+  mockUseStopIngestion.mockReturnValue({
+    mutate: vi.fn(),
+    isPending: false,
+    error: null,
+    reset: vi.fn(),
   });
   mockUseListSourceTables.mockReturnValue({
     data: { items: tables },
@@ -253,12 +264,13 @@ describe("SourceDetail", () => {
   it("disables Approve source and Reject source when no tables are scanned", () => {
     setupBaseMocks({ status: "PENDING_REVIEW", tablesDiscovered: 0 });
     renderDetail();
+    // Disabled with a reason: still focusable, marked aria-disabled.
     expect(
       screen.getByRole("button", { name: /approve source/i }),
-    ).toBeDisabled();
+    ).toHaveAttribute("aria-disabled", "true");
     expect(
       screen.getByRole("button", { name: /reject source/i }),
-    ).toBeDisabled();
+    ).toHaveAttribute("aria-disabled", "true");
   });
 
   it("enables Approve source when tables exist and status is reviewable", () => {
@@ -289,19 +301,20 @@ describe("SourceDetail", () => {
     renderDetail();
 
     const approve = screen.getByRole("button", { name: /approve source/i });
-    expect(
-      screen.queryByText(/pending tables and columns/i),
-    ).not.toBeInTheDocument();
+    // The hint is always the button's accessible description; hovering also
+    // shows it as a tooltip, which leaves again on mouse leave.
+    expect(approve).toHaveAccessibleDescription(
+      /approves all pending tables and columns/i,
+    );
+    const shown = () =>
+      screen.queryAllByText(/approves all pending tables and columns/i).length;
+    expect(shown()).toBe(1);
 
     fireEvent.mouseEnter(approve.parentElement!);
-    expect(
-      screen.getByText(/approves all pending tables and columns/i),
-    ).toBeInTheDocument();
+    expect(shown()).toBe(2);
 
     fireEvent.mouseLeave(approve.parentElement!);
-    expect(
-      screen.queryByText(/pending tables and columns/i),
-    ).not.toBeInTheDocument();
+    expect(shown()).toBe(1);
   });
 
   it("displays scan error message when status is SCAN_FAILED", () => {

@@ -18,7 +18,10 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
 
-import coa_sources.database.secret_binding as _sb
+# The implementation now lives in coa_common.secret_binding (so the serve runtime,
+# which depends on coa-common and not coa-sources, can enforce the same rule).
+# coa_sources.database.secret_binding re-exports it; patch it where it is defined.
+import coa_common.secret_binding as _sb
 
 _ACCOUNT = "111122223333"
 _NS = "550e8400-e29b-41d4-a716-446655440000"
@@ -140,6 +143,55 @@ def test_botocore_error_fails_closed(monkeypatch):
     assert not _sb.check_secret_namespace_binding(_IN_ACCT_ARN, _NS).ok
 
 
+@pytest.mark.parametrize(
+    ("code", "http_status", "retryable"),
+    [
+        ("ThrottlingException", 400, True),
+        ("InternalServiceError", 500, True),
+        ("RequestTimeout", 408, True),
+        ("SomeUnmappedError", 503, True),  # a bare 5xx is transient even when the code is unknown
+        ("AccessDeniedException", 400, False),
+        ("ResourceNotFoundException", 400, False),
+        ("UnrecognizedClientException", 400, False),
+    ],
+    ids=["throttling", "internal-5xx", "request-timeout", "unknown-5xx", "access-denied", "not-found", "other-4xx"],
+)
+def test_describe_secret_error_retryable_only_when_transient(monkeypatch, code, http_status, retryable):
+    """A DescribeSecret that could not READ the tag is retryable ONLY for a transient
+    hiccup (throttle, 5xx, request timeout).
+
+    A definite refusal (AccessDenied, ResourceNotFound, any other 4xx) is NOT
+    retryable, so a scan clears `queryable` and registration 400s; a transient one
+    is, so the source is left alone and the next scan/request can succeed unchanged.
+    Either way the reason stays `unverifiable`.
+    """
+
+    def _raise(arn: str, region: str) -> dict[str, str]:
+        raise ClientError(
+            {"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": http_status}},
+            "DescribeSecret",
+        )
+
+    monkeypatch.setattr(_sb, "describe_secret_tags", _raise)
+    verdict = _sb.check_secret_namespace_binding(_IN_ACCT_ARN, _NS)
+    assert not verdict.ok
+    assert verdict.reason == "unverifiable"
+    assert verdict.retryable is retryable
+
+
+def test_botocore_error_is_retryable(monkeypatch):
+    """A network/endpoint failure (BotoCoreError) is a transient hiccup, so it is
+    retryable and must not be read as a revocation."""
+
+    def _raise(arn: str, region: str) -> dict[str, str]:
+        raise BotoCoreError()
+
+    monkeypatch.setattr(_sb, "describe_secret_tags", _raise)
+    verdict = _sb.check_secret_namespace_binding(_IN_ACCT_ARN, _NS)
+    assert not verdict.ok and verdict.reason == "unverifiable"
+    assert verdict.retryable is True
+
+
 def test_cross_account_skips_the_tag_lookup(monkeypatch):
     calls = _tags(monkeypatch, {})
     verdict = _sb.check_secret_namespace_binding(_CROSS_ACCT_ARN, _NS)
@@ -174,7 +226,18 @@ def test_absent_secret_is_a_noop(monkeypatch):
 
 def test_require_raises_on_refusal(monkeypatch):
     _tags(monkeypatch, {_sb.NAMESPACE_TAG_KEY: _OTHER_NS})
-    with pytest.raises(RuntimeError, match="not bound to namespace"):
+    with pytest.raises(_sb.SecretNamespaceBindingError, match="not bound to namespace") as excinfo:
+        _sb.require_secret_namespace_binding(_IN_ACCT_ARN, _NS, "DS#abc")
+    # Carries the verdict so a caller can tell a refusal (clear queryable) from a
+    # retryable hiccup (leave the row as it is).
+    assert excinfo.value.verdict.reason == "not-listed"
+    assert excinfo.value.verdict.retryable is False
+
+
+def test_require_error_is_a_runtimeerror(monkeypatch):
+    # Subclass of RuntimeError so the scan pipeline's generic handling is unchanged.
+    _tags(monkeypatch, {_sb.NAMESPACE_TAG_KEY: _OTHER_NS})
+    with pytest.raises(RuntimeError):
         _sb.require_secret_namespace_binding(_IN_ACCT_ARN, _NS, "DS#abc")
 
 

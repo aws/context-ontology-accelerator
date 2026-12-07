@@ -38,10 +38,12 @@ class FakeVectorRetriever:
         *,
         raises: Exception | None = None,
         dropped_anonymous_chunks: int = 0,
+        source_inventory_unavailable: bool = False,
     ) -> None:
         self._chunks = list(chunks) if chunks is not None else []
         self._raises = raises
         self._dropped_anonymous_chunks = dropped_anonymous_chunks
+        self._source_inventory_unavailable = source_inventory_unavailable
         self.calls: list[dict] = []
 
     async def search(self, embedding, namespace, *, top_k=10):
@@ -51,6 +53,7 @@ class FakeVectorRetriever:
         return ChunkSearchResults(
             list(self._chunks),
             dropped_anonymous_chunks=self._dropped_anonymous_chunks,
+            source_inventory_unavailable=self._source_inventory_unavailable,
         )
 
 
@@ -213,6 +216,14 @@ class TestDegradedNeverRaises:
         assert "error" in out.detail
         assert "RuntimeError" in out.detail
         assert out.degraded_reason == "error"
+
+    async def test_invoke_unreadable_source_list_is_degraded(self):
+        tool = VectorSearchTool(FakeVectorRetriever(source_inventory_unavailable=True), FakeEmbedClient())
+
+        out = await tool.invoke(namespace="ns", embedding=[0.1])
+
+        assert out.chunks == ()
+        assert out.degraded_reason == "source_inventory_unavailable"
 
     async def test_embed_error_surfaces_as_degraded(self):
         embed = FakeEmbedClient(raises=ValueError("no embedding in response"))

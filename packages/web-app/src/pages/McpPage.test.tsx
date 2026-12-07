@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import React from "react";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 import { RuntimeConfigContext } from "@components/RuntimeContext";
 import type { RuntimeContext } from "@components/RuntimeContext";
 import { McpPage } from "./McpPage";
+import { LocaleProvider } from "../i18n/LocaleProvider";
 
 // McpPage reads the active namespace via useCurrentNamespace (router + data
 // hooks under the hood). Mock it so the page can render without a full
@@ -48,6 +51,7 @@ beforeEach(() => {
   );
 });
 afterEach(() => {
+  window.localStorage.removeItem("scl.locale");
   vi.unstubAllGlobals();
 });
 
@@ -61,6 +65,51 @@ const baseCtx: RuntimeContext = {
   },
 };
 
+/** The generated config's autoApprove list, narrowed from the parsed JSON (empty when absent or malformed). */
+function autoApproveOf(parsed: unknown): string[] {
+  const field = (value: unknown, key: string): unknown =>
+    typeof value === "object" && value !== null && key in value
+      ? Object.entries(value).find(([k]) => k === key)?.[1]
+      : undefined;
+  const list = field(field(field(parsed, "mcpServers"), "coa"), "autoApprove");
+  return Array.isArray(list)
+    ? list.filter((item): item is string => typeof item === "string")
+    : [];
+}
+
+const SERVER_PY = join(__dirname, "../../../mcp-server/src/coa_mcp/server.py");
+
+/** The metric tools server.py lists in METRIC_<group>_TOOLS. */
+function metricTools(src: string, group: "READ" | "WRITE"): string[] {
+  const block = src.match(
+    new RegExp(`^METRIC_${group}_TOOLS = \\(([\\s\\S]*?)\\n\\)`, "m"),
+  );
+  if (!block) throw new Error(`METRIC_${group}_TOOLS not found in server.py`);
+  return [...block[1].matchAll(/^\s*(\w+),/gm)].map((m) => m[1]);
+}
+
+/** The tools packages/mcp-server can register: its @mcp.tool() functions and both metric tool lists, sorted. */
+function serverTools(): string[] {
+  const src = readFileSync(SERVER_PY, "utf8");
+  const decorated = [
+    ...src.matchAll(/^@mcp\.tool\([^\n]*\)\n(?:async )?def (\w+)/gm),
+  ].map((m) => m[1]);
+  return [
+    ...decorated,
+    ...metricTools(src, "READ"),
+    ...metricTools(src, "WRITE"),
+  ].sort();
+}
+
+/** The tools that change a namespace: registered only with mcp_metric_write_tools, never auto-approved. */
+const WRITE_TOOLS = [
+  "create_metric",
+  "update_metric",
+  "import_metric_model",
+  "delete_metric",
+  "delete_segment",
+];
+
 function renderPage(ctx: RuntimeContext | undefined) {
   return render(
     <RuntimeConfigContext.Provider value={ctx}>
@@ -71,7 +120,10 @@ function renderPage(ctx: RuntimeContext | undefined) {
 
 describe("McpPage", () => {
   describe("when mcpRuntimeArn is configured", () => {
-    const ctx: RuntimeContext = { ...baseCtx, mcpRuntimeArn: arn };
+    const ctx: RuntimeContext = {
+      ...baseCtx,
+      mcpRuntimeArn: arn,
+    };
 
     it("renders the AgentCore endpoint URL built from the ARN + region", () => {
       renderPage(ctx);
@@ -82,21 +134,49 @@ describe("McpPage", () => {
       ).toBeInTheDocument();
     });
 
-    it("lists every MCP tool the server exposes", () => {
+    it("lists every MCP tool the server registers, and no other", () => {
       renderPage(ctx);
-      for (const tool of [
-        "list_metrics",
-        "describe_schema",
-        "query",
-        "translate_sparql",
-        "rag_retrieval",
-        "graph_traversal",
-      ]) {
+      const tools = serverTools();
+      expect(
+        screen.getByText(`Available tools (${tools.length})`),
+      ).toBeInTheDocument();
+      for (const tool of tools)
         expect(screen.getAllByText(tool).length).toBeGreaterThanOrEqual(1);
+    });
+
+    it("labels exactly the server's opt-in write tools as opt-in", () => {
+      expect(
+        metricTools(readFileSync(SERVER_PY, "utf8"), "WRITE").sort(),
+      ).toEqual([...WRITE_TOOLS].sort());
+      renderPage(ctx);
+      for (const tool of serverTools()) {
+        const row = screen
+          .getAllByText(tool)
+          .map((cell) => cell.closest("tr"))
+          .find((tr): tr is HTMLTableRowElement => tr !== null);
+        expect(row).toBeDefined();
+        const label = WRITE_TOOLS.includes(tool)
+          ? "Opt-in: only with mcp_metric_write_tools"
+          : "Always";
+        expect(row?.textContent).toContain(label);
       }
     });
 
-    it("renders the three setup step headings", () => {
+    it("never auto-approves a tool that writes", () => {
+      const { container } = renderPage(ctx);
+      const config = Array.from(container.querySelectorAll("pre, code"))
+        .map((node) => node.textContent ?? "")
+        .find((text) => text.includes("autoApprove"));
+      expect(config).toBeDefined();
+      const autoApprove = autoApproveOf(JSON.parse(config ?? "{}"));
+      expect(autoApprove).toContain("compile_metrics");
+      expect(autoApprove).toContain("get_metric");
+      expect(autoApprove).toContain("list_namespaces");
+      for (const write of WRITE_TOOLS) expect(autoApprove).not.toContain(write);
+      expect([...autoApprove, ...WRITE_TOOLS].sort()).toEqual(serverTools());
+    });
+
+    it("leads with 'Add the MCP server' as the primary action in do-order", () => {
       renderPage(ctx);
       expect(
         screen.getByText("2. Add the MCP server to your client"),
@@ -242,5 +322,45 @@ describe("McpPage", () => {
         screen.getByText(/MCP endpoint not configured/i),
       ).toBeInTheDocument();
     });
+  });
+});
+
+describe("MCP metric terminology", () => {
+  it("has no governed metric wording in its rendered text or accessible labels", () => {
+    const { container } = renderPage({
+      ...baseCtx,
+      mcpRuntimeArn: arn,
+    });
+    expect(container).not.toHaveTextContent(/governed/i);
+    for (const element of container.querySelectorAll("[aria-label]")) {
+      expect(element.getAttribute("aria-label")).not.toMatch(/governed/i);
+    }
+    for (const text of [
+      "List metric definitions in the namespace.",
+      "Create a metric definition in the namespace.",
+      "Show the SQL or SPARQL a metric call would run, without running it.",
+      "A working setup returns a list of metrics for the namespace you chose.",
+    ])
+      expect(screen.getByText(text)).toBeInTheDocument();
+  });
+
+  it("translates the metric descriptions and verification advice into Japanese", async () => {
+    window.localStorage.setItem("scl.locale", "ja");
+    render(
+      <LocaleProvider>
+        <RuntimeConfigContext.Provider
+          value={{ ...baseCtx, mcpRuntimeArn: arn }}
+        >
+          <McpPage />
+        </RuntimeConfigContext.Provider>
+      </LocaleProvider>,
+    );
+    for (const text of [
+      "名前空間内のメトリクス定義を一覧表示します。",
+      "名前空間にメトリクス定義を作成します。",
+      "メトリクス呼び出しが実行する SQL または SPARQL を、実行せずに表示します。",
+      "設定が正しく動作すると、選択した名前空間のメトリクス一覧が返されます。",
+    ])
+      expect(await screen.findByText(text)).toBeInTheDocument();
   });
 });

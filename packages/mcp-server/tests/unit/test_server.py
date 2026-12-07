@@ -8,8 +8,10 @@ Backend clients and delegates are mocked, so no network calls are made.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
+from typing import Any
 
 import jwt
 import pytest
@@ -23,6 +25,11 @@ from .conftest import _TEST_AUDIENCE, _TEST_ISSUER, _TEST_KID, _private_key, cre
 # Stands in for the policy text ``_evaluate_cedar`` returns on allow. It is not
 # valid Cedar, so every follow-up schema-view evaluation denies (fail closed).
 _NO_POLICY_TEXT = "// stub policy text"
+
+
+def _payload(result: Any) -> dict[str, Any]:
+    """Return the caller-visible payload from a tool result."""
+    return json.loads(result.content[0].text)
 
 
 class _FakeRequest:
@@ -53,6 +60,30 @@ class _BadCtx:
         raise AttributeError("no request context")
 
 
+class _NotificationCtx:
+    """Fake FastMCP context that records lifecycle notifications."""
+
+    def __init__(self, *, fail_progress: bool = False, fail_log: bool = False) -> None:
+        self.events: list[tuple] = []
+        self.fail_progress = fail_progress
+        self.fail_log = fail_log
+
+    async def report_progress(self, progress: float, total: float | None = None, message: str | None = None) -> None:
+        self.events.append(("progress", progress, total, message))
+        if self.fail_progress:
+            raise RuntimeError("sensitive progress failure")
+
+    async def info(self, message: str, **extra: Any) -> None:
+        self.events.append(("info", message, extra))
+        if self.fail_log:
+            raise RuntimeError("sensitive log failure")
+
+    async def debug(self, message: str, **extra: Any) -> None:
+        self.events.append(("debug", message, extra))
+        if self.fail_log:
+            raise RuntimeError("sensitive log failure")
+
+
 @pytest.fixture(autouse=True)
 def _reset_singletons():
     """Reset lazy client singletons so each test starts clean."""
@@ -61,6 +92,139 @@ def _reset_singletons():
     yield
     server._lambda_client = None
     server._cm_client = None
+
+
+@pytest.mark.unit
+class TestExecutionLifecycle:
+    @pytest.mark.asyncio
+    async def test_wrapper_emits_neutral_start_and_finish_around_operation(self):
+        ctx = _NotificationCtx()
+
+        async def operation():
+            ctx.events.append(("operation",))
+            return {"ok": True}
+
+        result = await server._await_context_manager(ctx, "query", "corr-1", operation)
+
+        assert result == {"ok": True}
+        assert ctx.events == [
+            ("progress", 0.0, None, "query started (request corr-1)"),
+            ("info", "query started (request corr-1)", {}),
+            ("operation",),
+            ("progress", 1.0, None, "query finished (request corr-1)"),
+            ("debug", "query finished (request corr-1)", {}),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_notification_failures_are_independent_and_do_not_change_result(self, monkeypatch):
+        ctx = _NotificationCtx(fail_progress=True, fail_log=True)
+        warnings = []
+        monkeypatch.setattr(server.logger, "warning", lambda event, **fields: warnings.append((event, fields)))
+
+        async def operation():
+            return "semantic-result"
+
+        assert await server._await_context_manager(ctx, "rag_retrieval", "corr-2", operation) == "semantic-result"
+        assert [fields["notification"] for _, fields in warnings] == [
+            "progress",
+            "client_log",
+            "progress",
+            "client_log",
+        ]
+        assert all("sensitive" not in str(fields) for _, fields in warnings)
+
+    @pytest.mark.asyncio
+    async def test_ordinary_operation_error_gets_finish_then_same_exception(self):
+        ctx = _NotificationCtx()
+        expected = RuntimeError("backend")
+
+        async def operation():
+            raise expected
+
+        with pytest.raises(RuntimeError) as caught:
+            await server._await_context_manager(ctx, "translate_sparql", "corr-3", operation)
+
+        assert caught.value is expected
+        assert [event[0] for event in ctx.events] == ["progress", "info", "progress", "debug"]
+
+    @pytest.mark.asyncio
+    async def test_cancellation_propagates_without_finish(self):
+        ctx = _NotificationCtx()
+
+        async def operation():
+            raise asyncio.CancelledError
+
+        with pytest.raises(asyncio.CancelledError):
+            await server._await_context_manager(ctx, "graph_traversal", "corr-4", operation)
+
+        assert [event[0] for event in ctx.events] == ["progress", "info"]
+
+    @pytest.mark.asyncio
+    async def test_cancellation_during_start_notification_does_not_create_operation(self):
+        operation_created = False
+
+        class CancellingCtx(_NotificationCtx):
+            async def report_progress(
+                self, progress: float, total: float | None = None, message: str | None = None
+            ) -> None:
+                raise asyncio.CancelledError
+
+        async def operation():
+            nonlocal operation_created
+            operation_created = True
+
+        with pytest.raises(asyncio.CancelledError):
+            await server._await_context_manager(CancellingCtx(), "query", "corr-5", operation)
+
+        assert operation_created is False
+
+    @pytest.mark.parametrize(
+        ("tool_name", "delegate_name", "arguments", "delegate_result"),
+        [
+            ("query", "execute_query", ("question", "sales"), {"result": {}}),
+            (
+                "translate_sparql",
+                "execute_translate_sparql",
+                ("question", "sales"),
+                {"sparqlQuery": "SELECT ?s WHERE {}", "confidence": {"score": 1.0}},
+            ),
+            ("rag_retrieval", "execute_rag_retrieval", ("question", "sales"), {"chunks": []}),
+            (
+                "graph_traversal",
+                "execute_graph_traversal",
+                ("urn:c:1", "sales"),
+                {"entities": [], "relationships": []},
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_handler_uses_one_correlation_id_for_delegate_notifications_and_audit(
+        self, monkeypatch, _local_dev, tool_name, delegate_name, arguments, delegate_result
+    ):
+        ctx = _NotificationCtx()
+        captured: dict[str, Any] = {}
+        audits: list[dict[str, Any]] = []
+
+        async def delegate(*args, **kwargs):
+            captured["request_id"] = kwargs["request_id"]
+            ctx.events.append(("delegate",))
+            return delegate_result
+
+        monkeypatch.setattr(server, "uuid4", lambda: "corr-handler")
+        monkeypatch.setattr(server.execution, delegate_name, delegate)
+        monkeypatch.setattr(server, "log_tool_invocation", lambda *args, **kwargs: audits.append(kwargs))
+
+        await getattr(server, tool_name)(ctx, *arguments)
+
+        assert captured["request_id"] == "corr-handler"
+        assert ctx.events == [
+            ("progress", 0.0, None, f"{tool_name} started (request corr-handler)"),
+            ("info", f"{tool_name} started (request corr-handler)", {}),
+            ("delegate",),
+            ("progress", 1.0, None, f"{tool_name} finished (request corr-handler)"),
+            ("debug", f"{tool_name} finished (request corr-handler)", {}),
+        ]
+        assert audits[-1]["correlation_id"] == "corr-handler"
 
 
 def _serve_profile(namespace: str = "sales", allowed_metrics: list[str] | None = None):
@@ -75,6 +239,151 @@ def _serve_profile(namespace: str = "sales", allowed_metrics: list[str] | None =
         column_denylist={},
         allowed_metrics=allowed_metrics,
     )
+
+
+def _namespace_caller(**claim_overrides):
+    claims = {"email": "alice@example.com", **claim_overrides}
+    return server.CallerIdentity(
+        user_id="subject-1",
+        agent_id=claims.get("agent_id") or claims.get("client_id"),
+        namespaces=[],
+        roles=["analysts"],
+        raw_claims=claims,
+        email="alice@example.com",
+    )
+
+
+@pytest.mark.unit
+class TestListNamespacesTool:
+    def test_context_uses_email_and_persisted_roles_only(self, monkeypatch):
+        captured = {}
+
+        def resolve_profile(**kwargs):
+            captured.update(kwargs)
+            return _serve_profile()
+
+        monkeypatch.setattr("coa_serve.role_resolver.resolve_profile", resolve_profile)
+        context = server._direct_user_namespace_context(_namespace_caller())
+        assert captured == {
+            "user_id": "alice@example.com",
+            "email": "",
+            "groups": ["analysts"],
+            "namespace": "",
+        }
+        assert context["userId"] == "alice@example.com"
+        assert context["sub"] == "subject-1"
+        assert context["globalRoles"] == "data-viewer"
+
+    @pytest.mark.parametrize("claim", ["agent_id", "agentIdentity"])
+    def test_explicit_agent_assertion_fails_closed(self, monkeypatch, claim):
+        monkeypatch.setattr(
+            "coa_serve.role_resolver.resolve_profile",
+            lambda **kwargs: pytest.fail("role lookup must not run"),
+        )
+        with pytest.raises(server.ClaimsExtractionError):
+            server._direct_user_namespace_context(_namespace_caller(**{claim: "agent-1"}))
+
+    def test_oauth_client_identity_remains_direct_user(self, monkeypatch):
+        monkeypatch.setattr("coa_serve.role_resolver.resolve_profile", lambda **kwargs: _serve_profile())
+        context = server._direct_user_namespace_context(_namespace_caller(client_id="mcp-client"))
+        assert context["userId"] == "alice@example.com"
+
+    def test_missing_email_fails_closed(self, monkeypatch):
+        caller = _namespace_caller()
+        caller = server.CallerIdentity(
+            caller.user_id,
+            caller.agent_id,
+            caller.namespaces,
+            caller.roles,
+            {},
+            "",
+        )
+        monkeypatch.setattr(
+            "coa_serve.role_resolver.resolve_profile",
+            lambda **kwargs: pytest.fail("role lookup must not run"),
+        )
+        with pytest.raises(server.ClaimsExtractionError):
+            server._direct_user_namespace_context(caller)
+
+    @pytest.mark.asyncio
+    async def test_returns_selection_neutral_authorized_page(self, monkeypatch):
+        caller = _namespace_caller()
+        captured = {}
+        monkeypatch.setattr(server, "_extract_bearer_token", lambda ctx: "token")
+        monkeypatch.setattr(server, "extract_caller_identity", lambda header: caller)
+        monkeypatch.setattr(
+            server,
+            "_direct_user_namespace_context",
+            lambda identity: {"userId": "alice@example.com"},
+        )
+        monkeypatch.setattr(server, "_get_lambda_client", lambda: object())
+        monkeypatch.setattr(server, "log_tool_invocation", lambda *args, **kwargs: None)
+
+        async def delegate(*args, **kwargs):
+            captured.update(kwargs)
+            return {"namespaces": [{"namespaceId": "ns-1", "name": "sales"}], "nextToken": "cursor"}
+
+        monkeypatch.setattr(server.discovery, "list_namespaces", delegate)
+        result = await server.list_namespaces(_FakeCtx("Bearer token"), maxResults=10)
+        payload = _payload(result)
+        assert result.isError is False
+        assert payload["state"] == "OK"
+        assert payload["namespaces"][0]["namespaceId"] == "ns-1"
+        assert "selected" not in payload
+        assert "default" not in payload
+        assert captured["max_results"] == 10
+        assert captured["authorizer_context"] == {"userId": "alice@example.com"}
+
+    @pytest.mark.asyncio
+    async def test_registered_with_read_only_open_world_annotations(self):
+        tool = next(tool for tool in await server.mcp.list_tools() if tool.name == "list_namespaces")
+        assert tool.annotations is not None
+        assert tool.annotations.readOnlyHint is True
+        assert tool.annotations.openWorldHint is True
+
+    @pytest.mark.asyncio
+    async def test_role_read_failure_is_sanitized_service_failure(self, monkeypatch):
+        caller = _namespace_caller()
+        diagnostics = {}
+        monkeypatch.setattr(server, "_extract_bearer_token", lambda ctx: "token")
+        monkeypatch.setattr(server, "extract_caller_identity", lambda header: caller)
+        monkeypatch.setattr(
+            server,
+            "_direct_user_namespace_context",
+            lambda identity: (_ for _ in ()).throw(server.NamespaceRoleResolutionError("sensitive role failure")),
+        )
+        monkeypatch.setattr(server, "log_tool_invocation", lambda *args, **kwargs: None)
+        monkeypatch.setattr(server.logger, "warning", lambda event, **kwargs: diagnostics.update(event=event, **kwargs))
+
+        result = await server.list_namespaces(_FakeCtx("Bearer token"))
+
+        assert result.structuredContent["result"]["code"] == "SERVICE_UNAVAILABLE"
+        assert "sensitive role failure" not in result.content[0].text
+        assert diagnostics["boundary"] == "role_resolution"
+        assert diagnostics["correlation_id"] == result.structuredContent["result"]["correlationId"]
+
+    @pytest.mark.asyncio
+    async def test_backend_failure_retains_safe_diagnostics(self, monkeypatch):
+        caller = _namespace_caller()
+        diagnostics = {}
+        monkeypatch.setattr(server, "_extract_bearer_token", lambda ctx: "token")
+        monkeypatch.setattr(server, "extract_caller_identity", lambda header: caller)
+        monkeypatch.setattr(server, "_direct_user_namespace_context", lambda identity: {"userId": caller.email})
+        monkeypatch.setattr(server, "_get_lambda_client", lambda: object())
+        monkeypatch.setattr(server, "log_tool_invocation", lambda *args, **kwargs: None)
+        monkeypatch.setattr(server.logger, "warning", lambda event, **kwargs: diagnostics.update(event=event, **kwargs))
+
+        async def unavailable(*args, **kwargs):
+            raise server.LambdaApiError(503, "sensitive backend body")
+
+        monkeypatch.setattr(server.discovery, "list_namespaces", unavailable)
+        result = await server.list_namespaces(_FakeCtx("Bearer token"))
+
+        assert result.structuredContent["result"]["code"] == "SERVICE_UNAVAILABLE"
+        assert "sensitive backend body" not in result.content[0].text
+        assert diagnostics["boundary"] == "lambda_api"
+        assert diagnostics["status"] == 503
+        assert diagnostics["correlation_id"] == result.structuredContent["result"]["correlationId"]
 
 
 @pytest.mark.unit
@@ -122,6 +431,7 @@ class TestBuildAuthorizerContext:
         assert ctx["userId"] == "alice"
         assert ctx["email"] == "alice@example.com"
         assert ctx["groups"] == "viewer,editor"
+        assert ctx["groupsJson"] == '["viewer","editor"]'
         assert ctx["globalRoles"] == "data-viewer"
 
     def test_email_falls_back_to_user_id(self):
@@ -229,11 +539,17 @@ class TestClientSingletons:
 
 
 @pytest.fixture
-def _local_dev(monkeypatch):
+def _local_dev(monkeypatch, request):
     """Run tools in local-dev (auth-disabled) mode with a mocked Lambda client."""
     monkeypatch.setattr(server.config, "auth_enabled", False)
     monkeypatch.setattr(server, "_get_lambda_client", lambda: object())
     monkeypatch.setattr(server, "_get_cm_client", lambda: object())
+    if request.cls and request.cls.__name__ in {"TestListMetricsTool", "TestDescribeSchemaTool"}:
+        # Adapter tests use a trusted identity; no-identity refusal is tested separately against the real helper.
+        async def resolved(*args, **kwargs):
+            return server.CallerIdentity("alice", None, ["sales"], ["viewer"], {}), {"namespace": "sales"}
+
+        monkeypatch.setattr(server, "_resolve_caller_and_profile", resolved)
 
 
 @pytest.mark.unit
@@ -245,12 +561,15 @@ class TestListMetricsTool:
 
         monkeypatch.setattr(server.discovery, "list_metrics", fake_delegate)
         out = await server.list_metrics(None, "sales")
-        parsed = json.loads(out)
+        parsed = json.loads(out.content[0].text)
+        assert out.structuredContent == {"result": parsed}
+        assert out.isError is False
+        assert parsed["state"] == "OK"
         assert parsed["metrics"][0]["name"] == "Revenue"
         assert parsed["namespace"] == "sales"
 
     @pytest.mark.asyncio
-    async def test_local_dev_passes_no_authorizer_context(self, monkeypatch, _local_dev):
+    async def test_authenticated_caller_passes_authorizer_context(self, monkeypatch, _local_dev):
         captured: dict = {}
 
         async def fake_delegate(lc, ns, token, **kwargs):
@@ -259,7 +578,7 @@ class TestListMetricsTool:
 
         monkeypatch.setattr(server.discovery, "list_metrics", fake_delegate)
         await server.list_metrics(None, "sales")
-        assert captured["authorizer_context"] is None
+        assert captured["authorizer_context"]["userId"] == "alice"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -277,7 +596,9 @@ class TestListMetricsTool:
         monkeypatch.setattr(server, "_get_lambda_client", lambda: object())
         monkeypatch.setattr(server, "_extract_bearer_token", lambda ctx: "tok")
 
-        async def fake_resolve(namespace_id, ctx, cedar_action=None):
+        async def fake_resolve(
+            namespace_id, ctx, cedar_action=None, cedar_resource_type=None, require_metric_identity=False
+        ):
             caller = server.CallerIdentity(
                 user_id="u@example.com", agent_id=None, namespaces=[namespace_id], roles=[], raw_claims={}
             )
@@ -302,8 +623,14 @@ class TestListMetricsTool:
     @pytest.mark.asyncio
     async def test_auth_error_maps_to_value_error(self, monkeypatch):
         monkeypatch.setattr(server.config, "auth_enabled", True)
-        with pytest.raises(ValueError, match="Missing Authorization header"):
-            await server.list_metrics(_FakeCtx(None), "sales")
+        result = await server.list_metrics(_FakeCtx(None), "sales")
+        assert result.isError is True
+        assert result.structuredContent == {
+            "result": {
+                "code": "AUTHENTICATION_REQUIRED",
+                "message": "Authentication is required.",
+            }
+        }
 
     @pytest.mark.asyncio
     async def test_backend_error_reraised(self, monkeypatch, _local_dev):
@@ -311,8 +638,10 @@ class TestListMetricsTool:
             raise RuntimeError("lambda exploded")
 
         monkeypatch.setattr(server.discovery, "list_metrics", boom)
-        with pytest.raises(RuntimeError, match="lambda exploded"):
-            await server.list_metrics(None, "sales")
+        result = await server.list_metrics(None, "sales")
+        assert result.isError is True
+        assert result.structuredContent["result"]["code"] == "INTERNAL_ERROR"
+        assert "lambda exploded" not in result.content[0].text
 
     @pytest.mark.asyncio
     async def test_auth_enabled_builds_authorizer_context(self, monkeypatch):
@@ -351,6 +680,20 @@ class TestListMetricsTool:
         await server.list_metrics(None, "sales", nextToken="cursor-abc")
         assert captured["next_token"] == "cursor-abc"
         assert "status" not in captured
+        assert captured["view"] is None
+
+    @pytest.mark.asyncio
+    async def test_forwards_view(self, monkeypatch, _local_dev):
+        captured: dict = {}
+
+        async def fake_delegate(lc, ns, token, **kwargs):
+            captured.update(kwargs)
+            return {"models": []}
+
+        monkeypatch.setattr(server.discovery, "list_metrics", fake_delegate)
+        result = await server.list_metrics(None, "sales", view="models")
+        assert captured["view"] == "models"
+        assert result.structuredContent["result"] == {"models": [], "state": "EMPTY"}
 
     @pytest.mark.asyncio
     async def test_metric_label_reaches_the_tool_output(self, monkeypatch, _local_dev):
@@ -360,7 +703,8 @@ class TestListMetricsTool:
             return {"metrics": [{"name": "revenue_total", "label": "売上合計"}, {"name": "order_count"}]}
 
         monkeypatch.setattr(server.discovery, "list_metrics", fake_delegate)
-        parsed = json.loads(await server.list_metrics(None, "sales"))
+        result = await server.list_metrics(None, "sales")
+        parsed = json.loads(result.content[0].text)
         assert parsed["metrics"][0]["label"] == "売上合計"
         assert "label" not in parsed["metrics"][1]
 
@@ -382,7 +726,10 @@ class TestDescribeSchemaTool:
 
         monkeypatch.setattr(server.discovery, "describe_schema", fake_delegate)
         out = await server.describe_schema(None, "sales")
-        parsed = json.loads(out)
+        parsed = json.loads(out.content[0].text)
+        assert out.structuredContent == {"result": parsed}
+        assert out.isError is False
+        assert parsed["state"] == "OK"
         assert parsed["classes"][0]["label"] == "Order"
 
     @pytest.mark.asyncio
@@ -407,8 +754,15 @@ class TestDescribeSchemaTool:
 
         monkeypatch.setattr(server, "resolve_grant", deny)
         token = create_test_token(user_id="alice", namespaces=["sales"])
-        with pytest.raises(ValueError, match="nope"):
-            await server.describe_schema(_FakeCtx(f"Bearer {token}"), "sales")
+        result = await server.describe_schema(_FakeCtx(f"Bearer {token}"), "sales")
+        assert result.isError is True
+        assert result.structuredContent == {
+            "result": {
+                "code": "NAMESPACE_UNAVAILABLE",
+                "message": "The namespace is unavailable.",
+            }
+        }
+        assert "nope" not in result.content[0].text
 
     @pytest.mark.asyncio
     async def test_backend_error_reraised(self, monkeypatch, _local_dev):
@@ -416,12 +770,27 @@ class TestDescribeSchemaTool:
             raise RuntimeError("ontology proxy down")
 
         monkeypatch.setattr(server.discovery, "describe_schema", boom)
-        with pytest.raises(RuntimeError, match="ontology proxy down"):
-            await server.describe_schema(None, "sales")
+        result = await server.describe_schema(None, "sales")
+        assert result.isError is True
+        assert result.structuredContent["result"]["code"] == "INTERNAL_ERROR"
+        assert "ontology proxy down" not in result.content[0].text
 
 
 @pytest.mark.unit
 class TestQueryTool:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("value", [None, False, True])
+    async def test_forwards_name_catalog_without_setting_an_implicit_default(self, monkeypatch, _local_dev, value):
+        captured = {}
+
+        async def fake_delegate(cm, query_text, ns, profile, token, **kwargs):
+            captured.update(kwargs)
+            return {"result": {}}
+
+        monkeypatch.setattr(server.execution, "execute_query", fake_delegate)
+        await server.query(None, "hi", "sales", nameCatalog=value)
+        assert captured["name_catalog"] is value
+
     @pytest.mark.asyncio
     async def test_returns_serialized_result(self, monkeypatch, _local_dev):
         # Return the Smithy envelope shape so the tool can pass it through.
@@ -434,7 +803,7 @@ class TestQueryTool:
 
         monkeypatch.setattr(server.execution, "execute_query", fake_delegate)
         out = await server.query(None, "revenue?", "sales")
-        parsed = json.loads(out)
+        parsed = _payload(out)
         # Envelope surfaces top-level, matching data-layer's Query output.
         assert parsed["result"]["tier"] == 2
         assert parsed["result"]["resultRows"] == [{"n": 1}]
@@ -469,8 +838,8 @@ class TestQueryTool:
             raise ContextManagerError(403, "Access denied on namespace 'sales'")
 
         monkeypatch.setattr(server.execution, "execute_query", deny)
-        with pytest.raises(ValueError, match=r"CM 403: Access denied"):
-            await server.query(None, "hi", "sales")
+        result = await server.query(None, "hi", "sales")
+        assert result.structuredContent["result"]["code"] == "NAMESPACE_UNAVAILABLE"
 
     @pytest.mark.asyncio
     async def test_forwards_new_smithy_inputs(self, monkeypatch, _local_dev):
@@ -532,13 +901,46 @@ class TestQueryTool:
         assert captured["include_debug_info"] is expected
 
     @pytest.mark.asyncio
+    async def test_forwards_clarification_options(self, monkeypatch, _local_dev):
+        """The ``query`` tool hands ``allowClarification`` and ``answersClarification`` to the helper."""
+        captured: dict = {}
+
+        async def fake_delegate(cm, query_text, ns, profile, token, **kwargs):
+            captured.update(kwargs)
+            return {"result": {}}
+
+        monkeypatch.setattr(server.execution, "execute_query", fake_delegate)
+        await server.query(None, "hi", "sales")
+        assert captured["allow_clarification"] is None and captured["answers_clarification"] is None
+        reply = {"id": "clr_1", "text": "the net one"}
+        await server.query(None, "hi", "sales", allowClarification=False, answersClarification=reply)
+        assert captured["allow_clarification"] is False and captured["answers_clarification"] == reply
+
+    @pytest.mark.asyncio
+    async def test_forwards_session_id(self, monkeypatch, _local_dev):
+        """The ``query`` tool hands ``sessionId`` to the helper as ``session_id``
+        so an agent client can continue a conversation; absent, it forwards None
+        and serve starts a fresh session."""
+        captured: dict = {}
+
+        async def fake_delegate(cm, query_text, ns, profile, token, **kwargs):
+            captured.update(kwargs)
+            return {"result": {}}
+
+        monkeypatch.setattr(server.execution, "execute_query", fake_delegate)
+        await server.query(None, "hi", "sales")
+        assert captured["session_id"] is None
+        await server.query(None, "what about Fresno County?", "bird", sessionId="01HQ8XK7S9ABCDEF0123456789")
+        assert captured["session_id"] == "01HQ8XK7S9ABCDEF0123456789"
+
+    @pytest.mark.asyncio
     async def test_backend_error_reraised(self, monkeypatch, _local_dev):
         async def boom(*args, **kwargs):
             raise RuntimeError("cm down")
 
         monkeypatch.setattr(server.execution, "execute_query", boom)
-        with pytest.raises(RuntimeError, match="cm down"):
-            await server.query(None, "hi", "sales")
+        result = await server.query(None, "hi", "sales")
+        assert result.structuredContent["result"]["code"] == "INTERNAL_ERROR"
 
 
 @pytest.mark.unit
@@ -550,7 +952,7 @@ class TestTranslateSparqlTool:
 
         monkeypatch.setattr(server.execution, "execute_translate_sparql", fake_delegate)
         out = await server.translate_sparql(None, "revenue", "sales")
-        parsed = json.loads(out)
+        parsed = _payload(out)
         assert parsed["sparqlQuery"] == "SELECT ?x"
 
     @pytest.mark.asyncio
@@ -559,8 +961,8 @@ class TestTranslateSparqlTool:
             raise RuntimeError("translate failed")
 
         monkeypatch.setattr(server.execution, "execute_translate_sparql", boom)
-        with pytest.raises(RuntimeError, match="translate failed"):
-            await server.translate_sparql(None, "revenue", "sales")
+        result = await server.translate_sparql(None, "revenue", "sales")
+        assert result.structuredContent["result"]["code"] == "INTERNAL_ERROR"
 
 
 @pytest.mark.unit
@@ -576,7 +978,7 @@ class TestRagRetrievalTool:
         monkeypatch.setattr(server.execution, "execute_rag_retrieval", fake_delegate)
         # Smithy camelCase at the tool boundary (topK, minScore).
         out = await server.rag_retrieval(None, "revenue", "sales", topK=3, minScore=0.5)
-        parsed = json.loads(out)
+        parsed = _payload(out)
         assert parsed["chunks"][0]["text"] == "chunk"
         assert captured["top_k"] == 3
         assert captured["min_score"] == 0.5
@@ -607,8 +1009,8 @@ class TestRagRetrievalTool:
             raise RuntimeError("kb search failed")
 
         monkeypatch.setattr(server.execution, "execute_rag_retrieval", boom)
-        with pytest.raises(RuntimeError, match="kb search failed"):
-            await server.rag_retrieval(None, "revenue", "sales")
+        result = await server.rag_retrieval(None, "revenue", "sales")
+        assert result.structuredContent["result"]["code"] == "INTERNAL_ERROR"
 
 
 @pytest.mark.unit
@@ -620,17 +1022,27 @@ class TestGraphTraversalTool:
 
         monkeypatch.setattr(server.execution, "execute_graph_traversal", fake_delegate)
         out = await server.graph_traversal(None, "urn:c:1", "sales")
-        parsed = json.loads(out)
+        parsed = _payload(out)
         assert parsed["entities"][0]["uri"] == "urn:c:1"
 
     @pytest.mark.asyncio
-    async def test_invalid_direction_reraised(self, monkeypatch, _local_dev):
+    async def test_invalid_direction_returns_invalid_request(self, monkeypatch, _local_dev):
         async def bad_direction(*args, **kwargs):
-            raise ValueError("Invalid direction 'x'")
+            raise server.execution.RequestValidationError("Invalid direction 'x'")
 
         monkeypatch.setattr(server.execution, "execute_graph_traversal", bad_direction)
-        with pytest.raises(ValueError, match="Invalid direction"):
-            await server.graph_traversal(None, "urn:c:1", "sales", direction="x")
+        result = await server.graph_traversal(None, "urn:c:1", "sales", direction="x")
+        assert result.structuredContent["result"]["code"] == "INVALID_REQUEST"
+
+    @pytest.mark.asyncio
+    async def test_unexpected_value_error_returns_internal_error(self, monkeypatch, _local_dev):
+        async def internal_bug(*args, **kwargs):
+            raise ValueError("unexpected decoder state")
+
+        monkeypatch.setattr(server.execution, "execute_graph_traversal", internal_bug)
+        result = await server.graph_traversal(None, "urn:c:1", "sales")
+        assert result.structuredContent["result"]["code"] == "INTERNAL_ERROR"
+        assert "unexpected decoder state" not in result.content[0].text
 
     @pytest.mark.asyncio
     async def test_forwards_relationship_filter(self, monkeypatch, _local_dev):
@@ -652,8 +1064,104 @@ class TestGraphTraversalTool:
 
 
 @pytest.mark.unit
+class TestExecutionToolErrorMapping:
+    @pytest.mark.parametrize(
+        ("tool_name", "delegate_name", "arguments"),
+        [
+            ("query", "execute_query", (None, "question", "sales")),
+            ("translate_sparql", "execute_translate_sparql", (None, "question", "sales")),
+            ("rag_retrieval", "execute_rag_retrieval", (None, "question", "sales")),
+            ("graph_traversal", "execute_graph_traversal", (None, "urn:c:1", "sales")),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("status_code", "expected_code"),
+        [
+            (400, "INVALID_REQUEST"),
+            (401, "AUTHENTICATION_REQUIRED"),
+            (403, "NAMESPACE_UNAVAILABLE"),
+            (404, "NAMESPACE_UNAVAILABLE"),
+            (500, "SERVICE_UNAVAILABLE"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_context_manager_status_maps_for_every_execution_tool(
+        self,
+        monkeypatch,
+        _local_dev,
+        tool_name,
+        delegate_name,
+        arguments,
+        status_code,
+        expected_code,
+    ):
+        async def fail(*args, **kwargs):
+            raise ContextManagerError(status_code, "backend detail")
+
+        monkeypatch.setattr(server.execution, delegate_name, fail)
+        monkeypatch.setattr(server, "uuid4", lambda: "corr-error")
+        result = await getattr(server, tool_name)(*arguments)
+        assert result.structuredContent["result"]["code"] == expected_code
+        assert result.structuredContent["result"]["correlationId"] == "corr-error"
+        assert "backend detail" not in result.content[0].text
+
+    @pytest.mark.asyncio
+    async def test_query_whose_pinned_tier_finds_nothing_is_empty_not_namespace_unavailable(
+        self, monkeypatch, _local_dev
+    ):
+        async def no_result(*args, **kwargs):
+            raise ContextManagerError(404, "No result for the requested tier", error_type="NoResultError")
+
+        monkeypatch.setattr(server.execution, "execute_query", no_result)
+        result = await server.query(None, "question", "sales", tierOverride=2)
+        assert result.isError is False
+        assert result.structuredContent["result"]["state"] == "EMPTY"
+        assert result.structuredContent["result"]["result"] == {"resultRows": []}
+
+
+@pytest.mark.unit
+class TestQueryToolClarificationReply:
+    @pytest.mark.asyncio
+    async def test_a_malformed_reply_reaches_serve_and_its_400_is_invalid_request(self, monkeypatch, _local_dev):
+        """The MCP server forwards a malformed ``answersClarification`` and maps serve's 400.
+
+        The integration test sees only ``INVALID_REQUEST``, which local validation could also
+        return; this pins that the reply reaches the context manager unchanged and that the
+        code comes from serve's 400, with no backend detail in the result.
+        """
+        reply = {"id": "c", "extra": 1}
+        forwarded: dict = {}
+
+        async def serve_refuses(*args, **kwargs):
+            forwarded.update(kwargs)
+            raise ContextManagerError(400, "answers_clarification has unknown field 'extra'")
+
+        monkeypatch.setattr(server.execution, "execute_query", serve_refuses)
+        result = await server.query(None, "What tables are available?", "sales", answersClarification=reply)
+
+        assert forwarded["answers_clarification"] == reply
+        assert result.isError
+        assert result.structuredContent["result"]["code"] == "INVALID_REQUEST"
+        assert result.structuredContent["result"]["message"] == "The request is invalid."
+        assert result.structuredContent["result"]["correlationId"]
+        assert "extra" not in result.content[0].text
+
+
+@pytest.mark.unit
 class TestQueryToolStrategySchema:
     """``strategy`` must reach the published tool schema as an optional enum, not a bare ``str``."""
+
+    def test_the_strategy_description_names_every_accepted_value(self):
+        # Agents read the docstring as the parameter's description; a value it omits is one they won't pick.
+        import inspect
+        import typing
+
+        from coa_mcp import server as server_mod
+
+        doc = inspect.getdoc(server_mod.query) or ""
+        described = doc.split("strategy:", 1)[1].split("dimensions:", 1)[0]
+        for value in typing.get_args(server_mod.QueryStrategyLiteral):
+            assert f"``{value}``" in described, value
 
     @pytest.mark.asyncio
     async def test_strategy_is_an_optional_enum_in_the_tool_schema(self):
@@ -676,6 +1184,7 @@ class TestQueryToolStrategySchema:
             "ontop_first",
             "nl_to_sql_first",
             "deep-reasoning",
+            "nl_to_sparql",
         }
 
     @pytest.mark.asyncio
@@ -796,7 +1305,7 @@ class TestSchemaBlindOutputSuppression:
             return {"sparqlQuery": "SELECT ?x WHERE { ?x a :Customer }", "confidence": {"score": 0.9}}
 
         monkeypatch.setattr(server.execution, "execute_translate_sparql", fake_delegate)
-        parsed = json.loads(await server.translate_sparql(None, "revenue", "sales"))
+        parsed = _payload(await server.translate_sparql(None, "revenue", "sales"))
         # Tool ran (confidence present) but the schema-bearing SPARQL is withheld.
         assert parsed["sparqlQuery"] == ""
         assert parsed["confidence"] == {"score": 0.9}
@@ -809,7 +1318,7 @@ class TestSchemaBlindOutputSuppression:
             return {"sparqlQuery": "SELECT ?x WHERE { ?x a :Customer }", "confidence": {"score": 0.9}}
 
         monkeypatch.setattr(server.execution, "execute_translate_sparql", fake_delegate)
-        parsed = json.loads(await server.translate_sparql(None, "revenue", "sales"))
+        parsed = _payload(await server.translate_sparql(None, "revenue", "sales"))
         assert parsed["sparqlQuery"] == "SELECT ?x WHERE { ?x a :Customer }"
 
     @pytest.mark.asyncio
@@ -824,11 +1333,12 @@ class TestSchemaBlindOutputSuppression:
             }
 
         monkeypatch.setattr(server.execution, "execute_graph_traversal", fake_delegate)
-        parsed = json.loads(await server.graph_traversal(None, "urn:c:1", "sales"))
+        parsed = _payload(await server.graph_traversal(None, "urn:c:1", "sales"))
         # Tool ran (trace present) but entity/relationship schema is withheld.
         assert parsed["entities"] == []
         assert parsed["relationships"] == []
         assert parsed["trace"] == ["step"]
+        assert parsed["state"] == "OK"
 
     @pytest.mark.asyncio
     async def test_graph_traversal_returned_with_view_ontology(self, monkeypatch):
@@ -842,7 +1352,7 @@ class TestSchemaBlindOutputSuppression:
             }
 
         monkeypatch.setattr(server.execution, "execute_graph_traversal", fake_delegate)
-        parsed = json.loads(await server.graph_traversal(None, "urn:c:1", "sales"))
+        parsed = _payload(await server.graph_traversal(None, "urn:c:1", "sales"))
         assert parsed["entities"][0]["label"] == "Acme Corp"
         assert len(parsed["relationships"]) == 1
 
@@ -863,8 +1373,8 @@ class TestSchemaBlindOutputSuppression:
 
         monkeypatch.setattr(server.execution, "execute_translate_sparql", fake_sparql)
         monkeypatch.setattr(server.execution, "execute_graph_traversal", fake_traverse)
-        sparql = json.loads(await server.translate_sparql(None, "revenue", "sales"))
-        graph = json.loads(await server.graph_traversal(None, "urn:c:1", "sales"))
+        sparql = _payload(await server.translate_sparql(None, "revenue", "sales"))
+        graph = _payload(await server.graph_traversal(None, "urn:c:1", "sales"))
         assert sparql["sparqlQuery"] == "SELECT ?x WHERE { ?x a :Customer }"
         assert graph["entities"][0]["label"] == "Acme Corp" and graph["relationships"] == [{"p": 1}]
         assert probed == []
@@ -980,7 +1490,7 @@ class TestCmRuntimeSessionId:
 
 @pytest.mark.unit
 class TestCmTransportErrorsMapped:
-    """Client-side CM failures reach the caller as ``CM <code>: ...``, not a raw exception."""
+    """Client-side CM failures become bounded semantic errors."""
 
     @pytest.fixture
     def cm_client(self, monkeypatch, _local_dev):
@@ -1014,42 +1524,47 @@ class TestCmTransportErrorsMapped:
     @pytest.mark.asyncio
     async def test_query_cm_http_error_maps_to_status_code(self, monkeypatch, cm_client):
         self._patch_sse(monkeypatch, status_code=403, body=b"Forbidden")
-        with pytest.raises(ValueError, match=r"^CM 403: Context Manager returned 403: Forbidden"):
-            await server.query(None, "q", "sales")
+        result = await server.query(None, "q", "sales")
+        assert result.structuredContent["result"]["code"] == "NAMESPACE_UNAVAILABLE"
+        assert "Forbidden" not in result.content[0].text
 
     @pytest.mark.asyncio
     async def test_query_cm_timeout_maps_to_504(self, monkeypatch, cm_client):
         import httpx
 
         self._patch_sse(monkeypatch, exc=httpx.ReadTimeout("slow"))
-        with pytest.raises(ValueError, match=r"^CM 504: Context Manager request timed out"):
-            await server.query(None, "q", "sales")
+        result = await server.query(None, "q", "sales")
+        assert result.structuredContent["result"]["code"] == "SERVICE_UNAVAILABLE"
+        assert "slow" not in result.content[0].text
 
     @pytest.mark.asyncio
     async def test_query_cm_transport_error_maps_to_502(self, monkeypatch, cm_client):
         import httpx
 
         self._patch_sse(monkeypatch, exc=httpx.ConnectError("no route"))
-        with pytest.raises(ValueError, match=r"^CM 502: HTTP error invoking Context Manager"):
-            await server.query(None, "q", "sales")
+        result = await server.query(None, "q", "sales")
+        assert result.structuredContent["result"]["code"] == "SERVICE_UNAVAILABLE"
+        assert "no route" not in result.content[0].text
 
     @pytest.mark.asyncio
     async def test_query_cm_session_conflict_exhausted_maps_to_409(self, monkeypatch, cm_client):
         self._patch_sse(monkeypatch, status_code=409, body=b'{"message":"Session operation in progress, please retry"}')
-        with pytest.raises(ValueError, match=r"^CM 409: Context Manager returned 409"):
-            await server.query(None, "q", "sales")
+        result = await server.query(None, "q", "sales")
+        assert result.structuredContent["result"]["code"] == "SERVICE_UNAVAILABLE"
+        assert "retry" not in result.content[0].text
 
     @pytest.mark.asyncio
     async def test_other_execution_tools_map_cm_transport_errors(self, monkeypatch, cm_client):
         import httpx
 
         self._patch_sse(monkeypatch, exc=httpx.ReadTimeout("slow"))
-        with pytest.raises(ValueError, match=r"^CM 504: "):
-            await server.translate_sparql(None, "q", "sales")
-        with pytest.raises(ValueError, match=r"^CM 504: "):
-            await server.rag_retrieval(None, "q", "sales")
-        with pytest.raises(ValueError, match=r"^CM 504: "):
-            await server.graph_traversal(None, "urn:c:1", "sales")
+        for result in (
+            await server.translate_sparql(None, "q", "sales"),
+            await server.rag_retrieval(None, "q", "sales"),
+            await server.graph_traversal(None, "urn:c:1", "sales"),
+        ):
+            assert result.structuredContent["result"]["code"] == "SERVICE_UNAVAILABLE"
+            assert "slow" not in result.content[0].text
 
 
 @pytest.mark.unit

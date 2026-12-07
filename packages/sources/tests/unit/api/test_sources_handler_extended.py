@@ -13,11 +13,11 @@ import os
 import sys
 import uuid
 from datetime import UTC, datetime, timedelta, timezone
+from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
 import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError
-from coa_common.sparql_config import GRAPH_SOURCES_DISABLED_MESSAGE, GRAPH_SOURCES_ENV
 from coa_control_plane_server.models.source_type import SourceType
 
 os.environ.setdefault("SOURCE_SCAN_JOBS_TABLE", "test-scan-jobs")
@@ -27,6 +27,7 @@ os.environ.setdefault("INGESTION_QUEUE_URL", "https://sqs.us-east-1.amazonaws.co
 os.environ.setdefault("DELETION_STATE_MACHINE_ARN", "arn:aws:states:us-east-1:123:stateMachine/delete")
 os.environ.setdefault("BUCKET_NAME", "test-bucket")
 os.environ.setdefault("RESOURCE_PREFIX", "coa-dev-")
+os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
 
 _NAMESPACE_ID = "550e8400-e29b-41d4-a716-446655440000"
 _SOURCE_ID = "11111111-2222-4333-8444-555555555555"
@@ -37,13 +38,19 @@ from tests.unit.conftest import dao_double  # noqa: E402
 
 _SH = "coa_sources.api.sources_handler"
 
-# The name the provisioner would have built for this source, derived from the
-# source id because the delete path tears down only a stored name that matches it.
-_PROVISIONED_FED_NAME = _sh.derive_catalog_name(_SOURCE_ID)
+# The federated Glue connection / catalog name the provisioner would have built for
+# this source. Derived rather than spelled out as a literal: the delete path derives
+# the same name and tears down ONLY a stored name that matches it, so a hardcoded
+# string here would quietly stop exercising the teardown the day the derivation
+# changed. Any other value stands in for a name the provisioner never created.
+# Derived with the prefix every test runs with (conftest), scoped to the derivation so it reaches no other module.
+with patch.dict(os.environ, {"RESOURCE_PREFIX": "coa-dev-"}):
+    _PROVISIONED_FED_NAME = _sh.derive_catalog_name(_SOURCE_ID)
 
-# A federated name belonging to a different source, as a steward could seed it
-# onto their own row; the teardown must refuse to touch it.
-_FOREIGN_FED_NAME = _sh.derive_catalog_name("some-other-namespaces-source")
+    # A federated name belonging to a different source — i.e. what a steward can seed
+    # onto their own row via glueConfiguration.athenaDataCatalogName, and what the
+    # teardown must refuse to touch.
+    _FOREIGN_FED_NAME = _sh.derive_catalog_name("some-other-namespaces-source")
 
 
 def _current_sh():
@@ -98,6 +105,31 @@ def _doc_source_item(status="COMPLETED"):
         "createdAt": "2026-01-01T00:00:00Z",
         "updatedAt": "2026-01-01T00:00:00Z",
     }
+
+
+def _stored_doc_dao(item):
+    """A DAO double whose ``update`` applies its SET/REMOVE to one stored item.
+
+    The document rescan re-reads the item it just claimed, so a double that
+    returns the pre-claim snapshot to every ``get`` cannot exercise it.
+    Conditions are recorded on the call, not evaluated; a test that needs one
+    to fail sets ``update.side_effect`` itself.
+    """
+    state = {"item": dict(item)}
+    dao = dao_double()
+
+    def _get(key, **kwargs):
+        return dict(state["item"]) if state["item"] is not None else None
+
+    def _update(key, update_fields, *, remove_fields=None, **kwargs):
+        state["item"].update(update_fields)
+        for field in remove_fields or []:
+            state["item"].pop(field, None)
+        return True
+
+    dao.get.side_effect = _get
+    dao.update.side_effect = _update
+    return dao, state
 
 
 @pytest.fixture(autouse=True)
@@ -1334,9 +1366,16 @@ class TestHandleRescan:
         assert status == 400
         assert body["error"] == "Invalid JSON body"
 
-    def test_rescan_document_source_happy_path(self):
-        mock_dao = dao_double()
-        mock_dao.get.return_value = _doc_source_item("SCAN_FAILED")
+    @pytest.mark.parametrize(
+        "value_0",
+        [
+            pytest.param("SCAN_FAILED", id="rescan_document_source_happy_path"),
+            # Documents can re-scan from COMPLETED (re-ingest) unlike DATABASE sources.
+            pytest.param("COMPLETED", id="rescan_document_completed_is_allowed"),
+        ],
+    )
+    def test_rescan_document(self, value_0):
+        mock_dao, _ = _stored_doc_dao(_doc_source_item(value_0))
         mock_sqs = MagicMock()
 
         with (
@@ -1348,6 +1387,49 @@ class TestHandleRescan:
 
         assert status == 200
         mock_sqs.send_message.assert_called_once()
+
+    def test_rescan_document_starts_a_new_run_with_one_id_on_the_source_and_in_the_message(self):
+        previous_run = "6f1c2c1e-1d7a-4a39-9a3e-0f7c2a3b4c5d"
+        mock_dao, stored = _stored_doc_dao({**_doc_source_item("COMPLETED"), "currentRunId": previous_run})
+        mock_sqs = MagicMock()
+
+        with (
+            patch(f"{_SH}._get_dao", return_value=mock_dao),
+            patch(f"{_SH}._get_sqs", return_value=mock_sqs),
+            patch(f"{_SH}._INGESTION_QUEUE_URL", "https://sqs.us-east-1.amazonaws.com/123/ingestion-queue"),
+        ):
+            status, _ = _parse(_current_sh()._handle_rescan({}, _NAMESPACE_ID, _SOURCE_ID))
+
+        assert status == 200
+        # The document rescan allocates the run in place (one conditional update).
+        run_id = stored["item"]["currentRunId"]
+        assert run_id != previous_run
+        assert str(uuid.UUID(run_id)) == run_id
+        assert json.loads(mock_sqs.send_message.call_args[1]["MessageBody"])["run_id"] == run_id
+
+    def test_rescan_database_records_its_run_id_with_scanning_and_in_the_message(self):
+        mock_dao = dao_double()
+        mock_dao.get.return_value = {
+            **_db_source_item("APPROVED"),
+            "currentRunId": "6f1c2c1e-1d7a-4a39-9a3e-0f7c2a3b4c5d",
+        }
+        mock_sqs = MagicMock()
+
+        with (
+            patch(f"{_SH}._get_dao", return_value=mock_dao),
+            patch(f"{_SH}._get_scan_dao", return_value=dao_double()),
+            patch(f"{_SH}._get_sqs", return_value=mock_sqs),
+            patch(f"{_SH}._SCAN_QUEUE_URL", "https://sqs.us-east-1.amazonaws.com/123/scan-queue"),
+        ):
+            status, _ = _parse(_current_sh()._handle_rescan({}, _NAMESPACE_ID, _SOURCE_ID))
+
+        assert status == 202
+        claim = mock_dao.update.call_args_list[0]
+        assert claim.args[1]["status"] == "SCANNING"
+        run_id = claim.args[1]["currentRunId"]
+        assert run_id != "6f1c2c1e-1d7a-4a39-9a3e-0f7c2a3b4c5d"
+        assert str(uuid.UUID(run_id)) == run_id
+        assert json.loads(mock_sqs.send_message.call_args[1]["MessageBody"])["runId"] == run_id
 
     def test_rescan_source_not_found_returns_404(self):
         mock_dao = dao_double()
@@ -1385,22 +1467,6 @@ class TestHandleRescan:
         assert "SCAN_FAILED" in body["error"]
         assert "APPROVED" in body["error"]
 
-    def test_rescan_document_completed_is_allowed(self):
-        """Documents can re-scan from COMPLETED (re-ingest) unlike DATABASE sources."""
-        mock_dao = dao_double()
-        mock_dao.get.return_value = _doc_source_item("COMPLETED")
-        mock_sqs = MagicMock()
-
-        with (
-            patch(f"{_SH}._get_dao", return_value=mock_dao),
-            patch(f"{_SH}._get_sqs", return_value=mock_sqs),
-            patch(f"{_SH}._INGESTION_QUEUE_URL", "https://sqs.us-east-1.amazonaws.com/123/ingestion-queue"),
-        ):
-            status, body = _parse(_current_sh()._handle_rescan({}, _NAMESPACE_ID, _SOURCE_ID))
-
-        assert status == 200
-        mock_sqs.send_message.assert_called_once()
-
     @pytest.mark.parametrize(
         "status",
         ["REGISTERED", "SCANNING"],
@@ -1424,8 +1490,7 @@ class TestHandleRescan:
         assert status == 500
 
     def test_rescan_document_sqs_fails_returns_500(self):
-        mock_dao = dao_double()
-        mock_dao.get.return_value = _doc_source_item("SCAN_FAILED")
+        mock_dao, _ = _stored_doc_dao(_doc_source_item("SCAN_FAILED"))
         mock_sqs = MagicMock()
         mock_sqs.send_message.side_effect = ClientError({"Error": {"Code": "SQSError"}}, "SendMessage")
 
@@ -1442,13 +1507,356 @@ class TestHandleRescan:
         item = _doc_source_item("SCAN_FAILED")
         item.pop("tenantId")
 
-        mock_dao = dao_double()
-        mock_dao.get.return_value = item
+        mock_dao, state = _stored_doc_dao(item)
 
         with patch(f"{_SH}._get_dao", return_value=mock_dao):
             status, _ = _parse(_current_sh()._handle_rescan({}, _NAMESPACE_ID, _SOURCE_ID))
 
         assert status == 500
+        # The claimed run is released, not left REGISTERED with nothing queued.
+        assert state["item"]["status"] == "SCAN_FAILED"
+
+
+_RUN_FENCE = "#run = :run AND #generation = :generation AND #cancel = :none"
+_OLD_RUN = "9d1e0c2a-6b1f-4c1e-9a55-2f7d3c0b8e41"
+_INGESTION_QUEUE = "https://sqs.us-east-1.amazonaws.com/123/ingestion-queue"
+
+
+def _doc_item_with_run(status="COMPLETED", generation=2, **extra):
+    """A document source last ingested by run ``_OLD_RUN`` at ``generation``."""
+    return {
+        **_doc_source_item(status),
+        "currentRunId": _OLD_RUN,
+        "ingestionGeneration": Decimal(generation),
+        "cancellationState": "NONE",
+        "currentExecutionArn": f"arn:aws:states:us-east-1:123:execution:ingest:{_OLD_RUN}",
+        "filesTotal": Decimal(4),
+        "errorMessage": "old failure",
+        **extra,
+    }
+
+
+@pytest.mark.unit
+class TestDocumentRescanRunAllocation:
+    """Run allocation for a document RescanSource."""
+
+    def _rescan(self, dao, sqs=None):
+        sqs = sqs or MagicMock()
+        ns_dao = MagicMock()
+        ns_dao.get.return_value = {"PK": f"NS#{_NAMESPACE_ID}", "language": "en"}
+        with (
+            patch(f"{_SH}._get_dao", return_value=dao),
+            patch(f"{_SH}._get_ns_dao", return_value=ns_dao),
+            patch(f"{_SH}._get_sqs", return_value=sqs),
+            patch(f"{_SH}._INGESTION_QUEUE_URL", _INGESTION_QUEUE),
+        ):
+            status, body = _parse(_current_sh()._handle_rescan({}, _NAMESPACE_ID, _SOURCE_ID))
+        return status, body, sqs
+
+    @pytest.mark.parametrize("from_status", ["COMPLETED", "SCAN_FAILED", "SCAN_STOPPED"])
+    def test_rescan_allocates_a_new_run_and_the_next_generation(self, from_status):
+        dao, state = _stored_doc_dao(_doc_item_with_run(from_status, generation=2))
+
+        status, body, sqs = self._rescan(dao)
+
+        assert status == 200
+        claim_args, claim = dao.update.call_args_list[0]
+        fields = claim_args[1]
+        new_run = fields["currentRunId"]
+        assert str(uuid.UUID(new_run)) == new_run and new_run != _OLD_RUN
+        assert fields["status"] == "REGISTERED"
+        assert fields["ingestionGeneration"] == 3
+        assert fields["cancellationState"] == "NONE"
+        # One conditional update: idle status AND the generation that was read.
+        assert (
+            claim["condition"]
+            == "#status IN (:completed, :scan_failed, :scan_stopped) AND #generation = :previous_generation"
+        )
+        assert claim["condition_values"][":previous_generation"] == Decimal(2)
+        assert claim["condition_names"]["#generation"] == "ingestionGeneration"
+        # The previous run's execution ARN and pipeline results go in the same write.
+        assert "currentExecutionArn" in claim["remove_fields"]
+        assert "filesTotal" in claim["remove_fields"]
+        assert "errorMessage" in claim["remove_fields"]
+        assert "currentExecutionArn" not in state["item"]
+        # The queued message is built from a strongly consistent re-read.
+        assert dao.get.call_args_list[-1].kwargs == {"consistent_read": True}
+        message = json.loads(sqs.send_message.call_args.kwargs["MessageBody"])
+        assert message["run_id"] == new_run
+        assert message["ingestion_generation"] == 3
+        assert body["documentDetails"]["currentRunId"] == new_run
+        assert body["documentDetails"]["ingestionGeneration"] == 3
+
+    def test_rescan_of_a_source_without_run_identity_starts_at_generation_one(self):
+        dao, _ = _stored_doc_dao(_doc_source_item("COMPLETED"))
+
+        status, _, sqs = self._rescan(dao)
+
+        assert status == 200
+        claim_args, claim = dao.update.call_args_list[0]
+        assert claim_args[1]["ingestionGeneration"] == 1
+        assert claim["condition"].endswith("AND attribute_not_exists(#generation)")
+        assert json.loads(sqs.send_message.call_args.kwargs["MessageBody"])["ingestion_generation"] == 1
+
+    def test_rescan_that_loses_the_claim_returns_409_and_queues_nothing(self):
+        from botocore.exceptions import ClientError
+
+        dao, _ = _stored_doc_dao(_doc_item_with_run())
+        dao.update.side_effect = ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+
+        status, _, sqs = self._rescan(dao)
+
+        assert status == 409
+        sqs.send_message.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "first_run_status",
+        ["REGISTERED", "COMPLETED"],
+        ids=["first-run-just-claimed", "first-run-already-completed"],
+    )
+    def test_second_rescan_from_the_same_generation_loses_the_claim(self, first_run_status):
+        """Two rescans read generation 2; only the first claims generation 3.
+
+        The double evaluates the claim's condition against the stored item, and
+        every non-consistent read returns the item as both requests read it,
+        before either claimed. ``COMPLETED`` is the case only the generation
+        pin rejects: the first run already finished, so the status alone would
+        let the second request claim generation 3 a second time.
+        """
+        from botocore.exceptions import ClientError
+
+        read_by_both = _doc_item_with_run("COMPLETED", generation=2)
+        dao, state = _stored_doc_dao(read_by_both)
+        apply_update = dao.update.side_effect
+
+        def _get(key, consistent_read=False, **kwargs):
+            return dict(state["item"]) if consistent_read else dict(read_by_both)
+
+        def _conditional_update(key, update_fields, *, condition=None, condition_values=None, **kwargs):
+            # The claim is the only write this flow makes, so its condition is the one evaluated.
+            assert (
+                condition
+                == "#status IN (:completed, :scan_failed, :scan_stopped) AND #generation = :previous_generation"
+            )
+            stored = state["item"]
+            values = condition_values or {}
+            if (
+                stored["status"] not in (values[":completed"], values[":scan_failed"], values[":scan_stopped"])
+                or stored["ingestionGeneration"] != values[":previous_generation"]
+            ):
+                raise ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+            return apply_update(key, update_fields, **kwargs)
+
+        dao.get.side_effect = _get
+        dao.update.side_effect = _conditional_update
+        sqs = MagicMock()
+
+        first_status, first_body, _ = self._rescan(dao, sqs)
+        state["item"]["status"] = first_run_status
+        second_status, second_body, _ = self._rescan(dao, sqs)
+
+        first_run = first_body["documentDetails"]["currentRunId"]
+        assert first_status == 200
+        assert first_body["documentDetails"]["ingestionGeneration"] == 3
+        assert second_status == 409
+        assert second_body["sourceId"] == _SOURCE_ID
+        # Both claims pinned the generation they read.
+        claims = [c for c in dao.update.call_args_list if c.args[1].get("status") == "REGISTERED"]
+        assert [c.kwargs["condition_values"][":previous_generation"] for c in claims] == [Decimal(2), Decimal(2)]
+        # The source still belongs to the first run, and only that run was queued.
+        assert state["item"]["currentRunId"] == first_run
+        assert state["item"]["ingestionGeneration"] == 3
+        sqs.send_message.assert_called_once()
+        message = json.loads(sqs.send_message.call_args.kwargs["MessageBody"])
+        assert (message["run_id"], message["ingestion_generation"]) == (first_run, 3)
+
+    def test_enqueue_failure_returns_the_run_to_scan_failed_under_the_fence(self):
+        from botocore.exceptions import ClientError
+
+        dao, state = _stored_doc_dao(_doc_item_with_run(generation=2))
+        sqs = MagicMock()
+        sqs.send_message.side_effect = ClientError({"Error": {"Code": "SQSError"}}, "SendMessage")
+
+        status, _, _ = self._rescan(dao, sqs)
+
+        assert status == 500
+        new_run = dao.update.call_args_list[0][0][1]["currentRunId"]
+        (_, fields), restore = dao.update.call_args_list[1]
+        assert fields["status"] == "SCAN_FAILED"
+        assert restore["condition"] == f"#status = :registered AND {_RUN_FENCE}"
+        assert restore["condition_values"] == {
+            ":registered": "REGISTERED",
+            ":run": new_run,
+            ":generation": 3,
+            ":none": "NONE",
+        }
+        assert set(restore["remove_fields"]) == {"currentRunId", "currentExecutionArn"}
+        assert state["item"]["status"] == "SCAN_FAILED"
+
+    def test_reread_showing_another_run_does_not_queue_this_one(self):
+        """A strong re-read that no longer shows this run means another writer won."""
+        dao, state = _stored_doc_dao(_doc_item_with_run())
+        claim = dao.update.side_effect
+
+        def _claim_then_lose(key, fields, **kwargs):
+            claim(key, fields, **kwargs)
+            if fields.get("status") == "REGISTERED":
+                state["item"]["currentRunId"] = "00000000-0000-4000-8000-000000000000"
+            return True
+
+        dao.update.side_effect = _claim_then_lose
+
+        status, _, sqs = self._rescan(dao)
+
+        assert status == 500
+        sqs.send_message.assert_not_called()
+
+
+@pytest.mark.unit
+class TestDocumentDeletionFence:
+    """Deletion writes carry their own deletionRunId fence."""
+
+    def _delete(self, dao, sfn):
+        with (
+            patch(f"{_SH}._get_dao", return_value=dao),
+            patch(f"{_SH}._get_sfn", return_value=sfn),
+            patch(f"{_SH}._DELETION_STATE_MACHINE_ARN", "arn:aws:states:us-east-1:123:stateMachine/delete"),
+            patch(f"{_SH}.adjust_namespace_source_count"),
+        ):
+            return _parse(_current_sh()._handle_delete(_NAMESPACE_ID, _SOURCE_ID))
+
+    def test_deleting_transition_sets_a_deletion_run_and_closes_the_ingestion_fence(self):
+        dao, state = _stored_doc_dao(_doc_item_with_run("COMPLETED"))
+        sfn = MagicMock()
+
+        status, _ = self._delete(dao, sfn)
+
+        assert status == 202
+        (_, fields), kwargs = dao.update.call_args_list[0]
+        deletion_run = fields["deletionRunId"]
+        assert str(uuid.UUID(deletion_run)) == deletion_run
+        assert fields["status"] == "DELETING"
+        assert kwargs["remove_fields"] == ["currentRunId"]
+        assert "currentRunId" not in state["item"]
+        workflow_input = json.loads(sfn.start_execution.call_args.kwargs["input"])
+        assert workflow_input["deletion_run_id"] == deletion_run
+
+    def test_each_delete_attempt_gets_its_own_deletion_run(self):
+        runs = []
+        for _ in range(2):
+            dao, _ = _stored_doc_dao(_doc_item_with_run("DELETE_FAILED"))
+            self._delete(dao, MagicMock())
+            runs.append(dao.update.call_args_list[0][0][1]["deletionRunId"])
+        assert runs[0] != runs[1]
+
+    def test_start_failure_marks_delete_failed_only_for_the_same_deletion_run(self):
+        from botocore.exceptions import ClientError
+
+        dao, _ = _stored_doc_dao(_doc_item_with_run("COMPLETED"))
+        sfn = MagicMock()
+        sfn.start_execution.side_effect = ClientError({"Error": {"Code": "SFNError"}}, "StartExecution")
+
+        status, _ = self._delete(dao, sfn)
+
+        assert status == 500
+        deletion_run = dao.update.call_args_list[0][0][1]["deletionRunId"]
+        (_, fields), kwargs = dao.update.call_args_list[1]
+        assert fields["status"] == "DELETE_FAILED"
+        assert kwargs["condition"] == "#status = :deleting AND #delete_run = :delete_run"
+        assert kwargs["condition_values"] == {":deleting": "DELETING", ":delete_run": deletion_run}
+        assert kwargs["condition_names"] == {"#status": "status", "#delete_run": "deletionRunId"}
+
+    def test_stale_start_failure_write_is_swallowed_after_a_newer_attempt(self):
+        """A newer DELETE already owns the source: the old attempt's write fails its fence."""
+        from botocore.exceptions import ClientError
+
+        dao, _ = _stored_doc_dao(_doc_item_with_run("COMPLETED"))
+        claim = dao.update.side_effect
+
+        def _fence_rejects_second_write(key, fields, **kwargs):
+            if fields.get("status") == "DELETE_FAILED":
+                raise ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+            return claim(key, fields, **kwargs)
+
+        dao.update.side_effect = _fence_rejects_second_write
+        sfn = MagicMock()
+        sfn.start_execution.side_effect = ClientError({"Error": {"Code": "SFNError"}}, "StartExecution")
+
+        status, _ = self._delete(dao, sfn)
+
+        assert status == 500
+
+    @staticmethod
+    def _delete_failed_write_raises(code):
+        """A DAO whose DELETE_FAILED write, after StartExecution fails, raises ``code``."""
+        from botocore.exceptions import ClientError
+
+        dao, _ = _stored_doc_dao(_doc_item_with_run("COMPLETED"))
+        claim = dao.update.side_effect
+
+        def _update(key, fields, **kwargs):
+            if fields.get("status") == "DELETE_FAILED":
+                raise ClientError({"Error": {"Code": code}}, "UpdateItem")
+            return claim(key, fields, **kwargs)
+
+        dao.update.side_effect = _update
+        sfn = MagicMock()
+        sfn.start_execution.side_effect = ClientError({"Error": {"Code": "SFNError"}}, "StartExecution")
+        return dao, sfn
+
+    def test_superseded_delete_failed_write_is_logged_as_superseded_not_as_an_error(self):
+        dao, sfn = self._delete_failed_write_raises("ConditionalCheckFailedException")
+
+        with patch(f"{_SH}.logger") as mock_logger:
+            status, _ = self._delete(dao, sfn)
+
+        # The caller's delete still failed, so the answer stays 500.
+        assert status == 500
+        deletion_run = dao.update.call_args_list[0][0][1]["deletionRunId"]
+        mock_logger.warning.assert_called_once_with(
+            "delete_failed_write_superseded", source_id=_SOURCE_ID, deletion_run_id=deletion_run
+        )
+        # Only the StartExecution failure is logged with a traceback.
+        assert [c.args[0] for c in mock_logger.exception.call_args_list] == ["sfn_start_failed"]
+
+    def test_store_error_on_the_delete_failed_write_is_still_logged_as_an_error(self):
+        dao, sfn = self._delete_failed_write_raises("ProvisionedThroughputExceededException")
+
+        with patch(f"{_SH}.logger") as mock_logger:
+            status, _ = self._delete(dao, sfn)
+
+        assert status == 500
+        assert [c.args[0] for c in mock_logger.exception.call_args_list] == [
+            "sfn_start_failed",
+            "ddb_update_delete_failed_status_failed",
+        ]
+        mock_logger.warning.assert_not_called()
+
+
+@pytest.mark.unit
+class TestDocumentDetailRunIdentity:
+    def test_detail_returns_the_current_run_and_an_integral_generation(self):
+        dao = dao_double()
+        dao.get.return_value = _doc_item_with_run(generation=7)
+
+        with patch(f"{_SH}._get_dao", return_value=dao):
+            status, body = _parse(_current_sh()._handle_get(_NAMESPACE_ID, _SOURCE_ID))
+
+        assert status == 200
+        assert body["documentDetails"]["currentRunId"] == _OLD_RUN
+        generation = body["documentDetails"]["ingestionGeneration"]
+        # DynamoDB returns Decimal; the API must not answer 7.0.
+        assert generation == 7 and isinstance(generation, int)
+
+    def test_detail_of_a_source_without_run_identity_omits_both_fields(self):
+        dao = dao_double()
+        dao.get.return_value = _doc_source_item()
+
+        with patch(f"{_SH}._get_dao", return_value=dao):
+            _, body = _parse(_current_sh()._handle_get(_NAMESPACE_ID, _SOURCE_ID))
+
+        assert "currentRunId" not in body["documentDetails"]
+        assert "ingestionGeneration" not in body["documentDetails"]
 
 
 @pytest.mark.unit
@@ -1487,7 +1895,14 @@ class TestHandleCreate:
 
         assert status == 404
 
-    def test_create_database_missing_database_source_returns_400(self):
+    @pytest.mark.parametrize(
+        "source_type",
+        [
+            pytest.param("DATABASE", id="create_database_missing_database_source_returns_400"),
+            pytest.param("DOCUMENTS", id="create_documents_missing_document_source_returns_400"),
+        ],
+    )
+    def test_source_returns_400(self, source_type):
         mock_ns_dao = dao_double()
         mock_ns_dao.get.return_value = {"PK": f"NS#{_NAMESPACE_ID}"}
 
@@ -1495,21 +1910,7 @@ class TestHandleCreate:
             event = _make_event(
                 "POST",
                 "/namespaces/{namespaceId}/sources",
-                body={"sourceType": "DATABASE"},
-            )
-            status, body = _parse(_current_sh()._handle_create(event, _NAMESPACE_ID))
-
-        assert status == 400
-
-    def test_create_documents_missing_document_source_returns_400(self):
-        mock_ns_dao = dao_double()
-        mock_ns_dao.get.return_value = {"PK": f"NS#{_NAMESPACE_ID}"}
-
-        with patch(f"{_SH}._get_ns_dao", return_value=mock_ns_dao):
-            event = _make_event(
-                "POST",
-                "/namespaces/{namespaceId}/sources",
-                body={"sourceType": "DOCUMENTS"},
+                body={"sourceType": source_type},
             )
             status, body = _parse(_current_sh()._handle_create(event, _NAMESPACE_ID))
 
@@ -1575,8 +1976,9 @@ class TestNamespaceLanguageResolution:
         db_create.assert_not_called()
 
     def _rescan(self, source_item, *, ns_item=None, ns_error=None):
-        mock_dao = MagicMock()
-        mock_dao.get.return_value = source_item
+        # A document rescan re-reads the item it claimed, so the double must
+        # apply the claim; a plain return_value would show the pre-claim item.
+        mock_dao, _ = _stored_doc_dao(source_item)
         mock_ns_dao = MagicMock()
         if ns_error is not None:
             mock_ns_dao.get.side_effect = ns_error
@@ -1846,7 +2248,17 @@ class TestPathParameterDecoding:
         assert status == 200
         assert handler_mock.call_args.args[1:] == (_NAMESPACE_ID, _SOURCE_ID, self._TABLE, column)
 
-    def test_plain_ascii_table_id_passes_through_unchanged(self):
+    @pytest.mark.parametrize(
+        ("table_id", "assert_called_once_with_arg"),
+        [
+            pytest.param("sales.orders", "sales.orders", id="plain_ascii_table_id_passes_through_unchanged"),
+            # A client must send a literal "%" as "%25"; one decode restores it.
+            pytest.param(
+                "sales.discount%2550", "sales.discount%50", id="literal_percent_in_table_id_decodes_exactly_once"
+            ),
+        ],
+    )
+    def test_handler(self, table_id, assert_called_once_with_arg):
         handler_mock = MagicMock(return_value={"statusCode": 200, "body": json.dumps({})})
 
         with patch(f"{_SH}._handle_get_table", handler_mock):
@@ -1856,32 +2268,13 @@ class TestPathParameterDecoding:
                 path_params={
                     "namespaceId": _NAMESPACE_ID,
                     "sourceId": _SOURCE_ID,
-                    "tableId": "sales.orders",
+                    "tableId": table_id,
                 },
             )
             status, _ = _parse(_current_sh().handler(event, None))
 
         assert status == 200
-        handler_mock.assert_called_once_with(_NAMESPACE_ID, _SOURCE_ID, "sales.orders")
-
-    def test_literal_percent_in_table_id_decodes_exactly_once(self):
-        # A client must send a literal "%" as "%25"; one decode restores it.
-        handler_mock = MagicMock(return_value={"statusCode": 200, "body": json.dumps({})})
-
-        with patch(f"{_SH}._handle_get_table", handler_mock):
-            event = _make_event(
-                "GET",
-                "/namespaces/{namespaceId}/sources/{sourceId}/tables/{tableId}",
-                path_params={
-                    "namespaceId": _NAMESPACE_ID,
-                    "sourceId": _SOURCE_ID,
-                    "tableId": "sales.discount%2550",
-                },
-            )
-            status, _ = _parse(_current_sh().handler(event, None))
-
-        assert status == 200
-        handler_mock.assert_called_once_with(_NAMESPACE_ID, _SOURCE_ID, "sales.discount%50")
+        handler_mock.assert_called_once_with(_NAMESPACE_ID, _SOURCE_ID, assert_called_once_with_arg)
 
 
 @pytest.fixture
@@ -2015,6 +2408,62 @@ class TestScheduledRescan:
         assert resp == {"ok": False, "skipped": "source_not_found"}
         mock_dao.update.assert_not_called()
         mock_sqs.send_message.assert_not_called()
+
+    def test_schedule_for_missing_source_deletes_the_schedule(self):
+        """The target has no DLQ, so a tick for a deleted source ticks forever unless it reaps its own schedule."""
+        with patch(f"{_SH}._delete_rescan_schedule") as delete_schedule:
+            resp, mock_dao, _ = self._tick(None)
+
+        assert resp == {"ok": False, "skipped": "source_not_found"}
+        delete_schedule.assert_called_once_with(_SOURCE_ID)
+        # A just-written row must not read as missing and lose its schedule.
+        assert mock_dao.get.call_args.kwargs.get("consistent_read") is True
+
+    def test_schedule_for_a_source_with_its_schedule_off_is_kept(self):
+        with patch(f"{_SH}._delete_rescan_schedule") as delete_schedule:
+            self._tick({**_db_source_item("APPROVED"), "rescanSchedule": {"enabled": False}})
+
+        delete_schedule.assert_not_called()
+
+    @pytest.mark.parametrize("status", ["DELETING", "DELETE_FAILED"])
+    def test_schedule_for_a_dying_source_deletes_the_schedule(self, status):
+        """A delete attempt whose teardown failed leaves the row, and the schedule would tick until a retry."""
+        item = {**_db_source_item(status), "rescanSchedule": {"enabled": True}}
+        with patch(f"{_SH}._delete_rescan_schedule", return_value=True) as delete_schedule:
+            resp, _, mock_sqs = self._tick(item)
+
+        assert resp == {"ok": False, "skipped": "source_being_deleted"}
+        delete_schedule.assert_called_once_with(_SOURCE_ID)
+        mock_sqs.send_message.assert_not_called()
+
+    def test_a_schedule_reap_that_fails_is_logged(self):
+        with (
+            patch(f"{_SH}._delete_rescan_schedule", return_value=False),
+            patch(f"{_SH}.logger") as mock_logger,
+        ):
+            self._tick(None)
+
+        mock_logger.error.assert_called_once_with(
+            "rescan_trigger_reap_failed", namespace_id=_NAMESPACE_ID, source_id=_SOURCE_ID, trigger="schedule"
+        )
+
+    def test_a_missing_sources_table_fails_the_tick_and_keeps_the_schedule(self):
+        """A misconfigured table is not a deleted source: deleting the schedule would lose a live trigger."""
+        from coa_common.dao.dynamodb import DynamoDBDAO
+        from moto import mock_aws
+
+        with mock_aws():
+            dao = DynamoDBDAO("no-such-table", region="us-east-1")
+            with (
+                patch(f"{_SH}._get_dao", return_value=dao),
+                patch(f"{_SH}._delete_rescan_schedule") as delete_schedule,
+            ):
+                resp = _current_sh().handler(
+                    {"scheduledRescan": True, "namespaceId": _NAMESPACE_ID, "sourceId": _SOURCE_ID}, None
+                )
+
+        assert resp == {"ok": False, "statusCode": 500}
+        delete_schedule.assert_not_called()
 
     def test_scheduled_tick_source_read_fails_does_not_scan(self):
         mock_dao = MagicMock()
@@ -2386,10 +2835,6 @@ class TestHandleRescanGraphSource:
     """Re-scanning an RDF_SPARQL source re-runs its reachability verify, never a scan."""
 
     @pytest.fixture(autouse=True)
-    def _graph_sources_on(self, monkeypatch):
-        monkeypatch.setenv(GRAPH_SOURCES_ENV, "true")
-
-    @pytest.fixture(autouse=True)
     def _namespace_item(self):
         # Every re-scan resolves the namespace-language snapshot first, graph sources included.
         ns_dao = MagicMock()
@@ -2469,25 +2914,7 @@ class TestHandleRescanGraphSource:
         assert status == 409
         mock_sqs.send_message.assert_not_called()
 
-    @pytest.mark.parametrize("entry_status", ["APPROVED", "SCAN_FAILED"])
-    def test_rescan_graph_source_with_graph_sources_off_is_400_and_takes_no_lock(self, monkeypatch, entry_status):
-        monkeypatch.delenv(GRAPH_SOURCES_ENV)
-        status, body, mock_dao, mock_scan_dao, mock_sqs = self._rescan(_graph_source_item(entry_status))
-        assert status == 400
-        assert body == {"error": GRAPH_SOURCES_DISABLED_MESSAGE}
-        mock_dao.update.assert_not_called()
-        mock_scan_dao.put.assert_not_called()
-        mock_sqs.send_message.assert_not_called()
-
-    def test_rescan_of_a_stranded_registered_graph_source_with_graph_sources_off_names_the_switch(self, monkeypatch):
-        """No verify is coming for it, so the refusal says why rather than reporting an active scan."""
-        monkeypatch.delenv(GRAPH_SOURCES_ENV)
-        status, body, mock_dao, _, mock_sqs = self._rescan(_graph_source_item("REGISTERED", queryable=False))
-        assert (status, body) == (400, {"error": GRAPH_SOURCES_DISABLED_MESSAGE})
-        mock_dao.update.assert_not_called()
-        mock_sqs.send_message.assert_not_called()
-
-    def test_rescan_of_a_registered_graph_source_with_graph_sources_on_is_still_409(self):
+    def test_rescan_of_a_registered_graph_source_is_409(self):
         """Its verify may still be on the queue, so it is not re-verified a second time."""
         status, body, _, _, mock_sqs = self._rescan(_graph_source_item("REGISTERED", queryable=False, updated_ago_s=60))
         assert status == 409
@@ -2495,8 +2922,7 @@ class TestHandleRescanGraphSource:
         mock_sqs.send_message.assert_not_called()
 
     def test_a_graph_source_waiting_longer_than_any_verify_can_take_is_re_verified(self):
-        """Turning graph sources off drops the verify queue; once they are on again, a source left
-        REGISTERED would otherwise refuse re-verify and delete forever."""
+        """A source left REGISTERED by a lost verify would otherwise refuse re-verify and delete forever."""
         status, body, mock_dao, mock_scan_dao, mock_sqs = self._rescan(
             _graph_source_item("REGISTERED", queryable=False, updated_ago_s=3600)
         )
@@ -2550,25 +2976,7 @@ class TestHandleRescanGraphSource:
         release = mock_dao.update.call_args_list[-1]
         assert release.args[1] == {"status": "REGISTERED", "updatedAt": stale["updatedAt"]}
 
-    def test_scheduled_rescan_of_graph_source_with_graph_sources_off_is_declined(self, monkeypatch):
-        monkeypatch.delenv(GRAPH_SOURCES_ENV)
-        mock_dao = MagicMock()
-        mock_dao.get.return_value = {**_graph_source_item("APPROVED"), "rescanSchedule": _SCHEDULE_ON}
-        mock_scan_dao = MagicMock()
-        mock_sqs = MagicMock()
-        with (
-            patch(f"{_SH}._get_dao", return_value=mock_dao),
-            patch(f"{_SH}._get_scan_dao", return_value=mock_scan_dao),
-            patch(f"{_SH}._get_sqs", return_value=mock_sqs),
-            patch(f"{_SH}._GRAPH_VERIFY_QUEUE_URL", _GRAPH_VERIFY_QUEUE),
-        ):
-            resp = _current_sh()._handle_scheduled_rescan({"namespaceId": _NAMESPACE_ID, "sourceId": _SOURCE_ID})
-        assert resp == {"ok": False, "statusCode": 400}
-        mock_dao.update.assert_not_called()
-        mock_scan_dao.put.assert_not_called()
-        mock_sqs.send_message.assert_not_called()
-
-    def test_scheduled_rescan_of_graph_source_with_graph_sources_on_reverifies(self):
+    def test_scheduled_rescan_of_graph_source_reverifies(self):
         mock_dao = MagicMock()
         mock_dao.get.return_value = {**_graph_source_item("APPROVED"), "rescanSchedule": _SCHEDULE_ON}
         mock_sqs = MagicMock()
@@ -2608,10 +3016,6 @@ class _ConditionalDao:
 @pytest.mark.unit
 class TestWaitsForALostVerify:
     """The 15-minute stale check reads any ISO-8601 updatedAt, not one exact format."""
-
-    @pytest.fixture(autouse=True)
-    def _graph_sources_on(self, monkeypatch):
-        monkeypatch.setenv(GRAPH_SOURCES_ENV, "true")
 
     @staticmethod
     def _registered(updated_at):
