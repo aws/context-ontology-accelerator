@@ -42,7 +42,6 @@ def test_serve_docs_do_not_gate_rest_options_on_graph_sources():
     assert not re.search(r"read only with graph\s+sources", _SERVE.read_text())
 
 
-@pytest.mark.skipif(not _TERRAFORM.exists(), reason="terraform/ is not published to the public mirror (.npmignore)")
 def test_terraform_readme_names_the_removed_variables():
     text = _TERRAFORM.read_text()
     for variable in ("evaluate_api", "metric_interchange", "graph_sources"):
