@@ -580,6 +580,7 @@ do not provide `SCL_*` environment-variable equivalents for them.
 | `serve` | Off when `playground=false` | With `-c playground=false -c serve=true`, includes Serve, Data Layer and VKG, with MCP omitted. The metric Lambda remains the query consumer. It has no effect when playground is on. |
 | `deny_bedrock` | `false` | With `-c deny_bedrock=true`, omits the guardrail stack and adds explicit Bedrock and AgentCore Deny policies to the app's roles, with the exceptions described below. |
 | `evaluate_panel` | `false` | With `-c evaluate_panel=true`, writes `evaluatePanel: true` to the web app's runtime configuration, for the namespace Evaluate page. The page reads the EvaluateMetrics and catalog routes; the switch deploys nothing itself. |
+| `agent_access_enabled` | `false` | Reserved for standalone agent registration and access, which is not available yet. Setting `-c agent_access_enabled=true` fails synth until every agent-access prerequisite has shipped. Leave this key unset or set it to `false`. |
 
 With `deny_bedrock=true`, the Deny policies leave `bedrock:InvokeModel` open for
 `us.cohere.embed-v4:0` and `amazon.titan-embed-text-v2:0`; each role still needs an
