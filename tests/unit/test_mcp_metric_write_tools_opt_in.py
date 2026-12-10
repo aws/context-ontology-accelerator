@@ -42,9 +42,6 @@ def test_the_cdk_reads_the_flag_off_by_default_and_sets_the_env_only_when_on() -
     assert re.search(rf'\.\.\.\(metricWriteTools && \{{ {_ENV}: "true" \}}\)', stack)
 
 
-@pytest.mark.skipif(
-    not (_ROOT / "terraform").is_dir(), reason="terraform/ is not published to the public mirror (.npmignore)"
-)
 def test_terraform_declares_the_same_variable_and_sets_the_env_only_when_on() -> None:
     variables = (_ROOT / "terraform/mcp/variables.tf").read_text()
     block = re.search(r'variable "mcp_metric_write_tools" \{(.*?)\n\}', variables, re.S)
