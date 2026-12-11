@@ -716,20 +716,30 @@ const STEP_FALLBACKS = {
   "t2.sparql.execute": "Graph query executed.",
   "t2.sparql.failed": "NL→SPARQL strategy abandoned.",
   "t2.strategy_selected": "Strategy selected.",
+  "t2.dropped": "A Tier 2 result was not used because its confidence was low.",
   "routing.select": "Intent routed.",
   shacl_validate: "Result rows validated against rules.",
   shacl_blocking: "Non-conforming rows withheld from the answer (strict mode).",
 } satisfies Record<string, AppMessage>;
 
+/** The parts of a trace step its description is built from. */
+export interface StepDetailSource {
+  readonly step: string;
+  readonly detail?: string | Record<string, unknown> | null;
+  readonly message?: string | null;
+}
+
 /**
- * Format a trace step's detail for display in the execution plan, using
- * fallback descriptions when the backend sends no structured detail.
+ * Describe a trace step for the execution plan. Serve's plain-language
+ * `message` wins: it is shown as is, even when `detail` was withheld from the
+ * caller. Otherwise the detail is formatted, with a fallback description when
+ * the backend sends no structured detail.
  */
 export function formatStepDetail(
-  stepName: string,
-  detail: string | Record<string, unknown> | undefined | null,
+  { step: stepName, detail, message }: StepDetailSource,
   translate: AppTranslate = englishTranslate,
 ): string {
+  if (message) return message;
   const fallback = STEP_FALLBACKS[stepName as keyof typeof STEP_FALLBACKS];
   if (!detail) return fallback ? translate(fallback) : "";
 

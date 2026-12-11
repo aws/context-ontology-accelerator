@@ -14,6 +14,7 @@ import {
 import {
   assertNoRetiredContextKeys,
   contextFlag,
+  resolveAgentAccessEnabled,
   resolveContext,
   warnOnHyphenatedEnv,
   warnOnHyphenatedPrefix,
@@ -80,6 +81,20 @@ const serveOnly = !playground && contextFlag(app.node, "serve", false);
 const withServe = playground || serveOnly;
 /** `-c deny_bedrock=true`: no Bedrock in the account: a Deny on every role and no guardrail stack. */
 const denyBedrock = contextFlag(app.node, "deny_bedrock", false);
+
+// I01 establishes the fail-closed deployment gate before any agent resource
+// exists. Later increments may mark only their completed, verified boundary
+// ready; until every prerequisite is present, explicit enablement fails synth.
+resolveAgentAccessEnabled(app.node, {
+  authorizationFoundation: false,
+  registrationLifecycle: false,
+  machineContextManager: false,
+  edgeValidation: false,
+  propagationProfile: false,
+  securityObservability: false,
+  technicalVerification: false,
+  userAcceptanceReview: false,
+});
 
 /** SSM parameter holding the deploy config; named in synth-time error messages. */
 const configParameterName =

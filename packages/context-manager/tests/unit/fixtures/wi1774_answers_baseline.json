@@ -1,0 +1,188 @@
+{
+  "F1": {
+    "confidence": 0.75,
+    "executionMode": null,
+    "outcomeCode": null,
+    "resultRows": null,
+    "synthesizedAnswer": "Based on the available context, claims are insurance requests.",
+    "tier": 3.0
+  },
+  "F10": {
+    "confidence": 0.75,
+    "executionMode": null,
+    "outcomeCode": null,
+    "resultRows": null,
+    "synthesizedAnswer": "Based on the available context, claims are insurance requests.",
+    "tier": 3.0
+  },
+  "F11": {
+    "confidence": 0.75,
+    "executionMode": null,
+    "outcomeCode": null,
+    "resultRows": null,
+    "synthesizedAnswer": "Based on the available context, claims are insurance requests.",
+    "tier": 3.0
+  },
+  "F12": {
+    "confidence": 0.6,
+    "executionMode": "standard",
+    "outcomeCode": null,
+    "resultRows": null,
+    "synthesizedAnswer": "### q3 net revenue\n\nNo answer was found for this part.\n\n### travel policy\n\nTravel is reimbursed.",
+    "tier": 0.0
+  },
+  "F2": {
+    "confidence": 0.75,
+    "executionMode": null,
+    "outcomeCode": null,
+    "resultRows": null,
+    "synthesizedAnswer": "Based on the available context, claims are insurance requests.",
+    "tier": 3.0
+  },
+  "F3": {
+    "confidence": 0.3,
+    "executionMode": null,
+    "outcomeCode": null,
+    "resultRows": [
+      {
+        "id": "1"
+      },
+      {
+        "id": "2"
+      },
+      {
+        "id": "3"
+      },
+      {
+        "id": "4"
+      },
+      {
+        "id": "5"
+      }
+    ],
+    "synthesizedAnswer": null,
+    "tier": 2.0
+  },
+  "F4": {
+    "confidence": 0.9,
+    "executionMode": null,
+    "outcomeCode": null,
+    "resultRows": [
+      {
+        "id": "1"
+      },
+      {
+        "id": "2"
+      },
+      {
+        "id": "3"
+      },
+      {
+        "id": "4"
+      },
+      {
+        "id": "5"
+      }
+    ],
+    "synthesizedAnswer": null,
+    "tier": 2.0
+  },
+  "F5": {
+    "confidence": 0.6,
+    "executionMode": "standard",
+    "outcomeCode": null,
+    "resultRows": [
+      {
+        "id": "1"
+      },
+      {
+        "id": "2"
+      },
+      {
+        "id": "3"
+      }
+    ],
+    "synthesizedAnswer": null,
+    "tier": 2.0
+  },
+  "F6": {
+    "confidence": 0.7,
+    "executionMode": "deep-reasoning",
+    "outcomeCode": null,
+    "resultRows": null,
+    "synthesizedAnswer": "deep answer",
+    "tier": 3.0
+  },
+  "F7": {
+    "confidence": 0.3,
+    "executionMode": "standard",
+    "outcomeCode": null,
+    "resultRows": [
+      {
+        "id": "1"
+      },
+      {
+        "id": "2"
+      },
+      {
+        "id": "3"
+      },
+      {
+        "id": "4"
+      },
+      {
+        "id": "5"
+      }
+    ],
+    "synthesizedAnswer": null,
+    "tier": 2.0
+  },
+  "F8": {
+    "confidence": 0.9,
+    "executionMode": "standard",
+    "outcomeCode": null,
+    "resultRows": [
+      {
+        "id": "1"
+      },
+      {
+        "id": "2"
+      },
+      {
+        "id": "3"
+      },
+      {
+        "id": "4"
+      },
+      {
+        "id": "5"
+      }
+    ],
+    "synthesizedAnswer": null,
+    "tier": 2.0
+  },
+  "F9": {
+    "confidence": 0.1,
+    "executionMode": null,
+    "outcomeCode": null,
+    "resultRows": [
+      {
+        "id": "1"
+      },
+      {
+        "id": "2"
+      },
+      {
+        "id": "3"
+      },
+      {
+        "id": "4"
+      },
+      {
+        "id": "5"
+      }
+    ],
+    "synthesizedAnswer": null,
+    "tier": 2.0
+  }
+}
