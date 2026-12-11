@@ -93,6 +93,9 @@ you run the server in Docker locally with authentication on, set `SCL_MCP_HOST=0
 publish the port on loopback only (`-p 127.0.0.1:8000:8000`). With `SCL_AUTH_ENABLED=false` the server refuses to
 start unless `SCL_MCP_HOST` is a loopback address (`127.0.0.1`, `::1` or `localhost`).
 
+Only those three values count: another loopback address, such as `127.0.0.2`, is refused too, so a server without
+authentication always runs with FastMCP's `Host` and `Origin` checks (DNS-rebinding protection).
+
 With `SCL_AUTH_ENABLED=false`, there is no authenticated caller. All metric tools,
 including `list_metrics`, and `describe_schema` refuse with **403** before contacting a
 backend. To exercise them, enable authentication and send a valid bearer token

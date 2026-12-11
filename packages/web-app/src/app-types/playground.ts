@@ -10,6 +10,7 @@ import type {
   Clarification,
   ClarificationAnswer,
   ClarificationOption,
+  DroppedResult,
 } from "@coa/data-layer-client";
 
 /** Every member of a generated shape present: what a validated response carries. */
@@ -168,6 +169,12 @@ export interface TraceStep {
   status: string;
   durationMs: number;
   detail?: string | Record<string, unknown>;
+  /**
+   * Plain-language summary of the step, for example why a Tier-2 result was
+   * not used. Serve never puts a table, column, query or ontology name in it,
+   * so it is returned even when `detail` is withheld from the caller.
+   */
+  message?: string;
   toolUsed?: string;
   parallelGroup?: string;
   wallMs?: number;
@@ -207,6 +214,18 @@ export interface QueryResult {
   subAnswers?: SubAnswerView[];
   /** The queries the answer's `[^sql:n]` tags name. */
   sqlSources?: SqlSourceView[];
+  /**
+   * True when a Tier-2 result was found but not used (its confidence was below
+   * the threshold) and a later tier or mode produced this answer.
+   */
+  fallback?: boolean;
+  /**
+   * Why the Tier-2 result was not used (Smithy `FallbackReason`). Kept as a
+   * string: the contract tells clients to tolerate values added later.
+   */
+  fallbackReason?: string;
+  /** The Tier-2 result that was not used; present only when `fallback` is true. */
+  droppedResult?: DroppedResultView;
   metadata?: {
     suppressedRows?: number;
     modelId?: string;
@@ -215,6 +234,14 @@ export interface QueryResult {
     [key: string]: unknown;
   };
 }
+
+/**
+ * The Tier-2 result that was not used (Smithy `DroppedResult`), after the
+ * response was validated: each member is present only when it was well formed.
+ */
+export type DroppedResultView = {
+  readonly [K in keyof DroppedResult]?: NonNullable<DroppedResult[K]>;
+};
 
 /** One part's or step's answer (Smithy `SubAnswer`); `sub:n` cites step `sqn`. */
 export interface SubAnswerView {
@@ -302,9 +329,11 @@ export interface StepEvent extends StreamingEventBase {
   type: "step";
   payload: {
     stepName: string;
-    status: "success" | "error" | "skipped" | "miss" | "degraded";
+    status: "success" | "error" | "skipped" | "miss" | "degraded" | "deferred";
     durationMs: number;
     detail?: string;
+    /** Plain-language summary of the step; see {@link TraceStep.message}. */
+    message?: string;
     toolUsed?: string;
     conformanceWarnings?: ConformanceWarning[];
     flaggedRows?: number[];

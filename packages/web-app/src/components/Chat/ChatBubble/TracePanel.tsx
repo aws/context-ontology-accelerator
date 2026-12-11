@@ -104,7 +104,9 @@ function TraceStepRow({
   const [expanded, setExpanded] = useState(false);
   const warnings = step.conformanceWarnings ?? [];
   const hasWarnings = warnings.length > 0;
-  const hasDetail = Boolean(step.detail || step.toolUsed || hasWarnings);
+  const hasDetail = Boolean(
+    step.detail || step.message || step.toolUsed || hasWarnings,
+  );
   const durationLabel =
     step.wallMs != null
       ? t("{duration}ms wall", { duration: step.wallMs })
@@ -117,7 +119,7 @@ function TraceStepRow({
     : mapTraceStatus(step.status);
   // localizeTraceStep resolves the curated SHACL display label (via
   // STEP_DISPLAY_NAMES) for SHACL steps and the i18n label for all others.
-  const label = localizeTraceStep(t, step.step);
+  const label = localizeTraceStep(t, step.step, step.status);
 
   return (
     <div>
@@ -156,10 +158,8 @@ function TraceStepRow({
               {t("Tool: {tool}", { tool: step.toolUsed })}
             </Box>
           )}
-          {step.detail && (
-            <pre className="trace-step-code">
-              {formatStepDetail(step.step, step.detail, t)}
-            </pre>
+          {(step.detail || step.message) && (
+            <pre className="trace-step-code">{formatStepDetail(step, t)}</pre>
           )}
           {hasWarnings && <ConformanceWarnings step={step} />}
         </div>
@@ -177,7 +177,7 @@ function TraceStepRow({
                   ├
                 </Box>
                 <StatusIndicator type={mapTraceStatus(child.status)}>
-                  {localizeTraceStep(t, child.step)}
+                  {localizeTraceStep(t, child.step, child.status)}
                 </StatusIndicator>
                 <Badge color="grey">
                   {t("{duration}ms", { duration: child.durationMs })}
