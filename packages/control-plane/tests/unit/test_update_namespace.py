@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -68,6 +69,29 @@ class TestUpdateNamespace:
         body = json.loads(resp["body"])
         assert body["namespace"]["displayName"] == "New Name"
         dao.update.assert_called_once()
+
+    def test_source_count_from_dynamodb_decimal_is_an_integer(self):
+        """DynamoDB returns the counter as a Decimal; the Smithy shape is Integer."""
+        with patch(f"{MODULE}._get_ns_dao") as mock:
+            dao = MagicMock()
+            mock.return_value = dao
+            dao.get.side_effect = [_NS_ITEM, {**_NS_ITEM, "displayName": "New Name", "sourceCount": Decimal("3")}]
+
+            from coa_control_plane.namespace.update_handler import handler
+
+            resp = handler(
+                {
+                    "pathParameters": {"namespaceId": "11111111-1111-4111-8111-111111111111"},
+                    "httpMethod": "PUT",
+                    "resource": "/namespaces/{namespaceId}",
+                    "body": json.dumps({"displayName": "New Name"}),
+                },
+                None,
+            )
+
+        source_count = json.loads(resp["body"])["namespace"]["sourceCount"]
+        assert source_count == 3
+        assert type(source_count) is int
 
     def test_not_found(self):
         with patch(f"{MODULE}._get_ns_dao") as mock:

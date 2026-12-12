@@ -61,6 +61,9 @@ class StepId(StrEnum):
     # Tier 2 — strategy selection (parallel mode)
     T2_STRATEGY_SELECTED = "t2.strategy_selected"
 
+    # Tier 2 — a result found but not used (confidence below the threshold)
+    T2_DROPPED = "t2.dropped"
+
     # Tier 3 — knowledge retrieval
     T3_RETRIEVE = "t3.retrieve"
     T3_VECTOR_SEARCH = "t3.vector_search"

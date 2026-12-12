@@ -406,7 +406,10 @@ describe("McpStack", () => {
 });
 
 /** The MCP stack synthesized with `context` added to the test context. */
-function synth(context: Record<string, string>): Template {
+function synth(
+  context: Record<string, string>,
+  props: { agentCoreVpcEndpointId?: string } = {},
+): Template {
   const app = new cdk.App({ context: { ...TEST_CONTEXT, ...context } });
   const depStack = new cdk.Stack(app, "DepStack", {
     env: { account: "123456789012", region: "us-east-1" },
@@ -420,6 +423,7 @@ function synth(context: Record<string, string>): Template {
     vpc: new ec2.Vpc(depStack, "Vpc", { maxAzs: 2 }),
     rolesTable: mkTable("Roles"),
     resourceRoleMappingsTable: mkTable("RRM"),
+    ...props,
   });
   return Template.fromStack(stack);
 }
@@ -524,5 +528,29 @@ describe("McpStack - teardown", () => {
         ]),
       }),
     });
+  });
+});
+
+describe("McpStack private deployment mode lock (#1769)", () => {
+  const POLICY = "AWS::BedrockAgentCore::ResourcePolicy";
+
+  it("adds no resource policy without agentCoreVpcEndpointId (public mode)", () => {
+    synth({}).resourceCountIs(POLICY, 0);
+  });
+
+  it("locks the runtime and its DEFAULT endpoint to the endpoint", () => {
+    const t = synth({}, { agentCoreVpcEndpointId: "vpce-0123456789abcdef0" });
+    t.resourceCountIs(POLICY, 2);
+    const arns = Object.values(t.findResources(POLICY)).map((r) =>
+      JSON.stringify(field(field(r, "Properties"), "ResourceArn")),
+    );
+    expect(
+      arns.filter((a) => a.includes("/runtime-endpoint/DEFAULT")),
+    ).toHaveLength(1);
+    for (const r of Object.values(t.findResources(POLICY))) {
+      const policy = JSON.stringify(field(field(r, "Properties"), "Policy"));
+      expect(policy).toContain("vpce-0123456789abcdef0");
+      expect(policy).toContain("DenyOutsideCoaVpce");
+    }
   });
 });

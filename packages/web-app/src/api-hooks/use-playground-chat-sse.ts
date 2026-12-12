@@ -144,6 +144,7 @@ export function usePlaygroundChatSSE({
               status: event.payload.status,
               durationMs: event.payload.durationMs,
               detail: event.payload.detail,
+              message: event.payload.message,
               toolUsed: event.payload.toolUsed,
               conformanceWarnings: event.payload.conformanceWarnings,
               flaggedRows: event.payload.flaggedRows,

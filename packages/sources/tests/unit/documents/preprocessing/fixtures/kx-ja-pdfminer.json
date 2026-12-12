@@ -1,0 +1,5 @@
+{
+  "source": "kx-ja.pdf attached to issue #1441 (a fictional spec sheet; HeadlessChrome 156, Skia/PDF m156, Hiragino Sans)",
+  "extractor": "pdfminer.six 20260107 pdfminer.high_level.extract_text, the library unstructured partition_pdf(strategy='fast') reads with",
+  "text": "業務⽤空調機\u0001KX\u0001シリーズ\u0001仕様と点検記録\n\n本資料は、検証⽤に作成した架空の業務⽤空調機\u0001KX\u0001シリーズの仕様⼀覧と、2026\u0001年\u00019\u0001⽉の定期点検記録\n\nをまとめたものです。数値はすべて架空のもので、実在の製品とは関係ありません。\n\n表\u00011\u0001は機種ごとの定格能⼒と電源の仕様です。能⼒は冷房と暖房で分けて記載しています。\n\n機種\n\n定格能⼒（kW）\n\n冷房\n\n暖房\n\n電源\n\n質量（kg） 冷媒\n\nKX-40\n\n4.0\n\n5.0\n\n単相\u0001200V\n\nKX-56\n\n5.6\n\n6.7\n\n三相\u0001200V\n\nKX-71\n\n7.1\n\n8.0\n\n三相\u0001200V\n\n38\n\n45\n\n52\n\nR32\n\nR32\n\nR32\n\n点検記録（表\u00012）は紙の点検票をスキャンしたものを次のページに載せています。このページには⽂字情報が\n\nなく、画像だけです。\n\n\f\f"
+}

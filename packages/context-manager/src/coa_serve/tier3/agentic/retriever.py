@@ -844,14 +844,18 @@ class AgenticRetriever:
         # metric answers the whole question on its own, so the SQL writer must not also
         # compute it: its number could differ from the metric's approved figure, which is
         # the deep-reasoning / standard-mode mismatch this is meant to remove. The metric
-        # fetch still runs and still enforces the grant, so a caller the matched metric's
-        # grant does not permit is denied here, exactly as Tier 1 denies them, rather than
-        # answered by nl_to_sql. A caller filtering through options.dimensions asked for a
+        # match reads only the metrics the caller's grant permits, as Tier 1's does, so a
+        # metric the grant hides is no match and the SQL writer answers from the tables
+        # the caller may read. A caller filtering through options.dimensions asked for a
         # slice the metric run as defined does not give; leave that to the SQL writer.
         metric_tool = tools.get(METRIC_LOOKUP_TOOL) if metric_allowed else None
         if metric_tool is not None and (tool_context.get("options") or {}).get("dimensions"):
             metric_tool = None
-        metric_name = await metric_tool.match_question(query, namespace) if metric_tool is not None else ""
+        metric_name = (
+            await metric_tool.match_question(query, namespace, tool_context.get("profile"))
+            if metric_tool is not None
+            else ""
+        )
 
         async def _sql() -> None:
             # A matched governed metric already answers the whole question (Tier 1's rule);

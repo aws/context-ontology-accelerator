@@ -12,6 +12,7 @@ import * as opensearchserverless from "aws-cdk-lib/aws-opensearchserverless";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import { DockerImageAsset, Platform } from "aws-cdk-lib/aws-ecr-assets";
 import { Construct, Node } from "constructs";
+import { addVpceOnlyRuntimePolicies } from "../../utils/agentcore-policy";
 import { graphSourceNeptuneClusterArns } from "../../utils/graph-source-clusters";
 import type { IAlarmActionStrategy } from "cdk-monitoring-constructs/lib/common/alarm/action";
 import {
@@ -125,6 +126,12 @@ export interface ServeStackProps extends cdk.StackProps {
    * to AgentCore Runtime. Omit to pass all subnets through.
    */
   readonly agentCoreAzNames?: string[];
+  /**
+   * Private mode (#1769): the AgentCore VPC endpoint the runtime may be invoked
+   * through. When set, the runtime and its DEFAULT endpoint get resource
+   * policies that deny every other source.
+   */
+  readonly agentCoreVpcEndpointId?: string;
 
   /** Bedrock LLM model ID for query resolution (NL-to-SPARQL, synthesis).
    *  Defaults to DEFAULT_BEDROCK_LLM_MODEL_ID when omitted. */
@@ -1093,6 +1100,14 @@ export class ServeStack extends SCLStack {
       // full InvokeAgentRuntime URL at runtime using the ARN + region.
       this.queryEndpoint = runtime.agentRuntimeArn;
       this.runtimeRole = runtime.role;
+      if (props.agentCoreVpcEndpointId) {
+        addVpceOnlyRuntimePolicies(
+          this,
+          "AgentCoreRuntime",
+          runtime.agentRuntimeArn,
+          props.agentCoreVpcEndpointId,
+        );
+      }
       this.memoryArn = memory.memoryArn;
 
       // ── Add service-specific IAM policies to the L2's auto-created role ──

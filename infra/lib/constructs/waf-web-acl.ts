@@ -30,6 +30,11 @@ export interface WafWebAclProps {
    * (e.g. when the caller brings a WebACL that already rate-limits).
    */
   readonly rateLimit?: number;
+  /**
+   * Rules of `AWSManagedRulesCommonRuleSet` to exclude (count only).
+   * @default - none
+   */
+  readonly excludedCommonRules?: readonly string[];
 }
 
 /**
@@ -60,6 +65,11 @@ export class WafWebAcl extends SCLConstruct {
           managedRuleGroupStatement: {
             vendorName: "AWS",
             name: "AWSManagedRulesCommonRuleSet",
+            ...(props.excludedCommonRules?.length && {
+              excludedRules: props.excludedCommonRules.map((name) => ({
+                name,
+              })),
+            }),
           },
         },
         // Managed rule groups define their own actions; the WebACL must not

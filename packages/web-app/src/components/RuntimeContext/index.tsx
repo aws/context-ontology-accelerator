@@ -23,6 +23,8 @@ export interface RuntimeContext {
   readonly serveRuntimeArn?: string;
   /** MCP Server AgentCore Runtime ARN. Frontend builds the MCP endpoint URL from this + region. */
   readonly mcpRuntimeArn?: string;
+  /** Same-origin AgentCore path (private mode, e.g. `/agentcore`); absent in public mode. */
+  readonly agentcoreBaseUrl?: string;
   /** Monorepo version (from VERSION), rendered as a badge in the UI. */
   readonly version?: string;
   /** Show the Evaluate page; hidden unless runtime-config.json sets this to true. */

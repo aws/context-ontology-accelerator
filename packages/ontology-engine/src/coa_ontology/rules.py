@@ -989,6 +989,15 @@ NO_TEXT_NOTE = (
     "export it with text, or paste the text into a .txt or .md file."
 )
 
+# The import warning for document rules whose definition could not be generated:
+# the model call failed, or the model's reply held no usable rule.
+GENERATION_FAILED_NOTE = (
+    "{count} rule(s) were imported without a rule definition because one could not be generated; "
+    "open each rule and generate or write its definition."
+)
+# translate_rule warning codes that mean no definition was drafted.
+_NO_DEFINITION_CODES = frozenset({"generation_failed", "no_usable_output"})
+
 
 def _rules_from_document(raw: bytes, filename: str, notes: list[str] | None = None) -> list[cs.Rule]:
     """LLM-extract governance rules stated in prose (PDF / Markdown / text).
@@ -1027,6 +1036,7 @@ def _rules_from_document(raw: bytes, filename: str, notes: list[str] | None = No
     extracted = payload.get("rules", []) if isinstance(payload, dict) else (payload or [])
 
     rules: list[cs.Rule] = []
+    failed_drafts = 0
     for item in extracted:
         name = str(item.get("name") or "").strip()
         if not name:
@@ -1046,7 +1056,14 @@ def _rules_from_document(raw: bytes, filename: str, notes: list[str] | None = No
                 draft = translate_rule(desc, kind=kind, class_uri=class_uri, property_hint=prop)
                 spec = draft.get("spec")
                 turtle = draft.get("turtle")
+                # translate_rule reports a failed model call or an unusable reply as
+                # a warning, not an exception; without this the job says COMPLETED
+                # with no warnings.
+                warnings = draft.get("warnings") or []
+                if (not spec and not turtle) or any(w.get("code") in _NO_DEFINITION_CODES for w in warnings):
+                    failed_drafts += 1
             except Exception:  # noqa: BLE001 — body generation is best-effort
+                failed_drafts += 1
                 _log.warning(
                     "import: draft-rule generation failed for %r; keeping description-only", name, exc_info=True
                 )
@@ -1066,6 +1083,8 @@ def _rules_from_document(raw: bytes, filename: str, notes: list[str] | None = No
                 updated_at=_now(),
             )
         )
+    if failed_drafts and notes is not None:
+        notes.append(GENERATION_FAILED_NOTE.format(count=failed_drafts))
     return rules
 
 

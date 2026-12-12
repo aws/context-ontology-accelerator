@@ -22,6 +22,7 @@ from unittest.mock import patch
 
 import pytest
 from coa_common.governed_model.catalog import Catalog
+from coa_common.governed_model.sources import Source
 from coa_control_plane_server.models.evaluate_metrics_response_content import EvaluateMetricsResponseContent
 from coa_metrics import governed_store
 from coa_metrics.api import evaluate_metrics
@@ -105,6 +106,63 @@ def test_a_segment_is_found_by_its_id_as_by_its_name() -> None:
     by_id_call["segments"][0]["segment"] = segment_id
     by_id, executor = _handle(by_id_call)
     assert (by_id["status"], by_id["members"], len(executor.statements)) == ("ok", by_name["members"], 1), by_id
+
+
+def test_a_metric_over_another_dataset_filtering_by_the_segment_does_not_break_its_members_read() -> None:
+    """A filtering metric's measure dataset is not joined into the segment's own compile; the members read is served."""
+    _sql_catalog()
+    catalog = Catalog(store=governed_store.NeptuneEnvelopeStore(["N1"]), require_segment_semantics=True)
+    catalog.register_source("N1", Source("S1", "sql", "POSTGRESQL"))
+    dmas = sorted({row["dma"] for row in DATA.values()})
+    segment = catalog.create_segment(
+        "N1",
+        {
+            "name": "inDma",
+            "scope": {"dataset": "households"},
+            "parameters": [{"name": "dma", "type": "enum", "allowedValues": dmas, "operator": "="}],
+            "absence": "no_row_or_edge",
+            "body": {"sqlText": "dma = :dma"},
+        },
+    )
+    catalog.create_dataset(
+        "N1",
+        {
+            "name": "orders",
+            "source": {"dataSourceId": "S1", "table": "orders"},
+            "primaryKey": ["order_id"],
+            "fields": [
+                {"name": "order_id", "datatype": "string"},
+                {"name": "household_id", "datatype": "string"},
+                {"name": "amount", "datatype": "decimal"},
+            ],
+        },
+    )
+    catalog.create_relationship(
+        "N1",
+        {
+            "name": "orders_to_households",
+            "from": "orders",
+            "to": "households",
+            "cardinality": "MANY_TO_ONE",
+            "fromColumns": ["household_id"],
+            "toColumns": ["household_id"],
+        },
+    )
+    catalog.create_metric(
+        "N1",
+        {
+            "name": "dma_revenue",
+            "dataset": "orders",
+            "measure": {"agg": "SUM", "field": "orders.amount"},
+            "filters": [{"segment": segment.segment_id, "values": {"dma": dmas[0]}}],
+        },
+        "P",
+    )
+    call = {"entity": "household", "segments": [{"segment": "inDma", "params": {"dma": dmas[0]}}], "read": "members"}
+    body, _ = _handle({**call, "maxMembers": 1000})
+    expected = sorted(f"{ID}hh/{h}" for h, row in DATA.items() if row["dma"] == dmas[0])
+    assert (body["status"], [m["value"] for m in body["members"]]) == ("ok", expected), body
+    assert expected, "the fixture selects someone"
 
 
 def _random_conditions(rng: random.Random, logic: str) -> list[Condition]:

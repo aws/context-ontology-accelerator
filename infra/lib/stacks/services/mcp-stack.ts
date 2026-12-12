@@ -9,6 +9,7 @@ import * as iam from "aws-cdk-lib/aws-iam";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import { DockerImageAsset, Platform } from "aws-cdk-lib/aws-ecr-assets";
 import { Construct } from "constructs";
+import { addVpceOnlyRuntimePolicies } from "../../utils/agentcore-policy";
 import {
   contextFlag,
   prefixedLambdaArn,
@@ -36,6 +37,12 @@ export interface McpStackProps extends cdk.StackProps {
   readonly resourceRoleMappingsTable: dynamodb.ITable;
   /** AgentCore-supported AZ names for subnet filtering. */
   readonly agentCoreAzNames?: string[];
+  /**
+   * Private mode (#1769): the AgentCore VPC endpoint the runtime may be invoked
+   * through. When set, the runtime and its DEFAULT endpoint get resource
+   * policies that deny every other source.
+   */
+  readonly agentCoreVpcEndpointId?: string;
 }
 
 /**
@@ -330,6 +337,14 @@ export class McpStack extends SCLStack {
     });
 
     this.agentRuntimeArn = runtime.agentRuntimeArn;
+    if (props.agentCoreVpcEndpointId) {
+      addVpceOnlyRuntimePolicies(
+        this,
+        "McpRuntime",
+        runtime.agentRuntimeArn,
+        props.agentCoreVpcEndpointId,
+      );
+    }
 
     // ── Outputs ───────────────────────────────────────────────────────
     new cdk.CfnOutput(this, "McpRuntimeArn", {

@@ -67,9 +67,10 @@ export const MODEL_ID_DEFAULTS: Readonly<Record<ModelIdConfigKey, string>> = {
   bedrockGroundingLlmModelId: DEFAULT_BEDROCK_CHAT_MODEL_ID,
   bedrockVisionModelId: DEFAULT_VISION_MODEL_ID,
   // NL -> rule drafting (translate_rule / draft-rule route). Opus 5.5 by
-  // default; mirrors coa_common.bedrock.FALLBACK_RULE_MODEL_ID. Registered
-  // here so a non-US deploy can override it to an in-region profile and so the
-  // synth-time region check validates it like every other model.
+  // default inside the US; mirrors coa_common.bedrock.FALLBACK_RULE_MODEL_ID.
+  // Outside the US an unset rule id follows the chat model
+  // (effectiveRuleModelId). Registered here so the synth-time region check
+  // validates a configured value like every other model.
   bedrockRuleModelId: DEFAULT_BEDROCK_RULE_MODEL_ID,
 };
 
@@ -156,6 +157,30 @@ export function effectiveRouterModelId(
     : normalized.bedrockChatModelId;
 }
 
+/**
+ * The rule-drafting model id the ontology stack should be given, or `undefined`
+ * for the stack default.
+ *
+ * Inside the US the rule model keeps its own default (Claude Opus 5.5). Outside
+ * the US that `us.` default cannot be invoked, so an unset `bedrockRuleModelId`
+ * follows the effective chat model: the configured one, else the chat default,
+ * which is what the ontology stack deploys for chat. Unlike the router this
+ * never returns `undefined` outside the US, so the stack's Opus default is not
+ * reached there and CDK, Terraform and the synth check name the same model. Set
+ * `bedrockRuleModelId` to an Opus profile the region publishes to keep Opus.
+ */
+export function effectiveRuleModelId(
+  config: Pick<SsmConfig, ModelIdConfigKey>,
+  region: string,
+): string | undefined {
+  const normalized = normalizeModelIdConfig(config);
+  if (normalized.bedrockRuleModelId != null)
+    return normalized.bedrockRuleModelId;
+  return regionGeographies(region).has("us")
+    ? undefined
+    : (normalized.bedrockChatModelId ?? DEFAULT_BEDROCK_CHAT_MODEL_ID);
+}
+
 export function resolveConfiguredModelIds(
   config: Pick<SsmConfig, ModelIdConfigKey>,
   region = "us-east-1",
@@ -166,10 +191,11 @@ export function resolveConfiguredModelIds(
     if (configured != null) {
       return { key, modelId: configured, origin: "config" as const };
     }
-    // Outside the US an unset router id follows the chat model (see
-    // effectiveRouterModelId), so it is checked as the chat model's value.
+    // Outside the US an unset router or rule id follows the chat model (see
+    // effectiveRouterModelId / effectiveRuleModelId), so it is checked as the
+    // chat model's value.
     if (
-      key === "bedrockRouterModelId" &&
+      (key === "bedrockRouterModelId" || key === "bedrockRuleModelId") &&
       !regionGeographies(region).has("us")
     ) {
       const chat = normalized.bedrockChatModelId;
@@ -280,12 +306,11 @@ export function assertModelIdsInvocableFromRegion(
   configParameterName: string,
 ): void {
   const conflicts = resolved.flatMap((r) => {
-    // The rule-drafting model is a request-time default: the engine resolves
-    // BEDROCK_RULE_MODEL_ID per request and a deploy that never uses the
-    // NL->rule route never invokes it. Only fail synth when an operator has
-    // explicitly configured a region-invalid rule model (origin "config"); a
-    // default-origin `us.` rule id must not block a non-US deploy, matching the
-    // "not validated at synth" contract the model-id-defaults test pins.
+    // A default-origin rule id is the `us.` default inside the US, where it is
+    // valid. Outside the US it arises only when the chat model is unset too;
+    // the rule id is then the chat default, and the chat key's own
+    // default-origin conflict already fails synth. So only a configured value,
+    // or one inherited from a configured chat model, is judged here.
     if (r.key === "bedrockRuleModelId" && r.origin === "default") return [];
     const reason = modelIdRegionConflict(r.modelId, region);
     if (!reason) return [];

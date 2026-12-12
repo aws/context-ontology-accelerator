@@ -9,6 +9,8 @@ These tests verify defaults and that env vars override them.
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from coa_mcp.config import MCPConfig
 
@@ -114,9 +116,49 @@ class TestAuthDisabledGuard:
         with pytest.raises(ValueError, match="SCL_MCP_HOST"):
             MCPConfig()
 
-    @pytest.mark.parametrize("host", ["127.0.0.1", "127.0.0.2", "::1", "localhost"])
+    @pytest.mark.parametrize("host", ["127.0.0.1", "::1", "localhost"])
     def test_auth_disabled_on_loopback_is_allowed(self, monkeypatch, host):
         monkeypatch.delenv("SCL_MCP_MODE", raising=False)
         monkeypatch.setenv("SCL_AUTH_ENABLED", "false")
         monkeypatch.setenv("SCL_MCP_HOST", host)
         assert MCPConfig().mcp_host == host
+
+    # FastMCP checks Host and Origin only for the three hosts above, so other loopback addresses and spellings are
+    # refused: without authentication, the server would run without those checks.
+    @pytest.mark.parametrize("host", ["127.0.0.2", "127.255.255.254", "0:0:0:0:0:0:0:1", "LOCALHOST"])
+    def test_auth_disabled_on_another_loopback_address_refuses_to_start(self, monkeypatch, host):
+        monkeypatch.delenv("SCL_MCP_MODE", raising=False)
+        monkeypatch.setenv("SCL_AUTH_ENABLED", "false")
+        monkeypatch.setenv("SCL_MCP_HOST", host)
+        with pytest.raises(ValueError, match=re.escape("SCL_MCP_HOST must be 127.0.0.1, localhost or ::1")):
+            MCPConfig()
+
+
+_LOOPBACK_ALLOWED_HOSTS = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+_LOOPBACK_ALLOWED_ORIGINS = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
+
+
+@pytest.mark.unit
+class TestTransportSecurity:
+    """The Host and Origin checks (DNS-rebinding protection) server.py passes to FastMCP."""
+
+    @pytest.mark.parametrize("auth", ["true", "false"])
+    @pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1"])
+    def test_a_loopback_bind_checks_host_and_origin(self, monkeypatch, host, auth):
+        monkeypatch.delenv("SCL_MCP_MODE", raising=False)
+        monkeypatch.setenv("SCL_AUTH_ENABLED", auth)
+        monkeypatch.setenv("SCL_MCP_HOST", host)
+        settings = MCPConfig().transport_security()
+        assert settings.enable_dns_rebinding_protection is True
+        assert settings.allowed_hosts == _LOOPBACK_ALLOWED_HOSTS
+        assert settings.allowed_origins == _LOOPBACK_ALLOWED_ORIGINS
+
+    @pytest.mark.parametrize("host", ["0.0.0.0", "127.0.0.2"])
+    def test_any_other_bind_needs_authentication_and_keeps_the_checks_off(self, monkeypatch, host):
+        # The deployed container binds 0.0.0.0 behind AgentCore's ingress and authorizer, with the checks off as before.
+        monkeypatch.delenv("SCL_MCP_MODE", raising=False)
+        monkeypatch.delenv("SCL_AUTH_ENABLED", raising=False)
+        monkeypatch.setenv("SCL_MCP_HOST", host)
+        config = MCPConfig()
+        assert config.auth_enabled is True
+        assert config.transport_security().enable_dns_rebinding_protection is False

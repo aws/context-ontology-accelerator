@@ -30,6 +30,8 @@ from coa_control_plane_server.models.namespace_status import NamespaceStatus
 from coa_control_plane_server.models.namespace_summary import NamespaceSummary
 from pydantic import BaseModel, Field, field_validator
 
+from coa_control_plane.namespace.source_count import namespace_source_count
+
 setup_logging(os.environ.get("LOG_LEVEL", "INFO"))
 logger = structlog.get_logger(__name__)
 
@@ -286,7 +288,7 @@ def _to_summary(item: dict[str, Any]) -> NamespaceSummary:
             display_name=item.get("displayName"),
             status=NamespaceStatus(item.get("status", "ACTIVE")),
             language=effective_namespace_language(item),
-            source_count=item.get("sourceCount", 0),
+            source_count=namespace_source_count(item),
             created_at=item.get("createdAt"),
             updated_at=item.get("updatedAt"),
         )

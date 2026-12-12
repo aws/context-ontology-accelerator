@@ -40,6 +40,12 @@ coa_context_from_env() {
   [ -n "${SCL_API_DOMAIN:-}" ]    && CONTEXT+=(--context "api_domain=$SCL_API_DOMAIN")
   [ -n "${SCL_API_CERT_ARN:-}" ]  && CONTEXT+=(--context "api_cert_arn=$SCL_API_CERT_ARN")
   [ -n "${SCL_HOSTED_ZONE_ID:-}" ] && CONTEXT+=(--context "hosted_zone_id=$SCL_HOSTED_ZONE_ID")
+  # Private deployment mode (#1769; external-docs/content/deploying-private.md).
+  [ -n "${SCL_DEPLOYMENT_MODE:-}" ] && CONTEXT+=(--context "deployment_mode=$SCL_DEPLOYMENT_MODE")
+  [ -n "${SCL_INGRESS_CIDRS:-}" ] && CONTEXT+=(--context "ingress_cidrs=$SCL_INGRESS_CIDRS")
+  [ -n "${SCL_PRIVATE_ZONE_ID:-}" ] && CONTEXT+=(--context "private_zone_id=$SCL_PRIVATE_ZONE_ID")
+  [ -n "${SCL_PRIVATE_WAF:-}" ] && CONTEXT+=(--context "private_waf=$SCL_PRIVATE_WAF")
+  [ -n "${SCL_AGENTCORE_VPC_ENDPOINT_ID:-}" ] && CONTEXT+=(--context "agentcore_vpc_endpoint_id=$SCL_AGENTCORE_VPC_ENDPOINT_ID")
   [ -n "${SCL_DB_SCAN_ENRICHMENT_TIMEOUT_MINUTES:-}" ] && CONTEXT+=(--context "dbScanEnrichmentTimeoutMinutes=$SCL_DB_SCAN_ENRICHMENT_TIMEOUT_MINUTES")
   [ -n "${SCL_TIER1_METRIC_TIMEOUT_SECONDS:-}" ] && CONTEXT+=(--context "tier1_metric_timeout_s=$SCL_TIER1_METRIC_TIMEOUT_SECONDS")
   [ -n "${SCL_TIER1_LLM_MATCHER:-}" ] && CONTEXT+=(--context "serve_tier1_llm_matcher=$SCL_TIER1_LLM_MATCHER")

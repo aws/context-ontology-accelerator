@@ -642,3 +642,118 @@ describe("WebStack and the MCP runtime ARN parameter", () => {
     expect(mcpParameterDefaults(synth("TestWebMcpOff", false))).toEqual([]);
   });
 });
+
+describe("buildRuntimeConfig agentcoreBaseUrl (#1769)", () => {
+  const base = {
+    region: "us-east-1",
+    stage: "dev",
+    authority: "a",
+    clientId: "c",
+  };
+  test("omits agentcoreBaseUrl unless set", () => {
+    expect(buildRuntimeConfig(base)).not.toHaveProperty("agentcoreBaseUrl");
+    expect(
+      buildRuntimeConfig({ ...base, agentcoreBaseUrl: "/agentcore" }),
+    ).toHaveProperty("agentcoreBaseUrl", "/agentcore");
+  });
+});
+
+// Public mode is what every existing deployment runs. These pin the parts the
+// private-mode change moved (addPublicUI / patchCallbacksAndCors) so a change
+// to the public output fails here, not only in a manual diff against main.
+describe("WebStack public mode shape (#1769 regression guard)", () => {
+  const SERVE_ARN =
+    "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/cm-abc";
+  let template: Template;
+  let json: string;
+  let runtimeConfig: string;
+  beforeAll(() => {
+    const app = new cdk.App();
+    new WebStack(app, "TestWebPublicShape", {
+      ...BASE_PROPS,
+      env: { account: "123456789012", region: "us-east-1" },
+      apiEndpoint: "https://abc123.execute-api.us-east-1.amazonaws.com/prod/",
+      apiRestApiId: "abc123",
+      apiStageName: "prod",
+      serveRuntimeArn: SERVE_ARN,
+    });
+    const dir = app.synth().directory;
+    template = Template.fromJSON(
+      JSON.parse(
+        fs.readFileSync(
+          path.join(dir, "TestWebPublicShape.template.json"),
+          "utf8",
+        ),
+      ),
+    );
+    json = JSON.stringify(template.toJSON());
+    runtimeConfig = fs
+      .readdirSync(dir)
+      .map((d) => path.join(dir, d, "runtime-config.json"))
+      .filter((f) => fs.existsSync(f))
+      .map((f) => fs.readFileSync(f, "utf8"))
+      .join("");
+  });
+
+  it("serves the app from CloudFront and S3, with no load balancer", () => {
+    template.resourceCountIs("AWS::CloudFront::Distribution", 1);
+    template.resourceCountIs("AWS::ElasticLoadBalancingV2::LoadBalancer", 0);
+    template.resourceCountIs("AWS::ElasticLoadBalancingV2::ListenerRule", 0);
+    template.resourceCountIs("AWS::WAFv2::WebACL", 0);
+  });
+
+  it("patches the API's CORS origin and redeploys the stage", () => {
+    for (const id of ["UpdateApiCors4XX", "UpdateApiCors5XX", "RedeployApi"]) {
+      expect(json).toContain(id);
+    }
+  });
+
+  it("points the Cognito callbacks at the CloudFront domain", () => {
+    expect(json).toContain("UpdateCognitoCallbacks");
+    expect(json).toMatch(/authenticate\//);
+    expect(json).toMatch(/DomainName/);
+  });
+
+  it("allows the API and the public AgentCore host in the CSP", () => {
+    // The policy holds tokens, so it renders as an Fn::Join; read its text.
+    const policies = JSON.stringify(
+      template.findResources("AWS::CloudFront::ResponseHeadersPolicy"),
+    );
+    expect(policies).toContain("connect-src 'self' https://");
+    expect(policies).toContain(
+      "https://bedrock-agentcore.us-east-1.amazonaws.com",
+    );
+    expect(policies).toContain("execute-api");
+  });
+
+  it("writes runtime-config with the API URL and no agentcoreBaseUrl", () => {
+    expect(runtimeConfig).toContain(
+      '"apiEndpoint":"https://abc123.execute-api.us-east-1.amazonaws.com/prod/"',
+    );
+    expect(runtimeConfig).toContain(`"serveRuntimeArn":"${SERVE_ARN}"`);
+    expect(runtimeConfig).not.toContain("agentcoreBaseUrl");
+  });
+});
+
+describe("WebStack deploymentMode (#1769)", () => {
+  it("builds the public web app when deploymentMode is unset or public", () => {
+    for (const deploymentMode of [undefined, "public" as const]) {
+      const app = new cdk.App();
+      const template = Template.fromStack(
+        new WebStack(app, "TestWebPublic", { ...BASE_PROPS, deploymentMode }),
+      );
+      template.resourceCountIs("AWS::CloudFront::Distribution", 1);
+    }
+  });
+
+  it("refuses private mode without the private front door inputs", () => {
+    const app = new cdk.App();
+    expect(
+      () =>
+        new WebStack(app, "TestWebPrivate", {
+          ...BASE_PROPS,
+          deploymentMode: "private",
+        }),
+    ).toThrow(/deployment_mode=private requires privateFrontDoor/);
+  });
+});

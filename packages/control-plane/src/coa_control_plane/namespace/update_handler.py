@@ -18,6 +18,7 @@ from coa_control_plane_server.models.update_namespace_request_content import (
 )
 from pydantic import ValidationError
 
+from .source_count import namespace_source_count
 from .validation_errors import format_validation_error
 
 _ns_dao: DynamoDBDAO | None = None
@@ -86,7 +87,7 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         "status": updated.get("status"),
         "language": effective_namespace_language(updated),
         "dataZoneProjectId": updated.get("dataZoneProjectId"),
-        "sourceCount": updated.get("sourceCount", 0),
+        "sourceCount": namespace_source_count(updated),
         "createdAt": updated.get("createdAt"),
         "updatedAt": updated.get("updatedAt"),
         "athenaWorkgroupName": updated.get("athenaWorkgroupName"),

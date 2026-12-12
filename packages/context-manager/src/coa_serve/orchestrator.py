@@ -13,6 +13,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -94,8 +95,10 @@ from coa_common.shacl import (
 
 from .model_validation import validate_model_id as _validate_model_id
 from .models import (
+    FALLBACK_REASON_TIER2_LOW_CONFIDENCE,
     CitationModel,
     ConfidenceScore,
+    DroppedResultModel,
     InvokeRequest,
     InvokeResponse,
     SqlSourceModel,
@@ -136,9 +139,12 @@ from .tier2.strategy import (
     StrategyResult,
     StructuredQueryTier,
     capped_max_rows,
+    format_confidence,
+    format_rows,
     normalize_strategy_option,
     not_answerable_kind,
     not_answerable_reason,
+    strategy_label,
 )
 from .tier3.agentic.defaults import with_recommended_options
 from .tier3.hybrid import (
@@ -391,6 +397,74 @@ class _TierAttempts:
 
 
 @dataclass(frozen=True)
+class Tier2Drop:
+    """A Tier-2 result ``_run_tier2`` did not use because its confidence was below the threshold."""
+
+    strategy: str
+    confidence: float
+    threshold: float
+    row_count: int
+    truncated: bool
+    sql: str | None
+    sparql: str | None
+
+
+@dataclass
+class _DropScope:
+    """The Tier-2 drops of one ``resolve()`` call.
+
+    ``surfaced`` holds the drops that may reach the caller as fallback fields (the
+    cascade and the routed structured runner); ``pending`` holds every gate-drop
+    trace step recorded under this call with its drop-time message, which the call
+    completes with what produced its answer.
+    """
+
+    surfaced: list[Tier2Drop] = field(default_factory=list)
+    pending: list[tuple[TraceStep, str]] = field(default_factory=list)
+
+
+# Set by each resolve() call, so a nested part or task step keeps its own drops.
+_DROP_SCOPE: ContextVar[_DropScope | None] = ContextVar("tier2_drop_scope", default=None)
+
+
+def _drop_answer_source(result: ApiQueryResult | None, *, nested: bool) -> str:
+    """What produced a ``resolve()`` call's answer, for its gate-drop trace messages."""
+    if result is None:
+        return "a later step"
+    if result.execution_mode == "deep-reasoning":
+        return "Deep Reasoning"
+    tier = result.tier
+    if tier == 3:
+        return "Tier 3"
+    if tier == 2:
+        if (result.metadata or {}).get("strategy") == StrategyOption.DEEP_REASONING:
+            return "the Tier-2 SQL agent"
+        if nested and not result.result_rows:
+            return "no structured answer for this part"
+        return "another Tier-2 engine"
+    if tier == 1:
+        return "Tier 1"
+    if tier == 0:
+        return "the combined answer"
+    return "a later step"
+
+
+def _complete_drop_messages(scope: _DropScope, suffix: str, trace_steps: Sequence[TraceStep] = ()) -> None:
+    """Append ``suffix`` to every pending gate-drop message of ``scope``.
+
+    The trace collector's step objects are completed in place; ``trace_steps`` (a
+    response's own trace) is completed too, for any step that is a copy.
+    """
+    for step, original in scope.pending:
+        step.message = original + suffix
+    originals = {original for _, original in scope.pending}
+    for step in trace_steps:
+        if step.step == StepId.T2_DROPPED and step.message in originals:
+            step.message = step.message + suffix
+    scope.pending.clear()
+
+
+@dataclass(frozen=True)
 class TierGating:
     """Which tiers source-composition gating has ruled out for a request.
 
@@ -546,6 +620,7 @@ class Orchestrator:
         hybrid_plan: HybridPlanDeps | None = None,
         routed_sql_mode: str = "writer_first",
         routed_sql_agent_below: float = 0.6,
+        tier2_confidence_floor: float = EMPTY_RESULT_CONFIDENCE_FLOOR,
         routed_exhaustive_deep: bool = False,
         speculative_deep_reasoning: bool = True,
         hybrid_fallback_reserve_s: float = 35.0,
@@ -634,6 +709,9 @@ class Orchestrator:
             routed_sql_mode: ``ROUTED_SQL_MODE`` (config.py): ``writer_first`` or ``agent``.
             routed_sql_agent_below: ``ROUTED_SQL_AGENT_BELOW``: writer confidence under
                 which its answer is weak.
+            tier2_confidence_floor: ``TIER2_CONFIDENCE_FLOOR``: Tier-2 confidence below
+                which ``_run_tier2`` does not use a result, also applied by the strategy
+                chain it runs. Other chains (the deep-reasoning structured tool) keep 0.3.
             routed_exhaustive_deep: ``ROUTED_EXHAUSTIVE_DEEP``: pass the enumeration flag
                 to a routed deep-reasoning plan.
             hybrid_fallback_reserve_s: Seconds of the request a hybrid plan's
@@ -733,6 +811,7 @@ class Orchestrator:
         self._hybrid_plan = hybrid_plan
         self._routed_sql_mode = routed_sql_mode
         self._routed_sql_agent_below = routed_sql_agent_below
+        self._tier2_confidence_floor = tier2_confidence_floor
         self._routed_exhaustive_deep = routed_exhaustive_deep
         self._speculative_deep_reasoning = speculative_deep_reasoning
         self._hybrid_fallback_reserve_s = hybrid_fallback_reserve_s
@@ -780,11 +859,78 @@ class Orchestrator:
                 of it, so the part is not classified again when that verdict is complete.
 
         Returns:
-            The assembled InvokeResponse.
+            The assembled InvokeResponse. A top-level response after a Tier-2 result
+            was dropped below the confidence threshold carries ``fallback``,
+            ``fallbackReason`` and ``droppedResult``.
         """
         if trace is None:
             trace = TraceCollector()
+        scope = _DropScope()
+        token = _DROP_SCOPE.set(scope)
+        try:
+            response = await self._resolve_impl(
+                request,
+                trace=trace,
+                on_token=on_token,
+                conversation_history=conversation_history,
+                deadline=deadline,
+                authorization=authorization,
+                nested=nested,
+                task_step=task_step,
+                planned_part=planned_part,
+            )
+        except BaseException:
+            # The error response carries no drop fields; the trace and the log keep the drop.
+            _complete_drop_messages(scope, " The request then ended with an error.")
+            raise
+        finally:
+            _DROP_SCOPE.reset(token)
+        source = _drop_answer_source(response.result, nested=nested)
+        _complete_drop_messages(scope, f" The answer came from {source}.", response.result.trace or ())
+        if not nested and scope.surfaced:
+            self._attach_drop_fields(response.result, scope.surfaced[-1], request)
+        return response
 
+    def _attach_drop_fields(self, result: ApiQueryResult, drop: Tier2Drop, request: InvokeRequest) -> None:
+        """Copy the request's last surfaced Tier-2 drop onto its response, with gated query text.
+
+        Visibility fails open: if building the fields fails, the error is logged and
+        the answer is returned without them.
+        """
+        try:
+            include_sql = self._resolve_include_sql(request.options, request.namespace, request.profile)
+            include_sparql = self._resolve_include_sparql(request.options, request.namespace, request.profile)
+            dropped = DroppedResultModel(
+                tier=2,
+                strategy=str(drop.strategy),
+                confidence=drop.confidence,
+                threshold=drop.threshold,
+                row_count=drop.row_count,
+                truncated=drop.truncated,
+                query_used=drop.sql if include_sql else None,
+                sparql_generated=drop.sparql if include_sparql else None,
+            )
+        except Exception:  # noqa: BLE001 — the answer is never blocked by its drop fields
+            logger.error("tier2_drop_fields_failed", namespace=request.namespace, exc_info=True)
+            return
+        result.fallback = True
+        result.fallback_reason = FALLBACK_REASON_TIER2_LOW_CONFIDENCE
+        result.dropped_result = dropped
+
+    async def _resolve_impl(
+        self,
+        request: InvokeRequest,
+        *,
+        trace: TraceCollector,
+        on_token: Callable[[str], Awaitable[None]] | None,
+        conversation_history: list[dict[str, str]] | None,
+        deadline: Deadline | None,
+        authorization: str | None,
+        nested: bool,
+        task_step: bool,
+        planned_part: QuestionPart | None,
+    ) -> InvokeResponse:
+        """The body of :meth:`resolve`, which wraps it to report Tier-2 drops once for every return path."""
         # No router wired → today's cascade, byte-for-byte. Every existing caller
         # (and every orchestrator built without a router) lands here.
         if self._router is None:
@@ -1045,6 +1191,7 @@ class Orchestrator:
                 declined_metric=declined_metric,
                 has_unstructured_source=not gating.skip_tier3_vector_search,
                 structured_backends=gating.structured_backends,
+                surface_drop=True,
             )
             if strategy_result:
                 return strategy_result
@@ -1739,6 +1886,7 @@ class Orchestrator:
                 declined_metric=declined_metric,
                 has_unstructured_source=composition.has_unstructured_source,
                 structured_backends=composition.structured_backends,
+                surface_drop=True,
             )
 
         response, sparql = await run(strategy)
@@ -3460,6 +3608,7 @@ class Orchestrator:
         declined_metric: DeclinedMetricContext | None = None,
         has_unstructured_source: bool = True,
         structured_backends: frozenset[StructuredBackend] | None = None,
+        surface_drop: bool = False,
     ) -> tuple[InvokeResponse | None, str | None]:
         """Run Tier 2 strategies and return (response, sparql_for_tier3_grounding).
 
@@ -3469,7 +3618,13 @@ class Orchestrator:
         ``declined_metric`` carries the governed definition Tier-1 matched but
         declined, so the SQL writer extends the authored formula rather than
         composing a replacement for it.
+
+        A result below the confidence threshold (``TIER2_CONFIDENCE_FLOOR``) is
+        dropped unless Tier 2 is pinned: the drop is logged and traced, and with
+        ``surface_drop`` (the cascade and the routed structured runner) it is also
+        kept for the enclosing ``resolve()`` call to report to the caller.
         """
+        floor = self._tier2_confidence_floor
         context = StrategyContext(
             embedding=embedding,
             profile=profile,
@@ -3478,6 +3633,7 @@ class Orchestrator:
             model_id=model_id,
             deadline=deadline,
             declined_metric=declined_metric,
+            confidence_floor=floor,
         )
 
         result = await self._structured_query_tier.resolve(
@@ -3488,6 +3644,9 @@ class Orchestrator:
             tier3_follows=self._should_run_tier3(tier_override),
             structured_backends=structured_backends,
         )
+        chain_returned_none = result is None
+        field_fallthrough = False
+        gate_drop = False
 
         if result is not None:
             max_rows = capped_max_rows(options)
@@ -3503,7 +3662,7 @@ class Orchestrator:
             refusal_kind = not_answerable_kind(result)
             field_to_tier3 = refusal_kind == NOT_ANSWERABLE_FIELD and has_unstructured_source
             keep_refusal = refusal_kind is not None and not field_to_tier3
-            low_confidence = result.confidence < EMPTY_RESULT_CONFIDENCE_FLOOR
+            low_confidence = result.confidence < floor
             if keep_refusal:
                 # The structured data reported it cannot answer: a period the tables do not
                 # cover (RANGE), or — with no unstructured source to fall through to — a
@@ -3536,14 +3695,29 @@ class Orchestrator:
                     )
                 )
                 return response, None
-            if tier_override != 2 and (field_to_tier3 or low_confidence):
+            # A FIELD fall-through is never a gate drop, even at low confidence.
+            field_fallthrough = tier_override != 2 and field_to_tier3
+            gate_drop = low_confidence and not field_to_tier3 and tier_override != 2
+            if field_fallthrough:
                 logger.info(
-                    "tier2_not_answerable_field_fallthrough" if field_to_tier3 else "tier2_low_confidence_fallthrough",
+                    "tier2_not_answerable_field_fallthrough",
                     tier2_confidence=result.confidence,
                     row_count=result.row_count,
                     strategy=result.strategy_name,
                     namespace=namespace,
                 )
+                result = None
+            elif gate_drop:
+                logger.info(
+                    "tier2_dropped_low_confidence",
+                    strategy=result.strategy_name,
+                    confidence=result.confidence,
+                    threshold=floor,
+                    row_count=result.row_count,
+                    truncated=result.truncated,
+                    namespace=namespace,
+                )
+                self._record_tier2_drop(result, trace, floor, surface=surface_drop)
                 result = None
 
         if result is None:
@@ -3551,11 +3725,19 @@ class Orchestrator:
                 # A pinned Tier-2 miss, including a low-confidence empty result, is
                 # "no data found" (404), not a server fault.
                 raise NoResultError("No result for the requested tier (tierOverride=2)", tier=2)
+            if field_fallthrough:
+                failure_reason = "tier2_not_answerable_field"
+            elif gate_drop:
+                failure_reason = "tier2_low_confidence"
+            elif chain_returned_none and context.low_confidence_rejections > 0:
+                failure_reason = "tier2_rejected_low_confidence"
+            else:
+                failure_reason = "all_strategies_failed"
             logger.info(
                 "tier2_fallback_decision",
                 query_length=len(query),
                 namespace=namespace,
-                failure_reason="all_strategies_failed",
+                failure_reason=failure_reason,
             )
             return None, None
 
@@ -3606,6 +3788,48 @@ class Orchestrator:
             withheld_count=withheld_count,
         )
         return response, result.sparql or None
+
+    @staticmethod
+    def _record_tier2_drop(result: StrategyResult, trace: TraceCollector, floor: float, *, surface: bool) -> None:
+        """Trace a gate drop and keep it on the enclosing ``resolve()`` call's scope.
+
+        The step's message is completed with what produced the answer when that call
+        returns (see :meth:`resolve`). Outside a ``resolve()`` call only the step is recorded.
+        """
+        message = (
+            f"Tier 2 ({strategy_label(result.strategy_name)}) found {format_rows(result.row_count)}, "
+            f"but its confidence ({format_confidence(result.confidence)}) is below the "
+            f"{format_confidence(floor)} threshold, so they were not used."
+        )
+        step = trace.record(
+            StepId.T2_DROPPED,
+            "skipped",
+            0,
+            detail={
+                "strategy": result.strategy_name,
+                "confidence": result.confidence,
+                "threshold": floor,
+                "rowCount": result.row_count,
+                "truncated": result.truncated,
+            },
+            message=message,
+        )
+        scope = _DROP_SCOPE.get()
+        if scope is None:
+            return
+        scope.pending.append((step, message))
+        if surface:
+            scope.surfaced.append(
+                Tier2Drop(
+                    strategy=result.strategy_name,
+                    confidence=result.confidence,
+                    threshold=floor,
+                    row_count=result.row_count,
+                    truncated=result.truncated,
+                    sql=result.sql or None,
+                    sparql=result.sparql or None,
+                )
+            )
 
     def _strategy_result_to_response(
         self,

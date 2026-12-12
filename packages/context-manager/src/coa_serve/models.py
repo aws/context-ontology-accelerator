@@ -59,6 +59,9 @@ class TraceStep(BaseModel):
     status: str
     duration_ms: int = Field(0, alias="durationMs")
     detail: str | dict | None = None
+    # Plain-language summary of the step. Never names a table, column, query or
+    # ontology term, so the schema-visibility scrub keeps it (it drops ``detail``).
+    message: str | None = None
     tool_used: str | None = Field(None, alias="toolUsed")
     parallel_group: str | None = Field(
         None, alias="parallelGroup", description="Groups concurrent children under a parent step"
@@ -645,6 +648,27 @@ class SubAnswerModel(BaseModel):
     model_config = {"populate_by_name": True}
 
 
+FALLBACK_REASON_TIER2_LOW_CONFIDENCE = "tier2_low_confidence"
+
+
+class DroppedResultModel(BaseModel):
+    """A Tier-2 result that was found but not used (Smithy ``DroppedResult``).
+
+    ``query_used`` and ``sparql_generated`` follow the same gates as the
+    top-level fields of the same names.
+    """
+
+    tier: int = 2
+    strategy: str
+    confidence: float
+    threshold: float
+    row_count: int = Field(..., alias="rowCount")
+    truncated: bool
+    query_used: str | None = Field(None, alias="queryUsed")
+    sparql_generated: str | None = Field(None, alias="sparqlGenerated")
+    model_config = {"populate_by_name": True}
+
+
 class QueryResult(BaseModel):
     """Resolution result: answer tier, confidence, payloads, and processing trace."""
 
@@ -688,6 +712,12 @@ class QueryResult(BaseModel):
     sub_answers: list[SubAnswerModel] | None = Field(None, alias="subAnswers")
     # Sources that failed or came back empty when ``partial`` is true, as a string list.
     degraded_sources: list[str] | None = Field(None, alias="degradedSources")
+    # Set only on a top-level response after a Tier-2 result was dropped below
+    # the confidence threshold and a later tier or mode answered.
+    fallback: bool | None = None
+    # Smithy ``FallbackReason``; only ``tier2_low_confidence`` today.
+    fallback_reason: Literal["tier2_low_confidence"] | None = Field(None, alias="fallbackReason")
+    dropped_result: DroppedResultModel | None = Field(None, alias="droppedResult")
     # OUT OF SCOPE (flag, do not implement here): no `conformanceWarnings`
     # field. SHACL conformance warnings are P1 and are intentionally absent
     # from this model; do NOT add a conformanceWarnings field here.

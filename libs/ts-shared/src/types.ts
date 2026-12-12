@@ -34,6 +34,12 @@ export interface RuntimeConfig {
   readonly serveRuntimeArn?: string;
   /** AgentCore Runtime ARN for the MCP Server. Frontend derives the MCP endpoint URL from this + region. */
   readonly mcpRuntimeArn?: string;
+  /**
+   * Same-origin path that fronts AgentCore (private deployment mode, #1769),
+   * e.g. `/agentcore`. When set, invocation URLs use it instead of the public
+   * `bedrock-agentcore.<region>.amazonaws.com` host. Absent in public mode.
+   */
+  readonly agentcoreBaseUrl?: string;
   /** Monorepo version (repo-root VERSION file) surfaced in the UI. E.g. "0.2.2". */
   readonly version?: string;
   /** Shows the Evaluate page (EvaluateMetrics); the web-app requires exactly `true`. */

@@ -71,13 +71,13 @@ class TestLambdaValidation:
         )
         assert result["statusCode"] != 400
 
-    def test_size_capped_at_50(self, handler):
+    def test_size_capped_at_100(self, handler):
         client = MagicMock()
         with patch.object(sys.modules[handler.__module__], "_get_client", return_value=client):
             handler(
                 {"action": "search", "index": "test-index", "body": {"query": {"match_all": {}}, "size": 999}}, None
             )
-        assert client.search.call_args.kwargs["body"]["size"] == 50
+        assert client.search.call_args.kwargs["body"]["size"] == 100
 
     def test_health_check_action(self, handler):
         result = handler({"action": "health_check"}, None)

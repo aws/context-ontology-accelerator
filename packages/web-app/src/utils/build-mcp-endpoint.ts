@@ -1,6 +1,8 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+import { agentCoreInvocationsUrl } from "./agentcore-url";
+
 /** Build the MCP Server AgentCore /invocations URL from runtime ARN + region.
  *
  * The MCP Server is an AgentCore Runtime, addressed by the same URL shape as the
@@ -13,11 +15,16 @@
  * endpoints the same way.
  */
 export function buildMcpEndpoint(
-  ctx: { region: string; mcpRuntimeArn?: string } | undefined,
+  ctx:
+    | { region: string; mcpRuntimeArn?: string; agentcoreBaseUrl?: string }
+    | undefined,
 ): string | undefined {
   if (!ctx?.mcpRuntimeArn) return undefined;
-  // Validate region format to prevent URL injection via tampered config.
-  if (!/^[a-z]{2}-[a-z]+-\d+$/.test(ctx.region)) return undefined;
-  const encoded = encodeURIComponent(ctx.mcpRuntimeArn);
-  return `https://bedrock-agentcore.${ctx.region}.amazonaws.com/runtimes/${encoded}/invocations?qualifier=DEFAULT`;
+  // Private mode returns an absolute URL on the page's origin, so the MCP
+  // page's copy-paste client config works outside the browser too.
+  return agentCoreInvocationsUrl({
+    region: ctx.region,
+    runtimeArn: ctx.mcpRuntimeArn,
+    agentcoreBaseUrl: ctx.agentcoreBaseUrl,
+  });
 }
