@@ -14,6 +14,7 @@ import {
 import {
   assertNoRetiredContextKeys,
   contextFlag,
+  resolveAgentAccessEnabled,
   resolveContext,
   warnOnHyphenatedEnv,
   warnOnHyphenatedPrefix,
@@ -30,10 +31,19 @@ import {
   assertEmbeddingModelOpen,
 } from "../lib/aspects/deny-bedrock";
 import { BrandEnvAspect } from "../lib/utils/brand-env";
+import {
+  PrivateModeAspect,
+  PRIVATE_MODE_RULES,
+} from "../lib/aspects/private-mode";
+import {
+  resolveDeploymentMode,
+  resolvePrivateModeConfig,
+} from "../lib/utils/private-mode";
 import { metricApiGraphNeptuneEndpoint } from "../lib/utils/metric-graph-endpoint";
 import {
   assertModelIdsInvocableFromRegion,
   effectiveRouterModelId,
+  effectiveRuleModelId,
   parseDeploymentConfig,
   resolveConfiguredModelIds,
 } from "../lib/utils/model-region";
@@ -80,6 +90,20 @@ const serveOnly = !playground && contextFlag(app.node, "serve", false);
 const withServe = playground || serveOnly;
 /** `-c deny_bedrock=true`: no Bedrock in the account: a Deny on every role and no guardrail stack. */
 const denyBedrock = contextFlag(app.node, "deny_bedrock", false);
+
+// I01 establishes the fail-closed deployment gate before any agent resource
+// exists. Later increments may mark only their completed, verified boundary
+// ready; until every prerequisite is present, explicit enablement fails synth.
+resolveAgentAccessEnabled(app.node, {
+  authorizationFoundation: false,
+  registrationLifecycle: false,
+  machineContextManager: false,
+  edgeValidation: false,
+  propagationProfile: false,
+  securityObservability: false,
+  technicalVerification: false,
+  userAcceptanceReview: false,
+});
 
 /** SSM parameter holding the deploy config; named in synth-time error messages. */
 const configParameterName =
@@ -135,6 +159,15 @@ async function deploy(): Promise<void> {
   const deployRegion = process.env.CDK_DEFAULT_REGION ?? "us-east-1";
   const hasCredentials = !!process.env.CDK_DEFAULT_ACCOUNT;
 
+  // Private deployment mode (#1769): unset = public, nothing changes. In private
+  // mode, validate its settings up front so a misconfigured deploy fails before
+  // any stack is built.
+  const deploymentMode = resolveDeploymentMode(app.node);
+  const privateMode =
+    deploymentMode === "private"
+      ? resolvePrivateModeConfig(app.node, deployRegion)
+      : undefined;
+
   // Fail fast at synth when a model id (configured or the built-in `us.` default) is a
   // geographic inference profile the deploy region does not publish. Otherwise a non-US
   // deploy with no config reaches CREATE_COMPLETE and every Bedrock call fails.
@@ -181,15 +214,19 @@ async function deploy(): Promise<void> {
       | undefined,
   };
   const cdValues = Object.values(cdFields);
-  if (cdValues.some(Boolean) && !cdValues.every(Boolean)) {
+  // In private mode `ui_domain` / `ui_cert_arn` name the internal ALB's domain
+  // and certificate (validated in resolvePrivateModeConfig); the public
+  // CloudFront + API custom domain below does not apply.
+  if (!privateMode && cdValues.some(Boolean) && !cdValues.every(Boolean)) {
     throw new Error(
       "Custom domain requires ALL of: ui_domain, ui_cert_arn, api_domain, " +
         "api_cert_arn, hosted_zone_id — or none of them.",
     );
   }
-  const customDomain: CustomDomainConfig | undefined = cdValues.every(Boolean)
-    ? (cdFields as CustomDomainConfig)
-    : undefined;
+  const customDomain: CustomDomainConfig | undefined =
+    !privateMode && cdValues.every(Boolean)
+      ? (cdFields as CustomDomainConfig)
+      : undefined;
 
   // Certificate region checks (fail fast at synth).
   const certRegion = (arn: string): string | undefined => arn.split(":")[3];
@@ -206,15 +243,17 @@ async function deploy(): Promise<void> {
     }
   }
 
-  const allowedOrigin = customDomain
-    ? `https://${customDomain.uiDomainName}`
-    : envName === "prod"
-      ? (() => {
-          throw new Error(
-            "Production deployments require a UI custom domain for CORS. Set the custom-domain context (ui_domain, ...) or SSM config.",
-          );
-        })()
-      : "*";
+  const allowedOrigin = privateMode
+    ? `https://${privateMode.uiDomainName}`
+    : customDomain
+      ? `https://${customDomain.uiDomainName}`
+      : envName === "prod"
+        ? (() => {
+            throw new Error(
+              "Production deployments require a UI custom domain for CORS. Set the custom-domain context (ui_domain, ...) or SSM config.",
+            );
+          })()
+        : "*";
 
   // ── WAF WebACL inputs ──────────────────────────────────────────────
   // Optionally bring your own WebACL ARN per surface. API Gateway needs a
@@ -241,6 +280,7 @@ async function deploy(): Promise<void> {
   // ── Foundation stacks ──────────────────────────────────────────────
   const network = new NetworkStack(app, `${stackPrefix}-network`, {
     agentCoreAzNames,
+    ...(privateMode && { privateMode }),
   });
   warnOnHyphenatedEnv(network);
   warnOnHyphenatedPrefix(network);
@@ -323,6 +363,11 @@ async function deploy(): Promise<void> {
   const api = new ApiStack(app, `${stackPrefix}-api`, {
     allowedOrigin,
     ...(customDomain && { customDomain }),
+    ...(network.privateFrontDoor && {
+      privateApi: {
+        executeApiEndpoint: network.privateFrontDoor.executeApiEndpoint,
+      },
+    }),
     ...(apiWebAclId && { webAclId: apiWebAclId }),
     alarmAction,
     vpc: network.vpc,
@@ -342,6 +387,9 @@ async function deploy(): Promise<void> {
         vpc: network.vpc,
         rolesTable: authnz.rolesTable,
         resourceRoleMappingsTable: authnz.resourceRoleMappingsTable,
+        ...(network.privateFrontDoor && {
+          agentCoreVpcEndpointId: network.privateFrontDoor.agentCoreEndpointId,
+        }),
         aossSecurityGroup: network.aossSecurityGroup,
         neptuneSecurityGroup: network.neptuneSecurityGroup,
         vkgSecurityGroup: network.ecsSecurityGroup,
@@ -411,7 +459,8 @@ async function deploy(): Promise<void> {
   // us-east-1 via EdgeWafStack and have WebStack read the ARN from SSM.
   let edgeWaf: EdgeWafStack | undefined;
   let cfAutoWebAclParam: { name: string; region: string } | undefined;
-  if (!cloudfrontWebAclId && deployAccount) {
+  // Private mode has no CloudFront, so no CLOUDFRONT-scope WebACL either.
+  if (!privateMode && !cloudfrontWebAclId && deployAccount) {
     edgeWaf = new EdgeWafStack(app, `${stackPrefix}-edge-waf`, {
       env: { account: deployAccount, region: "us-east-1" },
       webAclArnParameterName: cfWebAclParamName,
@@ -446,6 +495,15 @@ async function deploy(): Promise<void> {
     ...(customDomain && { customDomain }),
     ...(fs.existsSync(webAppDist) && { websiteContentPath: webAppDist }),
     evaluatePanel: evaluatePanelEnabled(app),
+    ...(deploymentMode === "private" && { deploymentMode }),
+    ...(privateMode &&
+      network.privateFrontDoor && {
+        privateFrontDoor: {
+          config: privateMode,
+          network: network.privateFrontDoor,
+          vpc: network.vpc,
+        },
+      }),
   });
   web.addDependency(auth);
   web.addDependency(api);
@@ -470,7 +528,7 @@ async function deploy(): Promise<void> {
     bedrockInductionLlmModelId: config.bedrockInductionLlmModelId,
     bedrockChatModelId: config.bedrockChatModelId,
     bedrockGroundingLlmModelId: config.bedrockGroundingLlmModelId,
-    bedrockRuleModelId: config.bedrockRuleModelId,
+    bedrockRuleModelId: effectiveRuleModelId(config, deployRegion),
     alarmAction,
     bedrockGuardrails: !denyBedrock,
   });
@@ -501,6 +559,9 @@ async function deploy(): Promise<void> {
       rolesTable: authnz.rolesTable,
       resourceRoleMappingsTable: authnz.resourceRoleMappingsTable,
       agentCoreAzNames,
+      ...(network.privateFrontDoor && {
+        agentCoreVpcEndpointId: network.privateFrontDoor.agentCoreEndpointId,
+      }),
     });
     // MCP also constructs authorizer context when it invokes handlers directly.
     metricService.addDependency(mcp);
@@ -541,6 +602,10 @@ async function deploy(): Promise<void> {
   // AgentCore runtimes are not constructs the aspect can reach, so serve-stack
   // and mcp-stack spread `brandEnv()` into their environmentVariables directly.
   cdk.Aspects.of(app).add(new BrandEnvAspect());
+  // Fail-closed private-mode rules (#1769). Public mode never registers them.
+  if (deploymentMode === "private") {
+    cdk.Aspects.of(app).add(new PrivateModeAspect(PRIVATE_MODE_RULES));
+  }
   if (denyBedrock) {
     assertEmbeddingModelOpen(
       resolveConfiguredModelIds(config).find(

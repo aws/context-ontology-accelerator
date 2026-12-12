@@ -505,9 +505,15 @@ def handler(event: dict, context: object) -> None:
             # so both are ALWAYS present (empty ONTOLOGY_S3_URI = no ontology
             # guidance). The stored DDB config keeps the nested ontologyGuide; this
             # flattening is only for the task's environment.
-            ontology_guide = ec.pop("ontology_guide", None) or {}
-            ec["ontology_s3_uri"] = ontology_guide.get("ontology_s3_uri", "")
-            ec["ontology_authority"] = ontology_guide.get("authority", "")
+            ontology_guide = ec.pop("ontology_guide", None)
+            if ontology_guide:
+                ec["ontology_s3_uri"] = ontology_guide.get("ontology_s3_uri", "")
+                ec["ontology_authority"] = ontology_guide.get("authority", "")
+            else:
+                # A copy deferred for capacity was flattened on its first
+                # delivery and has no nested guide left; keep its flat keys.
+                ec.setdefault("ontology_s3_uri", "")
+                ec.setdefault("ontology_authority", "")
             # ECS container environment variable values must be strings, and
             # Step Functions container-override JsonPath cannot inline a JSON
             # object/array — see _stringify_config_value for the per-type rules.

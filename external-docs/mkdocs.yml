@@ -15,6 +15,8 @@ nav:
     - Architecture: architecture.md
   - User Guide:
     - Deploying Context Ontology Accelerator: user-guide/deploying.md
+    - Private Deployment Mode: user-guide/deploying-private.md
+    - Private Mode Setup Guide: user-guide/private-mode-setup-guide.md
     - Namespaces: user-guide/namespaces.md
     - Sources: user-guide/sources.md
     - Ontologies: user-guide/ontologies.md

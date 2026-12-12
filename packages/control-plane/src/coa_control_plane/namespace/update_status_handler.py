@@ -15,6 +15,8 @@ from coa_common.language_tags import effective_namespace_language
 from coa_common.response import api_response
 from coa_control_plane_server.models.namespace_status import NamespaceStatus
 
+from coa_control_plane.namespace.source_count import namespace_source_count
+
 _ns_dao: DynamoDBDAO | None = None
 
 # DELETING, DELETED and DELETE_FAILED are handled only by the DELETE endpoint
@@ -93,7 +95,7 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         "status": updated.get("status"),
         "language": effective_namespace_language(updated),
         "dataZoneProjectId": updated.get("dataZoneProjectId"),
-        "sourceCount": updated.get("sourceCount", 0),
+        "sourceCount": namespace_source_count(updated),
         "createdAt": updated.get("createdAt"),
         "updatedAt": updated.get("updatedAt"),
         "athenaWorkgroupName": updated.get("athenaWorkgroupName"),

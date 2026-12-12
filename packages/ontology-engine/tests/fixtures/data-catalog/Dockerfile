@@ -4,7 +4,7 @@
 # supply-chain integrity only, NOT patch currency — see the dnf upgrade below.
 # amazonlinux:2023-minimal, the same base and digest as the ontology-engine image
 # (not Debian python:3.12-slim, whose OS findings are mostly unfixed upstream).
-FROM --platform=linux/amd64 public.ecr.aws/amazonlinux/amazonlinux:2023-minimal@sha256:66f0e66270106f31586a8dd6d0b1019a7e55b9a841ac3f04fb8b72fa735831a8
+FROM --platform=linux/amd64 public.ecr.aws/amazonlinux/amazonlinux:2023-minimal@sha256:8593714071eb75a20fc307c831d4330a4270ebb3b6a9eb0f0f3d0b4ed4f51166
 
 WORKDIR /app
 

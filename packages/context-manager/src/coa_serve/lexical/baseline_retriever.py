@@ -19,7 +19,8 @@ import math
 import os
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -151,6 +152,15 @@ def _use_bedrock_role(config) -> None:
 # the shared default executor. A dedicated, bounded pool caps concurrency:
 # excess concurrent lexical calls queue rather than spawning unbounded threads.
 _LEXICAL_MAX_WORKERS = int(os.environ.get("LEXICAL_MAX_WORKERS", "4"))
+
+# Most query engines one retriever keeps: every one of the 8 strategies
+# (lexical/strategies.py) for 4 namespaces. Past it the least recently used engine
+# is dropped and rebuilt on its next request. Dropping the reference is enough:
+# the toolkit's stores and engine have no close(), and a dropped engine may still
+# be mid-retrieval on another worker thread.
+# shortcut: a fixed count, not a memory budget, because one engine's memory has not
+# been measured; size it from a measurement if a runtime's memory becomes a concern.
+_ENGINE_CACHE_MAX_ENTRIES = 32
 
 # Default values used when the toolkit node metadata does not carry the
 # expected fields.
@@ -537,7 +547,15 @@ class BaselineLexicalRetriever:
         # per-request strategy nor a tenant override collides with another engine.
         # One entry per key: a changed committed-run view replaces the entry's
         # engine (built on the same stores) instead of adding another.
-        self._engines: dict[tuple[str | None, str], _EngineEntry] = {}
+        # Least recently used first, bounded by ``_ENGINE_CACHE_MAX_ENTRIES``.
+        self._engines: OrderedDict[tuple[str | None, str], _EngineEntry] = OrderedDict()
+        # Builds in progress, keyed by (effective_tenant, strategy.name, view
+        # fingerprint), so concurrent first requests for one engine wait for one
+        # build instead of each building an engine of their own.
+        self._engine_builds: dict[tuple[str | None, str, str | None], Future[_EngineEntry]] = {}
+        # Guards ``_engines`` and ``_engine_builds``. Never held while an engine
+        # builds, so a slow build for one key does not hold up any other key.
+        self._engines_lock = threading.Lock()
         # Strategy names whose engine could NOT be patched for score preservation.
         # Their zero scores are indistinguishable from irrelevance, so retrieval on
         # them is marked degraded.
@@ -569,6 +587,13 @@ class BaselineLexicalRetriever:
         ``view`` restricts the engine to the runs a reader may return; ``None``
         builds an unfiltered engine. A cached engine built for another view is
         rebuilt on the same stores.
+
+        Runs on the worker threads of ``self._executor``. Each (key, view) is built
+        once: a request that arrives while it is building waits for that build, up
+        to ``self._timeout_s``, and gets its engine or its error. A failed build is
+        not cached, so the next request builds again. The cache keeps at most
+        ``_ENGINE_CACHE_MAX_ENTRIES`` engines and drops the least recently used one
+        past that.
         """
         from coa_common.constants import to_graphrag_tenant_id
 
@@ -582,26 +607,84 @@ class BaselineLexicalRetriever:
 
         key = (tenant_id, strategy.name)
         fingerprint = view.fingerprint if view is not None else None
+        build_key = (tenant_id, strategy.name, fingerprint)
 
-        entry = self._engines.get(key)
-        if entry is not None and entry.fingerprint == fingerprint:
-            return entry.engine
+        with self._engines_lock:
+            entry = self._engines.get(key)
+            if entry is not None and entry.fingerprint == fingerprint:
+                self._engines.move_to_end(key)
+                return entry.engine
+            new_build: Future[_EngineEntry] = Future()
+            build = self._engine_builds.setdefault(build_key, new_build)
+
+        if build is not new_build:
+            # Another request is building this engine: share its engine or its error.
+            try:
+                # Bounded so a stalled build cannot pin every worker thread that
+                # waits on it; ``retrieve`` turns the timeout into a degraded result.
+                return build.result(timeout=self._timeout_s).engine
+            except TimeoutError:
+                logger.warning(
+                    "baseline_lexical_engine_build_wait_timeout",
+                    tenant_id=tenant_id,
+                    namespace=namespace,
+                    strategy=str(strategy.name),
+                    timeout_s=self._timeout_s,
+                )
+                raise
+
+        try:
+            new_entry = self._create_entry(namespace, tenant_id, strategy, view, entry, override_used=override_used)
+        except BaseException as exc:
+            with self._engines_lock:
+                del self._engine_builds[build_key]
+            build.set_exception(exc)
+            raise
+
+        with self._engines_lock:
+            del self._engine_builds[build_key]
+            self._engines[key] = new_entry
+            self._engines.move_to_end(key)
+            evicted = []
+            while len(self._engines) > _ENGINE_CACHE_MAX_ENTRIES:
+                evicted.append(self._engines.popitem(last=False)[0])
+        build.set_result(new_entry)
+        for evicted_tenant_id, evicted_strategy in evicted:
+            logger.info(
+                "baseline_lexical_engine_evicted",
+                tenant_id=evicted_tenant_id,
+                strategy=str(evicted_strategy),
+                max_entries=_ENGINE_CACHE_MAX_ENTRIES,
+            )
+        return new_entry.engine
+
+    def _create_entry(
+        self,
+        namespace: str,
+        tenant_id: str | None,
+        strategy: StrategySpec,
+        view: RunVisibility | None,
+        prior: _EngineEntry | None,
+        *,
+        override_used: bool,
+    ) -> _EngineEntry:
+        """Build one cache entry (uncached): on ``prior``'s stores when given, else on new stores."""
         # Deferred: run_filter imports the toolkit, which must not load at module import.
         from .run_filter import filter_config_for
 
+        fingerprint = view.fingerprint if view is not None else None
         filter_config = filter_config_for(view) if view is not None else None
-        if entry is not None:
+        if prior is not None:
             engine = self._build_engine(
-                strategy, entry.graph_store, entry.vector_store, tenant_id=tenant_id, filter_config=filter_config
+                strategy, prior.graph_store, prior.vector_store, tenant_id=tenant_id, filter_config=filter_config
             )
-            self._engines[key] = _EngineEntry(fingerprint, engine, entry.graph_store, entry.vector_store)
             logger.info(
                 "baseline_lexical_engine_refiltered",
                 tenant_id=tenant_id,
                 strategy=str(strategy.name),
                 **(view.summary() if view is not None else {}),
             )
-            return engine
+            return _EngineEntry(fingerprint, engine, prior.graph_store, prior.vector_store)
 
         # Must set config BEFORE engine creation — singleton pattern.
         ensure_graphrag_configured()
@@ -632,7 +715,6 @@ class BaselineLexicalRetriever:
             strategy, graph_store, vector_store, tenant_id=tenant_id, filter_config=filter_config
         )
 
-        self._engines[key] = _EngineEntry(fingerprint, engine, graph_store, vector_store)
         score_preservation = score_preservation_installed(engine)
         if not score_preservation:
             self._unranked_strategies.add(str(strategy.name))
@@ -644,7 +726,7 @@ class BaselineLexicalRetriever:
             tenant_override_used=override_used,
             score_preservation_installed=score_preservation,
         )
-        return engine
+        return _EngineEntry(fingerprint, engine, graph_store, vector_store)
 
     def _build_engine(
         self,

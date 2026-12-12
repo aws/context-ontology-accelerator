@@ -12,6 +12,7 @@ import {
   MODEL_ID_CONFIG_KEYS,
   assertModelIdsInvocableFromRegion,
   effectiveRouterModelId,
+  effectiveRuleModelId,
   geoPrefixOf,
   modelIdRegionConflict,
   normalizeModelIdConfig,
@@ -392,20 +393,25 @@ describe("assertModelIdsInvocableFromRegion", () => {
     expect(message).toContain("a 'eu.' geographic profile");
   });
 
-  it("exempts the default-origin rule model but still flags a configured one", () => {
-    // A default-origin `us.` rule model is a request-time fallback and must not
-    // block a non-US deploy that never uses the NL->rule route.
+  it("passes an unset rule model that follows a region-valid chat model, but flags a configured one", () => {
+    // Outside the US an unset rule id resolves to the configured chat model, so
+    // a region-valid chat model makes the rule model region-valid too.
     expect(() =>
       assertModelIdsInvocableFromRegion(
-        resolveConfiguredModelIds({
-          // Everything else region-valid so only the rule model could conflict.
-          bedrockLlmModelId: "global.anthropic.claude-sonnet-5",
-          bedrockEmbedModelId: "global.cohere.embed-v4:0",
-          bedrockInductionLlmModelId: "global.anthropic.claude-sonnet-4-6",
-          bedrockChatModelId: "global.anthropic.claude-haiku-4-5-20251001-v1:0",
-          bedrockRouterModelId: "global.anthropic.claude-haiku-4-5-20251001-v1:0",
-          // bedrockRuleModelId left at its us. default.
-        }),
+        resolveConfiguredModelIds(
+          {
+            // Everything else region-valid so only the rule model could conflict.
+            bedrockLlmModelId: "global.anthropic.claude-sonnet-5",
+            bedrockEmbedModelId: "global.cohere.embed-v4:0",
+            bedrockInductionLlmModelId: "global.anthropic.claude-sonnet-4-6",
+            bedrockChatModelId:
+              "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+            bedrockRouterModelId:
+              "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+            // bedrockRuleModelId unset: follows the chat model here.
+          },
+          "ap-northeast-1",
+        ),
         "ap-northeast-1",
         PARAM,
       ),
@@ -415,9 +421,10 @@ describe("assertModelIdsInvocableFromRegion", () => {
     let message = "";
     try {
       assertModelIdsInvocableFromRegion(
-        resolveConfiguredModelIds({
-          bedrockRuleModelId: "us.anthropic.claude-opus-5-5",
-        }),
+        resolveConfiguredModelIds(
+          { bedrockRuleModelId: "us.anthropic.claude-opus-5-5" },
+          "ap-northeast-1",
+        ),
         "ap-northeast-1",
         "/acme/config",
       );
@@ -426,6 +433,41 @@ describe("assertModelIdsInvocableFromRegion", () => {
     }
     expect(message).toContain("- bedrockRuleModelId:");
     expect(message).toContain("(set in /acme/config)");
+  });
+
+  it("reports an unset rule model with a region-invalid configured chat model it inherits", () => {
+    // The rule id inherits the configured `us.` chat model, so both keys are
+    // listed as configured; setting a region-valid chat model fixes both.
+    let message = "";
+    try {
+      assertModelIdsInvocableFromRegion(
+        resolveConfiguredModelIds(
+          {
+            bedrockLlmModelId: "global.anthropic.claude-sonnet-5",
+            bedrockEmbedModelId: "global.cohere.embed-v4:0",
+            bedrockInductionLlmModelId: "global.anthropic.claude-sonnet-4-6",
+            bedrockChatModelId: "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+            bedrockRouterModelId:
+              "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+          },
+          "ap-northeast-1",
+        ),
+        "ap-northeast-1",
+        "/acme/config",
+      );
+    } catch (err) {
+      message = err instanceof Error ? err.message : String(err);
+    }
+    expect(message).toContain(
+      "- bedrockChatModelId: 'us.anthropic.claude-haiku-4-5-20251001-v1:0'",
+    );
+    expect(message).toContain(
+      "- bedrockRuleModelId: 'us.anthropic.claude-haiku-4-5-20251001-v1:0'",
+    );
+    expect(message).toMatch(
+      /- bedrockRuleModelId: [^\n]*\(set in \/acme\/config\)/,
+    );
+    expect(message).not.toContain("- bedrockRouterModelId:");
   });
 
   it("does not offer a 'global.' profile where none is published", () => {
@@ -479,6 +521,54 @@ describe("router model id outside the US", () => {
     );
     expect(resolved.find((r) => r.key === "bedrockRouterModelId")).toEqual({
       key: "bedrockRouterModelId",
+      modelId: chat,
+      origin: "config",
+    });
+  });
+});
+
+describe("rule model id outside the US", () => {
+  const chat = "jp.anthropic.claude-haiku-4-5-20251001-v1:0";
+
+  it("keeps the rule model's own default inside the US", () => {
+    expect(
+      effectiveRuleModelId({ bedrockChatModelId: chat }, "us-east-1"),
+    ).toBeUndefined();
+  });
+
+  it("follows the configured chat model outside the US when unset", () => {
+    expect(
+      effectiveRuleModelId({ bedrockChatModelId: chat }, "ap-northeast-1"),
+    ).toBe(chat);
+  });
+
+  it("follows the chat default outside the US when the chat model is unset too", () => {
+    expect(effectiveRuleModelId({}, "ap-northeast-1")).toBe(
+      DEFAULT_BEDROCK_CHAT_MODEL_ID,
+    );
+    expect(effectiveRuleModelId({}, "us-east-1")).toBeUndefined();
+  });
+
+  it("uses an explicitly configured rule id everywhere", () => {
+    const rule = "global.anthropic.claude-opus-5-5";
+    expect(
+      effectiveRuleModelId(
+        { bedrockRuleModelId: rule, bedrockChatModelId: chat },
+        "ap-northeast-1",
+      ),
+    ).toBe(rule);
+    expect(
+      effectiveRuleModelId({ bedrockRuleModelId: rule }, "us-east-1"),
+    ).toBe(rule);
+  });
+
+  it("checks the unset rule id as the chat model outside the US", () => {
+    const resolved = resolveConfiguredModelIds(
+      { bedrockChatModelId: chat },
+      "ap-northeast-1",
+    );
+    expect(resolved.find((r) => r.key === "bedrockRuleModelId")).toEqual({
+      key: "bedrockRuleModelId",
       modelId: chat,
       origin: "config",
     });

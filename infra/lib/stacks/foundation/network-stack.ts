@@ -8,7 +8,13 @@ import * as ssm from "aws-cdk-lib/aws-ssm";
 import { Construct } from "constructs";
 
 import { SCLStack } from "../../constructs";
+import {
+  PrivateFrontDoorNetwork,
+  privateVpceEniIdsParameter,
+} from "../../constructs/private-front-door-network";
 import { resolveContext } from "../../context";
+import { CTX_AGENTCORE_VPC_ENDPOINT_ID } from "../../constants";
+import { contextHint, PrivateModeConfig } from "../../utils/private-mode";
 import {
   JdbcConnectivity,
   type PeeringConfig,
@@ -63,6 +69,12 @@ export interface NetworkStackProps extends cdk.StackProps {
    * back to CDK's default ``maxAzs: 2``.
    */
   readonly agentCoreAzNames?: string[];
+  /**
+   * Private deployment mode settings (#1769). When set, the stack adds the
+   * private front door's VPC endpoints and security groups. Unset (public
+   * mode) changes nothing.
+   */
+  readonly privateMode?: PrivateModeConfig;
 }
 
 export class NetworkStack extends SCLStack {
@@ -110,6 +122,8 @@ export class NetworkStack extends SCLStack {
 
   /** Security group for Glue Connections to reach source databases. */
   public readonly connectorSecurityGroup: ec2.SecurityGroup;
+  /** Private front door network pieces; set only in private mode (#1769). */
+  public readonly privateFrontDoor?: PrivateFrontDoorNetwork;
 
   constructor(scope: Construct, id: string, props?: NetworkStackProps) {
     super(scope, id, props);
@@ -215,6 +229,7 @@ export class NetworkStack extends SCLStack {
 
     // Only created for new VPCs. Imported VPCs are expected to have
     // their own endpoints managed externally.
+    let agentCoreEndpoint: ec2.InterfaceVpcEndpoint | undefined;
     if (!existingVpcId) {
       const createdVpc = this.vpc as ec2.Vpc;
 
@@ -231,10 +246,13 @@ export class NetworkStack extends SCLStack {
         service: ec2.InterfaceVpcEndpointAwsService.BEDROCK_RUNTIME,
         privateDnsEnabled: true,
       });
-      createdVpc.addInterfaceEndpoint("BedrockAgentCoreEndpoint", {
-        service: ec2.InterfaceVpcEndpointAwsService.BEDROCK_AGENTCORE,
-        privateDnsEnabled: true,
-      });
+      agentCoreEndpoint = createdVpc.addInterfaceEndpoint(
+        "BedrockAgentCoreEndpoint",
+        {
+          service: ec2.InterfaceVpcEndpointAwsService.BEDROCK_AGENTCORE,
+          privateDnsEnabled: true,
+        },
+      );
       createdVpc.addInterfaceEndpoint("CloudWatchLogsEndpoint", {
         service: ec2.InterfaceVpcEndpointAwsService.CLOUDWATCH_LOGS,
         privateDnsEnabled: true,
@@ -583,6 +601,37 @@ export class NetworkStack extends SCLStack {
       this.addJdbcConnectivity(this.vpc as ec2.Vpc);
     }
 
+    // ── Private front door (deployment_mode=private, #1769) ──
+    if (props?.privateMode) {
+      let agentCoreEndpointId = agentCoreEndpoint?.vpcEndpointId;
+      if (existingVpcId) {
+        // An imported VPC brings its own bedrock-agentcore endpoint (private DNS
+        // on), as it does today for COA's runtimes; the front door forwards to it.
+        const id = this.ctxString(CTX_AGENTCORE_VPC_ENDPOINT_ID);
+        if (!id || !/^vpce-[0-9a-f]{8,17}$/.test(id)) {
+          throw new Error(
+            `Private mode with vpc_id requires ${contextHint(CTX_AGENTCORE_VPC_ENDPOINT_ID)}: ` +
+              "the existing com.amazonaws.<region>." +
+              `bedrock-agentcore interface endpoint in ${existingVpcId}, private DNS on.`,
+          );
+        }
+        agentCoreEndpointId = id;
+      }
+      this.privateFrontDoor = new PrivateFrontDoorNetwork(
+        this,
+        "PrivateFrontDoor",
+        {
+          vpc: this.vpc,
+          subnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+          ingressCidrs: props.privateMode.ingressCidrs,
+          agentCoreEndpointId: agentCoreEndpointId!,
+          ...(agentCoreEndpoint && {
+            ownedAgentCoreEndpoint: agentCoreEndpoint,
+          }),
+        },
+      );
+    }
+
     new cdk.CfnOutput(this, "VpcId", {
       value: this.vpc.vpcId,
       description: "SemanticContext VPC ID",
@@ -610,6 +659,47 @@ export class NetworkStack extends SCLStack {
       description:
         "SemanticContext private subnet IDs (with egress), comma-separated",
     });
+
+    if (this.privateFrontDoor) {
+      const fd = this.privateFrontDoor;
+      const vpce = `${ssmPrefix}/${envName}/network/vpce`;
+      new ssm.StringParameter(this, "SsmExecuteApiVpceId", {
+        parameterName: `${vpce}/execute-api`,
+        stringValue: fd.executeApiEndpoint.vpcEndpointId,
+        description: "Private front door execute-api VPC endpoint ID (#1769)",
+      });
+      new ssm.StringParameter(this, "SsmS3VpceId", {
+        parameterName: `${vpce}/s3`,
+        stringValue: fd.s3Endpoint.vpcEndpointId,
+        description: "Private front door S3 interface VPC endpoint ID (#1769)",
+      });
+      new ssm.StringParameter(this, "SsmAgentCoreVpceId", {
+        parameterName: `${vpce}/bedrock-agentcore`,
+        stringValue: fd.agentCoreEndpointId,
+        description:
+          "AgentCore VPC endpoint used by the private front door (#1769)",
+      });
+      // ENI ids, joined, for the web stack's ALB targets. A list attribute passed
+      // to another stack directly is not exported (it reaches the web template as
+      // a raw GetAtt), so it crosses as a parameter, as in the Terraform roots.
+      const owned: [string, ec2.InterfaceVpcEndpoint | undefined][] = [
+        ["execute-api", fd.executeApiEndpoint],
+        ["s3", fd.s3Endpoint],
+        ["bedrock-agentcore", fd.ownedAgentCoreEndpoint],
+      ];
+      for (const [name, ep] of owned) {
+        if (!ep) continue; // an imported AgentCore endpoint is looked up by id
+        new ssm.StringParameter(
+          this,
+          `SsmVpceEniIds${name.replace(/[^A-Za-z]/g, "")}`,
+          {
+            parameterName: privateVpceEniIdsParameter(ssmPrefix, envName, name),
+            stringValue: cdk.Fn.join(",", ep.vpcEndpointNetworkInterfaceIds),
+            description: `Private front door ${name} endpoint ENI ids, comma-separated (#1769)`,
+          },
+        );
+      }
+    }
 
     new cdk.CfnOutput(this, "ServiceNamespaceArn", {
       value: this.serviceNamespace.namespaceArn,

@@ -66,9 +66,8 @@ def _resolve_guardrail_id() -> str | None:
 # case-insensitively and tolerant of surrounding whitespace (e.g.
 # "</DOCUMENT_CONTENT>", "</document_content >", "< document >"). Stripping both
 # open and close prevents an injected tag from breaking out of — or forging a
-# nested — untrusted data block. The optional '/' carries its own trailing whitespace, so the two
-# whitespace runs never compete for the same spaces (no quadratic backtracking on "<" + many spaces).
-_DOC_TAG_RE = re.compile(r"<\s*(?:/\s*)?document(?:_content)?\s*>", re.IGNORECASE)
+# nested — untrusted data block.
+_DOC_TAG_RE = re.compile(r"<\s*/?\s*document(?:_content)?\s*>", re.IGNORECASE)
 
 
 def _defang(text: str) -> str:

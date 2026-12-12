@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import io
+import json
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -83,4 +85,57 @@ class TestAossProxyHandler:
             {"action": "search", "index": "chunk_abc", "body": {"query": {"match_all": {}}, "size": 9999}}, None
         )
         call_body = _mock_client.search.call_args[1]["body"]
-        assert call_body["size"] <= 50
+        assert call_body["size"] == index._MAX_RESULT_SIZE
+
+
+def _hits_for(size: int) -> dict:
+    """An AOSS response for a namespace with more matching chunks than ``size``."""
+    return {
+        "hits": {
+            "hits": [
+                {"_id": f"c{i}", "_score": 1.0 - i / 1000, "_source": {"text": f"chunk {i}", "source_doc": "doc-1"}}
+                for i in range(size)
+            ]
+        }
+    }
+
+
+@pytest.mark.unit
+class TestProxyResultCapMatchesKbSearchContract:
+    """The proxy must not cut a KBSearch ``topK`` the API accepts (#1439)."""
+
+    def test_result_cap_is_kb_search_contract_bound(self):
+        import index
+        from coa_serve.main import KB_SEARCH_MAX_TOP_K
+
+        # KB_SEARCH_MAX_TOP_K is pinned to serve.smithy's KBSearch.topK @range in
+        # test_main.py; this pins the proxy to the same value.
+        assert index._MAX_RESULT_SIZE == KB_SEARCH_MAX_TOP_K
+
+    async def test_kb_search_max_top_k_returns_that_many_chunks_through_proxy(self, _mock_client, monkeypatch):
+        """KBSearch's retriever call, over the deployed (proxy) transport, end to end."""
+        import index
+        from coa_serve.clients.opensearch import OpenSearchVectorClient
+        from coa_serve.main import KB_SEARCH_MAX_TOP_K
+        from coa_serve.tier3.vector_retriever import VectorRetriever
+
+        _mock_client.search.side_effect = lambda index, body: _hits_for(body["size"])
+
+        def invoke(*, FunctionName, InvocationType, Payload):
+            response = index.handler(json.loads(Payload), None)
+            return {"StatusCode": 200, "Payload": io.BytesIO(json.dumps(response).encode())}
+
+        monkeypatch.setenv("OPENSEARCH_PROXY_LAMBDA_ARN", "arn:aws:lambda:us-west-2:123:function:proxy")
+        with patch("boto3.client") as mock_boto:
+            mock_boto.return_value.invoke.side_effect = invoke
+            client = OpenSearchVectorClient()
+        retriever = VectorRetriever(client)
+
+        chunks = await retriever.search(
+            [0.1] * 8,
+            "11111111-1111-4111-8111-111111111111",
+            top_k=KB_SEARCH_MAX_TOP_K,
+            max_top_k=KB_SEARCH_MAX_TOP_K,
+        )
+        assert _mock_client.search.call_args[1]["body"]["size"] == KB_SEARCH_MAX_TOP_K
+        assert len(chunks) == KB_SEARCH_MAX_TOP_K

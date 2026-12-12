@@ -15,6 +15,10 @@ export type {
 export { SCLConstruct } from "./scl-construct";
 export { SCLStack } from "./scl-stack";
 export { PublicUIConstruct } from "./public-ui-construct";
+export { PrivateUIConstruct } from "./private-ui-construct";
+export type { PrivateUIConstructProps } from "./private-ui-construct";
+export { PrivateFrontDoorNetwork } from "./private-front-door-network";
+export type { PrivateFrontDoorNetworkProps } from "./private-front-door-network";
 export { UserPoolUser } from "./user-pool-user";
 export type { UserPoolUserProps } from "./user-pool-user";
 export type { PublicUIConstructProps } from "./public-ui-construct";

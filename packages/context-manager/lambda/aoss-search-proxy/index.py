@@ -22,7 +22,10 @@ from opensearchpy.helpers.signer import RequestsAWSV4SignerAuth
 
 _REGION = resolve_region()
 _ENDPOINT = os.environ["OPENSEARCH_ENDPOINT"].replace("https://", "").replace("http://", "").rstrip("/")
-_MAX_RESULT_SIZE = 50
+# KBSearch's topK upper bound (serve.smithy @range max 100, KB_SEARCH_MAX_TOP_K in
+# coa_serve/main.py). Every deployed search goes through this Lambda, so a lower
+# cap silently cuts a request the API accepts (#1439). A unit test pins the two.
+_MAX_RESULT_SIZE = 100
 _ALLOWED_ACTIONS = {"search", "health_check"}
 _INDEX_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
 
@@ -54,8 +57,8 @@ def handler(event, context):
     Dispatches on ``event["action"]``: ``health_check`` returns cluster info,
     ``search`` runs the provided query body against the requested index. The
     index name is validated against an allow-list pattern, the query is
-    restricted to ``knn``/``bool``/``match_all`` shapes, and the result size is
-    capped to guard against large data exfiltration.
+    restricted to ``knn``/``bool``/``match_all`` shapes, and the size of one
+    response is capped.
 
     Returns ``statusCode`` plus a ``body`` or an ``error``; a missing index yields
     a 200 with an empty hit set.
@@ -83,7 +86,9 @@ def handler(event, context):
             if not set(query.keys()) & allowed_keys:
                 return {"statusCode": 400, "error": "Only knn, bool, or match_all queries allowed"}
 
-        # Cap result size to prevent large data exfiltration
+        # Cap the hits in one response. This does not bound total reads: ``from``
+        # and ``search_after`` pass through, so access is controlled by who may
+        # invoke this Lambda (the serve runtime role), not by this cap.
         body["size"] = min(body.get("size", 10), _MAX_RESULT_SIZE)
 
         result = _get_client().search(index=index, body=body)

@@ -451,6 +451,20 @@ async def test_find_concepts_returns_concepts():
     assert result.concepts[0].mapped is True
 
 
+@pytest.mark.parametrize(
+    ("namespace", "expected_index"),
+    [
+        ("ns-123", "ont-ns-123"),  # each namespace's concepts live in their own index
+        ("default", "ont"),  # the default namespace keeps the bare name
+    ],
+)
+async def test_find_concepts_searches_the_namespace_index(namespace, expected_index):
+    client = MagicMock()
+    client.search = AsyncMock(return_value=[])
+    await find_concepts([0.1], namespace, client, ontology_index="ont")
+    assert client.search.await_args.kwargs["index"] == expected_index
+
+
 def _hits_for_allowlist() -> list[VectorHit]:
     return [
         _hit("Order", "https://ex.org/ont#Order", table="orders"),

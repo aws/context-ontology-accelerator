@@ -52,6 +52,18 @@ export const CTX_GUARDRAIL_TIER = "guardrail_tier";
 /** System-defined guardrail profile for the Standard tier, e.g. "apac.guardrail.v1:0". */
 export const CTX_GUARDRAIL_PROFILE = "guardrail_profile";
 export const CTX_PREFER_IPV4 = "prefer_ipv4";
+/** How entry points are exposed: "public" (default) or "private" (#1769). */
+export const CTX_DEPLOYMENT_MODE = "deployment_mode";
+/** Private mode: comma-separated CIDRs allowed to reach the internal ALB. */
+export const CTX_INGRESS_CIDRS = "ingress_cidrs";
+/** Private mode: optional Route 53 private hosted zone ID for the ALB record. */
+export const CTX_PRIVATE_ZONE_ID = "private_zone_id";
+/** Private mode: REGIONAL WAF on the internal ALB, "on" (default) or "off". */
+export const CTX_PRIVATE_WAF = "private_waf";
+/** Private mode with `vpc_id`: the imported VPC's bedrock-agentcore interface endpoint. */
+export const CTX_AGENTCORE_VPC_ENDPOINT_ID = "agentcore_vpc_endpoint_id";
+/** Deployment-level gate for standalone agent registration and access. */
+export const CTX_AGENT_ACCESS_ENABLED = "agent_access_enabled";
 
 /** Default values when context keys are not provided. */
 export const DEFAULT_PROJECT_TAG = "semantic-context";
@@ -77,7 +89,11 @@ export const DEFAULT_GROUP_CLAIM = "cognito:groups";
  * standard OIDC scopes are always requested. A custom scope an IdP needs to
  * emit a claim (e.g. an Okta group scope) goes in `extraScopes`.
  */
-export const DEFAULT_OIDC_SCOPES: readonly string[] = ["openid", "email", "profile"];
+export const DEFAULT_OIDC_SCOPES: readonly string[] = [
+  "openid",
+  "email",
+  "profile",
+];
 
 /** Default initial Cognito user attributes. */
 export const DEFAULT_ADMIN_USERNAME = "nobody@amazon.com";

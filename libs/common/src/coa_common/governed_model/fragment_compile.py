@@ -135,13 +135,17 @@ def _measures(catalog: Catalog, namespace: str, segment: Segment, aliases: dict[
             f.segment_id for f in metric.filters
         }:
             continue
+        dataset_name, _, field_name = metric.measure.field.partition(".")
+        if dataset_name not in aliases:
+            # A metric over a dataset this fragment does not join (revenue on orders filtered by a customer
+            # segment) cannot be one of its measures; failing here would also fail the segment's members read.
+            continue
         if metric.measure.agg not in _FRAGMENT_AGG:
             raise ModelError(
                 UNSUPPORTED_CAPABILITY,
                 f"metric {metric.name!r} ({metric.measure.agg}) filters on segment {segment.name!r}; "
                 "the SQL fragment route does not carry that aggregate",
             )
-        dataset_name, _, field_name = metric.measure.field.partition(".")
         alias, dataset = aliases[dataset_name]
         out.append(
             {

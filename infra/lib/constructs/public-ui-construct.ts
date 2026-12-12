@@ -34,11 +34,15 @@ import { RuntimeConfig, RUNTIME_CONFIG_FILENAME } from "@coa/shared";
  *
  * @param cognitoDomainPrefix Cognito hosted-UI domain prefix, when the
  *   deployment provisions a user pool. Required for sign-in: see `cognitoHostedUiOrigin`.
+ * @param sameOriginBackends Private mode (#1769): the API and AgentCore are
+ *   served from the page's own origin, so `'self'` covers them and neither
+ *   their origins nor the `https:` fallback are added.
  */
 export function buildContentSecurityPolicy(
   runtimeConfig: RuntimeConfig,
   override?: string,
   cognitoDomainPrefix?: string,
+  sameOriginBackends = false,
 ): string {
   if (override) return override;
 
@@ -57,13 +61,16 @@ export function buildContentSecurityPolicy(
     }
   };
 
-  const apiOrigin = originOf(runtimeConfig.apiEndpoint);
+  const apiOrigin = sameOriginBackends
+    ? undefined
+    : originOf(runtimeConfig.apiEndpoint);
   const authOrigin = originOf(runtimeConfig.authority);
 
   // AgentCore origin for SSE streaming (Playground fetches directly)
-  const agentCoreOrigin = runtimeConfig.serveRuntimeArn
-    ? `https://bedrock-agentcore.${runtimeConfig.region}.amazonaws.com`
-    : undefined;
+  const agentCoreOrigin =
+    runtimeConfig.serveRuntimeArn && !sameOriginBackends
+      ? `https://bedrock-agentcore.${runtimeConfig.region}.amazonaws.com`
+      : undefined;
 
   // Cognito user-pool IdP endpoint. The browser OIDC flow always calls this
   // directly (discovery `/.well-known/openid-configuration`, JWKS, token), so
@@ -116,7 +123,7 @@ export function buildContentSecurityPolicy(
 
   // No API endpoint configured at all → permit scheme-level so the app still
   // works. A cross-stack (token) endpoint is resolved above and never lands here.
-  if (!apiOrigin) {
+  if (!apiOrigin && !sameOriginBackends) {
     connect.add("https:");
   }
 

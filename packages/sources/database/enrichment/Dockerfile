@@ -3,8 +3,8 @@
 # Pin to digest to prevent supply-chain attacks via tag mutation. The pin is for
 # supply-chain integrity only, NOT patch currency — see the dnf upgrade below.
 # amazonlinux:2023-minimal (not Debian python:3.12-slim, whose OS findings are
-# mostly unfixed upstream), digest resolved from the tag on 2026-10-13.
-FROM --platform=linux/amd64 public.ecr.aws/amazonlinux/amazonlinux:2023-minimal@sha256:fe18d1ee02440b6480eb4a045be052e9aeaf9bf5029368f09d3425ddab2bfa0a
+# mostly unfixed upstream), digest resolved from the tag on 2026-12-10.
+FROM --platform=linux/amd64 public.ecr.aws/amazonlinux/amazonlinux:2023-minimal@sha256:8593714071eb75a20fc307c831d4330a4270ebb3b6a9eb0f0f3d0b4ed4f51166
 
 WORKDIR /app
 

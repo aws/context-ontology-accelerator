@@ -27,6 +27,7 @@ from coa_common.constants import (
     PdfTextExtraction,
 )
 
+from coa_sources.documents.preprocessing.pdf_text_layer import normalize_pdf_text_layer
 from coa_sources.documents.preprocessing.vision_usage import VisionUsage
 
 logger = logging.getLogger(__name__)
@@ -261,7 +262,9 @@ def _extract_pdf_text_layer(
 
     # strategy="fast" uses pdfminer only — no layout detection models (torch/detectron2)
     elements = partition_pdf(file=io.BytesIO(content_bytes), strategy="fast")
-    text = elements_to_markdown(elements)
+    # pdfminer returns the ToUnicode mapping as is, which can hold CJK radicals and
+    # U+0001 in place of ideographs and spaces.
+    text = normalize_pdf_text_layer(elements_to_markdown(elements), filename=filename)
     # WARNING, not INFO, on an empty result: `unstructured` gives up on
     # drawing-heavy pages and returns zero characters without raising, so an
     # extraction that found nothing and one that worked used to be the same

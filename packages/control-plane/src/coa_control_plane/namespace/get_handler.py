@@ -13,6 +13,7 @@ from coa_common.dao import DynamoDBDAO
 from coa_common.language_tags import effective_namespace_language
 from coa_common.response import api_response
 
+from coa_control_plane.namespace.source_count import namespace_source_count
 from coa_control_plane.namespace.vkg_health import resolve_vkg_health_with_reason
 
 _ns_dao: DynamoDBDAO | None = None
@@ -41,7 +42,7 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     if not item:
         return api_response(404, {"message": "Namespace not found"})
 
-    _source_count = item.get("sourceCount", 0)
+    _source_count = namespace_source_count(item)
     _vkg_health, _vkg_health_reason = resolve_vkg_health_with_reason(namespace_id)
 
     response = {

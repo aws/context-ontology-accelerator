@@ -22,6 +22,7 @@ import re
 from typing import Any
 
 import structlog
+from coa_common import ontology_vector_index_name
 
 from ..clients.base import VectorClient, VectorHit
 from ..ontology_text import table_name_from_class_text
@@ -110,7 +111,8 @@ async def find_concepts(
         embedding: The query embedding (shared with Tier 2 / Tier 3).
         namespace: The target namespace.
         vector_client: The OpenSearch vector client, or ``None`` when unavailable.
-        ontology_index: The AOSS ontology concept index name.
+        ontology_index: The shared ontology index name (``OSS_ONTOLOGY_INDEX``);
+            the search reads the namespace's own index derived from it.
         profile: The caller's grant profile; its ``tableAllowlist`` (when present)
             limits which mapped concepts are returned.
         top_k: How many concepts to return (the grounding cap).
@@ -120,7 +122,12 @@ async def find_concepts(
         return ConceptMatches()
     try:
         async with asyncio.timeout(timeout_s):
-            hits = await vector_client.search(embedding, namespace=namespace, top_k=top_k, index=ontology_index)
+            hits = await vector_client.search(
+                embedding,
+                namespace=namespace,
+                top_k=top_k,
+                index=ontology_vector_index_name(ontology_index, namespace),
+            )
     except Exception as exc:  # noqa: BLE001 — a concept-search failure must not block routing
         logger.warning("concept_search_failed", namespace=namespace, error_type=type(exc).__name__)
         return ConceptMatches(degraded=True)

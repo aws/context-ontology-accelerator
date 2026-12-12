@@ -188,6 +188,12 @@ structure TraceStep {
     /// Additional detail about the step.
     detail: String
 
+    /// A plain-language summary of the step, for example why a Tier-2 result
+    /// was not used. It never names a table, column, query or ontology term,
+    /// so it is returned to every caller, including one who can't see the
+    /// schema (for whom `detail` is withheld).
+    message: String
+
     /// Name of the tool invoked during the step, if any.
     toolUsed: String
 
@@ -611,6 +617,57 @@ structure QueryResult {
 
     /// Sources that failed or came back empty when `partial` is true.
     degradedSources: StringList
+
+    /// True when a Tier-2 result was found but not used, and a later tier or
+    /// mode produced this answer instead. Absent when nothing was dropped.
+    fallback: Boolean
+
+    /// Why the Tier-2 result was not used. Present only when `fallback` is true.
+    fallbackReason: FallbackReason
+
+    /// The Tier-2 result that was not used: which engine produced it, its
+    /// confidence and the threshold it fell below, and how many rows it had.
+    /// Present only when `fallback` is true. When a request drops more than one
+    /// result, this describes the last one; the trace records each.
+    droppedResult: DroppedResult
+}
+
+/// Why a Tier-2 result was not used. Clients must tolerate values added later.
+enum FallbackReason {
+    /// The result's confidence was below the Tier-2 confidence threshold
+    /// (`TIER2_CONFIDENCE_FLOOR`, default 0.3), so a later tier or mode answered.
+    TIER2_LOW_CONFIDENCE = "tier2_low_confidence"
+}
+
+/// A Tier-2 result that was found but not used.
+structure DroppedResult {
+    /// The tier that produced the result (always 2).
+    tier: Integer
+
+    /// The Tier-2 engine that produced the result, for example `nl_to_sql`,
+    /// `nl_to_sparql`, `ontop` or `deep-reasoning`.
+    strategy: String
+
+    /// The engine's self-reported confidence in the result.
+    confidence: Double
+
+    /// The confidence threshold the result fell below.
+    threshold: Double
+
+    /// How many rows the result had, after the `maxResults` cap.
+    rowCount: Integer
+
+    /// Whether the rows were cut at the `maxResults` cap.
+    truncated: Boolean
+
+    /// The SQL behind the result. Follows the same rule as `queryUsed`: returned
+    /// only when `includeDebugInfo` is honoured for the caller (`viewSource`).
+    queryUsed: CustomerData
+
+    /// The SPARQL behind the result (NL→SPARQL or Ontop). Follows the same rule
+    /// as `sparqlGenerated`: returned only when `includeDebugInfo` is honoured
+    /// for the caller (`viewOntology`).
+    sparqlGenerated: CustomerData
 }
 
 /// Provider-reported text-LLM usage incurred while answering one request.

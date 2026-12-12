@@ -304,11 +304,21 @@ Notes:
   also selects `uselessVariable`, but from that class's table, and it is an answer:
   a row means yes, no row means no. When NL→SPARQL is in the chain (a namespace
   with a graph source, or `nl_to_sparql` pinned), an answer that has rows but a
-  confidence below 0.3 does not end the chain either. The best such answer is kept,
-  and with `tierOverride: 2` it is the answer when no later engine answers, ahead of
-  the placeholder row; the trace step `t2.sql.failed`, `t2.vkg.failed` or
-  `t2.sparql.failed` gives the reason `low_confidence`. A question left with no answer
-  gets no result (404).
+  confidence below the Tier-2 threshold (`TIER2_CONFIDENCE_FLOOR`, default 0.3, see
+  [Routing settings](#routing-settings)) does not end the chain either. The best such
+  answer is kept, and with `tierOverride: 2` it is the answer when no later engine
+  answers, ahead of the placeholder row. Each kept answer is recorded as the trace step
+  `t2.sql.failed`, `t2.vkg.failed` or `t2.sparql.failed` with the reason
+  `low_confidence` and the status `deferred` (it was `failed` before; the Playground
+  labels it "NL→SQL result kept as fallback", for example), and with a plain-language
+  `message` such as "NL→SQL returned 42 rows at confidence 0.15 (below 0.3); kept as a
+  fallback in case no other Tier-2 engine answers." A low-confidence empty result that
+  is set aside keeps the status `failed` and gets a `message` such as "Ontop returned no
+  rows at confidence 0.2 (below 0.3), so this result was set aside." Neither message
+  says how the request ended. Without `tierOverride: 2`, a kept answer that ends the
+  chain is still below the threshold, so it is not used (see
+  [Tier-2 fallback fields](#tier-2-fallback-fields)). A question left with no answer
+  under `tierOverride: 2` gets no result (404).
 - **A question about a term no table holds is declined, not answered with a stand-in.**
   Both engines are told the namespace's terms that no table maps and that hang off its
   mapped classes: the attributes and relationships of mapped classes that no column or
@@ -456,6 +466,66 @@ Behaviour notes:
   guaranteed pass, rather than at the planner's discretion) is roadmap work,
   tracked as issue #417.
 
+#### Tier-2 fallback fields
+
+Unless the request pins Tier 2 (`tierOverride: 2`), a Tier-2 result whose confidence
+is below the threshold (`TIER2_CONFIDENCE_FLOOR`, default 0.3) is not used, even when
+it has rows: the request goes on to Tier 3, Deep Reasoning, or, for a routed
+`writer_first` question, the Deep Reasoning SQL agent. A field refusal
+(`NOT_ANSWERABLE_FIELD`) that goes on to Tier 3 is not such a drop, whatever its
+confidence. When a result is dropped, the response says so with three optional
+fields on `result`. All three are absent when nothing was dropped.
+
+| Field | What it is |
+|---|---|
+| `fallback` | `true` when a Tier-2 result was found but not used, and a later tier or mode produced this answer |
+| `fallbackReason` | Why it was not used. Today always `tier2_low_confidence`; clients must tolerate values added later |
+| `droppedResult` | The result that was not used: `{ tier, strategy, confidence, threshold, rowCount, truncated, queryUsed?, sparqlGenerated? }`. `strategy` is the engine (`nl_to_sql`, `ontop`, `nl_to_sparql` or `deep-reasoning` for the SQL agent). `rowCount` counts the rows after the `maxResults` cap, and `truncated` is `true` when the cap cut them. `queryUsed` and `sparqlGenerated` follow the same rules as the top-level fields of the same names (`viewSource` and `viewOntology`) |
+
+Reading these fields:
+
+- **The rows are never returned.** `droppedResult` describes the result; its rows are
+  not part of the response, and the answer itself is unchanged.
+- **The last drop is reported.** When a request drops more than one result, for
+  example the SQL writer's and then the SQL agent's, `droppedResult` describes the last
+  one. The trace has a step for each.
+- **Only the request's own Tier-2 run is reported.** The fields are set on the cascade
+  and on a routed structured question, whichever tier or mode then answered, including
+  the execution-error fallback. A compound part or a task step never sets them on the
+  combined answer, and neither does the structured leg of a hybrid plan or the
+  execution-error fallback's own Tier-2 run; those drops appear in the trace only.
+- **An error carries none of them.** If the request ends in an error after a drop, the
+  error response has no drop fields; the trace step and the log keep the drop.
+- **The same fields on every surface.** The REST response, the streaming `done` event
+  and the MCP `query` tool all carry them.
+
+Each drop also records the trace step `t2.dropped` (status `skipped`). Its `message`,
+which is returned to every caller, including one who cannot see the schema, reads for
+example "Tier 2 (NL→SQL) found 42 rows, but its confidence (0.15) is below the 0.3
+threshold, so they were not used. The answer came from Tier 3." The second sentence
+names what produced the answer: Tier 3, Deep Reasoning, the Tier-2 SQL agent, another
+Tier-2 engine, Tier 1, or the combined answer of a hybrid, compound or task plan; a
+compound part or task step that got no structured answer says "no structured answer
+for this part", and a request that ended in an error says "The request then ended with
+an error." instead. A live streaming `step` event carries only the first sentence; the
+`done` event carries the completed trace. The step's `detail` (engine, confidence,
+threshold, row count, truncation) is withheld from schema-blind callers like any other
+step detail.
+
+Serve logs each case once per Tier-2 run that returns no result on a request that does
+not pin Tier 2, as `tier2_fallback_decision` with a `failure_reason`. The first rule
+that matches applies:
+
+| Rule | Case | `failure_reason` | Event logged by the Tier-2 run |
+|---|---|---|---|
+| 1 | A field refusal (`NOT_ANSWERABLE_FIELD`) in a namespace with a document source, which goes on to Tier 3, at any confidence | `tier2_not_answerable_field` | `tier2_not_answerable_field_fallthrough` |
+| 2 | A returned result below the threshold, dropped as described above | `tier2_low_confidence` | `tier2_dropped_low_confidence` (strategy, confidence, threshold, row count, truncated) |
+| 3 | The engine chain returned nothing, and at least one empty result was set aside as `empty_low_confidence` | `tier2_rejected_low_confidence` | none besides `tier2_fallback_decision` |
+| 4 | Anything else: every engine errored or declined, or only the no-mapping placeholder came back | `all_strategies_failed` | none besides `tier2_fallback_decision` |
+
+A routed `writer_first` question can run Tier 2 twice (the writer, then the agent),
+and each run logs its own decision.
+
 #### Routed-plan response fields
 
 A routed answer can be a single tier's result, or — for a question with
@@ -575,6 +645,7 @@ default is used; serve still starts.
 |---|---|---|
 | `ROUTED_SQL_MODE` | `writer_first` | `writer_first`: a routed structured question runs the single-shot SQL writer, and the Deep Reasoning SQL agent only when the writer's answer is weak (no rows, a single row whose values are all zero or NULL, or confidence below `ROUTED_SQL_AGENT_BELOW`). The writer's "cannot answer" refusal (see [Tier 2](#tier-2-structured-query-nl-to-sql)) is final and gets no agent run; when the agent fails or returns no rows, the writer's rows are kept. `agent`: the agent runs straight away |
 | `ROUTED_SQL_AGENT_BELOW` | `0.6` | The writer confidence, 0 to 1, below which `writer_first` also runs the agent |
+| `TIER2_CONFIDENCE_FLOOR` | `0.3` | The Tier-2 confidence, 0.0 to 0.3, below which a Tier-2 result is not used (see [Tier-2 fallback fields](#tier-2-fallback-fields)), an empty result is set aside, and a result is kept only as a fallback inside the engine chain. It applies to the cascade and to routed structured questions on every path, but not to the Tier-2 tool inside Deep Reasoning, which keeps 0.3. The ceiling is 0.3 because the Deep Reasoning SQL agent's answers whose query ran are raised to a confidence of at least 0.3, and an NL→SQL answer that no majority of its candidate queries agreed on gets 0.3; a higher threshold would drop those answers. Lower it to use more low-confidence Tier-2 answers instead of falling through to Tier 3 |
 | `SPECULATIVE_DEEP_REASONING` | `on` | Start a document answer's Deep Reasoning attempt in parallel with the standard answer. `off`: start it only after the standard answer hedges |
 | `EXHAUSTIVE_SINGLE_TIER` | `on` | Keep an enumeration question over documents ("list every X") on the single document tier, with a wider retrieval. `off`: send it to Deep Reasoning |
 | `TIER3_EXHAUSTIVE_TOP_K` | `50` | Passages, 1 to 200, the document tier retrieves for an enumeration question |
@@ -1128,8 +1199,11 @@ parallel `best` mode and Deep Reasoning's structured tool.
   With `tierOverride: 2` nothing runs after Tier 2, so there the placeholder row is the answer when no
   other strategy answered, except with `best` (see the `strategy` notes above).
 - **Empty with low confidence (`empty_low_confidence`).** A query that returns no rows with confidence
-  below 0.3 is more likely wrong than truly empty, so it is rejected the same way (trace step
-  `t2.sql.failed`, `t2.sparql.failed` or `t2.vkg.failed`). An empty result at or above 0.3 is kept as a real "no data" answer.
+  below the Tier-2 threshold (`TIER2_CONFIDENCE_FLOOR`, default 0.3) is more likely wrong than truly
+  empty, so it is rejected the same way (trace step `t2.sql.failed`, `t2.sparql.failed` or
+  `t2.vkg.failed`, with a plain-language `message`). The parallel `best` mode records the step for
+  such a candidate even when another candidate wins. An empty result at or above the threshold is
+  kept as a real "no data" answer.
 
 Neither strategy answers a question about a term that no table maps, such as a class or
 attribute added in the Ontology designer: it declines, and the question goes on to

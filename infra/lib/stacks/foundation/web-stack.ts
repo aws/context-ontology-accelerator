@@ -4,15 +4,22 @@
 import * as fs from "fs";
 import * as cdk from "aws-cdk-lib";
 import * as cr from "aws-cdk-lib/custom-resources";
+import * as ec2 from "aws-cdk-lib/aws-ec2";
 import * as iam from "aws-cdk-lib/aws-iam";
 import * as route53 from "aws-cdk-lib/aws-route53";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import { Construct } from "constructs";
+import { PrivateFrontDoorNetwork } from "../../constructs/private-front-door-network";
+import {
+  PRIVATE_AGENTCORE_PATH,
+  PrivateUIConstruct,
+} from "../../constructs/private-ui-construct";
 import { PublicUIConstruct } from "../../constructs/public-ui-construct";
 import { RuntimeConfig } from "@coa/shared";
 import { SCLStack } from "../../constructs/scl-stack";
 import { contextFlag, resolveContext } from "../../context";
 import { fromRoot } from "../../paths";
+import { DeploymentMode, PrivateModeConfig } from "../../utils/private-mode";
 import { CustomDomainConfig } from "../../types";
 
 /**
@@ -54,6 +61,7 @@ export function buildRuntimeConfig(args: {
   apiEndpoint?: string;
   serveRuntimeArn?: string;
   mcpRuntimeArn?: string;
+  agentcoreBaseUrl?: string;
   version?: string;
   evaluatePanel?: boolean;
 }): RuntimeConfig {
@@ -67,6 +75,7 @@ export function buildRuntimeConfig(args: {
     apiEndpoint,
     serveRuntimeArn,
     mcpRuntimeArn,
+    agentcoreBaseUrl,
     version,
     evaluatePanel,
   } = args;
@@ -80,9 +89,22 @@ export function buildRuntimeConfig(args: {
     ...(apiEndpoint && { apiEndpoint }),
     ...(serveRuntimeArn && { serveRuntimeArn }),
     ...(mcpRuntimeArn && { mcpRuntimeArn }),
+    ...(agentcoreBaseUrl && { agentcoreBaseUrl }),
     ...(version && { version }),
     ...(evaluatePanel === true && { evaluatePanel }),
   };
+}
+
+/**
+ * URL-encode an ARN that may be a deploy-time token, in CloudFormation:
+ * `:` → `%3A`, `/` → `%2F` (what `encodeURIComponent` does to an ARN).
+ */
+export function uriEncodeArn(arn: string): string {
+  if (!cdk.Token.isUnresolved(arn)) return encodeURIComponent(arn);
+  return cdk.Fn.join(
+    "%2F",
+    cdk.Fn.split("/", cdk.Fn.join("%3A", cdk.Fn.split(":", arn))),
+  );
 }
 
 export interface WebStackProps extends cdk.StackProps {
@@ -114,8 +136,18 @@ export interface WebStackProps extends cdk.StackProps {
   readonly websiteContentPath?: string;
   /** Custom domain configuration for the UI and/or API. */
   readonly customDomain?: CustomDomainConfig;
-  /** When true, deploy frontend via ECS Fargate + ALB instead of CloudFront + S3. */
-  readonly enablePrivateEndpoints?: boolean;
+  /**
+   * How entry points are exposed (context `deployment_mode`). `public` (default)
+   * is CloudFront + S3. `private` serves the app, the API and AgentCore from one
+   * internal ALB (#1769) and needs {@link privateFrontDoor}.
+   */
+  readonly deploymentMode?: DeploymentMode;
+  /** Private mode inputs (required when {@link deploymentMode} is `private`). */
+  readonly privateFrontDoor?: {
+    readonly config: PrivateModeConfig;
+    readonly network: PrivateFrontDoorNetwork;
+    readonly vpc: ec2.IVpc;
+  };
   /** Optional WAF WebACL ARN (CLOUDFRONT scope). Takes precedence over {@link autoWebAclParam}. */
   readonly webAclId?: string;
   /**
@@ -148,7 +180,8 @@ export interface WebStackProps extends cdk.StackProps {
  * - **Public (default)** — CloudFront + S3 via {@link PublicUIConstruct}.
  *   Static assets are served from S3 through a CloudFront distribution with OAC,
  *   security headers, and SPA routing (404/403 → `index.html`).
- * - **Private** — ECS Fargate + ALB (not yet implemented; throws if `enablePrivateEndpoints` is set).
+ * - **Private** — internal ALB front door via {@link PrivateUIConstruct}, no
+ *   CloudFront (#1769). The UI, `/api/*` and `/agentcore/*` share one origin.
  *
  * On first deploy without a custom domain, the CloudFront URL is auto-generated.
  * This stack automatically patches:
@@ -238,11 +271,21 @@ export class WebStack extends SCLStack {
     const uiCertificateArn = props.customDomain?.uiCertificateArn;
     const apiDomainName = props.customDomain?.apiDomainName;
 
+    const isPrivate = props.deploymentMode === "private";
+    if (isPrivate && !props.privateFrontDoor) {
+      throw new Error(
+        "deployment_mode=private requires privateFrontDoor (the network stack's private front door).",
+      );
+    }
     // Prefer the custom API domain when configured; otherwise the direct
     // API endpoint. Undefined when neither is set — buildRuntimeConfig omits it.
-    const apiEndpoint = apiDomainName
-      ? `https://${apiDomainName}`
-      : props.apiEndpoint;
+    // Private mode: the API sits behind the ALB at /api/ on the UI origin.
+    const apiEndpoint =
+      props.privateFrontDoor && isPrivate
+        ? `https://${props.privateFrontDoor.config.uiDomainName}/api/`
+        : apiDomainName
+          ? `https://${apiDomainName}`
+          : props.apiEndpoint;
 
     const runtimeConfig = buildRuntimeConfig({
       region: this.region,
@@ -254,16 +297,81 @@ export class WebStack extends SCLStack {
       apiEndpoint,
       serveRuntimeArn: props.serveRuntimeArn,
       mcpRuntimeArn,
+      // Private mode: the ALB forwards /agentcore/* to AgentCore (#1769).
+      ...(isPrivate && { agentcoreBaseUrl: PRIVATE_AGENTCORE_PATH }),
       version: readRepoVersion(),
       evaluatePanel: props.evaluatePanel,
     });
 
-    if (props.enablePrivateEndpoints) {
+    // The origin the browser is served from. Cognito callbacks (and, in public
+    // mode, the API's CORS origin) are patched to match.
+    const siteUrl =
+      isPrivate && props.privateFrontDoor
+        ? this.addPrivateUI(props, props.privateFrontDoor, runtimeConfig, {
+            cognitoDomainPrefix,
+          })
+        : this.addPublicUI(props, runtimeConfig, {
+            cognitoDomainPrefix,
+            uiDomainName,
+            uiCertificateArn,
+          });
+
+    this.patchCallbacksAndCors(props, siteUrl, {
+      userPoolId,
+      clientId,
+      isPrivate,
+    });
+  }
+
+  private addPrivateUI(
+    props: WebStackProps,
+    frontDoor: NonNullable<WebStackProps["privateFrontDoor"]>,
+    runtimeConfig: RuntimeConfig,
+    opts: { cognitoDomainPrefix?: string },
+  ): string {
+    if (!props.apiRestApiId || !props.apiStageName) {
       throw new Error(
-        "Private endpoints (ECS frontend) not yet implemented. Set enablePrivateEndpoints to false.",
+        "deployment_mode=private requires apiRestApiId and apiStageName for the /api/* rule.",
       );
     }
+    const { config } = frontDoor;
+    const privateUI = new PrivateUIConstruct(this, "PrivateUI", {
+      network: frontDoor.network,
+      vpc: frontDoor.vpc,
+      uiDomainName: config.uiDomainName,
+      uiCertificateArn: config.uiCertificateArn,
+      ...(config.privateZoneId && { privateZoneId: config.privateZoneId }),
+      wafEnabled: config.wafEnabled,
+      restApiId: props.apiRestApiId,
+      apiStageName: props.apiStageName,
+      ...(props.websiteContentPath && {
+        websiteContentPath: props.websiteContentPath,
+      }),
+      runtimeConfig,
+      ...(props.contentSecurityPolicy && {
+        contentSecurityPolicy: props.contentSecurityPolicy,
+      }),
+      ...(opts.cognitoDomainPrefix && {
+        cognitoDomainPrefix: opts.cognitoDomainPrefix,
+      }),
+      // The outside probe checks the Context Manager's public URL stays closed.
+      ...(props.serveRuntimeArn && {
+        publicAgentCoreUrl: `https://bedrock-agentcore.${this.region}.amazonaws.com/runtimes/${uriEncodeArn(props.serveRuntimeArn)}/invocations?qualifier=DEFAULT`,
+      }),
+    });
+    return privateUI.siteUrl;
+  }
 
+  private addPublicUI(
+    props: WebStackProps,
+    runtimeConfig: RuntimeConfig,
+    opts: {
+      cognitoDomainPrefix?: string;
+      uiDomainName?: string;
+      uiCertificateArn?: string;
+    },
+  ): string {
+    const { cognitoDomainPrefix, uiDomainName, uiCertificateArn } = opts;
     // ── Resolve the CloudFront WebACL ARN ──────────────────────────
     // Prefer a caller-provided ARN. Otherwise, on the auto-create path, read
     // the ARN published by the us-east-1 EdgeWafStack from its SSM parameter.
@@ -345,6 +453,16 @@ export class WebStack extends SCLStack {
         });
       }
     }
+    return siteUrl;
+  }
+
+  /** Point Cognito callbacks and (public mode) the API's CORS origin at the site. */
+  private patchCallbacksAndCors(
+    props: WebStackProps,
+    siteUrl: string,
+    opts: { userPoolId: string; clientId: string; isPrivate: boolean },
+  ): void {
+    const { userPoolId, clientId } = opts;
 
     // ── Patch Cognito callback URLs ────────────────────────────────
     // Uses raw AWS API values (not CDK enums) because AwsCustomResource
@@ -411,7 +529,9 @@ export class WebStack extends SCLStack {
     }
 
     // ── Patch API Gateway CORS origin ──────────────────────────────
-    if (props.apiRestApiId && props.apiStageName) {
+    // Private mode: the UI and the API share the ALB origin, which the API
+    // stack already allows, so there is nothing to patch.
+    if (props.apiRestApiId && props.apiStageName && !opts.isPrivate) {
       const corsHeaders = {
         "gatewayresponse.header.Access-Control-Allow-Origin": `'${siteUrl}'`,
         "gatewayresponse.header.Access-Control-Expose-Headers":

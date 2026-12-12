@@ -4,6 +4,7 @@
 """Tests for the preprocessing task's processors module."""
 
 import io
+import json
 import logging
 import os
 import pathlib
@@ -927,6 +928,33 @@ class TestProcessPdf:
         process_pdf(b"pdf-bytes", "prose.pdf", MagicMock(), enable_table_extraction=False)
         mock_tables.assert_not_called()
         mock_partition.assert_called_once()
+
+    @patch("unstructured.partition.pdf.partition_pdf")
+    @patch("coa_sources.documents.preprocessing.processors.is_scanned_pdf", return_value=False)
+    def test_text_native_repairs_radicals_and_u0001_from_the_issue_pdf(self, mock_scanned, mock_partition):
+        """The text layer of the issue's PDF, as pdfminer reads it, stages as the source text."""
+        fixture = json.loads((pathlib.Path(__file__).parent / "fixtures/kx-ja-pdfminer.json").read_text("utf-8"))
+        extracted = fixture["text"]
+        # The issue's table: 9 radicals and 14 U+0001 in place of ideographs and spaces.
+        issue_table = {"⽤": "用", "⼒": "力", "⼀": "一", "⽉": "月", "⽂": "文", "\x01": " "}
+        assert {c: extracted.count(c) for c in issue_table} == {"⽤": 3, "⼒": 3, "⼀": 1, "⽉": 1, "⽂": 1, "\x01": 14}
+
+        def elements(text: str) -> list[MagicMock]:
+            out = []
+            for paragraph in text.split("\n\n"):
+                el = MagicMock()
+                el.category = "NarrativeText"
+                el.__str__ = MagicMock(return_value=paragraph)
+                out.append(el)
+            return out
+
+        mock_partition.return_value = elements(extracted)
+        text = process_pdf(b"pdf-bytes", "kx-ja.pdf", MagicMock())[0]
+
+        source = "".join(issue_table.get(c, c) for c in extracted)
+        assert text == elements_to_markdown(elements(source))
+        assert text.startswith("業務用空調機 KX シリーズ 仕様と点検記録")
+        assert "定格能力（kW）" in text  # full-width parentheses are not folded
 
 
 @pytest.mark.unit

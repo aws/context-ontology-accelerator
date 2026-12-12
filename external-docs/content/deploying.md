@@ -239,6 +239,7 @@ exactly as it does today; outside the US the defaults are unusable (see the warn
 | `bedrockChatModelId` | Source enrichment, constraint inference, document-ingestion extraction | `us.anthropic.claude-haiku-4-5-20251001-v1:0` |
 | `bedrockGroundingLlmModelId` | Ontology-engine grounding reranker | *follows `bedrockChatModelId`* |
 | `bedrockRouterModelId` | Serve query router (picks the answer path for each question) | `us.anthropic.claude-haiku-5-5` in the US; *follows `bedrockChatModelId`* elsewhere |
+| `bedrockRuleModelId` | Governance rule drafting (Describe & generate, Import rules from a document) | `us.anthropic.claude-opus-5-5` in the US; *follows `bedrockChatModelId`* elsewhere (set a `global.` or geography profile of Opus, e.g. `global.anthropic.claude-opus-5-5`, to keep Opus) |
 | `allowedOverrideModels` | Model IDs accepted in `options.modelId` | Configured query model outside `dev`, any well-formed model ID in `dev` |
 | `bedrockVisionModelId` | Rendered PDF page reading (`pdfTextExtraction: vision_llm`) | `global.anthropic.claude-sonnet-5-5` |
 
@@ -580,6 +581,7 @@ do not provide `SCL_*` environment-variable equivalents for them.
 | `serve` | Off when `playground=false` | With `-c playground=false -c serve=true`, includes Serve, Data Layer and VKG, with MCP omitted. The metric Lambda remains the query consumer. It has no effect when playground is on. |
 | `deny_bedrock` | `false` | With `-c deny_bedrock=true`, omits the guardrail stack and adds explicit Bedrock and AgentCore Deny policies to the app's roles, with the exceptions described below. |
 | `evaluate_panel` | `false` | With `-c evaluate_panel=true`, writes `evaluatePanel: true` to the web app's runtime configuration, for the namespace Evaluate page. The page reads the EvaluateMetrics and catalog routes; the switch deploys nothing itself. |
+| `agent_access_enabled` | `false` | Reserved for standalone agent registration and access, which is not available yet. Setting `-c agent_access_enabled=true` fails synth until every agent-access prerequisite has shipped. Leave this key unset or set it to `false`. |
 
 With `deny_bedrock=true`, the Deny policies leave `bedrock:InvokeModel` open for
 `us.cohere.embed-v4:0` and `amazon.titan-embed-text-v2:0`; each role still needs an
@@ -667,6 +669,15 @@ SCL_API_CERT_ARN=arn:aws:acm:us-west-2:123456789012:certificate/api-cert-id \
 SCL_HOSTED_ZONE_ID=Z0123456789ABCDEFGHIJ \
 make deploy-dev
 
+# Private deployment mode: no public entry point (see "Private deployment mode" below).
+# SCL_UI_DOMAIN and SCL_UI_CERT_ARN are then the internal load balancer's name and
+# certificate (in the deploy region); the API custom-domain keys are not used.
+SCL_DEPLOYMENT_MODE=private \
+SCL_UI_DOMAIN=coa.corp.example.com \
+SCL_UI_CERT_ARN=arn:aws:acm:us-west-2:123456789012:certificate/alb-cert-id \
+SCL_INGRESS_CIDRS=10.0.0.0/8 \
+make deploy-dev
+
 # OpenSearch Serverless capacity floor and ceiling in OCU (default 2 / 96; 0 scales
 # to zero when idle). Not stored: set it on every deploy. See
 # "OpenSearch Serverless (OCU) capacity configuration" below
@@ -693,7 +704,7 @@ SCL_OOPS_ENDPOINT=https://oops.example.internal/rest make deploy-dev
     deployments that relied on that must now set the endpoint explicitly.
 
 !!! note "Custom domain certificate regions"
-    `SCL_UI_CERT_ARN` must be an ACM certificate in `us-east-1` (CloudFront requirement) regardless of your deploy region. `SCL_API_CERT_ARN` must be in the same region you're deploying to (API Gateway requirement). CDK validates both at synth time and fails fast with a clear error if either is in the wrong region.
+    `SCL_UI_CERT_ARN` must be an ACM certificate in `us-east-1` (CloudFront requirement) regardless of your deploy region. In private deployment mode there is no CloudFront: `SCL_UI_CERT_ARN` is the internal load balancer's certificate and must be in the deploy region. `SCL_API_CERT_ARN` must be in the same region you're deploying to (API Gateway requirement). CDK validates both at synth time and fails fast with a clear error if either is in the wrong region.
 
 !!! warning "Set `SCL_VPC_CIDR` only on a new deployment"
     Changing (or adding) it on an existing deployment makes CloudFormation **replace the VPC** and everything in it — Neptune, the OpenSearch endpoints, Lambdas and the AgentCore runtime — which is a full rebuild with data loss. Leave it unset to keep the default `10.0.0.0/16`. The integration-test and demo database stacks (`tests/cdk`) admit `10.0.0.0/16` by default; deploy them with `peer_cidrs=<your CIDR>` to match.
@@ -703,6 +714,27 @@ SCL_OOPS_ENDPOINT=https://oops.example.internal/rest make deploy-dev
 
 !!! warning "Prefer no hyphen in `env` or the prefix"
     Grants match a deployment's resources by name (`{prefix}-{env}-*`). With a `-` in the `env` name another environment's grants in the same account can match this one's resources: `dev`'s grants also match an environment named `dev-x`. Synth accepts such a name and warns (`coa:envNameHyphen`), so an existing deployment keeps working. Choose an `env` name without `-` for a new deployment. A prefix may contain `-` too, and synth warns (`coa:resourcePrefixHyphen`): prefix `coa` with env `dev` also matches prefix `coa-dev` with env `x`. Prefer a prefix without hyphens.
+
+#### Private deployment mode
+
+To deploy with no public entry point (an internal load balancer on your own
+domain, a private API, and AgentCore reachable only through VPC endpoints), set
+`SCL_DEPLOYMENT_MODE=private`. See [Private Deployment Mode](deploying-private.md)
+and the step-by-step [Private Mode Setup Guide](private-mode-setup-guide.md).
+
+| Variable (CDK context key) | Default | Values and when it is needed |
+|---|---|---|
+| `SCL_DEPLOYMENT_MODE` (`deployment_mode`) | `public` | `public` or `private`; any other value fails synth. Unset keeps the deployment exactly as before |
+| `SCL_UI_DOMAIN` (`ui_domain`) | (none) | Required in private mode: the name users type, served by the internal load balancer |
+| `SCL_UI_CERT_ARN` (`ui_cert_arn`) | (none) | Required in private mode: ACM certificate for `SCL_UI_DOMAIN`, in the deploy region |
+| `SCL_INGRESS_CIDRS` (`ingress_cidrs`) | (none) | Required in private mode: comma-separated CIDRs allowed to reach the load balancer on 443. `0.0.0.0/0` and `::/0` fail synth |
+| `SCL_PRIVATE_ZONE_ID` (`private_zone_id`) | (none) | Optional: Route 53 private hosted zone where COA adds an alias record for `SCL_UI_DOMAIN`. Without it, point the name at the `AlbDnsName` output yourself |
+| `SCL_PRIVATE_WAF` (`private_waf`) | `on` | `on` or `off`: a REGIONAL WAF on the load balancer |
+| `SCL_AGENTCORE_VPC_ENDPOINT_ID` (`agentcore_vpc_endpoint_id`) | (none) | Required in private mode with `SCL_VPC_ID`: see [Deploying into an existing VPC](#deploying-into-an-existing-vpc) |
+
+In private mode the API custom-domain keys (`SCL_API_DOMAIN`, `SCL_API_CERT_ARN`,
+`SCL_HOSTED_ZONE_ID`) are not used: the load balancer is the only entry point.
+Pass the same variables to `make destroy-dev`.
 
 #### Deploying into an existing VPC
 
@@ -716,7 +748,9 @@ With `SCL_VPC_ID`, COA looks up your VPC and creates no VPC endpoints, NAT gatew
 - **Subnets (optional).** By default COA spreads its workloads over every private subnet of the VPC. To place every Lambda function, ECS service, the Neptune subnet group and the AgentCore Runtimes in chosen subnets instead (for example, larger subnets from a secondary CIDR block when the primary ones are too small), set the CDK context key `vpc_subnet_ids` to a comma-separated list of private subnet IDs of the VPC. Synth fails if an ID is not a private subnet of the VPC. The Availability Zones note above applies to these subnets too.
 - **Database connectivity.** COA provisions no peering, Transit Gateway or PrivateLink in an imported VPC; see [Cross-network connectivity](cross-network-connectivity.md). The query runtime reaches databases in the VPC's primary CIDR block. For databases in a secondary block, or in a network you route yourself, list their ranges in the CDK context key `jdbc_peer_cidrs`. Without `jdbc_peer_vpc_id` this creates no peering; it only opens the runtime's database ports to those ranges.
 
-Pass the same two variables to `make destroy-dev`.
+- **AgentCore endpoint (private deployment mode only).** Pass the ID of the VPC's `com.amazonaws.<region>.bedrock-agentcore` interface endpoint as `SCL_AGENTCORE_VPC_ENDPOINT_ID` (CDK context `agentcore_vpc_endpoint_id`); synth fails without it. The internal load balancer forwards `/agentcore/*` to it, and COA's AgentCore runtimes accept calls only through it. It needs private DNS on, one subnet in each Availability Zone COA's private subnets use, and a security group that allows HTTPS (TCP 443) from the VPC CIDR. See [Private Deployment Mode](deploying-private.md#option-a-coa-in-your-vpc).
+
+Pass the same variables to `make destroy-dev`.
 
 #### Tier-1 metric execution timeout
 
