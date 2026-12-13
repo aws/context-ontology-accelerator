@@ -15,6 +15,17 @@ describe("deployment model configuration wiring", () => {
     expect(appSource).not.toMatch(/visionModelId:[^\n]*bedrockLlmModelId/);
   });
 
+  it("passes the region-aware rule model to OntologyStack", () => {
+    const appSource = fs.readFileSync(
+      path.join(__dirname, "..", "bin", "app.ts"),
+      "utf8",
+    );
+
+    expect(appSource).toMatch(
+      /bedrockRuleModelId:\s*effectiveRuleModelId\(config,\s*deployRegion\),/,
+    );
+  });
+
   it("includes the configured vision model in deploy preflight checks", () => {
     const preflightSource = fs.readFileSync(
       path.join(__dirname, "..", "..", "scripts", "preflight-deploy.sh"),

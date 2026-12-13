@@ -712,7 +712,8 @@ function TraceTable({ trace }: { trace: TraceStep[] }) {
         {
           id: "stage",
           header: t("Stage"),
-          cell: (item: IndexedTraceStep) => localizeTraceStep(t, item.step),
+          cell: (item: IndexedTraceStep) =>
+            localizeTraceStep(t, item.step, item.status),
         },
         {
           id: "status",
@@ -743,7 +744,7 @@ function TraceTable({ trace }: { trace: TraceStep[] }) {
             // reads "N rule warnings across M rows"; the actionable
             // per-row list is rendered in its own section below the table.
             item.step === "shacl_validate"
-              ? formatStepDetail(item.step, item.detail, t)
+              ? formatStepDetail(item, t)
               : formatDetail(item.detail),
         },
       ]}

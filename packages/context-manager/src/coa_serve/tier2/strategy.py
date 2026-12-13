@@ -146,6 +146,13 @@ class StrategyDeclined:
     strategy_name: str
 
 
+# A strategy result with zero rows is accepted as a truthful "no data" answer
+# ONLY when the strategy was confident in its query. Below this confidence, an
+# empty result is more likely a bad query than a genuinely empty answer, so we
+# fall through to the next strategy (and ultimately Tier 3) instead of stopping.
+EMPTY_RESULT_CONFIDENCE_FLOOR = 0.3
+
+
 @dataclass
 class StrategyContext:
     """Shared context passed to all strategies during resolution."""
@@ -168,6 +175,13 @@ class StrategyContext:
     # user can act on (see classify_engine_error). The tier records it on the
     # all-failed path so the UI can say why no structured answer came back.
     last_failure_category: FailureCategory | None = None
+    # The confidence floor the chain applies to empty-result rejection and to the
+    # low-confidence deferral. Set from TIER2_CONFIDENCE_FLOOR only by the
+    # orchestrator's ``_run_tier2``; every other context keeps the 0.3 default.
+    confidence_floor: float = EMPTY_RESULT_CONFIDENCE_FLOOR
+    # Set by the chain: how many results it set aside as ``empty_low_confidence``,
+    # so ``_run_tier2`` can log why Tier 2 returned nothing.
+    low_confidence_rejections: int = 0
 
 
 def name_catalog(options: dict[str, Any]) -> bool:
@@ -201,12 +215,6 @@ _PARALLEL_STRATEGY_TIMEOUT_S = 90
 # so both move together. Capped at 10_000 because the result set is serialized as
 # JSON across the Context Manager -> MCP -> client boundary with no payload guard.
 MAX_RESULT_ROWS = 10_000
-
-# A strategy result with zero rows is accepted as a truthful "no data" answer
-# ONLY when the strategy was confident in its query. Below this confidence, an
-# empty result is more likely a bad query than a genuinely empty answer, so we
-# fall through to the next strategy (and ultimately Tier 3) instead of stopping.
-EMPTY_RESULT_CONFIDENCE_FLOOR = 0.3
 
 
 def capped_max_rows(options: dict[str, Any]) -> int:
@@ -379,7 +387,11 @@ def is_not_answerable_result(result: StrategyResult) -> bool:
     return not_answerable_kind(result) is not None
 
 
-def is_low_confidence_empty(result: StrategyResult) -> bool:
+# Rejection reason for an empty result below the confidence floor.
+EMPTY_LOW_CONFIDENCE = "empty_low_confidence"
+
+
+def is_low_confidence_empty(result: StrategyResult, floor: float = EMPTY_RESULT_CONFIDENCE_FLOOR) -> bool:
     """True when a result returned no rows AND the strategy had low confidence.
 
     Such a result is treated as a miss (fall through to the next strategy /
@@ -387,10 +399,10 @@ def is_low_confidence_empty(result: StrategyResult) -> bool:
     returns nothing is more likely wrong than genuinely empty. A confident
     empty result (>= floor) is kept as a valid "no data found" answer.
     """
-    return result.row_count == 0 and result.confidence < EMPTY_RESULT_CONFIDENCE_FLOOR
+    return result.row_count == 0 and result.confidence < floor
 
 
-def _rejection_reason(result: StrategyResult) -> str | None:
+def _rejection_reason(result: StrategyResult, floor: float = EMPTY_RESULT_CONFIDENCE_FLOOR) -> str | None:
     """Why a strategy result cannot be the Tier 2 answer, or ``None`` when it can.
 
     The single admission rule for both the sequential and the parallel path, so
@@ -400,9 +412,51 @@ def _rejection_reason(result: StrategyResult) -> str | None:
     """
     if is_degenerate_result(result):
         return "degenerate_no_mapping"
-    if is_low_confidence_empty(result):
-        return "empty_low_confidence"
+    if is_low_confidence_empty(result, floor):
+        return EMPTY_LOW_CONFIDENCE
     return None
+
+
+# Plain-language engine names for trace messages (never schema names).
+_STRATEGY_LABELS = {
+    StrategyOption.NL_TO_SQL: "NL→SQL",
+    StrategyOption.NL_TO_SPARQL: "NL→SPARQL",
+    StrategyOption.ONTOP: "Ontop",
+    StrategyOption.DEEP_REASONING: "the SQL agent",
+}
+
+
+def strategy_label(strategy_name: str) -> str:
+    """The plain-language name of a Tier-2 engine, for trace messages."""
+    return _STRATEGY_LABELS.get(strategy_name, str(strategy_name))
+
+
+def format_confidence(value: float) -> str:
+    """A confidence or threshold as short text (0.15, 0.3, 0)."""
+    return f"{round(value, 2):g}"
+
+
+def format_rows(count: int) -> str:
+    """``1 row`` / ``N rows``."""
+    return f"{count} row" if count == 1 else f"{count} rows"
+
+
+def rejection_message(result: StrategyResult, floor: float) -> str:
+    """The trace message for an empty result set aside for low confidence (its own event only)."""
+    return (
+        f"{strategy_label(result.strategy_name)} returned no rows at confidence "
+        f"{format_confidence(result.confidence)} (below {format_confidence(floor)}), "
+        "so this result was set aside."
+    )
+
+
+def deferral_message(result: StrategyResult, floor: float) -> str:
+    """The trace message for a low-confidence result kept as a fallback (its own event only)."""
+    return (
+        f"{strategy_label(result.strategy_name)} returned {format_rows(result.row_count)} at confidence "
+        f"{format_confidence(result.confidence)} (below {format_confidence(floor)}); "
+        "kept as a fallback in case no other Tier-2 engine answers."
+    )
 
 
 def _failed_step_id(strategy_name: str) -> str:
@@ -531,7 +585,7 @@ class StructuredQueryTier:
                     # from a low-confidence query is more likely a bad query than a
                     # true empty answer. Either falls through to the next strategy /
                     # Tier 3 rather than being returned as the final answer.
-                    reason = _rejection_reason(result)
+                    reason = _rejection_reason(result, context.confidence_floor)
                     if reason is not None:
                         if is_degenerate_result(result):
                             # The placeholder is kept in case neither the next strategy
@@ -551,6 +605,9 @@ class StructuredQueryTier:
                             confidence=result.confidence,
                             attempted=attempted,
                         )
+                        low_confidence = reason == EMPTY_LOW_CONFIDENCE
+                        if low_confidence:
+                            context.low_confidence_rejections += 1
                         context.trace.record(
                             _failed_step_id(strategy.name),
                             "failed",
@@ -560,9 +617,10 @@ class StructuredQueryTier:
                                 "reason": reason,
                                 "confidence": result.confidence,
                             },
+                            message=rejection_message(result, context.confidence_floor) if low_confidence else None,
                         )
                         continue
-                    if defers and result.confidence < EMPTY_RESULT_CONFIDENCE_FLOOR:
+                    if defers and result.confidence < context.confidence_floor:
                         logger.info(
                             "strategy_low_confidence_deferred",
                             strategy=strategy.name,
@@ -572,13 +630,14 @@ class StructuredQueryTier:
                         )
                         context.trace.record(
                             _failed_step_id(strategy.name),
-                            "failed",
+                            "deferred",
                             0,
                             detail={
                                 "strategy": strategy.name,
                                 "reason": "low_confidence",
                                 "confidence": result.confidence,
                             },
+                            message=deferral_message(result, context.confidence_floor),
                         )
                         if deferred is None or result.confidence > deferred.confidence:
                             deferred = result
@@ -648,6 +707,7 @@ class StructuredQueryTier:
                 # must be copied here or the parallel path silently loses the
                 # governed definition the sequential path gets.
                 declined_metric=context.declined_metric,
+                confidence_floor=context.confidence_floor,
             )
             for _ in strategies
         ]
@@ -687,8 +747,11 @@ class StructuredQueryTier:
         # placeholder or a low-confidence empty is a miss. If every candidate is
         # one, fall through to Tier 3 rather than returning a likely-wrong answer.
         # Each candidate is judged once; the log and the trace reuse that reason.
-        judged = [(r, ctx, _rejection_reason(r)) for r, ctx in valid_with_ctx]
+        floor = context.confidence_floor
+        judged = [(r, ctx, _rejection_reason(r, floor)) for r, ctx in valid_with_ctx]
         acceptable = [(r, ctx) for r, ctx, reason in judged if reason is None]
+        low_confidence_rejected = [r for r, _, reason in judged if reason == EMPTY_LOW_CONFIDENCE]
+        context.low_confidence_rejections += len(low_confidence_rejected)
         if not acceptable:
             # A declined strategy gave no result: say why, as the sequential path does.
             for r in results:
@@ -718,6 +781,7 @@ class StructuredQueryTier:
                             "reason": reason,
                             "confidence": r.confidence,
                         },
+                        message=rejection_message(r, floor) if reason == EMPTY_LOW_CONFIDENCE else None,
                     )
             # The isolated per-strategy traces are dropped when nothing wins, so
             # lift the category onto the caller's trace.
@@ -755,6 +819,16 @@ class StructuredQueryTier:
                 tool_used=step.tool_used,
                 parallel_group=step.parallel_group,
                 wall_ms=step.wall_ms,
+                message=step.message,
+            )
+        # A candidate set aside as a low-confidence empty still says so, though another won.
+        for r in low_confidence_rejected:
+            context.trace.record(
+                _failed_step_id(r.strategy_name),
+                "failed",
+                0,
+                detail={"strategy": r.strategy_name, "reason": EMPTY_LOW_CONFIDENCE, "confidence": r.confidence},
+                message=rejection_message(r, floor),
             )
         # Emit a synthetic step so the UI knows which strategy was chosen
         context.trace.record(StepId.T2_STRATEGY_SELECTED, "success", 0, detail={"strategy": winner.strategy_name})

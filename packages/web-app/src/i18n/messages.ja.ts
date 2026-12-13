@@ -4854,4 +4854,18 @@ export const MESSAGES_JA = {
     "マッピングされたテーブルと列はすべてソースカタログにあります。",
   "a column the query reads is not in the source":
     "クエリが読み取る列がソースにありません",
+  // Tier-2 drop visibility: a result found but not used, and one kept as a fallback.
+  "Tier 2 result not used (low confidence)":
+    "Tier 2 の結果は不使用（信頼度が低い）",
+  "NL→SQL result kept as fallback": "NL→SQL の結果をフォールバックとして保持",
+  "VKG result kept as fallback": "VKG の結果をフォールバックとして保持",
+  "NL→SPARQL result kept as fallback":
+    "NL→SPARQL の結果をフォールバックとして保持",
+  Deferred: "保留",
+  "A Tier 2 result was not used because its confidence was low.":
+    "信頼度が低いため、Tier 2 の結果は使用されませんでした。",
+  "Tier 2 result not used: {rows} at confidence {confidence}, below the {threshold} threshold":
+    "Tier 2 の結果は不使用: {rows}、信頼度 {confidence}（しきい値 {threshold} 未満）",
+  "Tier 2 result not used: {rows} (capped) at confidence {confidence}, below the {threshold} threshold":
+    "Tier 2 の結果は不使用: {rows}（上限で打ち切り）、信頼度 {confidence}（しきい値 {threshold} 未満）",
 } as const;

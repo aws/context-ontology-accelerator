@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import quote
 
@@ -12,6 +13,7 @@ import structlog
 from coa_common.constants import GOVERNED_METRICS_ONTOLOGY_ID
 from coa_serve.clients.base import QueryResult
 from coa_serve.exceptions import AccessDeniedError, NamespaceScopeDeniedError
+from coa_serve.orchestrator import Orchestrator
 from coa_serve.tier1.governed import (
     MetricRunError,
     metric_allowed,
@@ -225,7 +227,7 @@ class _BrokenResolver:
 async def test_a_resolver_outage_never_fails_the_request():
     tool = MetricLookupTool(_BrokenResolver(), firewall=_firewall(), executor=_executor(), timeout_seconds=5)
     assert await tool.catalogue(NS, None) == []
-    assert await tool.match_question("what is the revenue", NS) == ""
+    assert await tool.match_question("what is the revenue", NS, None) == ""
     result = await tool.invoke(namespace=NS, metric="total_revenue", profile={})
     assert result.rows == () and result.degraded_reason == "error"
     retriever, controller = _retriever(tool)
@@ -264,11 +266,30 @@ async def test_lookup_by_a_synonym_works_but_a_near_miss_or_a_qualified_name_doe
         assert result.rows == () and "metric" in result.detail
 
 
-async def test_a_metric_the_grant_does_not_permit_raises_as_tier_1_does():
+@pytest.mark.parametrize("profile", [{"allowedMetrics": []}, {"allowedMetrics": ["m-cost"]}])
+async def test_a_metric_the_grant_hides_is_a_miss_as_in_tier_1(profile):
+    # Tier 1 treats a hidden metric as absent; a 403 here would tell the caller it exists.
     executor = _executor()
-    with pytest.raises(AccessDeniedError):
-        await _tool(executor=executor).invoke(namespace=NS, metric="total_revenue", profile={"allowedMetrics": []})
+    tool = _tool(executor=executor)
+    for name in ("total_revenue", "sales total"):
+        hidden = await tool.invoke(namespace=NS, metric=name, profile=profile)
+        unknown = await tool.invoke(namespace=NS, metric="made_up_metric", profile=profile)
+        assert hidden.rows == () and hidden.degraded_reason == unknown.degraded_reason
+        assert hidden.detail == f"metric_lookup: no governed metric named {name!r}"
     executor.execute.assert_not_awaited()
+
+
+async def test_a_permitted_metric_still_runs_under_a_restricted_grant():
+    result = await _tool().invoke(namespace=NS, metric="total_cost", profile={"allowedMetrics": ["m-cost"]})
+    assert result.rows == tuple(_ROWS)
+
+
+async def test_the_grant_backstop_still_raises_if_a_hidden_metric_matched():
+    resolver = MagicMock()
+    resolver.match = AsyncMock(return_value=_match(match_source="name", match_count=1))
+    tool = MetricLookupTool(resolver, firewall=_firewall(), executor=_executor(), timeout_seconds=30)
+    with pytest.raises(AccessDeniedError):
+        await tool.invoke(namespace=NS, metric="net_revenue", profile={"allowedMetrics": ["m-other"]})
 
 
 async def test_a_firewall_denial_raises_and_nothing_runs():
@@ -339,7 +360,69 @@ async def test_a_metric_that_needs_filter_values_points_to_nl_to_sql():
     ],
 )
 async def test_match_question_applies_tier_1s_rule(question, metric):
-    assert await _tool().match_question(question, NS) == metric
+    assert await _tool().match_question(question, NS, None) == metric
+
+
+@pytest.mark.parametrize(
+    ("profile", "metric"),
+    [
+        ({"allowedMetrics": ["m-cost"]}, ""),  # the grant hides total_revenue
+        ({"allowedMetrics": []}, ""),
+        ({"allowedMetrics": ["m-revenue"]}, "total_revenue"),
+        ({"allowedMetrics": ["total_revenue"]}, "total_revenue"),
+        ({}, "total_revenue"),  # no grant constraint
+        (None, "total_revenue"),
+    ],
+)
+async def test_match_question_matches_only_what_the_grant_permits(profile, metric):
+    assert await _tool().match_question("what is the revenue", NS, profile) == metric
+
+
+# A grant naming a metric only through its resolved current name (``_coa_metric_names``), as Tier 1 accepts.
+_ALIAS_GRANT = {"allowedMetrics": ["env-revenue"], "_coa_metric_names": ["total_revenue"]}
+
+
+async def test_a_grant_permitting_a_metric_only_by_its_resolved_name_is_honoured_as_in_tier_1():
+    executor = _executor()
+    tool = _tool(executor=executor)
+    assert await tool.match_question("what is the revenue", NS, _ALIAS_GRANT) == "total_revenue"
+    assert [m["name"] for m in await tool.catalogue(NS, _ALIAS_GRANT)] == ["total_revenue"]
+    result = await tool.invoke(namespace=NS, metric="total_revenue", profile=_ALIAS_GRANT)
+    assert result.rows == tuple(_ROWS)
+    executor.execute.assert_awaited_once()
+
+
+async def test_a_malformed_grant_permits_nothing_as_in_tier_1():
+    profile = {"allowedMetrics": "m-revenue"}  # a string, not a list
+    tool = _tool()
+    assert await tool.match_question("what is the revenue", NS, profile) == ""
+    assert await tool.catalogue(NS, profile) == []
+
+
+# A second finance metric sharing the synonym "revenue", so "what is the revenue" matches two metrics.
+_SEED_TWO_REVENUES = [
+    *SEED_METRICS_ALL,
+    {**SEED_METRICS_ALL[0], "metric_id": "m-net", "name": "net_revenue", "synonyms": ["revenue", "net sales"]},
+]
+
+
+@pytest.mark.parametrize(
+    ("profile", "metric"),
+    [
+        (None, ""),  # ambiguous: two metrics match
+        ({"allowedMetrics": ["m-revenue", "m-net"]}, ""),
+        ({"allowedMetrics": ["m-net"]}, "net_revenue"),  # the grant hides the other: one match
+        ({"allowedMetrics": ["env-net"], "_coa_metric_names": ["net_revenue"]}, "net_revenue"),
+    ],
+)
+async def test_an_ambiguous_question_matches_the_one_metric_the_grant_leaves_as_tier_1_does(profile, metric):
+    resolver = MetricResolver(seed=_SEED_TWO_REVENUES)
+    tool = MetricLookupTool(resolver, firewall=_firewall(), executor=_executor(), timeout_seconds=30)
+    assert await tool.match_question("what is the revenue", NS, profile) == metric
+    tier1 = await Orchestrator._readable_match(
+        SimpleNamespace(_metric_resolver=resolver, _value_provider=None), "what is the revenue", NS, profile or {}
+    )
+    assert (tier1.metric_name if tier1.found and tier1.match_count == 1 and not tier1.residual else "") == metric
 
 
 # ── The retriever: offering the tool and the first-pass fetch ───────────────────
@@ -434,6 +517,18 @@ async def test_the_first_pass_fetches_nothing_otherwise(question, options, kwarg
     assert not [s for s in trace.steps if s.step == "prefetch_metric"]
 
 
+@pytest.mark.parametrize("profile", [{"allowedMetrics": ["m-revenue"]}, _ALIAS_GRANT])
+async def test_the_first_pass_fetches_a_metric_a_restricted_grant_permits(profile):
+    sql = _FakeSql()
+    executor = _executor()
+    retriever, _ = _retriever(_tool(executor=executor), sql)
+    trace = TraceCollector()
+    await retriever.resolve("what is the revenue", NS, trace=trace, profile=profile, options={"prefetchMode": "assess"})
+    executor.execute.assert_awaited_once()
+    assert [s.status for s in trace.steps if s.step == "prefetch_metric"] == ["success"]
+    sql.invoke.assert_not_awaited()
+
+
 async def test_the_first_pass_leaves_a_dimension_filtered_question_to_the_sql_writer():
     executor = _executor()
     retriever, _ = _retriever(_tool(executor=executor))
@@ -450,22 +545,27 @@ async def test_sql_outside_the_namespace_is_a_denial_as_in_tier_1():
         await _tool(executor=_executor(error=failure)).invoke(namespace=NS, metric="total_revenue", profile={})
 
 
-@pytest.mark.parametrize("profile", [None, {"allowedMetrics": []}, {"allowedMetrics": ["m-cost"]}])
-async def test_a_denied_first_pass_metric_fails_the_request_as_tier_1_would(profile):
-    # Both a firewall denial (profile None) and an empty grant are denials the first pass
-    # must surface as a 403, exactly as Tier 1 would — never fall through to nl_to_sql.
-    # The empty grant yields an empty catalogue (the tool is hidden from the planner), so
-    # this also guards that the first-pass fetch does not key off the catalogue. A grant for
-    # a different metric (m-cost) yields a non-empty catalogue, so the same denial is also
-    # covered when the tool IS offered to the planner.
+async def test_a_denied_first_pass_metric_fails_the_request_as_tier_1_would():
+    # A firewall denial of the metric's SQL is a 403, as in Tier 1; never a fall-through to nl_to_sql.
     retriever, _ = _retriever(_tool(firewall=_firewall(denied=True)))
     trace = TraceCollector()
     with pytest.raises(AccessDeniedError):
-        await retriever.resolve(
-            "what is the revenue", NS, trace=trace, profile=profile, options={"prefetchMode": "assess"}
-        )
+        await retriever.resolve("what is the revenue", NS, trace=trace, options={"prefetchMode": "assess"})
     assert [s.detail for s in trace.steps if s.step == "prefetch_metric"] == ["AccessDeniedError"]
     assert not [s for s in trace.steps if s.step == "prefetch_sql"]
+
+
+@pytest.mark.parametrize("profile", [{"allowedMetrics": []}, {"allowedMetrics": ["m-cost"]}])
+async def test_a_first_pass_question_naming_a_hidden_metric_is_no_match_and_no_denial(profile):
+    # As in Tier 1 the hidden metric reads as absent: no metric fetch, no 403, and the SQL writer gets the question.
+    sql = _FakeSql()
+    executor = _executor()
+    retriever, _ = _retriever(_tool(executor=executor), sql)
+    trace = TraceCollector()
+    await retriever.resolve("what is the revenue", NS, trace=trace, profile=profile, options={"prefetchMode": "assess"})
+    executor.execute.assert_not_awaited()
+    assert not [s for s in trace.steps if s.step == "prefetch_metric"]
+    sql.invoke.assert_awaited_once()
 
 
 class _FakeSql:

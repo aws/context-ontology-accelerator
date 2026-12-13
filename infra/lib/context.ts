@@ -15,6 +15,7 @@ import {
   CTX_GUARDRAIL_TIER,
   CTX_GUARDRAIL_PROFILE,
   CTX_PREFER_IPV4,
+  CTX_AGENT_ACCESS_ENABLED,
   DEFAULT_RESOURCE_PREFIX,
   DEFAULT_ENV,
   DEFAULT_PROJECT_TAG,
@@ -399,4 +400,40 @@ export function contextFlag(
   if (text === true || text === "true") return true;
   if (text === false || text === "false") return false;
   throw new Error(`${key} must be true or false, got ${JSON.stringify(value)}`);
+}
+
+export interface AgentAccessPrerequisites {
+  readonly authorizationFoundation: boolean;
+  readonly registrationLifecycle: boolean;
+  readonly machineContextManager: boolean;
+  readonly edgeValidation: boolean;
+  readonly propagationProfile: boolean;
+  readonly securityObservability: boolean;
+  readonly technicalVerification: boolean;
+  readonly userAcceptanceReview: boolean;
+}
+
+/**
+ * Resolve the deployment-level agent-access gate.
+ *
+ * The operator flag is necessary but never sufficient. Code-owned prerequisites
+ * are supplied by the implementation increments that establish each boundary;
+ * an absent flag defaults off, and an attempted early enablement fails synth.
+ */
+export function resolveAgentAccessEnabled(
+  node: Node,
+  prerequisites: AgentAccessPrerequisites,
+): boolean {
+  const requested = contextFlag(node, CTX_AGENT_ACCESS_ENABLED, false);
+  if (!requested) return false;
+
+  const missing = Object.entries(prerequisites)
+    .filter(([, ready]) => !ready)
+    .map(([name]) => name);
+  if (missing.length > 0) {
+    throw new Error(
+      `${CTX_AGENT_ACCESS_ENABLED}=true requires all agent-access prerequisites; missing: ${missing.join(", ")}`,
+    );
+  }
+  return true;
 }

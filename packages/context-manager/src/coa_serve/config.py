@@ -160,6 +160,12 @@ class ServiceConfig:
     routed_sql_mode: str = "writer_first"
     # ROUTED_SQL_AGENT_BELOW: writer confidence under which its answer counts as weak.
     routed_sql_agent_below: float = 0.6
+    # TIER2_CONFIDENCE_FLOOR: Tier-2 confidence below which a result is not used
+    # (the request goes on to a later tier or mode) and, in the strategy chain run for
+    # it, an empty result is set aside and a result with rows is deferred. 0.0-0.3:
+    # it can only be lowered, so operators can keep more Tier-2 answers but never
+    # discard ones kept today.
+    tier2_confidence_floor: float = 0.3
     # SPECULATIVE_DEEP_REASONING: a top-level document answer that may escalate starts
     # deep reasoning alongside it, cancelled when the standard answer is kept.
     speculative_deep_reasoning: bool = True
@@ -534,6 +540,8 @@ def load_config() -> ServiceConfig:
     router_enabled = _parse_bool("ROUTER_ENABLED", True, legacy_alias=False)
     routed_sql_mode = _parse_choice("ROUTED_SQL_MODE", "writer_first", ("writer_first", "agent"))
     routed_sql_agent_below = _parse_float_in_range("ROUTED_SQL_AGENT_BELOW", 0.6, 0.0, 1.0, legacy_alias=False)
+    tier2_confidence_floor = _parse_float_in_range("TIER2_CONFIDENCE_FLOOR", 0.3, 0.0, 0.3, legacy_alias=False)
+    logger.info("tier2_confidence_floor_configured", value=tier2_confidence_floor)
     speculative_deep_reasoning = _parse_bool("SPECULATIVE_DEEP_REASONING", True, legacy_alias=False)
     exhaustive_single_tier = _parse_bool("EXHAUSTIVE_SINGLE_TIER", True, legacy_alias=False)
     routed_exhaustive_deep = _parse_bool("ROUTED_EXHAUSTIVE_DEEP", False, legacy_alias=False)
@@ -646,6 +654,7 @@ def load_config() -> ServiceConfig:
         router_enabled=router_enabled,
         routed_sql_mode=routed_sql_mode,
         routed_sql_agent_below=routed_sql_agent_below,
+        tier2_confidence_floor=tier2_confidence_floor,
         speculative_deep_reasoning=speculative_deep_reasoning,
         exhaustive_single_tier=exhaustive_single_tier,
         routed_exhaustive_deep=routed_exhaustive_deep,

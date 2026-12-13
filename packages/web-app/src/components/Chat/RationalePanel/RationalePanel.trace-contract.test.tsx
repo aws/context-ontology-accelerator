@@ -95,3 +95,88 @@ describe("the serve -> console trace contract", () => {
     ).toBeGreaterThan(0);
   });
 });
+
+// A cascade answer after a Tier-2 gate drop, as serve returns it to a caller
+// who cannot see the schema: step `detail` and the dropped query are withheld,
+// `message` and `droppedResult`'s counts are kept. The texts are the ones serve's
+// test_wi1774_tier2_drop_visibility.py asserts (tier2/strategy.py
+// deferral_message, orchestrator.py _record_tier2_drop plus the answer source).
+const FALLBACK_ANSWER = {
+  requestId: "req-trace-contract-fallback",
+  result: {
+    tier: 3,
+    confidence: { score: 0.7, rationale: "Grounded in two documents" },
+    synthesizedAnswer: "Orders grew in the last quarter.",
+    partial: false,
+    fallback: true,
+    fallbackReason: "tier2_low_confidence",
+    droppedResult: {
+      tier: 2,
+      strategy: "nl_to_sql",
+      confidence: 0.15,
+      threshold: 0.3,
+      rowCount: 42,
+      truncated: false,
+    },
+    trace: [
+      { step: "t2.sql.generate", status: "success", durationMs: 12 },
+      {
+        step: "t2.sql.failed",
+        status: "deferred",
+        durationMs: 0,
+        message:
+          "NL→SQL returned 42 rows at confidence 0.15 (below 0.3); kept as a fallback in case no other Tier-2 engine answers.",
+      },
+      {
+        step: "t2.dropped",
+        status: "skipped",
+        durationMs: 0,
+        message:
+          "Tier 2 (NL→SQL) found 42 rows, but its confidence (0.15) is below the 0.3 threshold, so they were not used. The answer came from Tier 3.",
+      },
+      { step: "t3.synthesize", status: "success", durationMs: 30 },
+    ],
+  },
+};
+
+describe("the serve -> console Tier-2 fallback contract", () => {
+  const fallback = normalizeResponse(FALLBACK_ANSWER);
+
+  it("normalizes the drop fields and keeps each step's message", () => {
+    expect(fallback?.result.fallback).toBe(true);
+    expect(fallback?.result.fallbackReason).toBe("tier2_low_confidence");
+    expect(fallback?.result.droppedResult).toEqual(
+      FALLBACK_ANSWER.result.droppedResult,
+    );
+    expect(fallback?.result.trace.map((s) => s.message)).toEqual(
+      FALLBACK_ANSWER.result.trace.map((s) => s.message),
+    );
+  });
+
+  it("the Why? panel shows the banner, the deferral as kept and the drop step, without step detail", () => {
+    const message: ChatMessage = {
+      id: "msg-trace-contract-fallback",
+      role: "assistant",
+      content: FALLBACK_ANSWER.result.synthesizedAnswer,
+      timestamp: new Date("2026-12-03T00:00:00Z"),
+      response: fallback ?? undefined,
+    };
+    render(
+      <MemoryRouter>
+        <RationalePanel message={message} />
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId("rationale-fallback-banner")).toHaveTextContent(
+      "Tier 2 result not used: 42 rows at confidence 0.15, below the 0.3 threshold",
+    );
+    expect(
+      screen.getByText("NL→SQL result kept as fallback"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Tier 2 result not used (low confidence)"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getAllByText(/The answer came from Tier 3\.$/).length,
+    ).toBeGreaterThan(0);
+  });
+});

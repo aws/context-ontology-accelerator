@@ -87,6 +87,7 @@ mcp = FastMCP(
     name="coa",
     host=config.mcp_host,
     stateless_http=True,
+    transport_security=config.transport_security(),
 )
 
 _lambda_client: LambdaClient | None = None

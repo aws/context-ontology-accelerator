@@ -71,11 +71,14 @@ describe("plain-language rule-validation text", () => {
 
   it("reports rule counts alongside violations", () => {
     expect(
-      formatStepDetail("shacl_validate", {
-        rowsValidated: 7,
-        violationCount: 8,
-        constraintsChecked: 3,
-        rulesChecked: 1,
+      formatStepDetail({
+        step: "shacl_validate",
+        detail: {
+          rowsValidated: 7,
+          violationCount: 8,
+          constraintsChecked: 3,
+          rulesChecked: 1,
+        },
       }),
     ).toBe(
       "8 rule warnings across 7 rows (rows still returned); 3 value rules and 1 cross-field rule checked.",
@@ -84,12 +87,14 @@ describe("plain-language rule-validation text", () => {
 
   it("renders the step, groups and skip reasons in Japanese", () => {
     const step = formatStepDetail(
-      "shacl_validate",
       {
-        rowsValidated: 7,
-        violationCount: 8,
-        constraintsChecked: 3,
-        rulesChecked: 1,
+        step: "shacl_validate",
+        detail: {
+          rowsValidated: 7,
+          violationCount: 8,
+          constraintsChecked: 3,
+          rulesChecked: 1,
+        },
       },
       ja,
     );
@@ -103,13 +108,11 @@ describe("plain-language rule-validation text", () => {
       ja,
     );
     const skip = formatStepDetail(
-      "shacl_validate",
-      { skipReason: "validator_error" },
+      { step: "shacl_validate", detail: { skipReason: "validator_error" } },
       ja,
     );
     const blocking = formatStepDetail(
-      "shacl_blocking",
-      { rowsWithheld: 1, rowsReturned: 6 },
+      { step: "shacl_blocking", detail: { rowsWithheld: 1, rowsReturned: 6 } },
       ja,
     );
     for (const text of [

@@ -744,6 +744,7 @@ async def _ensure_initialized():
             hybrid_plan=hybrid_plan,
             routed_sql_mode=config.routed_sql_mode,
             routed_sql_agent_below=config.routed_sql_agent_below,
+            tier2_confidence_floor=config.tier2_confidence_floor,
             routed_exhaustive_deep=config.routed_exhaustive_deep,
             speculative_deep_reasoning=config.speculative_deep_reasoning,
             hybrid_fallback_reserve_s=float(config.deep_reasoning_time_budget_s) + 5.0,

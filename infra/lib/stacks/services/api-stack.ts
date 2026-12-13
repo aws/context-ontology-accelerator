@@ -145,6 +145,47 @@ export interface ApiStackProps extends cdk.StackProps {
 
   /** Alarm action strategy for OE monitoring (SNS topic, etc.). */
   readonly alarmAction?: IAlarmActionStrategy;
+
+  /**
+   * Private deployment mode (#1769). When set, the API is a PRIVATE endpoint
+   * reachable only through this execute-api interface endpoint (the internal
+   * ALB forwards to it). No custom domain; `api_endpoint_type` is ignored.
+   */
+  readonly privateApi?: PrivateApiConfig;
+}
+
+/** Private API settings (see {@link ApiStackProps.privateApi}). */
+export interface PrivateApiConfig {
+  /** COA's execute-api interface endpoint (private DNS off). */
+  readonly executeApiEndpoint: ec2.IInterfaceVpcEndpoint;
+}
+
+/**
+ * Resource policy of the private API: invoke only through COA's execute-api
+ * endpoint. The explicit Deny keeps any other endpoint (another VPC, another
+ * account) out even if a later statement allowed it.
+ */
+export function privateApiPolicy(vpcEndpointId: string): iam.PolicyDocument {
+  return new iam.PolicyDocument({
+    statements: [
+      new iam.PolicyStatement({
+        sid: "AllowCoaVpce",
+        effect: iam.Effect.ALLOW,
+        principals: [new iam.AnyPrincipal()],
+        actions: ["execute-api:Invoke"],
+        resources: ["execute-api:/*"],
+        conditions: { StringEquals: { "aws:SourceVpce": vpcEndpointId } },
+      }),
+      new iam.PolicyStatement({
+        sid: "DenyOtherVpce",
+        effect: iam.Effect.DENY,
+        principals: [new iam.AnyPrincipal()],
+        actions: ["execute-api:Invoke"],
+        resources: ["execute-api:/*"],
+        conditions: { StringNotEquals: { "aws:SourceVpce": vpcEndpointId } },
+      }),
+    ],
+  });
 }
 
 /**
@@ -160,6 +201,53 @@ export interface ApiStackProps extends cdk.StackProps {
  */
 export class ApiStack extends SCLStack {
   public readonly api: apigw.SpecRestApi;
+
+  /**
+   * Private mode signals (#1769, design §19.1): API 403s (the resource policy
+   * refusing a caller, which shows as an empty vpceId) and JWKS fetch failures
+   * in the authorizer (IdP or NAT down: every call answers 401).
+   */
+  private addPrivateApiAlarms(
+    accessLogs: logs.ILogGroup,
+    authorizerFn: lambda.Function,
+  ): void {
+    const namespace = "COA/PrivateFrontDoor";
+    const forbidden = new logs.MetricFilter(this, "PrivateApi403Filter", {
+      logGroup: accessLogs,
+      filterPattern: logs.FilterPattern.stringValue("$.status", "=", "403"),
+      metricNamespace: namespace,
+      metricName: "Api403",
+      metricValue: "1",
+    }).metric({ statistic: "Sum", period: cdk.Duration.minutes(5) });
+    new cloudwatch.Alarm(this, "PrivateApi403Alarm", {
+      alarmName: this.prefixed("private-api-403"),
+      alarmDescription:
+        "The private API answered 403. An empty vpceId in ApiAccessLogs means the resource policy refused a caller that did not come through COA's execute-api endpoint.",
+      metric: forbidden,
+      threshold: 10,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    const jwks = new logs.MetricFilter(this, "PrivateJwksFetchFailedFilter", {
+      logGroup: authorizerFn.logGroup,
+      filterPattern: logs.FilterPattern.anyTerm("Failed to fetch JWKS"),
+      metricNamespace: namespace,
+      metricName: "JwksFetchFailed",
+      metricValue: "1",
+    }).metric({ statistic: "Sum", period: cdk.Duration.minutes(5) });
+    new cloudwatch.Alarm(this, "PrivateJwksFetchFailedAlarm", {
+      alarmName: this.prefixed("private-authorizer-jwks-fetch-failed"),
+      alarmDescription:
+        "The API authorizer could not fetch the IdP's JWKS (IdP down or no outbound route). Every API call answers 401 once the cached keys expire.",
+      metric: jwks,
+      threshold: 1,
+      comparisonOperator:
+        cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+  }
 
   constructor(scope: Construct, id: string, props: ApiStackProps) {
     super(scope, id, props);
@@ -557,6 +645,12 @@ export class ApiStack extends SCLStack {
     // over a REGIONAL custom domain with a TLS 1.2 security policy and the
     // raw execute-api endpoint is disabled. Without one, the default
     // execute-api endpoint is used (its TLS floor is AWS-managed).
+    if (props.privateApi && props.customDomain) {
+      throw new Error(
+        "A private API (deployment_mode=private) cannot have a custom domain; " +
+          "the internal ALB is the only front door.",
+      );
+    }
     const apiCustomDomain =
       props.customDomain?.apiDomainName && props.customDomain?.apiCertificateArn
         ? {
@@ -599,9 +693,19 @@ export class ApiStack extends SCLStack {
       restApiName: this.prefixed("api"),
       description: "Context Ontology Accelerator REST API",
       apiDefinition: apigw.ApiDefinition.fromInline(spec),
-      ...(queryIntegration.endpointType === "REGIONAL" && {
-        endpointTypes: [apigw.EndpointType.REGIONAL],
-      }),
+      ...(props.privateApi
+        ? {
+            endpointConfiguration: {
+              types: [apigw.EndpointType.PRIVATE],
+              vpcEndpoints: [props.privateApi.executeApiEndpoint],
+            },
+            policy: privateApiPolicy(
+              props.privateApi.executeApiEndpoint.vpcEndpointId,
+            ),
+          }
+        : queryIntegration.endpointType === "REGIONAL" && {
+            endpointTypes: [apigw.EndpointType.REGIONAL],
+          }),
       // This role is the region's account-wide API Gateway logging role, so it
       // repoints every REST API in the region. Set api_gateway_cloudwatch_role=false
       // to keep a role that is already configured; stage logging needs one.
@@ -652,6 +756,8 @@ export class ApiStack extends SCLStack {
             principalId: apigw.AccessLogField.contextAuthorizer("principalId"),
             caller: apigw.AccessLogField.contextIdentityCaller(),
             user: apigw.AccessLogField.contextIdentityUser(),
+            // Private mode only, so the public access-log format is unchanged.
+            ...(props.privateApi && { vpceId: "$context.identity.vpceId" }),
           }),
         ),
         loggingLevel: apigw.MethodLoggingLevel.INFO,
@@ -840,22 +946,30 @@ export class ApiStack extends SCLStack {
           // DEFAULT_WAF_RATE_LIMIT_PER_5MIN requests per rolling 5-minute
           // window. Complements the signature-based Common Rule Set with a
           // volumetric guard against scraping / brute-force from one source.
-          {
-            name: "RateLimitPerIp",
-            priority: 2,
-            action: { block: {} },
-            statement: {
-              rateBasedStatement: {
-                limit: DEFAULT_WAF_RATE_LIMIT_PER_5MIN,
-                aggregateKeyType: "IP",
-              },
-            },
-            visibilityConfig: {
-              cloudWatchMetricsEnabled: true,
-              metricName: `${wafName}-rate-limit-per-ip`,
-              sampledRequestsEnabled: true,
-            },
-          },
+          // Private mode: every request arrives from the internal ALB's IPs,
+          // so a per-IP limit here would throttle all users together, and
+          // X-Forwarded-For is client-controlled (its first entry can be
+          // forged). The ALB's own WAF limits each real source IP instead.
+          ...(props.privateApi
+            ? []
+            : [
+                {
+                  name: "RateLimitPerIp",
+                  priority: 2,
+                  action: { block: {} },
+                  statement: {
+                    rateBasedStatement: {
+                      limit: DEFAULT_WAF_RATE_LIMIT_PER_5MIN,
+                      aggregateKeyType: "IP",
+                    },
+                  },
+                  visibilityConfig: {
+                    cloudWatchMetricsEnabled: true,
+                    metricName: `${wafName}-rate-limit-per-ip`,
+                    sampledRequestsEnabled: true,
+                  },
+                },
+              ]),
         ],
       });
       apiWebAclArn = webAcl.attrArn;
@@ -873,6 +987,10 @@ export class ApiStack extends SCLStack {
       alarmNamePrefix: this.prefixed("api"),
       alarmAction: props.alarmAction,
     }).monitorApi(this.api);
+
+    if (props.privateApi) {
+      this.addPrivateApiAlarms(logGroup, authorizerFn);
+    }
 
     new cdk.CfnOutput(this, "ApiEndpoint", {
       value: this.api.url,

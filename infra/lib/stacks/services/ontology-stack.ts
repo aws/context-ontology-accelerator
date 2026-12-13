@@ -134,8 +134,10 @@ export class OntologyStack extends SCLStack {
     // reranker — matching the ontology-engine GROUNDING_LLM_MODEL_ID default.
     const groundingModelId = props.bedrockGroundingLlmModelId ?? chatModelId;
     // NL -> rule drafting (translate_rule / draft-rule route). Defaults to
-    // Opus 5.5; override via bedrockRuleModelId for a non-US deploy (the
-    // default `us.` profile is US-only).
+    // Opus 5.5. The `us.` default is US-only, so outside the US app.ts passes
+    // the effective chat model (configured, else the chat default) when
+    // bedrockRuleModelId is unset (effectiveRuleModelId); the fallback below is
+    // then only reached inside the US.
     const ruleModelId =
       props.bedrockRuleModelId ?? DEFAULT_BEDROCK_RULE_MODEL_ID;
 
@@ -306,9 +308,11 @@ export class OntologyStack extends SCLStack {
         // region-valid profile on a non-US deploy.
         GROUNDING_LLM_MODEL_ID: groundingModelId,
         // NL -> governance-rule drafting (translate_rule / draft-rule route).
-        // Opus 5.5 by default; override via bedrockRuleModelId for a non-US
-        // deploy. Absent the var the engine falls back to the same Opus 5.5
-        // literal (coa_common.bedrock.FALLBACK_RULE_MODEL_ID).
+        // Opus 5.5 by default; outside the US an unset bedrockRuleModelId
+        // follows the effective chat model (effectiveRuleModelId in app.ts),
+        // the same value as BEDROCK_CHAT_MODEL_ID. Absent the
+        // var the engine falls back to the same Opus 5.5 literal
+        // (coa_common.bedrock.FALLBACK_RULE_MODEL_ID).
         BEDROCK_RULE_MODEL_ID: ruleModelId,
         LLM_REGION: cdk.Aws.REGION,
         // SSM path to the Bedrock guardrail id — the app resolves it at runtime

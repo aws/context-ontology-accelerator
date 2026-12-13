@@ -241,6 +241,7 @@ _LEXICAL_ROLE_MODULES = frozenset(
         "test_lexical_baseline",
         "test_lexical_coverage_sweep",
         "test_lexical_e2e",
+        "test_lexical_engine_cache",
         "test_strategy_wiring",
         "test_tier3_agentic_factory",
         "test_tier3_knowledge_retriever",

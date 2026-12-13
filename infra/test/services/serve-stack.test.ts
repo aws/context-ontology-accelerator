@@ -2156,3 +2156,23 @@ describe("ServeStack - Tier 1 LLM matcher switch", () => {
     },
   );
 });
+
+describe("ServeStack private deployment mode lock (#1769)", () => {
+  const POLICY = "AWS::BedrockAgentCore::ResourcePolicy";
+
+  it("adds no resource policy without agentCoreVpcEndpointId (public mode)", () => {
+    createStack().resourceCountIs(POLICY, 0);
+  });
+
+  it("locks the runtime and its DEFAULT endpoint to the endpoint", () => {
+    const t = createStack(
+      {},
+      { agentCoreVpcEndpointId: "vpce-0123456789abcdef0" },
+    );
+    t.resourceCountIs(POLICY, 2);
+    const policies = JSON.stringify(t.findResources(POLICY));
+    expect(policies).toContain("vpce-0123456789abcdef0");
+    expect(policies).toContain("DenyOutsideCoaVpce");
+    expect(policies).toContain("/runtime-endpoint/DEFAULT");
+  });
+});
