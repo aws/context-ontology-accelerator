@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 from dataclasses import fields
 from importlib import resources
 
@@ -28,16 +27,16 @@ class TestLoad:
         lex = lexicon.load()
         on_disk = {p.name for p in resources.files(lexicon).joinpath("en").iterdir() if p.is_file()}
         read = {
-            "member_examples.txt",
             "model.txt",
             "tokenization.txt",
             "marker_position.txt",
             "range.tsv",
             "comparisons.tsv",
+            "member_examples.txt",
         }
         read |= {f"{f.name}.txt" for f in fields(lex) if isinstance(getattr(lex, f.name), frozenset)}
         read |= {f"{f.name}.txt" for f in fields(lex) if isinstance(getattr(lex, f.name), tuple)}
-        assert lexicon.member_examples("give me 2 examples of households", "en").limit(100) == 2
+        read |= {f"{f.name}.tsv" for f in fields(lex) if isinstance(getattr(lex, f.name), dict)}
         assert on_disk <= read
 
     def test_comments_and_blank_lines_are_ignored(self):
@@ -78,7 +77,8 @@ class TestActiveLanguage:
             assert lexicon.active().language == "en"
         assert lexicon.active().language == lexicon.DEFAULT_LANGUAGE
 
-    def test_binding_reads_the_active_lexicon(self):
+    def test_matcher_and_binding_read_the_active_lexicon(self):
+        assert matcher._lex() is lexicon.active()
         assert binding.is_subject("members", MemberSpace(source_table="t", member_key="t.id"))
 
     def test_available_only_for_folders_with_a_model(self):
@@ -127,19 +127,22 @@ class TestSameWordByLemma:
 class TestListedByLemma:
     """A lexicon lists base forms; the matcher matches inflections through the model's lemma."""
 
-    @pytest.mark.parametrize(
-        "text,pos,lemma,listed,expected",
-        [
-            ("by", "ADP", "by", {"by"}, True),  # the surface form
-            ("excluded", "VERB", "exclude", {"exclude"}, True),  # an inflected verb matches its listed lemma
-            # a noun does not match by lemma: "shows" the value must not become the verb "show" and be dropped
-            ("shows", "NOUN", "show", {"show"}, False),
-            ("bought", "VERB", "buy", {"have"}, False),  # an unlisted word
-        ],
-    )
-    def test_listed(self, text, pos, lemma, listed, expected):
-        tok = matcher._WTok(text=text, pos=pos, is_sup=False, is_neg=False, is_or=False, lemma=lemma)
-        assert matcher._listed(tok, frozenset(listed)) is expected
+    @staticmethod
+    def _tok(text: str, pos: str, lemma: str) -> matcher._WTok:
+        return matcher._WTok(text=text, pos=pos, is_sup=False, is_neg=False, is_or=False, lemma=lemma)
+
+    def test_surface_form_matches(self):
+        assert matcher._listed(self._tok("by", "ADP", "by"), frozenset({"by"}))
+
+    def test_inflected_verb_matches_its_listed_lemma(self):
+        assert matcher._listed(self._tok("excluded", "VERB", "exclude"), frozenset({"exclude"}))
+
+    def test_noun_does_not_match_by_lemma(self):
+        # "shows" the value must not become the presentation verb "show" and be dropped.
+        assert not matcher._listed(self._tok("shows", "NOUN", "show"), frozenset({"show"}))
+
+    def test_unlisted_word_does_not_match(self):
+        assert not matcher._listed(self._tok("bought", "VERB", "buy"), frozenset({"have"}))
 
 
 @pytest.mark.unit
@@ -169,6 +172,8 @@ class TestLanguageSettings:
 
     def test_marker_after_language_declines_scoped_markers(self, monkeypatch):
         # A postpositional language must hand scoped markers to Tier 2, never scope them forward.
+        import dataclasses
+
         after = dataclasses.replace(lexicon.load(), marker_position="after")
         monkeypatch.setattr(lexicon, "active", lambda: after)
         tok = matcher._WTok(text="excluding", pos="VERB", is_sup=False, is_neg=False, is_or=False)

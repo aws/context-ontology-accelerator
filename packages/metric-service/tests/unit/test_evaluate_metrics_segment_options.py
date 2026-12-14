@@ -17,7 +17,7 @@ from unittest.mock import patch
 import pytest
 from coa_metrics.api import evaluate_metrics
 
-from .test_evaluate_metrics_graph import SOCCER_MOMS_INTO_JAZZ, declare_member
+from .test_evaluate_metrics_graph import SOCCER_FANS_INTO_JAZZ, declare_member
 from .test_evaluate_metrics_handler import CALL, PG_ITEM, _governed, _Sources
 from .test_evaluate_metrics_segment_logic import _event, _graph, _segments, _sql
 from .test_governed_store import neptune  # noqa: F401  (the local SPARQL engine fixture)
@@ -91,8 +91,8 @@ def test_an_unknown_namespace_is_404_before_the_options() -> None:
 
 def test_the_graph_route_gets_the_same_typed_refusals(tmp_path: Path) -> None:
     declare_member()
-    body, runtime = _graph(tmp_path, {**SOCCER_MOMS_INTO_JAZZ, "segmentLogic": "or"})
+    body, runtime = _graph(tmp_path, {**SOCCER_FANS_INTO_JAZZ, "segmentLogic": "or"})
     assert (body["code"], body["answerExecutions"], runtime.requests) == ("not_in_enum", 0, [])
-    first, second = SOCCER_MOMS_INTO_JAZZ["segments"]
-    body, runtime = _graph(tmp_path, {**SOCCER_MOMS_INTO_JAZZ, "segments": [first, {**second, "polarity": 2}]})
+    first, second = SOCCER_FANS_INTO_JAZZ["segments"]
+    body, runtime = _graph(tmp_path, {**SOCCER_FANS_INTO_JAZZ, "segments": [first, {**second, "polarity": 2}]})
     assert (body["code"], body["answerExecutions"], runtime.requests) == ("invalid_type", 0, [])

@@ -1,0 +1,26 @@
+{
+  "operationId": "GetSystemHealth",
+  "pathTemplate": "/system-health",
+  "method": "GET",
+  "path": "/system-health",
+  "query": {},
+  "status": 200,
+  "contentType": "application/json",
+  "body": {
+    "dynamodb": "ok",
+    "neptuneKg": "ok",
+    "opensearch": "ok",
+    "ontologyInduction": {
+      "graphStore": "ok",
+      "vectorStore": "ok",
+      "bedrockEmbeddings": "ok",
+      "descriptionLlm": "error"
+    },
+    "status": "degraded"
+  },
+  "provenance": {
+    "source": "coa-dev, read-only GET as the demo user",
+    "deployedHead": "c493211f1",
+    "recordedAt": "20261025T051609Z"
+  }
+}

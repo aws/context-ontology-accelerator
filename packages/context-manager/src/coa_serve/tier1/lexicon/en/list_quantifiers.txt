@@ -1,0 +1,6 @@
+# Words that, just before a list of values of one fact, ask for some of them, not all ("any of Netflix and Hulu").
+any
+one
+either
+whichever
+some

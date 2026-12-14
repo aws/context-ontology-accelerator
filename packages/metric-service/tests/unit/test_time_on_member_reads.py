@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from .refusal_words import ANY_REASON
 from .test_evaluate_metrics_language_neutral import BODIES, _graph, _sql
 
 pytestmark = [
@@ -22,7 +23,7 @@ pytestmark = [
 TIME: dict[str, dict[str, Any]] = {
     "absolute_range": {"timeRange": {"start": "2026-01-01", "end": "2026-02-01"}},
     "relative_range": {"timeRange": {"period": "last_quarter"}},
-    "grain": {"groupBy": [{"field": "households.dma", "grain": "MONTH"}]},
+    "grain": {"groupBy": [{"field": "housemates.dma", "grain": "MONTH"}]},
 }
 EXPECTED = {
     ("count", "absolute_range"): "time_not_queryable",
@@ -41,6 +42,7 @@ def test_a_member_read_with_time_is_refused_alike_on_both_routes(tmp_path: Path,
         assert status == 200 and answer == {
             "status": "refused",
             "code": EXPECTED[(read, time)],
+            "message": ANY_REASON,
             "answerExecutions": 0,
         }, answer
 

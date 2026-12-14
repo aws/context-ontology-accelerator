@@ -64,6 +64,7 @@ from .graph_tier1_fakes import (
     graph_source,
     registry,
 )
+from .metric_route_stub import route_client
 
 pytestmark = pytest.mark.unit
 
@@ -71,8 +72,8 @@ APP = SCHEMA + "App"
 DEMO = Path(__file__).parents[4] / "packages/metric-graph/tests/fixtures/affinity"
 
 
-def _client(route: Route) -> structured_request.EvaluateMetricsClient:
-    return structured_request.EvaluateMetricsClient(API, transport=httpx.MockTransport(route))
+def _client(route: Route) -> structured_request.MetricClient:
+    return route_client(route, API)
 
 
 class _Clock:
@@ -96,7 +97,7 @@ class TestParseCatalog:
         app = catalog.segments[0]
         assert (app.segment_id, app.entity, app.value_parameter.name, app.value_class) == (
             "appAffinity",
-            "household",
+            "housemate",
             "app",
             APP,
         )
@@ -120,7 +121,7 @@ class TestParseCatalog:
 
     def test_entities_carry_their_group_by_dimensions(self):
         (entity,) = parse_catalog(CATALOG_BODY).entities
-        assert (entity.entity_id, entity.name, entity.dimensions) == ("household", "household", ("households.dma",))
+        assert (entity.entity_id, entity.name, entity.dimensions) == ("housemate", "housemate", ("housemates.dma",))
 
     def test_a_sql_segment_is_left_out(self):
         body = copy.deepcopy(CATALOG_BODY)
@@ -203,7 +204,7 @@ class TestCatalogReader:
             sent.append(request)
             raise httpx.ConnectError("down", request=request)
 
-        reader = GraphCatalogReader(structured_request.EvaluateMetricsClient(API, transport=httpx.MockTransport(down)))
+        reader = GraphCatalogReader(route_client(down, API))
         assert await reader.read(NAMESPACE, TOKEN) is None
         assert len(sent) == 1
 
@@ -269,10 +270,10 @@ class TestSurfaces:
         assert value_surfaces(ID + "app/yt", "YouTube") == {("yt",), ("youtube",)}
 
     def test_the_question_and_the_label_tokenize_alike(self):
-        assert tokenize("How many households have YouTube TV above 0.8, or not?") == [
+        assert tokenize("How many housemates have YouTube TV above 0.8, or not?") == [
             "how",
             "many",
-            "households",
+            "housemates",
             "have",
             "youtube",
             "tv",
@@ -635,7 +636,7 @@ async def test_large_value_class_checks_aliases_beyond_the_first_page(collision:
     endpoint.query = page
     reader = GraphLabelReader(registry(), client_cache=client_cache(endpoint))
     segments = parse_catalog(CATALOG_BODY).segments[:1]
-    question = "how many households with YouTube above 0.8?"
+    question = "how many housemates with YouTube above 0.8?"
     index = await reader.index(NAMESPACE, segments, question=question)
     size, matches = index.longest(["youtube"], 0)
     if collision is None:
@@ -670,7 +671,7 @@ async def test_large_class_with_an_unchanged_page_frontier_declines_without_anot
     endpoint.query = AsyncMock(side_effect=[rows, rows, TimeoutError()])
     reader = GraphLabelReader(registry(), client_cache=client_cache(endpoint), time_fn=clock)
     segments = parse_catalog(CATALOG_BODY).segments[:1]
-    index = await reader.index(NAMESPACE, segments, question="how many households have target 00001?")
+    index = await reader.index(NAMESPACE, segments, question="how many housemates have target 00001?")
     assert not index.complete and not index.values()
     assert endpoint.query.await_count == 2
 
@@ -703,7 +704,7 @@ async def test_three_distinct_iris_report_ambiguity_without_an_exact_witness_cou
     endpoint.query = AsyncMock(side_effect=[rows[:2], rows[2:]])
     catalog = parse_catalog(CATALOG_BODY)
     reader = GraphLabelReader(registry(), client_cache=client_cache(endpoint))
-    question = "how many households with Coin above 0.8?"
+    question = "how many housemates with Coin above 0.8?"
     index = await reader.index(NAMESPACE, catalog.segments[:1], question=question)
     result = bind(question, catalog, index)
     assert result.reason == "'coin' is ambiguous: it names multiple values"
@@ -721,7 +722,7 @@ async def test_distinct_large_class_questions_preserve_the_complete_small_class_
     reader = GraphLabelReader(registry(), client_cache=client_cache(endpoint), max_size=1)
     assert (await reader.index(NAMESPACE, [small])).complete
     for n, name in enumerate(("alpha", "charlie"), start=1):
-        question = f"which households use {name}?"
+        question = f"which housemates use {name}?"
         index = await reader.index(NAMESPACE, [large], question=question)
         assert {v.iri for v in index.values()} == {ID + "brand/" + name}
         warm = await reader.index(NAMESPACE, [large], question=question)

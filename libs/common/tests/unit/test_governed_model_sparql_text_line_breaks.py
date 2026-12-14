@@ -59,7 +59,7 @@ def test_an_lf_body_and_its_crlf_twin_decode_to_the_same_segment() -> None:
         body = {"sparql": {"languageVersion": "1.1", "memberVariable": "member", "text": newline.join(LINES)}}
         doc = {
             "name": "fans",
-            "scope": {"entityId": "household"},
+            "scope": {"entityId": "housemate"},
             "parameters": [{"name": "minScore", "type": "number"}],
         }
         return encode_segment(decode_segment({**doc, "body": body}, "S1"))

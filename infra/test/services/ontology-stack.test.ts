@@ -8,7 +8,12 @@ import { Template, Match } from "aws-cdk-lib/assertions";
 import { expectIdempotencyWiring } from "../utils/idempotency-assertions";
 import { OntologyStack } from "../../lib/stacks/services/ontology-stack";
 import { NetworkStack } from "../../lib/stacks/foundation/network-stack";
-import { DEFAULT_RESOURCE_PREFIX, DEFAULT_ENV } from "../../lib/constants";
+import {
+  DEFAULT_RESOURCE_PREFIX,
+  DEFAULT_ENV,
+  DEFAULT_BEDROCK_RULE_MODEL_ID,
+} from "../../lib/constants";
+import { effectiveRuleModelId } from "../../lib/utils/model-region";
 import {
   LONG_PREFIX_CONTEXT,
   expectValidAossNames,
@@ -146,6 +151,45 @@ describe("OntologyStack model IDs from deploy config", () => {
     );
     expect(envValue(ovr, "BEDROCK_RULE_MODEL_ID")).toBe(
       "eu.anthropic.claude-opus-5-5",
+    );
+  });
+
+  test("NL->rule model: the value app.ts computes reaches the container", () => {
+    // app.ts passes effectiveRuleModelId(config, deployRegion) to the stack.
+    const chat = "jp.anthropic.claude-haiku-4-5-20251001-v1:0";
+    const jp = renderOntology(
+      {
+        bedrockChatModelId: chat,
+        bedrockRuleModelId: effectiveRuleModelId(
+          { bedrockChatModelId: chat },
+          "ap-northeast-1",
+        ),
+      },
+      "RuleJpOntology",
+    );
+    expect(envValue(jp, "BEDROCK_RULE_MODEL_ID")).toBe(chat);
+
+    // Chat unset too: the rule model is the chat default the stack deploys.
+    const jpDefault = renderOntology(
+      { bedrockRuleModelId: effectiveRuleModelId({}, "ap-northeast-1") },
+      "RuleJpDefaultOntology",
+    );
+    expect(envValue(jpDefault, "BEDROCK_RULE_MODEL_ID")).toBe(
+      envValue(jpDefault, "BEDROCK_CHAT_MODEL_ID"),
+    );
+
+    const us = renderOntology(
+      {
+        bedrockChatModelId: chat,
+        bedrockRuleModelId: effectiveRuleModelId(
+          { bedrockChatModelId: chat },
+          "us-east-1",
+        ),
+      },
+      "RuleUsOntology",
+    );
+    expect(envValue(us, "BEDROCK_RULE_MODEL_ID")).toBe(
+      DEFAULT_BEDROCK_RULE_MODEL_ID,
     );
   });
 

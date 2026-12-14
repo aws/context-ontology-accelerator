@@ -89,6 +89,38 @@ function createServeStack(
   return stack;
 }
 
+/**
+ * The runtime's environment as serve sees it: its variables, with the packed SERVE_SETTINGS expanded (a plain
+ * variable wins, as coa_serve/settings_env.py expands it).
+ */
+function servedEnv(env: unknown): Record<string, any> {
+  if (typeof env !== "object" || env === null) return {};
+  const { SERVE_SETTINGS: packed, ...plain }: Record<string, unknown> = {
+    ...env,
+  };
+  const settings: unknown =
+    typeof packed === "string" ? JSON.parse(packed) : {};
+  return { ...(settings as Record<string, unknown>), ...plain };
+}
+
+function runtimeVariables(t: Template): Record<string, unknown> {
+  const [runtime] = Object.values(
+    t.findResources("AWS::BedrockAgentCore::Runtime"),
+  );
+  const env: unknown = runtime?.Properties?.EnvironmentVariables;
+  return typeof env === "object" && env !== null ? { ...env } : {};
+}
+
+/** The serve runtime's environment variables as serve reads them (packed settings expanded). */
+function servedRuntimeEnv(t: Template): Record<string, any> {
+  return servedEnv(runtimeVariables(t));
+}
+
+/** How many variables the runtime itself carries: AgentCore allows at most 50. */
+function runtimeVariableCount(t: Template): number {
+  return Object.keys(runtimeVariables(t)).length;
+}
+
 describe("ServeStack - SHACL runtime validation env", () => {
   let template: Template;
   beforeAll(() => {
@@ -96,10 +128,8 @@ describe("ServeStack - SHACL runtime validation env", () => {
   });
 
   it("sets SHACL_ARTIFACTS_BUCKET on the AgentCore runtime so the SHACL validator is built", () => {
-    template.hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
-      EnvironmentVariables: Match.objectLike({
-        SHACL_ARTIFACTS_BUCKET: Match.anyValue(),
-      }),
+    expect(servedRuntimeEnv(template)).toMatchObject({
+      SHACL_ARTIFACTS_BUCKET: expect.anything(),
     });
   });
 
@@ -107,12 +137,7 @@ describe("ServeStack - SHACL runtime validation env", () => {
     expect(runtimeEnv(template)).not.toHaveProperty("ONTOLOGY_BUCKET");
   });
 
-  function runtimeEnv(t: Template): Record<string, unknown> {
-    const runtimes = t.findResources("AWS::BedrockAgentCore::Runtime");
-    const [runtime] = Object.values(runtimes);
-    const env: unknown = runtime?.Properties?.EnvironmentVariables;
-    return typeof env === "object" && env !== null ? { ...env } : {};
-  }
+  const runtimeEnv = servedRuntimeEnv;
 
   it("leaves the SHACL switches to the code defaults when no context is set", () => {
     const env = runtimeEnv(template);
@@ -161,7 +186,7 @@ describe("ServeStack - SHACL runtime validation env", () => {
   });
 
   it("stays within the AgentCore runtime's 50 environment variables", () => {
-    expect(Object.keys(runtimeEnv(template)).length).toBeLessThanOrEqual(50);
+    expect(runtimeVariableCount(template)).toBeLessThanOrEqual(50);
   });
 
   it("fits the defaults plus every SHACL switch within the 50 variables", () => {
@@ -710,19 +735,15 @@ describe("ServeStack - Redshift execution engine IAM", () => {
   });
 
   it("sets the REDSHIFT_SERVE_DATABASE env var on the runtime", () => {
-    template.hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
-      EnvironmentVariables: Match.objectLike({
-        REDSHIFT_SERVE_DATABASE: "dev",
-      }),
+    expect(servedRuntimeEnv(template)).toMatchObject({
+      REDSHIFT_SERVE_DATABASE: "dev",
     });
   });
 
   it("resolves GROUP_CLAIM_NAME from SSM (not a hardcoded Cognito default)", () => {
     // GROUP_CLAIM_NAME must be an SSM dynamic reference: external IdPs use their own claim name.
-    template.hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
-      EnvironmentVariables: Match.objectLike({
-        GROUP_CLAIM_NAME: Match.anyValue(),
-      }),
+    expect(servedRuntimeEnv(template)).toMatchObject({
+      GROUP_CLAIM_NAME: expect.anything(),
     });
   });
 });
@@ -930,18 +951,14 @@ describe("ServeStack - custom Athena federation connector IAM", () => {
 
 describe("ServeStack - query LLM model", () => {
   it("emits BEDROCK_MODEL_ID with the shared default when bedrockLlmModelId is unset", () => {
-    createStack().hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
-      EnvironmentVariables: Match.objectLike({
-        BEDROCK_MODEL_ID: DEFAULT_BEDROCK_LLM_MODEL_ID,
-      }),
+    expect(servedRuntimeEnv(createStack())).toMatchObject({
+      BEDROCK_MODEL_ID: DEFAULT_BEDROCK_LLM_MODEL_ID,
     });
   });
 
   it("emits ROUTER_MODEL_ID with the Haiku default when routerModelId is unset", () => {
-    createStack().hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
-      EnvironmentVariables: Match.objectLike({
-        ROUTER_MODEL_ID: DEFAULT_BEDROCK_ROUTER_MODEL_ID,
-      }),
+    expect(servedRuntimeEnv(createStack())).toMatchObject({
+      ROUTER_MODEL_ID: DEFAULT_BEDROCK_ROUTER_MODEL_ID,
     });
   });
 });
@@ -1020,10 +1037,9 @@ describe("ServeStack - router rollback switch", () => {
   });
 
   it("passes router_enabled through to the runtime when set", () => {
-    createStack({ router_enabled: "false" }).hasResourceProperties(
-      "AWS::BedrockAgentCore::Runtime",
-      { EnvironmentVariables: Match.objectLike({ ROUTER_ENABLED: "false" }) },
-    );
+    expect(
+      servedRuntimeEnv(createStack({ router_enabled: "false" })),
+    ).toMatchObject({ ROUTER_ENABLED: "false" });
   });
 });
 
@@ -1043,14 +1059,11 @@ describe("ServeStack - guardrail off switch", () => {
   });
 
   it("passes the context value through to the runtime when set", () => {
-    createStack({ serve_guardrails_disabled: "true" }).hasResourceProperties(
-      "AWS::BedrockAgentCore::Runtime",
-      {
-        EnvironmentVariables: Match.objectLike({
-          SERVE_GUARDRAILS_DISABLED: "true",
-        }),
-      },
-    );
+    expect(
+      servedRuntimeEnv(createStack({ serve_guardrails_disabled: "true" })),
+    ).toMatchObject({
+      SERVE_GUARDRAILS_DISABLED: "true",
+    });
   });
 
   it("refuses to synthesize a prod stack with guardrails disabled", () => {
@@ -1081,30 +1094,28 @@ describe("ServeStack - guardrail off switch", () => {
 describe("ServeStack - deep-reasoning budget variables", () => {
   // serve reads these budgets by name, so a missed rename silently falls back to the code defaults.
   it("passes the DEEP_REASONING_* budgets to the runtime", () => {
-    createStack().hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
-      EnvironmentVariables: Match.objectLike({
-        DEEP_REASONING_TIME_BUDGET_S: "110",
-        DEEP_REASONING_PER_TOOL_TIMEOUT_S: "45",
-        DEEP_REASONING_SYNTHESIS_RESERVE_S: "25",
-      }),
+    expect(servedRuntimeEnv(createStack())).toMatchObject({
+      DEEP_REASONING_TIME_BUDGET_S: "110",
+      DEEP_REASONING_PER_TOOL_TIMEOUT_S: "45",
+      DEEP_REASONING_SYNTHESIS_RESERVE_S: "25",
     });
   });
 
   it("passes the ontology-lookup and Neptune read timeouts, overridable by context", () => {
-    createStack().hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
-      EnvironmentVariables: Match.objectLike({
-        DEEP_REASONING_ONTOLOGY_TIMEOUT_S: "6",
-        NEPTUNE_TIMEOUT: "8",
-      }),
+    expect(servedRuntimeEnv(createStack())).toMatchObject({
+      DEEP_REASONING_ONTOLOGY_TIMEOUT_S: "6",
+      NEPTUNE_TIMEOUT: "8",
     });
-    createStack({
-      deep_reasoning_ontology_timeout_s: 20,
-      neptune_timeout_s: "25",
-    }).hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
-      EnvironmentVariables: Match.objectLike({
-        DEEP_REASONING_ONTOLOGY_TIMEOUT_S: "20",
-        NEPTUNE_TIMEOUT: "25",
-      }),
+    expect(
+      servedRuntimeEnv(
+        createStack({
+          deep_reasoning_ontology_timeout_s: 20,
+          neptune_timeout_s: "25",
+        }),
+      ),
+    ).toMatchObject({
+      DEEP_REASONING_ONTOLOGY_TIMEOUT_S: "20",
+      NEPTUNE_TIMEOUT: "25",
     });
   });
 
@@ -1122,32 +1133,39 @@ describe("ServeStack - deep-reasoning budget variables", () => {
     expect(() => createStack(context)).toThrow(message);
   });
 
-  it("defaults the stop signals to off when no context is set", () => {
-    createStack().hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
-      EnvironmentVariables: Match.objectLike({
-        DEEP_REASONING_SUFFICIENCY_MIN_CONFIDENCE: "0",
-        DEEP_REASONING_PROGRESS_SIMILARITY_THRESHOLD: "0",
-        DEEP_REASONING_STABILITY_STEPS: "2",
-        DEEP_REASONING_STOP_TELEMETRY: "false",
-      }),
-    });
+  it("leaves the stop signals to the code defaults (off) when no context is set", () => {
+    // Serve's own defaults (0, 0, 2, false) apply: the four variables are not spent from the runtime's 50.
+    for (const env of Object.values(
+      createStack().findResources("AWS::BedrockAgentCore::Runtime"),
+    ).map((runtime) => servedEnv(runtime.Properties.EnvironmentVariables))) {
+      for (const name of [
+        "DEEP_REASONING_SUFFICIENCY_MIN_CONFIDENCE",
+        "DEEP_REASONING_PROGRESS_SIMILARITY_THRESHOLD",
+        "DEEP_REASONING_STABILITY_STEPS",
+        "DEEP_REASONING_STOP_TELEMETRY",
+      ]) {
+        expect(env).not.toHaveProperty(name);
+      }
+    }
   });
 
   it("stringifies non-string stop-signal context values", () => {
     // cdk.json or a programmatic context can hand over a JSON number/boolean;
     // the runtime env var must still be a string.
-    createStack({
-      deep_reasoning_sufficiency_min_confidence: 0.7,
-      deep_reasoning_progress_similarity_threshold: 0.95,
-      deep_reasoning_stability_steps: 3,
-      deep_reasoning_stop_telemetry: true,
-    }).hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
-      EnvironmentVariables: Match.objectLike({
-        DEEP_REASONING_SUFFICIENCY_MIN_CONFIDENCE: "0.7",
-        DEEP_REASONING_PROGRESS_SIMILARITY_THRESHOLD: "0.95",
-        DEEP_REASONING_STABILITY_STEPS: "3",
-        DEEP_REASONING_STOP_TELEMETRY: "true",
-      }),
+    expect(
+      servedRuntimeEnv(
+        createStack({
+          deep_reasoning_sufficiency_min_confidence: 0.7,
+          deep_reasoning_progress_similarity_threshold: 0.95,
+          deep_reasoning_stability_steps: 3,
+          deep_reasoning_stop_telemetry: true,
+        }),
+      ),
+    ).toMatchObject({
+      DEEP_REASONING_SUFFICIENCY_MIN_CONFIDENCE: "0.7",
+      DEEP_REASONING_PROGRESS_SIMILARITY_THRESHOLD: "0.95",
+      DEEP_REASONING_STABILITY_STEPS: "3",
+      DEEP_REASONING_STOP_TELEMETRY: "true",
     });
   });
 
@@ -1171,98 +1189,91 @@ describe("ServeStack - deep-reasoning budget variables", () => {
   });
 
   it("honours the deep_reasoning_* CDK context overrides", () => {
-    createStack({
-      deep_reasoning_time_budget_s: "150",
-      deep_reasoning_per_tool_timeout_s: "60",
-      deep_reasoning_synthesis_reserve_s: "30",
-      deep_reasoning_sufficiency_min_confidence: "0.7",
-      deep_reasoning_progress_similarity_threshold: "0.95",
-      deep_reasoning_stability_steps: "3",
-      deep_reasoning_stop_telemetry: "true",
-    }).hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
-      EnvironmentVariables: Match.objectLike({
-        DEEP_REASONING_TIME_BUDGET_S: "150",
-        DEEP_REASONING_PER_TOOL_TIMEOUT_S: "60",
-        DEEP_REASONING_SYNTHESIS_RESERVE_S: "30",
-        DEEP_REASONING_SUFFICIENCY_MIN_CONFIDENCE: "0.7",
-        DEEP_REASONING_PROGRESS_SIMILARITY_THRESHOLD: "0.95",
-        DEEP_REASONING_STABILITY_STEPS: "3",
-        DEEP_REASONING_STOP_TELEMETRY: "true",
-      }),
+    expect(
+      servedRuntimeEnv(
+        createStack({
+          deep_reasoning_time_budget_s: "150",
+          deep_reasoning_per_tool_timeout_s: "60",
+          deep_reasoning_synthesis_reserve_s: "30",
+          deep_reasoning_sufficiency_min_confidence: "0.7",
+          deep_reasoning_progress_similarity_threshold: "0.95",
+          deep_reasoning_stability_steps: "3",
+          deep_reasoning_stop_telemetry: "true",
+        }),
+      ),
+    ).toMatchObject({
+      DEEP_REASONING_TIME_BUDGET_S: "150",
+      DEEP_REASONING_PER_TOOL_TIMEOUT_S: "60",
+      DEEP_REASONING_SYNTHESIS_RESERVE_S: "30",
+      DEEP_REASONING_SUFFICIENCY_MIN_CONFIDENCE: "0.7",
+      DEEP_REASONING_PROGRESS_SIMILARITY_THRESHOLD: "0.95",
+      DEEP_REASONING_STABILITY_STEPS: "3",
+      DEEP_REASONING_STOP_TELEMETRY: "true",
     });
   });
 });
 
 describe("ServeStack metric integration timeout", () => {
-  it("keeps the default logging slot when the metric timeout is implicit", () => {
-    createStack().hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
-      EnvironmentVariables: Match.objectLike({
-        LOG_LEVEL: "INFO",
-        QUERY_INTEGRATION_TIMEOUT_S: Match.absent(),
-      }),
-    });
+  it("passes no integration timeout while it is the default", () => {
+    expect(servedRuntimeEnv(createStack())).not.toHaveProperty(
+      "QUERY_INTEGRATION_TIMEOUT_S",
+    );
   });
 
-  it("uses the default logging behavior and passes an extended metric timeout", () => {
-    createStack({
-      api_endpoint_type: "REGIONAL",
-      query_integration_timeout_s: "120",
-    }).hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
-      EnvironmentVariables: Match.objectLike({
-        LOG_LEVEL: Match.absent(),
-        QUERY_INTEGRATION_TIMEOUT_S: "120",
-      }),
-    });
+  it("passes an extended metric timeout", () => {
+    expect(
+      servedRuntimeEnv(
+        createStack({
+          api_endpoint_type: "REGIONAL",
+          query_integration_timeout_s: "120",
+        }),
+      ),
+    ).toMatchObject({ QUERY_INTEGRATION_TIMEOUT_S: "120" });
   });
 });
 
 describe("ServeStack - Tier-1 metric timeout", () => {
   it("passes the explicit default to the runtime", () => {
-    createStack().hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
-      EnvironmentVariables: Match.objectLike({
-        TIER1_METRIC_TIMEOUT_S: "35",
-      }),
+    expect(servedRuntimeEnv(createStack())).toMatchObject({
+      TIER1_METRIC_TIMEOUT_S: "35",
     });
   });
 
   it("honours the tier1_metric_timeout_s CDK context override", () => {
-    createStack({
-      tier1_metric_timeout_s: "75",
-    }).hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
-      EnvironmentVariables: Match.objectLike({
-        TIER1_METRIC_TIMEOUT_S: "75",
-      }),
+    expect(
+      servedRuntimeEnv(
+        createStack({
+          tier1_metric_timeout_s: "75",
+        }),
+      ),
+    ).toMatchObject({
+      TIER1_METRIC_TIMEOUT_S: "75",
     });
   });
 });
 
 describe("ServeStack - Tier-1 matcher mode", () => {
-  it("defaults to the spacy matcher, which makes no model call", () => {
-    createStack().hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
-      EnvironmentVariables: Match.objectLike({ TIER1_MATCHER_MODE: "spacy" }),
+  it("defaults to the cascade matcher: spaCy first, the model only for what spaCy declines", () => {
+    expect(servedRuntimeEnv(createStack())).toMatchObject({
+      TIER1_MATCHER_MODE: "cascade",
     });
   });
 });
 
 describe("ServeStack - document-search threshold", () => {
   it("always emits DOC_SIGNAL_MIN_SCORE, with the calibrated default when unset", () => {
-    createStack().hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
-      EnvironmentVariables: Match.objectLike({
-        DOC_SIGNAL_MIN_SCORE: String(DEFAULT_DOC_SIGNAL_MIN_SCORE),
-      }),
+    expect(servedRuntimeEnv(createStack())).toMatchObject({
+      DOC_SIGNAL_MIN_SCORE: String(DEFAULT_DOC_SIGNAL_MIN_SCORE),
     });
     expect(DEFAULT_DOC_SIGNAL_MIN_SCORE).toBe(0.41);
   });
 
   it("passes the docSignalMinScore deploy-config value to the runtime", () => {
-    createStack({}, { docSignalMinScore: 0.45 }).hasResourceProperties(
-      "AWS::BedrockAgentCore::Runtime",
-      {
-        EnvironmentVariables: Match.objectLike({
-          DOC_SIGNAL_MIN_SCORE: "0.45",
-        }),
-      },
-    );
+    expect(
+      servedRuntimeEnv(createStack({}, { docSignalMinScore: 0.45 })),
+    ).toMatchObject({
+      DOC_SIGNAL_MIN_SCORE: "0.45",
+    });
   });
 
   it.each([-0.1, 1.5, Number.NaN, "0.4" as unknown as number])(
@@ -1277,23 +1288,18 @@ describe("ServeStack - document-search threshold", () => {
 
 describe("ServeStack - document standout margin", () => {
   it("always emits DOC_SIGNAL_STANDOUT_MARGIN, with the calibrated default when unset", () => {
-    createStack().hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
-      EnvironmentVariables: Match.objectLike({
-        DOC_SIGNAL_STANDOUT_MARGIN: String(DEFAULT_DOC_SIGNAL_STANDOUT_MARGIN),
-      }),
+    expect(servedRuntimeEnv(createStack())).toMatchObject({
+      DOC_SIGNAL_STANDOUT_MARGIN: String(DEFAULT_DOC_SIGNAL_STANDOUT_MARGIN),
     });
     expect(DEFAULT_DOC_SIGNAL_STANDOUT_MARGIN).toBe(0.02);
   });
 
   it("passes the docSignalStandoutMargin deploy-config value to the runtime", () => {
-    createStack({}, { docSignalStandoutMargin: 0.05 }).hasResourceProperties(
-      "AWS::BedrockAgentCore::Runtime",
-      {
-        EnvironmentVariables: Match.objectLike({
-          DOC_SIGNAL_STANDOUT_MARGIN: "0.05",
-        }),
-      },
-    );
+    expect(
+      servedRuntimeEnv(createStack({}, { docSignalStandoutMargin: 0.05 })),
+    ).toMatchObject({
+      DOC_SIGNAL_STANDOUT_MARGIN: "0.05",
+    });
   });
 
   it.each([-0.1, 1.5, Number.NaN, "0.4" as unknown as number])(
@@ -1389,10 +1395,9 @@ describe("ServeStack - credential-secret namespace binding", () => {
   // from SSM_PREFIX (`/<prefix>`); without it namespace_tag_key() falls back to the
   // "coa" brand and the check reads the wrong key on a non-coa deployment.
   it("sets SSM_PREFIX on the runtime to the deployment prefix", () => {
-    createStack({ resource_prefix: "scl" }).hasResourceProperties(
-      "AWS::BedrockAgentCore::Runtime",
-      { EnvironmentVariables: Match.objectLike({ SSM_PREFIX: "/scl" }) },
-    );
+    expect(
+      servedRuntimeEnv(createStack({ resource_prefix: "scl" })),
+    ).toMatchObject({ SSM_PREFIX: "/scl" });
   });
 });
 
@@ -1401,10 +1406,8 @@ describe("ServeStack - GRAPH_URI_TEMPLATE reader/writer alignment", () => {
   // If its prefix stops matching their base, it matches zero graphs and the
   // symptom is "no metrics published", not an error. These pin that invariant.
   it("derives the template from DEFAULT_GRAPH_URI_BASE, the writers' base", () => {
-    createStack().hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
-      EnvironmentVariables: Match.objectLike({
-        GRAPH_URI_TEMPLATE: `${DEFAULT_GRAPH_URI_BASE}/{namespace}`,
-      }),
+    expect(servedRuntimeEnv(createStack())).toMatchObject({
+      GRAPH_URI_TEMPLATE: `${DEFAULT_GRAPH_URI_BASE}/{namespace}`,
     });
   });
 
@@ -1416,7 +1419,7 @@ describe("ServeStack - GRAPH_URI_TEMPLATE reader/writer alignment", () => {
     const values = Object.values(runtimes);
     expect(values.length).toBeGreaterThan(0);
     for (const runtime of values) {
-      const template = runtime.Properties.EnvironmentVariables
+      const template = servedEnv(runtime.Properties.EnvironmentVariables)
         .GRAPH_URI_TEMPLATE as string;
       expect(template).toContain("{namespace}");
       expect(template.split("{namespace}")[0]).toBe(
@@ -1443,7 +1446,9 @@ describe("ServeStack - GRAPH_URI_TEMPLATE reader/writer alignment", () => {
 describe("ServeStack - SERVE_VKG_TRANSLATION_TIMEOUT_S wiring", () => {
   const envOf = (template: Template): Record<string, unknown> => {
     const runtimes = template.findResources("AWS::BedrockAgentCore::Runtime");
-    return Object.values(runtimes)[0].Properties.EnvironmentVariables;
+    return servedEnv(
+      Object.values(runtimes)[0].Properties.EnvironmentVariables,
+    );
   };
 
   it("omits the var when the context key is unset", () => {
@@ -1545,11 +1550,9 @@ describe("ServeStack - Cedar policy source", () => {
   // deployed runtime must therefore always carry the table (and the region the
   // shared policy loader needs), and must never carry the opt-in.
   it("passes ROLES_TABLE_NAME and AWS_REGION to the runtime", () => {
-    createStack().hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
-      EnvironmentVariables: Match.objectLike({
-        ROLES_TABLE_NAME: Match.anyValue(),
-        AWS_REGION: Match.anyValue(),
-      }),
+    expect(servedRuntimeEnv(createStack())).toMatchObject({
+      ROLES_TABLE_NAME: expect.anything(),
+      AWS_REGION: expect.anything(),
     });
   });
 
@@ -1580,70 +1583,124 @@ describe("ServeStack - Cedar policy source", () => {
   });
 });
 
-// Graph Tier 1 is dark unless `serve_graph_tier1` is passed, and serve reaches the
-// EvaluateMetrics route only through `serve_evaluate_api_url` (structured requests and graph Tier 1 fail closed without it).
-describe("ServeStack - graph Tier 1 and the EvaluateMetrics route", () => {
-  // The test stack is in us-east-1 (createStack), so its route is too.
-  const ROUTE = "https://abc123def4.execute-api.us-east-1.amazonaws.com/prod/";
+// Graph Tier 1 is dark unless `serve_graph_tier1` is passed, and serve reaches EvaluateMetrics only by invoking the
+// metric API function directly (METRIC_SERVICE_LAMBDA_ARN): structured requests and governed
+// Tier 1 fail closed without it.
+describe("ServeStack - graph Tier 1 and the direct metric API transport", () => {
+  const METRIC_FUNCTION = `${DEFAULT_RESOURCE_PREFIX}-${DEFAULT_ENV}-metric-api`;
 
-  it("sets neither SERVE_GRAPH_TIER1 nor COA_EVALUATE_API_URL unless the context keys are passed", () => {
-    const runtimes = createStack().findResources(
-      "AWS::BedrockAgentCore::Runtime",
+  function runtimeEnvironments(t: Template): Record<string, unknown>[] {
+    return Object.values(t.findResources("AWS::BedrockAgentCore::Runtime")).map(
+      (runtime) => servedEnv(runtime.Properties.EnvironmentVariables),
     );
-    for (const runtime of Object.values(runtimes)) {
-      expect(runtime.Properties.EnvironmentVariables).not.toHaveProperty(
-        "SERVE_GRAPH_TIER1",
-      );
-      expect(runtime.Properties.EnvironmentVariables).not.toHaveProperty(
-        "COA_EVALUATE_API_URL",
-      );
+  }
+
+  function invokeStatements(t: Template): Record<string, unknown>[] {
+    return Object.values(t.findResources("AWS::IAM::Policy")).flatMap(
+      (policy) =>
+        (
+          policy.Properties.PolicyDocument.Statement as Record<
+            string,
+            unknown
+          >[]
+        ).filter((statement) => statement.Sid === "InvokeMetricApiDirect"),
+    );
+  }
+
+  it("sets no SERVE_GRAPH_TIER1 unless the context key is passed, and never an API Gateway route", () => {
+    for (const env of runtimeEnvironments(createStack())) {
+      expect(env).not.toHaveProperty("SERVE_GRAPH_TIER1");
+      expect(env).not.toHaveProperty("COA_EVALUATE_API_URL");
     }
   });
 
-  it("passes serve_graph_tier1 and serve_evaluate_api_url through to the runtime", () => {
-    createStack({
-      serve_graph_tier1: "true",
-      serve_evaluate_api_url: ROUTE,
-    }).hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
-      EnvironmentVariables: Match.objectLike({
-        SERVE_GRAPH_TIER1: "true",
-        COA_EVALUATE_API_URL: ROUTE,
-      }),
+  it("passes serve_graph_tier1 through to the runtime", () => {
+    expect(
+      servedRuntimeEnv(createStack({ serve_graph_tier1: "true" })),
+    ).toMatchObject({ SERVE_GRAPH_TIER1: "true" });
+  });
+
+  it("names the metric API function in METRIC_SERVICE_LAMBDA_ARN", () => {
+    for (const env of runtimeEnvironments(createStack())) {
+      const arn = JSON.stringify(
+        (env as Record<string, unknown>).METRIC_SERVICE_LAMBDA_ARN,
+      );
+      expect(arn).toContain(`:function:${METRIC_FUNCTION}`);
+    }
+  });
+
+  it("grants lambda:InvokeFunction on that one function and nothing wider", () => {
+    const [statement, ...others] = invokeStatements(createStack());
+    expect(others).toEqual([]);
+    expect(statement.Effect).toBe("Allow");
+    expect(statement.Action).toBe("lambda:InvokeFunction");
+    expect(statement).not.toHaveProperty("Condition");
+    // One resource, the function's own ARN: no wildcard, no qualifier, no other function.
+    const resource = JSON.stringify(statement.Resource);
+    expect(Array.isArray(statement.Resource)).toBe(false);
+    expect(resource).toContain(`:function:${METRIC_FUNCTION}`);
+    expect(resource).not.toContain("*");
+  });
+
+  describe("the timeout chain", () => {
+    // MCP invoke 210 > serve resolve 200 > route 130 <= metric budget 140 < metric Lambda 150 (utils/metric-timeouts.ts)
+    it("runs serve's request cap at 200 s and leaves the route cap to serve's own 130 s default", () => {
+      for (const env of runtimeEnvironments(createStack())) {
+        expect(env).toMatchObject({ RESOLVE_TIMEOUT_S: "200" });
+        expect(env).not.toHaveProperty("SERVE_TIER1_ROUTE_SECONDS");
+      }
+    });
+
+    it("passes another route cap through, below the request cap and within the function's budget", () => {
+      expect(
+        servedRuntimeEnv(
+          createStack({
+            serve_tier1_route_seconds: "120",
+          }),
+        ),
+      ).toMatchObject({
+        SERVE_TIER1_ROUTE_SECONDS: "120",
+      });
+    });
+
+    it("lowers the default route cap with a lower metric budget instead of failing", () => {
+      expect(
+        servedRuntimeEnv(
+          createStack({
+            metric_mcp_budget_s: "100",
+          }),
+        ),
+      ).toMatchObject({
+        SERVE_TIER1_ROUTE_SECONDS: "100",
+      });
+    });
+
+    it.each([
+      [
+        "a route cap at the request cap",
+        { serve_tier1_route_seconds: "200" },
+        /must be below resolve_timeout_s/,
+      ],
+      [
+        "a route cap over the metric budget",
+        { serve_tier1_route_seconds: "141" },
+        /must not exceed the metric function's direct budget/,
+      ],
+      [
+        "a request cap over serve's own 300 s",
+        { resolve_timeout_s: "301" },
+        /resolve_timeout_s=301/,
+      ],
+      [
+        "a request cap that is not a whole number",
+        { resolve_timeout_s: "soon" },
+        /resolve_timeout_s=soon/,
+      ],
+    ])("refuses %s", (_, context, message) => {
+      expect(() => createStack(context)).toThrow(message);
     });
   });
 
-  it.each([
-    ["not execute-api", "https://example.test/prod/"],
-    [
-      "not https",
-      "http://abc123def4.execute-api.us-east-1.amazonaws.com/prod/",
-    ],
-    [
-      "a look-alike host",
-      "https://abc123def4.execute-api.us-east-1.amazonaws.com.example.test/prod/",
-    ],
-    [
-      "another region",
-      "https://abc123def4.execute-api.us-west-2.amazonaws.com/prod/",
-    ],
-    ["no stage", "https://abc123def4.execute-api.us-east-1.amazonaws.com/"],
-    [
-      "more than a stage",
-      "https://abc123def4.execute-api.us-east-1.amazonaws.com/prod/namespaces/",
-    ],
-    [
-      "a port",
-      "https://abc123def4.execute-api.us-east-1.amazonaws.com:8443/prod/",
-    ],
-    [
-      "a query",
-      "https://abc123def4.execute-api.us-east-1.amazonaws.com/prod/?x=1",
-    ],
-  ])("refuses an EvaluateMetrics route with %s", (_, url) => {
-    expect(() => createStack({ serve_evaluate_api_url: url })).toThrow(
-      /serve_evaluate_api_url/,
-    );
-  });
 });
 
 // The Tier 1 metric refresh interval. The runtime keeps its hourly default unless
@@ -1661,12 +1718,14 @@ describe("ServeStack - the Tier 1 refresh interval", () => {
   });
 
   it("passes serve_tier1_refresh_interval_s through to the runtime", () => {
-    createStack({
-      serve_tier1_refresh_interval_s: "60",
-    }).hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
-      EnvironmentVariables: Match.objectLike({
-        SERVE_TIER1_REFRESH_INTERVAL_S: "60",
-      }),
+    expect(
+      servedRuntimeEnv(
+        createStack({
+          serve_tier1_refresh_interval_s: "60",
+        }),
+      ),
+    ).toMatchObject({
+      SERVE_TIER1_REFRESH_INTERVAL_S: "60",
     });
   });
 
@@ -1705,7 +1764,7 @@ describe("ServeStack - RDF_SPARQL graph sources", () => {
       template.findResources("AWS::BedrockAgentCore::Runtime"),
     ) as any[];
     expect(runtimes).toHaveLength(1);
-    return runtimes[0].Properties.EnvironmentVariables ?? {};
+    return servedEnv(runtimes[0].Properties.EnvironmentVariables);
   };
   const neptuneStatements = (template: Template) =>
     Object.values(template.findResources("AWS::IAM::Policy"))
@@ -1989,11 +2048,9 @@ describe("ServeStack - the dedicated Bedrock role", () => {
         allowedOverrideModels: configured && [...configured],
       },
     );
-    stack.hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
-      EnvironmentVariables: Match.objectLike({
-        BEDROCK_MODEL_ID: llm,
-        ALLOWED_OVERRIDE_MODELS: overrides.join(","),
-      }),
+    expect(servedRuntimeEnv(stack)).toMatchObject({
+      BEDROCK_MODEL_ID: llm,
+      ALLOWED_OVERRIDE_MODELS: overrides.join(","),
     });
     const role = `${DEFAULT_RESOURCE_PREFIX}-${env}-serve-bedrock`;
     // The router's model runs on this role too, so it is always granted.
@@ -2075,10 +2132,8 @@ describe("ServeStack - the dedicated Bedrock role", () => {
   });
 
   it("tells serve which role to assume (COA_BEDROCK_ROLE_ARN)", () => {
-    template.hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
-      EnvironmentVariables: Match.objectLike({
-        COA_BEDROCK_ROLE_ARN: { "Fn::GetAtt": [bedrockId, "Arn"] },
-      }),
+    expect(servedRuntimeEnv(template)).toMatchObject({
+      COA_BEDROCK_ROLE_ARN: { "Fn::GetAtt": [bedrockId, "Arn"] },
     });
   });
 });
@@ -2104,24 +2159,24 @@ describe("ServeStack - teardown", () => {
   });
 });
 
-// The one Tier 1 LLM switch (`serve_tier1_llm_matcher`): off by default; on, the matcher uses the query model.
+// The one Tier 1 LLM switch (`serve_tier1_llm_matcher`): on by default (cascade); off, spaCy only.
 describe("ServeStack - Tier 1 LLM matcher switch", () => {
   const runtimeEnv = (template: Template): Record<string, unknown> => {
     const runtimes = Object.values(
       template.findResources("AWS::BedrockAgentCore::Runtime"),
     ) as any[];
-    return runtimes[0].Properties.EnvironmentVariables ?? {};
+    return servedEnv(runtimes[0].Properties.EnvironmentVariables);
   };
 
-  it("is off by default: spaCy only, no matcher model", () => {
+  it("is on by default: cascade, with the query model", () => {
     const env = runtimeEnv(createStack());
-    expect(env.TIER1_MATCHER_MODE).toBe("spacy");
-    expect(env).not.toHaveProperty("TIER1_MATCHER_MODEL_ID");
+    expect(env.TIER1_MATCHER_MODE).toBe("cascade");
+    expect(env.TIER1_MATCHER_MODEL_ID).toBe(DEFAULT_BEDROCK_LLM_MODEL_ID);
     expect(env).not.toHaveProperty("TIER1_PLUGINS");
   });
 
   it.each(["true", "True", true])(
-    "turns on with %p, with the query model",
+    "stays on with %p, with the query model",
     (value) => {
       const env = runtimeEnv(createStack({ serve_tier1_llm_matcher: value }));
       expect(env.TIER1_MATCHER_MODE).toBe("cascade");
@@ -2131,7 +2186,7 @@ describe("ServeStack - Tier 1 LLM matcher switch", () => {
   );
 
   it.each(["false", " false ", false])(
-    "stays off with %p: spaCy only, no matcher model",
+    "turns off with %p: spaCy only, no matcher model",
     (value) => {
       const env = runtimeEnv(createStack({ serve_tier1_llm_matcher: value }));
       expect(env.TIER1_MATCHER_MODE).toBe("spacy");
@@ -2155,4 +2210,106 @@ describe("ServeStack - Tier 1 LLM matcher switch", () => {
       );
     },
   );
+});
+
+// AgentCore refuses a runtime with more than 50 environment variables. Serve's optional tuning settings travel packed
+// in SERVE_SETTINGS, so turning every optional setting on must still leave the runtime within the limit.
+describe("ServeStack - 50 environment variables with every optional setting on", () => {
+  const ALL_ON = {
+    serve_graph_tier1: "on",
+    serve_tier1_refresh_interval_s: "60",
+    api_endpoint_type: "REGIONAL",
+    query_integration_timeout_s: "120",
+    router_enabled: "false",
+    serve_guardrails_disabled: "true",
+    serve_nl2sql_graph_expand: "false",
+    serve_nl2sql_graph_expand_max_tables: "4",
+    serve_deep_reasoning_default_options: "off",
+    serve_vkg_translation_timeout_s: "90",
+    deep_reasoning_sufficiency_min_confidence: "0.5",
+    deep_reasoning_progress_similarity_threshold: "0.5",
+    deep_reasoning_stability_steps: "3",
+    deep_reasoning_stop_telemetry: "true",
+    shacl_validation_enabled: "false",
+    shacl_blocking: "true",
+    shacl_graph_validation_enabled: "false",
+    shacl_dr_validation_enabled: "false",
+    serve_tier1_route_seconds: "100",
+    governed_refusal_policy: "answer",
+    tier1_max_members: "5000",
+    tier1_llm_match_confidence: "0.95",
+    tier1_matcher_guardrail: "on",
+    env: "staging",
+  };
+  const template = createStack(ALL_ON, { allowedOverrideModels: ["a.b"] });
+
+  it("stays within the limit", () => {
+    expect(runtimeVariableCount(template)).toBeLessThanOrEqual(50);
+  });
+
+  it("still gives serve every setting", () => {
+    expect(servedRuntimeEnv(template)).toMatchObject({
+      SERVE_GRAPH_TIER1: "on",
+      SERVE_TIER1_REFRESH_INTERVAL_S: "60",
+      QUERY_INTEGRATION_TIMEOUT_S: "120",
+      ROUTER_ENABLED: "false",
+      SERVE_NL2SQL_GRAPH_EXPAND_MAX_TABLES: "4",
+      SERVE_VKG_TRANSLATION_TIMEOUT_S: "90",
+      DEEP_REASONING_STABILITY_STEPS: "3",
+      SHACL_BLOCKING: "true",
+      SERVE_TIER1_ROUTE_SECONDS: "100",
+      COA_GOVERNED_REFUSAL_POLICY: "answer",
+      TIER1_MAX_MEMBERS: "5000",
+      TIER1_LLM_MATCH_CONFIDENCE: "0.95",
+      TIER1_MATCHER_GUARDRAIL: "on",
+      ALLOWED_OVERRIDE_MODELS: "a.b",
+    });
+  });
+
+  it("packs only strings, so serve's settings_env accepts the object", () => {
+    const packed = JSON.parse(
+      String(runtimeVariables(template).SERVE_SETTINGS),
+    );
+    for (const value of Object.values(packed)) {
+      expect(typeof value).toBe("string");
+    }
+  });
+
+  it("passes no governed setting by default", () => {
+    const env = servedRuntimeEnv(createStack());
+    for (const name of [
+      "COA_GOVERNED_REFUSAL_POLICY",
+      "TIER1_MAX_MEMBERS",
+      "TIER1_LLM_MATCH_CONFIDENCE",
+      "TIER1_MATCHER_GUARDRAIL",
+    ]) {
+      expect(env).not.toHaveProperty(name);
+    }
+  });
+
+  it("refuses an unknown governed refusal policy at synth", () => {
+    expect(() =>
+      createServeStack({ governed_refusal_policy: "refuse" }),
+    ).toThrow(/governed_refusal_policy must be one of fallthrough, answer/);
+  });
+});
+
+describe("ServeStack private deployment mode lock (#1769)", () => {
+  const POLICY = "AWS::BedrockAgentCore::ResourcePolicy";
+
+  it("adds no resource policy without agentCoreVpcEndpointId (public mode)", () => {
+    createStack().resourceCountIs(POLICY, 0);
+  });
+
+  it("locks the runtime and its DEFAULT endpoint to the endpoint", () => {
+    const t = createStack(
+      {},
+      { agentCoreVpcEndpointId: "vpce-0123456789abcdef0" },
+    );
+    t.resourceCountIs(POLICY, 2);
+    const policies = JSON.stringify(t.findResources(POLICY));
+    expect(policies).toContain("vpce-0123456789abcdef0");
+    expect(policies).toContain("DenyOutsideCoaVpce");
+    expect(policies).toContain("/runtime-endpoint/DEFAULT");
+  });
 });

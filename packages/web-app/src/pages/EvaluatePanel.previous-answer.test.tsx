@@ -20,12 +20,12 @@ import { EvaluatePanel } from "./EvaluatePanel";
  * after a parameter change with the same metric, it still is.
  */
 const CATALOG = {
-  entities: [{ entityId: "household", name: "household", dimensions: [] }],
+  entities: [{ entityId: "housemate", name: "housemate", dimensions: [] }],
   segments: [
     {
       segmentId: "appAffinity",
       name: "appAffinity",
-      scope: { entityId: "household" },
+      scope: { entityId: "housemate" },
       parameters: [
         {
           name: "minScore",

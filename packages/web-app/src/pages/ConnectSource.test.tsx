@@ -1747,27 +1747,9 @@ describe("ConnectSource — RDF_SPARQL graph source", () => {
     expect(cfg.dataNamedGraph).toBe("https://coa.example.com/graphs/support");
   });
 
-  it("sends the allowed predicates, one IRI per line", async () => {
-    render(<ConnectSource />, { wrapper });
-    await fillSparqlStep();
-    await user.click(screen.getByLabelText("Allowed predicates"));
-    await user.paste(
-      "  https://example.test/s/appAffinity \n\nhttps://example.test/s/dma\n",
-    );
-    await submitFromReview();
-    const cfg =
-      mockCreate.mock.calls[0][0].body.databaseSource.sparqlConfiguration;
-    expect(cfg.allowedPredicates).toEqual([
-      "https://example.test/s/appAffinity",
-      "https://example.test/s/dma",
-    ]);
-  }, 15000);
-
   it("sends predicate declarations in the create API shape", async () => {
     render(<ConnectSource />, { wrapper });
     await fillSparqlStep();
-    await user.click(screen.getByLabelText("Allowed predicates"));
-    await user.paste("https://example.test/schema/dma");
     await user.click(screen.getByLabelText("Predicate policy"));
     await user.paste(
       JSON.stringify({
@@ -1789,16 +1771,12 @@ describe("ConnectSource — RDF_SPARQL graph source", () => {
     JSON.stringify({
       "https://example.test/schema/dma": { functional: "yes" },
     }),
-    JSON.stringify({
-      "https://example.test/not-allowed": { functional: true },
-    }),
+    JSON.stringify({ "not an iri": { functional: true } }),
   ])(
     "refuses invalid predicate policy before connect: %s",
     async (policy) => {
       render(<ConnectSource />, { wrapper });
       await fillSparqlStep();
-      await user.click(screen.getByLabelText("Allowed predicates"));
-      await user.paste("https://example.test/schema/dma");
       await user.click(screen.getByLabelText("Predicate policy"));
       await user.paste(policy);
       await clickNext();
@@ -1810,15 +1788,6 @@ describe("ConnectSource — RDF_SPARQL graph source", () => {
     },
     15000,
   );
-
-  it("sends no allowed predicates when none are given", async () => {
-    render(<ConnectSource />, { wrapper });
-    await fillSparqlStep();
-    await submitFromReview();
-    expect(
-      mockCreate.mock.calls[0][0].body.databaseSource.sparqlConfiguration,
-    ).not.toHaveProperty("allowedPredicates", expect.anything());
-  }, 15000);
 
   it("omits the port when it is cleared, so the server default applies", async () => {
     render(<ConnectSource />, { wrapper });

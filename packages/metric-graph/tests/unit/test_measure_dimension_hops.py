@@ -49,12 +49,13 @@ def test_a_functional_hop_is_not_rendered_by_this_profile(tmp_path: Path) -> Non
     assert grouped(tmp_path, "sum_amount", "product_region") == ("refused", "composition", "unsupported_feature", False)
 
 
-def test_an_untrusted_hop_refuses_predicate_scope(tmp_path: Path) -> None:
+def test_a_hop_through_an_undeclared_predicate_refuses_fan_out(tmp_path: Path) -> None:
+    """No predicate allowlist: a hop the source never declared is one-to-many by its (absent) declarations."""
     value = catalog()
-    value["dimensions"]["topic"]["through"] = "https://example.test/fm/schema/untrusted"  # type: ignore[index]
+    value["dimensions"]["topic"]["through"] = "https://example.test/fm/schema/undeclared"  # type: ignore[index]
     request = {"segments": [BUYERS], "metrics": ["sum_amount"], "groupBy": [{"field": "topic"}]}
     result = execute_measure(*write_fixture(tmp_path, measures=value), request)
-    assert (result["stage"], result["code"]) == ("composition", "predicate_scope")
+    assert (result["stage"], result["code"], "query" in result) == ("composition", "fan_out_refused", False)
 
 
 def test_member_counts_over_a_hop_are_not_rendered(tmp_path: Path) -> None:

@@ -36,7 +36,7 @@ SQL_SEGMENT: dict[str, Any] = {
 }
 GRAPH_SEGMENT: dict[str, Any] = {
     "name": "app_affinity_graph",
-    "scope": {"dataset": "households"},
+    "scope": {"dataset": "housemates"},
     "parameters": [{"name": "minScore", "type": "number", "operator": ">"}],
     "absence": "no_row_or_edge",
     "body": {"sparql": "?member <https://example.test/score> ?s . FILTER (?s > ?minScore)"},
@@ -53,9 +53,9 @@ def _catalog(require: bool | None = False) -> Catalog:
         {
             "name": "scores",
             "source": {"dataSourceId": "S1", "table": "scores"},
-            "primaryKey": ["household_id"],
+            "primaryKey": ["housemate_id"],
             "fields": [
-                {"name": "household_id", "datatype": "string"},
+                {"name": "housemate_id", "datatype": "string"},
                 {"name": "app", "datatype": "string"},
                 {"name": "score", "datatype": "decimal"},
             ],
@@ -64,8 +64,8 @@ def _catalog(require: bool | None = False) -> Catalog:
     c.create_dataset(
         "N1",
         {
-            "name": "households",
-            "source": {"dataSourceId": "G1", "graphClass": "https://example.test/Household"},
+            "name": "housemates",
+            "source": {"dataSourceId": "G1", "graphClass": "https://example.test/Housemate"},
             "primaryKey": ["member"],
             "fields": [{"name": "member", "datatype": "iri"}],
         },

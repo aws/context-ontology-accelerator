@@ -11,8 +11,8 @@ import { MetricForm } from "./MetricForm";
 /** Once Get returns a fragment metric's compiled SQL in expression.dialects, editing it stays a fragment
  *  edit. The fragment decides the mode; the compiled SQL is shown read-only and never blocks the save. */
 
-const FRAGMENT = { memberKey: "h.household_id", subject: ["households"] };
-const COMPILED = "SELECT COUNT(DISTINCT h.household_id) FROM households h";
+const FRAGMENT = { memberKey: "h.housemate_id", subject: ["housemates"] };
+const COMPILED = "SELECT COUNT(DISTINCT h.housemate_id) FROM housemates h";
 const mockUpdate = vi.fn();
 
 // One object for every render, as react-query keeps a query's data: a new object each render would re-run the
@@ -20,9 +20,9 @@ const mockUpdate = vi.fn();
 const GOT = {
   metric: {
     name: "appAffinity",
-    description: "Households with an app affinity.",
+    description: "Housemates with an app affinity.",
     dataSourceId: "ds-glue",
-    sourceTable: "households",
+    sourceTable: "housemates",
     fragment: FRAGMENT,
     expression: { dialects: [{ dialect: "TRINO", expression: COMPILED }] },
   },

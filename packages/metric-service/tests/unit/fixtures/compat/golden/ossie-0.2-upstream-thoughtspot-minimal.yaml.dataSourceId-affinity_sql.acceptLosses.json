@@ -1,0 +1,166 @@
+{
+ "answer": {
+  "carried": [
+   {
+    "object": "dataset:orders",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "dataset:customers",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "relationship:orders_to_customers",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "metric:total_order_amount",
+    "vendorName": "THOUGHTSPOT"
+   }
+  ],
+  "conversions": [
+   {
+    "message": "the column customer_id is stored as a string field",
+    "object": "field:orders.customer_id",
+    "path": "",
+    "reason": "key_column_field"
+   },
+   {
+    "message": "stored without a key, and with no entity",
+    "object": "dataset:orders",
+    "path": "primary_key",
+    "reason": "no_primary_key"
+   },
+   {
+    "message": "the column customer_id is stored as a string field",
+    "object": "field:customers.customer_id",
+    "path": "",
+    "reason": "key_column_field"
+   },
+   {
+    "message": "no COA extension: fail-closed defaults",
+    "object": "model",
+    "path": "",
+    "reason": "foreign_defaults"
+   }
+  ],
+  "imported": 2,
+  "losses": [
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:total_order_amount",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   }
+  ],
+  "refused": []
+ },
+ "body": [
+  "acceptLosses",
+  "content",
+  "dataSourceId"
+ ],
+ "dataSourceId": "affinity_sql",
+ "governed": {
+  "documents": [
+   {
+    "document": {
+     "fields": [
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "customer_name"
+       },
+       "name": "customer_name"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "customer_id"
+       },
+       "name": "customer_id"
+      }
+     ],
+     "name": "customers",
+     "primaryKey": [
+      "customer_id"
+     ],
+     "source": {
+      "dataSourceId": "affinity_sql",
+      "table": "MINIMAL.PUBLIC.CUSTOMERS"
+     }
+    },
+    "key": "customers",
+    "kind": "dataset"
+   },
+   {
+    "document": {
+     "fields": [
+      {
+       "datatype": "integer",
+       "expr": {
+        "column": "order_id"
+       },
+       "name": "order_id"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "customer_id"
+       },
+       "name": "customer_id"
+      }
+     ],
+     "name": "orders",
+     "primaryKey": [],
+     "source": {
+      "dataSourceId": "affinity_sql",
+      "table": "MINIMAL.PUBLIC.ORDERS"
+     }
+    },
+    "key": "orders",
+    "kind": "dataset"
+   },
+   {
+    "document": {
+     "dimensions": [],
+     "identity": {
+      "dataset": "customers",
+      "key": [
+       "customer_id"
+      ],
+      "kind": "SQL_KEY"
+     },
+     "matching": {
+      "numeric": [],
+      "subject": []
+     },
+     "name": "customers_entity"
+    },
+    "key": "<id:1>",
+    "kind": "entity"
+   },
+   {
+    "document": {
+     "cardinality": "MANY_TO_ONE",
+     "from": "orders",
+     "fromColumns": [
+      "customer_id"
+     ],
+     "name": "orders_to_customers",
+     "to": "customers",
+     "toColumns": [
+      "customer_id"
+     ]
+    },
+    "key": "orders_to_customers",
+    "kind": "relationship"
+   }
+  ],
+  "loss": []
+ },
+ "input": "ossie-0.2-upstream-thoughtspot-minimal.yaml",
+ "legacy_metrics": [],
+ "route": "/namespaces/{namespaceId}/import-ossie",
+ "status": 200
+}

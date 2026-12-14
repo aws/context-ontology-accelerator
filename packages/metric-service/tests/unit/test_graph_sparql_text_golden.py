@@ -35,12 +35,12 @@ EXPECTED = json.loads((FIXTURES / "affinity_demo" / "EXPECTED.json").read_text()
 def _calls() -> dict[str, dict[str, Any]]:
     calls: dict[str, dict[str, Any]] = {}
     for name, item in EXPECTED.items():
-        request = {"entity": "household", **item["request"]}
+        request = {"entity": "housemate", **item["request"]}
         calls[f"members/{name}"] = request
         count = {k: v for k, v in request.items() if k not in ("read", "maxMembers")}
         calls[f"count/{name}"] = {**count, "metrics": ["member_count"]}
     calls["q2/count"] = copy.deepcopy(Q2_WIRE)
-    calls["q2/by-dma"] = {**copy.deepcopy(Q2_WIRE), "groupBy": [{"field": "households.dma"}]}
+    calls["q2/by-dma"] = {**copy.deepcopy(Q2_WIRE), "groupBy": [{"field": "housemates.dma"}]}
     for i, question in enumerate(json.loads(h2.gc.T1A.read_text())["questions"]):
         calls[f"t1a/{i}-{question['call']['metrics'][0]}"] = question["call"]
     return calls

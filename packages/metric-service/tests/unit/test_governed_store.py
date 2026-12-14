@@ -242,7 +242,7 @@ _SMOKE_S2_NONASCII = {
     "name": "smoke_s2_nonascii_1514",
     "parameters": [],
     "presets": {},
-    "scope": {"entityId": "household"},
+    "scope": {"entityId": "housemate"},
 }
 
 

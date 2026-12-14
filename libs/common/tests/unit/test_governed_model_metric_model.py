@@ -76,6 +76,7 @@ PAID_WITH = {
     "ontology_concepts": [],
     "defined_by": "golden-importer",
     "effective_from": "2026-10-27",
+    "query_backend": "SQL",
     "fragment": PAID_WITH_SPEC,
 }
 ORDER_COUNT = {
@@ -87,15 +88,15 @@ ORDER_COUNT = {
     "fragment": None,
 }
 SCHEMA = "https://example.test/affinity/schema/"
-HOUSEHOLD = {
-    "name": "household",
-    "identity": {"kind": "RDF_IRI", "class": f"{SCHEMA}Household", "memberVariable": "member"},
-    "dimensions": ["households.dma"],
+HOUSEMATE = {
+    "name": "housemate",
+    "identity": {"kind": "RDF_IRI", "class": f"{SCHEMA}Housemate", "memberVariable": "member"},
+    "dimensions": ["housemates.dma"],
     "matching": {"subject": [], "numeric": []},
 }
 APP_AFFINITY = {
     "name": "appAffinity",
-    "scope": {"entityId": "household"},
+    "scope": {"entityId": "housemate"},
     "parameters": [
         {"name": "app", "type": "entity", "entityClass": f"{SCHEMA}App"},
         {"name": "minScore", "type": "number", "minimum": "0", "maximum": "1", "default": "0.5", "operator": ">"},
@@ -164,24 +165,24 @@ def test_the_kind_of_an_old_record_is_computed_on_read() -> None:
 
 
 def test_a_sparql_segment_reads_as_an_aggregate_in_the_same_shape() -> None:
-    view = mm.from_segment(APP_AFFINITY, HOUSEHOLD)
+    view = mm.from_segment(APP_AFFINITY, HOUSEMATE)
     assert view["kind"] == "fragment"
     fragment = view["fragment"]
     assert fragment["entity"] == {
-        "id": "household",
-        "name": "household",
+        "id": "housemate",
+        "name": "housemate",
         "dimensions": ["dma"],
         "matching": {"subject": [], "numeric": []},
     }
     assert fragment["conditions"]["where"] == [{"term": "?score", "op": "GT", "param": "minScore"}]
     assert fragment["measures"] == []
-    assert fragment["body"]["sparql"]["class"] == f"{SCHEMA}Household"
+    assert fragment["body"]["sparql"]["class"] == f"{SCHEMA}Housemate"
     assert fragment["body"]["sparql"]["memberVariable"] == "member"
-    assert fragment["body"]["sparql"]["columns"] == {"dma": "households.dma"}
+    assert fragment["body"]["sparql"]["columns"] == {"dma": "housemates.dma"}
 
 
 def test_both_engines_share_the_core_members_and_differ_only_in_the_body() -> None:
-    sql, sparql = mm.from_metric_store(PAID_WITH)["fragment"], mm.from_segment(APP_AFFINITY, HOUSEHOLD)["fragment"]
+    sql, sparql = mm.from_metric_store(PAID_WITH)["fragment"], mm.from_segment(APP_AFFINITY, HOUSEMATE)["fragment"]
     assert set(sql) - {"absence"} == set(sparql) - {"absence"} == {"entity", "conditions", "measures", "body"}
     assert set(sql["conditions"]) == set(sparql["conditions"]) == {"parameters", "presets", "where"}
     assert {k for w in sql["conditions"]["where"] for k in w} <= {"term", "op", "param", "value"}
@@ -195,7 +196,7 @@ def test_each_view_has_an_exact_inverse() -> None:
         "fragment": FragmentSpec.from_dict(PAID_WITH_SPEC).to_dict(),
     }
     assert mm.to_metric_store(mm.from_metric_store(ORDER_COUNT)) == ORDER_COUNT
-    assert mm.to_segment(mm.from_segment(APP_AFFINITY, HOUSEHOLD)) == (APP_AFFINITY, HOUSEHOLD)
+    assert mm.to_segment(mm.from_segment(APP_AFFINITY, HOUSEMATE)) == (APP_AFFINITY, HOUSEMATE)
 
 
 EVERY_FIELD_SPEC: dict[str, Any] = {
@@ -271,8 +272,8 @@ def test_a_governed_aggregate_metric_has_no_model_view_in_this_release() -> None
         mm.from_governed_metric(
             {
                 "name": "avg_income",
-                "dataset": "household_members",
-                "measure": {"agg": "AVG", "field": "household_members.income", "scale": 2},
+                "dataset": "housemate_members",
+                "measure": {"agg": "AVG", "field": "housemate_members.income", "scale": 2},
                 "filter": {"segment": "avg_income_segment"},
             }
         )
@@ -321,8 +322,8 @@ def test_a_measure_still_has_exactly_one_form() -> None:
 
 
 SPARQL_METRIC = {
-    "name": "households_streaming",
-    "description": "Households with any streaming affinity",
+    "name": "housemates_streaming",
+    "description": "Housemates with any streaming affinity",
     "measure": {
         "sparqlStatement": {
             "query": f"SELECT (COUNT(DISTINCT ?h) AS ?n) WHERE {{ ?h <{SCHEMA}appAffinity> ?a }}",
@@ -492,7 +493,7 @@ def test_an_sql_segment_scoped_to_an_sql_key_entity_reads_and_back(entity: dict[
 
 
 def test_entity_dimensions_with_the_same_field_name_are_both_kept() -> None:
-    entity = {**HOUSEHOLD, "dimensions": ["households.dma", "regions.dma"]}
+    entity = {**HOUSEMATE, "dimensions": ["housemates.dma", "regions.dma"]}
     view = mm.from_segment(APP_AFFINITY, entity)
     assert len(view["fragment"]["entity"]["dimensions"]) == 2
     assert mm.to_segment(view) == (APP_AFFINITY, entity)
@@ -520,7 +521,7 @@ def test_a_parameter_default_of_zero_is_kept() -> None:
 
 
 def test_a_sparql_comparison_whose_term_is_not_a_variable_is_not_written() -> None:
-    view = mm.from_segment(APP_AFFINITY, HOUSEHOLD)
+    view = mm.from_segment(APP_AFFINITY, HOUSEMATE)
     view["fragment"]["conditions"]["where"] = [{"term": "score", "op": "GT", "param": "minScore"}]
     with pytest.raises(mm.ModelViewError):
         mm.to_segment(view)
@@ -555,7 +556,7 @@ def test_a_falsy_parameter_default_is_kept_by_the_view(default: object) -> None:
 
 
 def test_a_sparql_comparison_whose_term_is_not_a_variable_is_refused() -> None:
-    view = mm.from_segment(APP_AFFINITY, HOUSEHOLD)
+    view = mm.from_segment(APP_AFFINITY, HOUSEMATE)
     view["fragment"]["conditions"]["where"][0]["term"] = "score"
     with pytest.raises(mm.ModelViewError, match="is a \\?variable"):
         mm.to_segment(view)

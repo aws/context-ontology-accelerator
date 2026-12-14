@@ -5,9 +5,10 @@
 
 The demo seam (``COA_GRAPH_NAMESPACE`` with the bundled ``COA_GRAPH_CATALOG_DIR``) no longer decides: every graph
 call goes through the entity's registered source. Before anything compiles, one usability gate checks that source:
-registered here, RDF_SPARQL, APPROVED and explicitly queryable, a named graph, allowed predicates, and
-this deployment's graph cluster. Each failure is ``graph_source_unusable`` with a plain-English ``message`` that names
-the source and the fix, with no execution. The local demo (``COA_LOCAL_DEMO``, outside a Lambda) is unchanged.
+registered here, RDF_SPARQL, APPROVED and explicitly queryable, a named graph, and this deployment's graph cluster
+(there is no predicate allowlist: a stored ``allowedPredicates`` is ignored). Each failure is
+``graph_source_unusable`` with a plain-English ``message`` that names the source and the fix, with no execution. The
+local demo (``COA_LOCAL_DEMO``, outside a Lambda) is unchanged.
 """
 
 from __future__ import annotations
@@ -29,7 +30,6 @@ from coa_metrics.api import evaluate_metrics, graph_source
 
 from .interchange_fixtures import dispatch
 from .registered_graph_source import (
-    BUNDLED_SOURCES,
     CLUSTER_DOMAIN,
     GRAPH,
     HOST,
@@ -46,7 +46,7 @@ pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("neptune")]
 
 ENDPOINT = f"https://{HOST}:8182"
 REQUEST = {
-    "entity": "household",
+    "entity": "housemate",
     "segments": [{"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube"}}],
     "read": "members",
     "maxMembers": 40,
@@ -92,12 +92,7 @@ def _answered_from_the_registration(answer: dict[str, Any], calls: list[dict[str
     assert (answer["statusCode"], answer["status"], len(calls)) == (200, "ok", 1), answer
     # the source policy handed to the engine, read as the file registered_files writes (no prototype: A-N1)
     (source_id, source), *rest = json.loads(calls[0]["sources"].read_text())["sources"].items()
-    assert (rest, source_id, source["graph"], source["allowed_predicates"]) == (
-        [],
-        SOURCE_ID,
-        GRAPH,
-        BUNDLED_SOURCES["allowed_predicates"],
-    )
+    assert (rest, source_id, source["graph"], "allowed_predicates" in source) == ([], SOURCE_ID, GRAPH, False)
 
 
 def test_a_namespace_with_a_usable_source_answers_with_no_seam_variables(tmp_path: Path) -> None:
@@ -137,11 +132,6 @@ UNUSABLE = [
         pytest.param({**_row(), "queryable": value}, "'affinity-graph' is not queryable", id=f"queryable-{label}")
         for label, value in (("null", None), ("string", "true"), ("integer", 1))
     ],
-    pytest.param(
-        _row(allowedPredicates=None, predicatePolicy=None),
-        "'affinity-graph' declares no allowed predicates",
-        id="no-allowlist",
-    ),
     pytest.param(_row(dataNamedGraph=None), "'affinity-graph' declares no named graph", id="no-named-graph"),
     pytest.param(
         _row(dataEndpoint="other.cluster-abc.us-west-2.neptune.amazonaws.com"),
@@ -174,12 +164,6 @@ def test_an_unusable_source_is_refused_by_its_reason_before_any_execution(
 @pytest.mark.parametrize(
     "row, message",
     [
-        pytest.param(
-            _row(allowedPredicates=None, predicatePolicy=None),
-            "graph source 'affinity-graph' declares no allowed predicates; add them on the source to evaluate its"
-            " metrics",
-            id="no-allowlist",
-        ),
         pytest.param(
             {**_row(), "status": "PENDING"},
             "graph source 'affinity-graph' is PENDING, not APPROVED; verify the source to evaluate its metrics",
@@ -297,10 +281,10 @@ NO_POLICY = "graph source 'affinity-graph' does not declare how its properties r
 
 def test_a_split_on_a_source_with_no_predicate_policy_is_refused_in_plain_words(tmp_path: Path) -> None:
     request = {  # the by-DMA call, as serve sends it
-        "entity": "household",
+        "entity": "housemate",
         "segments": REQUEST["segments"],
         "metrics": ["member_count"],
-        "groupBy": [{"field": "households.dma"}],
+        "groupBy": [{"field": "housemates.dma"}],
     }
     answer, calls = _evaluate(tmp_path, _row(predicatePolicy=None), LAMBDA, request=request)
     assert (answer["status"], answer["code"], answer["answerExecutions"], calls) == (
@@ -321,7 +305,7 @@ def test_members_on_a_source_with_no_predicate_policy_still_answer(tmp_path: Pat
 
 
 def test_a_member_count_on_a_source_with_no_predicate_policy_is_not_refused_by_the_gate(tmp_path: Path) -> None:
-    request = {"entity": "household", "segments": REQUEST["segments"], "metrics": ["member_count"]}
+    request = {"entity": "housemate", "segments": REQUEST["segments"], "metrics": ["member_count"]}
     answer, _ = _evaluate(tmp_path, _row(predicatePolicy=None), LAMBDA, request=request)
     assert answer.get("code") != "graph_source_unusable", answer
 

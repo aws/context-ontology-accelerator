@@ -104,7 +104,6 @@ class Catalog(Frozen):
     payload: dict[str, object]
     source_id: str
     graph: str
-    predicates: tuple[str, ...]
     metrics: tuple[Metric, ...]
     admitted_yaml: str = Field(default="", exclude=True, repr=False)
 
@@ -126,7 +125,6 @@ class Source(Frozen):
     id: str
     dataset_path: str
     graph: str
-    predicates: tuple[str, ...]
     max_rows: int
     timeout_seconds: float
     predicate_policy: tuple[PredicatePolicy, ...] = ()

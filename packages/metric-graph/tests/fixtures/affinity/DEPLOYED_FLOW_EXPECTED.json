@@ -190,7 +190,7 @@
     ],
     "groupBy": [
      {
-      "field": "households.dma"
+      "field": "housemates.dma"
      }
     ]
    },

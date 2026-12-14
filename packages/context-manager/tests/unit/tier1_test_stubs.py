@@ -12,7 +12,6 @@ from dataclasses import replace
 
 from coa_serve.orchestrator import Orchestrator
 from coa_serve.tier1.matcher.base import MatchDecline
-from coa_serve.tier1.matcher.llm.validation import GroundedMatcher
 from coa_serve.tier1.metric_types import (
     Condition,
     Filter,
@@ -59,8 +58,8 @@ def _jazz_call(**overrides) -> ResolvedCall:
 
 
 def _with_fallback(orch: Orchestrator, stub: StubLLM) -> Orchestrator:
-    """``orch`` with ``stub`` as the cascade's LLM matcher, wrapped as the orchestrator wraps it."""
-    orch._llm_fallback = GroundedMatcher(stub)
+    """``orch`` with ``stub`` as the cascade's LLM matcher."""
+    orch._llm_fallback = stub
     return orch
 
 
@@ -75,7 +74,7 @@ def _values():
 
 
 _COHORT_SPACE = MemberSpace(
-    source_table="households",
+    source_table="housemates",
     member_key="h.id",
     dimensions={"state": "h.state", "income": "h.income", "age": "h.age", "youngest_child_age": "h.youngestChildAge"},
 )
@@ -89,7 +88,7 @@ _COHORT_PRESETS = {
 def _cohort_affinity(name: str, cls_: str) -> FragmentMetric:
     return FragmentMetric(
         name=name,
-        joins=(Join(f"{name}_affinity", "x", (JoinOn("x.household_id", "h.id"),), Relationship.ONE_TO_MANY),),
+        joins=(Join(f"{name}_affinity", "x", (JoinOn("x.housemate_id", "h.id"),), Relationship.ONE_TO_MANY),),
         filters=(Filter("x.name", Op.EQ, param="value"), Filter("x.score", Op.GT, param="threshold")),
         parameters={
             "value": MetricParameter("value", ParamType.ENTITY, entity_class=cls_),
@@ -145,9 +144,9 @@ def _cohort_call(*conditions: Condition) -> ResolvedCall:
     return ResolvedCall(space=_COHORT_SPACE, conditions=conditions, read=Read.COUNT)
 
 
-# The households catalog the spaCy wording tests share (formerly test_llm_wording._defs).
-_HOUSEHOLDS = MemberSpace(
-    source_table="households",
+# The housemates catalog the spaCy wording tests share (formerly test_llm_wording._defs).
+_HOUSEMATES = MemberSpace(
+    source_table="housemates",
     member_key="h.id",
     dimensions={"state": "h.state", "occupantCount": "h.occupantCount", "signup_year": "h.signup_year"},
     numeric=("occupantCount",),
@@ -157,7 +156,7 @@ _HOUSEHOLDS = MemberSpace(
 def _defs() -> list[MetricDefinition]:
     affinity = FragmentMetric(
         name="appAffinity",
-        joins=(Join("app_usage", "x", (JoinOn("x.household_id", "h.id"),)),),
+        joins=(Join("app_usage", "x", (JoinOn("x.housemate_id", "h.id"),)),),
         filters=(Filter("x.name", Op.EQ, param="value"), Filter("x.score", Op.GT, param="threshold")),
         parameters={
             "value": MetricParameter("value", ParamType.ENTITY, entity_class="streaming_app"),
@@ -169,7 +168,7 @@ def _defs() -> list[MetricDefinition]:
     )
     subscription = FragmentMetric(
         name="appSubscription",
-        joins=(Join("subscriptions", "s", (JoinOn("s.household_id", "h.id"),)),),
+        joins=(Join("subscriptions", "s", (JoinOn("s.housemate_id", "h.id"),)),),
         filters=(Filter("s.name", Op.EQ, param="value"),),
         parameters={"value": MetricParameter("value", ParamType.ENTITY, entity_class="streaming_app")},
     )
@@ -177,19 +176,19 @@ def _defs() -> list[MetricDefinition]:
         MetricDefinition(
             metric_id="m1",
             name="appAffinity",
-            description="How much a household uses a streaming app.",
+            description="How much a housemate uses a streaming app.",
             synonyms=["use", "stream on"],
             data_source_id="ds-1",
             fragment=affinity,
-            member_space=_HOUSEHOLDS,
+            member_space=_HOUSEMATES,
         ),
         MetricDefinition(
             metric_id="m2",
             name="appSubscription",
-            description="Household subscribes to an app.",
+            description="Housemate subscribes to an app.",
             synonyms=["subscribe to", "subscribes to"],
             data_source_id="ds-1",
             fragment=subscription,
-            member_space=_HOUSEHOLDS,
+            member_space=_HOUSEMATES,
         ),
     ]

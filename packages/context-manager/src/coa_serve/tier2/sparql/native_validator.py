@@ -26,15 +26,15 @@ _MAX_SUPERCLASSES = 200
 class NativeSPARQLValidator(SPARQLValidator):
     """Native checks retain the shared validator's syntax and deterministic contract."""
 
-    _subject_names = ' (GROUP_CONCAT(DISTINCT STR(?s); separator=" ") AS ?iris)'
-
     def __init__(self, graph_client: GraphClient, graph_uri_template: str | None = None) -> None:
         """Bind the graph client and template for the queries a graph source (``RDF_SPARQL``) answers.
 
         The ``coa:isMapped false`` property marker comes from the R2RML, which maps no class of a
-        graph source, so this validator neither reads the marker nor refuses a query for it.
+        graph source, so this validator neither reads the marker nor refuses a query for it. A plain ``COUNT`` of a
+        typed entity is not refused either: the native query rules judge counts, and the T-Box's Keys section tells
+        the writer to count the instance when a declared key allows it.
         """
-        super().__init__(graph_client, graph_uri_template, backend=StructuredBackend.RDF_SPARQL)
+        super().__init__(graph_client, graph_uri_template, entity_counts=False, backend=StructuredBackend.RDF_SPARQL)
 
     def _uris_to_check(self, sparql: str, namespace: str) -> list[str]:
         uris = self._vocabulary_iris(sparql)

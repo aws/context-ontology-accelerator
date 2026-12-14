@@ -37,6 +37,7 @@ function metric(publishQueryConsumerRole?: boolean): Template {
     new MetricServiceStack(app, "Metric", {
       vpc: network.vpc,
       lambdaSecurityGroup: network.lambdaSecurityGroup,
+      sparqlSourceEgressSecurityGroup: network.sparqlSourceEgressSecurityGroup,
       aossSecurityGroup: network.aossSecurityGroup,
       neptuneEndpoint: "n.cluster-x.us-west-2.neptune.amazonaws.com",
       neptuneClusterArn:

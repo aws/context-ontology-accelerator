@@ -96,8 +96,8 @@ describe("reading a pasted definition", () => {
     });
     const entity = {
       kind: "entity",
-      key: "household",
-      document: { name: "household" },
+      key: "housemate",
+      document: { name: "housemate" },
     };
     const file = {
       format: "coa-native-governed-model",
@@ -271,7 +271,7 @@ documents:
     document:
       name: s1
       scope:
-        entityId: household
+        entityId: housemate
       body:
         sparql:
           languageVersion: "1.1"

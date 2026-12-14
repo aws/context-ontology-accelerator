@@ -1,0 +1,18 @@
+{
+  "operationId": "ListProposals",
+  "pathTemplate": "/namespaces/{namespaceId}/proposals",
+  "method": "GET",
+  "path": "/namespaces/55b0d5f3-72aa-4c02-850f-901ccb2140b0/proposals",
+  "query": {
+    "type": "induction",
+    "source_type": "STRUCTURED"
+  },
+  "status": 200,
+  "contentType": "application/json",
+  "body": [],
+  "provenance": {
+    "source": "coa-dev, read-only GET as the demo user",
+    "deployedHead": "c493211f1",
+    "recordedAt": "20261025T051609Z"
+  }
+}

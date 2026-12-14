@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 from measure_support import SCHEMA
-from test_shared_validator_answers import DATA, FILTERABLE, POLICY, VIP, VIP_FIELD
+from test_shared_validator_answers import DATA, FILTERABLE, POLICY, VIP_FIELD
 from tier1_support import typed_paths
 
 from coa_metric_graph.measure_runtime import execute_measure
@@ -46,7 +46,7 @@ def test_item_4_a_segment_read_without_member_class_fails_closed_too(tmp_path: P
 def test_item_3_a_boolean_ordering_is_step_4_across_filters(tmp_path: Path) -> None:
     filterable = {**FILTERABLE, "vip": VIP_FIELD,
                   "region": {**FILTERABLE["region"], "allowedValues": ["West", "East"]}}  # fmt: skip
-    files = typed_paths(tmp_path, extra=DATA, predicates=(SCHEMA + "credit", VIP), policy=POLICY, filterable=filterable)
+    files = typed_paths(tmp_path, extra=DATA, policy=POLICY, filterable=filterable)
     filters = [{"dimension": "region", "operator": "equals", "values": ["Mars"]},
                {"dimension": "vip", "operator": "gt", "values": [False]}]  # fmt: skip
     result = execute_measure(

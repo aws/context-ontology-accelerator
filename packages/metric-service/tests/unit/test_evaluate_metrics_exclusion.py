@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 from coa_common.refusal_registry import REGISTRY
 
-from .test_evaluate_metrics_graph import SOCCER_MOMS_INTO_JAZZ, declare_member
+from .test_evaluate_metrics_graph import SOCCER_FANS_INTO_JAZZ, declare_member
 from .test_evaluate_metrics_handler import CALL, _governed
 from .test_evaluate_metrics_segment_logic import _graph, _sql
 from .test_governed_store import neptune  # noqa: F401  (the local SPARQL engine fixture)
@@ -78,8 +78,8 @@ def test_an_unknown_polarity_is_not_in_enum() -> None:
 
 def test_the_graph_route_gets_the_same_rules(tmp_path: Path) -> None:
     declare_member()
-    first, second = SOCCER_MOMS_INTO_JAZZ["segments"]
-    call = {**SOCCER_MOMS_INTO_JAZZ, "segments": [first, {**second, "polarity": "exclude"}]}
+    first, second = SOCCER_FANS_INTO_JAZZ["segments"]
+    call = {**SOCCER_FANS_INTO_JAZZ, "segments": [first, {**second, "polarity": "exclude"}]}
     body, runtime = _graph(tmp_path, call)
     assert body["status"] == "ok" and [s.get("polarity") for s in runtime.requests[0]["segments"]] == [None, "exclude"]
     body, runtime = _graph(tmp_path, {**call, "segmentLogic": "OR"})
@@ -93,8 +93,8 @@ def test_with_the_flag_off_an_explicit_include_is_answered_on_both_routes(tmp_pa
     status, body, _, seen = _sql(_call("include", "include"), {"COA_ALLOW_EXCLUSION": value})
     assert (status, body["status"], len(seen)) == (200, "ok", 1)
     declare_member()
-    first, second = SOCCER_MOMS_INTO_JAZZ["segments"]
-    call = {**SOCCER_MOMS_INTO_JAZZ, "segments": [{**first, "polarity": "include"}, second]}
+    first, second = SOCCER_FANS_INTO_JAZZ["segments"]
+    call = {**SOCCER_FANS_INTO_JAZZ, "segments": [{**first, "polarity": "include"}, second]}
     body, runtime = _graph(tmp_path, call, {"COA_ALLOW_EXCLUSION": value})
     assert body["status"] == "ok" and len(runtime.requests) == 1
 

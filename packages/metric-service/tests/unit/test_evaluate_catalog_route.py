@@ -40,8 +40,14 @@ def test_the_deployed_handler_serves_the_evaluate_catalog() -> None:
     ids = _governed()
     status, body = _get("N1")
     assert status == 200, body
-    assert set(body) == {"entities", "segments", "metrics"}
-    assert body["entities"] == [{"entityId": body["entities"][0]["entityId"], "name": "customer", "dimensions": []}]
+    assert set(body) == {"entities", "datasets", "relationships", "segments", "metrics"}
+    [entity] = body["entities"]
+    assert {k: entity[k] for k in ("entityId", "name", "dimensions")} == {
+        "entityId": entity["entityId"],
+        "name": "customer",
+        "dimensions": [],
+    }
+    assert entity["identity"]["kind"] == "SQL_KEY"  # serve's Tier 1 matcher decodes the entity from its identity
     assert sorted(s["segmentId"] for s in body["segments"]) == sorted(ids.values())
     assert [m["name"] for m in body["metrics"]] == ["revenue"]
 

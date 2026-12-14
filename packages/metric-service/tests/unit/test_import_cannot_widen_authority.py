@@ -7,7 +7,7 @@ Authority is the registered source (PR-10): a definition, an Ossie file, a COA e
 item that names an endpoint, a graph IRI, a predicate allowlist, a ``queryable`` value, a language or
 dialect, or a source other than a registered one of the dataset's own kind is refused before anything is
 stored. A foreign vendor extension is carried opaque and changes no compiled query. The graph query's own
-scope (``graph_scope``, ``predicate_scope``) is enforced by the SPARQL runtime.
+scope (``graph_scope``; ``predicate_scope``: constant IRI predicates only) is enforced by the SPARQL runtime.
 """
 
 from __future__ import annotations

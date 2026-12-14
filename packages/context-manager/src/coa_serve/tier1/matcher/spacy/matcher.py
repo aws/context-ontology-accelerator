@@ -1,18 +1,28 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The spaCy matcher: a question shaped into a ``ResolvedCall`` with no LLM, or declined to Tier 2."""
+"""The spaCy matcher: a question shaped into a ``ResolvedCall`` deterministically, with no LLM.
+
+Splits the question into words, tags them with the language's spaCy model, matches the
+author's registered metric and preset phrases (longest span first), reads the value after a
+metric and the polarity before it, and the representation words ("how many", "by <dimension>")
+from the lexicon. Anything it cannot shape deterministically — "or", "top", comparatives — is
+declined (the hand-off to Tier 2).
+
+Values ground through a ``ValueResolver`` (``tier1.values``); the result is rendered by any
+composer mode (``tier1.composer``).
+"""
 
 from __future__ import annotations
 
 import contextlib
+import copy
 import functools
-import itertools
 import re
 import string
 import unicodedata
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
@@ -21,16 +31,23 @@ if TYPE_CHECKING:
     from spacy.matcher import PhraseMatcher
     from spacy.tokens import Doc, Token
 
+
 from coa_serve.tier1 import lexicon
-from coa_serve.tier1.matcher.base import MatchDecline, MatchResult
-from coa_serve.tier1.matcher.spacy import grouping
+from coa_serve.tier1.matcher.base import (
+    MatchDecline,
+    MatchResult,
+    ambiguity_reason,
+    class_word_reason,
+    needs_earlier_turn,
+)
+from coa_serve.tier1.matcher.shared_terms import shared_term_decline
 from coa_serve.tier1.matcher.spacy.binding import (
     _tok_eq,
     as_number,
     concept_tokens,
+    empty_bounds,
     is_subject,
     merge_fact_condition,
-    numeric_value_binding,
     range_column,
     range_condition,
     restates,
@@ -52,24 +69,33 @@ from coa_serve.tier1.values import (
     ResolvedValue,
     ValueResolver,
     identifier_words,
+    normalize_label,
+    numeric_value_binding,
 )
 
 
+# Universal grammar comes from spaCy's model (POS, morphology, lemmas, heads). The few
+# closed-class words a model can't classify for us — and the model, its dependency labels and
+# the tokenization mode — live in the per-language lexicon (``tier1/lexicon/<lang>/``), never
+# in-line here. The language is chosen per call (``match(..., language=)``), not at import.
 def _lex() -> lexicon.Lexicon:
     return lexicon.active()
 
 
+# Open-class filler by POS: determiners, pronouns, auxiliaries, conjunctions,
+# subordinators, particles, adverbs, adpositions, interjections.
 _FILLER_POS = {"DET", "PRON", "AUX", "CCONJ", "SCONJ", "PART", "ADV", "ADP", "INTJ"}
-_JOINED = re.compile(r"[^\W\d_][-\u2010-\u2015\u00ad][^\W\d_]")  # "non-Netflix", "non‑Netflix", "k-pop"
+_JOINED = re.compile(r"[^\W\d_][-\u2010-\u2015\u00ad][^\W\d_]")  # "non-Netflix", "non\u2011Netflix", "k-pop"
 _NOMINAL_POS = {"NOUN", "PROPN", "NUM"}
-_NOUN_POS = {"NOUN", "PROPN"}
 
 
 def _nlp() -> Language:
+    """The active language's spaCy pipeline (tagger, parser, lemmatizer), loaded once."""
     return lexicon.nlp()
 
 
 def _name_lemmas(name: str) -> frozenset[str]:
+    """Lemmas of a metric name's words ("bought_category" → {"buy", "category", …})."""
     return _name_lemmas_in(name, _lex().language)
 
 
@@ -85,12 +111,20 @@ def _names_predicate(metric: FragmentMetric, verb_lemma: str) -> bool:
 
 
 def _phrase_tokens(phrase: str) -> tuple[str, ...]:
-    """A phrase's words, punctuation-stripped as the sentence's are, so "$200k" meets "200k"."""
+    """A phrase's words, punctuation-stripped exactly as the sentence's words are.
+
+    Otherwise a phrase written with a symbol ("earning $200k or more") could never meet the
+    sentence, whose "$200k" is matched as "200k".
+    """
     return tuple(w for t in lexicon.tokens(phrase) if (w := _strip_punct(t)))
 
 
 def _nouns(texts: tuple[str, ...]) -> frozenset[str]:
-    """The content words and lemmas of free text, by POS: how the author describes a metric, never a qualifier."""
+    """The content words (and base forms) of free text, by the active model's POS tagger.
+
+    Nouns name what a metric's values are ("shows", "ads"); adjectives and adverbs name how
+    the author describes them ("online", "streaming"). None of them is a qualifier.
+    """
     language = _lex().language
     return frozenset().union(*(_content_words(text, language) for text in texts))
 
@@ -126,28 +160,42 @@ def warm_up(language: str = lexicon.DEFAULT_LANGUAGE, *, entities: bool = False)
 
 @dataclass(frozen=True)
 class _WTok:
-    """A sentence word with the roles spaCy assigned to it, mapped back by character overlap."""
+    """A whitespace token with the universal roles spaCy assigned to it.
+
+    Whitespace tokenization is kept (so "k-pop"/"r&b"/multi-word values stay intact);
+    spaCy runs over the raw sentence and its POS/dep tags are mapped back onto each
+    whitespace token by character overlap.
+    """
 
     text: str
     pos: str
     is_sup: bool  # superlative/comparative by the model's morphology (Degree=Sup|Cmp), in any language
     is_neg: bool
     is_or: bool
-    # A number reads by what it modifies: "one" on a fact noun is a count, "18" on the subject an age bound.
+    # The syntactic head of this token's representative spaCy token: its POS and lower text.
+    # Lets a number be read by WHAT it modifies — "one" heading a fact noun ("workout") is a
+    # count, "18" heading the subject ("members") is an age bound — instead of by word lists.
     head_pos: str = ""
     head_text: str = ""
     lemma: str = ""  # spaCy lemma ("doing" → "do"), for matching triggers across inflections
     neg_on: str = ""  # for a negator inside a relative clause on a noun: that noun ("orders")
     in_value: bool = False  # part of a known A-Box value merged before tagging
-    raw: str = ""  # the word as written, punctuation and brackets included
     bare_verb: bool = False  # a verb in its bare form (UD VerbForm=Inf): may share an earlier auxiliary
     punct_after: bool = False  # the word as written ended in punctuation ("cnn,"): a clause boundary
-    indefinite: bool = False  # an indefinite pronoun by the model's morphology (PronType=Ind: "nobody", "anything")
-    adverbial: bool = False  # a noun the parse reads as an adverbial ("every YEAR", "last WEEK"): when or how often
+    # Any mark between this word and the next one ("x,", "x , y", "x - y", "x: y"): the two are not one phrase.
+    sep_after: bool = False
 
 
 def _is_negation(t: Token) -> bool:
-    """Negation by dep label OR Polarity=Neg (neither alone is reliable: "but NOT Y" is ``conj``), or a negator."""
+    """Whether spaCy marks the token as negation: a negation dependency or ``Polarity=Neg``.
+
+    Both, because neither alone is reliable: in an elliptical "bought X but NOT Y" the parser
+    labels "not" ``conj`` (it has no verb to attach to), while the morphology still says
+    Polarity=Neg; "never" carries no Polarity feature and is found by its ``neg`` label.
+    Model features first. The dependency labels come from the lexicon because label schemes
+    differ per model (ClearNLP ``neg``, TIGER ``ng``; UD has none and relies on
+    ``Polarity=Neg``); the lexicon's ``negators`` cover what no model marks ("aldri", ない).
+    """
     lex = _lex()
     return (
         t.dep_ in lexicon.dep_labels("negation")
@@ -158,9 +206,10 @@ def _is_negation(t: Token) -> bool:
 
 
 def _value_matcher(values: object) -> PhraseMatcher | None:
-    """A PhraseMatcher over the resolver's multi-token values, cached per resolver and language (vocab)."""
+    """A PhraseMatcher over the resolver's multi-token values, built once per resolver."""
     from spacy.matcher import PhraseMatcher  # lazy, like the model itself
 
+    # Cached per language: a PhraseMatcher is bound to one pipeline's vocab and tokenizer.
     cache = getattr(values, "_phrase_matchers", None)
     language = _lex().language
     if cache is not None and language in cache:
@@ -189,7 +238,11 @@ def _lexicon_words(lex: lexicon.Lexicon) -> set[str]:
 
 
 def _lexicon_matcher() -> PhraseMatcher | None:
-    """A PhraseMatcher over the lexicon words the model's tokenizer would split (``model`` mode only)."""
+    """A PhraseMatcher over the lexicon words the active model's tokenizer would split.
+
+    Only a ``model``-tokenized language can split a lexicon word (``whitespace`` words are
+    whole by construction), so for English this is always None.
+    """
     lex = _lex()
     if lex.tokenization != "model":
         return None
@@ -210,10 +263,12 @@ def _lexicon_matcher_for(language: str) -> PhraseMatcher | None:
 
 
 def _is_punct(c: str) -> bool:
+    """ASCII punctuation or any Unicode punctuation (¿ ¡ 「 」 、 。 « »), in every script."""
     return c in string.punctuation or unicodedata.category(c).startswith("P")
 
 
 def _strip_punct(word: str) -> str:
+    """``word`` without leading/trailing punctuation ("¿cuántos" -> "cuántos", "jazz?" -> "jazz")."""
     start, end = 0, len(word)
     while start < end and _is_punct(word[start]):
         start += 1
@@ -223,20 +278,32 @@ def _strip_punct(word: str) -> str:
 
 
 def _word_spans(sentence: str, doc: Doc) -> list[tuple[int, int]]:
-    """Word spans: whole under ``whitespace`` ("k-pop", "30+"), the model's tokens under ``model`` (ja, zh)."""
+    """Character spans of the sentence's words, per the active language's tokenization mode.
+
+    ``whitespace`` keeps a spaced-script word whole ("k-pop", "r&b", "30+") and maps the
+    model's finer tokens onto it; ``model`` takes the model's own tokens (after values were
+    merged), which is the only way to find words in an unspaced script (ja, zh, th).
+    """
     if _lex().tokenization == "whitespace":
         return [(m.start(), m.end()) for m in re.finditer(r"\S+", sentence)]
     return [(t.idx, t.idx + len(t.text)) for t in doc if not (t.is_space or t.is_punct)]
 
 
 def _resolves_whole(values: object, word: str) -> bool:
+    """Whether ``word`` (one token, as written) is itself a known value."""
     resolve = getattr(values, "resolve", None)
     hit = resolve([word]) if resolve is not None else None
     return hit is not None and getattr(hit, "n_tokens", 1) == 1
 
 
 def _merge_value_words(words: list[tuple[int, int]], value_spans: set[tuple[int, int]]) -> list[tuple[int, int]]:
-    """Fold a known value's words into one, or "alternative & punk" binds its pieces as extra conditions."""
+    """Fold the words of one known value into a single word spanning the whole value.
+
+    A value is resolved as ONE unit. Left as separate words, a value with a symbol in it
+    ("alternative & punk", "r&b/soul") loses the symbol to punctuation stripping and its
+    pieces resolve on their own — "alternative" as a different genre, "punk" via a synonym —
+    silently adding a condition the question never asked for.
+    """
     out: list[tuple[int, int]] = []
     for start, end in words:
         # Overlap, not containment: "training." still belongs to the value "strength training".
@@ -248,14 +315,61 @@ def _merge_value_words(words: list[tuple[int, int]], value_spans: set[tuple[int,
     return out
 
 
+def _cuts_a_word(sentence: str, start: int, end: int) -> bool:
+    """Whether a known value's edge splits a spaced word, leaving a non-punctuation part of it outside.
+
+    "running/strength training" holds the value "strength training" inside the word
+    "running/strength": merged as a value, the "running/" would vanish. Only punctuation may stand
+    outside a value within its word ("training." belongs to "strength training"). A model-tokenized
+    language has no spaced words, so nothing is cut there.
+    """
+    if _lex().tokenization != "whitespace":
+        return False
+    for m in re.finditer(r"\S+", sentence):
+        if m.start() < end and start < m.end():
+            outside = sentence[m.start() : start] + sentence[end : m.end()]
+            if any(not _is_punct(c) for c in outside):
+                return True
+    return False
+
+
+# A number written with a sign or a unit ("-5", "40%"): kept whole, never read as its magnitude.
+_SIGNED_OR_UNIT = re.compile(r"[-+\u2212]\d|\d[%\u2030\u2031]")
+# A decimal written without its leading zero (".99"), inside any opening or closing marks and currency sign
+# ("(.5)", "\".5\"", "$.99"): without this the point is stripped as punctuation and ".99" reads as 99.
+_LEADING_DECIMAL = re.compile(
+    r"[(\[{\"'\u00ab\u201c\u201e\u2018$\u20ac\u00a3\u00a5]*\.(\d+)[.,;:!?)\]}\"'\u00bb\u201d\u2019]*"
+)
+
+
+def _word_text(raw: str, *, known_as_written: bool, slash: bool) -> str:
+    """The text the matcher reads for one whitespace word: ``raw`` less the punctuation that is only noise."""
+    text = raw if known_as_written else _strip_punct(raw)
+    if not known_as_written and (lead := _LEADING_DECIMAL.fullmatch(raw)) is not None:  # ".99" is 0.99, never 99
+        return f"0.{lead.group(1)}"
+    if re.fullmatch(r"\d+\+", raw) or _is_unit_sign(raw):  # keep "30+" (a >= range), don't strip the "+"
+        return raw
+    if _SIGNED_OR_UNIT.search(raw):  # "-5", "40%": the sign and the unit are part of the number
+        return raw.strip("()[]{}\"'\u00ab\u00bb,;:!?")
+    return raw if slash else text
+
+
 def _analyze(sentence: str, values: object = None) -> list[_WTok]:
-    """The sentence's words with spaCy's tags; known values merge into one PROPN token BEFORE parsing."""
+    """Whitespace-tokenize, then attach each token's spaCy POS/dep/head by char overlap.
+
+    Known values are matched and merged into single tokens BEFORE tagging and parsing, so
+    the parser sees "bed bath table" or "arts and craftmanship" as one noun instead of
+    words to attach (and an "and"/"do"/"not" inside a value as part of it). Merged tokens
+    get a garbage tag from the tagger (it has never seen such a token), so a token inside
+    a value is reported as PROPN — we know it is a value — and never as a negator.
+    """
     nlp = _nlp()
     doc = nlp.make_doc(sentence)
     value_spans: set[tuple[int, int]] = set()
     matcher = _value_matcher(values) if values is not None else None
     found = [(doc[a:b], True) for _, a, b in matcher(doc)] if matcher is not None else []
-    # Lexicon words the tokenizer splits ("または" -> また|は) are merged back the same way.
+    # A lexicon word the tokenizer splits ("または" -> また|は) is merged back into one token
+    # the same way, so every lexicon entry is matched whole, in any script.
     lex_matcher = _lexicon_matcher()
     if lex_matcher is not None:
         found += [(doc[a:b], False) for _, a, b in lex_matcher(doc)]
@@ -264,20 +378,30 @@ def _analyze(sentence: str, values: object = None) -> list[_WTok]:
 
         is_value = {(sp.start, sp.end): v for sp, v in found}
         spans = filter_spans([sp for sp, _ in found])
-        value_spans = {(sp.start_char, sp.end_char) for sp in spans if is_value[(sp.start, sp.end)]}
+        value_spans = {
+            (sp.start_char, sp.end_char)
+            for sp in spans
+            if is_value[(sp.start, sp.end)] and not _cuts_a_word(sentence, sp.start_char, sp.end_char)
+        }
         with doc.retokenize() as retok:
             for sp in spans:
                 retok.merge(sp)
     for _, proc in nlp.pipeline:
         doc = proc(doc)
     out: list[_WTok] = []
+    ends: list[int] = []  # where each word of ``out`` ends in the sentence
     for start, end in _merge_value_words(_word_spans(sentence, doc), value_spans):
+        if out and not sentence[ends[-1] : start].isspace() and sentence[ends[-1] : start]:
+            out[-1] = replace(out[-1], sep_after=True)  # "Publisher , Quarry Hill": a mark between
         raw = sentence[start:end].lower()
-        # Strip punctuation only from words not known as written ("paramount+" is an app).
+        # Look the word up as written first: punctuation is only noise when the word is not a
+        # value with that punctuation ("paramount+" is an app, "paramount" a network). Strip
+        # it only from words the data does not know as written.
         known_as_written = (start, end) in value_spans or (values is not None and _resolves_whole(values, raw))
-        text = raw if known_as_written else _strip_punct(raw)
-        if re.fullmatch(r"\d+\+", raw):  # keep "30+" (a >= range), don't strip the "+"
-            text = raw
+        # A slash between words ("yoga / running", "running/strength", "and/or") is a disjunction the
+        # matcher cannot read; a bare "/" is punctuation, so it must not be stripped away to nothing.
+        slash = "/" in raw and not known_as_written
+        text = _word_text(raw, known_as_written=known_as_written, slash=slash)
         if not text:
             continue
         sp = [t for t in doc if t.idx < end and t.idx + len(t.text) > start]
@@ -285,22 +409,25 @@ def _analyze(sentence: str, values: object = None) -> list[_WTok]:
         in_value = rep is not None and (rep.idx, rep.idx + len(rep.text)) in value_spans
         pos = "PROPN" if in_value else (rep.pos_ if rep else "")
         # The tagger's guess for a merged value is noise, so a value is never a superlative.
+        # Superlative or comparative ("most", "biggest", "more", "older"), from the model's morphology.
         is_sup = not in_value and rep is not None and bool({"Sup", "Cmp"} & set(rep.morph.get("Degree")))
         head_pos = rep.head.pos_ if rep else ""
         head_text = rep.head.lower_ if rep else ""
         is_neg = not in_value and any(_is_negation(t) for t in sp)
-        is_or = not in_value and any(t.lower_ in _lex().disjunction for t in sp)
+        is_or = slash or (not in_value and any(t.lower_ in _lex().disjunction for t in sp))
         lemma = text if in_value else (rep.lemma_.lower() if rep else text)
-        # A negation in a relative clause ("orders that are NOT delivered") describes that noun.
+        # A negation inside a relative clause on a fact noun ("orders that are NOT
+        # delivered") describes the fact, not the member — record what it modifies.
         neg_on = ""
         if is_neg and rep is not None:
             neg = next(t for t in sp if _is_negation(t))
-            if neg.head.dep_ in lexicon.dep_labels("relative_clause") and neg.head.head.pos_ in _NOUN_POS:
+            if neg.head.dep_ in lexicon.dep_labels("relative_clause") and neg.head.head.pos_ in ("NOUN", "PROPN"):
                 neg_on = neg.head.head.lower_
         bare_verb = rep is not None and rep.pos_ == "VERB" and "Inf" in rep.morph.get("VerbForm")
-        punct_after = bool(raw) and _is_punct(raw[-1]) and not known_as_written
-        indefinite = not in_value and rep is not None and "Ind" in rep.morph.get("PronType")
-        adverbial = not in_value and rep is not None and rep.pos_ in _NOUN_POS and rep.dep_ in _ADVERBIAL_DEPS
+        # A merged value's span stops before the comma written after it ("quarry hill,"): read that comma too.
+        punct_after = (bool(raw) and _is_punct(raw[-1]) and not known_as_written) or (
+            (start, end) in value_spans and sentence[end : end + 1] in {",", ";"}
+        )
         out.append(
             _WTok(
                 text,
@@ -313,13 +440,12 @@ def _analyze(sentence: str, values: object = None) -> list[_WTok]:
                 lemma,
                 neg_on,
                 in_value,
-                raw,
                 bare_verb,
                 punct_after,
-                indefinite,
-                adverbial,
+                sep_after=punct_after,
             )
         )
+        ends.append(end)
     return out
 
 
@@ -327,35 +453,63 @@ def _analyze(sentence: str, values: object = None) -> list[_WTok]:
 class _Phrase:
     tokens: tuple[str, ...]
     metric: FragmentMetric
-    preset: str | None
-    is_trigger: bool
+    preset: str | None  # parameter bindings for this phrase
+    is_trigger: bool  # the author also uses this phrase to introduce a value
 
 
 @dataclass
 class MetricRegistry:
-    """Fragment metrics over one :class:`MemberSpace`, triggered by name, extra triggers and presets."""
+    """The typed interface an author uses to register fragment metrics for matching.
+
+    A registry is scoped to one :class:`MemberSpace` — the member family its metrics
+    are defined over. A metric is triggered by its name and by each of its preset
+    phrases, read from ``FragmentMetric.presets`` so authoring stays in one typed place.
+    """
 
     space: MemberSpace
     values: ValueResolver = field(default_factory=NullValueResolver)
     _phrases: list[_Phrase] = field(default_factory=list)
     _vocabulary: dict[str, frozenset[str]] = field(default_factory=dict)
     _fixed_values: dict[str, set[tuple[str, ...]]] = field(default_factory=dict)
+    _name_words: dict[str, frozenset[str]] = field(default_factory=dict)
     _value_classes: frozenset[str] | None = None
 
     def add(
-        self, metric: FragmentMetric, *, triggers: tuple[str, ...] = (), vocabulary: tuple[str, ...] = ()
+        self,
+        metric: FragmentMetric,
+        *,
+        triggers: tuple[str, ...] = (),
+        vocabulary: tuple[str, ...] = (),
+        fixed_aliases: tuple[str, ...] = (),
+        synonyms: tuple[str, ...] = (),
     ) -> MetricRegistry:
-        """Register a metric; a ``vocabulary`` noun after its value restates it rather than being unknown."""
+        """Register a metric. ``triggers`` are extra trigger phrases beyond its name.
+
+        ``vocabulary`` is the author's own text about the metric (its description, synonyms):
+        its nouns name what the metric's values are ("shows", "programming", "ads"), so such a
+        noun after a bound value restates the condition instead of being an unknown term.
+        ``synonyms`` are the author's names for the metric: with its name, triggers and value
+        class, every word of them may name it (``own_words``), whatever the tagger makes of it.
+        """
         self._vocabulary[metric.name] = _nouns(vocabulary)
         names = (" ".join(identifier_words(metric.name)), *triggers)
         if metric.parameters and all(p.type is ParamType.NUMBER for p in metric.parameters.values()):
-            # A fixed name can spell out both the value and the trigger noun ("reality_fans", "fans of").
+            values = {_phrase_tokens(a) for a in fixed_aliases if a not in triggers}
+            # A name may spell out the value and the trigger noun ("reality_fans", "fans of").
             name = tuple(identifier_words(metric.name))
             trigger_words = {w for phrase in triggers for w in _phrase_tokens(phrase)}
             end = len(name)
             while end and name[end - 1] in trigger_words:
                 end -= 1
-            self._fixed_values[metric.name] = {name[:end]} if end else set()
+            if end:
+                values.add(name[:end])
+            self._fixed_values[metric.name] = values
+            # An explicit alias can start the meaningful suffix of a prefixed identifier ("mo_reality_fans").
+            names += tuple(" ".join(name[i:]) for i in range(len(name)) if name[i:end] in values and i < end)
+        classes = (" ".join(identifier_words(p.value_class)) for p in metric.parameters.values() if p.value_class)
+        self._name_words[metric.name] = frozenset(
+            w for text in (*names, *synonyms, *classes) for w in text.lower().split() if w.isalpha()
+        )
         # A phrase may both introduce a value and set parameters for that same metric.
         trigger_tokens = dict.fromkeys(_phrase_tokens(name) for name in names)
         # Stored aliases can normalize to the same tokens. Keep the first registered binding.
@@ -371,6 +525,13 @@ class MetricRegistry:
         self._phrases.sort(key=lambda p: len(p.tokens), reverse=True)
         self._value_classes = None
         return self
+
+    def fixed_value_at(self, phrase: _Phrase, texts: list[str], start: int) -> bool:
+        """Whether the words from ``start`` spell a value of the fixed segment ``phrase`` belongs to."""
+        return any(
+            value and tuple(texts[start : start + len(value)]) == value
+            for value in self._fixed_values.get(phrase.metric.name, ())
+        )
 
     def shared_fixed_value(
         self,
@@ -401,31 +562,65 @@ class MetricRegistry:
                 return fits, start + longest
         return MatchDecline("a shared phrase needs one named segment value", final=True)
 
-    def phrase_words(self) -> frozenset[str]:
-        """Every word of every registered trigger and preset phrase."""
-        return frozenset(t for p in self._phrases for t in p.tokens)
-
     def vocabulary(self, metric: FragmentMetric) -> frozenset[str]:
         """Nouns of the author's description/synonyms for ``metric`` (empty when none were given)."""
         return self._vocabulary.get(metric.name, frozenset())
 
+    def own_words(self, metric: FragmentMetric) -> frozenset[str]:
+        """``vocabulary`` and every word of the metric's name, triggers, synonyms and value class."""
+        return self.vocabulary(metric) | self._name_words.get(metric.name, frozenset())
+
+    def classes_named_by(self, word: str) -> frozenset[str]:
+        """The value classes ``word`` names: a word of the class's own name, or a word only its takers' names say.
+
+        "genre" names Genre; so does a word of the name, synonyms or triggers of a segment taking Genre that no
+        segment taking another class (or none) says. "interest", which every affinity segment's name says, names none.
+        """
+        metrics = self.metrics()
+        out: set[str] = set()
+        for cls in {p.value_class for m in metrics for p in m.parameters.values() if p.value_class}:
+            if restates(word, set(identifier_words(cls))):
+                out.add(cls)
+                continue
+            takes = [any(p.value_class == cls for p in m.parameters.values()) for m in metrics]
+            says = [restates(word, self._name_words.get(m.name, frozenset())) for m in metrics]
+            if any(s and t for s, t in zip(says, takes, strict=True)) and not any(
+                s and not t for s, t in zip(says, takes, strict=True)
+            ):
+                out.add(cls)
+        return frozenset(out)
+
     def metric_for_class(self, cls: str) -> tuple[FragmentMetric, str] | None:
-        """A registered metric with a value param (ENTITY or ENUM) of class ``cls``, and that param's name."""
+        """A registered metric with a value param (ENTITY or ENUM) of class ``cls``, and that param's name.
+
+        Lets a bare value ("jazz" → class genre) bind to the metric whose param expects
+        that class, so no trigger phrase is required.
+        """
         hits: dict[str, tuple[FragmentMetric, str]] = {}
         for metric in self.metrics():
             for name, param in metric.parameters.items():
                 if param.value_class == cls:
                     hits.setdefault(metric.name, (metric, name))
-        # Two metrics on one class leave the predicate unknown: decline, don't pick by registration order.
+        # Two metrics taking the same class ("bought <category>" vs "returned <category>")
+        # leave the predicate unknown — decline rather than pick by registration order.
         return next(iter(hits.values())) if len(hits) == 1 else None
 
     def metric_for_fact(self, noun: str) -> FragmentMetric | None:
-        """The one metric whose fact ``noun`` names (a join table or filter column word)."""
+        """A metric whose fact ``noun`` names (its join table / filter column word).
+
+        Lets a bare fact noun with no value ("workout" for does_activity) bind the metric
+        as existence — "never logged a workout" -> NOT does_activity:any.
+        """
         hits = {m.name: m for m in self.metrics() if any(_tok_eq(noun, c) for c in concept_tokens(m))}
         return next(iter(hits.values())) if len(hits) == 1 else None
 
     def matches_at(self, tokens: list[str], i: int, lemmas: list[str] | None = None) -> list[_Phrase]:
-        """Every phrase of the longest length at ``i``: metrics may share one ("a lot of") and the value picks."""
+        """Every registered phrase of the longest length that starts at token ``i``.
+
+        Several metrics may register the same phrase ("a lot of" as an intensity preset on
+        app, network and brand affinity). Which one is meant is decided by the value that
+        follows, so the caller gets all of them rather than whichever was registered first.
+        """
         first = self.match_at(tokens, i, lemmas)
         if first is None:
             return []
@@ -446,7 +641,11 @@ class MetricRegistry:
         return [p for p in out if p.tokens == surface or p.metric.name not in exact]
 
     def match_at(self, tokens: list[str], i: int, lemmas: list[str] | None = None) -> _Phrase | None:
-        """The longest registered phrase at ``i``, a token also matching by lemma ("doing" → "do"), or None."""
+        """Return the longest registered phrase that starts at token ``i``, or None.
+
+        With ``lemmas``, a token also matches through its lemma, so an inflected verb hits
+        its trigger ("doing yoga" → trigger "do", "logged" → "log").
+        """
         for phrase in self._phrases:
             n = len(phrase.tokens)
             window = tokens[i : i + n]
@@ -467,12 +666,21 @@ class MetricRegistry:
             ) - set(self.space.dimensions)
         return self._value_classes
 
+    def phrase_texts(self) -> list[str]:
+        """Every registered phrase (names, triggers, presets) as text, once each."""
+        return list(dict.fromkeys(" ".join(p.tokens) for p in self._phrases))
+
     def metrics(self) -> list[FragmentMetric]:
         """Every registered metric, once each, in registration order."""
         return list({p.metric.name: p.metric for p in self._phrases}.values())
 
     def schema_concepts(self) -> set[str]:
-        """Every schema word a concept can be named by: dimensions, entity-classes, join tables."""
+        """Every schema word a concept can be named by: dimensions, entity-classes, join tables.
+
+        Recognises an existential no-op ("any activity"): a concept named with no value is
+        not a filter, so it is skipped — not a dropped qualifier, since it never narrowed
+        the set. The registry owns this, so callers don't reach into its phrase list.
+        """
         tokens: set[str] = set()
         for name in self.space.dimensions:
             tokens.update(identifier_words(name))
@@ -483,9 +691,13 @@ class MetricRegistry:
 
 
 class Role(StrEnum):
-    """The query role a token plays."""
+    """The query role a token plays — the ADR's "small role table" as an enum.
 
-    FILLER = "filler"  # scaffolding: count/presentation words, function-word POS
+    Backs ``str`` (so a ``role == Role.FILLER`` style check still reads naturally), but gives
+    the roles a single typed home instead of bare string literals scattered through match().
+    """
+
+    FILLER = "filler"  # scaffolding: read words, repr nouns, age units, open-class function words
     BY = "by"  # "by"/"per" → group-by
     DECLINE = "decline"  # "or"/superlative/ranking → hand to Tier 2
     EXCLUDE = "exclude"  # negation / "without" → NOT
@@ -497,7 +709,7 @@ class Role(StrEnum):
 def _in_value_position(k: int, wtoks: list[_WTok], texts: list[str], registry: MetricRegistry) -> bool:
     """Whether token ``k`` sits where a value is expected (see the promotion in match())."""
     j = k - 1
-    while j >= 0 and wtoks[j].pos == "DET":
+    while j >= 0 and wtoks[j].pos == "DET":  # "in the us": look past the article
         j -= 1
     if j >= 0 and (wtoks[j].pos == "ADP" or texts[j] in _lex().attribute_prepositions):
         return True
@@ -505,11 +717,148 @@ def _in_value_position(k: int, wtoks: list[_WTok], texts: list[str], registry: M
     return bool(nxt) and (is_subject(nxt, registry.space) or nxt in registry.space.dimensions)
 
 
+def _confirmed_by_trigger(verb: _WTok, adjacent: bool, metric: FragmentMetric, registry: MetricRegistry) -> bool:
+    """Whether a skipped content ``verb`` before a registered trigger is nothing the question says beyond it.
+
+    A request verb ("TELL me how many") only frames the question; a member verb ("who JOINED") restates membership;
+    one right before the trigger (``adjacent``) that is a word of the trigger's own metric is part of its phrase.
+    Any other is a predicate no definition declares.
+    """
+    lex = _lex()
+    if _listed(verb, lex.attribute_verbs) or _listed(verb, lex.request_verbs):
+        return True
+    return adjacent and bool({verb.text, verb.lemma} & registry.own_words(metric))
+
+
 def _listed(w: _WTok, words: frozenset[str]) -> bool:
-    """Whether a lexicon list names ``w`` by surface form, or by lemma unless nominal ("shows" stays content)."""
+    """Whether a lexicon list names ``w``, by its surface form or its lemma.
+
+    The lemma lets a lexicon list each word once in its base form ("exclude", "have") and
+    still match every inflection the model recognises ("excluding", "had"), so a language
+    with rich morphology needs no per-inflection entries. Nouns match by surface form only:
+    a content noun whose lemma happens to be a lexicon word ("shows" the value, lemma "show"
+    the presentation verb) must stay content, not be dropped as filler.
+    """
     if w.text in words:
         return True
     return w.pos not in _NOMINAL_POS and w.lemma in words
+
+
+def _unread_wording(wtoks: list[_WTok], registry: MetricRegistry) -> MatchDecline | None:
+    """Decline finally a question holding wording that changes its fact in a way no condition expresses.
+
+    "hardly", "rarely", "used to", "outside", "other than", "nobody": the spaCy parser tags them as
+    adverbs or adpositions, which the matcher treats as filler, so they would silently be dropped.
+    The lexicon lists them (``unread_wording``); a question holding one is not a shape any other
+    mode can read either, so the decline is final. A word matches by its text or its lemma
+    ("stopped" → "stop"). A word that is part of a registered metric's own trigger or preset is the
+    author's vocabulary, never a decline.
+    """
+    own = [p.tokens for p in registry._phrases]
+    lex = _lex()
+    # A word that is a catalog value ("the MONTHLY plan", "in Outside") is that value, not wording, but only
+    # where a value is expected: "members OUTSIDE the us" would otherwise answer with the word dropped.
+    texts = [w.text for w in wtoks]
+    negating = {p[0] for p in lex.negating_words if len(p) == 1}
+    for w in wtoks:
+        if w.text in negating and _resolve_at(registry, [w.text]) is not None:
+            # A stored value ("None") that is also a negating word: either reading drops or invents a negation.
+            return MatchDecline(f"{w.text!r} is both a stored value and a negating word", final=True)
+    is_value = [
+        w.in_value or (_resolves_whole(registry.values, w.text) and _in_value_position(k, wtoks, texts, registry))
+        for k, w in enumerate(wtoks)
+    ]
+    for phrase in lex.unread_wording:
+        if any(_contains_run(tokens, phrase) for tokens in own):
+            continue
+        n = len(phrase)
+        for k in range(len(wtoks) - n + 1):
+            window = wtoks[k : k + n]
+            if any(is_value[k : k + n]):
+                continue
+            if all(w.text == p or w.lemma == p for w, p in zip(window, phrase, strict=True)):
+                if _request_frame_at(wtoks, k + n):
+                    continue  # "could YOU tell me", "I WANT TO know": a request about the fact, not a change to it
+                return MatchDecline(
+                    f"{' '.join(phrase)!r} changes the fact in a way no condition expresses", final=True
+                )
+    for k, w in enumerate(wtoks):
+        if is_value[k] or any(w.text in tokens or w.lemma in tokens for tokens in own):
+            continue
+        if _is_unit_sign(w.text):
+            # "over 40 %": a unit sign the number does not carry is a different quantity, not punctuation.
+            return MatchDecline(f"{w.text!r} is a unit no condition reads", final=True)
+        if (
+            w.text in lex.verb_scoping_adverbs
+            and k + 1 < len(wtoks)
+            and wtoks[k + 1].pos in {"VERB", "AUX"}
+            and not _request_frame_at(wtoks, k + 1)
+        ):
+            return MatchDecline(
+                f"{w.text!r} before a verb puts the fact in the past; no condition expresses it", final=True
+            )
+        if (
+            (w.text in lex.aspect_verbs or w.lemma in lex.aspect_verbs)
+            and _has_verb_complement(wtoks, k + 1)
+            and not _request_frame_at(wtoks, k + 1)
+        ):
+            return MatchDecline(f"{w.text!r} scopes the fact in time or intent; no condition expresses it", final=True)
+    return None
+
+
+def _ends_bound_phrase(texts: list[str], i: int) -> bool:
+    """Whether ``texts[i]`` closes a lexicon comparison phrase ("at LEAST"), where it is no ranking word."""
+    return any(
+        len(phrase) > 1 and i + 1 >= len(phrase) and tuple(texts[i - len(phrase) + 1 : i + 1]) == phrase
+        for phrase in _lex().range.bounds
+    )
+
+
+def _has_threshold(registry: MetricRegistry) -> bool:
+    """Whether some registered metric takes a number parameter (a threshold a question may state)."""
+    return any(p.type is ParamType.NUMBER for m in registry.metrics() for p in m.parameters.values())
+
+
+def _grades(w: _WTok) -> bool:
+    """Whether the adverb says how much, how often or when ("regularly", "still", "monthly"): never filler."""
+    lex = _lex()
+    forms = {w.text, w.lemma}
+    return bool(forms & lex.grading_adverbs) or any(len(p) == 1 and p[0] in forms for p in lex.time_words)
+
+
+_UNIT_SIGNS = "%\u2030\u2031"
+
+
+def _is_unit_sign(text: str) -> bool:
+    return bool(text) and all(c in _UNIT_SIGNS for c in text)
+
+
+def _has_verb_complement(wtoks: list[_WTok], j: int) -> bool:
+    """Whether a verb follows at ``j`` directly or after "to" ("keep STREAMING", "continue TO use")."""
+    if j < len(wtoks) and wtoks[j].pos == "PART" and j + 1 < len(wtoks):
+        j += 1
+    return j < len(wtoks) and wtoks[j].pos in {"VERB", "AUX"}
+
+
+def _request_frame_at(wtoks: list[_WTok], j: int) -> bool:
+    """Whether the words from ``j`` open a request ("you tell me", "to know"), not a statement of fact.
+
+    A modal or "want" is followed by the asker ("could YOU tell me", "would you …") or by "to" and a
+    request verb ("want TO KNOW"). Both are lexicon words, so the same words read in any other frame
+    ("members who want to do yoga") still decline.
+    """
+    lex = _lex()
+    if j >= len(wtoks):
+        return False
+    if wtoks[j].text in lex.request_subjects:
+        return True
+    return wtoks[j].text == "to" and j + 1 < len(wtoks) and wtoks[j + 1].text in lex.request_verbs
+
+
+def _contains_run(tokens: tuple[str, ...], run: tuple[str, ...]) -> bool:
+    """Whether ``run`` occurs as consecutive words of ``tokens``."""
+    n = len(run)
+    return any(tokens[k : k + n] == run for k in range(len(tokens) - n + 1))
 
 
 def _role(w: _WTok) -> Role:
@@ -526,40 +875,217 @@ def _role(w: _WTok) -> Role:
         return Role.RANGE
     if _listed(w, _lex().attribute_prepositions):
         return Role.PREP
+    if w.pos == "ADV" and not _listed(w, _lex().verified_function_words):
+        # An adverb is filler only when the lexicon verifies it changes no condition ("also", "please");
+        # any other ("still", "mostly", "regularly") grades the fact, and a skipped grade is a silent failure.
+        return Role.CONTENT
     if w.pos in _FILLER_POS and not _JOINED.search(w.text):  # a joined word is content, whatever its tag
         return Role.FILLER
     return Role.CONTENT
 
 
 def match(sentence: str, registry: MetricRegistry, language: str | None = None) -> MatchResult:
-    """Shape a sentence into a ``ResolvedCall``, or decline; build the registry under the same ``language``."""
+    """Shape a sentence into a ``ResolvedCall`` deterministically, or decline.
+
+    ``language`` selects the lexicon and spaCy model (default: the active language). Build
+    the registry under the same language (``lexicon.using``): its trigger phrases are split
+    with that language's tokenization.
+    """
     if language is None:
         return _match(sentence, registry)
     with lexicon.using(language):
         return _match(sentence, registry)
 
 
-def _tagged(sentence: str, registry: MetricRegistry) -> tuple[list[_WTok], list[str], list[Role]]:
-    """The sentence's words, their texts and their query roles, with the value-driven role corrections."""
+class _GrammarGuard:
+    """A value resolver that never reads a word the question uses as grammar as a value on its own.
+
+    A pronoun, determiner, auxiliary, preposition, conjunction, particle or numeral (the tags the matcher already
+    computes: ``lexicon.CLOSED_CLASS_POS``) is no value by itself: "love it", "love us" and "love one" bind nothing,
+    whatever a stored value or label spells. Such a word binds only inside a longer span of the question that the
+    resolver reads whole ("Showtime One Network"). Everything else is the wrapped resolver's.
+    """
+
+    def __init__(self, inner: object, words: frozenset[str]) -> None:
+        self._inner = inner
+        self._words = words
+
+    def __getattr__(self, name: str) -> object:
+        attr = getattr(self._inner, name)  # an attribute the wrapped resolver lacks is lacking here too
+        if name not in {"resolve", "resolve_as", "resolve_short_as"}:
+            return attr
+        return lambda span, *args: self._unless_grammar(span, attr(span, *args))
+
+    def _unless_grammar(self, span: list[str], hit: ResolvedValue | None) -> ResolvedValue | None:
+        if hit is not None and hit.n_tokens == 1 and span and normalize_label(span[0]) in self._words:
+            return None
+        return hit
+
+
+def _without_grammar_values(registry: MetricRegistry, wtoks: list[_WTok]) -> MetricRegistry:
+    """``registry`` reading no word the question tags as grammar as a value on its own (see ``_GrammarGuard``)."""
+    words = frozenset(
+        w.text for w in wtoks if w.pos in lexicon.CLOSED_CLASS_POS and not w.in_value and w.text.isalpha()
+    )
+    if not words:
+        return registry
+    guarded = copy.copy(registry)
+    guarded.values = _GrammarGuard(registry.values, words)  # type: ignore[assignment]
+    return guarded
+
+
+def _value_classes_of(registry: MetricRegistry, word: str) -> frozenset[str]:
+    """The classes in which ``word`` alone is a stored value (a one-word hit, never the start of a longer one)."""
+    classes = {p.value_class for m in registry.metrics() for p in m.parameters.values() if p.value_class}
+    resolve_as = getattr(registry.values, "resolve_as", None)
+    out = {h.cls for c in classes if resolve_as and (h := resolve_as([word], c)) and h.n_tokens == 1 and h.cls}
+    hit = registry.values.resolve([word])
+    if hit is not None and hit.n_tokens == 1 and hit.cls:
+        out.add(hit.cls)
+    return frozenset(out)
+
+
+def _class_words_before_values(
+    wtoks: list[_WTok], roles: list[Role], registry: MetricRegistry
+) -> MatchDecline | MetricRegistry:
+    """``registry`` reading no class word beside a value of its class as a value; a decline for one elsewhere.
+
+    A value may be labelled with another class's word (a topic "Genres", a genre "Network"). Right before or after a
+    value of the class it names ("love the genre comedy", "the comedy genre", "the network Starlight") the word names
+    that class: it only says which segment the value is of, and read as a value it would add a condition the question
+    never asked for. Right before or after a word naming the value's own class ("the topic Genres", "the Genres
+    topic") it is that value. Anywhere else ("interested in genre", "the genre <a topic>") it is a class word or a
+    value, and nothing says which: decline. A mark between the two words ("Genres, comedy", "Genres - comedy") lists
+    two values, so it never pairs them. A word of a registered phrase ("genre interest in …") is that phrase.
+    """
+    texts = [w.text for w in wtoks]
+    lemmas = [w.lemma for w in wtoks]
+    in_phrase: set[int] = set()
+    for k in range(len(texts)):
+        if (p := registry.match_at(texts, k, lemmas)) is not None:
+            in_phrase.update(range(k, k + len(p.tokens)))
+    resolve_as = getattr(registry.values, "resolve_as", None)
+
+    def value_in(span: list[str], classes: frozenset[str]) -> bool:
+        return resolve_as is not None and any(resolve_as(span, c) is not None for c in classes)
+
+    words: set[str] = set()
+    for k, w in enumerate(wtoks):
+        if w.in_value or k in in_phrase or roles[k] != Role.CONTENT or not w.text.isalpha():
+            continue
+        named = registry.classes_named_by(w.text)
+        value_of = _value_classes_of(registry, w.text) if named else frozenset()
+        others = named - value_of
+        if not value_of or not others:
+            continue
+        j = k + 1
+        while j < len(texts) and (roles[j] == Role.FILLER or j in in_phrase):  # "genre FANS OF comedy"
+            j += 1
+        p = k - 1
+        while p >= 0 and roles[p] == Role.FILLER:
+            p -= 1
+        # The word and the one beside it are one phrase only with nothing but spaces and filler between them.
+        nxt = j < len(texts) and not any(wtoks[x].sep_after for x in range(k, j))
+        prv = p >= 0 and not any(wtoks[x].sep_after for x in range(p, k))
+        if (nxt and value_in(texts[j:], others)) or (prv and value_in(texts[p : p + 1], others)):
+            words.add(w.text)  # "the genre comedy", "the comedy genre": the word names comedy's class
+            continue
+        if (prv and registry.classes_named_by(texts[p]) & value_of) or (
+            nxt and registry.classes_named_by(texts[j]) & value_of
+        ):
+            continue  # "the topic Genres", "the Genres topic": the value, beside its own class's word
+        return MatchDecline(class_word_reason(w.text, sorted(others), sorted(value_of)))
+    if not words:
+        return registry
+    guarded = copy.copy(registry)
+    guarded.values = _GrammarGuard(registry.values, frozenset(words))  # type: ignore[assignment]
+    return guarded
+
+
+def _match(sentence: str, registry: MetricRegistry) -> MatchResult:
+    """Shape a sentence in the active language (see ``match``).
+
+    Universal grammar (filler, prepositions, conjunctions, negation, superlatives)
+    comes from spaCy POS/dependency tags; the customer's metric phrases and values come
+    from the registry gazetteer and the A-Box value resolver. Honest about structure:
+    an unrecognised content word declines rather than being silently skipped, and
+    values/qualifiers are never folded in — a value resolves to the longest known span
+    and any leftover declines.
+    """
+    if (d := shared_term_decline(sentence, registry.space, registry.phrase_texts(), registry.values)) is not None:
+        return d  # a term two definitions say: whichever one the rest of the question reads, it is a guess
     wtoks = _analyze(sentence, registry.values)
+    registry = _without_grammar_values(registry, wtoks)
+    if (d := _unread_wording(wtoks, registry)) is not None:
+        return d
     texts = [w.text for w in wtoks]
     roles = [_role(w) for w in wtoks]
-    # The A-Box overrules a POS guess for a value ("plus" CCONJ, "us" PRON), only in value position
-    # and never for a DET, or articles bind as values ("a premium plan" → grade='A').
+    cued = _class_words_before_values(wtoks, roles, registry)
+    if isinstance(cued, MatchDecline):
+        return cued
+    registry = cued
+    negated = False
+    for k in range(len(wtoks)):
+        if roles[k] == Role.CONTENT and wtoks[k].pos == "ADV" and not wtoks[k].in_value:
+            # An adverb grades a predicate: one the parser attaches to a verb, or to a copula before the
+            # predicate. A sentence-final one on a copula ("are into X ONLINE") and one attached to a
+            # non-verb ("as WELL as") grade no fact, unless it is a word that grades however it is attached
+            # ("regularly", "mostly", "still", "daily": grading_adverbs.txt, time_words.txt). One right before a
+            # registered phrase grades it however it is tagged ("SLIGHTLY like X", "like" tagged ADP): kept. So does
+            # a two-word one the parser chains onto the phrase ("KIND of like X": kind -> of -> like).
+            head = wtoks[k].head_pos
+            lemmas_k = [w.lemma for w in wtoks]
+            before_phrase = registry.match_at(texts, k + 1, lemmas_k) is not None or (
+                k + 2 < len(wtoks)
+                and wtoks[k].head_text == texts[k + 1]
+                and wtoks[k + 1].head_text == texts[k + 2]
+                and registry.match_at(texts, k + 2, lemmas_k) is not None
+            )
+            if (
+                (head not in ("VERB", "AUX") or (head == "AUX" and k == len(wtoks) - 1))
+                and not _grades(wtoks[k])
+                and not before_phrase
+            ):
+                roles[k] = Role.FILLER
+        negated = negated or wtoks[k].is_neg
+        if negated and roles[k] == Role.CONTENT and wtoks[k].pos == "ADV" and _denial_emphasis_at(texts, k):
+            roles[k] = Role.FILLER  # "don't REALLY use Netflix": an emphasis that grades nothing under a denial
+    for k in range(len(wtoks) - 1):
+        # "just GIVE me …": an adverb opening a request for the answer grades nothing.
+        if wtoks[k].pos == "ADV" and wtoks[k + 1].text in _lex().request_verbs:
+            roles[k] = Role.FILLER
+    lemmas = [w.lemma for w in wtoks]
+    concepts = registry.schema_concepts()
+    # The A-Box is authoritative over spaCy's POS guess for a known entity: a value
+    # the resolver recognises but POS mis-tagged as a function word (plan "plus" tagged
+    # CCONJ, country "us" tagged PRON) is content, not filler — otherwise it is silently
+    # dropped and the query answers a broader question than was asked.
+    #
+    # But only where a value is grammatically expected — otherwise articles and quantifiers
+    # bind as values ("a premium plan" → grade='A', "all members" → region='All'). So a
+    # determiner is never promoted, and another function word only in value position:
+    # right after a preposition ("on plus", "in the us"), or right before the member subject
+    # or a dimension name ("us members", "plus plan").
     for k, role in enumerate(roles):
         if (
             role == Role.FILLER
             and wtoks[k].pos != "DET"
+            # "SHOW tenants that love comedy": a request word opening the question is the request, not a value
+            # of the same spelling ("Show" the genre) right before the member subject.
+            and not (_listed(wtoks[k], _lex().presentation_words) and all(r == Role.FILLER for r in roles[:k]))
             and _in_value_position(k, wtoks, texts, registry)
             and _resolve_at(registry, [texts[k]]) is not None
         ):
             roles[k] = Role.CONTENT
-    # A range/group-by word that is also an attribute preposition ("from", "by") introduces a value after it.
+    # A word that is both a range/group-by word and an attribute preposition ("from", "by")
+    # keeps that role before a number or a dimension name ("from 2010 to 2012", "by country");
+    # before a known value it introduces an attribute ("customers from germany", "tracks by
+    # chico buarque").
     for k, role in enumerate(roles):
         if role not in (Role.RANGE, Role.BY) or not _listed(wtoks[k], _lex().attribute_prepositions):
             continue
         nxt = k + 1
-        while nxt < len(texts) and wtoks[nxt].pos == "DET":
+        while nxt < len(texts) and wtoks[nxt].pos == "DET":  # "from THE usa"
             nxt += 1
         if (
             nxt < len(texts)
@@ -572,34 +1098,12 @@ def _tagged(sentence: str, registry: MetricRegistry) -> tuple[list[_WTok], list[
             and as_number(texts[nxt]) is None
             and (
                 _resolve_at(registry, texts[nxt : nxt + 1]) is not None
-                # "customers FROM Bellevue": after an attribute preposition, a shared value is the member's.
+                # "customers FROM Bellevue": after an attribute preposition, a value the member
+                # shares with a metric is the member's, as after "in".
                 or _member_level_hit(registry, texts[nxt : nxt + 1], attribute_position=True) is not None
             )
         ):
             roles[k] = Role.PREP
-    return wtoks, texts, roles
-
-
-def _match(sentence: str, registry: MetricRegistry) -> MatchResult:
-    """Shape a sentence in the active language (see ``match``).
-
-    Grammar comes from spaCy POS/dependency tags, phrases and values from the registry and A-Box. An
-    unrecognised content word or leftover span declines rather than being silently skipped.
-    """
-    wtoks, texts, roles = _tagged(sentence, registry)
-    result = _shape(registry, wtoks, texts, roles)
-    if not isinstance(result, ResolvedCall):
-        return result
-    return _unread_wording(sentence, wtoks, texts, roles, registry) or _misread(result) or result
-
-
-def _shape(registry: MetricRegistry, wtoks: list[_WTok], texts: list[str], roles: list[Role]) -> MatchResult:
-    """The body of ``_match``: the tagged sentence's call, or a decline."""
-    lemmas = [w.lemma for w in wtoks]
-    concepts = registry.schema_concepts()
-    marked = _grouping_tokens(wtoks, roles)
-    if grouping.shape(marked):  # only the grouping note's new shapes; every other sentence is read as before
-        return grouping.read(marked, lambda clause: _match(clause, registry))
     read = _read_mode(texts)
     if (d := _unsupported_marker_order(wtoks, texts, roles)) is not None:
         return d
@@ -609,28 +1113,41 @@ def _shape(registry: MetricRegistry, wtoks: list[_WTok], texts: list[str], roles
     group_by: str | None = None
     conditions: list[Condition] = []
     exclude_next = False
+    # Negation scope over coordination ("not X and Y"): which kind of negation is open, and
+    # where the last excluded condition ended — see coordination_after_exclusion().
     neg_kind: str | None = None  # "prep" (excluding/except/without/…) or "verbal" (not/never)
     last_excl_end: int | None = None
-    bound_at = 0  # where the last-bound condition's words ended (for a threshold right after it)
     n_seen = (0, 0)  # (conditions, merges) when last_end was set
     merges = 0  # conditions folded into the previous one: a bind that doesn't grow the list
     last_end = -1  # index right after the most recently bound condition
+    bound_at = 0  # where the last-bound condition's words ended (for a threshold right after it)
     by_trigger: set[int] = set()  # indices into conditions of those a registered trigger bound
     saw_subject = False  # a member-noun subject ("customers") seen — enables all-members
-    # Words naming the last condition's concept: a trailing noun restating one ("boxing workout") is redundant.
+    # Schema words naming what the most recent condition is about; a trailing noun that
+    # restates one ("free plan", "toronto studios", "boxing workout") is redundant, not a
+    # dropped qualifier. Recomputed each iteration from the last-bound condition.
     last_concept: set[str] = set()
     pending_verb: _WTok | None = None  # a skipped content verb that may govern the next value
     pending_next = ""  # the word after it (a phrasal particle: "work OUT")
     after_prep = False  # the token just before was an attribute preposition
-    pending_at = -1
+    pending_at = -1  # index of pending_verb
     carried: list[_Phrase] = []  # intensity presets seen before a trigger, for the condition it binds
-    lead_ins: list[tuple[str, int]] = []  # (concept noun before its value, index of the condition to confirm it)
+    # Nouns that named a concept BEFORE its value ("a REVIEW SCORE of 1") — each must be
+    # confirmed by the next condition bound after it (index into conditions), else decline.
+    lead_ins: list[tuple[str, int]] = []
     lead_in_words: set[str] = set().union(*(_lead_in_words(m) for m in registry.metrics()))
     # verb triggers that bound no value — every metric sharing the verb, with where it stood
     bare_triggers: list[tuple[list[FragmentMetric], int]] = []
 
     def coordinated_with_exclusion(start: int) -> bool:
-        """Whether only a CCONJ (so "but" too), no new verb or negation, joins ``start`` to the last exclusion."""
+        """Whether the value at ``start`` is joined to the last exclusion by a conjunction alone.
+
+        A coordinating conjunction with no new verb, auxiliary or negation in between means
+        the negation may cover both values — "excluding the us AND canada", "don't do yoga AND
+        running". A new predicate ("…and DO cycling", "…but ARE in the uk") ends its scope.
+        Read from POS and the matcher's roles, not words: the model gives "and" and "but" the
+        same features, so a contrastive "don't do yoga but running" declines too.
+        """
         if last_excl_end is None or start < last_excl_end:
             return False
         gap = range(last_excl_end, start)
@@ -638,16 +1155,25 @@ def _shape(registry: MetricRegistry, wtoks: list[_WTok], texts: list[str], roles
             (wtoks[k].pos in {"VERB", "AUX"} and not wtoks[k].bare_verb) or roles[k] == Role.EXCLUDE for k in gap
         )
 
+    def heads_bound_value(at: int) -> bool:
+        return at == last_end and at > 0 and wtoks[at - 1].head_text == wtoks[at].text
+
     def emit(cond: Condition, start: int | None = None) -> MatchDecline | None:
-        # Every bind goes through here, so the set/merge invariants apply to all. ``start`` is given only
-        # for a value with no predicate of its own ("... and ESPN"), which an earlier negation may reach.
+        # Every bound condition goes through here, so the set and merge invariants apply to all.
+        # ``start`` is given only for a value with no predicate of its own ("... and ESPN"): the
+        # coordination checks ask whether an earlier negation or intensity reaches it. A condition
+        # bound by its own trigger ("... and WATCH ESPN") starts a new clause, so they don't apply.
         nonlocal exclude_next, pending_verb, merges
         exclude_next, pending_verb = False, None
         if start is not None and cond.polarity is Polarity.INCLUDE and coordinated_with_exclusion(start):
             if neg_kind != "prep":  # "don't do yoga and running": neither, or not both?
                 return MatchDecline("negation over 'X and Y' is ambiguous (neither, or not both?)", final=True)
             cond = Condition(cond.metric, params=cond.params, polarity=Polarity.EXCLUDE)  # "excluding X and Y"
-        if start is not None and conditions and _elides_intensity(conditions[-1], cond, wtoks, last_end, start):
+        if (
+            start is not None
+            and conditions
+            and _elides_intensity(conditions[-1], cond, wtoks, last_end, start, registry.own_words(cond.metric))
+        ):
             # "use Netflix a lot and Hulu": does "a lot" cover Hulu too? Either reading is a guess.
             return MatchDecline("an intensity that may or may not cover the next value", final=True)
         if same_dim_conflict(conditions, cond):
@@ -683,28 +1209,47 @@ def _shape(registry: MetricRegistry, wtoks: list[_WTok], texts: list[str], roles
             conditions[-1], i = threshold
             bound_at = i
             continue
-        # Ranges are tried before the range/ranking declines, which "under"/"more" would hit.
+        # Numeric ranges ("under 25", "between 18 and 34", "more than 2") are tried
+        # before the range/ranking declines, since "under"/"more" otherwise decline.
         range_start = i
         ranged = _try_range(texts, roles, wtoks, i, registry, exclude_next) or _try_comparison(
             texts, roles, i, registry, exclude_next
         )
         if ranged is not None:
             new_conditions, i = ranged
+            if (reason := empty_bounds(new_conditions[0].metric.filters)) is not None:
+                # "aged 30 to 20": no member can satisfy it, so the answer would be a confident zero.
+                return MatchDecline(reason, final=True)
+            if texts[range_start] in _lex().comparisons and _follows_fact(
+                conditions, pending_verb, new_conditions[0], texts[i : i + 1]
+            ):
+                return _temporal_after_fact(texts[range_start])
             if (d := emit(new_conditions[0], range_start)) is not None:
                 return d
             continue
-        if role == Role.DECLINE:
-            # OR and ranking are final; a comparative ("more") may be a range another mode reads.
-            final = wtoks[i].is_or or _listed(wtoks[i], _lex().ranking)
+        if role == Role.DECLINE and (wtoks[i].is_or or registry.match_at(texts, i, lemmas) is None):
+            # (A superlative that starts a registered phrase, an author's "fewest visits", is that phrase.)
+            # OR and ranking are shapes Tier 1 refuses whoever reads them; a comparative ("more")
+            # may still be a range another mode can read.
+            final = wtoks[i].is_or or (_listed(wtoks[i], _lex().ranking) and not _ends_bound_phrase(texts, i))
             return MatchDecline(f"unsupported term {tok!r}", final=final)
         if role == Role.RANGE or tok in _lex().comparisons:
-            return MatchDecline(f"numeric/temporal range not supported here ({tok!r})")
+            # A range Tier 1 cannot bind is refused whoever reads it, unless a threshold is stated for a metric
+            # that has one ("score above 0.7"): the model mode reads that, and its grounder checks the
+            # comparison, the number and the words that state them.
+            reads_threshold = i + 1 < len(texts) and as_number(texts[i + 1]) is not None and _has_threshold(registry)
+            return MatchDecline(f"numeric/temporal range not supported here ({tok!r})", final=not reads_threshold)
         if role == Role.EXCLUDE:
             if wtoks[i].neg_on and any(restates(wtoks[i].neg_on, concept_tokens(m)) for m in registry.metrics()):
-                # "orders that are NOT delivered" negates the order, not the member (schema fact nouns only).
+                # "customers who have orders that are NOT delivered": the negation describes
+                # the order (an order whose status isn't X), not the customer — not an
+                # exclusion of customers. No representation for that here → decline. Only a
+                # schema fact counts: the parser also hangs "who never bought…" on a nearby
+                # value ("customers in alto alegre who never…"), which is not a fact.
                 return MatchDecline(f"negation describes {wtoks[i].neg_on!r}, not the member")
             if exclude_next:
-                # A second negator before a bind ("NOT bought … that WASN'T by X"): one NOT EXISTS can't say it.
+                # A second negator before anything was bound ("NOT bought anything that WASN'T
+                # by X" = only X): a negated negation, which one NOT EXISTS cannot express.
                 return MatchDecline(f"double negation ({tok!r}) is not supported", final=True)
             exclude_next = True
             neg_kind = "prep" if _listed(wtoks[i], _lex().exclusion) else "verbal"
@@ -719,7 +1264,9 @@ def _shape(registry: MetricRegistry, wtoks: list[_WTok], texts: list[str], roles
                 or is_subject(texts[i + 1], registry.space)
             )
         ):
-            # A non-ADP group-by word at the end ("how many EACH") or before the subject ("EACH customer") is skipped.
+            # "how many EACH" ends the sentence: a non-adposition group-by word with nothing after it
+            # groups nothing. "list EACH customer" quantifies the member, not a dimension. Before any
+            # other word it stays a group-by (an unknown dimension declines).
             i += 1
             continue
         if role == Role.BY:
@@ -729,11 +1276,25 @@ def _shape(registry: MetricRegistry, wtoks: list[_WTok], texts: list[str], roles
             group_by, i = result
             continue
         if role == Role.PREP:
-            i += 1
+            i += 1  # attribute introducer ("in"/"on"/"at") — the value after it binds
             after_prep = True
             continue
 
         candidates = _phrase_candidates(registry, texts, wtoks, lemmas, i)
+        if candidates and any(p.is_trigger for p in candidates):
+            # "love" as one segment's trigger and another segment's level word: the question names the first, or
+            # grades a value of the second; nothing here says which.
+            named = {p.metric.name for p in candidates if p.is_trigger}
+            graded = sorted(
+                {
+                    p.metric.name
+                    for p in candidates
+                    if not p.is_trigger and p.metric.name not in named and _entity_param(p.metric) is not None
+                }
+            )
+            if graded:
+                said = " ".join(candidates[0].tokens)
+                return MatchDecline(f"{said!r} names {sorted(named)[0]!r} and is a preset of {graded[0]!r}")
         if candidates and not any(p.is_trigger for p in candidates):
             j = i + len(candidates[0].tokens)
             while j < len(texts) and roles[j] == Role.FILLER:
@@ -746,7 +1307,8 @@ def _shape(registry: MetricRegistry, wtoks: list[_WTok], texts: list[str], roles
                 continue
             after = [p for p in registry.matches_at(texts, j, lemmas) if p.is_trigger]
             if after and {p.metric.name for p in after} & {p.metric.name for p in candidates}:
-                # "REGULARLY tune in to …": an intensity before the verb carries to the condition it binds.
+                # "REGULARLY tune in to …", "have EVER tuned in to …": the intensity comes before
+                # the verb; carry it to the condition the verb binds.
                 prev = wtoks[i - 1] if i > 0 else None
                 if (
                     prev is not None
@@ -755,55 +1317,91 @@ def _shape(registry: MetricRegistry, wtoks: list[_WTok], texts: list[str], roles
                     and roles[i - 1] == Role.FILLER
                     and prev.head_text in candidates[0].tokens
                 ):
-                    # "HARDLY ever watch": an adverb headed by the preset grades it (one headed by the verb doesn't).
+                    # "HARDLY ever watch": an adverb whose head is the preset grades it; never skip it.
+                    # One headed by the verb ("ALSO regularly watch") qualifies the clause, not the level.
                     return MatchDecline(f"{texts[i - 1]!r} qualifies {' '.join(candidates[0].tokens)!r}")
                 carried, i = candidates, j
                 continue
+            # No name or trigger follows: the preset modifies the value after it ("LOVE reality"), so only a
+            # segment that takes a value can be its condition. A segment with no value is a condition only where
+            # the question names it; its level word alone ("love") never selects it.
+            valued = [p for p in candidates if _entity_param(p.metric) is not None]
+            fixed = [p for p in candidates if registry.fixed_value_at(p, texts, j)]
+            if not valued and not fixed:
+                said = " ".join(candidates[0].tokens)
+                return MatchDecline(f"preset {said!r} modifies no condition the question names")
+            if not fixed:  # a fixed segment's value after the phrase is chosen among them below (shared_fixed_value)
+                candidates = valued
         phrase = candidates[0] if candidates else None
         if phrase is not None and any(w.in_value for w in wtoks[i : i + len(phrase.tokens)]):
-            # A trigger word inside a known value ("bought PURCHASED aac audio file") is part of the value.
+            # A trigger word inside a known value is part of the value ("bought PURCHASED aac
+            # audio file": the media type, not the verb) — binding the trigger would cut the
+            # value down to a different, shorter one.
             phrase = None
         if phrase is not None and len(phrase.tokens) == 1 and wtoks[i].pos == "AUX":
-            # A one-word trigger tagged AUX is scaffolding: "do" in "do we have", not "do yoga".
+            # A one-word trigger spaCy tagged as an auxiliary is scaffolding, not the
+            # metric: "do" in "do we have" is AUX, "do" in "do yoga" is VERB. Don't let
+            # the auxiliary fire the metric and then demand a value that isn't there.
             phrase = None
         if phrase is None:
             if role == Role.FILLER:
+                after_prep = prev_prep and wtoks[i].pos == "DET"  # "on THE Starlight": the value still follows "on"
                 i += 1
                 continue
+            if wtoks[i].pos == "ADV" and (d := _adverb_before_trigger(registry, wtoks, texts, i, lemmas)) is not None:
+                return d
             if restates(tok, last_concept):
                 i += 1
                 continue
             if tok in registry.space.dimensions:
                 if _restates_dimension(conditions, tok, last_end, i) or _names_value_of(texts, roles, i, tok, registry):
-                    # "Sao Paulo STATE", "the STATE of CA": a dimension named next to its value restates it.
+                    # "Sao Paulo STATE", "the STATE of CA": the dimension's name next to its own
+                    # value restates the condition; it is not a group-by without "by".
                     i += 1
                     continue
                 return MatchDecline(f"dimension {tok!r} named without 'by' — say 'by {tok}'")
-            # A bare value ("Germany", "jazz") binds by class: a member dimension or that class's metric.
+            # A bare value ("premium", "Germany", "jazz", "Taylor Swift") binds by its
+            # resolved class — to a member dimension (attribute filter) or a metric whose
+            # entity param is that class.
             bound_start = i
             bound = _bind_standalone(texts, roles, i, registry, exclude_next)
             if bound is not None:
                 condition, i = bound
                 if (
                     prev_prep
+                    and as_number(texts[bound_start]) is not None
+                    and _follows_fact(conditions, pending_verb, condition, texts[i : i + 1])
+                ):
+                    # "did yoga IN 2022": a number after the fact's preposition is when the fact happened.
+                    return _temporal_after_fact(texts[bound_start])
+                if (
+                    prev_prep
                     and not condition.metric.name.startswith("attr:")
                     and any(not c.metric.name.startswith("attr:") for c in conditions)
                 ):
-                    # "tracks FROM Amy Winehouse": one track must satisfy both; two conditions could split them.
+                    # "R&B/Soul tracks FROM Amy Winehouse": a preposition hangs a second fact
+                    # value off the first — the SAME track must satisfy both. Two independent
+                    # conditions could be met by different tracks, so decline.
                     return MatchDecline(f"{texts[bound_start]!r} qualifies the previous fact; not supported")
                 if condition.metric.name.startswith("attr:") and pending_verb is not None:
                     if not _verb_states_attribute(pending_verb, pending_next, condition.metric.name, registry.space):
-                        # "customers BILLED in Germany": the verb makes it the invoice's country.
+                        # "customers BILLED in Germany": the verb makes the value a fact of
+                        # another entity (the invoice), not the member's own country —
+                        # filtering the member attribute would answer a different question.
                         return MatchDecline(f"unrecognised predicate {pending_verb.text!r} for {texts[i - 1]!r}")
                 elif pending_verb is not None and not _names_predicate(
                     condition.metric, pending_verb.lemma or pending_verb.text
                 ):
-                    # "who HATE jazz" must not become "listens to"; a verb of the metric's name is its predicate.
+                    # "members who HATE jazz": the value binds a governed metric by class
+                    # alone, but the predicate is a verb no metric declares — answering would
+                    # silently turn "hate" into "listens to". Decline. A verb in the metric's
+                    # own name ("bought" for bought_category) is the author's predicate.
                     return MatchDecline(f"unrecognised predicate {pending_verb.text!r} for {texts[i - 1]!r}")
                 if (d := emit(condition, bound_start)) is not None:
                     return d
                 continue
-            # An exclusion over a bare fact noun ("never logged a single workout") means "has none".
+            # Negated bare existence: "never logged a single workout" — an exclusion over a
+            # bare fact noun (no value, no trigger) means "has none of that fact".
             if exclude_next:
                 neg = _try_fact_existence(wtoks, texts, roles, i, registry)
                 if neg is not None:
@@ -811,7 +1409,8 @@ def _shape(registry: MetricRegistry, wtoks: list[_WTok], texts: list[str], roles
                     if (d := emit(Condition(metric, params={}, polarity=Polarity.EXCLUDE))) is not None:
                         return d
                     continue
-            # A VERB that isn't a registered trigger is skipped (by POS, no verb list).
+            # A VERB that isn't a registered metric trigger is scaffolding ("show",
+            # "pull", "signed up") — skip it (spaCy POS, no verb list).
             if wtoks[i].pos == "VERB":
                 if _listed(wtoks[i], _lex().group_by_verbs) and any(r == Role.BY for r in roles[i + 1 :]):
                     # "BREAK down … by zip code", "GROUPED by country": the group-by's own verb.
@@ -823,25 +1422,33 @@ def _shape(registry: MetricRegistry, wtoks: list[_WTok], texts: list[str], roles
                     pending_next = texts[i + 1] if i + 1 < len(texts) else ""
                 i += 1
                 continue
-            # "any activity": a concept named with no value never narrowed the set.
+            # A trailing noun restating the just-bound concept ("boxing workout",
+            # "toronto studios") is redundant — absorb it rather than decline.
+            # "any activity" / "every plan": an existential quantifier before a schema
+            # concept names it with no value — not a filter, so skip it (no-op), don't
+            # decline. It never narrowed the set, so skipping drops no qualifier.
             if i > 0 and texts[i - 1] in _lex().existential_quantifiers and restates(tok, concepts):
-                if not restates(tok, _whole_concepts(registry)):  # "every YEAR": a word of signup_year, a period
-                    return MatchDecline(f"{tok!r} says when or how often, which Tier 1 can't express", final=True)
                 i += 1
                 continue
-            # A concept noun ahead of its value ("a review score of 1"): unconfirmed, it declines after the loop.
-            if wtoks[i].pos in _NOUN_POS and restates(tok, lead_in_words):
+            # A noun naming a schema concept ahead of its value ("gave a review score of 1")
+            # is held, then checked against what binds next — the mirror of the trailing
+            # restatement above. Not confirmed → declined after the loop, never dropped.
+            if wtoks[i].pos in {"NOUN", "PROPN"} and restates(tok, lead_in_words):
                 lead_ins.append((tok, len(conditions)))
+                after_prep = prev_prep  # "on the NETWORK Starlight": the class word between them, too
                 i += 1
                 continue
             support = _support_noun(wtoks, texts, roles, lemmas, i, registry)
             if support is not None:
+                # "have shown ANY INTEREST IN watching biographies": the noun only carries the
+                # predicate after it; its determiner, when a preset of that predicate, grades it.
                 k, presets = support
                 bare_triggers = [b for b in bare_triggers if b[1] != len(conditions)]  # the support verb
                 carried, i = presets, k
                 continue
-            # Any other unresolved content declines, so it is never silently dropped.
-            return _unrecognised(tok, registry)
+            # Any other unresolved content (a noun like "widgets") is an unknown
+            # metric/value → decline, so noun content is never silently dropped.
+            return _unrecognised(tok, registry, final=heads_bound_value(i))
 
         trigger_at = i
         if (
@@ -860,42 +1467,93 @@ def _shape(registry: MetricRegistry, wtoks: list[_WTok], texts: list[str], roles
             and wtoks[trigger_at].bare_verb
             and coordinated_with_exclusion(trigger_at)
         ):
-            # "didn't watch CNN and WATCH ESPN": the bare verb may share the negated auxiliary, or not.
+            # "didn't watch CNN and WATCH ESPN": a bare verb after a coordinated negation may
+            # share its auxiliary — the negation may cover it, or not.
             return MatchDecline("a negation whose reach over the next verb is unclear", final=True)
         if neg_kind == "prep" and not exclude_next and coordinated_with_exclusion(trigger_at):
-            # "except those who bought auto AND paid with boleto" excludes the PAIR, which needs OR.
+            # "except those who bought auto AND paid with boleto" excludes the PAIR (not
+            # auto OR not boleto) — that needs OR, which a conjunction of conditions can't say.
             return MatchDecline("an exclusion over 'X and Y' needs OR", final=True)
+        if pending_verb is not None and heads_bound_value(pending_at):
+            # The previous value modifies this unresolved word. A later trigger cannot account for it.
+            return MatchDecline(f"unrecognised qualifier {pending_verb.text!r} after a bound value", final=True)
         verb_before = pending_verb is not None and pending_at == trigger_at - 1  # "KEEP getting …"
         i += len(phrase.tokens)
         trigger_end = i
-        as_written = tuple(texts[trigger_at:trigger_end]) == phrase.tokens
-        if (d := _unread_predicate(pending_verb, wtoks, trigger_end, as_written)) is not None:
-            return d
+        if pending_verb is not None and not _confirmed_by_trigger(pending_verb, verb_before, phrase.metric, registry):
+            # "RECRUITED members love chess", "members recruited love chess": a content verb no metric declares,
+            # which the trigger does not take in, is what the question says too; answering would drop it. Right
+            # before the trigger it grades that fact itself, so no other mode may read it either (as "KEEP getting").
+            return MatchDecline(f"unrecognised predicate {pending_verb.text!r}", final=verb_before)
         pending_verb = None  # a registered trigger is the predicate
-        # A preset between trigger and value ("watch A LOT OF CNN"), per metric so the value can still choose.
-        lead, i = _predicate_preset(registry, candidates, carried, texts, lemmas, i)
+        # "been shown ANY Panera ads", "watch A LOT OF CNN": an intensity preset between the
+        # trigger and its value belongs to the same condition. Kept per metric, so the value
+        # can still choose between metrics that share the trigger.
+        trigger_metrics = {p.metric.name for p in candidates}
+        # Only a condition that reads a value takes the preset after its trigger: after a named segment with no
+        # value ("movie fans INTERESTED IN travel") the preset leads the next value, so it is left for that one.
+        takes_value = any(_entity_param(p.metric) is not None for p in candidates)
+        lead = [
+            p
+            for p in (registry.matches_at(texts, i, lemmas) if takes_value else [])
+            if p.preset and p.metric.name in trigger_metrics
+        ]
+        if lead:
+            if phrase.preset and not phrase.is_trigger:
+                # "SOMETIMES LOVE comedy": two level words lead one value, and nothing says which sets the level.
+                said = f"{' '.join(phrase.tokens)!r} and {' '.join(lead[0].tokens)!r}"
+                return MatchDecline(f"two level words, {said}, lead one value", final=True)
+            i += len(lead[0].tokens)
+        elif carried:
+            lead = [p for p in carried if p.metric.name in trigger_metrics]
         carried = []
         selected = registry.shared_fixed_value(candidates, texts, roles, i)
         if isinstance(selected, MatchDecline):
             return selected
+        fixed_named = selected[1] > i  # a fixed segment's own value follows the phrase: it names the segment
         candidates, i = selected
         phrase = candidates[0]
         value_from = i
         entity = _entity_param(phrase.metric)
         polarity = Polarity.EXCLUDE if exclude_next else Polarity.INCLUDE
         exclude_next = False
+        chosen: str | None = None
+        # Several segments share the phrase ("interested in" on a genre, a topic and a channel segment), so the
+        # value after it chooses. A descriptive word of exactly one of them right before the value ("interested in
+        # GENRE harbor") names that one: the word, the value and the phrase are one condition, of its class.
+        if (
+            entity is not None
+            and len({p.metric.name for p in candidates if _entity_param(p.metric)}) > 1
+            and (chosen := _named_before_value(texts, roles, i, registry, candidates)) is not None
+        ):
+            candidates = [p for p in candidates if p.metric.name == chosen]
+            phrase, entity = candidates[0], _entity_param(candidates[0].metric)
         if entity is not None:
             expected = tuple(p.metric.parameters[e].value_class for p in candidates if (e := _entity_param(p.metric)))
             descriptive = frozenset().union(*(registry.vocabulary(p.metric) for p in candidates))
-            resolved, i = _read_value(texts, roles, i, registry, expected, descriptive)
+            if chosen is not None:
+                descriptive |= registry.own_words(phrase.metric)  # the word that named it is not the value
+            in_classes: list[tuple[str, str]] = []
+            resolved, i = _read_value(texts, roles, i, registry, expected, descriptive, in_classes)
+            if resolved is None and _nominal_trigger_then_preposition(wtoks, roles, trigger_end, phrase):
+                # "members with genre INTEREST IN mystery": the noun trigger takes its object through a preposition
+                # that is part of the noun phrase, not an attribute marker; the value is what follows it.
+                resolved, i = _read_value(texts, roles, value_from + 1, registry, expected, descriptive, in_classes)
             if resolved is None and _names_last_value(
                 phrase, lead, conditions, polarity, roles, range(bound_at, trigger_at)
             ):
                 # "a YouTube APP AFFINITY above 0.8": a trigger after its value names the same condition.
                 bound_at = i
                 continue
+            said = f"preset {phrase.preset!r}" if phrase.preset else repr(" ".join(phrase.tokens))
+            if resolved is None and (ambiguous := _ambiguity(candidates, in_classes)) is not None:
+                # "interested in harbor", a genre and a topic: either segment takes it and nothing says which. Telling
+                # them apart is the question's intent, which Tier 1 does not guess: decline, saying why.
+                return MatchDecline(ambiguous)
             if resolved is None:
-                # No value: a noun restating the fact ("follow a coach at all") means ANY, so bind existence.
+                # No value followed the trigger. If a trailing noun restates the metric's
+                # own fact ("follow a coach at all"), it means ANY — bind existence (join,
+                # no value filter). Otherwise the value is genuinely missing → decline.
                 existence = _try_fact_existence(
                     wtoks, texts, roles, i, registry, phrase.metric, negated=polarity is Polarity.EXCLUDE
                 )
@@ -905,15 +1563,23 @@ def _shape(registry: MetricRegistry, wtoks: list[_WTok], texts: list[str], roles
                         return d
                     continue
                 if len(phrase.tokens) == 1 and wtoks[trigger_at].pos == "VERB":
-                    # A bare verb trigger with no value ("never LOGGED a workout"): step past it.
+                    # A bare verb trigger with no value of its own ("never DONE anything in
+                    # nyc", "never LOGGED a single workout") is just the clause's verb: step
+                    # past it and let the rest bind (negated existence, attributes). It is a
+                    # declared predicate, so it is not an unknown verb.
                     i = trigger_at + 1
                     exclude_next = polarity is Polarity.EXCLUDE
-                    # A LATER condition must bind that fact, or "members who follow" would mean all members.
+                    # ...but only if a LATER condition binds that same fact; checked after
+                    # the loop, so "members who follow" never silently becomes all members.
                     sharing = list({p.metric.name: p.metric for p in candidates}.values())
                     bare_triggers.append((sharing, len(conditions)))
                     continue
-                return _missing_value(texts, value_from, expected, phrase.metric, registry)
-            # The value's class picks among metrics sharing the phrase; else the class guard decides.
+                takers = sorted({p.metric.name for p in candidates if _entity_param(p.metric)})
+                if value_from < len(texts) and set(expected) & set(getattr(registry.values, "capped", ())):
+                    return _unrecognised(texts[value_from], registry)  # a capped class may simply not hold it
+                return MatchDecline(f"{', '.join(map(repr, takers))} expects a value that resolves to a known entity")
+            # The value decides between metrics that share the phrase: keep the one whose entity
+            # parameter is the value's class. None or several -> fall through to the class guard.
             fits = [
                 p
                 for p in candidates
@@ -921,15 +1587,24 @@ def _shape(registry: MetricRegistry, wtoks: list[_WTok], texts: list[str], roles
                 and resolved.cls
                 and p.metric.parameters[e].value_class == resolved.cls
             ]
-            # Spellings on one metric ("keep getting" / "keeps getting") are not rivals.
+            if len(rivals := sorted({p.metric.name for p in fits})) > 1:
+                # A level word or a trigger two segments share, before a value both take ("follow travel"): nothing
+                # in the phrase says which segment it is, so binding the first registered would be a guess.
+                return MatchDecline(f"{said} could modify {rivals[0]!r} or {rivals[1]!r}")
+            # Spellings of one phrase on the same metric ("keep getting" / "keeps getting") are
+            # not rivals: the choice is between metrics.
             if len({p.metric.name for p in fits}) > 1:
                 return MatchDecline("a shared phrase and value name several segments", final=True)
             if len(candidates) > 1 and fits:
                 phrase, entity = fits[0], _entity_param(fits[0].metric)
             param = phrase.metric.parameters[entity]
-            # Class guard: a value of another class ("play Bad Bunny" under genre) re-routes to that class's metric.
+            # Class guard: if the value's A-Box class contradicts the triggered param's
+            # class ("play Bad Bunny" → an artist under a genre trigger), re-route to the
+            # metric whose param is that class rather than writing it to the wrong column.
             if param.value_class and resolved.cls and resolved.cls != param.value_class:
-                # A preset's bindings belong to THIS metric's params; re-routing would silently drop them.
+                # A preset's bindings belong to THIS metric's params; they can't carry onto a
+                # different metric, so re-routing by class would silently drop them. Decline
+                # rather than answer a preset phrase ("fanatics about …") without its preset.
                 if phrase.preset and phrase.metric.presets.get(phrase.preset):
                     return MatchDecline(f"preset {phrase.preset!r} cannot apply to a {resolved.cls} value")
                 hit = registry.metric_for_class(resolved.cls)
@@ -941,9 +1616,28 @@ def _shape(registry: MetricRegistry, wtoks: list[_WTok], texts: list[str], roles
                 if restates(head, own_words) and not restates(
                     head, registry.vocabulary(metric) | concept_tokens(metric)
                 ):
-                    # "watch SCIENCE and tech SHOWS": the head noun names this metric's values, so don't re-route.
+                    # "watch SCIENCE and tech SHOWS": the value's head noun names the triggered
+                    # metric's kind of value, so the class match is a near-miss name, not a re-route.
                     return MatchDecline(
                         f"{resolved.value!r} is a {resolved.cls}, but {head!r} names a {param.value_class}"
+                    )
+                if phrase.preset is None and not restates(head, registry.vocabulary(metric) | concept_tokens(metric)):
+                    # A segment's own name or declared trigger ("buy from", "study") sits right before a value of
+                    # another class and nothing in the question names that class ("science CONTENT"): the question
+                    # said that relation, so the value binds only to a segment that declares it. Re-routing by class
+                    # would answer another relation ("members who study Chess" as the members who like Chess).
+                    takers = sorted({p.metric.name for p in candidates if _entity_param(p.metric)})
+                    taking = sorted(
+                        {
+                            cls
+                            for p in candidates
+                            if (e := _entity_param(p.metric)) and (cls := p.metric.parameters[e].value_class)
+                        }
+                    )
+                    return MatchDecline(
+                        f"{' '.join(phrase.tokens)!r} belongs to {', '.join(takers)} (a value of {', '.join(taking)}); "
+                        f"{resolved.value!r} is a {resolved.cls}",
+                        final=True,
                     )
                 bound = Condition(metric, params={param_name: resolved.value}, polarity=polarity)
                 if (d := emit(bound)) is not None:
@@ -958,16 +1652,25 @@ def _shape(registry: MetricRegistry, wtoks: list[_WTok], texts: list[str], roles
                     return MatchDecline(f"{texts[trigger_end]!r} does not apply to {phrase.metric.name!r}")
                 params = {**phrase.metric.presets.get(own.preset or "", {}), **params}
             if params.get(entity, resolved.value) != resolved.value:
+                # The preset already binds this parameter to another value: the question says two things.
                 return MatchDecline(
                     f"{resolved.value!r} conflicts with preset {phrase.preset!r} ({entity}={params[entity]!r})"
                 )
             params[entity] = resolved.value
             value_at = i - resolved.n_tokens
+            if (phrase.preset or lead) and any(
+                wtoks[k].pos == "CCONJ" or any(p.preset for p in registry.matches_at(texts, k, lemmas))
+                for k in range(value_from, value_at)
+            ):
+                # "love it AND LIKE travel": a conjunction or another level word stands between the level word and
+                # the value read for it, so the level is not that value's.
+                return MatchDecline(f"{texts[trigger_at]!r} does not grade {resolved.value!r}", final=True)
             vocab = registry.vocabulary(phrase.metric)
             descriptive = vocab | concept_tokens(phrase.metric)
 
             def skippable(k: int, words: frozenset[str] = descriptive) -> bool:
-                # A conjunction ends this condition: a preset after it belongs to the next one.
+                # A conjunction ends this condition: a preset after it ("jazz AND skeptical of rock")
+                # belongs to the next condition, never to this one.
                 if wtoks[k].pos == "CCONJ":
                     return False
                 return roles[k] == Role.FILLER or restates(texts[k], words)
@@ -1002,7 +1705,8 @@ def _shape(registry: MetricRegistry, wtoks: list[_WTok], texts: list[str], roles
                     phrase.metric, params, wtoks, texts, trigger_at - 1, trigger_at, False, vocab
                 )
             if dropped is None and i < len(wtoks) and wtoks[i].pos == "ADV" and not wtoks[i].in_value:
-                # An adverb right after the value modifies it too ("use STARZ regularly").
+                # An adverb right after the value modifies it ("use STARZ regularly"); if it is
+                # not one of the metric's presets it would be skipped as filler — same rule.
                 dropped = _dropped_qualifier(phrase.metric, params, wtoks, texts, i, i + 1, False, vocab)
             if dropped is not None:
                 return dropped
@@ -1012,20 +1716,30 @@ def _shape(registry: MetricRegistry, wtoks: list[_WTok], texts: list[str], roles
             ) is not None:
                 return d
             continue
-        params = dict(phrase.metric.presets.get(phrase.preset, {})) if phrase.preset else {}
+        if phrase.preset and not fixed_named:
+            # A segment with no value is named by its name, a synonym or a trigger, never by a level word alone.
+            return MatchDecline(f"preset {phrase.preset!r} alone does not name {phrase.metric.name!r}")
+        # "LOVE podcast fans": a preset carried to the segment named right after it sets that segment's level.
+        own = next((p for p in lead if p.metric.name == phrase.metric.name and p.preset), None)
+        params = dict(phrase.metric.presets.get(own.preset, {})) if own is not None and own.preset else {}
+        if fixed_named and phrase.preset and not params:  # "LOVE reality": the level word beside the fixed value
+            params = dict(phrase.metric.presets.get(phrase.preset, {}))
         if (d := emit(Condition(phrase.metric, params=params, polarity=polarity))) is not None:
             return d
 
     if exclude_next:
         return MatchDecline("an exclusion ('not' / 'excluding') with nothing to exclude")
     if pending_verb is not None and not _listed(pending_verb, _lex().attribute_verbs):
-        # An unconfirmed content verb ("did each country SPEND") would be dropped; "SIGNED UP" restates membership.
+        # A content verb nothing after it confirmed ("how much did each country SPEND"): its
+        # meaning would be dropped, answering a different question — decline. A member verb
+        # ("customers in Germany who SIGNED UP") only restates membership, so nothing is lost.
         return MatchDecline(f"unrecognised predicate {pending_verb.text!r}")
     for word, at in lead_ins:
         if at >= len(conditions) or not restates(word, _lead_in_words(conditions[at].metric)):
             return MatchDecline(f"unrecognised term {word!r}")
     for metrics, start in bare_triggers:
-        # A verb shared by metrics ("watch") is satisfied by a later condition on ANY of them.
+        # A verb shared by several metrics ("watch" for genre and network) is satisfied by a
+        # later condition on ANY of them — whichever the value chose.
         tables = {j.table for m in metrics for j in m.joins}
         if not any(tables & {j.table for j in c.metric.joins} for c in conditions[start:]):
             return MatchDecline(f"{metrics[0].name!r} has no value and nothing after it binds that fact")
@@ -1033,61 +1747,12 @@ def _shape(registry: MetricRegistry, wtoks: list[_WTok], texts: list[str], roles
         return MatchDecline("no known metric in the sentence")
     if group_by is not None and read is Read.MEMBERS:
         read = Read.COUNT  # a bare "by <dimension>" means a count per group
-    return ResolvedCall(space=registry.space, conditions=tuple(conditions), read=read, group_by=group_by)
-
-
-def _unrecognised(tok: str, registry: MetricRegistry) -> MatchDecline:
-    """The decline for a word nothing resolves; it may be a value a capped value read left out."""
-    if getattr(registry.values, "capped", ()):
-        return MatchDecline(f"too many values to recognise {tok!r}: the value index is capped")
-    return MatchDecline(f"unrecognised term {tok!r}")
-
-
-def _missing_value(
-    texts: list[str], at: int, expected: tuple[str, ...], metric: FragmentMetric, registry: MetricRegistry
-) -> MatchDecline:
-    """The decline for a trigger whose value resolves to nothing; a capped class may simply not hold it."""
-    if at < len(texts) and set(expected) & set(getattr(registry.values, "capped", ())):
-        return _unrecognised(texts[at], registry)
-    return MatchDecline(f"{metric.name!r} expects a value that resolves to a known entity")
-
-
-def _grouping_tokens(wtoks: list[_WTok], roles: list[Role]) -> list[grouping.Token]:
-    """Each word as the grouping reader sees it; a word inside a known value is only ever a word."""
-    out: list[grouping.Token] = []
-    for w, role in zip(wtoks, roles, strict=True):
-        raw = w.raw or w.text
-        if w.in_value:
-            out.append(grouping.Token(raw, grouping.Mark.WORD, value=True))
-            continue
-        tail = raw.rstrip("?!.,;:")
-        opens, closes = len(raw) - len(raw.lstrip("(")), len(tail) - len(tail.rstrip(")"))
-        if w.is_or:
-            mark = grouping.Mark.OR
-        elif role == Role.EXCLUDE:
-            mark = grouping.Mark.NOT
-        elif w.pos == "CCONJ":
-            mark = grouping.Mark.AND if w.text in _lex().list_joiners else grouping.Mark.BUT
-        else:
-            mark = grouping.Mark.WORD
-        out.append(grouping.Token(raw, mark, opens, closes, contrast=_listed(w, _lex().exclusion)))
-    return out
-
-
-def _predicate_preset(
-    registry: MetricRegistry,
-    candidates: list[_Phrase],
-    carried: list[_Phrase],
-    texts: list[str],
-    lemmas: list[str],
-    i: int,
-) -> tuple[list[_Phrase], int]:
-    """Presets next to a trigger belong only to candidates for that predicate."""
-    names = {p.metric.name for p in candidates}
-    lead = [p for p in registry.matches_at(texts, i, lemmas) if p.preset and p.metric.name in names]
-    if lead:
-        return lead, i + len(lead[0].tokens)
-    return [p for p in carried if p.metric.name in names], i
+    group_join = registry.space.dimension_joins.get(group_by) if group_by else None
+    if group_join is not None and any(j.table == group_join.table for c in conditions for j in c.metric.joins):
+        # "do yoga by studio_city" would group by every workout's city, not the yoga one's.
+        return MatchDecline(f"grouping by {group_by!r} is not tied to the row a condition matched", final=True)
+    call = ResolvedCall(space=registry.space, conditions=tuple(conditions), read=read, group_by=group_by)
+    return replace(call, elliptical=needs_earlier_turn(call, names_member=saw_subject))
 
 
 def _licenses_value(phrase: _Phrase, texts: list[str], roles: list[str], i: int, registry: MetricRegistry) -> bool:
@@ -1107,7 +1772,7 @@ def _phrase_candidates(
     if (
         candidates
         and texts[i] != candidates[0].tokens[0]
-        and wtoks[i].pos in _NOUN_POS
+        and wtoks[i].pos in ("NOUN", "PROPN")
         and lexicon.base_form(texts[i]) != lexicon.base_form(candidates[0].tokens[0])
     ):
         # "health SHOWS" is a noun; it reaches the verb trigger "shown" only through the
@@ -1121,12 +1786,33 @@ def _phrase_candidates(
     return candidates
 
 
+def _follows_fact(conditions: list[Condition], pending_verb: _WTok | None, cond: Condition, after: list[str]) -> bool:
+    """Whether ``cond`` (a member-level filter) is read right after a fact, with no predicate of its own.
+
+    A member attribute bound straight after a fact condition ("did yoga in 2022") is read as the
+    fact's time (its own row's date), which the matcher cannot place. Two things say the value is
+    the member's attribute instead: a pending verb ("signed up in 2022"), or the dimension's own
+    name right after the value ("before 2023 SIGNUP").
+    """
+    if not (conditions and conditions[-1].metric.joins and not cond.metric.joins and pending_verb is None):
+        return False
+    dimension = cond.metric.name.split(":", 1)[-1]
+    return not any(restates(word, set(identifier_words(dimension))) for word in after)
+
+
+def _temporal_after_fact(word: str) -> MatchDecline:
+    return MatchDecline(f"{word!r} after a fact is its time, which Tier 1 cannot place", final=True)
+
+
 def _support_noun(
     wtoks: list[_WTok], texts: list[str], roles: list[str], lemmas: list[str], i: int, registry: MetricRegistry
 ) -> tuple[int, list[_Phrase]] | None:
-    """(trigger index, presets) for a noun carrying the trigger ("any INTEREST IN watching"), else None.
+    """A noun that only carries the trigger after it: (trigger index, its presets), else None.
 
-    Any modifier but a determiner that is a preset ("a STRONG interest") would grade by a guess, so None.
+    "shown any INTEREST IN watching X": a noun followed by an adposition and a metric trigger,
+    modified by nothing but a determiner that is a preset of that trigger's metric. Any other
+    modifier ("a STRONG interest") or no preset at all would grade the predicate by a guess, so
+    None (the caller declines). Read from POS and the registry, not from a list of nouns.
     """
     # Bounds first: a preset may be the question's last word, so ``i`` may be past the end.
     if i + 2 >= len(texts) or wtoks[i].pos != "NOUN" or wtoks[i + 1].pos != "ADP":
@@ -1168,7 +1854,11 @@ def _names_value_of(texts: list[str], roles: list[str], i: int, dim: str, regist
 def _parse_group_by(
     texts: list[str], i: int, registry: MetricRegistry, group_by: str | None
 ) -> tuple[str, int] | MatchDecline:
-    """Handle "by <dimension>"; the longest run of words that joins to a dimension wins ("signup year")."""
+    """Handle "by <dimension>"; return (dimension, next_index) or a decline.
+
+    A dimension name may be multiple words ("by signup year" → the ``signup_year``
+    dimension) — the longest token run that joins to a declared dimension wins.
+    """
     if i + 1 >= len(texts):
         return MatchDecline("'by' with no dimension")
     if group_by is not None:
@@ -1182,13 +1872,35 @@ def _parse_group_by(
     if dim is None:
         return MatchDecline(f"unknown dimension {texts[i + 1]!r}")
     nextt = i + 1 + consumed
-    # A second dimension ("by region and segment") is not supported: decline, don't drop it.
+    # A conjoined/adjacent second dimension ("by region and segment") is a
+    # multi-dimension group-by we don't support — decline, don't silently drop it.
     nxt = texts[nextt] if nextt < len(texts) else None
     if nxt is not None and (
         nxt in _lex().list_joiners or nxt in registry.space.dimensions or is_subject(nxt, registry.space)
     ):
         return MatchDecline("more than one group-by is not supported", final=True)
     return dim, nextt
+
+
+def _names_last_value(
+    phrase: _Phrase, lead: list[_Phrase], conditions: list[Condition], polarity: Polarity, roles: list[str], gap: range
+) -> bool:
+    """Whether a trigger with no value after it names the value just bound to its own metric."""
+    if lead or phrase.preset or not conditions:
+        return False
+    last = conditions[-1]
+    return (
+        last.metric.name == phrase.metric.name
+        and last.polarity is polarity
+        and all(roles[k] == Role.FILLER for k in gap)
+    )
+
+
+def _unrecognised(tok: str, registry: MetricRegistry, final: bool = False) -> MatchDecline:
+    """The decline for a word nothing resolves; it may be a value a capped value read left out."""
+    if getattr(registry.values, "capped", ()):
+        return MatchDecline(f"too many values to recognise {tok!r}: the value index is capped", final=final)
+    return MatchDecline(f"unrecognised term {tok!r}", final=final)
 
 
 def _threshold_after(
@@ -1205,7 +1917,11 @@ def _try_threshold(texts: list[str], i: int, cond: Condition) -> tuple[Condition
 
     The bound must be the operator the metric declares ("above" for ``score > :minScore``), else the
     question declines: a threshold is never bent to fit. None when nothing here is a threshold for ``cond``.
+    Only a metric whose value is an ENUM target binds here; an ENTITY metric's stated threshold stays with the
+    model mode, whose grounder checks the comparison, the number and the words that state them.
     """
+    if not any(p.type is ParamType.ENUM for p in cond.metric.parameters.values()):
+        return None
     op, j = None, i
     for phrase, bound_op in sorted(_lex().range.bounds.items(), key=lambda kv: -len(kv[0])):
         if tuple(texts[i : i + len(phrase)]) == phrase:
@@ -1225,24 +1941,15 @@ def _try_threshold(texts: list[str], i: int, cond: Condition) -> tuple[Condition
     return Condition(metric, params={**cond.params, name: texts[j]}, polarity=cond.polarity), j + 1
 
 
-def _names_last_value(
-    phrase: _Phrase, lead: list[_Phrase], conditions: list[Condition], polarity: Polarity, roles: list[str], gap: range
-) -> bool:
-    """Whether a trigger with no value after it names the value just bound to its own metric."""
-    if lead or phrase.preset or not conditions:
-        return False
-    last = conditions[-1]
-    return (
-        last.metric.name == phrase.metric.name
-        and last.polarity is polarity
-        and all(roles[k] == Role.FILLER for k in gap)
-    )
-
-
 def _try_comparison(
     texts: list[str], roles: list[str], i: int, registry: MetricRegistry, exclude: bool
 ) -> tuple[list[Condition], int] | None:
-    """Bind "before/after/since/until <value>" to the value's member-level dimension, else None."""
+    """Bind "before/after/since/until <value>" to the dimension the value belongs to.
+
+    The value must resolve to a member-level dimension class ("2022" -> signup_year); the
+    preposition supplies the operator. A value that resolves to nothing, or to a join /
+    non-member dimension, returns None so the caller declines (honest, no silent bind).
+    """
     op = _lex().comparisons.get(texts[i])
     if op is None:
         return None
@@ -1263,14 +1970,16 @@ def _try_comparison(
     raw = resolved.value
     value: object = int(raw) if isinstance(raw, str) and raw.isdigit() else raw
     if not isinstance(value, int | float) or isinstance(value, bool):
-        # "before premium": only a number (a year, a count) has a before/after.
+        # "before premium": ordering a category is meaningless — only a number (a year, a
+        # count) has a before/after.
         return None
     metric = FragmentMetric(name=f"attr:{resolved.cls}", filters=(Filter(column, op, value=value),))
     cond = Condition(metric, params={}, polarity=Polarity.EXCLUDE if exclude else Polarity.INCLUDE)
     return [cond], j + resolved.n_tokens
 
 
-# Pre-nominal modifiers between a negation and its fact noun ("a single", "any"), skipped by tag.
+# POS of pre-nominal modifiers ("a single", "even one", "any") that sit between a negation
+# and the fact noun it scopes — skipped structurally (by tag), not by a word list.
 _MODIFIER_POS = {"DET", "NUM", "ADJ"}
 
 
@@ -1283,11 +1992,24 @@ def _try_fact_existence(
     hint: FragmentMetric | None = None,
     negated: bool = True,
 ) -> tuple[FragmentMetric, int] | None:
-    """Bind a bare fact noun ("never logged a workout") as that fact's existence: (metric, next index) or None."""
+    """Bind a bare fact noun as existence of that fact (no value filter).
+
+    An adjective before the noun is skipped only under a negation, where it stresses the denial
+    ("never logged a SINGLE workout"); in a positive one it narrows the fact ("watch GOOD shows")
+    and binding bare existence would drop it.
+
+    "never logged a single workout" (negated, no trigger) and "follows a coach" (a trigger
+    with no value) both name the fact without a value. Skip the pre-nominal modifiers ("a
+    single") by their POS (not a word list), map the noun to its metric — ``hint`` when a
+    trigger already chose it, else by the fact noun — and bind that metric's join as
+    existence. Returns (metric, next index) or None.
+    """
     j = i
     while j < len(texts) and (roles[j] == Role.FILLER or wtoks[j].pos in _MODIFIER_POS):
-        # A value, number, ranking/range/exclusion word ("the MOST tracks") or a non-negated ADJ ("GOOD
-        # shows") qualifies the fact; under negation an ADJ only stresses the denial ("a SINGLE workout").
+        # Skip only a modifier that carries nothing ("a", "single"). One that is a known
+        # value ("latin tracks"), a number ("3 tracks"), or a superlative / ranking / range /
+        # exclusion word ("the MOST tracks") qualifies the fact — binding bare existence
+        # would silently drop it, so leave it to the rules that read it (or decline).
         if roles[j] != Role.FILLER and (
             wtoks[j].pos == "NUM"
             or roles[j] in (Role.DECLINE, Role.EXCLUDE, Role.RANGE)
@@ -1296,8 +2018,10 @@ def _try_fact_existence(
         ):
             return None
         j += 1
-    # The fact must be a NOUN: a verb spelling a fact table ("did not ORDER seafood") is the predicate.
-    if j >= len(texts) or wtoks[j].pos not in _NOUN_POS:
+    # The negated fact must be a NOUN ("never logged a workout"). A verb that merely
+    # spells a fact table ("did not ORDER seafood") is the predicate; the value after it
+    # carries the exclusion, so it must not become "has no order at all".
+    if j >= len(texts) or wtoks[j].pos not in {"NOUN", "PROPN"}:
         return None
     if hint is not None:
         metric = hint if restates(texts[j], concept_tokens(hint)) else None
@@ -1305,7 +2029,8 @@ def _try_fact_existence(
         metric = registry.metric_for_fact(texts[j])
     if metric is None:
         return None
-    # "never gave a review score OF 1": the noun leads in to a value of the fact, not "no reviews at all".
+    # "never gave a review score OF 1": a value of this very fact follows the noun, so the
+    # noun is a lead-in to that value ("no review scored 1"), not "has no reviews at all".
     k = j + 1
     while k < len(texts) and (roles[k] in (Role.FILLER, Role.PREP) or restates(texts[k], _lead_in_words(metric))):
         k += 1
@@ -1314,7 +2039,9 @@ def _try_fact_existence(
         rv = _resolve_at(registry, texts[k : _content_end(texts, roles, k, registry)])
         if rv is not None and rv.cls == metric.parameters[param].value_class:
             return None
-    # A trailing "in <value>" filters the SAME fact join ("no workouts in mumbai"), not dropped.
+    # Co-locate a trailing "in <value>" ("no workouts in mumbai" -> NOT EXISTS a workout
+    # whose studio_city is mumbai) so the location qualifier is not dropped. The value must
+    # be a dimension on the SAME fact join.
     end, filters = j + 1, ()
     k = end
     while k < len(texts) and roles[k] == Role.PREP:
@@ -1333,13 +2060,21 @@ def _try_fact_existence(
 
 
 def _inflects(w: _WTok, word: str) -> bool:
-    """Whether ``w`` is ``word`` or its inflection, by lemma or ``same_word`` (the ADJ participle "aged")."""
+    """Whether token ``w`` is ``word`` or a regular inflection of it ("ages", "aged").
+
+    The lemma covers what spaCy tags as a verb; the suffix rule covers the participle it
+    tags as an adjective ("aged 20-30" → lemma "aged"). Suffixes come from the lexicon.
+    """
     t = w.text
     return w.lemma == word or t == word or lexicon.same_word(t, word)
 
 
 def _numeric_dimension_at(wtoks: list[_WTok], i: int, space: MemberSpace) -> tuple[str, int] | None:
-    """The numeric dimension the tokens at ``i`` name by its words ("aged" -> age), and its length."""
+    """The numeric dimension the tokens at ``i`` name, and how many tokens that took.
+
+    Matched by the dimension's own name words or their inflections ("aged" -> age,
+    "lifetime spend" -> lifetime_spend); the longest name wins.
+    """
     best: tuple[str, int] | None = None
     for name in space.numeric:
         if name not in space.dimensions:
@@ -1355,14 +2090,23 @@ def _numeric_dimension_at(wtoks: list[_WTok], i: int, space: MemberSpace) -> tup
 def _try_range(
     texts: list[str], roles: list[str], wtoks: list[_WTok], i: int, registry: MetricRegistry, exclude: bool
 ) -> tuple[list[Condition], int] | None:
-    """A numeric range at ``i`` ("over N", "N-M", "N+"): ``([condition], next index)`` or None.
+    """Recognise a numeric range at ``i`` and bind it to the dimension its value belongs to.
 
-    The column must be stated ("age over 40", "between 2021 and 2023"); a bare "over 40" or "twenty" declines.
+    Handles "over/above N", "under/below N", "more/less than N", "at least/most N",
+    "between N and M", "N to M", "N-M", "N+", and exact "N exactly". The column must be
+    stated: either the sentence names a numeric dimension ("age over 40", "aged 30",
+    "lifetime spend under 500") or the number is itself a known value of a dimension
+    ("between 2021 and 2023" -> signup_year). A bare number is never assumed to mean "the
+    only numeric dimension" — "over 40" alone declines. Spelled-out NUM words decline.
+    Returns ``([one condition], next_index)`` or None.
     """
 
     def num(k: int) -> bool:
         return k < len(texts) and as_number(texts[k]) is not None
 
+    # A numeric dimension named right before its range is a lead-in that says which column
+    # the range binds to ("premium over 1000", "age over 40", "aged 30" by lemma) — any
+    # declared numeric dimension works, matched by its name words, never a fixed word.
     space = registry.space
     named = _numeric_dimension_at(wtoks, i, space)
     named_dim = named[0] if named else None
@@ -1371,6 +2115,7 @@ def _try_range(
         i += named[1]
 
     def ranged(bounds: list[tuple[Op, str]], nxt: int) -> tuple[list[Condition], int] | None:
+        """Build a single range condition, picking the column from the first bound's value."""
         if named_dim is not None:
             column = space.dimensions[named_dim]
         else:
@@ -1383,11 +2128,11 @@ def _try_range(
         return [range_condition(column, nums, exclude)], nxt
 
     t = texts[i]
-    compact = re.fullmatch(r"(\d+)-(\d+)", t)
+    compact = re.fullmatch(r"(\d+)-(\d+)", t)  # "25-34"
     if compact:
         lo, hi = compact.groups()
         return ranged([(Op.GTE, lo), (Op.LTE, hi)], i + 1)
-    plus = re.fullmatch(r"(\d+)\+", t)
+    plus = re.fullmatch(r"(\d+)\+", t)  # "30+"
     if plus:
         return ranged([(Op.GTE, plus.group(1))], i + 1)
     syn = _lex().range
@@ -1395,29 +2140,40 @@ def _try_range(
         return ranged([(Op.GTE, texts[i + 1]), (Op.LTE, texts[i + 3])], i + 4)
     if num(i) and i + 2 < len(texts) and texts[i + 1] in syn.span and num(i + 2):
         return ranged([(Op.GTE, texts[i]), (Op.LTE, texts[i + 2])], i + 3)
+    # Exact numeric equality, gated on an explicit marker ("age 25 exactly" -> age = 25).
     if num(i) and i + 1 < len(texts) and texts[i + 1] in syn.exact:
         return ranged([(Op.EQ, texts[i])], i + 2)
     if t in syn.exact and num(i + 1):
         return ranged([(Op.EQ, texts[i + 1])], i + 2)
-    # A named dimension with a lone number, not the start of a range ("age 30"), is equality.
+    # A named dimension with a lone number (not the start of a range) -> equality
+    # ("age 30", "aged 30").
     if lead_in and num(i) and not (i + 1 < len(texts) and (texts[i + 1] in syn.span or num(i + 1))):
         return ranged([(Op.EQ, texts[i])], i + 1)
+    # A bound phrase ("over", "at least") then a number; the longest phrase wins.
     op, j = None, i
     for phrase, bound_op in sorted(syn.bounds.items(), key=lambda kv: -len(kv[0])):
         if tuple(texts[i : i + len(phrase)]) == phrase:
             op, j = bound_op, i + len(phrase)
             break
     if op is not None and num(j):
-        # A number modifying a fact noun ("at least one workout") is a count, unless the dimension was named.
+        # Read the number by WHAT it modifies (spaCy head): "at least one workout" -> "one"
+        # heads the fact noun = a count, not an age; "at least 18" -> "18" heads the subject.
         head = wtoks[j]
-        if named_dim is None and head.head_pos in _NOUN_POS and not is_subject(head.head_text, space):
+        # (Skipped when the numeric dimension was named: "premium over 1000" is explicit.)
+        if named_dim is None and head.head_pos in {"NOUN", "PROPN"} and not is_subject(head.head_text, space):
             return None
         return ranged([(op, texts[j])], j + 1)
     return None
 
 
 def _verb_states_attribute(verb: _WTok, nxt: str, attr_name: str, space: MemberSpace) -> bool:
-    """Whether ``verb`` (+ particle) predicates ``attr:<dim>``: a lexicon attribute verb or its join table's."""
+    """Whether ``verb`` (+ particle ``nxt``) predicates the member attribute ``attr:<dim>``.
+
+    Either a verb the language uses for member attributes ("live in", "signed up in") or one
+    naming the attribute's own fact — the dimension's join table ("work out in nyc" for a
+    studio city reached through workouts). Anything else makes the value a fact of another
+    entity ("billed in germany" is the invoice's country).
+    """
     if _listed(verb, _lex().attribute_verbs):
         return True
     dim = attr_name.split(":", 1)[1]
@@ -1430,7 +2186,10 @@ def _verb_states_attribute(verb: _WTok, nxt: str, attr_name: str, space: MemberS
 
 
 def _subject_phrase_at(texts: list[str], i: int, space: MemberSpace) -> int:
-    """Length of the longest multi-word subject phrase ("tv households") at ``i``, else 0; the last word may inflect."""
+    """Length of a multi-word subject phrase ("tv housemates") starting at ``i``, else 0.
+
+    The longest declared phrase wins; its last word may be inflected ("tv housemate").
+    """
     best = 0
     for subject in space.subject:
         words = lexicon.tokens(subject)
@@ -1451,7 +2210,18 @@ def _trailing_preset(
     skippable: Callable[[int], bool] = lambda _k: False,
     ends_clause: Callable[[int], bool] = lambda _k: False,
 ) -> tuple[dict, int] | None:
-    """A preset after the value setting an unset param; without its adposition ("cnn A LOT") at clause end only."""
+    """A preset of ``metric`` right after its value, when it sets a parameter still unset.
+
+    A preset written to lead its value ("a lot OF cnn", "reads a lot ABOUT pets") ends in an
+    adposition that attaches the value; after the value that adposition has nothing to attach
+    ("watch cnn A LOT"), so the preset also matches without it — at the end of its clause only.
+
+    Intensity modifies the condition, not the word order: "use YouTube CONSTANTLY" and "tune
+    in to HGTV ALL THE TIME" set the threshold exactly as "use YouTube a lot" would before the
+    value. Only the bound metric's own presets apply, and only to parameters the question has
+    not already set — a preset never overrides a value the question gave. ``skippable`` lets
+    filler and the metric's own descriptive words sit in between ("health shows AT LEAST ONCE").
+    """
 
     def preset_starts(k: int) -> bool:
         return any(p.preset for p in registry.matches_at(texts, k, lemmas))
@@ -1489,7 +2259,12 @@ def _ends_in_adposition(phrase: str) -> bool:
 
 
 def _denial_emphasis_at(texts: list[str], k: int) -> int:
-    """Length of a denial emphasis ("at all") at ``k``, else 0; it grades nothing ("MUCH" still declines)."""
+    """Length of the language's denial emphasis ("at all", "really") starting at ``k``, else 0.
+
+    Under a negation these strengthen the denial without grading it: "don't really use Netflix"
+    denies Netflix at every level, which is what an exclusion without a qualifier composes. A
+    degree word ("don't use Netflix MUCH") is not one, and still declines as a dropped qualifier.
+    """
     for phrase in _lex().denial_emphasis:
         if tuple(texts[k : k + len(phrase)]) == phrase:
             return len(phrase)
@@ -1506,34 +2281,79 @@ def _dropped_qualifier(
     verb_before: bool,
     vocabulary: frozenset[str] = frozenset(),
 ) -> MatchDecline | None:
-    """Decline when a skipped qualifier ("shown ANY ads") would leave a NUMBER parameter at its default."""
+    """Decline when a qualifier word was skipped while a numeric parameter falls back to its default.
+
+    "been shown ANY Panera ads", "KEEP getting Chime ads": the word that would set the
+    metric's threshold is skipped as filler and the default silently stands in — the answer
+    looks right but uses a different threshold. Only when a NUMBER parameter was left unset:
+    otherwise nothing could be mis-set, and the existing rules apply.
+    """
     defaulted = [p for n, p in metric.parameters.items() if p.type is ParamType.NUMBER and n not in params]
     if not defaulted:
         return None
+    # Final: the qualifier grades the fact, and no other mode may answer it at the default threshold.
     if verb_before:
-        return MatchDecline(f"qualifier before {metric.name!r} would leave {defaulted[0].name!r} at its default")
+        return MatchDecline(
+            f"qualifier before {metric.name!r} would leave {defaulted[0].name!r} at its default", final=True
+        )
     for k in range(lo, max(lo, hi)):
         w = wtoks[k]
         if texts[k] in vocabulary or w.lemma in vocabulary:  # the author's own words for the metric
             continue
         if not w.in_value and (w.pos in ("ADV", "ADJ", "NUM") or texts[k] in _lex().existential_quantifiers):
-            return MatchDecline(f"qualifier {texts[k]!r} would leave {defaulted[0].name!r} at its default")
+            return MatchDecline(f"qualifier {texts[k]!r} would leave {defaulted[0].name!r} at its default", final=True)
     return None
 
 
+def _adverb_before_trigger(
+    registry: MetricRegistry, wtoks: list[_WTok], texts: list[str], i: int, lemmas: list[str]
+) -> MatchDecline | None:
+    """Decline finally an adverb that grades a trigger ("HEAVILY use Netflix") and leaves its threshold at default.
+
+    The adverb is a qualifier of the fact, not filler; when the metric's numeric parameter has no preset to
+    carry the grade, answering would silently use the default threshold. Same rule as after the value.
+    """
+    trigger = registry.match_at(texts, i + 1, lemmas)
+    if trigger is None or trigger.preset:
+        return None
+    return _dropped_qualifier(trigger.metric, {}, wtoks, texts, i, i + 1, False, registry.vocabulary(trigger.metric))
+
+
+def _nominal_trigger_then_preposition(wtoks: list[_WTok], roles: list[Role], trigger_end: int, phrase: _Phrase) -> bool:
+    """Whether ``phrase`` ends in a noun that a preposition follows ("genre interest IN"), as its own noun phrase.
+
+    A level word's phrase ("interested in") carries its preposition itself; only a trigger that is a bare noun ("genre
+    interest", "love") takes its object through one.
+    """
+    if phrase.preset or trigger_end >= len(roles) or roles[trigger_end] != Role.PREP:
+        return False
+    return wtoks[trigger_end - 1].pos in ("NOUN", "PROPN")
+
+
 def _asks_for_another_entity(wtoks: list[_WTok], texts: list[str], registry: MetricRegistry) -> MatchDecline | None:
-    """Decline when the requested noun (the first content word) is a fact table: only members are returned."""
+    """Decline a question whose requested noun is a fact table, not the member.
+
+    The composer only returns or counts members. "Which ALBUMS does Deep Purple have",
+    "how many TRACKS are rock", "list INVOICES …" ask for another entity: answering with
+    members would answer a different question. The requested noun is the first content
+    word (after question words, determiners and the count phrase); a question that opens
+    with a verb ("who bought jazz tracks") asks for members. A registered phrase that starts at
+    a skipped word (a governed measure named "average visits") is that phrase, not a noun
+    asked for: it is matched whole before its modifier is skipped.
+    """
     count_words = _lex().count_words
     for j, w in enumerate(wtoks):
         if w.in_value or registry.values.resolve([texts[j]]) is not None:
+            return None
+        if registry.match_at(texts, j):  # a registered phrase, modifier words and all ("average visits")
             return None
         if w.pos in ("DET", "ADJ", "PRON", "SCONJ", "ADV", "AUX") or texts[j] in count_words:
             continue
         if _listed(w, _lex().presentation_words):
             continue
-        if _subject_phrase_at(texts, j, registry.space):  # "tv households" names the member
+        if _subject_phrase_at(texts, j, registry.space):  # "tv housemates" names the member
             return None
-        if w.pos not in _NOUN_POS or is_subject(texts[j], registry.space) or registry.match_at(texts, j):
+        if w.pos not in ("NOUN", "PROPN") or is_subject(texts[j], registry.space) or registry.match_at(texts, j):
             return None
         if any(restates(texts[j], concept_tokens(m)) for m in registry.metrics()):
             return MatchDecline(
@@ -1543,204 +2363,15 @@ def _asks_for_another_entity(wtoks: list[_WTok], texts: list[str], registry: Met
     return None
 
 
-def _unread_wording(
-    sentence: str, wtoks: list[_WTok], texts: list[str], roles: list[Role], registry: MetricRegistry
-) -> MatchDecline | None:
-    """A final decline for wording no Tier 1 condition expresses, read before anything binds around it.
-
-    An adverb, auxiliary, adposition, interjection or indefinite pronoun is read only where the lexicon lists it
-    ("at LEAST", "DO yoga", "IN the us", "EVERYONE"); any other ("hardly do yoga", "might do yoga", "outside the
-    us", "nobody") declines rather than being skipped as filler.
-    """
-    reading = _Reading.of(registry)
-    for k in range(len(wtoks)):
-        if (d := reading.unread_word(wtoks, texts, roles, k)) is not None:
-            return d
-    for slash in re.finditer(r"[^\W\d_]\s*/\s*[^\W\d_]", sentence):  # between words: a date's slashes aren't
-        word = sentence[: slash.start()].rsplit(" ", 1)[-1] + sentence[slash.start() :].split(" ", 1)[0]
-        if " " in slash.group() or not _resolves_whole(registry.values, _strip_punct(word).lower()):
-            return MatchDecline(f"{slash.group()!r} may mean either value", final=True)
-    negated = next((k for k, w in enumerate(wtoks) if w.is_neg), None)
-    if negated is not None and any(
-        roles[k] == Role.EXCLUDE and _listed(wtoks[k], _lex().exclusion) for k in range(negated + 1, len(wtoks))
-    ):
-        return MatchDecline("an exclusion inside a negation: which one scopes what is ambiguous", final=True)
-    return _undated_year(texts, roles, registry)
-
-
-@dataclass(frozen=True)
-class _Reading:
-    """What `_unread_wording` reads one word against: the registry's own words and the lexicon's lists."""
-
-    registry: MetricRegistry
-    own: frozenset[str]
-    names: tuple[str, ...]
-    read: frozenset[str]
-    negating: frozenset[str]
-    single: frozenset[str]
-    phrases: tuple[tuple[str, ...], ...]
-
-    @classmethod
-    def of(cls, registry: MetricRegistry) -> _Reading:
-        lex = _lex()
-        return cls(
-            registry=registry,
-            own=frozenset(registry.phrase_words() | set(registry.space.dimensions)),
-            names=tuple(m.name for m in registry.metrics()),
-            read=_read_words(lex),
-            negating=frozenset(p[0] for p in lex.negating_words if len(p) == 1),
-            single=frozenset(p[0] for p in lex.unread_wording if len(p) == 1),
-            phrases=tuple(p for p in lex.unread_wording if len(p) > 1),
-        )
-
-    def unread_word(self, wtoks: list[_WTok], texts: list[str], roles: list[Role], k: int) -> MatchDecline | None:
-        """Why the word at ``k`` makes the question decline, or None when Tier 1 reads it."""
-        w, text = wtoks[k], texts[k]
-        shown = w.raw or w.text
-        if text in self.negating and _resolve_at(self.registry, [text]) is not None:  # a value "None"
-            return MatchDecline(f"{shown!r} is both a stored value and a negating word", final=True)
-        if w.in_value or text in self.own:
-            return None
-        if self._listed_unread(wtoks, texts, k):  # the safety list
-            return MatchDecline(f"{shown!r} qualifies the fact in a way Tier 1 can't express", final=True)
-        if w.adverbial and not _listed(w, self.read) and _resolve_at(self.registry, [_strip_punct(text)]) is None:
-            return MatchDecline(f"{shown!r} says when or how often, which Tier 1 can't express", final=True)
-        if self._unread_filler(w, text, roles[k]):
-            return MatchDecline(f"{shown!r} is a word Tier 1 does not read", final=True)
-        if re.match(r"[-−+]\d", w.raw) or ("%" in w.raw and any(c.isdigit() for c in w.raw)):
-            return MatchDecline(f"signed or percentage number {w.raw!r} not supported", final=True)
-        return None
-
-    def _listed_unread(self, wtoks: list[_WTok], texts: list[str], k: int) -> bool:
-        if any(tuple(texts[k : k + len(p)]) == p for p in self.phrases):
-            return True
-        return _listed(wtoks[k], self.single) and not _names_a_noun(wtoks, texts, k, self.registry)
-
-    def _unread_filler(self, w: _WTok, text: str, role: Role) -> bool:
-        if role != Role.FILLER or not (w.pos in _UNREAD_POS or w.indefinite) or _listed(w, self.read):
-            return False
-        return not any(lexicon.same_word(text, n) for n in self.names)  # "members LIKE chess" for "likes"
-
-
-def _unread_predicate(
-    pending_verb: _WTok | None, wtoks: list[_WTok], trigger_end: int, as_written: bool
-) -> MatchDecline | None:
-    """A decline for a verb around the trigger that would qualify it unread.
-
-    "STOPPED being interested in jazz" (a skipped verb before it no list names); "USED to use Netflix" (the trigger
-    heads a verb after it through "to"); "are USED TO Netflix" (the trigger matched by its lemma only, and a particle
-    or preposition its phrase doesn't hold follows it: the inflected verb may be another idiom).
-    """
-    if pending_verb is not None and not _listed(pending_verb, _read_words(_lex())):
-        return MatchDecline(f"unrecognised predicate {pending_verb.text!r}", final=True)
-    nxt = wtoks[trigger_end : trigger_end + 2]
-    if len(nxt) == 2 and nxt[0].pos == "PART" and nxt[1].pos in ("VERB", "AUX") and nxt[0].head_text == nxt[1].text:
-        return MatchDecline(f"the trigger {wtoks[trigger_end - 1].text!r} heads another verb", final=True)
-    if not as_written and nxt and nxt[0].pos in ("ADP", "PART"):
-        return MatchDecline(f"{wtoks[trigger_end - 1].text!r} {nxt[0].text!r} may not be the trigger", final=True)
-    return None
-
-
-def _whole_concepts(registry: MetricRegistry) -> set[str]:
-    """The concepts a quantified noun may name whole ("any ACTIVITY"): value classes, join tables, dimensions.
-
-    One word of a compound dimension ("year" of signup_year, "city" of studio_city) is not one: "every year" says
-    how often, not which.
-    """
-    whole = set(registry.space.dimensions)
-    for metric in registry.metrics():
-        whole.update(p.value_class for p in metric.parameters.values() if p.value_class)
-        whole.update(j.table for j in metric.joins)
-    return whole
-
-
-# Parse labels of a noun used as an adverbial (ClearNLP npadvmod/tmod, UD obl:tmod): it says when or how often.
-_ADVERBIAL_DEPS = {"npadvmod", "tmod", "obl:tmod"}
-
-
-def _names_a_noun(wtoks: list[_WTok], texts: list[str], k: int, registry: MetricRegistry) -> bool:
-    """Whether the word at ``k`` is a noun, or modifies the field noun right after it ("START date", "MONTHLY fee").
-
-    A word modifying a value ("DAILY Netflix use") qualifies the fact, so it is not exempt.
-    """
-    if wtoks[k].pos in _NOMINAL_POS:
-        return True
-    nxt = wtoks[k + 1] if k + 1 < len(wtoks) else None
-    return (
-        nxt is not None
-        and nxt.pos in _NOMINAL_POS
-        and wtoks[k].head_text == nxt.text
-        and not nxt.in_value
-        and _resolve_at(registry, [texts[k + 1]]) is None
-    )
-
-
-# Word classes that are open in practice: a filler of one is read only where the lexicon lists it.
-_UNREAD_POS = {"ADV", "AUX", "ADP", "INTJ"}
-
-
-@functools.cache
-def _read_words_for(language: str) -> frozenset[str]:
-    lex = lexicon.load(language)
-    phrases = (*lex.count_phrases, *lex.denial_emphasis, *lex.range.bounds)
-    listed = lex.light_verbs | lex.attribute_verbs | lex.group_by_verbs | lex.negators
-    return frozenset(_lexicon_words(lex) | listed | {w for phrase in phrases for w in phrase})
-
-
-def _read_words(lex: lexicon.Lexicon) -> frozenset[str]:
-    """Every word the lexicon lists, in any role: the rule that lists a word reads it."""
-    return _read_words_for(lex.language)
-
-
-_YEAR_LEAD_IN = 2  # "did yoga IN 2022", "AFTER 2022", "AS OF 2022": how many lead-in words a dating year may have
-_LEAD_IN_ROLES = (Role.PREP, Role.RANGE, Role.FILLER)
-
-
-def _undated_year(texts: list[str], roles: list[Role], registry: MetricRegistry) -> MatchDecline | None:
-    """Decline a year that dates a fact ("did yoga IN / AFTER / AS OF 2022") but would bind as a member attribute."""
-    metric_classes = registry.metric_value_classes()
-    for k in range(2, len(texts)):
-        if not texts[k].isdigit():
-            continue
-        # Any number right after a preposition ("did yoga IN 2022"); past other lead-ins only a year ("AFTER 2022").
-        reach = _YEAR_LEAD_IN if len(texts[k]) == 4 else 1
-        lead_ins = _LEAD_IN_ROLES if len(texts[k]) == 4 else (Role.PREP,)
-        j = k - 1
-        while j > k - 1 - reach and j > 0 and roles[j] in lead_ins:
-            before = _resolve_at(registry, [texts[j - 1]])
-            if before is not None and before.cls in metric_classes:
-                return MatchDecline(f"{texts[k]!r} dates {texts[j - 1]!r}, not a member attribute", final=True)
-            j -= 1
-    return None
-
-
-def _misread(call: ResolvedCall) -> MatchDecline | None:
-    """Decline a call that can't be what the question meant.
-
-    "aged 30 to 20" binds an empty range; "never did yoga in london" would bind its place as a separate
-    positive EXISTS; "do yoga by studio_city" would group by every workout's city, not the yoga one's.
-    """
-    conditions = call.conditions
-    group_join = call.space.dimension_joins.get(call.group_by) if call.group_by else None
-    if group_join is not None and any(j.table == group_join.table for c in conditions for j in c.metric.joins):
-        return MatchDecline(f"grouping by {call.group_by!r} is not tied to the row a condition matched", final=True)
-    for c in conditions:
-        bounds = {f.op: f.value for f in c.metric.filters if c.metric.name.startswith("range:")}
-        if Op.GTE in bounds and Op.LTE in bounds and bounds[Op.GTE] > bounds[Op.LTE]:
-            return MatchDecline(f"reversed range {bounds[Op.GTE]}..{bounds[Op.LTE]}", final=True)
-    for neg, nxt in itertools.pairwise(conditions):
-        if (
-            neg.polarity is Polarity.EXCLUDE
-            and nxt.polarity is Polarity.INCLUDE
-            and nxt.metric.name.startswith("attr:")
-            and {j.table for j in neg.metric.joins} & {j.table for j in nxt.metric.joins}
-        ):
-            return MatchDecline("a negation that may or may not cover the place after it", final=True)
-    return None
-
-
 def _unsupported_marker_order(wtoks: list[_WTok], texts: list[str], roles: list[Role]) -> MatchDecline | None:
-    """Decline markers that FOLLOW their scope ("X を除く"): the scoping rules read them as preceding it."""
+    """Decline a question whose scoping markers FOLLOW what they scope (``marker_position: after``).
+
+    Every scoping rule below reads a marker as applying to what comes next ("excluding X",
+    "by region", "over 30"). In a postpositional language the marker comes after its scope
+    ("X を除く", "地域 別", "30 以上"), so applying those rules would silently scope the wrong
+    phrase — an inverted answer. Until scoping is read from the parse instead of word order,
+    such a question is handed to Tier 2.
+    """
     lex = _lex()
     if lex.marker_position == "before":
         return None
@@ -1761,28 +2392,52 @@ def _read_mode(tokens: list[str]) -> Read:
 
 
 def _entity_param(metric: FragmentMetric) -> str | None:
-    """The name of the metric's value parameter (ENTITY or ENUM: the slot a trailing value fills)."""
+    """The name of the metric's value parameter: an ENTITY, or an ENUM named by its value (the slot a value fills)."""
     for name, param in metric.parameters.items():
         if param.type in (ParamType.ENTITY, ParamType.ENUM):
             return name
     return None
 
 
-def _elides_intensity(prev: Condition, cond: Condition, wtoks: list[_WTok], prev_end: int, start: int) -> bool:
-    """Whether ``cond`` is a bare value coordinated after an intensity ("Netflix a lot and Hulu")."""
-    if prev.metric.name != cond.metric.name or not (0 <= prev_end <= start):
+def _elides_intensity(
+    prev: Condition,
+    cond: Condition,
+    wtoks: list[_WTok],
+    prev_end: int,
+    start: int,
+    kind_words: frozenset[str] = frozenset(),
+) -> bool:
+    """Whether ``cond`` is a bare value coordinated after a condition that carries an intensity.
+
+    "use Netflix a lot and Hulu", "love reality, travel and cooking": the intensity was bound to the
+    first value (its own parameter beyond the value), the next came with none although its metric
+    takes one — the default would be a guess, so would carrying it over, whichever metric it is of.
+    Read from the conditions and POS: the gap is a conjunction or a comma, with at most articles and
+    words naming the next value's kind (``kind_words``: "love Starlight and THE TOPIC events").
+    """
+    if not (0 <= prev_end <= start):
         return False
-    graded = {n for n, p in prev.metric.parameters.items() if p.type is not ParamType.ENTITY}
-    if not (graded & set(prev.params)) or graded & set(cond.params):
+    graded = {n for n, p in prev.metric.parameters.items() if p.type not in (ParamType.ENTITY, ParamType.ENUM)}
+    own = {n for n, p in cond.metric.parameters.items() if p.type not in (ParamType.ENTITY, ParamType.ENUM)}
+    if not (graded & set(prev.params)) or not own or own & set(cond.params):
         return False
     gap = wtoks[prev_end:start]
-    return bool(gap) and all(w.pos in {"CCONJ", "DET"} for w in gap) and any(w.pos == "CCONJ" for w in gap)
+    listed = prev_end > 0 and wtoks[prev_end - 1].punct_after  # "love reality, travel": a comma lists the next value
+    if not gap:
+        return listed
+    joins = all(w.pos in {"CCONJ", "DET"} or (not w.in_value and restates(w.text, kind_words)) for w in gap)
+    return joins and (listed or any(w.pos == "CCONJ" for w in gap))
 
 
 def _member_level_hit(
     registry: MetricRegistry, span: list[str], attribute_position: bool = False
 ) -> ResolvedValue | None:
-    """A value several classes share ("customers in Germany"), settled by its one member-level dimension."""
+    """A value several classes share, settled by the member: its one member-level dimension.
+
+    "customers in Germany" — Germany is both the customer's ``country`` and an order's
+    ``ship_country``. A bare value with no predicate of its own describes the member, so the
+    member's own column is the reading; any other mix of classes stays ambiguous (None).
+    """
     resolve_as = getattr(registry.values, "resolve_as", None)
     if resolve_as is None or not span:
         return None
@@ -1790,7 +2445,8 @@ def _member_level_hit(
     if set(incomplete).intersection(registry.space.dimensions) or (incomplete and not attribute_position):
         return None
     if not attribute_position and any(resolve_as(span, c) is not None for c in registry.metric_value_classes()):
-        # Also a metric's value ("Bellevue"): the member's only in attribute position ("customers IN Bellevue").
+        # Also a metric's value ("Bellevue": a customer's city and an agent's): only where the
+        # sentence puts it as the member's attribute ("customers IN Bellevue") is it that.
         return None
     space = registry.space
     hits = [h for c in space.dimensions if (h := resolve_as(span, c)) is not None]
@@ -1801,7 +2457,16 @@ def _member_level_hit(
 
 
 def _resolve_at(registry: MetricRegistry, span: list[str]) -> ResolvedValue | None:
-    """Resolve a span, else its member-level reading, else a hyphen compound's left ("free-plan" → "free")."""
+    """Resolve a value span, with a hyphen-compound fallback.
+
+    Tries the span as-is first (so a known hyphenated value like "k-pop" resolves
+    whole). Only if that fails does it try the part before the first hyphen of the lead
+    token ("free-plan" → "free"), consuming the whole hyphenated token, unless the rest is a
+    value of its own ("anti-Netflix" would drop Netflix). A value several classes share resolves
+    only to its one member-level dimension (``_member_level_hit``). A numeric token never names
+    a stored value spelled with more words, nor a compact range its lower bound
+    (``numeric_value_binding``).
+    """
     resolved = numeric_value_binding(span, registry.values.resolve(span))
     if resolved is not None:
         return resolved
@@ -1811,24 +2476,89 @@ def _resolve_at(registry: MetricRegistry, span: list[str]) -> ResolvedValue | No
     if span and "-" in span[0]:
         head, rest = span[0].split("-", 1)
         left = numeric_value_binding([head], registry.values.resolve([head]))
-        if left is not None and registry.values.resolve([rest]) is None:  # "anti-Netflix" would drop Netflix
+        if left is not None and registry.values.resolve([rest]) is None:
             return numeric_value_binding(span, ResolvedValue(left.value, left.cls, 1))
     return None
 
 
+def _ambiguity(candidates: list[_Phrase], hits: list[tuple[str, str]]) -> str | None:
+    """The decline reason when the value read is a value of two or more candidate segments' classes, else None.
+
+    ``hits`` are (the question's words, class) for each expected class the value is in. The reason names the value,
+    each class and the segment that takes it: "'harbor' names a genre (genre_affinity) and a topic (topic_affinity);
+    the question does not say which".
+    """
+    takers: dict[str, list[str]] = {}
+    for p in candidates:
+        if (e := _entity_param(p.metric)) and (cls := p.metric.parameters[e].value_class):
+            takers.setdefault(cls, [])
+            if p.metric.name not in takers[cls]:
+                takers[cls].append(p.metric.name)
+    classes = [cls for cls in dict.fromkeys(c for _, c in hits) if cls in takers]
+    if len(classes) < 2:
+        return None
+    return ambiguity_reason(hits[0][0], {cls: takers[cls] for cls in classes})
+
+
+def _named_before_value(
+    texts: list[str], roles: list[str], i: int, registry: MetricRegistry, candidates: list[_Phrase]
+) -> str | None:
+    """The one candidate segment a descriptive word between the phrase and its value names, or None.
+
+    "interested in GENRE harbor": "genre" is a word of the genre segment's own description and synonyms and of
+    no other candidate's, so it says which segment the shared phrase is. A word several candidates use ("fans")
+    names none, and the scan stops at the value (a word that resolves, as ``_read_value`` reads it).
+    """
+    expected = tuple(
+        c for p in candidates if (e := _entity_param(p.metric)) and (c := p.metric.parameters[e].value_class)
+    )
+    words = {p.metric.name: registry.own_words(p.metric) for p in candidates if _entity_param(p.metric)}
+    every = frozenset().union(*words.values())
+    named: set[str] = set()
+    while i < len(texts) and (roles[i] == Role.FILLER or restates(texts[i], every)):
+        if roles[i] == Role.FILLER and expected and _filler_is_expected_value(registry, texts, i, expected):
+            break
+        if roles[i] != Role.FILLER:
+            if registry.values.resolve(texts[i : i + 1]) is not None or _expected_classes_of(
+                registry, texts[i : i + 1], expected
+            ):
+                break
+            owners = {name for name, own in words.items() if restates(texts[i], own)}
+            if len(owners) == 1:
+                named |= owners
+        i += 1
+    return next(iter(named)) if len(named) == 1 else None
+
+
+def _expected_classes_of(registry: MetricRegistry, span: list[str], expected: tuple[str, ...]) -> list[str]:
+    """The expected classes in which ``span`` starts with a stored value (``resolve_as``), in order, deduplicated."""
+    resolve_as = getattr(registry.values, "resolve_as", None)
+    if resolve_as is None or not span:
+        return []
+    return [c for c in dict.fromkeys(expected) if c and resolve_as(span, c) is not None]
+
+
 def _filler_is_expected_value(registry: MetricRegistry, texts: list[str], i: int, expected: tuple[str, ...]) -> bool:
-    """Whether the filler word at ``i`` is a value of an expected class; a determiner never is ("a" ≠ grade 'A')."""
+    """Whether the word at ``i``, tagged filler, is a stored value of an expected class (never a determiner).
+
+    Determiners stay filler however they resolve ("a" never becomes grade 'A'): only the
+    tagger's misreading of an unusual token is overruled, never the article system.
+    """
     hit = registry.values.resolve(texts[i : i + 1])
     return hit is not None and hit.cls in expected and not _is_determiner(texts[i], _lex().language)
 
 
 @functools.lru_cache(maxsize=4096)
 def _is_determiner(word: str, language: str) -> bool:
+    """Whether the active model tags ``word`` on its own as a determiner (cached: one parse per word)."""
     return any(t.pos_ == "DET" for t in lexicon.nlp(language)(word))
 
 
 def _content_end(texts: list[str], roles: list[str], i: int, registry: MetricRegistry) -> int:
-    """Index of the first non-content word or metric phrase at or after ``i``."""
+    """Index of the first boundary at or after ``i``.
+
+    A boundary is a non-content role or the start of the next metric phrase.
+    """
     end = i
     while end < len(texts):
         if roles[end] != Role.CONTENT:
@@ -1839,19 +2569,6 @@ def _content_end(texts: list[str], roles: list[str], i: int, registry: MetricReg
     return end
 
 
-def _expected_value(registry: MetricRegistry, span: list[str], expected: tuple[str, ...]) -> ResolvedValue | None:
-    """Read a shared or shortened name only under a trigger that specifies its class."""
-    classes = set(expected)
-    if len(classes) > 1 and classes.intersection(getattr(registry.values, "incomplete_classes", ())):
-        return None
-    for read in (getattr(registry.values, "resolve_as", None), getattr(registry.values, "resolve_short_as", None)):
-        if read is not None:
-            hits = [hit for cls in classes if (hit := read(span, cls)) is not None]
-            if hits:
-                return hits[0] if len(hits) == 1 else None
-    return None
-
-
 def _read_value(
     texts: list[str],
     roles: list[str],
@@ -1859,19 +2576,37 @@ def _read_value(
     registry: MetricRegistry,
     expected: tuple[str, ...] = (),
     descriptive: frozenset[str] = frozenset(),
+    in_classes: list[tuple[str, str]] | None = None,
 ) -> tuple[ResolvedValue | None, int]:
-    """Read the (possibly multi-word) value after a metric phrase: its longest resolving prefix, or None."""
+    """Read the (possibly multi-word) value after a metric phrase.
+
+    Skips leading filler, bounds the candidate span at the next boundary, then asks the
+    resolver for the longest *resolving* prefix. Returns the ``ResolvedValue`` (with its
+    class, so the caller can class-check) or None (→ decline) when nothing resolves. When
+    the value is one of several expected classes, so it resolves in none alone, (its words, class)
+    pairs are added to ``in_classes``: the caller declines that as ambiguous, not as unknown.
+    """
     while i < len(texts) and (roles[i] == Role.FILLER or (descriptive and restates(texts[i], descriptive))):
-        if roles[i] != Role.FILLER and registry.values.resolve(texts[i : i + 1]) is not None:
+        # Filler, or the trigger metric's own descriptive word before its value ("browse ONLINE
+        # shopping content") — never a value itself (a value resolves first, below).
+        if roles[i] != Role.FILLER and (
+            registry.values.resolve(texts[i : i + 1]) is not None
+            or _expected_classes_of(registry, texts[i : i + 1], expected)
+        ):
+            # A value, even one only an expected class settles ("drama", a genre and a venue, after a trigger whose
+            # segment the author describes as "drama fans"), is the value, not the segment's descriptive word.
             break
         if roles[i] == Role.FILLER and expected and _filler_is_expected_value(registry, texts, i, expected):
-            # The A-Box beats the tagger ("health_beauty" as PRON) for a value of the expected class.
+            # The tagger's guess ("health_beauty" as PRON) loses to the A-Box: a word in the value
+            # slot that IS a value of the class the trigger expects is that value.
             roles = [*roles[:i], Role.CONTENT, *roles[i + 1 :]]
             break
         i += 1
     end = _content_end(texts, roles, i, registry)
     if end == i and expected and i < len(texts) and roles[i] == Role.CONTENT:
-        # Another metric's phrase in the value slot ("watch FAMILY shows") is a value of the expected class.
+        # Another metric's phrase starts in the value slot ("watch FAMILY shows", where
+        # "families" is a segment). The trigger asks for a value of its class; a word that is
+        # one is that value, not a new condition.
         hit = _resolve_at(registry, texts[i : _content_end(texts, roles, i + 1, registry)])
         hit = numeric_value_binding(texts[i:], hit)
         if hit is not None and hit.cls in expected:
@@ -1879,8 +2614,22 @@ def _read_value(
     if end == i:
         return None, i
     resolved = _resolve_at(registry, texts[i:end])
-    if resolved is None and expected:
-        resolved = _expected_value(registry, texts[i:end], expected)
+    # A shared or shortened name is read only under a trigger that specifies its class, and a class whose stored
+    # values were not all read cannot settle between classes.
+    incomplete = getattr(registry.values, "incomplete_classes", ())
+    settle = bool(expected) and not (len(set(expected)) > 1 and set(expected).intersection(incomplete))
+    resolve_as = getattr(registry.values, "resolve_as", None)
+    if resolved is None and settle and resolve_as is not None:
+        # Ambiguous on its own ("history"); the trigger's expected class settles it — if exactly one does.
+        hits = [h for c in dict.fromkeys(expected) if (h := resolve_as(texts[i:end], c)) is not None]
+        resolved = hits[0] if len(hits) == 1 else None
+        if len(hits) > 1 and in_classes is not None:
+            in_classes.extend((" ".join(texts[i : i + h.n_tokens]), h.cls) for h in hits if h.cls)
+    resolve_short = getattr(registry.values, "resolve_short_as", None)
+    if resolved is None and settle and resolve_short is not None:
+        # A shortened name ("watched BIG BANG"): only here, where the trigger expects its class.
+        hits = [h for c in dict.fromkeys(expected) if (h := resolve_short(texts[i:end], c)) is not None]
+        resolved = hits[0] if len(hits) == 1 else None
     resolved = numeric_value_binding(texts[i:end], resolved)
     if resolved is None:
         return None, i
@@ -1890,13 +2639,21 @@ def _read_value(
 def _bind_standalone(
     texts: list[str], roles: list[str], i: int, registry: MetricRegistry, exclude: bool
 ) -> tuple[Condition, int] | None:
-    """Resolve a bare value at ``i`` and bind it by class: ``(condition, next index)`` or None."""
+    """Resolve a bare value at ``i`` and bind it by class.
+
+    Returns ``(condition, next_index, dimension_or_None)`` — the dimension is set when
+    the value bound to a member attribute, so the caller can treat a following bare
+    dimension name as a restatement. A value whose class matches a metric's entity param
+    binds that metric instead. None when nothing resolves (caller declines).
+    """
     end = _content_end(texts, roles, i, registry)
     if end == i:
         return None
     resolved = _resolve_at(registry, texts[i:end])
     if resolved is None:
-        # Shared with a metric's value: the member's only after an attribute preposition or before the subject.
+        # Shared with a metric's value: the member's attribute only in attribute position —
+        # after an attribute preposition ("customers in Bellevue") or before the subject
+        # ("Bellevue customers").
         hit = _member_level_hit(registry, texts[i:end], attribute_position=True)
         k = i - 1
         while (
@@ -1918,11 +2675,14 @@ def _bind_standalone(
     space = registry.space
     column = space.dimensions.get(resolved.cls)
     if column is not None and column.split(".", 1)[0] == space.alias:
+        # Member-level dimension → a filter on the member itself, no join.
         metric = FragmentMetric(name=f"attr:{resolved.cls}", filters=(Filter(column, Op.EQ, value=resolved.value),))
         return Condition(metric, params={}, polarity=polarity), i + resolved.n_tokens
     join = space.dimension_joins.get(resolved.cls)
     if column is not None and join is not None:
-        # A member attribute on a joined fact table ("studio_city" on workouts), joined like any metric join.
+        # Dimension on a joined fact table ("studio_city" on the workouts join): bind as
+        # a filter on that join, which the composer renders (and uniquifies) like any
+        # metric join. This is a member attribute reached through a join, not a metric.
         metric = FragmentMetric(
             name=f"attr:{resolved.cls}", joins=(join,), filters=(Filter(column, Op.EQ, value=resolved.value),)
         )

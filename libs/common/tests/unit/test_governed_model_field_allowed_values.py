@@ -24,10 +24,10 @@ pytestmark = pytest.mark.unit
 
 def _dataset(field: dict[str, Any]) -> dict[str, Any]:
     return {
-        "name": "households",
-        "source": {"dataSourceId": "S1", "table": "households"},
-        "primaryKey": ["household_id"],
-        "fields": [{"name": "household_id", "datatype": "string"}, {"name": "f", **field}],
+        "name": "housemates",
+        "source": {"dataSourceId": "S1", "table": "housemates"},
+        "primaryKey": ["housemate_id"],
+        "fields": [{"name": "housemate_id", "datatype": "string"}, {"name": "f", **field}],
     }
 
 
@@ -77,11 +77,11 @@ def test_the_governed_import_keeps_allowed_values() -> None:
     report = import_namespace(
         catalog,
         "N",
-        {"documents": [{"kind": "dataset", "key": "households", "document": doc}], "loss": []},
+        {"documents": [{"kind": "dataset", "key": "housemates", "document": doc}], "loss": []},
         principal="t",
     )
     assert report["imported"] == 1 and report["refused"] == []
-    assert catalog.get_dataset("N", "households").fields[1].allowed_values == ("Lakeside", "Metro East")
+    assert catalog.get_dataset("N", "housemates").fields[1].allowed_values == ("Lakeside", "Metro East")
 
 
 def test_a_decimal_field_declares_its_precision_beside_its_scale() -> None:

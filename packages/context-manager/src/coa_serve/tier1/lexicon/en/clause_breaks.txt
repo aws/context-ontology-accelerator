@@ -1,0 +1,11 @@
+# Words and marks that end one clause and open another ("never use X BUT use Y", "use X; use Y"): a negation
+# before one does not scope a value after it. A comma or "and" opens a clause only when a new predicate or
+# negation follows it, which is read from the parse, not listed here.
+but
+however
+although
+though
+yet
+whereas
+while
+;

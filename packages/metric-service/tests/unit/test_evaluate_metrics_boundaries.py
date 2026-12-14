@@ -5,9 +5,9 @@
 
 Each affinity segment declares strict ``>`` and ``absence: no_row_or_edge`` (the SQL catalog here, and the
 affinity fixture's demo_catalog.json for the graph route). The oracle is computed in plain
-Python from the affinity demo's ``data.json``: a household counts only when it has a score for the target and
+Python from the affinity demo's ``data.json``: a housemate counts only when it has a score for the target and
 that score is strictly above the threshold. The data holds every boundary: YouTube scores of exactly 0.80,
-a ChatGPT-ad score of exactly 0.00, and households with no score at all. The graph route answers on the
+a ChatGPT-ad score of exactly 0.00, and housemates with no score at all. The graph route answers on the
 demo's RDF data with the graph runtime; the SQL route answers on the same
 data in an in-memory SQL engine.
 """
@@ -53,7 +53,7 @@ CASES = [
 
 
 def _expected(kind: str, target: str, threshold: str) -> int:
-    """Households with a score for the target strictly above the threshold; no score is not a member."""
+    """Housemates with a score for the target strictly above the threshold; no score is not a member."""
     scores = [h["scores"].get(kind, {}).get(target) for h in DATA.values()]
     return sum(1 for s in scores if s is not None and Decimal(s) > Decimal(threshold))
 
@@ -67,7 +67,7 @@ def test_the_data_holds_every_boundary() -> None:
 
 def _call(kind: str, target: str, threshold: str) -> dict[str, Any]:
     params = {kind: f"{ID}{kind}/{target}", "minScore": Decimal(threshold)}
-    return {"entity": "household", "segments": [{"segment": f"{kind}Affinity", "params": params}], "read": "count"}
+    return {"entity": "housemate", "segments": [{"segment": f"{kind}Affinity", "params": params}], "read": "count"}
 
 
 def _body(call: dict[str, Any]) -> str:
@@ -108,13 +108,13 @@ class _SqliteExecutor:
 
     def __init__(self) -> None:
         self.db = sqlite3.connect(":memory:")
-        self.db.execute("CREATE TABLE households (household_id TEXT PRIMARY KEY, dma TEXT)")
-        self.db.execute("CREATE TABLE scores (household_id TEXT, kind TEXT, target TEXT, score NUMERIC)")
-        for household, row in DATA.items():
-            self.db.execute("INSERT INTO households VALUES (?, ?)", (f"{ID}hh/{household}", row["dma"]))
+        self.db.execute("CREATE TABLE housemates (housemate_id TEXT PRIMARY KEY, dma TEXT)")
+        self.db.execute("CREATE TABLE scores (housemate_id TEXT, kind TEXT, target TEXT, score NUMERIC)")
+        for housemate, row in DATA.items():
+            self.db.execute("INSERT INTO housemates VALUES (?, ?)", (f"{ID}hh/{housemate}", row["dma"]))
             for kind, targets in row["scores"].items():
                 for target, score in targets.items():
-                    values = (f"{ID}hh/{household}", kind, f"{ID}{kind}/{target}", score)
+                    values = (f"{ID}hh/{housemate}", kind, f"{ID}{kind}/{target}", score)
                     self.db.execute("INSERT INTO scores VALUES (?, ?, ?, ?)", values)
         self.statements: list[str] = []
 
@@ -133,10 +133,10 @@ def _sql_catalog(*, dma_filterable: bool = False) -> None:
     catalog.create_dataset(
         "N1",
         {
-            "name": "households",
-            "source": {"dataSourceId": "S1", "table": "households"},
-            "primaryKey": ["household_id"],
-            "fields": [{"name": "household_id", "datatype": "string"}, dma],
+            "name": "housemates",
+            "source": {"dataSourceId": "S1", "table": "housemates"},
+            "primaryKey": ["housemate_id"],
+            "fields": [{"name": "housemate_id", "datatype": "string"}, dma],
         },
     )
     catalog.create_dataset(
@@ -144,9 +144,9 @@ def _sql_catalog(*, dma_filterable: bool = False) -> None:
         {
             "name": "scores",
             "source": {"dataSourceId": "S1", "table": "scores"},
-            "primaryKey": ["household_id", "kind", "target"],
+            "primaryKey": ["housemate_id", "kind", "target"],
             "fields": [
-                {"name": "household_id", "datatype": "string"},
+                {"name": "housemate_id", "datatype": "string"},
                 {"name": "kind", "datatype": "string"},
                 {"name": "target", "datatype": "string"},
                 {"name": "score", "datatype": "decimal"},
@@ -156,17 +156,17 @@ def _sql_catalog(*, dma_filterable: bool = False) -> None:
     catalog.create_relationship(
         "N1",
         {
-            "name": "scores_to_households",
+            "name": "scores_to_housemates",
             "from": "scores",
-            "to": "households",
+            "to": "housemates",
             "cardinality": "MANY_TO_ONE",
-            "fromColumns": ["household_id"],
-            "toColumns": ["household_id"],
+            "fromColumns": ["housemate_id"],
+            "toColumns": ["housemate_id"],
         },
     )
     catalog.create_entity(
         "N1",
-        {"name": "household", "identity": {"kind": "SQL_KEY", "dataset": "households", "key": ["household_id"]}},
+        {"name": "housemate", "identity": {"kind": "SQL_KEY", "dataset": "housemates", "key": ["housemate_id"]}},
     )
     for kind in ("app", "brand"):
         catalog.create_segment(
@@ -218,7 +218,7 @@ BELOW = [("app", "youtube", "0.9"), ("brand", "chatgpt_ad", "0.35")]
 
 
 def _expected_below(kind: str, target: str, threshold: str) -> int:
-    """Households with a score strictly below the threshold. Absent-as-0 would wrongly count the absent too."""
+    """Housemates with a score strictly below the threshold. Absent-as-0 would wrongly count the absent too."""
     scores = [h["scores"].get(kind, {}).get(target) for h in DATA.values()]
     assert None in scores  # the case can observe absence
     return sum(1 for s in scores if s is not None and Decimal(s) < Decimal(threshold))
@@ -226,7 +226,7 @@ def _expected_below(kind: str, target: str, threshold: str) -> int:
 
 def _below_call(kind: str, target: str, threshold: str) -> dict[str, Any]:
     params = {kind: f"{ID}{kind}/{target}", "maxScore": Decimal(threshold)}
-    return {"entity": "household", "segments": [{"segment": f"{kind}Below", "params": params}], "read": "count"}
+    return {"entity": "housemate", "segments": [{"segment": f"{kind}Below", "params": params}], "read": "count"}
 
 
 def _below_body(call: dict[str, Any]) -> str:
@@ -273,7 +273,7 @@ def _below_fixture(tmp_path: Path) -> Path:
 def test_the_graph_route_never_counts_the_absent_below_a_threshold(
     tmp_path: Path, kind: str, target: str, threshold: str
 ) -> None:
-    """Under <, a backend reading absence as 0 would count every absent household."""
+    """Under <, a backend reading absence as 0 would count every absent housemate."""
     folder = _below_fixture(tmp_path)
     load_demo_catalog("N1", folder / "demo_catalog.json", LocalSources())
     files = {"metrics": "segments.yaml", "sources": "sources.json", "measures": "measures.json"}
@@ -291,7 +291,7 @@ def test_the_graph_route_never_counts_the_absent_below_a_threshold(
 
 @pytest.mark.parametrize(("kind", "target", "threshold"), BELOW)
 def test_the_sql_route_never_counts_the_absent_below_a_threshold(kind: str, target: str, threshold: str) -> None:
-    """The same absent households, on the SQL route."""
+    """The same absent housemates, on the SQL route."""
     _sql_catalog()
     catalog = Catalog(store=governed_store.NeptuneEnvelopeStore(["N1"]), require_segment_semantics=True)
     catalog.register_source("N1", Source("S1", "sql", "POSTGRESQL"))

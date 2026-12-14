@@ -18,17 +18,17 @@ from coa_serve.tier1.composer.sql.composer import compose
 from coa_serve.tier1.metric_types import ComposeOk, ComposeRefusal, Condition, Polarity, Read, RefusalReason
 
 from .test_call_binding_composition import _bound
-from .test_composer import _affinity_to, _call, _soccermoms
+from .test_composer import _affinity_to, _call, _soccerfans
 
 pytestmark = pytest.mark.unit
 
 _JAZZ = Condition(_affinity_to(), {"topic": "jazz"})
-_MOMS = Condition(_soccermoms(), {})
+_MOMS = Condition(_soccerfans(), {})
 _AFFINITY = (
     "EXISTS (SELECT 1 FROM affinities a_{i} WHERE a_{i}.member_id = m.id AND a_{i}.topic_id = 'jazz'"
     " AND a_{i}.score > CAST('0.5' AS DECIMAL(1, 1)))"
 )
-_SOCCER = "EXISTS (SELECT 1 FROM members m_k{i} WHERE m_k{i}.id = m.id AND m_k{i}.segment = 'soccermom')"
+_SOCCER = "EXISTS (SELECT 1 FROM members m_k{i} WHERE m_k{i}.id = m.id AND m_k{i}.segment = 'soccerfan')"
 _COUNT_HEAD = "SELECT COUNT(DISTINCT m.id) AS n\nFROM members m\nWHERE "
 
 

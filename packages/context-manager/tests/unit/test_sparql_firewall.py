@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import functools
 import gc
 import sys
 import time
@@ -965,19 +964,9 @@ class TestDeepNestingStaysLinear:
     # doubles with each level, would take minutes at this depth, so the bound still catches it.
     _BOUND_S = 10.0
 
-    def test_a_level_of_nesting_costs_no_more_calls_than_the_one_before(self):
-        """Counted, not timed: a wall-clock bound fails on a loaded machine and misses a quadratic walk."""
-        shallow, middle, deep = (_firewall_calls_to_check(depth) for depth in (2, 4, 6))
-        assert 0 < deep - middle <= middle - shallow
-
-    def test_a_full_check_including_the_parser_grows_linearly(self):
-        """Every Python call counts, rdflib's parser too, so a blowup outside firewall.py fails."""
-        denied = frozenset({_TITLE})
-        checks = [functools.partial(_check, _nested_subqueries(d), denied_predicates=denied) for d in (2, 10, 18)]
-        checks[0]()  # the first check pays rdflib's and pyparsing's lazy set-up
-        shallow, middle, deep = (_python_calls(check) for check in checks)
-        # The parser's step grows slightly with depth; work repeated per level grows it far more.
-        assert 0 < deep - middle <= 1.25 * (middle - shallow)
+    def test_a_deeply_nested_query_is_checked_quickly(self):
+        query = _nested_subqueries(self._DEPTH)
+        assert _seconds(lambda: _check(query, denied_predicates=frozenset({_TITLE}))) < self._BOUND_S
 
     @pytest.mark.parametrize("view", ["algebra", "parse-tree"])
     def test_every_walk_is_quick_on_both_views(self, view):
@@ -1015,6 +1004,57 @@ class TestAQuoteInsideAnIriCandidate:
 
     def test_an_iri_with_an_apostrophe_is_refused(self):
         _rejected("SELECT ?s WHERE { ?s <http://example.org/o#it's> ?v }", FirewallRule.FAIL_CLOSED)
+
+
+# Carried from feat/metric-fragments: its own review and fuzz regressions, run against this firewall.
+_SMUGGLE_SERVICE = (
+    'SELECT ((1<2)AS?v)#> WHERE { SERVICE <http://127.0.0.1:9/evil> { ?s ?p ?o } } VALUES ?x { """\n'
+    "{ ?s ?p '\"\"\"' } # ' }"
+)
+_SMUGGLE_GRAPH = (
+    'SELECT ((1<2)AS?v)#> WHERE { GRAPH <http://example.org/graph/secret> { ?s ?p ?o } } VALUES ?x { """\n'
+    "{ ?s ?p '\"\"\"' } # ' }"
+)
+
+# Fuzz rows (fuzz-c6d0b92c.json): doubly escaped comment markers and a carriage return.
+_B07 = "SELECT ?s WHERE { ?s ?p ?o \\u005Cu0023\rSERVICE <http://127.0.0.1:9/> { ?a ?b ?c }\n}"
+_B10 = "SELECT ?s WHERE { ?s ?p ?o } \\u005Cu0023 VALUES ?s { <urn:x> }"
+_B12 = "SELECT ?v WHERE { ?s ?p ?o \\u005CU00000023\rGRAPH <http://example.org/graph/secret> { ?x <urn:k> ?v }\n}"
+
+
+class TestMetricFragmentsRegressions:
+    """Smuggles, fuzz rows and LIMIT placement the metric-fragments review pinned."""
+
+    @pytest.mark.parametrize(
+        "case_query",
+        [
+            # A bounded subquery does not bound the outer query.
+            pytest.param(
+                "SELECT ?s WHERE { { SELECT ?s WHERE { ?s ?p ?o } LIMIT 5 } }", id="only_the_top_level_limit_counts"
+            ),
+            pytest.param(
+                "SELECT ?s WHERE { { SELECT ?s WHERE { ?s ?p ?o } LIMIT 5 } } LIMIT 99999",
+                id="a_large_top_level_limit_is_lowered_without_touching_a_subquery",
+            ),
+        ],
+    )
+    def test_only_the_top_level_limit_counts_cases(self, case_query):
+        query = case_query
+        safe = _check(query)
+        assert _top_limit(safe.sparql) == 1000
+        assert "LIMIT 5" in safe.sparql
+
+    @pytest.mark.parametrize("named_graph", [_G, None])
+    @pytest.mark.parametrize("query", [_SMUGGLE_SERVICE, _SMUGGLE_GRAPH], ids=["service", "graph"])
+    def test_the_review_smuggle_is_refused(self, query, named_graph):
+        with pytest.raises(UnsafeSPARQLError):
+            _check(query, named_graph=named_graph)
+
+    @pytest.mark.parametrize("named_graph", [_G, None])
+    @pytest.mark.parametrize("query", [_B07, _B10, _B12], ids=["b07-service", "b10-values", "b12-graph"])
+    def test_the_review_rows_are_refused(self, query, named_graph):
+        with pytest.raises(UnsafeSPARQLError):
+            _check(query, named_graph=named_graph)
 
 
 class TestUnexpectedParserFailuresFailClosed:

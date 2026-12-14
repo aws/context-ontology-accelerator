@@ -73,14 +73,13 @@ Library integers are checked by exact magnitude before conversion, and JSON/body
 Decimal construction failures are typed refusals. No Python or Decimal global
 conversion, precision, or exponent setting is changed.
 
-Source metadata requests an ID, graph and predicates. It cannot grant
+Source metadata requests an ID and graph. It cannot grant
 authority. The separate JSON policy is:
 
 ```json
 {"sources":{"local-demo":{
   "dataset_path":"dataset.trig",
   "graph":"https://example.test/graph/primary",
-  "allowed_predicates":["https://example.test/schema/affinity"],
   "max_rows":20,
   "timeout_seconds":10
 }}}
@@ -89,8 +88,9 @@ authority. The separate JSON policy is:
 `max_rows` must be an integer from 1 to 100000; any other value refuses both
 reads with `configuration` / `invalid_type`. Dataset paths may be absolute or
 relative to the policy file. They must be existing local `.trig` files. No URL
-is fetched. Every requested predicate, including unused entries, and every body
-predicate must be authorized. Graphs must match exactly.
+is fetched. Graphs must match exactly. There is no predicate allowlist: a body
+may read any predicate of the source's graph, but every predicate is a fixed
+absolute IRI (no variable or path predicate).
 
 ## Finite grammar and execution
 
@@ -153,11 +153,29 @@ that uses a parameter as a subject, or holds more than 16 triples, so these
 shapes are refused at import rather than at the guard. Member
 queries use DISTINCT, deterministic ordering
 with non-IRI identities first (`ORDER BY ASC(isIRI(?member)) ?member`) and
-`max_rows + 1`; excess
-complete output refuses `row_limit`. Count is `COUNT(DISTINCT ?member)` over
+`bound + 1`: when more members match than the read's bound, the read is
+refused `row_limit` (never answered with a first page), and a result past the
+engine's own row cap refuses `resource_limit`. Count is `COUNT(DISTINCT ?member)` over
 the full matching graph and limits aggregate output to one row. The same
 query also projects `SUM(IF(isIRI(?member), 0, 1)) AS ?invalid`. The guard
 admits `isIRI(?member)` only in that aggregate and that member ordering.
+
+An engine read of AND-ed, included segments (`METRIC_GRAPH_SIMPLE_READS`, on by default) takes the simple form
+instead: the segments inline on `?member` (most constants first), the class and a measure's own value triple last,
+and only the answer cells (`?count`; `?min` or `?max` with `?bad`; `?sum`, `?n`, `?members` and `?bad`), with no
+`?invalid` cell, no `FILTER EXISTS`, no subquery (but the `SELECT DISTINCT ?member ?v` that adds a SUM or AVG value once
+per member), no ordering and no Neptune hint but the query timeout. `?bad` counts values outside the declared datatype
+and lexical form (`invalid_measure_value`); a SUM or AVG with `?n` different from `?members` has a member with two
+values (`fan_out_detected`). A members read is `SELECT DISTINCT ?member ... LIMIT bound + 1` in no guaranteed order.
+
+Known and accepted gaps of the simple form (the setting off restores the flat and `FILTER EXISTS` texts, which close
+them):
+
+- A count, sum or measure does not check that every qualifying member is an IRI (a blank-node member is counted); a
+  members read refuses one it returns.
+- The source's significant-digits bound on values is not checked.
+- A MIN or MAX over a member with two values is not refused (its rows are not de-duplicated).
+- A members read past its bound is refused `row_limit`; which members it saw (no ordering) is not reported.
 
 Local RDFLib loading assigns xsd:string to plain, untagged source literals
 according to RDF 1.1. Queries run with Decimal's invalid-operation trap off, so a
@@ -250,7 +268,8 @@ parameter, `segment.preset`, `segment.source`, `catalog.unique-names` and
 
 Two execution-layer rules sit behind the metric guard. A separate firewall
 (`query_firewall.py`) refuses any final measure query that is not read-only or
-that leaves the source's graph or predicate scope, before submission.
+that leaves the source's graph or uses a predicate that is not a constant IRI
+(a variable or path predicate), before submission.
 A members read `{segments, read: "members", maxMembers}` is admitted at the
 measure front door, with `maxMembers` from 1 to the source's `max_rows`,
 and compiled by the unchanged members/count compiler; its members

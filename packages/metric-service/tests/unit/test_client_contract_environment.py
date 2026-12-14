@@ -1,9 +1,9 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The client-contract freshness check locates client repositories through the environment.
+"""The client-contract freshness check finds the client repositories only through the environment (scrub).
 
-No default points into a workspace layout: without DEMO_UI_REPO and NL_FRONTEND_REPO client_repos names none, and
+No default points into a workspace layout: without DEMO_UI_REPO and NL_FRONTEND_REPO the freshness test skips, and
 check_fresh.sh and capture.sh refuse before touching any repository, naming the variable to set.
 """
 

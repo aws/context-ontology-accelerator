@@ -72,20 +72,20 @@ def node_items(node: CompValue) -> dict[str, object]:
     return cast(dict[str, object], dict(node))
 
 
-def inspect_triples(value: object, source: Source, in_graph: bool) -> None:
-    """Require every algebra triple to be in the trusted named graph."""
+def inspect_triples(value: object, in_graph: bool) -> None:
+    """Require every algebra triple to be in the trusted named graph, with a constant IRI predicate."""
     if not in_graph or not isinstance(value, list):
         raise AdmissionError("guard", "graph_scope", "An emitted triple is outside its trusted graph")
     for triple in value:
         if not isinstance(triple, tuple) or len(triple) != 3:
             raise AdmissionError("guard", "unsupported_query", "Malformed emitted triple")
         predicate: object = triple[1]
-        if not isinstance(predicate, URIRef) or str(predicate) not in source.predicates:
-            raise AdmissionError("guard", "predicate_scope", "An emitted predicate is not trusted")
+        if not isinstance(predicate, URIRef):
+            raise AdmissionError("guard", "predicate_scope", "An emitted predicate is not a constant IRI")
 
 
 def inspect_node(node: CompValue, source: Source, in_graph: bool) -> bool:
-    """Apply a finite algebra allowlist and trusted graph/predicate scope."""
+    """Apply a finite algebra allowlist, the trusted graph and constant IRI predicates."""
     if node.name not in _NODES:
         raise AdmissionError("guard", "unsupported_query", "Unsupported composed query operation")
     data = node_items(node)
@@ -94,7 +94,7 @@ def inspect_node(node: CompValue, source: Source, in_graph: bool) -> bool:
             raise AdmissionError("guard", "graph_scope", "The query requests a different graph")
         return True
     if node.name == "BGP":
-        inspect_triples(data.get("triples"), source, in_graph)
+        inspect_triples(data.get("triples"), in_graph)
     if node.name == "RelationalExpression" and data.get("op") not in {"=", "!=", "<", "<=", ">", ">="}:
         raise AdmissionError("guard", "unsupported_query", "Unsupported composed comparison")
     if node.name == "Aggregate_Count" and (
@@ -219,7 +219,7 @@ def comparison_operands(comparison: object) -> tuple[object, object]:
 
 
 def typed_comparison(unit: object, numbers: set[Variable]) -> None:
-    """Admit isNumeric(?v) && ?v OP number, or a comparison that involves no number."""
+    """Admit isNumeric(?v) && ?v OP number, or a comparison that involves no number (D3)."""
 
     def is_number(term: object) -> bool:
         return term in numbers or is_numeric_literal(term)

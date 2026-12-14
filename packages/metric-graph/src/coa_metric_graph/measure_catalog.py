@@ -26,6 +26,7 @@ from coa_metric_graph.measure_models import (
     VALUE_AGGREGATES,
     Aggregate,
     Dimension,
+    Filterable,
     Join,
     Measure,
     MeasureCatalog,
@@ -34,6 +35,7 @@ from coa_metric_graph.measure_models import (
     PathFilter,
     PendingDecision,
     SegmentLogic,
+    TimeField,
     TimeWindow,
     known_logic,
     located,
@@ -594,9 +596,7 @@ def resolve_request(
 
 
 def declaration(source: Source, predicate: str) -> PredicatePolicy:
-    """The trusted declaration for a predicate; an undeclared trusted predicate has no cardinality."""
-    if predicate not in source.predicates:
-        raise AdmissionError("composition", "predicate_scope", "A measure predicate is not trusted")
+    """The source's declaration for a predicate; an undeclared predicate has no cardinality."""
     found = [item for item in source.predicate_policy if item.predicate == predicate]
     return found[0] if found else PredicatePolicy(predicate=predicate)
 
@@ -648,6 +648,46 @@ def dimension_is_multi_valued(source: Source, item: Measure, dimension: Dimensio
     raise fan_out("The grouping dimension is not declared single-valued")
 
 
+DATE_TYPES = frozenset({XSD + "date", XSD + "dateTime"})
+
+
+def read_predicates(read: MeasureRead) -> frozenset[str]:
+    """The predicates a resolved read uses: its filters, time value, snapshot date and dimension."""
+    used = {entry.predicate for entry in read.filters}
+    used |= {read.time_window.predicate} if read.time_window is not None else set()
+    used |= {read.as_of_predicate} if read.as_of_predicate is not None else set()
+    return frozenset(used | ({read.dimension.predicate} if read.dimension is not None else set()))
+
+
+def check_date_declarations(catalog: MeasureCatalog, source: Source, used: frozenset[str] | None = None) -> None:
+    """A date field's source policy names one type: a stored dateTime never equals a date, so it would never match.
+
+    With ``used`` (a read's predicates, when no registration checked the whole policy) only those fields are checked.
+    A metric's own row-filter predicate is a field too, named by its predicate. Segment bodies are not covered.
+    """
+    fixed = {entry.predicate for item in catalog.measures for entry in item.filters}
+    entries: tuple[Filterable | TimeField | Dimension, ...] = (
+        *catalog.filterable,
+        *catalog.fields,
+        *catalog.time_fields,
+        *catalog.dimensions,
+    )
+    fields = [(item.name, getattr(item, "dataset", None), item.predicate) for item in entries]
+    named = {predicate for _, _, predicate in fields}
+    fields += [(predicate, None, predicate) for predicate in sorted(fixed - named)]
+    for name, dataset, predicate in fields:
+        if used is not None and predicate not in used:
+            continue
+        if set(declaration(source, predicate).datatypes) >= DATE_TYPES:
+            where = f" of dataset {dataset!r}" if dataset else ""
+            message = (
+                f"Field {name!r}{where} (predicate {predicate}): source {source.id!r} declares both "
+                "xsd:date and xsd:dateTime for it. Declare one type; use xsd:dateTime if values carry a time."
+            )
+            with located(pointer("predicate_policy", predicate), "source-policy.date-types"):
+                raise AdmissionError("definition", "bad_definition", message)
+
+
 def declared_filters(source: Source, filters: tuple[PathFilter, ...]) -> tuple[PathFilter, ...]:
     """Each filter checked against its predicate's declared datatypes from the source policy."""
     return tuple(declared_filter(declaration(source, entry.predicate).datatypes, entry) for entry in filters)
@@ -668,7 +708,7 @@ def declared_filter(declared: tuple[str, ...], entry: PathFilter) -> PathFilter:
 
 
 def check_path_declarations(source: Source, read: MeasureRead) -> None:
-    """Filter predicates must be trusted; the time value must be declared functional (one instant per fact)."""
+    """A compared filter field and the time value must be declared functional (one instant per fact)."""
     for entry in read.filters:
         if not declaration(source, entry.predicate).functional and is_comparison(entry):
             raise fan_out("A compared filter field must be declared functional")

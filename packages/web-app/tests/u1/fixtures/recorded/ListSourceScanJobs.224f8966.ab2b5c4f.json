@@ -1,0 +1,42 @@
+{
+  "operationId": "ListSourceScanJobs",
+  "pathTemplate": "/namespaces/{namespaceId}/sources/{sourceId}/scan",
+  "method": "GET",
+  "path": "/namespaces/224f8966-246c-4d6f-beba-d601478660ee/sources/ab2b5c4f-4cdb-4efb-bc16-58b964008856/scan",
+  "query": {},
+  "status": 200,
+  "contentType": "application/json",
+  "body": {
+    "items": [
+      {
+        "at": 1792744375,
+        "eventType": "SCAN",
+        "status": "COMPLETED",
+        "scanType": "reachability",
+        "triggerType": "MANUAL",
+        "completedAt": 1792744380
+      },
+      {
+        "at": 1792600161,
+        "eventType": "SCAN",
+        "status": "COMPLETED",
+        "scanType": "reachability",
+        "triggerType": "MANUAL",
+        "completedAt": 1792600164
+      },
+      {
+        "at": 1792595058,
+        "eventType": "SCAN",
+        "status": "COMPLETED",
+        "scanType": "reachability",
+        "triggerType": "INITIAL",
+        "completedAt": 1792595061
+      }
+    ]
+  },
+  "provenance": {
+    "source": "coa-dev, read-only GET as the demo user",
+    "deployedHead": "c493211f1",
+    "recordedAt": "20261025T051609Z"
+  }
+}

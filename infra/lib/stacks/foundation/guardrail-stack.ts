@@ -12,7 +12,8 @@ import { resolveContext, resolveGuardrailTier } from "../../context";
  * PII entity configuration for the PRIMARY guardrail only.
  *
  * PII is anonymized (not blocked) at the LLM input/output boundary so that
- * personal data is masked in model responses to agents. It is intentionally
+ * personal data is masked in model responses to agents. NAME is the exception on
+ * input (see its entry): questions name the entities they ask about. It is intentionally
  * NOT applied to the retrieval (content-screening) guardrail: that guardrail
  * screens ingested documents and retrieved chunks, where named entities are
  * the primary payload of the knowledge graph / ontology. Anonymizing there
@@ -37,11 +38,14 @@ const PII_ENTITIES_CONFIG = [
     outputEnabled: true,
   },
   {
+    // Names are masked in responses only. On input they are left alone: a question names the entities it asks
+    // about (shows, networks, brands, artists), and masking them hands the model "{NAME}" instead of the name.
+    // The question is not shown to anyone else, and data is read under the caller's own grants.
     type: "NAME",
     action: "ANONYMIZE",
-    inputAction: "ANONYMIZE",
+    inputAction: "NONE",
     outputAction: "ANONYMIZE",
-    inputEnabled: true,
+    inputEnabled: false,
     outputEnabled: true,
   },
   {

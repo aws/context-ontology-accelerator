@@ -64,6 +64,7 @@ All stacks use context-driven configuration via `CoaStack` base class:
 | `vpc_id`                   | (none)             | Import an existing VPC instead of creating one. See [Deploying into an existing VPC](deploying.md#deploying-into-an-existing-vpc) |
 | `aoss_vpc_endpoint_id`     | (none)             | Required with `vpc_id`: the VPC's OpenSearch Serverless `aoss-data` interface endpoint |
 | `vpc_subnet_ids`           | (none)             | With `vpc_id`: comma-separated private subnet IDs to pin every workload to, e.g. larger secondary-CIDR subnets when the VPC's primary subnets are too small. JDBC sources outside the primary CIDR block need their ranges in `jdbc_peer_cidrs` |
+| `deployment_mode`          | `public`           | `private`: no public entry point (internal ALB on `ui_domain`, private API, AgentCore through VPC endpoints). See [Private Deployment Mode](deploying-private.md) |
 | `aoss_max_ocu`             | `96`               | Max OCU capacity for OpenSearch Serverless (indexing + search); `SCL_AOSS_MAX_OCU` with `make deploy-dev` |
 | `aoss_min_ocu`             | `2`                | Min OCU capacity for OpenSearch Serverless (indexing + search); `SCL_AOSS_MIN_OCU` with `make deploy-dev`. Set to `0` for scale-to-zero — see below |
 | `api_throttle_rate_limit`  | `50`               | API Gateway stage requests-per-second rate limit               |

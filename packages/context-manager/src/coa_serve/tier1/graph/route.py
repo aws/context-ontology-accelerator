@@ -60,7 +60,7 @@ class GraphTier1:
 
     def __init__(
         self,
-        client: structured_request.EvaluateMetricsClient,
+        client: structured_request.MetricClient,
         catalog: GraphCatalogReader,
         labels: GraphLabelReader,
     ) -> None:
@@ -85,7 +85,7 @@ class GraphTier1:
             return _skipped(trace, started, "no caller token")
         if language != LANGUAGE:
             return _skipped(trace, started, f"namespace language {language}")
-        catalog = await self._catalog.read(request.namespace, authorization, deadline)
+        catalog = await self._catalog.read(request.namespace, authorization, deadline, request.profile)
         if catalog is None:
             return _skipped(trace, started, "catalog unavailable")
         catalog = readable_catalog(catalog, request.profile)
@@ -101,7 +101,7 @@ class GraphTier1:
         examples = member_examples(request.query, language) or _singular_example(request.query, catalog)
         if examples and not examples.valid:
             return _declined(
-                trace, started, GraphDecline("examples require a positive quantity and a cohort"), request.namespace
+                trace, started, GraphDecline("examples require a positive quantity and a member set"), request.namespace
             )
         result = bind(f"list {examples.cohort}" if examples else request.query, catalog, labels)
         if isinstance(result, GraphDecline) and labels.unread:  # no value was read; say why, not "unrecognised"

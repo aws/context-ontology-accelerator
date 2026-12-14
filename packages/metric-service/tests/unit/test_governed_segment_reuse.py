@@ -1,7 +1,7 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Segment names are unique within a dataset and reusable by id at their current revision."""
+"""Segment names are unique within a dataset and reusable by id, at their current revision (Queue V)."""
 
 from __future__ import annotations
 

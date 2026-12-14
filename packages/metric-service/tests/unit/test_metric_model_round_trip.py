@@ -1,7 +1,7 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Every stored fragment and governed segment in the fixtures reads as the one metric model and back, exactly.
+"""Every stored fragment and governed segment in the fixtures reads as the one metric model and back, exactly (H4).
 
 The corpus is found by shape, so a fixture added later joins it: every FragmentSpec storage dict (``member_key``),
 every metric-store record (``expression_dialects`` with ``fragment``), and every governed segment document with a
@@ -114,15 +114,11 @@ CORPUS = _corpus()
 
 
 def test_the_corpus_holds_every_kind_of_stored_record() -> None:
-    """A floor, so a fixture move can't empty the corpus and leave the round trips vacuously green.
-
-    The floor is what the remaining fixtures hold (the compat inputs, the previous-release import and the
-    metric-model fixture), not a count of every recorded file.
-    """
+    """A floor, so a fixture move can't empty the corpus and leave the round trips vacuously green."""
     counts = {kind: len(items) for kind, items in CORPUS.items()}
-    assert counts["specs"] >= 3 and counts["records"] >= 3 and counts["segments"] >= 6, counts
+    assert counts["specs"] >= 6 and counts["records"] >= 18 and counts["segments"] >= 24, counts
     sparql = [s for _, (s, _, _) in CORPUS["segments"] if "sparql" in s["body"]]
-    assert len(sparql) >= 5 and any(entity is not None for _, (_, entity, _) in CORPUS["segments"])
+    assert len(sparql) >= 10 and any(entity is not None for _, (_, entity, _) in CORPUS["segments"])
     spec_values = [spec for _, spec in CORPUS["specs"]]  # a spec setting every field: the metric_model unit tests
     assert any(j["relationship"] == "one_to_many" for s in spec_values for j in s["joins"])
     assert any(p["type"] == "entity" and ":" not in p["entity_class"] for s in spec_values for p in s["parameters"])
@@ -138,6 +134,7 @@ def test_every_stored_fragment_reads_as_an_aggregate_and_back(where: str, spec: 
 def _canonical_record(record: dict[str, Any]) -> dict[str, Any]:
     """The record as today's store reads it: every ``MetricDefinition`` field (an older release's lacks some)."""
     defaults = {f.name: [] if f.name == "ontology_concepts" else None for f in dataclasses.fields(MetricDefinition)}
+    defaults["query_backend"] = "SQL"  # a record stored without it is a SQL metric
     fragment = record["fragment"]
     return {**defaults, **record, "fragment": None if fragment is None else FragmentSpec.from_dict(fragment).to_dict()}
 

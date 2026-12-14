@@ -1,0 +1,6 @@
+# Nouns that hold what a question lists or counts ("a LIST of orders", "a SET of orders"): the noun after "of" is the
+# listed one. Scaffolding like the count phrases, not an entity word.
+list
+set
+group
+collection

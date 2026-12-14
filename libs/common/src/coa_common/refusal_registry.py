@@ -30,3 +30,21 @@ def public_code(code: str) -> str:
         return code
     mapped = entry.get("publicCode")
     return str(mapped) if mapped else UNMAPPED
+
+
+def refusal_meaning(code: str) -> str:
+    """What a refusal ``code`` means, in the registry's own words: the fallback ``message`` of a refusal."""
+    entry = REGISTRY.get(code)
+    meaning = str(entry["definition"]) if entry is not None else ""
+    return meaning or f"the call was refused ({code}); the code names the rule it broke"
+
+
+def refusal_message(code: str, detail: str = "") -> str:
+    """A refusal's ``message``: the rule it broke (``detail``, when a validator named one), then what its code means.
+
+    A code the public mapper hides (an internal one) keeps its detail back and says what its public code means.
+    """
+    shown = public_code(code)
+    meaning = refusal_meaning(shown)
+    said = detail.strip().rstrip(".;: ") if shown == code else ""
+    return f"{said}. {meaning}" if said else meaning

@@ -1,6 +1,6 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Synthetic graph measure inputs: dataset, segments, source policy and measures."""
+"""Synthetic F-M fixture (MEASURES §2) for graph measure reads: dataset, segments, source policy and measures."""
 
 from __future__ import annotations
 
@@ -220,11 +220,10 @@ SEGMENTS = [
 
 def catalog_yaml(extra_segments: tuple[dict[str, object], ...] = ()) -> str:
     bodies = " ".join(str(item["body"]) for item in (*SEGMENTS, *extra_segments))
-    predicates = sorted({AFFINITY, TARGET, PLACED, SCORE, *re.findall(r"<([^>]+)>", bodies)})
     payload = {
         "profile": "coa.parameterized-metrics",
         "profileVersion": "0.1.0",
-        "source": {"id": "fm", "graph": GRAPH, "allowedPredicates": predicates},
+        "source": {"id": "fm", "graph": GRAPH},
         "metrics": [*SEGMENTS, *extra_segments],
     }
     anchors = ", ".join(f"<{item}>" for item in sorted(set(re.findall(r"\?member <([^>]+)>", bodies))))
@@ -248,7 +247,6 @@ def write_fixture(
     policy: dict[str, object] | None = None,
     measures: dict[str, object] | None = None,
     max_groups: int = 1000,
-    extra_predicates: tuple[str, ...] = (),
     extra_segments: tuple[dict[str, object], ...] = (),
     member_class: object = DEFAULT,
 ) -> tuple[Path, Path, Path]:
@@ -266,9 +264,6 @@ def write_fixture(
     metrics = tmp_path / "metrics.yaml"
     metrics.write_text(catalog_yaml(extra_segments))
     sources = tmp_path / "sources.json"
-    trusted = sorted(
-        {PLACED, AMOUNT, PRODUCT, WEIGHT, REGION, AFFINITY, TARGET, SKU, SCORE, UNITS, RDF_TYPE, *extra_predicates}
-    )
     sources.write_text(
         json.dumps(
             {
@@ -276,7 +271,6 @@ def write_fixture(
                     "fm": {
                         "dataset_path": str(trig),
                         "graph": GRAPH,
-                        "allowed_predicates": trusted,
                         "max_rows": 100,
                         "timeout_seconds": 20,
                         "predicate_policy": POLICY if policy is None else policy,

@@ -157,6 +157,9 @@ def _rejects_temperature(model_id: str) -> bool:
     return any(name in model_id for name in _models_rejecting_temperature())
 
 
+# Model ids observed to reject ``inferenceConfig.topP``: the same newer models that reject ``temperature``
+# may deprecate ``top_p`` too. The first rejection is learned and later calls to that model omit it.
+_MODELS_REJECTING_TOP_P: set[str] = set()
 # Model ids observed to reject ``thinking`` in additionalModelRequestFields. Asking for no
 # thinking is a speed setting, never a reason for the call to fail: the first rejection is
 # learned and later calls to that model omit the field.
@@ -447,6 +450,7 @@ class BedrockLLMClient:
         guardrail_id: str | None = None,
         max_tokens: int = 4096,
         temperature: float | None = None,
+        top_p: float | None = None,
         guard_content: str | None = None,
         model_id: str | None = None,
         effort: str | None = None,
@@ -466,6 +470,8 @@ class BedrockLLMClient:
             max_tokens: Maximum output tokens.
             temperature: Sampling temperature; omitted when None or when the model
                 rejects it (see _rejects_temperature).
+            top_p: Nucleus-sampling cutoff; omitted when None or when the model
+                rejects it (the first rejection is learned and the call retried).
             guard_content: Text wrapped in a guardContent block for prompt-attack
                 evaluation, leaving the main prompt unchecked.
             model_id: Per-call model override; defaults to the client's model.
@@ -496,6 +502,7 @@ class BedrockLLMClient:
             guardrail_id=guardrail_id,
             max_tokens=max_tokens,
             temperature=temperature,
+            top_p=top_p,
             guard_content=guard_content,
             model_id=model_id,
         )
@@ -785,14 +792,20 @@ class BedrockLLMClient:
         The rejection is remembered per model id in ``_MODELS_REJECTING_EFFORT``, so only the
         first call to such a model pays the failed request; converse() omits the effort after that.
         """
-        # At most three learnings (cache points, effort, thinking), each stripping only its own field.
-        for _ in range(4):
+        # At most four learnings (cache points, top_p, effort, thinking), each stripping only its own field.
+        for _ in range(5):
             try:
                 return call_fn(**request)
             except ClientError as e:
                 if e.response.get("Error", {}).get("Code") != "ValidationException":
                     raise
                 msg = str(e)
+                inference = request.get("inferenceConfig") or {}
+                if "topP" in inference and "top_p" in msg.lower():
+                    inference.pop("topP")
+                    _MODELS_REJECTING_TOP_P.add(request["modelId"])
+                    logger.warning("retry_without_top_p", model=request["modelId"])
+                    continue
                 if _has_cache_points(request) and ("cache" in msg.lower()):
                     _strip_cache_points(request)
                     _MODELS_REJECTING_CACHE.add(request["modelId"])
@@ -823,6 +836,7 @@ class BedrockLLMClient:
         guardrail_id: str | None = None,
         max_tokens: int = 4096,
         temperature: float | None = None,
+        top_p: float | None = None,
         guard_content: str | None = None,
         model_id: str | None = None,
     ) -> ConverseRequestTypeDef:
@@ -835,6 +849,8 @@ class BedrockLLMClient:
             max_tokens: Max output tokens.
             temperature: Sampling temperature; omitted from inferenceConfig when None
                 or when the model rejects it (see _rejects_temperature).
+            top_p: Nucleus-sampling cutoff; omitted from inferenceConfig when None or
+                when the model is known to reject it (``_MODELS_REJECTING_TOP_P``).
             guard_content: If provided, this text is wrapped in a guardContent block
                 and appended as a separate content item. The guardrail evaluates ONLY
                 this block for prompt attack detection — the main prompt text is not
@@ -843,6 +859,8 @@ class BedrockLLMClient:
         """
         effective_model_id = self._effective_model_id(model_id)
         inference: InferenceConfigurationTypeDef = {"maxTokens": max_tokens}
+        if top_p is not None and effective_model_id not in _MODELS_REJECTING_TOP_P:
+            inference["topP"] = top_p
         if temperature is not None:
             if _rejects_temperature(effective_model_id):
                 # Logged per call so a caller whose temperature=0 is never sent stays visible.

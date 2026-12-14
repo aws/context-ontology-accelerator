@@ -210,6 +210,14 @@ def aoss_endpoint():
     return {"endpoint": AOSS_ENDPOINT, "vector_store_uri": AOSS_VECTOR_STORE_URI}
 
 
+@pytest.fixture(autouse=True)
+def _platform_catalog_cluster(monkeypatch):
+    """Serve refuses graph sources on COA's own catalog cluster and reads none when it is not named. Unit tests
+    name one that no test source uses; a test that checks the refusal sets its own."""
+    if not os.environ.get("NEPTUNE_ENDPOINT"):
+        monkeypatch.setenv("NEPTUNE_ENDPOINT", "coa-unit-platform.cluster-unit0.us-east-1.neptune.amazonaws.com")
+
+
 @pytest.fixture
 def bind_run_view():
     """Bind a request scope whose committed-run view is ``view``; unbound after the test.
@@ -233,6 +241,14 @@ def bind_run_view():
     unbind_run_scope()
 
 
+@pytest.fixture
+def on_demand_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For tests of the checks a deployment may switch on: on-demand catalogs and the counted checks."""
+    monkeypatch.setenv("SERVE_SPARQL_CATALOG_SCHEDULED", "false")
+    monkeypatch.setenv("SERVE_SPARQL_RESTATED_CHECK", "true")
+    monkeypatch.setenv("SERVE_SPARQL_SELECTIVITY_ENABLED", "true")
+
+
 # The lexical retriever refuses without its dedicated Bedrock role. The modules
 # that build one test its retrieval, not its credentials: give them a role and a stand-in session (never AWS), and
 # put the toolkit's global config back afterwards. test_lexical_bedrock_role tests the role itself, so is not listed.
@@ -241,6 +257,7 @@ _LEXICAL_ROLE_MODULES = frozenset(
         "test_lexical_baseline",
         "test_lexical_coverage_sweep",
         "test_lexical_e2e",
+        "test_lexical_engine_cache",
         "test_strategy_wiring",
         "test_tier3_agentic_factory",
         "test_tier3_knowledge_retriever",

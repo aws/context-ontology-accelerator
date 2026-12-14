@@ -29,12 +29,12 @@ from typing import Any
 import structlog
 from coa_common import request_validation
 from coa_common.governed_model.catalog import Catalog
-from coa_common.governed_model.entities import RdfIriIdentity
+from coa_common.governed_model.entities import RdfIriIdentity, SqlKeyIdentity
 from coa_common.governed_model.metrics import SqlStatementMeasure
 from coa_common.governed_model.refusals import INVALID_DATASET, UNSUPPORTED_KIND, ModelError
 from coa_common.governed_model.sources import DEFAULT_MAX_ROWS, MAX_ROWS, Source, source_from_record
 from coa_common.read_deadline import check_read_deadline, read_deadline
-from coa_common.refusal_registry import SERVED_PROFILE_VERSION, public_code
+from coa_common.refusal_registry import SERVED_PROFILE_VERSION, public_code, refusal_meaning, refusal_message
 from coa_common.response import api_response
 from coa_common.settings import (
     DEFAULT_QUERY_INTEGRATION_TIMEOUT_S,
@@ -64,7 +64,7 @@ from coa_serve.tier2.table_columns import request_columns_scope
 
 from coa_metrics import metric_grant, readable_catalog
 from coa_metrics.api import filters as filter_rules
-from coa_metrics.api import graph_source, sql_members, tabular
+from coa_metrics.api import graph_source, graph_timing, sql_members, tabular
 from coa_metrics.api.definition_refusals import validate_request
 from coa_metrics.api.schema_visibility import visibility_from_event, withhold_evaluated_query
 from coa_metrics.data_grant import graph_source_restricted
@@ -73,11 +73,19 @@ from coa_metrics.neptune_client import MetricNeptuneClient
 
 MAX_GROUPS = 1000
 REST_BUDGET_S = DEFAULT_QUERY_INTEGRATION_TIMEOUT_S
-MCP_BUDGET_S = 110.0
+MCP_BUDGET_S = 140.0
+"""A direct invocation's budget unless ``METRIC_MCP_BUDGET_S`` sets it (the deployment keeps it 5 s under the
+function's timeout): the default is 10 s under the 150 s timeout."""
 RETURN_MARGIN_S = 2.0
 MIN_CALLER_BUDGET_MS = 1000
 """The REST integration ceiling: ``timeoutMs`` may ask for less, never more."""
-DEADLINE_EXHAUSTED = {"status": "refused", "code": "deadline_exhausted", "answerExecutions": 0}
+DEADLINE_EXHAUSTED = {
+    "status": "refused",
+    "code": "deadline_exhausted",
+    "message": "the call's time budget was spent before a statement could be submitted; nothing ran. Retry, or narrow "
+    "the call (fewer segments, a smaller read)",
+    "answerExecutions": 0,
+}
 _ENGINE_TYPES = frozenset(
     {"tinyint", "smallint", "integer", "int", "bigint", "real", "float", "double", "decimal", "boolean"}
     | {"varchar", "char", "string", "date", "timestamp", "time"}
@@ -97,7 +105,13 @@ _COMPILE_HANDLER_ONLY = ("expectedMetricRevisions",)
 """CompileMetrics executes nothing, so it declares no ``timeoutMs``: one sent is ``undeclared_field``."""
 _COMPILE_MEMBERS = ("status", "code", "message", "profileVersion", "language", "dialect", "dataSourceId", "query")
 """The members of a CompileMetrics answer: no rows and no execution counters, as nothing runs."""
-REVISION_MISMATCH = {"status": "refused", "code": "revision_mismatch", "answerExecutions": 0}
+REVISION_MISMATCH = {
+    "status": "refused",
+    "code": "revision_mismatch",
+    "message": "a named segment or metric is no longer at the revision the call expects; read it again and repeat "
+    "the call with its current revision",
+    "answerExecutions": 0,
+}
 GRAPH_SOURCE_UNUSABLE = "graph_source_unusable"  # refusal_codes.json; the refusal carries a plain `message`
 GRAPH_GRANT_REFUSED = {"status": "refused", "code": "guard_denied", "answerExecutions": 0}
 Pins = tuple[list[tuple[object, object]], dict[str, object]]
@@ -179,7 +193,7 @@ def channel_budget_s(event: dict[str, Any], context: Any) -> float:
     request_context = (event or {}).get("requestContext") or {}
     budget = float(query_integration_timeout_s())
     if request_context.get("stage") == "mcp" and not request_context.get("apiId"):
-        budget = min(MCP_BUDGET_S, env_seconds("METRIC_MCP_BUDGET_S", MCP_BUDGET_S))
+        budget = env_seconds("METRIC_MCP_BUDGET_S", MCP_BUDGET_S)
     return _lambda_budget_s(context, budget)
 
 
@@ -250,6 +264,27 @@ def _handle(
     *,
     compile_only: bool,
 ) -> dict[str, Any]:
+    """The shared EvaluateMetrics/CompileMetrics flow, timed: a graph call logs ``graph_evaluate_timing`` once."""
+    opened = graph_timing.begin(surface, (event.get("pathParameters") or {}).get("namespaceId", ""))
+    status: int | None = None
+    try:
+        response = _handle_call(event, surface, validate, deadline, body, error, compile_only=compile_only)
+        status = response.get("statusCode")
+        return response
+    finally:
+        graph_timing.finish(opened, status)
+
+
+def _handle_call(
+    event: dict[str, Any],
+    surface: str,
+    validate: Callable[[Any], Any],
+    deadline: Deadline,
+    body: Any,
+    error: dict[str, Any] | None,
+    *,
+    compile_only: bool,
+) -> dict[str, Any]:
     """The shared EvaluateMetrics/CompileMetrics flow.
 
     The channel deadline starts before authorization and validation.
@@ -258,7 +293,7 @@ def _handle(
     if not namespace:
         return api_response(400, {"message": "namespace is required"})
     try:
-        with _LOOP_LOCK:
+        with graph_timing.phase("authorize"), _LOOP_LOCK:
             grant = _LOOP.run_until_complete(_caller_grant(event, namespace, surface, deadline))
     except metric_grant.GrantRefusedError as refused:
         return refused.response
@@ -290,13 +325,14 @@ def _handle(
         return api_response(404, {"message": f"namespace {namespace!r} was not found"})
     except _Unavailable:
         return api_response(503, {"message": "the metric catalog is unavailable; retry later"})
-    if compile_only:  # SQL needs viewSource, SPARQL viewOntology, as for EvaluateMetrics' query
+    with graph_timing.phase("decode"):
+        if compile_only:  # SQL needs viewSource, SPARQL viewOntology, as for EvaluateMetrics' query
+            return api_response(
+                200, withhold_evaluated_query(_compile_wire(_public_codes(answer)), visibility_from_event(event))
+            )
         return api_response(
-            200, withhold_evaluated_query(_compile_wire(_public_codes(answer)), visibility_from_event(event))
+            200, _exact_numbers(withhold_evaluated_query(_public_codes(answer), visibility_from_event(event)))
         )
-    return api_response(
-        200, _exact_numbers(withhold_evaluated_query(_public_codes(answer), visibility_from_event(event)))
-    )
 
 
 async def _caller_grant(
@@ -338,12 +374,16 @@ def _caller_budget_ms(timeout_ms: Any, budget_s: float = REST_BUDGET_S) -> Any:
 
 
 def _public_codes(answer: dict[str, Any]) -> dict[str, Any]:
-    """The public error mapper, plus the profile version on a profile-limit refusal."""
+    """The public error mapper, plus the profile version on a profile-limit refusal and a refusal's ``message``.
+
+    A refusal always says why: the route's own reason when it gave one, else what the public code means.
+    """
     if answer.get("status") != "refused":
         return answer
     code = public_code(str(answer.get("code", "")))
     limit = {"profileVersion": SERVED_PROFILE_VERSION} if code in PROFILE_LIMITS else {}
-    return {**answer, "code": code, **limit}
+    own = answer.get("message") if code == answer.get("code") else None  # an internal code never carries detail
+    return {**answer, "code": code, "message": own or refusal_meaning(code), **limit}
 
 
 def run_sync[T](awaitable: Coroutine[Any, Any, T]) -> T:
@@ -405,12 +445,22 @@ def _shape_refusal(
         view, max_segments=_max_segments(), max_members=MAX_ROWS, serves_groups=serves_groups
     )
     if refusal is not None:
-        return {"status": "refused", "code": refusal.code, "answerExecutions": 0}
+        return _validator_refusal(refusal.code, refusal.detail)
     segments, metrics = _pins(body)
     revisions = [revision for _, revision in segments] + list(metrics.values())
     if not all(map(_valid_revision, revisions)):
-        return {"status": "refused", "code": "invalid_shape", "answerExecutions": 0}
+        return _validator_refusal("invalid_shape", "a revision pin is not a whole number")
     return None
+
+
+def _refused(code: str, message: str) -> dict[str, Any]:
+    """A refusal before anything ran: its typed code and the plain reason, with no execution."""
+    return {"status": "refused", "code": code, "message": message, "answerExecutions": 0}
+
+
+def _validator_refusal(code: str, detail: str) -> dict[str, Any]:
+    """A refusal by the shared request validator: the rule it names, then what the code means."""
+    return _refused(code, refusal_message(code, detail))
 
 
 def _valid_revision(revision: object) -> bool:
@@ -621,21 +671,32 @@ def _before_filters(
     shape step, then binds the entity (undeclared is incompatible_member, as on SQL) and the segments here, until
     graph's catalog is passed in.
     """
-    code: str | None = None
     if files is not None:
         shape = request_validation.shape_refusal(  # step 1 shared
             request, max_segments=_max_segments(), serves_groups=GRAPH_SERVES_SEGMENT_GROUPS
         )
-        entity_ok = shape is not None or _graph_entity_declared(catalog, namespace, request.get("entity"))
-        code = shape.code if shape is not None else None
-        code = code or (_graph_segment_refusal(catalog, namespace, request) if entity_ok else "incompatible_member")
-    elif projected is not None:
-        call = request if wire_filters is None else {**request, "filters": wire_filters}
-        refusal = request_validation.validate_request(
-            call, projected, max_members=max_members, serves_groups=SQL_SERVES_SEGMENT_GROUPS
-        )
-        code = None if refusal is None else refusal.code
-    return None if code is None else {"status": "refused", "code": code, "answerExecutions": 0}
+        if shape is not None:
+            return _validator_refusal(shape.code, shape.detail)
+        if not _graph_entity_declared(catalog, namespace, request.get("entity")):
+            return _refused("incompatible_member", _GRAPH_REASONS["incompatible_member"])
+        code = _graph_segment_refusal(catalog, namespace, request)
+        return None if code is None else _refused(code, _GRAPH_REASONS.get(code, refusal_meaning(code)))
+    if projected is None:
+        return None
+    call = request if wire_filters is None else {**request, "filters": wire_filters}
+    refusal = request_validation.validate_request(
+        call, projected, max_members=max_members, serves_groups=SQL_SERVES_SEGMENT_GROUPS
+    )
+    return None if refusal is None else _validator_refusal(refusal.code, refusal.detail)
+
+
+_GRAPH_REASONS = {
+    "incompatible_member": "the call names an entity or a segment that is not declared on this graph source's member "
+    "space; name an entity declared on the graph dataset, and segments scoped on that entity",
+    "unknown_metric": "a named segment is not stored in this namespace, or its name is shared by more than one "
+    "segment; name it by its id",
+}
+"""Why the graph route's own binding step refuses a call (it checks the entity and segments itself)."""
 
 
 def _projected(catalog: Catalog, namespace: str) -> Any:
@@ -657,7 +718,7 @@ def _demo_answer(
             named = graph_source.with_metric_names(catalog, namespace, filtered)
             return graph_source.evaluate_graph(stored, named, budget_seconds=deadline.remaining_s() - DECODE_MARGIN_S)
     except ModelError as error:  # a named metric the graph measure cannot carry (e.g. AVG without a scale)
-        return {"status": "refused", "code": error.code, "answerExecutions": 0}
+        return _refused(error.code, error.message)
     except graph_source.GraphRouteUnavailable as exc:
         logger.warning("evaluate_metrics_demo_graph_failed", namespace=namespace, error=type(exc).__name__)
         raise _Unavailable from exc
@@ -674,7 +735,7 @@ def _demo_statement(
             named = graph_source.with_metric_names(catalog, namespace, filtered)
             compiled = graph_source.compile_graph(stored, named)
     except ModelError as error:
-        return {"status": "refused", "code": error.code}
+        return {"status": "refused", "code": error.code, "message": error.message}
     except graph_source.GraphRouteUnavailable as exc:
         logger.warning("compile_metrics_graph_failed", namespace=namespace, error=type(exc).__name__)
         raise _Unavailable from exc
@@ -742,11 +803,13 @@ async def _evaluate(
     profile = None if grant is None else grant.data_profile
     # The catalog materializes one pinned snapshot. A cancelled async lookup cannot start an answer query.
     try:
-        with read_deadline(deadline.remaining_s):
+        with graph_timing.phase("catalog_load"), read_deadline(deadline.remaining_s):
             async with asyncio.timeout(deadline.remaining_s()):
                 catalog = await _namespace_catalog(namespace, grant)
     except TimeoutError:
         return dict(DEADLINE_EXHAUSTED)
+    if files is not None or (graph_source.in_lambda() and _registered_graph_source(catalog, namespace, request)):
+        graph_timing.mark_graph()  # a graph call logs its timing however early it is refused
     if deadline.expired():
         return dict(DEADLINE_EXHAUSTED)
     shape = shape_for(_route_serves_groups(catalog, namespace, request, files))
@@ -757,8 +820,11 @@ async def _evaluate(
     with tempfile.TemporaryDirectory(prefix="coa-graph-registered-") as folder:
         if files is None:
             try:
-                async with asyncio.timeout(deadline.remaining_s()):
-                    files = await _registered_graph_files(catalog, namespace, request, Path(folder), deadline)
+                with graph_timing.phase("source"):
+                    async with asyncio.timeout(deadline.remaining_s()):
+                        files = await _registered_graph_files(
+                            catalog, namespace, request, Path(folder), deadline, compile_only=compile_only
+                        )
             except TimeoutError:
                 return dict(DEADLINE_EXHAUSTED)
             except graph_source.GraphSourceUnusable as unusable:  # refused by its reason, before compiling
@@ -906,12 +972,20 @@ def _registered_source_restricted(
 
 
 async def _registered_graph_files(
-    catalog: Catalog, namespace: str, request: dict[str, Any], folder: Path, deadline: Deadline
+    catalog: Catalog,
+    namespace: str,
+    request: dict[str, Any],
+    folder: Path,
+    deadline: Deadline,
+    *,
+    compile_only: bool = False,
 ) -> graph_source.GraphFiles | None:
     """In the Lambda, the deployed route's files from the entity's registered graph source once it is usable.
 
     Every graph entity goes through its registered source there (the demo seam no longer decides);
-    an unusable one raises ``graph_source.GraphSourceUnusable``. Outside a Lambda only the local demo answers a graph
+    an unusable one raises ``graph_source.GraphSourceUnusable``. An evaluation needs the source usable on its own
+    cluster (``usable_config``, its cluster claim and endpoint); a compile only needs a query it can confine
+    (``compilable_config``), since nothing is sent. Outside a Lambda only the local demo answers a graph
     source, so this is None as before.
     """
     target = _registered_graph_source(catalog, namespace, request)
@@ -923,13 +997,20 @@ async def _registered_graph_files(
     except Exception as exc:
         logger.warning("evaluate_metrics_registry_unavailable", namespace=namespace, error=type(exc).__name__)
         raise _Unavailable from exc
-    config = graph_source.usable_config(item, source_id, namespace, request)
-    graph_source.require_claim(item, source_id, await _cluster_claim(item, namespace))
-    await asyncio.to_thread(graph_source.require_endpoint, config, item)
+    if compile_only:
+        config = graph_source.compilable_config(item, source_id, namespace, request)
+    else:
+        config = graph_source.usable_config(item, source_id, namespace, request)
+        graph_source.require_claim(item, source_id, await _cluster_claim(item, namespace))
+        await asyncio.to_thread(graph_source.require_endpoint, config, item)
     remaining = deadline.remaining_s()
     if remaining <= 0:
         return None
-    return graph_source.registered_files(item, config, catalog, namespace, name, folder, timeout_s=remaining)
+    try:
+        return graph_source.registered_files(item, config, catalog, namespace, name, folder, timeout_s=remaining)
+    except graph_source.GraphRouteUnavailable as exc:  # e.g. an unreadable COA_GRAPH_ROW_CAP: unavailable, not a 500
+        logger.warning("evaluate_metrics_demo_graph_failed", namespace=namespace, error=type(exc).__name__)
+        raise _Unavailable from exc
 
 
 async def _cluster_claim(item: dict[str, Any], namespace: str) -> dict[str, Any] | None:
@@ -957,7 +1038,66 @@ async def _answer(
     *,
     compile_only: bool = False,
 ) -> dict[str, Any]:
+    """The call's answer (or statement), a refusal of it saying why in a ``message``."""
+    answer = await _answer_call(
+        namespace, request, deadline, pins, wire_filters, catalog, files, graph_down, profile, compile_only=compile_only
+    )
+    return _universe_hint(answer, catalog, namespace, request)
+
+
+def _universe_hint(answer: dict[str, Any], catalog: Catalog, namespace: str, request: dict[str, Any]) -> dict[str, Any]:
+    """A call that names no segment is refused for what the entity lacks, in words that say what to add.
+
+    A read of a member count or of members, or a call naming only metrics, takes its members from a segment. When the
+    entity declares no universe segment (one with no parameter, over every member) there is none to start from, and
+    the refusal says so; the engine's own wording stays when the entity has one.
+    """
+    if answer.get("status") != "refused" or answer.get("code") != "unsupported_composition":
+        return answer
+    if request.get("segments") or request.get("segmentGroups") or request.get("filters"):
+        return answer
+    entity = next((e for e in catalog.entities(namespace) if e.name == request.get("entity")), None)
+    if entity is None or _universe_segment(catalog, namespace, entity) is not None:
+        return answer
+    message = (
+        f"entity {entity.name!r} declares no universe segment, which a call that names only metrics needs; add a "
+        "parameterless segment over every member, or name a segment in the call"
+    )
+    return {**answer, "message": message}
+
+
+def _universe_segment(catalog: Catalog, namespace: str, entity: Any) -> Any:
+    """The entity's universe segment: a parameterless one scoped to it or to its member dataset."""
+    members = {entity.identity.dataset} if isinstance(entity.identity, SqlKeyIdentity) else set()
+    if isinstance(entity.identity, RdfIriIdentity):
+        members = {d.name for d in catalog.datasets(namespace) if d.source.graph_class == entity.identity.class_iri}
+    return next(
+        (
+            s
+            for s in catalog.segments(namespace)
+            if not s.parameters and (s.scope.entity_id == entity.entity_id or s.scope.dataset in members)
+        ),
+        None,
+    )
+
+
+async def _answer_call(
+    namespace: str,
+    request: dict[str, Any],
+    deadline: Deadline,
+    pins: Pins,
+    wire_filters: Any,
+    catalog: Catalog,
+    files: graph_source.GraphFiles | None,
+    graph_down: bool,
+    profile: dict[str, Any] | None = None,
+    *,
+    compile_only: bool = False,
+) -> dict[str, Any]:
+    """The call's answer (or statement) on its route."""
     source: Source | None = None
+    if files is not None:
+        graph_timing.mark_graph()  # the call took the graph route: its timing is logged
     if files is None:
         resolved = await _resolved_source(catalog, namespace, request, graph_down, deadline)
         if isinstance(resolved, dict):
@@ -1011,9 +1151,9 @@ async def _resolved_source(
     except _GraphSource as error:
         if graph_down:
             raise _Unavailable from error  # the seam is on but broken: graph sources only
-        return {"status": "refused", "code": error.code, "answerExecutions": 0}
+        return _refused(error.code, error.message)
     except ModelError as error:
-        return {"status": "refused", "code": error.code, "answerExecutions": 0}
+        return _refused(error.code, error.message)
 
 
 async def _sql_answer(

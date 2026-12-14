@@ -21,6 +21,11 @@ from .test_governed_store import neptune  # noqa: F401  (the local SPARQL engine
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("neptune")]
 
 
+def _bare(body: dict[str, Any]) -> dict[str, Any]:
+    """A refusal without its ``message`` (every refusal says why; these tests pin the code and the counters)."""
+    return {k: v for k, v in body.items() if k != "message"}
+
+
 class _EngineError(Exception):
     def __init__(self, **codes: str) -> None:
         super().__init__("engine says no")
@@ -56,7 +61,12 @@ ERRORS = {
 def test_the_engine_time_limit_is_an_observed_timeout(name: str) -> None:
     _sql_catalog()
     body, executor = _handle(_call([("app", "youtube", "0.5", False)], maxMembers=10), _Failing(ERRORS[name]))
-    assert body == {"status": "refused", "code": "timeout", "answerExecutions": 1, "remoteCancellation": "observed"}
+    assert _bare(body) == {
+        "status": "refused",
+        "code": "timeout",
+        "answerExecutions": 1,
+        "remoteCancellation": "observed",
+    }
     assert len(executor.statements) == 1
 
 
@@ -66,4 +76,4 @@ def test_the_engine_time_limit_is_an_observed_timeout(name: str) -> None:
 def test_any_other_engine_failure_stays_engine_error(error: BaseException) -> None:
     _sql_catalog()
     body, _ = _handle(_call([("app", "youtube", "0.5", False)], maxMembers=10), _Failing(error))
-    assert body == {"status": "refused", "code": "engine_error", "answerExecutions": 1}
+    assert _bare(body) == {"status": "refused", "code": "engine_error", "answerExecutions": 1}

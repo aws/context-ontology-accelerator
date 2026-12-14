@@ -1,20 +1,30 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Serve-side glue: a matcher then a composer mode turn a question into fragment SQL or a decline; nothing runs SQL."""
+"""Serve-side glue that turns a question into composed fragment SQL (ADR step 8).
+
+The matcher and composer are pure; this is the thin seam the orchestrator calls to run the
+fragment path for a namespace. It runs a matcher mode (``matcher/``) over the namespace's
+loaded fragment metrics plus a :class:`ValueResolver` (the A-Box lookup), then a composer mode
+(``composer/``) over the resulting ``ResolvedCall`` — returning ``None`` whenever either
+declines, so the orchestrator can fall back to the legacy single-metric match or Tier 2.
+
+Nothing here executes SQL or talks to a store: it takes the already-loaded definitions and
+an injected resolver, so it is unit-testable with an in-memory resolver and no deploy.
+"""
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 
 import structlog
 
 from coa_serve.tier1 import lexicon
+from coa_serve.tier1.caller_dimensions import with_dimensions
 from coa_serve.tier1.composer import Composer, get_composer
 from coa_serve.tier1.matcher import Matcher, get_matcher
-from coa_serve.tier1.matcher.base import MatchDecline
-from coa_serve.tier1.metric_types import ComposeOk, Filter, Join, MetricDefinition, Op, Read
+from coa_serve.tier1.matcher.base import MatchDecline, as_asked
+from coa_serve.tier1.metric_types import ComposeOk, MetricDefinition, Op, Read
 from coa_serve.tier1.values import ValueResolver
 
 logger = structlog.get_logger(__name__)
@@ -27,17 +37,24 @@ class FragmentResolution:
     sql: str
     data_source_id: str
     metric_names: tuple[str, ...]
-    # Governed metrics the query uses: checked against the caller's allowedMetrics (member attributes add none).
+    # The governed metric definitions the composed query uses — what the caller's
+    # allowedMetrics grant is checked against. Member-attribute filters ("in the US",
+    # "under 25") come from the member space, not a governed metric, so they add none.
     touched: tuple[MetricDefinition, ...] = ()
     matched_by: str = ""  # the matcher mode that shaped the call ("spacy", "llm")
     # Value classes whose stored values were read only up to a cap; omitted from diagnostic representations.
     capped: tuple[str, ...] = field(default=(), repr=False)
+    # The spoken member page ("show 5 examples of ..."), when the question asked for one.
     examples: lexicon.MemberExamples | None = None
 
 
 @dataclass(frozen=True)
 class FragmentDecline:
-    """A declined question, with the governed metrics it recognised (sent to Tier 2 as context, not an answer)."""
+    """A question the fragment path declined, with the governed metrics it recognised.
+
+    Not an answer: the orchestrator forwards ``recognised`` to Tier 2 as context, so Tier 2
+    builds on the authored definitions instead of reinventing them.
+    """
 
     reason: str
     data_source_id: str
@@ -50,16 +67,6 @@ class FragmentDecline:
 _SQL_OPS = {Op.EQ: "=", Op.NE: "<>", Op.GT: ">", Op.LT: "<", Op.GTE: ">=", Op.LTE: "<="}
 
 
-def _predicate(condition: Filter) -> str:
-    rhs = f":{condition.param}" if condition.param else repr(condition.value)
-    return f"{condition.column} {_SQL_OPS[condition.op]} {rhs}"
-
-
-def _join_clause(join: Join) -> str:
-    equalities = " AND ".join(f"{on.left} = {on.right}" for on in join.on)
-    return f"JOIN {join.table} {join.alias} ON {equalities}"
-
-
 def describe_definition(definition: MetricDefinition) -> str:
     """A fragment metric as readable SQL: its member, its EXISTS shape, parameters and presets."""
     fragment, space = definition.fragment, definition.member_space
@@ -67,15 +74,20 @@ def describe_definition(definition: MetricDefinition) -> str:
         return ""
     alias = space.member_key.split(".", 1)[0]
 
+    def predicate(f) -> str:
+        rhs = f":{f.param}" if f.param else repr(f.value)
+        return f"{f.column} {_SQL_OPS[f.op]} {rhs}"
+
     if fragment.joins:
         first, *rest = fragment.joins
-        tables = f"{first.table} {first.alias}"
-        for join in rest:
-            tables += " " + _join_clause(join)
-        where = [f"{o.left} = {o.right}" for o in first.on] + [_predicate(f) for f in fragment.filters]
+        tables = " ".join(
+            [f"{first.table} {first.alias}"]
+            + [f"JOIN {j.table} {j.alias} ON " + " AND ".join(f"{o.left} = {o.right}" for o in j.on) for j in rest]
+        )
+        where = [f"{o.left} = {o.right}" for o in first.on] + [predicate(f) for f in fragment.filters]
         body = f"EXISTS (SELECT 1 FROM {tables} WHERE {' AND '.join(where)})"
     else:
-        body = " AND ".join(_predicate(f) for f in fragment.filters)
+        body = " AND ".join(predicate(f) for f in fragment.filters)
     lines = [f"{fragment.name}: members of {space.source_table} {alias} (key {space.member_key}) where {body}"]
     for p in fragment.parameters.values():
         detail = [p.type.value]
@@ -92,58 +104,31 @@ def describe_definition(definition: MetricDefinition) -> str:
     return "\n".join(lines)
 
 
-def _subject_matches(words: list[str], names: dict[str, set[int]]) -> list[set[int]]:
-    """A longer member noun owns its inner words; independent mentions still constrain the group."""
-    spans: dict[tuple[int, int], set[int]] = {}
-    for phrase, groups in names.items():
-        parts = phrase.split()
-        if not parts:
-            continue
-        for start in range(len(words) - len(parts) + 1):
-            end = start + len(parts)
-            if words[start : end - 1] == parts[:-1] and lexicon.same_word(words[end - 1], parts[-1]):
-                spans.setdefault((start, end), set()).update(groups)
-    return _longest_subjects(spans)
-
-
-def _longest_subjects(spans: dict[tuple[int, int], set[int]]) -> list[set[int]]:
-    """Keep all equally long alternatives within an overlap and each disjoint mention separately."""
-    # Only a retained longer phrase can suppress another mention. A discarded phrase may bridge two subjects.
-    retained: list[tuple[int, int]] = []
-    for start, end in sorted(spans, key=lambda span: span[1] - span[0], reverse=True):
-        if not any(left < end and start < right and right - left > end - start for left, right in retained):
-            retained.append((start, end))
-    selected: list[set[int]] = []
-    covered_end = 0
-    for start, end in sorted(retained):
-        if start >= covered_end:
-            selected.append(set())
-        selected[-1].update(spans[start, end])
-        covered_end = max(covered_end, end)
-    return selected
-
-
 def _named_groups(groups: list[list[MetricDefinition]], question: str) -> list[list[MetricDefinition]]:
-    words = [w.casefold().removesuffix("'s").rstrip("'") for w in re.findall(r"\w+(?:[-']\w+)*'?", question)]
-    names: dict[str, set[int]] = {}
+    words = lexicon.member_words(question)
+    subjects: dict[str, set[int]] = {}
+    tables: dict[str, set[int]] = {}
     for i, group in enumerate(groups):
         for definition in group:
             space = definition.member_space
-            if space is None:
-                continue
-            table = space.source_table.rsplit(".", 1)[-1]
-            for name in (table, *space.subject):
-                names.setdefault(name.casefold(), set()).add(i)
+            assert space is not None
+            for subject in space.subject:
+                subjects.setdefault(subject.casefold(), set()).add(i)
+            tables.setdefault(space.source_table.rsplit(".", 1)[-1].casefold(), set()).add(i)
     candidates = set(range(len(groups)))
-    for group_ids in _subject_matches(words, names):
-        candidates.intersection_update(group_ids)
+    for phrase, group_ids in (tables | subjects).items():
+        if lexicon.names_phrase(words, (phrase,)):
+            candidates.intersection_update(group_ids)
     return [group for i, group in enumerate(groups) if i in candidates]
 
 
 def group_definitions(definitions: list[MetricDefinition], question: str = "") -> list[list[MetricDefinition]]:
-    """Split a namespace's fragment metrics into composable groups: same member space AND data source.
+    """Split a namespace's fragment metrics into groups that can be composed together.
 
-    A question is answered only if exactly one group shapes it, never run on another metric's table or source.
+    One composed query has one FROM (the member table) and runs on one data source, so
+    only metrics over the same member space AND the same data source can combine. Each
+    group gets its own registry; a question is answered only if exactly one group shapes
+    it (see the orchestrator), never silently run against another metric's table/source.
     """
     groups: dict[tuple[str, str, str], list[MetricDefinition]] = {}
     for d in definitions:
@@ -154,6 +139,28 @@ def group_definitions(definitions: list[MetricDefinition], question: str = "") -
     return _named_groups(list(groups.values()), question) if question else list(groups.values())
 
 
+async def resolve(
+    query: str,
+    definitions: list[MetricDefinition],
+    resolver: ValueResolver,
+    language: str = lexicon.DEFAULT_LANGUAGE,
+    *,
+    matcher: Matcher | None = None,
+    composer: Composer | None = None,
+    dimensions: object = None,
+) -> FragmentResolution | None:
+    """Resolve a question to a composed query via the fragment path, or None to decline.
+
+    ``matcher`` / ``composer`` are the modes to use (default: spaCy matcher, SQL composer);
+    the orchestrator injects the configured ones. See :func:`resolve_or_decline` for the
+    decline's reason and recognised metrics.
+    """
+    result = await resolve_or_decline(
+        query, definitions, resolver, language, matcher=matcher, composer=composer, dimensions=dimensions
+    )
+    return result if isinstance(result, FragmentResolution) else None
+
+
 async def resolve_or_decline(
     query: str,
     definitions: list[MetricDefinition],
@@ -162,10 +169,15 @@ async def resolve_or_decline(
     *,
     matcher: Matcher | None = None,
     composer: Composer | None = None,
+    dimensions: object = None,
 ) -> FragmentResolution | FragmentDecline:
-    """The composed query, or a :class:`FragmentDecline` with what was recognised.
+    """The composed query, or a :class:`FragmentDecline` (with what was recognised) to hand back.
 
-    Unexpected matcher or composer errors propagate to the caller.
+    A decline (not an exception) is the "hand back to the caller" signal — the matcher couldn't
+    shape the sentence (including a language it has no resources for), or the composer refused.
+
+    The caller's ``dimensions`` are member filters of the composed query; ones the call cannot take (not a member
+    dimension, or at odds with the question) decline it rather than answer without them.
     """
     matcher = matcher or get_matcher()
     composer = composer or get_composer()
@@ -174,9 +186,9 @@ async def resolve_or_decline(
     examples = lexicon.member_examples(query, language)
     if examples and (not examples.valid or getattr(matcher, "name", None) != "spacy"):
         return FragmentDecline(
-            "examples need a positive quantity and a deterministic cohort", data_source_id, final=True
+            "examples need a positive quantity and a deterministic member phrase", data_source_id, final=True
         )
-    shaped = await matcher.match(examples.cohort if examples else query, definitions, resolver, language)
+    shaped = as_asked(await matcher.match(examples.cohort if examples else query, definitions, resolver, language))
     if isinstance(shaped, MatchDecline):
         # The reason quotes the question: the caller gets it, the log does not.
         logger.debug(
@@ -193,6 +205,10 @@ async def resolve_or_decline(
         shaped.matched_by != "spacy" or shaped.read is not Read.MEMBERS or shaped.group_by or shaped.measure
     ):
         return FragmentDecline("examples require a deterministic members read", data_source_id, final=True)
+    filtered = with_dimensions(shaped, dimensions)
+    if isinstance(filtered, str):
+        return FragmentDecline(f"caller dimensions: {filtered}", data_source_id)
+    shaped = filtered
     composed = composer.compose(shaped)
     if not isinstance(composed, ComposeOk):
         reason = getattr(composed, "reason", "")

@@ -1,12 +1,12 @@
 {
  "body": {
   "code": "already_exists",
-  "message": "metrics[0].name: Metric 'household_total' already exists in namespace 'GOLDEN' (and 1 more)",
+  "message": "metrics[0].name: Metric 'housemate_total' already exists in namespace 'GOLDEN' (and 1 more)",
   "path": "/metrics/0/name",
   "refusals": [
    {
     "code": "already_exists",
-    "message": "metrics[0].name: Metric 'household_total' already exists in namespace 'GOLDEN'",
+    "message": "metrics[0].name: Metric 'housemate_total' already exists in namespace 'GOLDEN'",
     "path": "/metrics/0/name"
    },
    {

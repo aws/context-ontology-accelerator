@@ -4,8 +4,9 @@
 """What the graph engine can load: a write-time check on graph segment bodies.
 
 Create and update check that the graph engine can compile a segment before storing it. Existing records remain
-readable. The engine's outgoing member profile still allows incoming joins on other variables. The metric-service
-parity tests exercise the engine on admitted definitions.
+readable. The rules mirror the engine's grammar and body rules, its member anchors included (``anchor_problem``: the
+member is the subject of an outgoing triple and never the object of one); the metric-service parity tests exercise the
+engine on admitted definitions.
 """
 
 from __future__ import annotations
@@ -76,6 +77,23 @@ def _connected(body: SparqlBody) -> bool:
     return True
 
 
+def anchor_problem(segment_name: str, body: SparqlBody) -> str | None:
+    """Why the engine cannot anchor a graph body on its member variable, or None when it can.
+
+    The engine (``coa_metric_graph.metadata.anchors``) takes a segment's member anchors from the triples whose subject
+    is the member variable, and refuses a segment with none or whose member is the object of any triple.
+    """
+    member = body.member_variable
+    outgoing = any(t.s.kind == "var" and t.s.value == member for t in body.pattern)
+    incoming = any(t.o.kind == "var" and t.o.value == member for t in body.pattern)
+    if outgoing and not incoming:
+        return None
+    return (
+        f"segment {segment_name!r} cannot be used by the graph engine: its member variable ?{member} must be the "
+        "subject of an outgoing triple and never the object of one"
+    )
+
+
 def require_compilable(segment: Segment) -> None:
     """Refuse a graph segment whose body the graph engine cannot load; any other segment passes unchanged."""
     body = segment.body
@@ -86,8 +104,6 @@ def require_compilable(segment: Segment) -> None:
             f"the body has {len(body.pattern)} triple patterns;"
             f" a graph body holds at most {MAX_GRAPH_TRIPLES} triple patterns"
         )
-    if any(triple.o == Term("var", body.member_variable) for triple in body.pattern):
-        _refuse(f"?{body.member_variable} is the object of a graph edge", "use outgoing edges from the member")
     for triple in body.pattern:
         if triple.s.kind == "param":
             _refuse(f"the parameter ?{triple.s.value} is the subject of a triple pattern")
@@ -103,3 +119,6 @@ def require_compilable(segment: Segment) -> None:
         _refuse(f"the parameters {', '.join('?' + name for name in unused)} are declared but the body never uses them")
     if not _connected(body):
         _refuse(f"a triple pattern is not connected to ?{body.member_variable} through variables")
+    problem = anchor_problem(segment.name, body)
+    if problem is not None:
+        raise ModelError(UNSUPPORTED_SYNTAX, f"{problem}. For example:\n{ACCEPTED_EXAMPLE}")

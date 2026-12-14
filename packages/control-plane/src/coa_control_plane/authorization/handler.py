@@ -614,9 +614,8 @@ _PATH_MAPPING: dict[str, dict[str, tuple[str, str]]] = {
         "POST": ("manageMetric", "Metric"),
     },
     # OSI export is a full dump of every metric definition (SQL expressions and
-    # source tables), and import-job status reports on authoring that names them;
-    # the OSSIE, COA-native and metric-records exports below dump definitions too.
-    # All of them need source-schema visibility, not just readMetric — a schema-blind
+    # source tables), and import-job status reports on authoring that names them.
+    # Both need source-schema visibility, not just readMetric — a schema-blind
     # data-analyst is denied them (ADR: decompose-viewnamespace-schema-visibility).
     "/namespaces/{namespaceId}/import-jobs/{jobId}": {
         "GET": ("viewSource", "Metric"),

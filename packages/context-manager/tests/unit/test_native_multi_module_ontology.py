@@ -37,9 +37,9 @@ _BACKEND = URIRef(_IS_MAPPED_IRI.replace("isMapped", "queryBackend"))
 # module -> classes (name, superclass), object properties (name, domain, range), datatype properties (name, domain)
 _MODULES: dict[str, dict[str, list[tuple[str, ...]]]] = {
     "core": {
-        "classes": [("Household", ""), ("Individual", ""), ("Device", ""), ("Concept", "")],
-        "objects": [("hasResident", "Household", "Individual"), ("hasDevice", "Household", "Device")],
-        "data": [("occupantCount", "Household")],
+        "classes": [("Housemate", ""), ("Individual", ""), ("Device", ""), ("Concept", "")],
+        "objects": [("hasResident", "Housemate", "Individual"), ("hasDevice", "Housemate", "Device")],
+        "data": [("occupantCount", "Housemate")],
     },
     "taxonomy": {
         "classes": [("Genre", "Concept"), ("Network", "Concept")],
@@ -49,12 +49,12 @@ _MODULES: dict[str, dict[str, list[tuple[str, ...]]]] = {
     "derived": {
         "classes": [("Affinity", ""), ("GenreInterest", "Affinity"), ("NetworkAffinity", "Affinity")],
         "objects": [
-            ("hasGenreInterest", "Household", "GenreInterest"),
+            ("hasGenreInterest", "Housemate", "GenreInterest"),
             ("aboutGenre", "GenreInterest", "Genre"),
-            ("hasNetworkAffinity", "Household", "NetworkAffinity"),
+            ("hasNetworkAffinity", "Housemate", "NetworkAffinity"),
             ("forNetwork", "NetworkAffinity", "Network"),
         ],
-        "data": [("interestLevel", "Affinity"), ("affinityCount", "Household")],
+        "data": [("interestLevel", "Affinity"), ("affinityCount", "Housemate")],
     },
 }
 _CROSS_MODULE = {"hasGenreInterest", "aboutGenre", "hasNetworkAffinity", "forNetwork"}
@@ -113,6 +113,15 @@ def _gated(graphs: list[str] | None) -> str:
     )
 
 
+def test_physical_places_each_edge_where_the_mapping_puts_it_and_binds_the_table_names() -> None:
+    plain = object_properties_sparql(_PREFIX, limit=100, graph_iris=_GRAPHS)
+    physical = object_properties_sparql(_PREFIX, limit=100, graph_iris=_GRAPHS, physical=True)
+    assert "?domainName" not in plain and "mappedDomain" not in plain
+    assert "?domainName ?rangeName" in physical
+    assert "mappedDomain" in physical and "mappedRange" in physical and "physicalName" in physical
+    assert _edges(physical) == _ALL_EDGES  # an edge the mapping does not move is placed as it was declared
+
+
 _CONCEPT = [(EX.conceptCode, RDFS.domain, EX.Concept)]
 _ROOT = [(EX.Concept, RDFS.subClassOf, EX.Root), (EX.rootCode, RDFS.domain, EX.Root)]
 _ALL_EDGES = {name for terms in _MODULES.values() for name, *_ in terms["objects"]}
@@ -141,7 +150,7 @@ class TestJoinPaths:
         assert _edges(sparql) & _CROSS_MODULE == set()
 
     def test_a_domain_anchor_still_narrows_and_the_traversal_form_has_no_gates(self) -> None:
-        anchored = object_properties_sparql(_PREFIX, limit=100, graph_iris=_GRAPHS, domain_iris=[str(EX.Household)])
+        anchored = object_properties_sparql(_PREFIX, limit=100, graph_iris=_GRAPHS, domain_iris=[str(EX.Housemate)])
         assert _edges(anchored) == {"hasResident", "hasDevice", "hasGenreInterest", "hasNetworkAffinity"}
         assert _edges(object_properties_sparql(_PREFIX, limit=100, graph_iris=_GRAPHS)) == _ALL_EDGES
 
@@ -160,7 +169,7 @@ class TestTBox:
         parents = {c["uri"].rsplit("#")[-1]: (c.get("parent") or "").rsplit("#")[-1] for c in tbox.classes}
         assert parents["Genre"] == "Concept" and parents["GenreInterest"] == "Affinity"
         props = {(p["uri"].rsplit("#")[-1], p["domain"].rsplit("#")[-1]) for p in tbox.properties}
-        assert ("affinityCount", "Household") in props and ("genreLabel", "Genre") in props
+        assert ("affinityCount", "Housemate") in props and ("genreLabel", "Genre") in props
 
     async def test_the_vector_hit_context_reads_across_modules(self) -> None:
         hits = [
@@ -170,7 +179,7 @@ class TestTBox:
         classes, props = await _builder()._fetch_ontology_context(hits, _NS, _GRAPHS, StructuredBackend.RDF_SPARQL)
         by_uri = {c["uri"]: c for c in classes}
         assert by_uri[str(EX.Genre)].get("parent") == str(EX.Concept)
-        assert str(EX.Household) in by_uri  # the domain class of a property published in another module
+        assert str(EX.Housemate) in by_uri  # the domain class of a property published in another module
         assert {p["uri"] for p in props} >= {str(EX.affinityCount), str(EX.genreLabel)}
 
     async def test_the_label_match_context_reads_parents_across_modules(self) -> None:
@@ -180,7 +189,7 @@ class TestTBox:
     async def test_the_declared_property_is_named_for_a_variable_predicate(self) -> None:
         tbox = await self._build([])
         sparql = (
-            f"PREFIX ex: <{EX}> SELECT ?h WHERE {{ ?h a ex:Household ; ex:hasGenreInterest ?aff . "
+            f"PREFIX ex: <{EX}> SELECT ?h WHERE {{ ?h a ex:Housemate ; ex:hasGenreInterest ?aff . "
             "?aff ?p ?genre . ?genre a ex:Genre }"
         )
         (finding,) = check(sparql, tbox.object_properties, tbox.hierarchy)
@@ -191,7 +200,7 @@ class TestValidator:
     async def test_terms_of_every_module_are_found(self) -> None:
         validator = SPARQLValidator(_Client(_dataset()), _TEMPLATE)
         sparql = (
-            f"PREFIX ex: <{EX}> SELECT ?g WHERE {{ ?h a ex:Household ; ex:hasGenreInterest ?a . ?a ex:aboutGenre ?g }}"
+            f"PREFIX ex: <{EX}> SELECT ?g WHERE {{ ?h a ex:Housemate ; ex:hasGenreInterest ?a . ?a ex:aboutGenre ?g }}"
         )
         assert (await validator._validate_uris(sparql, _NS, graph_iris=_GRAPHS)).valid
 
@@ -219,7 +228,7 @@ class TestSuperclassDomains:
         [
             pytest.param(_CONCEPT, EX.conceptCode, None, [True, False], id="superclass_in_another_module"),
             pytest.param(_ROOT, EX.rootCode, None, [True, False], id="two_modules_up"),
-            # Genre and Household expanded, Concept is not: a closure cut short is unknown, not a mismatch.
+            # Genre and Housemate expanded, Concept is not: a closure cut short is unknown, not a mismatch.
             pytest.param(_ROOT, EX.rootCode, 2, [None, False], id="closure_cut_short"),
         ],
     )
@@ -230,5 +239,5 @@ class TestSuperclassDomains:
         for triple in extra:
             ds.graph(URIRef(f"{_PREFIX}core")).add(triple)
         validator = SPARQLValidator(_Client(ds), _TEMPLATE)
-        pairs = [(str(EX.Genre), str(prop)), (str(EX.Household), str(prop))]
+        pairs = [(str(EX.Genre), str(prop)), (str(EX.Housemate), str(prop))]
         assert list((await validator._domain_verdicts(pairs, _NS, _GRAPHS)).values()) == verdicts

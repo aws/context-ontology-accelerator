@@ -1,0 +1,24 @@
+{
+  "operationId": "GetSourceScanJob",
+  "pathTemplate": "/namespaces/{namespaceId}/sources/{sourceId}/scan/{jobId}",
+  "method": "GET",
+  "path": "/namespaces/55b0d5f3-72aa-4c02-850f-901ccb2140b0/sources/db80f0f1-61a6-45a6-89d5-1b6071b55449/scan/2026-10-21T09%3A59%3A27.688920Z",
+  "query": {},
+  "status": 200,
+  "contentType": "application/json",
+  "body": {
+    "scanJobId": "2026-10-21T09:59:27.688920Z",
+    "sourceId": "db80f0f1-61a6-45a6-89d5-1b6071b55449",
+    "status": "COMPLETED",
+    "scanType": "full",
+    "tablesDiscovered": 5,
+    "columnsDiscovered": 14,
+    "tablesTotal": 5,
+    "startedAt": 1792576767
+  },
+  "provenance": {
+    "source": "coa-dev, read-only GET as the demo user",
+    "deployedHead": "c493211f1",
+    "recordedAt": "20261025T052604Z"
+  }
+}

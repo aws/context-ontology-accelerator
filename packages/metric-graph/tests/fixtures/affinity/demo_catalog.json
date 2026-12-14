@@ -9,19 +9,19 @@
  "documents": [
   {
    "kind": "dataset",
-   "key": "households",
+   "key": "housemates",
    "document": {
-    "name": "households",
+    "name": "housemates",
     "source": {
      "dataSourceId": "affinity_graph",
-     "graphClass": "https://example.test/affinity/schema/Household"
+     "graphClass": "https://example.test/affinity/schema/Housemate"
     },
     "primaryKey": [
-     "household"
+     "housemate"
     ],
     "fields": [
      {
-      "name": "household",
+      "name": "housemate",
       "datatype": "iri"
      },
      {
@@ -37,16 +37,16 @@
   },
   {
    "kind": "entity",
-   "key": "household",
+   "key": "housemate",
    "document": {
-    "name": "household",
+    "name": "housemate",
     "identity": {
      "kind": "RDF_IRI",
-     "class": "https://example.test/affinity/schema/Household",
+     "class": "https://example.test/affinity/schema/Housemate",
      "memberVariable": "member"
     },
     "dimensions": [
-     "households.dma"
+     "housemates.dma"
     ]
    }
   },
@@ -56,7 +56,7 @@
    "document": {
     "name": "appAffinity",
     "scope": {
-     "entityId": "household"
+     "entityId": "housemate"
     },
     "parameters": [
      {
@@ -89,7 +89,7 @@
    "document": {
     "name": "brandAffinity",
     "scope": {
-     "entityId": "household"
+     "entityId": "housemate"
     },
     "parameters": [
      {
@@ -122,7 +122,7 @@
    "document": {
     "name": "genreAffinity",
     "scope": {
-     "entityId": "household"
+     "entityId": "housemate"
     },
     "parameters": [
      {
@@ -155,7 +155,7 @@
    "document": {
     "name": "networkAffinity",
     "scope": {
-     "entityId": "household"
+     "entityId": "housemate"
     },
     "parameters": [
      {
@@ -188,7 +188,7 @@
    "document": {
     "name": "appAffinityAtLeast",
     "scope": {
-     "entityId": "household"
+     "entityId": "housemate"
     },
     "parameters": [
      {

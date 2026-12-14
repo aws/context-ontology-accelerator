@@ -6,10 +6,10 @@
  },
  "entities": [
   {
-   "entityId": "household",
-   "name": "household",
+   "entityId": "housemate",
+   "name": "housemate",
    "dimensions": [
-    "households.dma"
+    "housemates.dma"
    ]
   }
  ],
@@ -18,7 +18,7 @@
    "segmentId": "appAffinity",
    "name": "appAffinity",
    "scope": {
-    "entityId": "household"
+    "entityId": "housemate"
    },
    "parameters": [
     {
@@ -86,7 +86,7 @@
    "segmentId": "brandAffinity",
    "name": "brandAffinity",
    "scope": {
-    "entityId": "household"
+    "entityId": "housemate"
    },
    "parameters": [
     {
@@ -154,7 +154,7 @@
    "segmentId": "genreAffinity",
    "name": "genreAffinity",
    "scope": {
-    "entityId": "household"
+    "entityId": "housemate"
    },
    "parameters": [
     {
@@ -222,7 +222,7 @@
    "segmentId": "networkAffinity",
    "name": "networkAffinity",
    "scope": {
-    "entityId": "household"
+    "entityId": "housemate"
    },
    "parameters": [
     {
@@ -290,7 +290,7 @@
    "segmentId": "appAffinityAtLeast",
    "name": "appAffinityAtLeast",
    "scope": {
-    "entityId": "household"
+    "entityId": "housemate"
    },
    "parameters": [
     {

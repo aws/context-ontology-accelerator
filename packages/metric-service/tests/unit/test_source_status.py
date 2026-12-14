@@ -65,6 +65,23 @@ class TestCheckSourceApproved:
         assert error is not None
         assert "APPROVED" in error
 
+    @pytest.mark.parametrize("status", ["APPROVED", "PENDING_REVIEW"])
+    def test_a_graph_source_is_refused_for_a_sql_metric_whatever_its_status(
+        self, monkeypatch: pytest.MonkeyPatch, status: str
+    ) -> None:
+        """A metric-store metric is SQL: on an RDF_SPARQL source it would compile against tables that do not exist.
+
+        A graph source's classes come from an imported ontology, never induced tables: no table check can stand in.
+        """
+        monkeypatch.setenv("DATA_SOURCES_TABLE", "sources")
+        monkeypatch.delenv(PERMISSIVE_ENV, raising=False)
+        with patch("coa_metrics.source_status.DynamoDBDAO") as dao_cls:
+            dao_cls.return_value = _dao_returning({"status": status, "sourceSubType": "RDF_SPARQL"})
+            error = check_source_approved("ns-1", "tv-graph")
+        assert error is not None
+        assert "RDF_SPARQL graph source" in error
+        assert "POST /namespaces/ns-1/import-metrics" in error
+
     def test_missing_source_rejected(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("DATA_SOURCES_TABLE", "sources")
         monkeypatch.delenv(PERMISSIVE_ENV, raising=False)

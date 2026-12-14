@@ -129,7 +129,7 @@ async def execute_query(
     payload keys and response envelope match one-for-one so a client can call
     either surface identically. Options mapped from Smithy input fields:
     ``execute``, ``tierOverride``, ``mode``, ``strategy``, ``dimensions``,
-    ``includeSupporting``, ``maxResults``, ``timeoutMs``, ``allowClarification``,
+    ``includeSupporting``, ``maxResults``, ``timeoutMs``, ``nameCatalog``, ``allowClarification``,
     ``answersClarification``.
 
     ``strategy`` pins the resolution path (the only way to reach Ontop/VKG

@@ -33,6 +33,8 @@ CORRUPT_RECORD = "corrupt_record"
 ALIAS_CONFLICT = "alias_conflict"
 REGISTRATION_PROBE_FAILED = "registration_probe_failed"
 BACKFILL_PENDING = "backfill_pending"
+AMBIGUOUS_TERM = "ambiguous_term"
+DUPLICATE_DEFINITION = "duplicate_definition"
 
 
 class ModelError(ValueError):

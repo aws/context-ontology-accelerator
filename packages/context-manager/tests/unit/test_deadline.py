@@ -34,6 +34,9 @@ class TestDeadlineFromBudget:
         # the transport ceiling (API Gateway 29s) is hard and cannot be widened.
         assert Deadline.from_budget(29.0, 999_000).budget_s == 29.0
 
+    def test_short_caller_deadline_is_honored(self):
+        assert Deadline.from_budget(60.0, 15).budget_s == 0.015
+
     def test_zero_or_negative_timeout_ignored(self):
         assert Deadline.from_budget(29.0, 0).budget_s == 29.0
         assert Deadline.from_budget(29.0, -100).budget_s == 29.0
@@ -60,8 +63,7 @@ class TestDeadlineRemaining:
         assert d.remaining_ms() > 0
 
     def test_remaining_never_negative(self):
-        # Budget above the _MIN_BUDGET_S floor (1.0s) so the value under test is
-        # the one we set; sleep past it and confirm remaining floors at 0.
+        # Sleep past the deadline and check the remaining budget.
         d = Deadline.from_budget(1.0, None)
         time.sleep(1.1)
         # Past the deadline, remaining floors at 0 (never negative).
@@ -69,7 +71,7 @@ class TestDeadlineRemaining:
         assert d.remaining_ms() == 0
 
     def test_expired_flag(self):
-        # Budget at the _MIN_BUDGET_S floor (1.0s); sleep past it to expire.
+        # Sleep past the one-second budget.
         d = Deadline.from_budget(1.0, None)
         assert d.expired() is False
         time.sleep(1.1)

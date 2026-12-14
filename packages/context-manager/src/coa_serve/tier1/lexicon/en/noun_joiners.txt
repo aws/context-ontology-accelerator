@@ -1,0 +1,7 @@
+# Symbols that join two nouns in a counted phrase the way "and" does ("how many customers/orders"): the parser makes
+# one side the head and leaves the other as a modifier, so both are read as listed.
+/
+\
+&
++
+|

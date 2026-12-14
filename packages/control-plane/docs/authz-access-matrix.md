@@ -92,8 +92,8 @@ here, so this table cannot silently drift out of sync with the service again.
 | `/namespaces/{namespaceId}/segments/{segmentId}` | DELETE | `manageMetric` | Metric |
 
 Evaluating metrics is a read even though it uses `POST`: it requires `readMetric`,
-while importing or validating governed-model definitions requires `manageMetric`.
-The import-job status and every export dump metric definitions (SQL and source
+while importing metrics requires `manageMetric`.
+The import-job status and the exports dump metric definitions (SQL and source
 tables), so they require `viewSource`; a schema-blind role is denied them.
 
 ### Ontology induction, graph & catalog

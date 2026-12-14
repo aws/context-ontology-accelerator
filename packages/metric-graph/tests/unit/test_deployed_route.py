@@ -4,7 +4,7 @@
 
 The fake HTTP layer answers each POST with RDFLib over the affinity graph, serialized as SPARQL 1.1 JSON results, so
 the executor, its decoding and the answers run end to end without a cluster. The expected answers come from
-tests/fixtures/affinity/deployed_flow_expected.py, which computes them from data.json with the standard library only.
+demo/affinity/deployed_flow_expected.py, which computes them from data.json with the standard library only.
 """
 
 from __future__ import annotations
@@ -17,28 +17,31 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 import pytest
-from local_graph_fix import local_graph_fix  # noqa: F401
-from neptune_support import untimed
+from local_graph_fix import local_graph_fix  # noqa: F401 - the fixture
 from rdflib import Dataset
 
 from coa_metric_graph import measure_members, measure_operation, measure_runtime, runtime
 from coa_metric_graph.admission import load_sources
-from coa_metric_graph.deployed import evaluate_graph
-from coa_metric_graph.neptune_executor import HttpResponse, NeptuneConfigError, NeptuneExecutor
+from coa_metric_graph.deployed import compile_graph, evaluate_graph
+from coa_metric_graph.neptune_executor import HttpResponse, NeptuneConfigError, NeptuneExecutor, without_query_hints
 from coa_metric_graph.query_firewall import check_final_query
 
-AFFINITY = Path(__file__).resolve().parents[1] / "fixtures" / "affinity"
+AFFINITY = Path(__file__).resolve().parents[2] / "demo" / "affinity"
 METRICS, SOURCES, MEASURES = (
     AFFINITY / "prototype" / name for name in ("segments.yaml", "sources.json", "measures.json")
 )
 FILES = (METRICS, SOURCES, MEASURES)
 ENDPOINT = "https://coa-g9-acceptance.cluster-example.us-west-2.neptune.amazonaws.com:8182"
 EXPECTED = json.loads((AFFINITY / "DEPLOYED_FLOW_EXPECTED.json").read_text())
-pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("local_graph_fix")]
+
+
+def flat(text: str) -> str:
+    """The text with its layout collapsed: the executor splices its hints in and the test strips them again."""
+    return " ".join(text.split())
 
 
 class RdflibHttp:
-    """A SPARQL endpoint over the affinity graph that records each query it answers, as Neptune reads its timeout."""
+    """A SPARQL endpoint over the affinity graph that records each query it answers."""
 
     def __init__(self) -> None:
         self.dataset = Dataset()
@@ -47,7 +50,9 @@ class RdflibHttp:
 
     def __call__(self, url: str, body: bytes, headers: Mapping[str, str], timeout_seconds: float) -> HttpResponse:
         assert url == f"{ENDPOINT}/sparql" and headers["Authorization"] == "signed" and timeout_seconds > 0
-        query = untimed(parse_qs(body.decode("ascii"), strict_parsing=True)["query"][0])
+        query = parse_qs(body.decode("ascii"), strict_parsing=True)["query"][0]
+        assert "queryTimeout" in query  # Neptune is told the deadline too
+        query = without_query_hints(query)  # the checked text, as Neptune evaluates it
         self.queries.append(query)
         answer = self.dataset.query(query).serialize(format="json")
         assert isinstance(answer, bytes)
@@ -86,7 +91,7 @@ def test_the_expected_answers_are_regenerated_byte_identical(tmp_path: Path) -> 
 
 
 @pytest.mark.parametrize("name", sorted(EXPECTED["calls"]))
-@pytest.mark.usefixtures("local_operations_fail")
+@pytest.mark.usefixtures("local_operations_fail", "local_graph_fix")  # the stand-in Neptune is RDFLib
 def test_each_flow_step_answers_through_the_executor(name: str) -> None:
     call = EXPECTED["calls"][name]
     http = RdflibHttp()
@@ -95,28 +100,43 @@ def test_each_flow_step_answers_through_the_executor(name: str) -> None:
     assert outcome(result) == call["expected"]
     source = load_sources(FILES[1])["affinity"]
     if call["expected"]["status"] == "ok":  # step 8: the shown SPARQL is the text sent, and the firewall accepted it
-        assert http.queries == [result["query"]]
+        # The text sent, less the hints the executor owns, is the shown text (layout aside: the hints are spliced in).
+        assert [flat(q) for q in http.queries] == [flat(result["query"])]
         check_final_query(http.queries[0], source)
+        assert flat(compile_graph(*FILES, call["request"], executor=run)["query"]) == flat(http.queries[0])  # dry run
     else:
         assert http.queries == [] and "query" not in result
 
 
+@pytest.mark.usefixtures("local_graph_fix")
 def test_the_flow_matches_the_local_rdflib_answers() -> None:
+    """The same anchored query and answer on both; the local route itself sends no anchor (test_segment_anchor)."""
     for name, call in EXPECTED["calls"].items():
         run = NeptuneExecutor(endpoint=ENDPOINT, region="us-west-2", http=RdflibHttp(), signer=signer)
         remote = evaluate_graph(*FILES, call["request"], executor=run)
-        local = measure_runtime.execute_measure(*FILES, call["request"])
-        assert {k: v for k, v in remote.items() if k != "query"} == {k: v for k, v in local.items() if k != "query"}, (
-            name
-        )
-        if "query" in local:
-            assert "{ SELECT DISTINCT ?member WHERE {" not in local["query"]
+        local = measure_runtime.execute_measure(*FILES, call["request"], anchor=True)
+        assert remote == local, name
 
 
 def test_without_an_executor_the_entry_point_reads_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("COA_GRAPH_NEPTUNE_ENDPOINT", raising=False)
     with pytest.raises(NeptuneConfigError):
         evaluate_graph(*FILES, EXPECTED["calls"]["1_single"]["request"])
+
+
+def test_the_neptune_load_files_hold_exactly_the_affinity_graph(tmp_path: Path) -> None:
+    generator = AFFINITY / "neptune_load.py"
+    subprocess.run([sys.executable, "-I", str(generator), str(AFFINITY / "graph.nt"), str(tmp_path)], check=True)
+    for name in ("affinity.nq", "affinity-insert.rq"):
+        assert (tmp_path / name).read_bytes() == (AFFINITY / "neptune" / name).read_bytes(), name
+    trig = Dataset()
+    trig.parse(AFFINITY / "prototype" / "graph.trig", format="trig")
+    quads = Dataset()
+    quads.parse(AFFINITY / "neptune" / "affinity.nq", format="nquads")
+    assert set(quads.quads()) == set(trig.quads()) and len(set(trig.quads())) == 1476
+    loaded = Dataset()
+    loaded.update((AFFINITY / "neptune" / "affinity-insert.rq").read_text())
+    assert set(loaded.quads()) == set(trig.quads())
 
 
 def test_a_compiled_read_for_another_source_is_never_sent(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 from bedrock_agentcore.runtime import BedrockAgentCoreApp
-from coa_common.constants import validate_query_text
+from coa_common.constants import StructuredBackend, validate_query_text
 from coa_common.guardrail_metrics import COMPONENT_SERVE_RETRIEVAL
 from coa_common.label_language import LabelPreference
 from coa_common.language_tags import LanguageTagError
@@ -60,6 +60,7 @@ from .identity import (
 )
 from .llm_usage import LlmUsageTracker, start_tracked_task
 from .metric_grant_names import resolve_names
+from .metric_lambda_client import CedarMetricAccess
 from .models import InvokeRequest, LlmUsageMetrics, TraceStep
 from .namespace_language import bind_label_preference
 from .orchestrator import Orchestrator
@@ -95,16 +96,21 @@ from .session_actions import (
 )
 from .session_metadata import SessionMetadataStore
 from .session_metric_grant import readable_history
-from .sql_execution import SqlExecutionService
+from .sql_execution import SqlExecutionService, SqlExecutionStatus
 from .sse_emitter import SSEEmitter
 from .step_ids import StepId
+from .tier1.governed_route import GovernedCatalogReader, GovernedTier1
 from .tier1.graph import GraphTier1
 from .tier1.graph.catalog import GraphCatalogReader
 from .tier1.graph.labels import GraphLabelReader
+from .tier1.graph_values import GraphValueReader
+from .tier1.matcher import Matcher
 from .tier1.matcher import get_matcher as tier1_get_matcher
 from .tier1.matcher import spacy as tier1_spacy_matcher
 from .tier1.metric_resolver import MetricResolver
+from .tier1.sql_values import SqlValueReader, ValueReadRefused
 from .tier1.value_index import MAX_VALUES, SqlValueIndex, typed_rows
+from .tier2.cedar_authorizer import NullCedarAuthorizer, RealCedarAuthorizer
 from .tier2.nl_to_sql.agentic_strategy import AgenticStrategy
 from .tier2.nl_to_sql.sql_generator import SQLGenerator
 from .tier2.nl_to_sql.strategy import NLtoSQLStrategy
@@ -153,6 +159,8 @@ logger = structlog.get_logger(__name__)
 async def _lifespan(_app):
     """Release long-lived per-source SPARQL clients when the runtime shuts down."""
     yield
+    if _sparql_strategy is not None:
+        await _sparql_strategy.stop_refresher()  # before the clients it reads through are closed
     if _sparql_client_cache is not None:
         await _sparql_client_cache.aclose()
 
@@ -175,8 +183,10 @@ _sparql_validator: SPARQLValidator | None = None
 # Builds the Tier 3 retrievers only the query path uses, set by _ensure_initialized and
 # None once _ensure_query_path_initialized has run it.
 _query_path_builder: Callable[[], None] | None = None
-_structured_client: structured_request.EvaluateMetricsClient | None = None
+_structured_client: structured_request.MetricClient | None = None
+_metric_access_check: CedarMetricAccess | None = None
 _sparql_client_cache: SparqlClientCache | None = None
+_sparql_strategy: SparqlStrategy | None = None  # its catalog refresher is stopped at shutdown
 _init_lock = asyncio.Lock()
 
 # The isolated actions use neither the Tier 3 lexical retriever nor the deep-reasoning
@@ -251,16 +261,73 @@ def _start_spacy_warm_up(matcher_mode: str) -> threading.Thread:
     return thread
 
 
+def _metric_access() -> CedarMetricAccess:
+    """The ``readMetric`` check for the direct metric-Lambda calls: the route's authorizer is not in their path.
+
+    One evaluator for the process, so its policy cache is shared. With ``SCL_DISABLE_CEDAR`` there is no policy layer
+    and ``readMetric`` is denied (``client_from_env`` refuses to build the client then).
+    """
+    global _metric_access_check
+    if _metric_access_check is None:
+        disabled = os.environ.get("SCL_DISABLE_CEDAR", "").strip().lower() == "true"
+        _metric_access_check = CedarMetricAccess(NullCedarAuthorizer() if disabled else RealCedarAuthorizer())
+    return _metric_access_check
+
+
 def _build_graph_tier1(sources_registry: SourcesRegistry) -> GraphTier1 | None:
     """Graph Tier 1 on the configured EvaluateMetrics route when SERVE_GRAPH_TIER1 is on."""
     if not graph_tier1_enabled():
         return None
     try:
-        client = structured_request.client_from_env()
+        client = structured_request.client_from_env(_metric_access())
     except structured_request.StructuredRequestsUnavailableError:
-        logger.warning("graph_tier1_unavailable", reason=f"{structured_request.API_URL_ENV} is not a usable route")
+        logger.warning("graph_tier1_unavailable", reason="the metric API function is not configured")
         return None
     return GraphTier1(client, GraphCatalogReader(client), GraphLabelReader(sources_registry))
+
+
+def _build_sql_values(firewall: SQLFirewall, query_executor: object) -> SqlValueReader:
+    """SQL entity values for governed Tier 1, read as the caller through the firewall and the query executor."""
+    service = SqlExecutionService(firewall, query_executor)
+
+    async def run_sql(
+        sql: str, namespace: str, data_source_id: str, profile: dict, max_rows: int, timeout_s: float
+    ) -> list[dict]:
+        # Authorized as the CALLER, as the fragment path's value index: a principal binds only values it could read.
+        outcome = await service.execute(
+            sql,
+            namespace=namespace,
+            profile=profile,
+            data_source_id=data_source_id,
+            max_rows=max_rows,
+            timeout_seconds=max(1, int(timeout_s)),
+        )
+        if outcome.status in (SqlExecutionStatus.DENIED, SqlExecutionStatus.UNSAFE):
+            raise ValueReadRefused(str(outcome.status))
+        if not outcome.ok:
+            raise RuntimeError(f"value read failed: {outcome.status}")
+        return outcome.rows
+
+    return SqlValueReader(run_sql)
+
+
+def _build_governed_tier1(
+    matcher: Matcher,
+    sources_registry: SourcesRegistry,
+    sql_values: SqlValueReader | None = None,
+) -> GovernedTier1 | None:
+    """Governed Tier 1 on the configured EvaluateMetrics route, shaping with ``matcher``; None without a route.
+
+    Graph entity values are read from each view's own graph source through ``sources_registry``; SQL ones through
+    ``sql_values``.
+    """
+    try:
+        client = structured_request.client_from_env(_metric_access())
+    except structured_request.StructuredRequestsUnavailableError:
+        logger.warning("governed_tier1_unavailable", reason="the metric API function is not configured")
+        return None
+    reader = GovernedCatalogReader(client, GraphValueReader(sources_registry), sql_values=sql_values)
+    return GovernedTier1(client, reader, matcher)
 
 
 def _register_sparql_strategy(
@@ -329,7 +396,7 @@ async def _ensure_initialized():
     global _config, _guardrail_provider, _orchestrator, _session_manager
     global _metric_grant_graph
     global _session_metadata, _sources_registry, _nl_to_sparql, _vkg_translator, _sparql_validator
-    global _query_path_builder, _sparql_client_cache
+    global _query_path_builder, _sparql_client_cache, _sparql_strategy
     if _orchestrator is not None:
         return
     async with _init_lock:
@@ -573,6 +640,7 @@ async def _ensure_initialized():
             firewall=firewall,
         )
         _sparql_client_cache = sparql_strategy.client_cache
+        _sparql_strategy = sparql_strategy
         structured_query_tier = StructuredQueryTier(strategies=strategies)
 
         # Per-query Tier-2 pruning for MIXED namespaces (which namespace-level
@@ -690,6 +758,15 @@ async def _ensure_initialized():
         )
 
         # build_query_path below adds the deep-reasoning retriever.
+        # The one Tier 1 LLM switch: "cascade" (on) or "spacy" (off, no model client used).
+        matcher = tier1_get_matcher(
+            config.tier1_matcher_mode,
+            llm=bedrock_client,
+            model_id=config.tier1_matcher_model_id,
+            # Off unless TIER1_MATCHER_GUARDRAIL is on: the primary guardrail anonymizes names, and a stored name is
+            # what the matcher has to read.
+            guardrail_id_provider=guardrail_provider.guardrail_id if config.tier1_matcher_guardrail else None,
+        )
         orchestrator = Orchestrator(
             metric_resolver=metric_resolver,
             knowledge_retriever=knowledge_retriever,
@@ -715,13 +792,14 @@ async def _ensure_initialized():
             # per-namespace SELECT DISTINCT index, run through the same firewall.
             value_provider=_build_value_index(firewall, query_executor),
             # The one Tier 1 LLM switch: "cascade" (on) or "spacy" (off, no model client used).
-            fragment_matcher=tier1_get_matcher(
-                config.tier1_matcher_mode,
-                llm=bedrock_client,
-                model_id=config.tier1_matcher_model_id,
-                guardrail_id_provider=guardrail_provider.guardrail_id,
+            fragment_matcher=matcher,
+            governed_tier1=_build_governed_tier1(
+                matcher, sources_registry, _build_sql_values(firewall, query_executor)
             ),
             graph_tier1=_build_graph_tier1(sources_registry),
+            # A SPARQL metric's query runs through the SPARQL strategy's source checks and firewall; without
+            # one, a matched SPARQL metric falls through to Tier 2.
+            sparql_metric_runner=sparql_strategy,
             shacl_validator=shacl_validator,
             shacl_blocking=config.shacl_blocking,
             shacl_block_on_skip=config.shacl_block_on_skip,
@@ -744,6 +822,7 @@ async def _ensure_initialized():
             hybrid_plan=hybrid_plan,
             routed_sql_mode=config.routed_sql_mode,
             routed_sql_agent_below=config.routed_sql_agent_below,
+            tier2_confidence_floor=config.tier2_confidence_floor,
             routed_exhaustive_deep=config.routed_exhaustive_deep,
             speculative_deep_reasoning=config.speculative_deep_reasoning,
             hybrid_fallback_reserve_s=float(config.deep_reasoning_time_budget_s) + 5.0,
@@ -881,8 +960,42 @@ def _error(status_code: int, message: str, request_id: str) -> dict:
     }
 
 
-async def _handle_translate(payload: dict, request_id: str) -> dict:
-    """NL-to-SPARQL translation only (no VKG execution)."""
+async def _structured_backends(namespace: str) -> frozenset[StructuredBackend]:
+    """The structured backends the namespace's sources need; empty when graph sources cannot apply to the request.
+
+    Empty when no SPARQL strategy is registered or the composition cannot be read: the translate action then
+    behaves as it did before graph sources existed.
+    """
+    if _sparql_strategy is None or _sources_registry is None:
+        return frozenset()
+    try:
+        composition = await _sources_registry.get_source_composition(namespace)
+    except Exception as e:  # a lookup miss never changes what the action did before
+        logger.warning("translate_composition_lookup_failed", namespace=namespace, error=type(e).__name__)
+        return frozenset()
+    return frozenset() if composition.unknown else (composition.structured_backends or frozenset())
+
+
+async def _translate_for(query: str, namespace: str, profile: dict | None) -> Any:
+    """The translation for the translate-only action, over the classes of the backend the namespace has.
+
+    The translator built for SQL sources gates the T-Box to SQL-backed classes, so it drops every class of a graph
+    source. A namespace with a graph source is translated by the SPARQL strategy's translator (graph classes, the
+    caller's denied predicates left out), exactly as Tier 2 SPARQL starts. A namespace with both kinds of source tries
+    the SQL translator first and the graph one when it finds no query; one with SQL sources only is unchanged.
+    """
+    backends = await _structured_backends(namespace)
+    if StructuredBackend.RDF_SPARQL not in backends or _sparql_strategy is None:
+        return await _nl_to_sparql.translate(query, namespace)
+    if StructuredBackend.SQL in backends:
+        first = await _nl_to_sparql.translate(query, namespace)
+        if first.sparql:
+            return first
+    return await _sparql_strategy.translate_only(query, namespace, profile)
+
+
+async def _handle_translate(payload: dict, request_id: str, profile: dict | None = None) -> dict:
+    """NL-to-SPARQL translation only (no VKG execution); ``profile`` is the caller's resolved grant."""
     namespace = payload.get("namespace", "")
     try:
         query = validate_query_text(payload.get("query"))
@@ -893,10 +1006,7 @@ async def _handle_translate(payload: dict, request_id: str) -> dict:
 
     trace = TraceCollector()
     try:
-        result = await asyncio.wait_for(
-            _nl_to_sparql.translate(query, namespace),
-            timeout=RESOLVE_TIMEOUT_S,
-        )
+        result = await asyncio.wait_for(_translate_for(query, namespace, profile), timeout=RESOLVE_TIMEOUT_S)
     except TimeoutError as e:
         raise QueryTranslationError("Translation timed out") from e
     except Exception as e:
@@ -907,9 +1017,11 @@ async def _handle_translate(payload: dict, request_id: str) -> dict:
     if result.trace_steps:
         trace.add_dicts(result.trace_steps)
 
-    # No SPARQL for a well-formed query is an empty result (like kbSearch/graphTraverse), not a 400.
+    # No SPARQL for a well-formed query is an empty result (like kbSearch/graphTraverse), not a 400. A query that
+    # failed validation is withheld the same way: translate never hands back SPARQL it knows is invalid.
+    sparql = result.sparql if getattr(result, "valid", True) else ""
     return {
-        "sparqlQuery": result.sparql or "",
+        "sparqlQuery": sparql or "",
         "confidence": {"score": result.confidence, "rationale": ""},
         "trace": trace.steps_serializable,
         # Null by design: translation never touches the VKG, so no ontology
@@ -1842,14 +1954,14 @@ def _sse_failure(
 
 
 def _request_resolver(structured_call: dict | None, context):
-    """The resolver for a request: the structured route, the tiers with the caller's token, or None.
+    """The resolver for a request: the structured route, or the tiers with the caller's token.
 
-    A structured request goes to the EvaluateMetrics route. Otherwise, with graph Tier 1 on, the tiers get the
-    caller's bearer token (graph Tier 1 sends it to EvaluateMetrics); with it off, None keeps the plain tiers.
+    A structured request goes to the EvaluateMetrics route. Otherwise the tiers get the caller's bearer token, which
+    governed and graph Tier 1 send to EvaluateMetrics.
     """
     if structured_call is not None:
         return _structured_resolver(structured_call, context)
-    return _tiers_with_caller_token(context) if graph_tier1_enabled() else None
+    return _tiers_with_caller_token(context)
 
 
 def _tiers_with_caller_token(context):
@@ -1876,7 +1988,7 @@ def _structured_resolver(call: dict, context):
     async def resolve(request, trace=None, on_token=None, conversation_history=None, deadline=None):
         global _structured_client
         if _structured_client is None:
-            _structured_client = structured_request.client_from_env()
+            _structured_client = structured_request.client_from_env(_metric_access())
         budget = None if deadline is None else deadline.remaining_s()
         # The artifact gates: without an orchestrator there is no Cedar decision, so nothing is shown.
         include_sql, include_sparql = (
@@ -2247,7 +2359,7 @@ async def invoke(payload: dict, context=None):
             # Independent, so run concurrently; the scrub still applies to the
             # result, so a failed visibility check withholds as before.
             translated, vis = await asyncio.gather(
-                _handle_translate(payload, request_id),
+                _handle_translate(payload, request_id, _action_profile(namespace, resolved_profile)),
                 _schema_visibility(namespace, _action_profile(namespace, resolved_profile)),
             )
             yield scrub_translate_response(translated, vis)

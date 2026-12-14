@@ -36,7 +36,7 @@ class TestValidatorUsesSTRSTARTS:
         mock_graph.query.return_value = [{"found": "2"}]
         sparql = """
         SELECT ?x WHERE {
-            <http://example.org/ont#Claim> a <http://example.org/ont#Policy>
+            ?x a <http://example.org/ont#Policy> ; <http://example.org/ont#claim> ?c
         }
         """
         await validator.validate(sparql, "test-ns")
@@ -54,20 +54,22 @@ class TestValidatorUsesSTRSTARTS:
         assert "https://ontology-workbench.local/test-ns/" in query_arg
 
     async def test_domain_check_uses_strstarts(self, validator, mock_graph):
-        """Domain compatibility check uses STRSTARTS pattern."""
-        await validator._is_domain_compatible(
-            "http://example.org/ont#Customer",
-            "http://example.org/ont#hasName",
-            "test-ns",
+        """Both batched domain queries (declared domains, superclasses) use the STRSTARTS pattern."""
+        mock_graph.query.side_effect = [
+            [{"p": "http://example.org/ont#hasName", "d": "http://example.org/ont#Party"}],
+            [],
+        ]
+        await validator._domain_verdicts(
+            [("http://example.org/ont#Customer", "http://example.org/ont#hasName")], "test-ns", None
         )
 
-        assert mock_graph.ask.called
-        ask_arg = mock_graph.ask.call_args[0][0]
-
-        assert "GRAPH ?g" in ask_arg
-        assert "GRAPH <" not in ask_arg
-        assert "STRSTARTS(STR(?g)" in ask_arg
-        assert "https://ontology-workbench.local/test-ns/" in ask_arg
+        assert mock_graph.query.await_count == 2
+        for call in mock_graph.query.call_args_list:
+            arg = call[0][0]
+            assert "GRAPH ?g" in arg
+            assert "GRAPH <" not in arg
+            assert "STRSTARTS(STR(?g)" in arg
+            assert "https://ontology-workbench.local/test-ns/" in arg
 
     async def test_range_check_uses_strstarts(self, validator, mock_graph):
         """Range compatibility check uses STRSTARTS pattern."""
@@ -85,23 +87,15 @@ class TestValidatorUsesSTRSTARTS:
         assert "STRSTARTS(STR(?g)" in ask_arg
         assert "https://ontology-workbench.local/test-ns/" in ask_arg
 
-    async def test_no_fixed_graph_uri_in_domain_compat(self, validator, mock_graph):
-        """Both domain compatibility queries use STRSTARTS, not fixed GRAPH."""
-        # First ask returns False (no compat domain), second returns True (has domain)
-        mock_graph.ask.side_effect = [False, True]
+    async def test_graph_prefix_includes_trailing_slash(self, validator, mock_graph):
+        """STRSTARTS prefix must end with / to avoid prefix collisions."""
+        mock_graph.query.return_value = [{"found": "1"}]
+        sparql = "SELECT ?x WHERE { ?x a <http://example.org/ont#Claim> }"
+        await validator.validate(sparql, "test-ns")
 
-        result = await validator._is_domain_compatible(
-            "http://example.org/ont#Order",
-            "http://example.org/ont#hasQuantity",
-            "my-namespace",
-        )
-        assert result is False  # has domain but not compatible
-
-        for call in mock_graph.ask.call_args_list:
-            arg = call[0][0]
-            assert "GRAPH ?g" in arg
-            assert "STRSTARTS" in arg
-            assert "https://ontology-workbench.local/my-namespace/" in arg
+        query_arg = mock_graph.query.call_args[0][0]
+        # Prefix should be ".../{namespace}/" to avoid matching "test-ns-other"
+        assert 'https://ontology-workbench.local/test-ns/"' in query_arg
 
     async def test_range_xsd_subtype_uses_strstarts(self, validator, mock_graph):
         """XSD subtype range check also uses STRSTARTS."""

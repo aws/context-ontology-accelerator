@@ -30,12 +30,12 @@ _INDEX = LabelIndex.from_rows(_UNBOUNDED.segments, ROWS)
 
 
 def test_a_threshold_too_large_for_a_float_declines() -> None:
-    result = bind(f"How many households have a YouTube app affinity above {'9' * 400}?", _UNBOUNDED, _INDEX)
+    result = bind(f"How many housemates have a YouTube app affinity above {'9' * 400}?", _UNBOUNDED, _INDEX)
     assert isinstance(result, GraphDecline), result
     assert "threshold" in result.reason
 
 
 def test_a_large_finite_threshold_is_still_sent() -> None:
-    result = bind("How many households have a YouTube app affinity above 1000000?", _UNBOUNDED, _INDEX)
+    result = bind("How many housemates have a YouTube app affinity above 1000000?", _UNBOUNDED, _INDEX)
     assert isinstance(result, BoundCall), result
     json.dumps(result.call, allow_nan=False)

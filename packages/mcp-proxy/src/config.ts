@@ -59,8 +59,7 @@ export async function resolveConfig(): Promise<ProxyConfig> {
   if (!runtimeArn && !runtimeUrl) throw new Error("Could not resolve runtime ARN (set env var or check SSM)");
 
   if (!runtimeUrl) {
-    const encodedArn = encodeURIComponent(runtimeArn);
-    runtimeUrl = `https://bedrock-agentcore.${region}.amazonaws.com/runtimes/${encodedArn}/invocations?qualifier=DEFAULT`;
+    runtimeUrl = buildRuntimeUrl(region, runtimeArn, process.env.SCL_AGENTCORE_BASE_URL);
   }
 
   // SSM is always consulted for the scope above when it's missing (e.g. an
@@ -74,4 +73,29 @@ export async function resolveConfig(): Promise<ProxyConfig> {
   }
 
   return { clientId, issuer, runtimeArn, runtimeUrl, region, scope };
+}
+
+/**
+ * AgentCore invocations URL for the MCP runtime.
+ *
+ * `agentcoreBaseUrl` (env `SCL_AGENTCORE_BASE_URL`) is for private deployment
+ * mode (#1769): the internal ALB's AgentCore path, e.g.
+ * `https://coa.corp.example.com/agentcore`. Without it the public AgentCore
+ * host is used. Only `https://` base URLs are accepted.
+ */
+export function buildRuntimeUrl(region: string, runtimeArn: string, agentcoreBaseUrl?: string): string {
+  const path = `/runtimes/${encodeURIComponent(runtimeArn)}/invocations?qualifier=DEFAULT`;
+  if (!agentcoreBaseUrl) {
+    return `https://bedrock-agentcore.${region}.amazonaws.com${path}`;
+  }
+  let base: URL;
+  try {
+    base = new URL(agentcoreBaseUrl);
+  } catch {
+    throw new Error(`SCL_AGENTCORE_BASE_URL is not a URL: ${agentcoreBaseUrl}`);
+  }
+  if (base.protocol !== "https:" || base.search || base.hash) {
+    throw new Error(`SCL_AGENTCORE_BASE_URL must be an https:// URL with no query: ${agentcoreBaseUrl}`);
+  }
+  return `${base.origin}${base.pathname.replace(/\/+$/, "")}${path}`;
 }

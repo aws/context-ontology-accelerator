@@ -15,7 +15,7 @@ from rdflib import URIRef
 
 from coa_metric_graph.admission import load_catalog, load_sources
 from coa_metric_graph.compiler import selected_source
-from coa_metric_graph.measure_catalog import load_measure_catalog
+from coa_metric_graph.measure_catalog import check_date_declarations, load_measure_catalog
 from coa_metric_graph.measure_models import MeasureCatalog
 from coa_metric_graph.measure_operation import real_measure_operation
 from coa_metric_graph.models import AdmissionError, Frozen, PredicatePolicy, Source
@@ -80,8 +80,10 @@ def register_measures(metrics_path: str | Path, sources_path: str | Path, measur
     """Run the cardinality probes against the trusted source as it is now."""
     catalog = load_catalog(metrics_path)
     source = selected_source(catalog, load_sources(sources_path))
+    measures = load_measure_catalog(measures_path)
+    check_date_declarations(measures, source)
     warnings = []
-    for predicate, declaration in probed_declarations(source, load_measure_catalog(measures_path)):
+    for predicate, declaration in probed_declarations(source, measures):
         witnesses = probe_witnesses(source, probe_query(source.graph, predicate, declaration))
         if witnesses:
             warnings.append(ProbeWarning(predicate=predicate, declaration=declaration, witnesses=witnesses))

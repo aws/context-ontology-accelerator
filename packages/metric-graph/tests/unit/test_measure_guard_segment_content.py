@@ -1,6 +1,6 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The guard binds segment content, not only the segment count.
+"""m-3: the guard binds segment content, not only the segment count.
 
 A VALUES term swapped consistently on every side (jazz -> blues, probe B01), a parameter value re-typed (a typed
 decimal threshold as a plain string or as a double), or an extra filter on ?member inside a segment, applied on one

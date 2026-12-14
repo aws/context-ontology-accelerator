@@ -144,8 +144,8 @@ def test_member_count_profile_negatives_refuse_at_the_guard(tmp_path: Path, name
 def test_scope_violations_keep_their_established_codes(tmp_path: Path) -> None:
     item = compiled(tmp_path, "sum_amount")
     assert refusal(item, item.query.replace("fm/graph>", "fm/other>")) == ("guard", "graph_scope")
-    untrusted = item.query.replace(AMOUNT, "https://example.test/fm/schema/secret")
-    assert refusal(item, untrusted) == ("guard", "predicate_scope")
+    variable = item.query.replace(f"<{AMOUNT}>", "?anyPredicate")
+    assert variable != item.query and refusal(item, variable) == ("guard", "predicate_scope")
     assert refusal(item, item.query.replace("LIMIT 1", "LIMIT 2")) == ("guard", "resource_limit")
     grouped = compiled(tmp_path, "sum_amount", "region")
     assert refusal(grouped, grouped.query.replace("LIMIT 1002", "LIMIT 5000")) == ("guard", "resource_limit")

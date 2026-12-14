@@ -26,9 +26,9 @@ from .test_metric_tools import DEFINITION, _authorize, _caller
 
 pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
 
-DOCUMENTS = [{"kind": "dataset", "key": "households", "document": {"name": "households"}}]
+DOCUMENTS = [{"kind": "dataset", "key": "housemates", "document": {"name": "housemates"}}]
 MODEL = {"dataSourceId": "graph-1", "documents": DOCUMENTS, "documentFormat": "governed-documents"}
-COUNT = {"entity": "household", "read": "count"}
+COUNT = {"entity": "housemate", "read": "count"}
 UPLOAD = {"dataSourceId": "graph-1", "documents": DOCUMENTS}
 PAGE = {"maxResults": 2, "nextToken": "page"}
 LEGACY = {"view": "metrics"}
@@ -40,8 +40,8 @@ SPECS: list[tuple[str, str, str, dict[str, Any], dict[str, Any] | None, dict[str
     ("list_segments", "GET", "/segments", PAGE, None, {"maxResults": "2", "nextToken": "page"}),
     ("get_segment", "GET", "/segments/{segmentId}", {"segmentId": "seg_1"}, None, None),
     ("delete_segment", "DELETE", "/segments/{segmentId}", {"segmentId": "s" * 128}, None, None),
-    ("delete_metric", "DELETE", "/metrics/{name}", {"name": "household_total"}, None, None),
-    ("delete_metric", "DELETE", "/metrics/{name}", {"name": "household_total", "view": "metrics"}, None, LEGACY),
+    ("delete_metric", "DELETE", "/metrics/{name}", {"name": "housemate_total"}, None, None),
+    ("delete_metric", "DELETE", "/metrics/{name}", {"name": "housemate_total", "view": "metrics"}, None, LEGACY),
 ]
 READS = {"get_metric_catalog", "evaluate_metrics", "list_segments", "get_segment"}
 TOOLS = list(dict.fromkeys(spec[0] for spec in SPECS))

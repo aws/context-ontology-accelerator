@@ -1,0 +1,196 @@
+{
+ "answer": {
+  "carried": [
+   {
+    "object": "model",
+    "vendorName": "CUBE"
+   },
+   {
+    "object": "dataset:users",
+    "vendorName": "CUBE"
+   },
+   {
+    "object": "metric:orders__count",
+    "vendorName": "CUBE"
+   },
+   {
+    "object": "metric:total_amount",
+    "vendorName": "CUBE"
+   },
+   {
+    "object": "metric:users__count",
+    "vendorName": "CUBE"
+   }
+  ],
+  "conversions": [
+   {
+    "message": "the column amount is stored as a decimal field",
+    "object": "field:orders.amount",
+    "path": "",
+    "reason": "metric_column_field"
+   },
+   {
+    "message": "no COA extension: fail-closed defaults",
+    "object": "model",
+    "path": "",
+    "reason": "foreign_defaults"
+   }
+  ],
+  "imported": 3,
+  "losses": [
+   {
+    "message": "a computed field is not stored as a field",
+    "object": "field:orders.is_large",
+    "path": "expression",
+    "reason": "computed_field"
+   },
+   {
+    "message": "dataset.source.table must be a name of letters, digits and _, starting with a letter or _, optionally qualified once as schema.table (got 'SELECT * FROM public.users WHERE deleted_at IS NULL')",
+    "object": "dataset:users",
+    "path": "",
+    "reason": "dataset_not_stored"
+   },
+   {
+    "message": "no dataset 'users' in namespace 'GOLDEN'",
+    "object": "relationship:orders_to_users",
+    "path": "",
+    "reason": "relationship_not_stored"
+   },
+   {
+    "message": "measure text \"SUM(CASE WHEN (orders.status = 'completed') THEN orders.amount END)\" is outside the measure grammar",
+    "object": "metric:completed_amount",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text 'total_amount / orders__count' is outside the measure grammar",
+    "object": "metric:avg_order_value",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "no dataset 'users' in namespace 'GOLDEN'",
+    "object": "metric:users__count",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "no dataset 'users' in namespace 'GOLDEN'",
+    "object": "metric:cities",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   }
+  ],
+  "refused": []
+ },
+ "body": [
+  "acceptLosses",
+  "content",
+  "dataSourceId"
+ ],
+ "dataSourceId": "affinity_sql",
+ "governed": {
+  "documents": [
+   {
+    "document": {
+     "fields": [
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "id"
+       },
+       "name": "id"
+      },
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "user_id"
+       },
+       "name": "user_id"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "status"
+       },
+       "name": "status"
+      },
+      {
+       "datatype": "dateTime",
+       "expr": {
+        "column": "created_at"
+       },
+       "name": "created_at"
+      },
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "amount"
+       },
+       "name": "amount"
+      }
+     ],
+     "name": "orders",
+     "primaryKey": [
+      "id"
+     ],
+     "source": {
+      "dataSourceId": "affinity_sql",
+      "table": "public.orders"
+     }
+    },
+    "key": "orders",
+    "kind": "dataset"
+   },
+   {
+    "document": {
+     "dimensions": [],
+     "identity": {
+      "dataset": "orders",
+      "key": [
+       "id"
+      ],
+      "kind": "SQL_KEY"
+     },
+     "matching": {
+      "numeric": [],
+      "subject": []
+     },
+     "name": "orders_entity"
+    },
+    "key": "<id:1>",
+    "kind": "entity"
+   },
+   {
+    "document": {
+     "dataset": "orders",
+     "measure": {
+      "agg": "COUNT_DISTINCT",
+      "field": "orders.id"
+     },
+     "name": "orders__count"
+    },
+    "key": "<id:2>",
+    "kind": "metric"
+   },
+   {
+    "document": {
+     "dataset": "orders",
+     "description": "Total order amount",
+     "measure": {
+      "agg": "SUM",
+      "field": "orders.amount"
+     },
+     "name": "total_amount"
+    },
+    "key": "<id:3>",
+    "kind": "metric"
+   }
+  ],
+  "loss": []
+ },
+ "input": "ossie-0.2-upstream-cube-fixtureA.yaml",
+ "legacy_metrics": [],
+ "route": "/namespaces/{namespaceId}/import-ossie",
+ "status": 200
+}

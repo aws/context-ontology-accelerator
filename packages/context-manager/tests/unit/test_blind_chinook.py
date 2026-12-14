@@ -40,18 +40,27 @@ _ART = Join("artists", "ar", (JoinOn("ar.ArtistId", "al.ArtistId"),), Relationsh
 _MED = Join("media_types", "mt", (JoinOn("mt.MediaTypeId", "t.MediaTypeId"),), Relationship.MANY_TO_ONE)
 
 
-def _bought(name: str, joins: tuple[Join, ...], column: str, param: str) -> FragmentMetric:
-    return FragmentMetric(
-        name=name,
-        joins=(_INV, _ITEM, _TRK, *joins),
-        filters=(Filter(column, Op.EQ, param=param),),
-        parameters={param: MetricParameter(param, ParamType.ENTITY, entity_class=param)},
-    )
-
-
 def _registry() -> MetricRegistry:
     space = MemberSpace(
         source_table="customers", member_key="c.CustomerId", dimensions={"country": "c.Country"}, subject=("customers",)
+    )
+    genre = FragmentMetric(
+        name="bought_genre",
+        joins=(_INV, _ITEM, _TRK, _GEN),
+        filters=(Filter("g.Name", Op.EQ, param="genre"),),
+        parameters={"genre": MetricParameter("genre", ParamType.ENTITY, entity_class="genre")},
+    )
+    media = FragmentMetric(
+        name="bought_media_type",
+        joins=(_INV, _ITEM, _TRK, _MED),
+        filters=(Filter("mt.Name", Op.EQ, param="media_type"),),
+        parameters={"media_type": MetricParameter("media_type", ParamType.ENTITY, entity_class="media_type")},
+    )
+    artist = FragmentMetric(
+        name="bought_artist",
+        joins=(_INV, _ITEM, _TRK, _ALB, _ART),
+        filters=(Filter("ar.Name", Op.EQ, param="artist"),),
+        parameters={"artist": MetricParameter("artist", ParamType.ENTITY, entity_class="artist")},
     )
     values = {
         **dict.fromkeys(("amy winehouse", "iron maiden"), "artist"),
@@ -61,9 +70,9 @@ def _registry() -> MetricRegistry:
         **dict.fromkeys(("brazil", "canada"), "country"),
     }
     reg = MetricRegistry(space, MappingValueResolver(values, {"punk": "alternative & punk"}))
-    reg.add(_bought("bought_genre", (_GEN,), "g.Name", "genre"), triggers=("bought", "purchased"))
-    reg.add(_bought("bought_media_type", (_MED,), "mt.Name", "media_type"), triggers=("bought", "purchased"))
-    reg.add(_bought("bought_artist", (_ALB, _ART), "ar.Name", "artist"), triggers=("bought from",))
+    reg.add(genre, triggers=("bought", "purchased"))
+    reg.add(media, triggers=("bought", "purchased"))
+    reg.add(artist, triggers=("bought from",))
     return reg
 
 
@@ -87,8 +96,6 @@ def _registry() -> MetricRegistry:
         # "R&B/Soul tracks from Amy Winehouse": the SAME track must be both; two independent
         # conditions could be met by different tracks.
         ("customers who bought R&B/Soul tracks from Amy Winehouse", "qualifies the previous fact"),
-        # "anything" is in none of the base lists: it declines, not skipped.
-        ("customers who never bought anything from Iron Maiden", "'anything' is a word Tier 1 does not read"),
     ],
 )
 def test_blind_silent_failure_now_declines(question: str, reason: str) -> None:
@@ -116,6 +123,7 @@ def test_trigger_word_inside_a_value_does_not_shorten_the_value() -> None:
         ("customers who live in Canada", "c_k0.Country = 'canada'"),
         ("Which customers are from Brazil?", "c_k0.Country = 'brazil'"),
         ("which customers are not from the Brazil", "NOT EXISTS"),
+        ("customers who never bought anything from Iron Maiden", "ar_0.Name = 'iron maiden'"),
     ],
 )
 def test_plain_questions_still_answer(question: str, expected: str) -> None:

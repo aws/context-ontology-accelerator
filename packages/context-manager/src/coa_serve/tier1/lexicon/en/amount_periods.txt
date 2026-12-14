@@ -1,0 +1,23 @@
+# Periods an amount can be written in that no stored value is compared in ("$5k a MO", "$50 an HR", "$2k BIWEEKLY"):
+# right after an amount the call compares (or after "a", "an", "per", "each" or "every" there), the model-path check
+# declines. Away from an amount they are other words ("housemates in MO").
+mo
+mos
+mth
+mths
+wk
+wks
+hr
+hrs
+pm
+p.m
+fortnight
+fortnightly
+biweekly
+bimonthly
+semiannually
+shift
+semester
+diem
+mensem
+paycheck

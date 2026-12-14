@@ -1,11 +1,24 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Count matches for constant-bound query conditions to guide a single selectivity rewrite.
+"""How many triples each condition of a generated query matches, so a query that starts from a large one is rewritten.
 
-Each probe is an index scan capped by ``SERVE_SPARQL_SELECTIVITY_CAP`` and cached per source. Consider constant
-objects and variables bound by a single VALUES row or literal triple, excluding ``rdf:type``. A rewrite can
-move a disproportionately large main-pattern condition into a per-entity EXISTS test.
+A conjunctive query is fast when the store starts from its most selective condition. Conditions joined plainly in the
+main pattern are ordered by the store's planner; a condition tested per row (``FILTER EXISTS``) is not, so a query
+that starts from a condition matching millions of triples and tests a much smaller one per row reads every one of
+those matches first. The model cannot know the sizes, so before the query runs each **condition** is counted on the
+source, with a cap:
+
+- a triple with a constant object (``?a ind:forTopic <t>``, ``?m ind:scheme "x"``), or
+- a triple whose object variable a constant binds: one ``VALUES`` row, or a triple giving it a literal
+  (``?a ind:forGenre ?g . ?g ind:genreLabel "Reality"``, counted together).
+
+``rdf:type`` triples are not conditions (class membership is rarely what a question restricts on). Each count is one
+bounded index scan (``LIMIT cap``), cached per source. When the main pattern (outside EXISTS and OPTIONAL) holds a
+condition at least ``SERVE_SPARQL_SELECTIVITY_LARGE`` matches large and at least ``SERVE_SPARQL_SELECTIVITY_RATIO``
+times the size of another condition, and no other plain join of the main pattern is that much smaller (the store's
+planner can start from one), the model gets one rewrite with the sizes. Nothing here is specific to an ontology: the
+conditions and their sizes are read off the query and the data.
 """
 
 from __future__ import annotations
@@ -17,11 +30,11 @@ from dataclasses import dataclass
 from typing import Any
 
 import structlog
-from coa_common.settings import env_seconds
 from rdflib import RDF, Literal, URIRef, Variable
 from rdflib.plugins.sparql.parserutils import CompValue
 
 from ...clients.ttl_cache import TtlLruCache
+from ...timeouts import env_seconds
 from ..sparql_algebra import exists_body, parse
 from .query_rules import algebra_nodes
 
@@ -33,6 +46,7 @@ Run = Callable[[str], Awaitable[Rows]]
 
 
 def _env_int(name: str, default: int) -> int:
+    """A positive whole number from ``name``; ``default`` when unset or invalid (logged)."""
     raw = os.environ.get(name, "").strip()
     if not raw:
         return default
@@ -70,6 +84,7 @@ class Condition:
     """One condition of a query: the triples that identify its matches, its subject, and where it sits."""
 
     patterns: tuple[tuple[Any, Any, Any], ...]  # the condition's triple and the triples binding its object, if any
+    subject: Variable
     main: bool  # in the query's required main pattern (not EXISTS, OPTIONAL, MINUS's right side or a UNION branch)
     restricts: bool = False  # every answer satisfies it: in the main pattern or a positive FILTER EXISTS of it
 
@@ -80,7 +95,7 @@ class Condition:
     def probe(self, limit: int) -> str:
         """The bounded count: at most ``limit`` matches are read."""
         return (
-            f"SELECT (COUNT(*) AS ?n) WHERE {{ {{ SELECT {self.patterns[0][0].n3()} WHERE {{ {self.body()} }} "
+            f"SELECT (COUNT(*) AS ?n) WHERE {{ {{ SELECT {self.subject.n3()} WHERE {{ {self.body()} }} "
             f"LIMIT {limit} }} }}"
         )
 
@@ -98,7 +113,11 @@ def _where(node: object) -> object:
 def _required(
     node: object, filters: list[Any] | None = None, values: list[Any] | None = None
 ) -> list[tuple[Any, Any, Any]]:
-    """Collect main-pattern triples, filters (including HAVING) and VALUES. Skip optional or disjoint branches."""
+    """The main pattern's triples: not an OPTIONAL's or MINUS's right side, a UNION branch, an EXISTS or a subquery.
+
+    ``filters`` collects the main pattern's FILTER expressions (HAVING included), for its positive EXISTS tests;
+    ``values`` its VALUES blocks.
+    """
     if not isinstance(node, CompValue):
         return []
     if node.name == "BGP":
@@ -138,28 +157,36 @@ def conditions(sparql: str) -> list[Condition]:
     except Exception:
         return []
     nodes = list(algebra_nodes(algebra))  # EXISTS bodies included
-    triples = [
-        (s, p, o)
-        for n in nodes if n.name == "BGP"
-        for s, p, o in n.triples if isinstance(s, Variable) and isinstance(p, URIRef) and p != RDF.type
-    ]  # fmt: skip
+    triples = [t for n in nodes if n.name == "BGP" for t in n.triples]
     filters: list[Any] = []
     main_values: list[Any] = []
     main = set(_required(_where(algebra), filters, main_values))
-    restricting = main.union(t for expr in filters for body in _positive_exists(expr) for t in _required(body))
-    single_values = {
-        var: value
-        for node in main_values if len(node.res) == 1
-        for var, value in node.res[0].items() if isinstance(var, Variable) and isinstance(value, URIRef)
-    }  # fmt: skip
+    restricting = set(main)
+    for expr in filters:
+        for body in _positive_exists(expr):
+            restricting |= set(_required(body))
+    single_values: dict[Variable, URIRef] = {}
+    for n in main_values:  # a VALUES row binds for every answer only in the main pattern
+        if len(n.res) == 1:
+            for var, value in n.res[0].items():
+                if isinstance(var, Variable) and isinstance(value, URIRef):
+                    single_values[var] = value
     literal_binding: dict[Variable, list[tuple[Any, Any, Any]]] = {}
     for s, p, o in triples:
-        if isinstance(o, Literal):
+        if isinstance(s, Variable) and isinstance(p, URIRef) and isinstance(o, Literal) and p != RDF.type:
             literal_binding.setdefault(s, []).append((s, p, o))
-    named = {o for _, _, o in triples if isinstance(o, Variable) and o in literal_binding}
+
+    def usable(t: tuple[Any, Any, Any]) -> bool:
+        s, p, _ = t
+        return isinstance(s, Variable) and isinstance(p, URIRef) and p != RDF.type
+
+    # an object variable a literal names, linked from a condition: its literals are counted with that condition
+    named = {o for t in triples if usable(t) and isinstance(o := t[2], Variable) and o in literal_binding}
     found: list[Condition] = []
     for t in triples:
         s, p, o = t
+        if not usable(t):
+            continue
         if isinstance(o, (URIRef, Literal)):
             if isinstance(o, Literal) and s in named:
                 continue
@@ -170,15 +197,20 @@ def conditions(sparql: str) -> list[Condition]:
             patterns = ((s, p, o), *literal_binding[o])
         else:
             continue
-        # A required link to an optional label does not make the whole condition required.
-        triples_of = (t, *patterns[1:])  # VALUES may replace the object in the probe's first triple
-        found.append(Condition(patterns, all(x in main for x in triples_of), all(x in restricting for x in triples_of)))
+        # main / restricting only when every triple it is counted with is: a name under NOT EXISTS or OPTIONAL does
+        # not restrict the answer, even when the triple linking to it does
+        triples_of = [t] + [x for x in patterns if x != t and x in set(triples)]
+        if isinstance(o, Variable) and o in single_values:
+            triples_of = [t]  # the VALUES row is in the main pattern by construction
+        found.append(
+            Condition(patterns, s, all(x in main for x in triples_of), all(x in restricting for x in triples_of))
+        )
     return list({c.body(): c for c in found}.values())
 
 
 @dataclass(frozen=True)
 class SlowShape:
-    """A query whose main pattern starts from a large condition while a much smaller one exists."""
+    """A query that joins a large condition in its main pattern and has no plain join much smaller than it."""
 
     sizes: tuple[tuple[str, int, bool], ...]  # (condition, matches, whether the count reached the cap)
     largest: str
@@ -187,14 +219,14 @@ class SlowShape:
         """The feedback line for the rewrite (condition text is the query's own, not data)."""
         listed = "; ".join(f"{text} -> {'at least ' if capped else ''}{n:,} matches" for text, n, capped in self.sizes)
         return (
-            f"The conditions of this query match these numbers of triples in the data: {listed}. The main pattern "
-            f"joins {self.largest}, so the store reads all of its matches before the smaller conditions remove most "
-            "of them. Rewrite it to start from the condition with the fewest matches, and test each other condition "
-            "with FILTER EXISTS { ... } on the same entity (with the entity's IRI where it is known) when none of "
-            "that condition's variables is selected, grouped, ordered or aggregated, and the answer counts entities "
-            "(COUNT(DISTINCT), not rows: EXISTS does not repeat rows). When the output needs values from a large "
-            "pattern, find the matching entities first in a subquery and join the values to them. Keep the same "
-            "answer."
+            f"The conditions of this query match these numbers of triples in the data: {listed}. The query "
+            f"joins {self.largest} in its main pattern, so the store may read all of its matches before the smaller "
+            "conditions remove most of them. Rewrite it to start from the condition with the fewest matches "
+            "and join the other conditions as plain triple patterns after it (with the entity's IRI where it "
+            "is known), counting entities with COUNT(DISTINCT). Test a condition with FILTER EXISTS { ... } "
+            "only when it matches many times per entity and none of its variables is selected, grouped, "
+            "ordered or aggregated. When the output needs values from a large pattern, find the matching "
+            "entities first in a subquery and join the values to them. Keep the same answer."
         )
 
 
@@ -209,11 +241,16 @@ class Selectivity:
         self._failed: TtlLruCache[tuple[str, ...], bool] = TtlLruCache(
             ttl_s=env_seconds("SERVE_SPARQL_SELECTIVITY_FAILED_TTL_S", 30.0), max_size=2048
         )
-        # A cancelled waiter leaves the shared count running to populate the cache.
+        # One read per count at a time: a question that gives up (the check is bounded by the request deadline)
+        # leaves the read running, and its result serves the next question instead of being read again.
         self._reads: dict[tuple[str, ...], asyncio.Future[int | None]] = {}
 
     async def slow_shape(self, sparql: str, scope: tuple[str, ...], confine: Confine, run: Run) -> list[SlowShape]:
-        """Suggest a rewrite when selectivity probes are enabled. Each condition can cost a capped index scan."""
+        """The query's slow shape, if any (a list for ``bounded_check``); never raises.
+
+        Off unless ``SERVE_SPARQL_SELECTIVITY_ENABLED`` is true: a count reads up to ``SERVE_SPARQL_SELECTIVITY_CAP``
+        index entries per condition on a question, more than the index lookups a question may cost the source.
+        """
         if os.environ.get("SERVE_SPARQL_SELECTIVITY_ENABLED", "").strip().lower() not in ("true", "1", "yes"):
             return []
         try:
@@ -227,17 +264,25 @@ class Selectivity:
             return []
         known = [(c, n) for c, n in zip(found, counts, strict=True) if n is not None]
         main = [(c, n) for c, n in known if c.main]
-        if not main:
+        if not main or len(known) < 2:
             return []
         biggest, top = max(main, key=lambda x: x[1])
-        # Only a condition every answer satisfies can be the starting point.
-        others = [n for c, n in known if c.restricts and c is not biggest]
+        # Only a condition every answer satisfies can be started from without changing the answer: not one under
+        # NOT EXISTS, OPTIONAL, MINUS or in another UNION branch.
+        others = [(c, n) for c, n in known if c.restricts and c is not biggest]
         if not others:
             return []
-        smallest = min(others)
-        logger.info("sparql_selectivity", conditions=len(known), largest_main=top, smallest=smallest)
+        smallest = min(n for _, n in others)
+        logger.info(
+            "sparql_selectivity",
+            conditions=len(known),
+            largest_main=top,
+            smallest=smallest,
+        )
         if smallest == 0 or top < large() or top < ratio() * smallest:
             return []  # (a condition nothing matches: the answer is empty however it is written)
+        if any(c.main and top >= ratio() * n for c, n in others):
+            return []  # a much smaller plain join in the main pattern: the store's planner can start from it
         sizes = tuple((c.body(), n, n >= limit) for c, n in known if c.restricts)
         return [SlowShape(sizes, biggest.body())]
 

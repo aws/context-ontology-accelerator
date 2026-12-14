@@ -179,8 +179,8 @@ def variables(body: Body) -> set[str]:
     return {term.value for term in terms if term.kind == "variable"}
 
 
-def validate_body(body: Body, member: str, parameters: set[str], predicates: set[str]) -> None:
-    """Check fixed predicate scope, rooted connectivity and variable binding."""
+def validate_body(body: Body, member: str, parameters: set[str]) -> None:
+    """Check rooted connectivity and variable binding (the parser already fixed every predicate to an IRI)."""
     triple_variables = {
         term.value for triple in body.triples for term in (triple.subject, triple.object) if term.kind == "variable"
     }
@@ -192,8 +192,6 @@ def validate_body(body: Body, member: str, parameters: set[str], predicates: set
         raise BodyRuleError(
             "bad_definition", "Every declared parameter must be consumed", "segment.body.parameters-consumed"
         )
-    if any(triple.predicate.value not in predicates for triple in body.triples):
-        raise BodyRuleError("predicate_scope", "A body uses an undeclared predicate", "segment.body.predicate-scope")
     if any(triple.subject.kind == "variable" and triple.subject.value in parameters for triple in body.triples):
         raise BodyRuleError(
             "unsupported_syntax", "A parameter may not be a triple subject", "segment.body.parameter-subject"
@@ -229,10 +227,10 @@ def validate_connectivity(body: Body, member: str, parameters: set[str]) -> None
             remaining.remove(triple)
 
 
-def parse_body(text: str, member: str, parameters: set[str], predicates: set[str]) -> Body:
+def parse_body(text: str, member: str, parameters: set[str]) -> Body:
     """Parse and validate the entire finite graph fragment."""
     body = Parser(tokenize(text), len(text)).body()
-    validate_body(body, member, parameters, predicates)
+    validate_body(body, member, parameters)
     return body
 
 
@@ -252,7 +250,7 @@ def render_term(term: Term, names: dict[str, str], constants: Mapping[str, str] 
 def render_filter(
     item: Comparison, names: dict[str, str], numbers: frozenset[str], constants: Mapping[str, str] | None = None
 ) -> str:
-    """Guard a data variable compared with a number by isNumeric, so a non-numeric value never qualifies."""
+    """Guard a data variable compared with a number by isNumeric, so a non-numeric value never qualifies (D3)."""
     left, right = render_term(item.left, names, constants), render_term(item.right, names, constants)
     comparison = f"{left} {item.operator} {right}"
 

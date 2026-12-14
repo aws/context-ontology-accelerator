@@ -1,0 +1,8 @@
+# Words in a dimension name that make its amounts yearly ("income", "annual_spend"): only there may "per year" after
+# an amount read as the amount's unit. The member space declares no period, so the name carries it; a dimension
+# without one of these words never takes "per year" as its unit.
+income
+salary
+earnings
+annual
+yearly

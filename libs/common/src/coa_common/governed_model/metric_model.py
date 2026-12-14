@@ -37,7 +37,7 @@ KINDS = (AGGREGATE, FRAGMENT, RAW)
 
 _RECORD_METADATA = (
     ("description", "description"),
-    ("label", "label"),
+    ("label", "label"),  # display-only; nothing matches or resolves on it
     ("unit", "unit"),
     ("return_type", "returnType"),
     ("default_time_grain", "defaultTimeGrain"),
@@ -184,6 +184,8 @@ def from_metric_store(record: Mapping[str, Any]) -> dict[str, Any]:
     view.update({key: record[field] for field, key in _RECORD_METADATA if record.get(field) is not None})
     if record.get("ontology_concepts"):
         view["ontologyConcepts"] = list(record["ontology_concepts"])
+    if record.get("query_backend") == "SPARQL":  # a record without it, or SQL, is a SQL metric: the view says nothing
+        view["queryBackend"] = "SPARQL"
     if view["kind"] == RAW:
         view["raw"] = {
             "sql": {
@@ -204,6 +206,7 @@ def to_metric_store(view: Mapping[str, Any]) -> dict[str, Any]:
     record: dict[str, Any] = {"name": view["name"]}
     record.update({field: view.get(key) for field, key in _RECORD_METADATA})
     record["ontology_concepts"] = list(view.get("ontologyConcepts", []))
+    record["query_backend"] = view.get("queryBackend", "SQL")
     if view["kind"] == RAW:
         sql = view["raw"]["sql"]
         dialects, source, table, fragment = [dict(d) for d in sql["dialects"]], sql["dataSourceId"], sql["table"], None

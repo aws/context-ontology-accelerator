@@ -1,0 +1,19 @@
+{
+ "answer": {
+  "code": "schema_validation",
+  "message": "dataset.source.table must be a name of letters, digits and _, starting with a letter or _, optionally qualified once as schema.table (got 'SELECT * FROM public.users WHERE deleted_at IS NULL')"
+ },
+ "body": [
+  "content",
+  "dataSourceId"
+ ],
+ "dataSourceId": "affinity_sql",
+ "governed": {
+  "documents": [],
+  "loss": []
+ },
+ "input": "ossie-0.2-upstream-cube-fixtureA.yaml",
+ "legacy_metrics": [],
+ "route": "/namespaces/{namespaceId}/import-ossie",
+ "status": 400
+}

@@ -1,0 +1,699 @@
+{
+ "answer": {
+  "carried": [
+   {
+    "object": "dataset:store_sales",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "dataset:date_dim",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "dataset:customer",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "field:customer.customer_full_name",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "field:customer.c_kana_name",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "dataset:item",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "dataset:store",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "field:store.s_store_name",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "field:store.on",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "dataset:store_returns_sv",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "relationship:store_sales_to_date",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "relationship:store_sales_to_customer",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "relationship:store_sales_to_item",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "relationship:store_sales_to_store",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "relationship:store_returns_sv_to_store",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "relationship:store_returns_sv_to_store_sales",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "relationship:store_returns_sv_to_item",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "metric:total_sales",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "metric:total_profit",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "metric:customer_lifetime_value",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "metric:sales_by_brand",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "metric:store_productivity",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "metric:total_return_quantity",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "metric:avg_price_adjustment",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "metric:profit_margin",
+    "vendorName": "THOUGHTSPOT"
+   },
+   {
+    "object": "metric:prior_period_profit",
+    "vendorName": "THOUGHTSPOT"
+   }
+  ],
+  "conversions": [
+   {
+    "message": "the column ss_ticket_number is stored as a string field",
+    "object": "field:store_sales.ss_ticket_number",
+    "path": "",
+    "reason": "key_column_field"
+   },
+   {
+    "message": "no COA extension: fail-closed defaults",
+    "object": "model",
+    "path": "",
+    "reason": "foreign_defaults"
+   }
+  ],
+  "imported": 5,
+  "losses": [
+   {
+    "message": "a computed field is not stored as a field",
+    "object": "field:customer.customer_full_name",
+    "path": "expression",
+    "reason": "computed_field"
+   },
+   {
+    "message": "dataset.source.table must be a name of letters, digits and _, starting with a letter or _, optionally qualified once as schema.table (got 'SELECT sr_item_sk, sr_ticket_number, sr_return_amt AS RET\u2026')",
+    "object": "dataset:store_returns_sv",
+    "path": "",
+    "reason": "dataset_not_stored"
+   },
+   {
+    "message": "no dataset 'store_returns_sv' in namespace 'GOLDEN'",
+    "object": "relationship:store_returns_sv_to_store",
+    "path": "",
+    "reason": "relationship_not_stored"
+   },
+   {
+    "message": "no dataset 'store_returns_sv' in namespace 'GOLDEN'",
+    "object": "relationship:store_returns_sv_to_store_sales",
+    "path": "",
+    "reason": "relationship_not_stored"
+   },
+   {
+    "message": "no dataset 'store_returns_sv' in namespace 'GOLDEN'",
+    "object": "relationship:store_returns_sv_to_item",
+    "path": "",
+    "reason": "relationship_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:total_sales",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:total_profit",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:customer_lifetime_value",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:sales_by_brand",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:store_productivity",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:total_return_quantity",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:avg_price_adjustment",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:profit_margin",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:prior_period_profit",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   }
+  ],
+  "refused": []
+ },
+ "body": [
+  "acceptLosses",
+  "content",
+  "dataSourceId"
+ ],
+ "dataSourceId": "affinity_sql",
+ "governed": {
+  "documents": [
+   {
+    "document": {
+     "fields": [
+      {
+       "datatype": "integer",
+       "expr": {
+        "column": "c_customer_sk"
+       },
+       "name": "c_customer_sk"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "c_customer_id"
+       },
+       "name": "c_customer_id"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "c_first_name"
+       },
+       "name": "c_first_name"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "c_last_name"
+       },
+       "name": "c_last_name"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "c_email_address"
+       },
+       "name": "c_email_address"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "c_kana_name"
+       },
+       "name": "c_kana_name"
+      }
+     ],
+     "name": "customer",
+     "primaryKey": [
+      "c_customer_sk"
+     ],
+     "source": {
+      "dataSourceId": "affinity_sql",
+      "table": "TPCDS.PUBLIC.CUSTOMER"
+     }
+    },
+    "key": "customer",
+    "kind": "dataset"
+   },
+   {
+    "document": {
+     "fields": [
+      {
+       "datatype": "integer",
+       "expr": {
+        "column": "d_date_sk"
+       },
+       "name": "d_date_sk"
+      },
+      {
+       "datatype": "date",
+       "expr": {
+        "column": "d_date"
+       },
+       "name": "d_date"
+      },
+      {
+       "datatype": "integer",
+       "expr": {
+        "column": "d_year"
+       },
+       "name": "d_year"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "d_quarter_name"
+       },
+       "name": "d_quarter_name"
+      },
+      {
+       "datatype": "integer",
+       "expr": {
+        "column": "d_moy"
+       },
+       "name": "d_moy"
+      }
+     ],
+     "name": "date_dim",
+     "primaryKey": [
+      "d_date_sk"
+     ],
+     "source": {
+      "dataSourceId": "affinity_sql",
+      "table": "TPCDS.PUBLIC.DATE_DIM"
+     }
+    },
+    "key": "date_dim",
+    "kind": "dataset"
+   },
+   {
+    "document": {
+     "fields": [
+      {
+       "datatype": "integer",
+       "expr": {
+        "column": "i_item_sk"
+       },
+       "name": "i_item_sk"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "i_item_id"
+       },
+       "name": "i_item_id"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "i_item_desc"
+       },
+       "name": "i_item_desc"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "i_brand"
+       },
+       "name": "i_brand"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "i_category"
+       },
+       "name": "i_category"
+      },
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "i_current_price"
+       },
+       "name": "i_current_price"
+      }
+     ],
+     "name": "item",
+     "primaryKey": [
+      "i_item_sk"
+     ],
+     "source": {
+      "dataSourceId": "affinity_sql",
+      "table": "TPCDS.PUBLIC.ITEM"
+     }
+    },
+    "key": "item",
+    "kind": "dataset"
+   },
+   {
+    "document": {
+     "fields": [
+      {
+       "datatype": "integer",
+       "expr": {
+        "column": "s_store_sk"
+       },
+       "name": "s_store_sk"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "s_store_id"
+       },
+       "name": "s_store_id"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "STORE_NM"
+       },
+       "name": "s_store_name"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "s_city"
+       },
+       "name": "s_city"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "s_state"
+       },
+       "name": "s_state"
+      },
+      {
+       "datatype": "integer",
+       "expr": {
+        "column": "s_number_employees"
+       },
+       "name": "s_number_employees"
+      },
+      {
+       "datatype": "boolean",
+       "expr": {
+        "column": "on"
+       },
+       "name": "on"
+      }
+     ],
+     "name": "store",
+     "primaryKey": [
+      "s_store_sk"
+     ],
+     "source": {
+      "dataSourceId": "affinity_sql",
+      "table": "TPCDS.PUBLIC.STORE"
+     }
+    },
+    "key": "store",
+    "kind": "dataset"
+   },
+   {
+    "document": {
+     "fields": [
+      {
+       "datatype": "integer",
+       "expr": {
+        "column": "ss_sold_date_sk"
+       },
+       "name": "ss_sold_date_sk"
+      },
+      {
+       "datatype": "integer",
+       "expr": {
+        "column": "ss_item_sk"
+       },
+       "name": "ss_item_sk"
+      },
+      {
+       "datatype": "integer",
+       "expr": {
+        "column": "ss_customer_sk"
+       },
+       "name": "ss_customer_sk"
+      },
+      {
+       "datatype": "integer",
+       "expr": {
+        "column": "ss_store_sk"
+       },
+       "name": "ss_store_sk"
+      },
+      {
+       "datatype": "integer",
+       "expr": {
+        "column": "ss_quantity"
+       },
+       "name": "ss_quantity"
+      },
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "ss_sales_price"
+       },
+       "name": "ss_sales_price"
+      },
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "ss_ext_sales_price"
+       },
+       "name": "ss_ext_sales_price"
+      },
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "ss_net_profit"
+       },
+       "name": "ss_net_profit"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "ss_ticket_number"
+       },
+       "name": "ss_ticket_number"
+      }
+     ],
+     "name": "store_sales",
+     "primaryKey": [
+      "ss_item_sk",
+      "ss_ticket_number"
+     ],
+     "source": {
+      "dataSourceId": "affinity_sql",
+      "table": "TPCDS.PUBLIC.STORE_SALES"
+     }
+    },
+    "key": "store_sales",
+    "kind": "dataset"
+   },
+   {
+    "document": {
+     "dimensions": [],
+     "identity": {
+      "dataset": "customer",
+      "key": [
+       "c_customer_sk"
+      ],
+      "kind": "SQL_KEY"
+     },
+     "matching": {
+      "numeric": [],
+      "subject": []
+     },
+     "name": "customer_entity"
+    },
+    "key": "<id:1>",
+    "kind": "entity"
+   },
+   {
+    "document": {
+     "dimensions": [],
+     "identity": {
+      "dataset": "date_dim",
+      "key": [
+       "d_date_sk"
+      ],
+      "kind": "SQL_KEY"
+     },
+     "matching": {
+      "numeric": [],
+      "subject": []
+     },
+     "name": "date_dim_entity"
+    },
+    "key": "<id:2>",
+    "kind": "entity"
+   },
+   {
+    "document": {
+     "dimensions": [],
+     "identity": {
+      "dataset": "item",
+      "key": [
+       "i_item_sk"
+      ],
+      "kind": "SQL_KEY"
+     },
+     "matching": {
+      "numeric": [],
+      "subject": []
+     },
+     "name": "item_entity"
+    },
+    "key": "<id:3>",
+    "kind": "entity"
+   },
+   {
+    "document": {
+     "dimensions": [],
+     "identity": {
+      "dataset": "store",
+      "key": [
+       "s_store_sk"
+      ],
+      "kind": "SQL_KEY"
+     },
+     "matching": {
+      "numeric": [],
+      "subject": []
+     },
+     "name": "store_entity"
+    },
+    "key": "<id:4>",
+    "kind": "entity"
+   },
+   {
+    "document": {
+     "dimensions": [],
+     "identity": {
+      "dataset": "store_sales",
+      "key": [
+       "ss_item_sk",
+       "ss_ticket_number"
+      ],
+      "kind": "SQL_KEY"
+     },
+     "matching": {
+      "numeric": [],
+      "subject": []
+     },
+     "name": "store_sales_entity"
+    },
+    "key": "<id:5>",
+    "kind": "entity"
+   },
+   {
+    "document": {
+     "cardinality": "MANY_TO_ONE",
+     "from": "store_sales",
+     "fromColumns": [
+      "ss_customer_sk"
+     ],
+     "name": "store_sales_to_customer",
+     "to": "customer",
+     "toColumns": [
+      "c_customer_sk"
+     ]
+    },
+    "key": "store_sales_to_customer",
+    "kind": "relationship"
+   },
+   {
+    "document": {
+     "cardinality": "MANY_TO_ONE",
+     "from": "store_sales",
+     "fromColumns": [
+      "ss_sold_date_sk"
+     ],
+     "name": "store_sales_to_date",
+     "to": "date_dim",
+     "toColumns": [
+      "d_date_sk"
+     ]
+    },
+    "key": "store_sales_to_date",
+    "kind": "relationship"
+   },
+   {
+    "document": {
+     "cardinality": "MANY_TO_ONE",
+     "from": "store_sales",
+     "fromColumns": [
+      "ss_item_sk"
+     ],
+     "name": "store_sales_to_item",
+     "to": "item",
+     "toColumns": [
+      "i_item_sk"
+     ]
+    },
+    "key": "store_sales_to_item",
+    "kind": "relationship"
+   },
+   {
+    "document": {
+     "cardinality": "MANY_TO_ONE",
+     "from": "store_sales",
+     "fromColumns": [
+      "ss_store_sk"
+     ],
+     "name": "store_sales_to_store",
+     "to": "store",
+     "toColumns": [
+      "s_store_sk"
+     ]
+    },
+    "key": "store_sales_to_store",
+    "kind": "relationship"
+   }
+  ],
+  "loss": []
+ },
+ "input": "ossie-0.2-upstream-thoughtspot-tpcds.yaml",
+ "legacy_metrics": [],
+ "route": "/namespaces/{namespaceId}/import-ossie",
+ "status": 200
+}

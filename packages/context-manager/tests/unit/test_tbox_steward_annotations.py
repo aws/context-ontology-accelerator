@@ -79,7 +79,7 @@ async def test_prompt_renders_steward_metadata_on_every_line_kind():
     await builder._attach_annotations(context, "ns-x", max_tokens=20_000)
     prompt = builder.format_for_prompt(context, "ns-x")
 
-    class_line = next(line for line in prompt.splitlines() if "ind:Policy (label: policy)" in line)
+    class_line = next(line for line in prompt.splitlines() if "ind:Policy" in line)
     assert "description: An insurance policy" in class_line
     assert "synonyms: contract" in class_line
     assert "glossary terms: Insurance Policy" in class_line
@@ -95,7 +95,7 @@ async def test_prompt_without_annotations_is_unchanged():
     context = _context()
     await builder._attach_annotations(context, "ns-x", max_tokens=20_000)
     class_line = next(line for line in builder.format_for_prompt(context, "ns-x").splitlines() if "ind:Policy" in line)
-    assert class_line == " ind:Policy (label: policy)"
+    assert class_line == " ind:Policy"
 
 
 async def test_annotation_query_is_scoped_to_the_given_subjects():
@@ -167,7 +167,7 @@ async def test_failed_annotation_fetch_leaves_the_context_usable():
     context = _context()
     await builder._attach_annotations(context, "ns-x", max_tokens=20_000)
     assert "description" not in context.classes[0]
-    assert "ind:Policy (label: policy)" in builder.format_for_prompt(context, "ns-x")
+    assert "ind:Policy" in builder.format_for_prompt(context, "ns-x")
 
 
 async def test_long_column_description_is_capped_in_the_prompt():

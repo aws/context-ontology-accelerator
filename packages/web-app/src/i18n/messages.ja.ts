@@ -3182,16 +3182,11 @@ export const MESSAGES_JA = {
     "{port} を指定してください。Neptune ソースで使用できるポートはこれだけです。",
   "The endpoint's port must be {port}, the only port a Neptune source accepts.":
     "エンドポイントのポートは {port} にしてください。Neptune ソースで使用できるポートはこれだけです。",
-  "Allowed predicates": "許可する述語",
   "Predicate policy": "述語の制約",
-  "Predicate policy must be a JSON object with declarations for allowed predicates.":
-    "述語の制約は、許可された述語の宣言を含む JSON オブジェクトで入力してください。",
-  "JSON declarations about allowed predicates: functional, inverseFunctional and iriValued are booleans; datatypes is a list of datatype IRIs. Declare only constraints your source guarantees. Splits, filters and measures need these declarations; members and counts do not.":
-    "許可された述語の制約を JSON で宣言します。functional、inverseFunctional、iriValued は真偽値、datatypes はデータ型 IRI のリストです。データソースが保証する制約だけを宣言してください。内訳、フィルター、指標にはこの宣言が必要ですが、メンバー一覧と件数には不要です。",
-  "The predicate IRIs graph metrics may read from this source, one per line. Graph metrics are answered from a source only when it lists them; every query is confined to them.":
-    "グラフメトリクスがこのデータソースから読み取れる述語 IRI を 1 行に 1 つずつ入力します。グラフメトリクスは、データソースがその述語を列挙している場合にのみ回答され、すべてのクエリはこれらの述語に限定されます。",
-  "none (graph metrics are not answered)":
-    "なし（グラフメトリクスは回答されません）",
+  "Predicate policy must be a JSON object of predicate declarations.":
+    "述語の制約は、述語の宣言を含む JSON オブジェクトで入力してください。",
+  "JSON declarations about predicates: functional, inverseFunctional and iriValued are booleans; datatypes is a list of datatype IRIs. Declare only constraints your source guarantees. Splits, filters and measures need these declarations; members and counts do not.":
+    "述語の制約を JSON で宣言します。functional、inverseFunctional、iriValued は真偽値、datatypes はデータ型 IRI のリストです。データソースが保証する制約だけを宣言してください。内訳、フィルター、指標にはこの宣言が必要ですが、メンバー一覧と件数には不要です。",
   "{file} ({kind})": "{file}（{kind}）",
   "Exported {count} file: {files}.":
     "{count} 件のファイルをエクスポートしました: {files}。",
@@ -3277,12 +3272,12 @@ export const MESSAGES_JA = {
     "説明が {max} 文字を超えています",
   "Graph (SPARQL) definition": "グラフ（SPARQL）定義",
   "New entity name": "新しいエンティティの名前",
-  "A name for the kind of member, for example household.":
-    "メンバーの種類を表す名前です（例: household）。",
+  "A name for the kind of member, for example housemate.":
+    "メンバーの種類を表す名前です（例: housemate）。",
   "Name the entity": "エンティティに名前を付ける",
   "Member class IRI": "メンバークラス IRI",
-  "The rdf:type of the entity's members in the graph, for example https://example.test/affinity/schema/Household.":
-    "グラフ内でのエンティティのメンバーの rdf:type です（例: https://example.test/affinity/schema/Household）。",
+  "The rdf:type of the entity's members in the graph, for example https://example.test/affinity/schema/Housemate.":
+    "グラフ内でのエンティティのメンバーの rdf:type です（例: https://example.test/affinity/schema/Housemate）。",
   "Paste the class IRI": "クラス IRI を貼り付け",
   "Member variable": "メンバー変数",
   "The SPARQL variable that binds each member.":
@@ -3487,6 +3482,10 @@ export const MESSAGES_JA = {
   "A document repeats a key.": "ドキュメントでキーが重複しています。",
   "Two metric definitions in one import share a name.":
     "1 回のインポートで 2 つのメトリクス定義が同じ名前を使っています。",
+  "A phrase used in questions would have two meanings: two metrics or segments answer to it. Give each phrase to one definition.":
+    "質問で使われる語句に 2 つの意味ができてしまいます。2 つのメトリクスまたはセグメントがその語句に対応しています。語句は 1 つの定義だけに割り当ててください。",
+  "This metric repeats the measure and filters of a stored metric that answers to the same phrase.":
+    "このメトリクスは、同じ語句に対応する保存済みメトリクスの測定値とフィルターを繰り返しています。",
   "A definition with that name already exists in this namespace.":
     "この名前空間には、その名前の定義がすでに存在します。",
   "The metric-record file names a metric that already exists in this namespace, including one created during import. Nothing in the file was imported.":
@@ -3634,6 +3633,29 @@ export const MESSAGES_JA = {
     "COA EvaluateMetrics の応答: {status}（実行 {count} 回{as}）。",
   "the graph endpoint returned an error":
     "グラフのエンドポイントがエラーを返しました",
+  "the query names a term the data stores only under its sub-terms, and the rewrite did not fix it":
+    "クエリが、データではサブ用語の下にのみ格納されている用語を指定しており、書き換えでも解決しませんでした",
+  "a name in the query is stored differently in the data":
+    "クエリ内の名前が、データでは別の形で格納されています",
+  "{term} (its data is under {children})":
+    "{term}（データは {children} の下にあります）",
+  "No data is stored under {pairs}. The store does not infer, so the query was rewritten to name the stored terms.":
+    "{pairs} の下にはデータが格納されていません。ストアは推論を行わないため、格納されている用語を指定するようにクエリを書き換えました。",
+  '"{name}" was a pattern of spellings; asked for the name itself':
+    "「{name}」は綴りのパターンだったため、名前そのものを問い合わせました",
+  '"{name}" is not stored; the closest stored names are {stored}':
+    "「{name}」は格納されていません。最も近い格納済みの名前は {stored} です",
+  '"{name}" is not stored': "「{name}」は格納されていません",
+  '"{name}" is stored as {stored}':
+    "「{name}」は {stored} として格納されています",
+  '"{name}" is not stored as written':
+    "「{name}」は記述どおりには格納されていません",
+  "Names checked against the data: {parts}. The query was rewritten once.":
+    "データと照合した名前: {parts}。クエリを 1 回書き換えました。",
+  "Matching the governed catalog": "ガバナンス対象カタログと照合中",
+  "Governed call": "ガバナンス対象の呼び出し",
+  "Governed catalog": "ガバナンス対象カタログ",
+  "Choose subject": "対象を選択",
   "(default graph)": "（デフォルトグラフ）",
   "(deployment region)": "（デプロイ先のリージョン）",
   "- optional": "（任意）",
@@ -4854,4 +4876,18 @@ export const MESSAGES_JA = {
     "マッピングされたテーブルと列はすべてソースカタログにあります。",
   "a column the query reads is not in the source":
     "クエリが読み取る列がソースにありません",
+  // Tier-2 drop visibility: a result found but not used, and one kept as a fallback.
+  "Tier 2 result not used (low confidence)":
+    "Tier 2 の結果は不使用（信頼度が低い）",
+  "NL→SQL result kept as fallback": "NL→SQL の結果をフォールバックとして保持",
+  "VKG result kept as fallback": "VKG の結果をフォールバックとして保持",
+  "NL→SPARQL result kept as fallback":
+    "NL→SPARQL の結果をフォールバックとして保持",
+  Deferred: "保留",
+  "A Tier 2 result was not used because its confidence was low.":
+    "信頼度が低いため、Tier 2 の結果は使用されませんでした。",
+  "Tier 2 result not used: {rows} at confidence {confidence}, below the {threshold} threshold":
+    "Tier 2 の結果は不使用: {rows}、信頼度 {confidence}（しきい値 {threshold} 未満）",
+  "Tier 2 result not used: {rows} (capped) at confidence {confidence}, below the {threshold} threshold":
+    "Tier 2 の結果は不使用: {rows}（上限で打ち切り）、信頼度 {confidence}（しきい値 {threshold} 未満）",
 } as const;

@@ -1724,6 +1724,131 @@ class TestImportTtlAndDocument:
         # The extracted rule carries a generated SHACL body.
         assert rules[0].turtle and "sh:sparql" in rules[0].turtle
 
+    def test_document_import_names_rules_whose_definition_could_not_be_generated(self, fake_s3, monkeypatch):
+        """A failed rule-model call leaves the rule without a body; the job says so (#1824)."""
+        s3, cs = fake_s3
+        from coa_ontology import rules as chk
+
+        class _FakeResult:
+            result = {
+                "rules": [
+                    {"name": "Has status", "kind": "value", "classUri": None, "property": None, "description": "x"},
+                    {"name": "Has id", "kind": "value", "classUri": None, "property": None, "description": "y"},
+                ]
+            }
+
+        class ValidationException(Exception):
+            pass
+
+        class _FakeBedrock:
+            def __init__(self, *a, **k):
+                pass
+
+            def invoke(self, system, user, max_tokens=4096):
+                if "extract data-governance rules" in system:
+                    return _FakeResult()
+                raise ValidationException("The provided model identifier is invalid.")
+
+        import coa_common.bedrock as bedrock_mod
+        import coa_ontology.validation.shapes.nl_generator as nlg_mod
+
+        monkeypatch.setattr(bedrock_mod, "BedrockClient", _FakeBedrock)
+        monkeypatch.setattr(nlg_mod, "BedrockClient", _FakeBedrock)
+        key = "rules-import/ns/x/policy.md"
+        s3.put_object(Bucket="fake-bucket", Key=key, Body=b"Orders must have a status. Orders must have an id.")
+        job = _await_import_job(chk, chk.import_rules({"s3Key": key}, namespace="ns")["jobId"], namespace="ns")
+        assert job["status"] == "COMPLETED"
+        assert job["importedCount"] == 2
+        assert all(r.turtle is None for r in cs.list_rules("ns", kind="value", status=cs.STATUS_PENDING))
+        assert any(w.startswith("2 rule(s) were imported without a rule definition") for w in job["warnings"]), job[
+            "warnings"
+        ]
+
+    @staticmethod
+    def _import_two_rules(chk, s3, monkeypatch, draft):
+        """Import a document with a value rule and a cross-field rule.
+
+        ``draft(user_prompt)`` answers each rule-model call with the model's result.
+        """
+
+        class _Result:
+            def __init__(self, result):
+                self.result = result
+
+        class _FakeBedrock:
+            def __init__(self, *a, **k):
+                pass
+
+            def invoke(self, system, user, max_tokens=4096):
+                if "extract data-governance rules" in system:
+                    return _Result(
+                        {
+                            "rules": [
+                                {"name": "Has status", "kind": "value", "description": "status is required"},
+                                {
+                                    "name": "Resolved after filed",
+                                    "kind": "cross_field",
+                                    "classUri": f"{_PREFIX}Claim",
+                                    "description": "resolvedAt >= filedAt",
+                                },
+                            ]
+                        }
+                    )
+                return _Result(draft(user))
+
+        import coa_common.bedrock as bedrock_mod
+        import coa_ontology.validation.shapes.nl_generator as nlg_mod
+
+        monkeypatch.setattr(bedrock_mod, "BedrockClient", _FakeBedrock)
+        monkeypatch.setattr(nlg_mod, "BedrockClient", _FakeBedrock)
+        key = "rules-import/ns/x/policy.md"
+        s3.put_object(Bucket="fake-bucket", Key=key, Body=b"Claims need a status. Resolved date is after filed date.")
+        job = _await_import_job(chk, chk.import_rules({"s3Key": key}, namespace="ns")["jobId"], namespace="ns")
+        assert job["status"] == "COMPLETED"
+        assert job["importedCount"] == 2
+        return [w for w in job["warnings"] if "without a rule definition" in w]
+
+    _TEMPORAL = {
+        "property_path": f"{_PREFIX}claim_resolvedAt",
+        "property_name": "resolvedAt",
+        "constraint_type": "temporal",
+        "params": {"operator": "greaterThanOrEquals", "other_property": f"{_PREFIX}claim_filedAt"},
+        "description": "resolvedAt >= filedAt",
+    }
+
+    def test_document_import_names_rules_whose_model_reply_was_unusable(self, fake_s3, monkeypatch):
+        """A reply with no usable rule (no_usable_output) is counted like a failed call (#1824)."""
+        s3, _ = fake_s3
+        from coa_ontology import rules as chk
+
+        notes = self._import_two_rules(chk, s3, monkeypatch, draft=lambda _user: "not a rule")
+        assert len(notes) == 1 and notes[0].startswith("2 rule(s) were imported without a rule definition"), notes
+
+    def test_document_import_counts_a_translate_rule_exception(self, fake_s3, monkeypatch):
+        """translate_rule raising (not just warning) is counted too (#1824)."""
+        s3, _ = fake_s3
+        import coa_ontology.validation.shapes.nl_generator as nlg_mod
+        from coa_ontology import rules as chk
+
+        def _raise(*_a, **_kw):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(nlg_mod, "translate_rule", _raise)
+        notes = self._import_two_rules(chk, s3, monkeypatch, draft=lambda _user: None)
+        assert len(notes) == 1 and notes[0].startswith("2 rule(s)"), notes
+
+    def test_document_import_counts_only_the_rules_without_a_definition(self, fake_s3, monkeypatch):
+        """With one draft generated and one not, the note counts one rule (#1824)."""
+        s3, cs = fake_s3
+        from coa_ontology import rules as chk
+
+        notes = self._import_two_rules(
+            chk, s3, monkeypatch, draft=lambda user: self._TEMPORAL if "resolvedAt" in user else "not a rule"
+        )
+        assert len(notes) == 1 and notes[0].startswith("1 rule(s)"), notes
+        [cross] = cs.list_rules("ns", kind="cross_field", status=cs.STATUS_PENDING)
+        assert cross.turtle and "sh:sparql" in cross.turtle
+
     @pytest.mark.parametrize("llm_kind", ["cross_field", "rule", "cross-field", "Cross_Field"])
     def test_document_extraction_maps_every_cross_field_spelling(self, fake_s3, monkeypatch, llm_kind):
         """The extractor asks for value | cross_field, and a cross-field rule must never
