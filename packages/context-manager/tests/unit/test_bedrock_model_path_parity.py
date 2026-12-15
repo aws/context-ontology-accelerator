@@ -34,7 +34,7 @@ pytestmark = pytest.mark.unit
 
 UNAVAILABLE = "unavailable"
 BEDROCK_SERVICES = {"bedrock", "bedrock-runtime", "bedrock-agent-runtime", "bedrock-agentcore"}
-MESSAGES = [{"role": "user", "content": [{"text": "how many households"}]}]
+MESSAGES = [{"role": "user", "content": [{"text": "how many housemates"}]}]
 
 
 def _llm():
@@ -44,14 +44,14 @@ def _llm():
 
 def _query_embedding():
     client = BedrockLLMClient(model_id="us.anthropic.claude-sonnet-5", region="us-west-2")
-    return client._embedder.embed_query("how many households")
+    return client._embedder.embed_query("how many housemates")
 
 
 def _sql_agent():
     agent = SqlAgent(
         catalog=MagicMock(), authoring=MagicMock(), execution=MagicMock(), region="us-west-2", model_id="m"
     )
-    outcome = asyncio.run(agent.run("how many households", namespace="ns", profile={"userId": "u"}))
+    outcome = asyncio.run(agent.run("how many housemates", namespace="ns", profile={"userId": "u"}))
     return UNAVAILABLE if outcome.unavailable else outcome
 
 
@@ -69,7 +69,7 @@ def _lexical():
         graph_store_uri="neptune-graph://g-test", vector_store_uri="aoss://https://t.aoss.amazonaws.com"
     )
     baseline_retriever.ensure_graphrag_configured()
-    return GraphRAGConfig.response_llm.complete("how many households")
+    return GraphRAGConfig.response_llm.complete("how many housemates")
 
 
 def _lexical_factory():

@@ -28,7 +28,7 @@ ID = "https://example.test/affinity/id/"
 
 # The segmentGroups request JSON.
 Q2_WIRE: dict[str, Any] = {
-    "entity": "household",
+    "entity": "housemate",
     "metrics": ["member_count"],
     "segmentLogic": "AND",
     "segments": [
@@ -79,7 +79,7 @@ def test_the_notes_q2_call_counts_15(demo_env: dict[str, str]) -> None:  # noqa:
 
 
 def test_the_notes_q2_call_by_dma(demo_env: dict[str, str]) -> None:  # noqa: F811
-    answer = _evaluate(demo_env, {**Q2_WIRE, "groupBy": [{"field": "households.dma"}]})
+    answer = _evaluate(demo_env, {**Q2_WIRE, "groupBy": [{"field": "housemates.dma"}]})
     groups = {group["key"]: group["value"] for group in answer["groups"]}
     assert groups == {"Hill Country": 4, "Lakeside": 5, "Metro East": 3, "Metro West": 3}
 
@@ -148,7 +148,7 @@ def test_group_only_reads_match_the_data(
     assert expected
     conditions = [_condition(*condition) for condition in GROUP_ONLY]
     call = {
-        "entity": "household",
+        "entity": "housemate",
         "read": read,
         "segmentLogic": outer,
         "segmentGroups": [{"logic": inner, "segments": contents} for contents in (conditions[:2], conditions[2:])],

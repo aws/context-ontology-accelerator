@@ -20,7 +20,7 @@ from coa_serve.clients.base import QueryResult
 from coa_serve.tier2.cedar_authorizer import NullCedarAuthorizer
 from coa_serve.tier2.sql_firewall import SQLFirewall
 
-from .test_evaluate_metrics_filters import _households, _metrics_with_allowed_filters
+from .test_evaluate_metrics_filters import _housemates, _metrics_with_allowed_filters
 from .test_evaluate_metrics_handler import CELLS, PG_ITEM, ROUTE, _Sources
 from .test_governed_store import neptune  # noqa: F401  (the local SPARQL engine fixture)
 
@@ -64,17 +64,17 @@ def _post(call: dict[str, Any], engine: _Engine) -> tuple[dict[str, Any], _Guard
     return body, firewall
 
 
-LITERAL = [{"dimension": "households.dma", "operator": "equals", "values": ["LIMIT 1 -- LIMIT 2"]}]
+LITERAL = [{"dimension": "housemates.dma", "operator": "equals", "values": ["LIMIT 1 -- LIMIT 2"]}]
 STATUS = [{"dimension": "orders.status", "operator": "equals", "values": ["LIMIT 1 -- LIMIT 2"]}]
 READS = {
-    "members": ({"entity": "household", "read": "members", "maxMembers": 5, "filters": LITERAL}, [{"member": "h1"}]),
-    "count": ({"entity": "household", "read": "count", "filters": LITERAL}, [{"member_count": 1}]),
+    "members": ({"entity": "housemate", "read": "members", "maxMembers": 5, "filters": LITERAL}, [{"member": "h1"}]),
+    "count": ({"entity": "housemate", "read": "count", "filters": LITERAL}, [{"member_count": 1}]),
     "measure": ({"entity": "customer", "metrics": ["spend"], "filters": STATUS}, [CELLS]),
 }
 
 
 def _declare(call: dict[str, Any]) -> None:
-    (_households if call["entity"] == "household" else _metrics_with_allowed_filters)()
+    (_housemates if call["entity"] == "housemate" else _metrics_with_allowed_filters)()
 
 
 @pytest.mark.parametrize(("call", "rows"), READS.values(), ids=READS)

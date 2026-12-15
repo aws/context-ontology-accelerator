@@ -73,7 +73,7 @@ def test_get_and_list_answer_the_metric_store_copy() -> None:
 
 
 def test_evaluate_answers_the_governed_metric_unchanged_and_names_the_shadow() -> None:
-    call = {"entity": "household", "metrics": [UNFILTERED]}
+    call = {"entity": "housemate", "metrics": [UNFILTERED]}
     with h2.built("graph-aggregates"), h2._caller(None):
         _with_filtered_metric()
         before = h2._send("POST", h2.EVALUATE, copy.deepcopy(call))
@@ -115,7 +115,7 @@ def test_the_name_is_deleted_as_one_metric_and_the_shadow_goes_with_it(neptune: 
 
 def test_a_governed_segment_sharing_a_metric_s_name_is_no_shadow() -> None:
     """A metric-store metric named as a governed segment: the segment still evaluates, and nothing is shadowed."""
-    call = {"entity": "household", "metrics": [UNFILTERED], "segments": [APP_AFFINITY]}
+    call = {"entity": "housemate", "metrics": [UNFILTERED], "segments": [APP_AFFINITY]}
     with h2.built("graph-aggregates"), h2._caller(None):
         _with_filtered_metric()
         before = h2._send("POST", h2.EVALUATE, copy.deepcopy(call))

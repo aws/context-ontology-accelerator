@@ -25,7 +25,7 @@ from coa_serve.clients.base import QueryResult
 from coa_serve.tier2.cedar_authorizer import NullCedarAuthorizer
 from coa_serve.tier2.sql_firewall import SQLFirewall
 
-from .test_evaluate_metrics_graph import SOCCER_MOMS_INTO_JAZZ, _demo, declare_member
+from .test_evaluate_metrics_graph import SOCCER_FANS_INTO_JAZZ, _demo, declare_member
 from .test_evaluate_metrics_handler import CALL, CELLS, PG_ITEM, ROUTE, _governed, _Sources
 from .test_governed_store import neptune  # noqa: F401  (the local SPARQL engine fixture)
 
@@ -137,7 +137,7 @@ def test_the_graph_route_spends_the_same_deadline(tmp_path: Path, clock: _Clock)
         "httpMethod": "POST",
         "resource": ROUTE,
         "pathParameters": {"namespaceId": "N1"},
-        "body": json.dumps({**SOCCER_MOMS_INTO_JAZZ, "timeoutMs": 1000}),
+        "body": json.dumps({**SOCCER_FANS_INTO_JAZZ, "timeoutMs": 1000}),
     }
     with (
         patch.dict("os.environ", env, clear=False),

@@ -4,7 +4,7 @@
 """Graph Tier 1 with a second entity: a segment over another entity must not make every question decline.
 
 The fixture is the demo catalog plus an entity named ``affinity`` and a segment over it, as the live demo namespace has.
-"affinity" is also a word of the household segments' names ("app affinity"): read inside a condition it is that
+"affinity" is also a word of the housemate segments' names ("app affinity"): read inside a condition it is that
 segment's word, and only elsewhere is it the other entity.
 """
 
@@ -26,7 +26,7 @@ ANSWERABLE = SAMPLES[:6]
 
 
 def test_the_fixture_lists_both_entities():
-    assert [e.name for e in TWO_ENTITIES.entities] == ["household", "affinity"]
+    assert [e.name for e in TWO_ENTITIES.entities] == ["housemate", "affinity"]
 
 
 @pytest.mark.parametrize("sample", ANSWERABLE, ids=[s["label"] for s in ANSWERABLE])
@@ -41,14 +41,14 @@ def test_a_sample_question_binds_to_the_same_call_as_with_one_entity(sample):
     "question",
     [
         "How many affinity have a YouTube app affinity above 0.8?",
-        "How many households and affinity have a YouTube app affinity above 0.8?",
+        "How many housemates and affinity have a YouTube app affinity above 0.8?",
     ],
 )
 def test_the_other_entity_named_outside_a_condition_still_declines(question):
     result = bind(question, TWO_ENTITIES, INDEX)
     assert isinstance(result, GraphDecline), result
     assert result.reason.startswith("the question asks about affinity")
-    assert result.reason.endswith("; the segments select household")
+    assert result.reason.endswith("; the segments select housemate")
 
 
 SUBJECT_IS_THE_OTHER_ENTITY = [
@@ -65,7 +65,7 @@ SUBJECT_IS_THE_OTHER_ENTITY = [
 def test_the_other_entity_as_the_questions_subject_declines(question):
     result = bind(question, TWO_ENTITIES, INDEX)
     assert isinstance(result, GraphDecline), result
-    assert result.reason == "the question asks about affinity; the segments select household"
+    assert result.reason == "the question asks about affinity; the segments select housemate"
 
 
 def test_a_condition_after_the_verb_keeps_the_segments_reading():
@@ -78,6 +78,6 @@ def test_a_condition_after_the_verb_keeps_the_segments_reading():
 def test_an_entity_word_that_is_no_segment_word_names_its_entity_even_inside_a_condition():
     body = load("affinity_two_entity_catalog.json")
     body["entities"].append({"entityId": "device", "name": "device", "dimensions": []})
-    result = bind("How many households have a YouTube device above 0.8?", parse_catalog(body), INDEX)
+    result = bind("How many housemates have a YouTube device above 0.8?", parse_catalog(body), INDEX)
     assert isinstance(result, GraphDecline), result
-    assert result.reason == "the question asks about device, household; the segments select household"
+    assert result.reason == "the question asks about device, housemate; the segments select housemate"

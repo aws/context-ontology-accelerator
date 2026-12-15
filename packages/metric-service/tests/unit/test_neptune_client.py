@@ -85,6 +85,29 @@ class TestHelpers:
     def test_metric_uri(self) -> None:
         assert _metric_uri("my-ns", "revenue") == f"urn:{URN_PREFIX}:my-ns:metric:revenue"
 
+    def test_non_ascii_text_in_a_query_is_stored_unchanged_and_without_an_8_digit_escape(self) -> None:
+        """The literal decodes to the non-ASCII text, and holds no 8-digit escape (Neptune refuses one)."""
+        import json  # noqa: PLC0415
+
+        import pyoxigraph  # noqa: PLC0415
+
+        query = 'SELECT ?x WHERE { BIND("caf\u00e9 \U0001f600 \\u00e9" AS ?x) }'
+        metric = MetricDefinition(
+            name="cafe_count",
+            description="d",
+            expression_dialects=[MetricDialect(dialect="", expression=query)],
+            data_source_id="ds",
+            source_table="",
+            ai_context=MetricAiContext(synonyms=["caf\u00e9"], instructions="", examples=[]),
+        )
+        triples = MetricNeptuneClient()._build_triples("test-ns", metric)
+        assert not any("\\U" in triple for triple in triples)
+        store = pyoxigraph.Store()
+        store.update("INSERT DATA { " + "\n".join(triples) + " }")
+        stored = {str(q.predicate.value): q.object.value for q in store}
+        assert json.loads(stored[f"{COA_VOCAB}expressionDialects"]) == [{"dialect": "", "expression": query}]
+        assert json.loads(stored[f"{COA_VOCAB}aiContext"])["synonyms"] == ["caf\u00e9"]
+
 
 class TestCreateMetric:
     @patch("coa_metrics.neptune_client._sparql_query")

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from coa_serve.tier1.matcher.llm.reading import relevance
+from coa_serve.tier1.matcher.shared_terms import definition_terms
 from coa_serve.tier1.metric_types import FragmentMetric, MemberSpace, MetricDefinition, ParamType
 from coa_serve.tier1.values import ValueCatalog, ValueResolver
 
@@ -23,6 +24,7 @@ class CatalogMetric:
     fragment: FragmentMetric
     description: str = ""
     synonyms: tuple[str, ...] = ()
+    triggers: tuple[str, ...] = ()  # the author's declared predicates; a legacy fragment's are its synonyms
 
 
 @dataclass(frozen=True)
@@ -42,8 +44,19 @@ class MetricCatalog:
                 continue
             space = space or d.member_space
             synonyms = tuple(s for s in d.synonyms if s)
-            metrics[d.fragment.name] = CatalogMetric(d.fragment, d.description, synonyms)
+            triggers = tuple(t for t in d.triggers if t)
+            metrics[d.fragment.name] = CatalogMetric(d.fragment, d.description, synonyms, triggers)
         return cls(space, metrics) if space is not None and metrics else None
+
+    def phrases(self) -> list[str]:
+        """Every phrase the metrics answer to: their names, triggers (or synonyms) and presets."""
+        return [
+            *(
+                p
+                for name, m in self.metrics.items()
+                for p in (*definition_terms(name, m.triggers, m.synonyms), *m.fragment.presets)
+            ),
+        ]
 
     def describe(self, values: ValueResolver, sample_limit: int, question: str = "") -> dict[str, Any]:
         """A JSON-ready description for the model, with stored values when the resolver lists them.

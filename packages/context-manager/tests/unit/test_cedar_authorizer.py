@@ -19,6 +19,48 @@ _NS = "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
 
 
 @pytest.mark.unit
+class TestReadMetrics:
+    """``readMetric`` on the namespace's ``Metric`` resource: the one check in front of a direct metric-Lambda call."""
+
+    def test_data_analyst_of_the_namespace_may_read(self):
+        auth = RealCedarAuthorizer(fail_open_no_roles=False)
+        profile = {"userId": "u1", "resourceRoles": [{"role": "data-analyst", "resourceUID": _NS}]}
+        assert auth.can_read_metrics(namespace=_NS, profile=profile) is True
+
+    def test_data_analyst_of_another_namespace_may_not(self):
+        auth = RealCedarAuthorizer(fail_open_no_roles=False)
+        profile = {"userId": "u1", "resourceRoles": [{"role": "data-analyst", "resourceUID": "other"}]}
+        assert auth.can_read_metrics(namespace=_NS, profile=profile) is False
+
+    def test_platform_viewer_and_unknown_role(self):
+        auth = RealCedarAuthorizer(fail_open_no_roles=False)
+        assert auth.can_read_metrics(namespace=_NS, profile={"userId": "v", "globalRoles": ["platform-viewer"]})
+        assert not auth.can_read_metrics(namespace=_NS, profile={"userId": "x", "globalRoles": ["nope"]})
+
+    def test_a_caller_with_no_roles_is_denied_even_where_the_query_gate_fails_open(self):
+        """``SCL_CEDAR_FAIL_OPEN_NO_ROLES`` admits queries; the route's authorizer would still deny this caller."""
+        auth = RealCedarAuthorizer(fail_open_no_roles=True)
+        profile = {"userId": "x"}
+        assert auth.authorize(namespace=_NS, tables=["t"], profile=profile).allowed
+        assert auth.can_read_metrics(namespace=_NS, profile=profile) is False
+
+    def test_an_evaluator_error_denies(self, monkeypatch):
+        import coa_serve.tier2.cedar_authorizer as mod
+
+        def boom(**_kw):
+            raise RuntimeError("cedar down")
+
+        monkeypatch.setattr(mod, "evaluate", boom)
+        auth = RealCedarAuthorizer(fail_open_no_roles=True)
+        profile = {"userId": "u", "globalRoles": ["platform-admin"]}
+        assert auth.can_read_metrics(namespace=_NS, profile=profile) is False
+
+    def test_the_opt_out_authorizer_never_opens_a_direct_call(self):
+        profile = {"userId": "a", "globalRoles": ["platform-admin"]}
+        assert NullCedarAuthorizer().can_read_metrics(namespace=_NS, profile=profile) is False
+
+
+@pytest.mark.unit
 class TestRealCedarAuthorizer:
     def test_data_analyst_own_namespace_allowed(self):
         auth = RealCedarAuthorizer(fail_open_no_roles=False)

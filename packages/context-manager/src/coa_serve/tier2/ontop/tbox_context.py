@@ -23,6 +23,7 @@ import structlog
 from coa_common.constants import URN_PREFIX, VOCAB_URI, StructuredBackend
 
 from ...clients.base import ONTOLOGY_HIT_TYPES, GraphClient
+from ...clients.ttl_cache import TtlLruCache
 from ...namespace_language import current_label_preference, row_label
 from ...query_utils import (
     DEFAULT_GRAPH_URI_TEMPLATE,
@@ -39,7 +40,7 @@ from ...query_utils import (
     validate_namespace,
 )
 from ...role_resolver import metric_allowed
-from ..sparql.stored_labels import prompt_text
+from ...timeouts import GRAPH_RESOLVE_TIMEOUT_S
 from .types import VectorHit, metric_hit_identity
 
 logger = structlog.get_logger(__name__)
@@ -204,9 +205,11 @@ _TOKENS_PER_METRIC = 40
 # constant-``GRAPH <iri>`` one is load-bearing on multi-graph namespaces.
 _MAX_GRAPHS = 50
 # 10s, not 5s: this is the FIRST Neptune query of a build, so on a cold container it
-# pays connection setup and credential signing too. Losing falls back to the
-# cluster-wide scan this exists to avoid.
-_GRAPH_RESOLVE_TIMEOUT_S = 10.0
+# pays connection setup and credential signing too, and 5s lost that race half the
+# time (BIRD-Interact resolved 5 of 10 builds to ``graphs=0``, 5 to ``graphs=2``, on
+# an unchanged namespace). Warm, it returns in ~10ms. Losing is asymmetric: the
+# fallback is the cluster-wide scan this exists to avoid.
+_GRAPH_RESOLVE_TIMEOUT_S = GRAPH_RESOLVE_TIMEOUT_S
 # The builder is process-lived, so unlike the request-scoped traversal tool the
 # cache must expire or a namespace that publishes a new graph is queried against a
 # stale IRI list for the life of the process.
@@ -304,6 +307,14 @@ class TBoxContext:
     # (RDF_SPARQL) backend only. A graph store does not infer: a triple stated with a child is not also stated with
     # its parent, so the prompt names the children and the SPARQL strategy checks which terms hold data.
     hierarchy: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    # Declared ``owl:hasKey`` keys (OWL 2 §9.5), class IRI -> its keys, each a tuple of parts, for the graph backend
+    # only. A part is (property IRI, inverse): ``inverse`` for an ``owl:inverseOf`` expression (the subject linking
+    # to the instance).
+    keys: dict[str, tuple[tuple[tuple[str, bool], ...], ...]] = field(default_factory=dict)
+    # Declared single-valued properties, as (property IRI, inverse): (p, False) for an ``owl:FunctionalProperty``
+    # (a subject has at most one value), (p, True) for an ``owl:InverseFunctionalProperty`` (a value has at most one
+    # subject). The query rules read them: a COUNT over such steps needs no DISTINCT.
+    single_valued: frozenset[tuple[str, bool]] = frozenset()
 
 
 class TBoxContextBuilder:
@@ -335,6 +346,14 @@ class TBoxContextBuilder:
         self._metric_resolver = metric_resolver
         # namespace -> (resolved_at_monotonic, graph IRIs). See _MAX_GRAPHS above.
         self._graph_iri_cache: dict[str, tuple[float, list[str]]] = {}
+        # namespace -> declared hierarchy; stable between ontology imports, so read once per TTL, not per question.
+        self._hierarchy_cache: TtlLruCache[str, dict[str, tuple[str, ...]]] = TtlLruCache(
+            ttl_s=_GRAPH_IRI_CACHE_TTL_S, max_size=256
+        )
+        # namespace -> (declared keys, single-valued properties); read like the hierarchy.
+        self._keys_cache: TtlLruCache[str, tuple[dict[str, Any], frozenset[tuple[str, bool]]]] = TtlLruCache(
+            ttl_s=_GRAPH_IRI_CACHE_TTL_S, max_size=256
+        )
 
     async def _resolve_graph_iris(self, namespace: str, graph_uri_prefix: str) -> list[str]:
         """Resolve the namespace's named-graph IRIs so the fetches below can bind ``?g``.
@@ -466,8 +485,13 @@ class TBoxContextBuilder:
         glossary = await self._fetch_ai_context(glossary_hits, namespace, graph_iris=graph_iris)
 
         hierarchy: dict[str, tuple[str, ...]] = {}
+        keys: dict[str, tuple[tuple[tuple[str, bool], ...], ...]] = {}
+        single_valued: frozenset[tuple[str, bool]] = frozenset()
         if backend == StructuredBackend.RDF_SPARQL and classes:
-            hierarchy = await self._fetch_hierarchy(namespace, graph_iris=graph_iris)
+            hierarchy, (keys, single_valued) = await asyncio.gather(
+                self._fetch_hierarchy(namespace, graph_iris=graph_iris),
+                self._fetch_keys(namespace, graph_iris=graph_iris),
+            )
 
         context = TBoxContext(
             classes=classes,
@@ -478,6 +502,8 @@ class TBoxContextBuilder:
             token_estimate=self._estimate_tokens(classes, properties, metrics, object_properties),
             graph_iris=graph_iris,
             hierarchy=hierarchy,
+            keys=keys,
+            single_valued=single_valued,
         )
 
         if context.token_estimate > max_tokens:
@@ -606,6 +632,86 @@ class TBoxContextBuilder:
             logger.warning("full_context_fetch_failed", namespace=namespace, error=str(e))
             return None
 
+    async def _fetch_keys(
+        self, namespace: str, graph_iris: list[str] | None = None
+    ) -> tuple[dict[str, tuple[tuple[tuple[str, bool], ...], ...]], frozenset[tuple[str, bool]]]:
+        """Declared ``owl:hasKey`` keys and single-valued properties of the namespace's ontologies.
+
+        Keys: class IRI -> its keys, each a tuple of (property IRI, inverse) parts. A part is a property IRI or an
+        ``owl:inverseOf`` blank node (the OWL 2 mapping to RDF); a key with any other part (a data range, a chain) is
+        left out whole, since a partial key identifies nothing. Single-valued: the ``owl:FunctionalProperty`` (p,
+        False) and ``owl:InverseFunctionalProperty`` (p, True) declarations, read on their own, so a declaration in
+        another module's graph counts too. Best-effort, like the hierarchy: a failed read yields neither.
+        """
+        cached = self._keys_cache.get(namespace)
+        if cached is not None:
+            return cached
+        empty: tuple[dict, frozenset] = ({}, frozenset())
+        if not self._graph_uri_template:
+            return empty
+        graph_uri_prefix = namespace_graph_prefix(self._graph_uri_template, namespace)
+        if not _is_safe_sparql_uri(graph_uri_prefix):
+            return empty
+        prolog = (
+            "PREFIX owl: <http://www.w3.org/2002/07/owl#>\n"
+            "        PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\n"
+        )
+        # the inverse of a blank-node part only: a property IRI that also has an owl:inverseOf is a forward part
+        key_body = (
+            "            ?class owl:hasKey ?key . ?key rdf:rest*/rdf:first ?part .\n"
+            "            OPTIONAL { ?part owl:inverseOf ?inverse . FILTER(isBlank(?part)) }"
+        )
+        keys_sparql = f"""{prolog}        SELECT DISTINCT ?class ?key ?part ?inverse
+        WHERE {{
+{graph_scoped_body(key_body, graph_uri_prefix, graph_iris)}
+            FILTER(isIRI(?class))
+        }}
+        LIMIT {_HIERARCHY_LIMIT}"""
+        single_body = (
+            "            VALUES ?kind { owl:FunctionalProperty owl:InverseFunctionalProperty }\n"
+            "            ?property a ?kind ."
+        )
+        single_sparql = f"""{prolog}        SELECT DISTINCT ?property ?kind
+        WHERE {{
+{graph_scoped_body(single_body, graph_uri_prefix, graph_iris)}
+            FILTER(isIRI(?property))
+        }}
+        LIMIT {_HIERARCHY_LIMIT}"""
+        try:
+            key_rows, single_rows = await asyncio.gather(
+                self._graph.query(keys_sparql), self._graph.query(single_sparql)
+            )
+        except Exception as e:  # best-effort: the prompt and the count rule degrade to no keys
+            logger.warning("tbox_keys_fetch_failed", namespace=namespace, error=type(e).__name__)
+            return empty
+        by_key: dict[tuple[str, str], set[tuple[str, bool]]] = {}
+        broken: set[tuple[str, str]] = set()
+        for row in key_rows:
+            cls, key = row.get("class"), str(row.get("key") or "")
+            part, inverse = str(row.get("part") or ""), str(row.get("inverse") or "")
+            if not cls or not key or not _is_safe_sparql_uri(cls):
+                continue
+            if inverse and _is_safe_sparql_uri(inverse):
+                found = (inverse, True)
+            elif part.startswith(("http://", "https://")) and _is_safe_sparql_uri(part):
+                found = (part, False)
+            else:
+                broken.add((cls, key))
+                continue
+            by_key.setdefault((cls, key), set()).add(found)
+        keys: dict[str, set[tuple[tuple[str, bool], ...]]] = {}
+        for (cls, key), found in by_key.items():
+            if (cls, key) not in broken:
+                keys.setdefault(cls, set()).add(tuple(sorted(found)))
+        single_valued = frozenset(
+            (prop, str(row.get("kind", "")).endswith("#InverseFunctionalProperty"))
+            for row in single_rows
+            if (prop := str(row.get("property") or "")) and _is_safe_sparql_uri(prop)
+        )
+        out = ({cls: tuple(sorted(found)) for cls, found in keys.items()}, single_valued)
+        self._keys_cache.set(namespace, out)  # a failed read above is not cached
+        return out
+
     @staticmethod
     def _class_select(body: str) -> str:
         return f"""
@@ -690,6 +796,9 @@ class TBoxContextBuilder:
         Best-effort: a failed read yields no hierarchy, and the strategy's data check then has nothing to expand.
         Blank-node parents (OWL restrictions) and self-edges are left out.
         """
+        cached = self._hierarchy_cache.get(namespace)
+        if cached is not None:
+            return cached
         if not self._graph_uri_template:
             return {}
         graph_uri_prefix = namespace_graph_prefix(self._graph_uri_template, namespace)
@@ -720,7 +829,9 @@ class TBoxContextBuilder:
             child, parent = row.get("child"), row.get("parent")
             if child and parent and _is_safe_sparql_uri(child) and _is_safe_sparql_uri(parent):
                 children.setdefault(parent, set()).add(child)
-        return {parent: tuple(sorted(kids)) for parent, kids in children.items()}
+        hierarchy = {parent: tuple(sorted(kids)) for parent, kids in children.items()}
+        self._hierarchy_cache.set(namespace, hierarchy)  # a failed read above is not cached
+        return hierarchy
 
     async def _fetch_object_properties(
         self,
@@ -1374,6 +1485,8 @@ class TBoxContextBuilder:
             token_estimate=self._estimate_tokens(classes, properties, metrics, object_properties),
             graph_iris=context.graph_iris,  # a prompt budget does not change which graphs exist
             hierarchy=context.hierarchy,  # the data check needs every declared child, kept or not
+            keys=context.keys,  # rendered only for the terms kept
+            single_valued=context.single_valued,
         )
 
     @staticmethod
@@ -1408,6 +1521,13 @@ class TBoxContextBuilder:
 
         _XSD = "http://www.w3.org/2001/XMLSchema#"
 
+        def _named(uri: str, label: Any) -> str:
+            """`` (label: …)`` unless the label only restates the term's own name (TopicAffinity, "topic label")."""
+            text = str(label or "")
+            local = re.split(r"[#/]", uri)[-1]
+            same = re.sub(r"[\W_]", "", text.casefold()) == re.sub(r"[\W_]", "", local.casefold())  # any script
+            return "" if not text or same else f" (label: {_one_line(text)})"
+
         def _shorten(uri: str) -> str:
             if prefix_uri and uri.startswith(prefix_uri):
                 return f"ind:{uri[len(prefix_uri) :]}"
@@ -1425,7 +1545,7 @@ class TBoxContextBuilder:
             sections.append("Classes:")
             for c in context.classes:
                 short = _shorten(c["uri"])
-                line = f" {short} (label: {_one_line(c['label'])})"
+                line = f" {short}{_named(c['uri'], c.get('label'))}"
                 if c.get("parent"):
                     line += f" subClassOf: {_shorten(c['parent'])}"
                 line += _render_annotations(c, _MAX_CLASS_DESCRIPTION_CHARS)
@@ -1436,7 +1556,7 @@ class TBoxContextBuilder:
             for p in context.properties:
                 domain = _shorten(p["domain"])
                 rng = _shorten(p["range"])
-                line = f" {_shorten(p['uri'])} (label: {_one_line(p['label'])}) domain: {domain} range: {rng}"
+                line = f" {_shorten(p['uri'])}{_named(p['uri'], p.get('label'))} domain: {domain} range: {rng}"
                 # Sampled distinct values for categorical columns — tells the LLM
                 # the EXACT literals to use in FILTER/WHERE clauses instead of
                 # guessing (e.g. return_state = "RETURNED", not "returned").
@@ -1463,25 +1583,64 @@ class TBoxContextBuilder:
                     + _render_annotations(op, _MAX_PROPERTY_DESCRIPTION_CHARS)
                 )
 
-        shown = (
-            {c["uri"] for c in context.classes}
-            | {p["uri"] for p in context.properties}
-            | {op["uri"] for op in context.object_properties}
-        )
-        parents = sorted(
-            parent for parent, kids in context.hierarchy.items() if parent in shown or any(k in shown for k in kids)
-        )
-        if parents:
+        # Only children already in this context are named (so a gated, unmapped or denied term never reaches the
+        # prompt through the hierarchy), and a parent only when it is in the context or is a property over shown
+        # properties (a parent such as an abstract hasAffinity has no domain, so it is never a join path itself).
+        shown_classes = {c["uri"] for c in context.classes}
+        shown_properties = {p["uri"] for p in context.properties} | {op["uri"] for op in context.object_properties}
+        shown = shown_classes | shown_properties
+        rows: list[tuple[str, list[str]]] = []
+        for parent in sorted(context.hierarchy):
+            kids = [k for k in context.hierarchy[parent] if k in shown]
+            if kids and (parent in shown or all(k in shown_properties for k in kids)):
+                rows.append((parent, kids))
+        if rows:
             sections.append(
                 "\nHierarchy (this store does NOT infer: a triple stored with a sub-property or subclass is NOT also "
-                "stored with its parent — query the specific child; for all of them combine the children with | and "
+                "stored with its parent — query the specific child; for all of them combine the sub-properties in "
+                "one path (ind:a|ind:b) or bind the subclasses with VALUES ?type { ... } ?x a ?type, and count with "
                 "COUNT(DISTINCT ...)):"
             )
-            for parent in parents:
-                kids = context.hierarchy[parent]
+            for parent, kids in rows:
                 listed = ", ".join(_shorten(k) for k in kids[:_MAX_CHILDREN_IN_PROMPT])
                 more = f" (+{len(kids) - _MAX_CHILDREN_IN_PROMPT} more)" if len(kids) > _MAX_CHILDREN_IN_PROMPT else ""
                 sections.append(f" {_shorten(parent)} has children: {listed}{more}")
+
+        # A key is named only when its class and every property in it are in this context (a denied or unmapped
+        # term never reaches the prompt through a key).
+        keyed = [
+            (cls, key)
+            for cls, keys in sorted(context.keys.items())
+            if cls in shown_classes
+            for key in keys
+            if key and all(prop in shown_properties for prop, _ in key)
+        ]
+        if keyed:
+            sections.append(
+                "\nKeys (owl:hasKey: the ontology guarantees at most one instance of the class per combination of "
+                "its key parts, and every instance has a value for each part; ^p is the subject linking to the "
+                "instance through p; (one) marks a part with at most one value per instance). For a key whose parts "
+                "are all (one): when the question fixes every part but one to a single value (or groups by those "
+                "parts), the number of distinct values of the remaining part is the number of instances, so count "
+                "the instance, COUNT(?instance), and do not join the remaining part. A filter on the instance keeps "
+                "this only through a single-valued property (listed below). In any other case (several values for "
+                "a part, 'any' value, a condition on the remaining part such as another affinity of the same "
+                "subject, a filter through a property not listed) join it and use COUNT(DISTINCT ...)."
+            )
+            for cls, key in keyed:
+                listed = ", ".join(
+                    ("^" if inverse else "")
+                    + _shorten(prop)
+                    + (" (one)" if (prop, inverse) in context.single_valued else "")
+                    for prop, inverse in key
+                )
+                sections.append(f" {_shorten(cls)} key: ({listed})")
+            single = sorted(prop for prop, inverse in context.single_valued if not inverse and prop in shown_properties)
+            if single:
+                sections.append(
+                    " Single-valued properties (owl:FunctionalProperty, at most one value per subject): "
+                    + ", ".join(_shorten(prop) for prop in single)
+                )
 
         # Every name the source stores on a label property with few of them (read from the source, see
         # name_lookup.stored_values), in a section of its own: listed on the property's line, a name in the question
@@ -1494,7 +1653,12 @@ class TBoxContextBuilder:
                 "return (listed under several, the one the question means); test it on that class's label property:"
             )
             for p in stored:
-                quoted = (f'"{prompt_text(str(v))}"' for v in p["stored_values"])
+                quoted = (
+                    '"'
+                    + "".join(c if c.isprintable() else " " for c in str(v)).replace("\\", "\\\\").replace('"', '\\"')
+                    + '"'
+                    for v in p["stored_values"]
+                )
                 sections.append(f" {_shorten(p['domain'])} ({_shorten(p['uri'])}): [" + ", ".join(quoted) + "]")
 
         if context.metrics:

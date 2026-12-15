@@ -40,8 +40,8 @@ _PATH_TERMS = {EX + p for p in ("hasGenreInterest", "aboutGenre", "hasNetworkAff
     ("sparql", "expected"),
     [
         pytest.param(
-            _P + "SELECT ?g WHERE { ?h a ex:Household ; ex:hasGenreInterest ?a , ?b . ?a ex:aboutGenre ?g }",
-            [EX + "Household", EX + "aboutGenre", EX + "hasGenreInterest"],
+            _P + "SELECT ?g WHERE { ?h a ex:Housemate ; ex:hasGenreInterest ?a , ?b . ?a ex:aboutGenre ?g }",
+            [EX + "Housemate", EX + "aboutGenre", EX + "hasGenreInterest"],
             id="predicates_and_type_classes",
         ),
         pytest.param(
@@ -59,7 +59,7 @@ _PATH_TERMS = {EX + p for p in ("hasGenreInterest", "aboutGenre", "hasNetworkAff
             id="classes_bound_by_values",
         ),
         pytest.param(
-            _P + "SELECT ?a WHERE { <http://example.org/household/1> ex:hasGenreInterest ?a . "
+            _P + "SELECT ?a WHERE { <http://example.org/housemate/1> ex:hasGenreInterest ?a . "
             "?a ex:aboutGenre <http://example.org/genre/comedy> }",
             [EX + "aboutGenre", EX + "hasGenreInterest"],
             id="instances_are_data_not_checked",
@@ -86,15 +86,15 @@ def test_vocabulary_iris(sparql, expected):
     assert (set(iris) if isinstance(expected, set) else iris) == expected
 
 
-_MISSPELT = _P + "SELECT ?h WHERE { ?h a ex:Household ; ex:hasGenreAfinity ?a }"
+_MISSPELT = _P + "SELECT ?h WHERE { ?h a ex:Housemate ; ex:hasGenreAfinity ?a }"
 
 
 class TestVocabularyCheck:
     async def test_a_misspelt_prefixed_predicate_is_rejected_by_name(self):
-        client = _make_graph_client([{"found": "1", "iris": EX + "Household"}])
+        client = _make_graph_client([{"found": "1", "iris": EX + "Housemate"}])
         result = await SPARQLValidator(client).validate(_MISSPELT, "demo")
         assert result.valid is False
-        assert f"<{EX}hasGenreAfinity>" in result.error and f"<{EX}Household>" not in result.error
+        assert f"<{EX}hasGenreAfinity>" in result.error and f"<{EX}Housemate>" not in result.error
 
     async def test_without_the_found_iris_the_rejection_stays_generic(self):
         result = await SPARQLValidator(_make_graph_client([{"found": "1"}])).validate(_MISSPELT, "demo")
@@ -103,13 +103,13 @@ class TestVocabularyCheck:
     async def test_one_batched_query_asks_for_the_vocabulary_only(self):
         client = _make_graph_client([{"found": "2"}])
         sparql = _P + (
-            "SELECT ?a WHERE { <http://example.org/household/1> ex:hasGenreInterest ?a . ?a ex:aboutGenre ?g }"
+            "SELECT ?a WHERE { <http://example.org/housemate/1> ex:hasGenreInterest ?a . ?a ex:aboutGenre ?g }"
         )
         assert (await SPARQLValidator(client).validate(sparql, "demo")).valid
         assert client.query.await_count == 1
         query = client.query.await_args.args[0]
         assert f"<{EX}hasGenreInterest>" in query and f"<{EX}aboutGenre>" in query
-        assert "household/1" not in query  # an instance is data, not ontology
+        assert "housemate/1" not in query  # an instance is data, not ontology
 
     async def test_past_the_cap_the_rest_is_logged_not_checked(self, monkeypatch):
         monkeypatch.setattr(native_validator, "_MAX_TERMS_CHECKED", 2)
@@ -129,20 +129,20 @@ class TestTypedPropertyUses:
         ("body", "pairs"),
         [
             pytest.param(
-                "?h a ex:Household ; ex:hasGenreInterest ?a , ?b ; ex:hhSize ?n",
-                {(EX + "Household", EX + "hasGenreInterest"), (EX + "Household", EX + "hhSize")},
+                "?h a ex:Housemate ; ex:hasGenreInterest ?a , ?b ; ex:hhSize ?n",
+                {(EX + "Housemate", EX + "hasGenreInterest"), (EX + "Housemate", EX + "hhSize")},
                 id="after_semicolon_and_comma",
             ),
             pytest.param(
-                "?h a ex:Household OPTIONAL { ?h ex:hhSize ?n } FILTER EXISTS { ?h ex:hasGenreInterest ?a } "
+                "?h a ex:Housemate OPTIONAL { ?h ex:hhSize ?n } FILTER EXISTS { ?h ex:hasGenreInterest ?a } "
                 "OPTIONAL { ?a a ex:GenreInterest } ?a ex:aboutGenre ?g",
-                {(EX + "Household", EX + "hhSize"), (EX + "Household", EX + "hasGenreInterest")},
+                {(EX + "Housemate", EX + "hhSize"), (EX + "Housemate", EX + "hasGenreInterest")},
                 id="type_applies_into_optional_and_exists_not_out",
             ),
-            # "Households that are not labelled as a network": the use the query excludes is no mismatch.
-            pytest.param("?h a ex:Household FILTER NOT EXISTS { ?h ex:networkLabel ?l }", set(), id="not_exists"),
-            pytest.param("?h a ex:Household FILTER(!EXISTS { ?h ex:networkLabel ?l })", set(), id="not_bang_exists"),
-            pytest.param("?h a ex:Household MINUS { ?h ex:networkLabel ?l }", set(), id="minus"),
+            # "Housemates that are not labelled as a network": the use the query excludes is no mismatch.
+            pytest.param("?h a ex:Housemate FILTER NOT EXISTS { ?h ex:networkLabel ?l }", set(), id="not_exists"),
+            pytest.param("?h a ex:Housemate FILTER(!EXISTS { ?h ex:networkLabel ?l })", set(), id="not_bang_exists"),
+            pytest.param("?h a ex:Housemate MINUS { ?h ex:networkLabel ?l }", set(), id="minus"),
             pytest.param("{ ?x a ex:Genre } UNION { ?x ex:networkLabel ?l }", set(), id="other_union_branch"),
             pytest.param("?x a ex:Genre , ex:Concept ; ex:genreLabel ?l", set(), id="two_classes_skipped"),
             pytest.param(

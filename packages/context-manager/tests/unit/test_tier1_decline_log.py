@@ -3,8 +3,8 @@
 
 """A Tier 1 decline is logged by what declined, never by its reason text, which quotes the question.
 
-The cascade's combined reason ("<first>; then <second>") carries the LLM reason ``tier1_llm_call_refused`` keeps out
-of the log, so neither the cascade nor the fragment path logs a reason. The caller still gets it.
+The cascade's combined reason ("<first>; then <second>") carries the model's reason, which can quote the question
+too, so neither the cascade nor the fragment path logs a reason. The caller still gets it.
 """
 
 from __future__ import annotations

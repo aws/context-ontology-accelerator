@@ -1,0 +1,7 @@
+# The vowels of the language: a noun ending in a vowel and "y" takes a plain "s" in the plural ("boys"), one ending in a
+# consonant and "y" takes "ies" ("mysteries"). Read by the lemma check that tells a regular plural from a misspelling.
+a
+e
+i
+o
+u

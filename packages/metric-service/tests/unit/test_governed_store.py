@@ -20,7 +20,6 @@ from unittest.mock import patch
 import pyoxigraph
 import pytest
 from coa_common.governed_model import refusals
-from coa_common.governed_model.calls import evaluate
 from coa_common.governed_model.catalog import Catalog
 from coa_common.governed_model.sources import Source
 from coa_common.sql_safety import select_tier1_sql_expression
@@ -242,7 +241,7 @@ _SMOKE_S2_NONASCII = {
     "name": "smoke_s2_nonascii_1514",
     "parameters": [],
     "presets": {},
-    "scope": {"entityId": "household"},
+    "scope": {"entityId": "housemate"},
 }
 
 
@@ -437,9 +436,9 @@ def test_version_stamps_and_corrupt_envelopes_are_reported(neptune: FakeNeptune)
         catalog.get_segment("N1", ids["segment"])
     assert newer.value.code == refusals.SCHEMA_VALIDATION
     assert _flagged(catalog)[("metric", ids["target"])] == refusals.CORRUPT_RECORD
-    with pytest.raises(refusals.ModelError) as call:
-        evaluate(catalog, "N1", {"read": "MEASURE", "metrics": [ids["target"]]}, lambda plan: plan)
-    assert call.value.code == refusals.SCHEMA_VALIDATION
+    with pytest.raises(refusals.ModelError) as read:
+        catalog.get_metric("N1", ids["target"])
+    assert read.value.code == refusals.CORRUPT_RECORD
 
 
 def test_an_atomic_import_is_one_update_and_reloads(neptune: FakeNeptune) -> None:
@@ -574,9 +573,9 @@ def test_incomplete_store_records_are_listed_corrupt_not_dropped(neptune: FakeNe
     with pytest.raises(refusals.ModelError) as caught:
         catalog.get_segment("N1", ids["segment"])
     assert caught.value.code == refusals.CORRUPT_RECORD
-    with pytest.raises(refusals.ModelError) as call:
-        evaluate(catalog, "N1", {"read": "MEASURE", "metrics": [ids["target"]]}, lambda plan: plan)
-    assert call.value.code == refusals.SCHEMA_VALIDATION
+    with pytest.raises(refusals.ModelError) as read:
+        catalog.get_metric("N1", ids["target"])
+    assert read.value.code == refusals.CORRUPT_RECORD
 
 
 def test_a_stamp_that_disagrees_with_its_envelope_is_corrupt(neptune: FakeNeptune) -> None:

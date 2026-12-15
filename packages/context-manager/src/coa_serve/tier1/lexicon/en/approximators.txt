@@ -1,0 +1,21 @@
+# Words that make the number after them approximate or strict ("ABOUT 3 people", "STRICTLY between 3 and 5", "JUST
+# under 20"). The model-path wording check declines when one comes right before a number, or before the bound or
+# range word in front of it: an exact or inclusive comparison answers a different question.
+about
+around
+roughly
+almost
+approximately
+approx
+nearly
+circa
+ca
+strictly
+close to
+upwards of
+in the region of
+just
+well
+slightly
+a bit
+a little

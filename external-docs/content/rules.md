@@ -93,7 +93,12 @@ Limits:
   read from documents the namespace has already ingested as sources.
 - **Rules without logic.** A rule the import can't turn into a check arrives
   with its description only. It checks nothing until you edit it and add its
-  logic; Publish leaves it out and names it.
+  logic; Publish leaves it out and names it. If drafting the logic fails (for
+  example, the rule model can't be invoked in your Region; see
+  `bedrockRuleModelId` in
+  [Deploying: Bedrock model availability](deploying.md#bedrock-model-availability)),
+  the import still completes, and its result warns how many rules arrived
+  without a definition. Open each one and generate or write its logic.
 - **One record at a time.** Rules are checked against the values of a single
   record. A rule that follows a relationship to another record (for example,
   "the claim's policy must be active") does not run. Put the value it needs on

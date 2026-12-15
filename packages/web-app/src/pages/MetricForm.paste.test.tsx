@@ -53,7 +53,7 @@ vi.mock("../api-hooks/use-list-sources", () => ({
 const TABLES = {
   items: [
     { tableId: "t1", name: "orders" },
-    { tableId: "t2", name: "households" },
+    { tableId: "t2", name: "housemates" },
   ],
 };
 let mockTables: {
@@ -180,10 +180,10 @@ describe("Import or paste a definition", () => {
     mockCreate.mockReset();
     const fragment = {
       name: "app_fans",
-      description: "Households with an app affinity.",
+      description: "Housemates with an app affinity.",
       dataSourceId: "s1",
-      sourceTable: "households",
-      fragment: { memberKey: "h.household_id", subject: ["households"] },
+      sourceTable: "housemates",
+      fragment: { memberKey: "h.housemate_id", subject: ["housemates"] },
     };
     user = await paste(fragment);
     await user.click(screen.getByRole("button", { name: "Create metric" }));
@@ -239,14 +239,14 @@ describe("Import or paste a definition", () => {
   it("shows the pasted table while the source's tables load, and keeps it once they arrive", async () => {
     mockTables = { data: undefined, isFetching: true };
     const view = renderCreate();
-    const user = await paste({ ...RECORD, sourceTable: "households" });
-    expect(selectShown(view.container, "Source table")).toBe("households");
+    const user = await paste({ ...RECORD, sourceTable: "housemates" });
+    expect(selectShown(view.container, "Source table")).toBe("housemates");
     mockTables = { data: TABLES, isFetching: false };
     view.rerender(createPage());
-    expect(selectShown(view.container, "Source table")).toBe("households");
+    expect(selectShown(view.container, "Source table")).toBe("housemates");
     expect(screen.queryByText(/is not one of this source's tables/)).toBeNull();
     await user.click(screen.getByRole("button", { name: "Create metric" }));
-    expect(sent()).toMatchObject({ sourceTable: "households" });
+    expect(sent()).toMatchObject({ sourceTable: "housemates" });
   });
 
   it("retains the qualified table, column and filter from a pasted definition", async () => {

@@ -2,73 +2,136 @@
   "_comment": "The GetEvaluateCatalog body metric-service serves for the T1A documents under a strict grant naming only each question's metrics (keyed by the names joined with ','). Recorded by packages/metric-service/tests/unit/test_graph_value_aggregates_catalog.py (regenerate with T1A_WRITE_CATALOG=1).",
   "catalogs": {
     "app_affinity_score_avg": {
-      "entities": [{"entityId": "household", "name": "household", "dimensions": ["households.dma"]}],
+      "entities": [
+        {"entityId": "housemate", "name": "housemate", "dimensions": ["housemates.dma"], "identity": {"kind": "RDF_IRI", "class": "https://example.test/affinity/schema/Housemate", "memberVariable": "member"}, "matching": {"subject": [], "numeric": []}}
+      ],
+      "datasets": [
+        {"name": "app_affinity_records", "source": {"dataSourceId": "affinity_graph", "graphClass": "https://example.test/affinity/schema/Affinity"}, "primaryKey": ["affinity"], "fields": [{"name": "affinity", "datatype": "iri"}, {"name": "target", "datatype": "iri", "expr": {"predicate": "https://example.test/affinity/schema/target"}, "filterable": true, "entityClass": "https://example.test/affinity/schema/App"}, {"name": "score", "datatype": "decimal", "expr": {"predicate": "https://example.test/affinity/schema/score"}, "scale": 2}]},
+        {"name": "housemates", "source": {"dataSourceId": "affinity_graph", "graphClass": "https://example.test/affinity/schema/Housemate"}, "primaryKey": ["housemate"], "fields": [{"name": "housemate", "datatype": "iri"}, {"name": "dma", "datatype": "string", "expr": {"predicate": "https://example.test/affinity/schema/dma"}, "dimension": true}]}
+      ],
+      "relationships": [
+        {"name": "app_affinity_of", "from": "app_affinity_records", "to": "housemates", "cardinality": "MANY_TO_ONE", "graph": {"predicate": "https://example.test/affinity/schema/appAffinity", "direction": "OBJECT_TO_SUBJECT"}}
+      ],
       "segments": [],
       "metrics": [
-        {"metricId": "01JT1AAPPAVG00000000000000", "name": "app_affinity_score_avg", "measure": {"agg": "AVG", "field": "app_affinity_records.score"}, "dataset": "app_affinity_records", "description": "The average app affinity score of one app, over every household's record for it (T1A).", "allowedFilters": ["app_affinity_records.target"], "scale": 4, "entities": ["household"]}
+        {"metricId": "01JT1AAPPAVG00000000000000", "name": "app_affinity_score_avg", "measure": {"agg": "AVG", "field": "app_affinity_records.score"}, "dataset": "app_affinity_records", "description": "The average app affinity score of one app, over every housemate's record for it (T1A).", "allowedFilters": ["app_affinity_records.target"], "scale": 4, "entities": ["housemate"]}
       ],
       "metricFilterFields": [
-        {"metricId": "01JT1AAPPAVG00000000000000", "entityId": "household", "field": "app_affinity_records.target", "entityClass": "https://example.test/affinity/schema/App"}
+        {"metricId": "01JT1AAPPAVG00000000000000", "entityId": "housemate", "field": "app_affinity_records.target", "entityClass": "https://example.test/affinity/schema/App"}
       ]
     },
     "app_affinity_score_max": {
-      "entities": [{"entityId": "household", "name": "household", "dimensions": ["households.dma"]}],
+      "entities": [
+        {"entityId": "housemate", "name": "housemate", "dimensions": ["housemates.dma"], "identity": {"kind": "RDF_IRI", "class": "https://example.test/affinity/schema/Housemate", "memberVariable": "member"}, "matching": {"subject": [], "numeric": []}}
+      ],
+      "datasets": [
+        {"name": "app_affinity_records", "source": {"dataSourceId": "affinity_graph", "graphClass": "https://example.test/affinity/schema/Affinity"}, "primaryKey": ["affinity"], "fields": [{"name": "affinity", "datatype": "iri"}, {"name": "target", "datatype": "iri", "expr": {"predicate": "https://example.test/affinity/schema/target"}, "filterable": true, "entityClass": "https://example.test/affinity/schema/App"}, {"name": "score", "datatype": "decimal", "expr": {"predicate": "https://example.test/affinity/schema/score"}, "scale": 2}]},
+        {"name": "housemates", "source": {"dataSourceId": "affinity_graph", "graphClass": "https://example.test/affinity/schema/Housemate"}, "primaryKey": ["housemate"], "fields": [{"name": "housemate", "datatype": "iri"}, {"name": "dma", "datatype": "string", "expr": {"predicate": "https://example.test/affinity/schema/dma"}, "dimension": true}]}
+      ],
+      "relationships": [
+        {"name": "app_affinity_of", "from": "app_affinity_records", "to": "housemates", "cardinality": "MANY_TO_ONE", "graph": {"predicate": "https://example.test/affinity/schema/appAffinity", "direction": "OBJECT_TO_SUBJECT"}}
+      ],
       "segments": [],
       "metrics": [
-        {"metricId": "01JT1AAPPMAX00000000000000", "name": "app_affinity_score_max", "measure": {"agg": "MAX", "field": "app_affinity_records.score"}, "dataset": "app_affinity_records", "description": "The highest app affinity score of one app, over every household's record for it (T1A).", "allowedFilters": ["app_affinity_records.target"], "entities": ["household"]}
+        {"metricId": "01JT1AAPPMAX00000000000000", "name": "app_affinity_score_max", "measure": {"agg": "MAX", "field": "app_affinity_records.score"}, "dataset": "app_affinity_records", "description": "The highest app affinity score of one app, over every housemate's record for it (T1A).", "allowedFilters": ["app_affinity_records.target"], "entities": ["housemate"]}
       ],
       "metricFilterFields": [
-        {"metricId": "01JT1AAPPMAX00000000000000", "entityId": "household", "field": "app_affinity_records.target", "entityClass": "https://example.test/affinity/schema/App"}
+        {"metricId": "01JT1AAPPMAX00000000000000", "entityId": "housemate", "field": "app_affinity_records.target", "entityClass": "https://example.test/affinity/schema/App"}
       ]
     },
     "brand_affinity_score_min": {
-      "entities": [{"entityId": "household", "name": "household", "dimensions": ["households.dma"]}],
+      "entities": [
+        {"entityId": "housemate", "name": "housemate", "dimensions": ["housemates.dma"], "identity": {"kind": "RDF_IRI", "class": "https://example.test/affinity/schema/Housemate", "memberVariable": "member"}, "matching": {"subject": [], "numeric": []}}
+      ],
+      "datasets": [
+        {"name": "brand_affinity_records", "source": {"dataSourceId": "affinity_graph", "graphClass": "https://example.test/affinity/schema/Affinity"}, "primaryKey": ["affinity"], "fields": [{"name": "affinity", "datatype": "iri"}, {"name": "target", "datatype": "iri", "expr": {"predicate": "https://example.test/affinity/schema/target"}, "filterable": true, "entityClass": "https://example.test/affinity/schema/Brand"}, {"name": "score", "datatype": "decimal", "expr": {"predicate": "https://example.test/affinity/schema/score"}, "scale": 2}]},
+        {"name": "housemates", "source": {"dataSourceId": "affinity_graph", "graphClass": "https://example.test/affinity/schema/Housemate"}, "primaryKey": ["housemate"], "fields": [{"name": "housemate", "datatype": "iri"}, {"name": "dma", "datatype": "string", "expr": {"predicate": "https://example.test/affinity/schema/dma"}, "dimension": true}]}
+      ],
+      "relationships": [
+        {"name": "brand_affinity_of", "from": "brand_affinity_records", "to": "housemates", "cardinality": "MANY_TO_ONE", "graph": {"predicate": "https://example.test/affinity/schema/brandAffinity", "direction": "OBJECT_TO_SUBJECT"}}
+      ],
       "segments": [],
       "metrics": [
-        {"metricId": "01JT1ABRANDMIN000000000000", "name": "brand_affinity_score_min", "measure": {"agg": "MIN", "field": "brand_affinity_records.score"}, "dataset": "brand_affinity_records", "description": "The lowest brand affinity score of one brand, over every household's record for it (T1A).", "allowedFilters": ["brand_affinity_records.target"], "entities": ["household"]}
+        {"metricId": "01JT1ABRANDMIN000000000000", "name": "brand_affinity_score_min", "measure": {"agg": "MIN", "field": "brand_affinity_records.score"}, "dataset": "brand_affinity_records", "description": "The lowest brand affinity score of one brand, over every housemate's record for it (T1A).", "allowedFilters": ["brand_affinity_records.target"], "entities": ["housemate"]}
       ],
       "metricFilterFields": [
-        {"metricId": "01JT1ABRANDMIN000000000000", "entityId": "household", "field": "brand_affinity_records.target", "entityClass": "https://example.test/affinity/schema/Brand"}
+        {"metricId": "01JT1ABRANDMIN000000000000", "entityId": "housemate", "field": "brand_affinity_records.target", "entityClass": "https://example.test/affinity/schema/Brand"}
       ]
     },
     "genre_affinity_score_avg": {
-      "entities": [{"entityId": "household", "name": "household", "dimensions": ["households.dma"]}],
+      "entities": [
+        {"entityId": "housemate", "name": "housemate", "dimensions": ["housemates.dma"], "identity": {"kind": "RDF_IRI", "class": "https://example.test/affinity/schema/Housemate", "memberVariable": "member"}, "matching": {"subject": [], "numeric": []}}
+      ],
+      "datasets": [
+        {"name": "genre_affinity_records", "source": {"dataSourceId": "affinity_graph", "graphClass": "https://example.test/affinity/schema/Affinity"}, "primaryKey": ["affinity"], "fields": [{"name": "affinity", "datatype": "iri"}, {"name": "target", "datatype": "iri", "expr": {"predicate": "https://example.test/affinity/schema/target"}, "filterable": true, "entityClass": "https://example.test/affinity/schema/Genre"}, {"name": "score", "datatype": "decimal", "expr": {"predicate": "https://example.test/affinity/schema/score"}, "scale": 2}]},
+        {"name": "housemates", "source": {"dataSourceId": "affinity_graph", "graphClass": "https://example.test/affinity/schema/Housemate"}, "primaryKey": ["housemate"], "fields": [{"name": "housemate", "datatype": "iri"}, {"name": "dma", "datatype": "string", "expr": {"predicate": "https://example.test/affinity/schema/dma"}, "dimension": true}]}
+      ],
+      "relationships": [
+        {"name": "genre_affinity_of", "from": "genre_affinity_records", "to": "housemates", "cardinality": "MANY_TO_ONE", "graph": {"predicate": "https://example.test/affinity/schema/genreAffinity", "direction": "OBJECT_TO_SUBJECT"}}
+      ],
       "segments": [],
       "metrics": [
-        {"metricId": "01JT1AGENREAVG000000000000", "name": "genre_affinity_score_avg", "measure": {"agg": "AVG", "field": "genre_affinity_records.score"}, "dataset": "genre_affinity_records", "description": "The average genre affinity score of one genre, over every household's record for it (T1A).", "allowedFilters": ["genre_affinity_records.target"], "scale": 4, "entities": ["household"]}
+        {"metricId": "01JT1AGENREAVG000000000000", "name": "genre_affinity_score_avg", "measure": {"agg": "AVG", "field": "genre_affinity_records.score"}, "dataset": "genre_affinity_records", "description": "The average genre affinity score of one genre, over every housemate's record for it (T1A).", "allowedFilters": ["genre_affinity_records.target"], "scale": 4, "entities": ["housemate"]}
       ],
       "metricFilterFields": [
-        {"metricId": "01JT1AGENREAVG000000000000", "entityId": "household", "field": "genre_affinity_records.target", "entityClass": "https://example.test/affinity/schema/Genre"}
+        {"metricId": "01JT1AGENREAVG000000000000", "entityId": "housemate", "field": "genre_affinity_records.target", "entityClass": "https://example.test/affinity/schema/Genre"}
       ]
     },
     "genre_affinity_score_max": {
-      "entities": [{"entityId": "household", "name": "household", "dimensions": ["households.dma"]}],
+      "entities": [
+        {"entityId": "housemate", "name": "housemate", "dimensions": ["housemates.dma"], "identity": {"kind": "RDF_IRI", "class": "https://example.test/affinity/schema/Housemate", "memberVariable": "member"}, "matching": {"subject": [], "numeric": []}}
+      ],
+      "datasets": [
+        {"name": "genre_affinity_records", "source": {"dataSourceId": "affinity_graph", "graphClass": "https://example.test/affinity/schema/Affinity"}, "primaryKey": ["affinity"], "fields": [{"name": "affinity", "datatype": "iri"}, {"name": "target", "datatype": "iri", "expr": {"predicate": "https://example.test/affinity/schema/target"}, "filterable": true, "entityClass": "https://example.test/affinity/schema/Genre"}, {"name": "score", "datatype": "decimal", "expr": {"predicate": "https://example.test/affinity/schema/score"}, "scale": 2}]},
+        {"name": "housemates", "source": {"dataSourceId": "affinity_graph", "graphClass": "https://example.test/affinity/schema/Housemate"}, "primaryKey": ["housemate"], "fields": [{"name": "housemate", "datatype": "iri"}, {"name": "dma", "datatype": "string", "expr": {"predicate": "https://example.test/affinity/schema/dma"}, "dimension": true}]}
+      ],
+      "relationships": [
+        {"name": "genre_affinity_of", "from": "genre_affinity_records", "to": "housemates", "cardinality": "MANY_TO_ONE", "graph": {"predicate": "https://example.test/affinity/schema/genreAffinity", "direction": "OBJECT_TO_SUBJECT"}}
+      ],
       "segments": [],
       "metrics": [
-        {"metricId": "01JT1AGENREMAX000000000000", "name": "genre_affinity_score_max", "measure": {"agg": "MAX", "field": "genre_affinity_records.score"}, "dataset": "genre_affinity_records", "description": "The highest genre affinity score of one genre, over every household's record for it (T1A).", "allowedFilters": ["genre_affinity_records.target"], "entities": ["household"]}
+        {"metricId": "01JT1AGENREMAX000000000000", "name": "genre_affinity_score_max", "measure": {"agg": "MAX", "field": "genre_affinity_records.score"}, "dataset": "genre_affinity_records", "description": "The highest genre affinity score of one genre, over every housemate's record for it (T1A).", "allowedFilters": ["genre_affinity_records.target"], "entities": ["housemate"]}
       ],
       "metricFilterFields": [
-        {"metricId": "01JT1AGENREMAX000000000000", "entityId": "household", "field": "genre_affinity_records.target", "entityClass": "https://example.test/affinity/schema/Genre"}
+        {"metricId": "01JT1AGENREMAX000000000000", "entityId": "housemate", "field": "genre_affinity_records.target", "entityClass": "https://example.test/affinity/schema/Genre"}
       ]
     },
     "network_affinity_score_avg": {
-      "entities": [{"entityId": "household", "name": "household", "dimensions": ["households.dma"]}],
+      "entities": [
+        {"entityId": "housemate", "name": "housemate", "dimensions": ["housemates.dma"], "identity": {"kind": "RDF_IRI", "class": "https://example.test/affinity/schema/Housemate", "memberVariable": "member"}, "matching": {"subject": [], "numeric": []}}
+      ],
+      "datasets": [
+        {"name": "housemates", "source": {"dataSourceId": "affinity_graph", "graphClass": "https://example.test/affinity/schema/Housemate"}, "primaryKey": ["housemate"], "fields": [{"name": "housemate", "datatype": "iri"}, {"name": "dma", "datatype": "string", "expr": {"predicate": "https://example.test/affinity/schema/dma"}, "dimension": true}]},
+        {"name": "network_affinity_records", "source": {"dataSourceId": "affinity_graph", "graphClass": "https://example.test/affinity/schema/Affinity"}, "primaryKey": ["affinity"], "fields": [{"name": "affinity", "datatype": "iri"}, {"name": "target", "datatype": "iri", "expr": {"predicate": "https://example.test/affinity/schema/target"}, "filterable": true, "entityClass": "https://example.test/affinity/schema/Network"}, {"name": "score", "datatype": "decimal", "expr": {"predicate": "https://example.test/affinity/schema/score"}, "scale": 2}]}
+      ],
+      "relationships": [
+        {"name": "network_affinity_of", "from": "network_affinity_records", "to": "housemates", "cardinality": "MANY_TO_ONE", "graph": {"predicate": "https://example.test/affinity/schema/networkAffinity", "direction": "OBJECT_TO_SUBJECT"}}
+      ],
       "segments": [],
       "metrics": [
-        {"metricId": "01JT1ANETWORKAVG0000000000", "name": "network_affinity_score_avg", "measure": {"agg": "AVG", "field": "network_affinity_records.score"}, "dataset": "network_affinity_records", "description": "The average network affinity score of one network, over every household's record for it (T1A).", "allowedFilters": ["network_affinity_records.target"], "scale": 4, "entities": ["household"]}
+        {"metricId": "01JT1ANETWORKAVG0000000000", "name": "network_affinity_score_avg", "measure": {"agg": "AVG", "field": "network_affinity_records.score"}, "dataset": "network_affinity_records", "description": "The average network affinity score of one network, over every housemate's record for it (T1A).", "allowedFilters": ["network_affinity_records.target"], "scale": 4, "entities": ["housemate"]}
       ],
       "metricFilterFields": [
-        {"metricId": "01JT1ANETWORKAVG0000000000", "entityId": "household", "field": "network_affinity_records.target", "entityClass": "https://example.test/affinity/schema/Network"}
+        {"metricId": "01JT1ANETWORKAVG0000000000", "entityId": "housemate", "field": "network_affinity_records.target", "entityClass": "https://example.test/affinity/schema/Network"}
       ]
     },
     "network_affinity_score_min": {
-      "entities": [{"entityId": "household", "name": "household", "dimensions": ["households.dma"]}],
+      "entities": [
+        {"entityId": "housemate", "name": "housemate", "dimensions": ["housemates.dma"], "identity": {"kind": "RDF_IRI", "class": "https://example.test/affinity/schema/Housemate", "memberVariable": "member"}, "matching": {"subject": [], "numeric": []}}
+      ],
+      "datasets": [
+        {"name": "housemates", "source": {"dataSourceId": "affinity_graph", "graphClass": "https://example.test/affinity/schema/Housemate"}, "primaryKey": ["housemate"], "fields": [{"name": "housemate", "datatype": "iri"}, {"name": "dma", "datatype": "string", "expr": {"predicate": "https://example.test/affinity/schema/dma"}, "dimension": true}]},
+        {"name": "network_affinity_records", "source": {"dataSourceId": "affinity_graph", "graphClass": "https://example.test/affinity/schema/Affinity"}, "primaryKey": ["affinity"], "fields": [{"name": "affinity", "datatype": "iri"}, {"name": "target", "datatype": "iri", "expr": {"predicate": "https://example.test/affinity/schema/target"}, "filterable": true, "entityClass": "https://example.test/affinity/schema/Network"}, {"name": "score", "datatype": "decimal", "expr": {"predicate": "https://example.test/affinity/schema/score"}, "scale": 2}]}
+      ],
+      "relationships": [
+        {"name": "network_affinity_of", "from": "network_affinity_records", "to": "housemates", "cardinality": "MANY_TO_ONE", "graph": {"predicate": "https://example.test/affinity/schema/networkAffinity", "direction": "OBJECT_TO_SUBJECT"}}
+      ],
       "segments": [],
       "metrics": [
-        {"metricId": "01JT1ANETWORKMIN0000000000", "name": "network_affinity_score_min", "measure": {"agg": "MIN", "field": "network_affinity_records.score"}, "dataset": "network_affinity_records", "description": "The lowest network affinity score of one network, over every household's record for it (T1A).", "allowedFilters": ["network_affinity_records.target"], "entities": ["household"]}
+        {"metricId": "01JT1ANETWORKMIN0000000000", "name": "network_affinity_score_min", "measure": {"agg": "MIN", "field": "network_affinity_records.score"}, "dataset": "network_affinity_records", "description": "The lowest network affinity score of one network, over every housemate's record for it (T1A).", "allowedFilters": ["network_affinity_records.target"], "entities": ["housemate"]}
       ],
       "metricFilterFields": [
-        {"metricId": "01JT1ANETWORKMIN0000000000", "entityId": "household", "field": "network_affinity_records.target", "entityClass": "https://example.test/affinity/schema/Network"}
+        {"metricId": "01JT1ANETWORKMIN0000000000", "entityId": "housemate", "field": "network_affinity_records.target", "entityClass": "https://example.test/affinity/schema/Network"}
       ]
     }
   }

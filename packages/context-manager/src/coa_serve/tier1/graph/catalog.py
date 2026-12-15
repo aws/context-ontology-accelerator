@@ -19,7 +19,6 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
-import httpx
 import structlog
 from coa_common.governed_model.bodies import SparqlBody
 from coa_common.governed_model.refusals import ModelError
@@ -28,7 +27,7 @@ from coa_common.governed_model.sparql_text import render_sparql
 
 from ...clients.ttl_cache import TtlLruCache
 from ...deadline import Deadline
-from ...structured_request import EvaluateMetricsClient
+from ...structured_request import MetricClient
 
 logger = structlog.get_logger(__name__)
 
@@ -224,7 +223,7 @@ class GraphCatalogReader:
 
     def __init__(
         self,
-        client: EvaluateMetricsClient,
+        client: MetricClient,
         *,
         ttl_s: float = CATALOG_TTL_S,
         max_size: int = CATALOG_CACHE_MAX_SIZE,
@@ -243,17 +242,30 @@ class GraphCatalogReader:
             ttl_s=CATALOG_FAILURE_TTL_S, max_size=max_size, time_fn=time_fn
         )
 
-    async def read(self, namespace: str, authorization: str, deadline: Deadline | None = None) -> GraphCatalog | None:
-        """The namespace's graph catalog, or None; endpoint failures are remembered briefly per caller."""
+    async def read(
+        self,
+        namespace: str,
+        authorization: str,
+        deadline: Deadline | None = None,
+        profile: Mapping[str, Any] | None = None,
+    ) -> GraphCatalog | None:
+        """The namespace's graph catalog, or None; endpoint failures are remembered briefly per caller.
+
+        ``profile`` is the caller's resolved roles: the direct transport checks ``readMetric`` on them, on a cache
+        hit too (it has no authorizer in front of a call).
+        """
         key = (namespace, hashlib.sha256(authorization.encode()).hexdigest())
+        if not await self._client.permits(namespace, authorization, profile):
+            logger.info("graph_tier1_catalog_refused", namespace=namespace, http_status=403)
+            return None
         cached = self._cache.get(key)
         if cached is not None:
             return cached
         if self._failures.get(key):
             return None
         try:
-            status, body = await self._fetch(namespace, authorization, deadline)
-        except httpx.HTTPError as e:
+            status, body = await self._fetch(namespace, authorization, deadline, profile)
+        except TimeoutError as e:
             logger.warning("graph_tier1_catalog_unreachable", namespace=namespace, error=type(e).__name__)
             self._failures.set(key, True)
             return None
@@ -269,16 +281,18 @@ class GraphCatalogReader:
         self._cache.set(key, catalog)
         return catalog
 
-    async def _fetch(self, namespace: str, authorization: str, deadline: Deadline | None) -> tuple[int, Any]:
+    async def _fetch(
+        self, namespace: str, authorization: str, deadline: Deadline | None, profile: Mapping[str, Any] | None
+    ) -> tuple[int, Any]:
         """One read, and on a timeout one more with the longer bound; a refusal or a connection error is final."""
         try:
-            return await self._client.catalog(namespace, authorization, _bounded(self._timeout_s, deadline))
-        except httpx.TimeoutException:
+            return await self._client.catalog(namespace, authorization, _bounded(self._timeout_s, deadline), profile)
+        except TimeoutError:
             retry_s = _bounded(self._retry_timeout_s, deadline)
             if retry_s < CATALOG_RETRY_MIN_S:
                 raise
             logger.info("graph_tier1_catalog_retry", namespace=namespace, timeout_s=retry_s)
-            return await self._client.catalog(namespace, authorization, retry_s)
+            return await self._client.catalog(namespace, authorization, retry_s, profile)
 
 
 def _bounded(timeout_s: float, deadline: Deadline | None) -> float:

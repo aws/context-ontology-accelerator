@@ -13,7 +13,7 @@
   <https://example.test/affinity/id/network/sportsnet> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Network> , <https://example.test/affinity/schema/Target> .
   <https://example.test/affinity/id/network/newsone> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Network> , <https://example.test/affinity/schema/Target> .
   <https://example.test/affinity/id/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Network> , <https://example.test/affinity/schema/Target> .
-  <https://example.test/affinity/id/hh/H01> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Metro West" .
+  <https://example.test/affinity/id/hh/H01> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Metro West" .
   <https://example.test/affinity/id/hh/H01> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H01/app/shortclips> .
   <https://example.test/affinity/id/aff/H01/app/shortclips> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H01/app/shortclips> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/shortclips> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -44,7 +44,7 @@
   <https://example.test/affinity/id/hh/H01> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H01/network/newsone> .
   <https://example.test/affinity/id/aff/H01/network/newsone> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H01/network/newsone> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/newsone> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H02> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Lakeside" .
+  <https://example.test/affinity/id/hh/H02> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Lakeside" .
   <https://example.test/affinity/id/hh/H02> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H02/app/youtube> .
   <https://example.test/affinity/id/aff/H02/app/youtube> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H02/app/youtube> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> ; <https://example.test/affinity/schema/score> "0.88"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -69,7 +69,7 @@
   <https://example.test/affinity/id/hh/H02> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H02/network/dramahouse> .
   <https://example.test/affinity/id/aff/H02/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H02/network/dramahouse> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> ; <https://example.test/affinity/schema/score> "0.26"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H03> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Lakeside" .
+  <https://example.test/affinity/id/hh/H03> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Lakeside" .
   <https://example.test/affinity/id/hh/H03> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H03/app/youtube_tv> .
   <https://example.test/affinity/id/aff/H03/app/youtube_tv> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H03/app/youtube_tv> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube_tv> ; <https://example.test/affinity/schema/score> "0.82"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -94,7 +94,7 @@
   <https://example.test/affinity/id/hh/H03> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H03/network/dramahouse> .
   <https://example.test/affinity/id/aff/H03/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H03/network/dramahouse> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H04> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Metro West" .
+  <https://example.test/affinity/id/hh/H04> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Metro West" .
   <https://example.test/affinity/id/hh/H04> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H04/app/youtube> .
   <https://example.test/affinity/id/aff/H04/app/youtube> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H04/app/youtube> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> ; <https://example.test/affinity/schema/score> "0.84"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -125,7 +125,7 @@
   <https://example.test/affinity/id/hh/H04> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H04/network/dramahouse> .
   <https://example.test/affinity/id/aff/H04/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H04/network/dramahouse> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H05> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Lakeside" .
+  <https://example.test/affinity/id/hh/H05> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Lakeside" .
   <https://example.test/affinity/id/hh/H05> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H05/app/youtube> .
   <https://example.test/affinity/id/aff/H05/app/youtube> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H05/app/youtube> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> ; <https://example.test/affinity/schema/score> "0.93"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -162,7 +162,7 @@
   <https://example.test/affinity/id/hh/H05> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H05/network/dramahouse> .
   <https://example.test/affinity/id/aff/H05/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H05/network/dramahouse> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H06> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Lakeside" .
+  <https://example.test/affinity/id/hh/H06> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Lakeside" .
   <https://example.test/affinity/id/hh/H06> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H06/app/youtube> .
   <https://example.test/affinity/id/aff/H06/app/youtube> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H06/app/youtube> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -190,7 +190,7 @@
   <https://example.test/affinity/id/hh/H06> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H06/network/dramahouse> .
   <https://example.test/affinity/id/aff/H06/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H06/network/dramahouse> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> ; <https://example.test/affinity/schema/score> "0.49"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H07> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Lakeside" .
+  <https://example.test/affinity/id/hh/H07> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Lakeside" .
   <https://example.test/affinity/id/hh/H07> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H07/app/streamflix> .
   <https://example.test/affinity/id/aff/H07/app/streamflix> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H07/app/streamflix> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/streamflix> ; <https://example.test/affinity/schema/score> "0.31"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -218,7 +218,7 @@
   <https://example.test/affinity/id/hh/H07> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H07/network/dramahouse> .
   <https://example.test/affinity/id/aff/H07/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H07/network/dramahouse> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> ; <https://example.test/affinity/schema/score> "0.08"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H08> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Hill Country" .
+  <https://example.test/affinity/id/hh/H08> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Hill Country" .
   <https://example.test/affinity/id/hh/H08> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H08/app/youtube> .
   <https://example.test/affinity/id/aff/H08/app/youtube> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H08/app/youtube> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> ; <https://example.test/affinity/schema/score> "0.84"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -252,7 +252,7 @@
   <https://example.test/affinity/id/hh/H08> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H08/network/dramahouse> .
   <https://example.test/affinity/id/aff/H08/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H08/network/dramahouse> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H09> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Metro West" .
+  <https://example.test/affinity/id/hh/H09> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Metro West" .
   <https://example.test/affinity/id/hh/H09> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H09/app/youtube> .
   <https://example.test/affinity/id/aff/H09/app/youtube> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H09/app/youtube> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -283,7 +283,7 @@
   <https://example.test/affinity/id/hh/H09> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H09/network/newsone> .
   <https://example.test/affinity/id/aff/H09/network/newsone> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H09/network/newsone> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/newsone> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H10> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Hill Country" .
+  <https://example.test/affinity/id/hh/H10> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Hill Country" .
   <https://example.test/affinity/id/hh/H10> <https://example.test/affinity/schema/brandAffinity> <https://example.test/affinity/id/aff/H10/brand/chatgpt_ad> .
   <https://example.test/affinity/id/aff/H10/brand/chatgpt_ad> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H10/brand/chatgpt_ad> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/brand/chatgpt_ad> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -305,7 +305,7 @@
   <https://example.test/affinity/id/hh/H10> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H10/network/dramahouse> .
   <https://example.test/affinity/id/aff/H10/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H10/network/dramahouse> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> ; <https://example.test/affinity/schema/score> "0.49"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H11> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Metro West" .
+  <https://example.test/affinity/id/hh/H11> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Metro West" .
   <https://example.test/affinity/id/hh/H11> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H11/app/youtube> .
   <https://example.test/affinity/id/aff/H11/app/youtube> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H11/app/youtube> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> ; <https://example.test/affinity/schema/score> "0.43"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -327,7 +327,7 @@
   <https://example.test/affinity/id/hh/H11> <https://example.test/affinity/schema/genreAffinity> <https://example.test/affinity/id/aff/H11/genre/comedy> .
   <https://example.test/affinity/id/aff/H11/genre/comedy> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H11/genre/comedy> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/genre/comedy> ; <https://example.test/affinity/schema/score> "0.70"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H12> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Metro West" .
+  <https://example.test/affinity/id/hh/H12> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Metro West" .
   <https://example.test/affinity/id/hh/H12> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H12/app/youtube_tv> .
   <https://example.test/affinity/id/aff/H12/app/youtube_tv> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H12/app/youtube_tv> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube_tv> ; <https://example.test/affinity/schema/score> "0.14"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -355,7 +355,7 @@
   <https://example.test/affinity/id/hh/H12> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H12/network/dramahouse> .
   <https://example.test/affinity/id/aff/H12/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H12/network/dramahouse> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> ; <https://example.test/affinity/schema/score> "0.03"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H13> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Hill Country" .
+  <https://example.test/affinity/id/hh/H13> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Hill Country" .
   <https://example.test/affinity/id/hh/H13> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H13/app/youtube> .
   <https://example.test/affinity/id/aff/H13/app/youtube> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H13/app/youtube> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> ; <https://example.test/affinity/schema/score> "0.03"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -377,7 +377,7 @@
   <https://example.test/affinity/id/hh/H13> <https://example.test/affinity/schema/genreAffinity> <https://example.test/affinity/id/aff/H13/genre/comedy> .
   <https://example.test/affinity/id/aff/H13/genre/comedy> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H13/genre/comedy> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/genre/comedy> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H14> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Metro East" .
+  <https://example.test/affinity/id/hh/H14> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Metro East" .
   <https://example.test/affinity/id/hh/H14> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H14/app/streamflix> .
   <https://example.test/affinity/id/aff/H14/app/streamflix> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H14/app/streamflix> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/streamflix> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -408,7 +408,7 @@
   <https://example.test/affinity/id/hh/H14> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H14/network/dramahouse> .
   <https://example.test/affinity/id/aff/H14/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H14/network/dramahouse> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H15> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Metro West" .
+  <https://example.test/affinity/id/hh/H15> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Metro West" .
   <https://example.test/affinity/id/hh/H15> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H15/app/youtube> .
   <https://example.test/affinity/id/aff/H15/app/youtube> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H15/app/youtube> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -430,7 +430,7 @@
   <https://example.test/affinity/id/hh/H15> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H15/network/dramahouse> .
   <https://example.test/affinity/id/aff/H15/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H15/network/dramahouse> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> ; <https://example.test/affinity/schema/score> "0.64"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H16> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Metro East" .
+  <https://example.test/affinity/id/hh/H16> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Metro East" .
   <https://example.test/affinity/id/hh/H16> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H16/app/youtube> .
   <https://example.test/affinity/id/aff/H16/app/youtube> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H16/app/youtube> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -461,7 +461,7 @@
   <https://example.test/affinity/id/hh/H16> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H16/network/sportsnet> .
   <https://example.test/affinity/id/aff/H16/network/sportsnet> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H16/network/sportsnet> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/sportsnet> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H17> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Hill Country" .
+  <https://example.test/affinity/id/hh/H17> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Hill Country" .
   <https://example.test/affinity/id/hh/H17> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H17/app/youtube_tv> .
   <https://example.test/affinity/id/aff/H17/app/youtube_tv> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H17/app/youtube_tv> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube_tv> ; <https://example.test/affinity/schema/score> "0.37"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -486,7 +486,7 @@
   <https://example.test/affinity/id/hh/H17> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H17/network/dramahouse> .
   <https://example.test/affinity/id/aff/H17/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H17/network/dramahouse> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H18> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Hill Country" .
+  <https://example.test/affinity/id/hh/H18> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Hill Country" .
   <https://example.test/affinity/id/hh/H18> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H18/app/youtube_tv> .
   <https://example.test/affinity/id/aff/H18/app/youtube_tv> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H18/app/youtube_tv> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube_tv> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -511,7 +511,7 @@
   <https://example.test/affinity/id/hh/H18> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H18/network/newsone> .
   <https://example.test/affinity/id/aff/H18/network/newsone> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H18/network/newsone> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/newsone> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H19> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Metro West" .
+  <https://example.test/affinity/id/hh/H19> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Metro West" .
   <https://example.test/affinity/id/hh/H19> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H19/app/youtube_tv> .
   <https://example.test/affinity/id/aff/H19/app/youtube_tv> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H19/app/youtube_tv> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube_tv> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -542,7 +542,7 @@
   <https://example.test/affinity/id/hh/H19> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H19/network/dramahouse> .
   <https://example.test/affinity/id/aff/H19/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H19/network/dramahouse> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> ; <https://example.test/affinity/schema/score> "0.37"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H20> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Hill Country" .
+  <https://example.test/affinity/id/hh/H20> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Hill Country" .
   <https://example.test/affinity/id/hh/H20> <https://example.test/affinity/schema/brandAffinity> <https://example.test/affinity/id/aff/H20/brand/chatgpt_ad> .
   <https://example.test/affinity/id/aff/H20/brand/chatgpt_ad> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H20/brand/chatgpt_ad> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/brand/chatgpt_ad> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -555,7 +555,7 @@
   <https://example.test/affinity/id/hh/H20> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H20/network/dramahouse> .
   <https://example.test/affinity/id/aff/H20/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H20/network/dramahouse> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> ; <https://example.test/affinity/schema/score> "0.81"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H21> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Metro West" .
+  <https://example.test/affinity/id/hh/H21> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Metro West" .
   <https://example.test/affinity/id/hh/H21> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H21/app/youtube> .
   <https://example.test/affinity/id/aff/H21/app/youtube> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H21/app/youtube> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -589,7 +589,7 @@
   <https://example.test/affinity/id/hh/H21> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H21/network/dramahouse> .
   <https://example.test/affinity/id/aff/H21/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H21/network/dramahouse> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H22> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Metro East" .
+  <https://example.test/affinity/id/hh/H22> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Metro East" .
   <https://example.test/affinity/id/hh/H22> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H22/app/youtube> .
   <https://example.test/affinity/id/aff/H22/app/youtube> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H22/app/youtube> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -611,7 +611,7 @@
   <https://example.test/affinity/id/hh/H22> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H22/network/newsone> .
   <https://example.test/affinity/id/aff/H22/network/newsone> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H22/network/newsone> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/newsone> ; <https://example.test/affinity/schema/score> "0.83"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H23> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Metro East" .
+  <https://example.test/affinity/id/hh/H23> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Metro East" .
   <https://example.test/affinity/id/hh/H23> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H23/app/youtube> .
   <https://example.test/affinity/id/aff/H23/app/youtube> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H23/app/youtube> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> ; <https://example.test/affinity/schema/score> "0.76"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -633,7 +633,7 @@
   <https://example.test/affinity/id/hh/H23> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H23/network/dramahouse> .
   <https://example.test/affinity/id/aff/H23/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H23/network/dramahouse> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H24> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Lakeside" .
+  <https://example.test/affinity/id/hh/H24> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Lakeside" .
   <https://example.test/affinity/id/hh/H24> <https://example.test/affinity/schema/brandAffinity> <https://example.test/affinity/id/aff/H24/brand/chatgpt_ad> .
   <https://example.test/affinity/id/aff/H24/brand/chatgpt_ad> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H24/brand/chatgpt_ad> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/brand/chatgpt_ad> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -652,7 +652,7 @@
   <https://example.test/affinity/id/hh/H24> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H24/network/dramahouse> .
   <https://example.test/affinity/id/aff/H24/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H24/network/dramahouse> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H25> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Lakeside" .
+  <https://example.test/affinity/id/hh/H25> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Lakeside" .
   <https://example.test/affinity/id/hh/H25> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H25/app/youtube> .
   <https://example.test/affinity/id/aff/H25/app/youtube> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H25/app/youtube> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> ; <https://example.test/affinity/schema/score> "0.51"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -683,7 +683,7 @@
   <https://example.test/affinity/id/hh/H25> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H25/network/dramahouse> .
   <https://example.test/affinity/id/aff/H25/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H25/network/dramahouse> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> ; <https://example.test/affinity/schema/score> "0.57"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H26> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Lakeside" .
+  <https://example.test/affinity/id/hh/H26> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Lakeside" .
   <https://example.test/affinity/id/hh/H26> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H26/app/youtube_tv> .
   <https://example.test/affinity/id/aff/H26/app/youtube_tv> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H26/app/youtube_tv> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube_tv> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -708,7 +708,7 @@
   <https://example.test/affinity/id/hh/H26> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H26/network/dramahouse> .
   <https://example.test/affinity/id/aff/H26/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H26/network/dramahouse> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> ; <https://example.test/affinity/schema/score> "0.85"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H27> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Metro East" .
+  <https://example.test/affinity/id/hh/H27> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Metro East" .
   <https://example.test/affinity/id/hh/H27> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H27/app/youtube> .
   <https://example.test/affinity/id/aff/H27/app/youtube> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H27/app/youtube> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -739,7 +739,7 @@
   <https://example.test/affinity/id/hh/H27> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H27/network/dramahouse> .
   <https://example.test/affinity/id/aff/H27/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H27/network/dramahouse> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H28> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Metro East" .
+  <https://example.test/affinity/id/hh/H28> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Metro East" .
   <https://example.test/affinity/id/hh/H28> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H28/app/streamflix> .
   <https://example.test/affinity/id/aff/H28/app/streamflix> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H28/app/streamflix> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/streamflix> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -773,7 +773,7 @@
   <https://example.test/affinity/id/hh/H28> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H28/network/dramahouse> .
   <https://example.test/affinity/id/aff/H28/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H28/network/dramahouse> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H29> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Hill Country" .
+  <https://example.test/affinity/id/hh/H29> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Hill Country" .
   <https://example.test/affinity/id/hh/H29> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H29/app/youtube> .
   <https://example.test/affinity/id/aff/H29/app/youtube> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H29/app/youtube> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -792,7 +792,7 @@
   <https://example.test/affinity/id/hh/H29> <https://example.test/affinity/schema/genreAffinity> <https://example.test/affinity/id/aff/H29/genre/drama> .
   <https://example.test/affinity/id/aff/H29/genre/drama> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H29/genre/drama> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/genre/drama> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H30> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Metro East" .
+  <https://example.test/affinity/id/hh/H30> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Metro East" .
   <https://example.test/affinity/id/hh/H30> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H30/app/youtube> .
   <https://example.test/affinity/id/aff/H30/app/youtube> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H30/app/youtube> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> ; <https://example.test/affinity/schema/score> "0.92"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -814,7 +814,7 @@
   <https://example.test/affinity/id/hh/H30> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H30/network/newsone> .
   <https://example.test/affinity/id/aff/H30/network/newsone> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H30/network/newsone> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/newsone> ; <https://example.test/affinity/schema/score> "0.69"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H31> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Metro West" .
+  <https://example.test/affinity/id/hh/H31> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Metro West" .
   <https://example.test/affinity/id/hh/H31> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H31/app/youtube_tv> .
   <https://example.test/affinity/id/aff/H31/app/youtube_tv> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H31/app/youtube_tv> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube_tv> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -833,7 +833,7 @@
   <https://example.test/affinity/id/hh/H31> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H31/network/dramahouse> .
   <https://example.test/affinity/id/aff/H31/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H31/network/dramahouse> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> ; <https://example.test/affinity/schema/score> "0.66"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H32> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Lakeside" .
+  <https://example.test/affinity/id/hh/H32> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Lakeside" .
   <https://example.test/affinity/id/hh/H32> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H32/app/youtube> .
   <https://example.test/affinity/id/aff/H32/app/youtube> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H32/app/youtube> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> ; <https://example.test/affinity/schema/score> "0.93"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -864,7 +864,7 @@
   <https://example.test/affinity/id/hh/H32> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H32/network/dramahouse> .
   <https://example.test/affinity/id/aff/H32/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H32/network/dramahouse> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> ; <https://example.test/affinity/schema/score> "0.57"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H33> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Lakeside" .
+  <https://example.test/affinity/id/hh/H33> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Lakeside" .
   <https://example.test/affinity/id/hh/H33> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H33/app/youtube_tv> .
   <https://example.test/affinity/id/aff/H33/app/youtube_tv> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H33/app/youtube_tv> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube_tv> ; <https://example.test/affinity/schema/score> "0.22"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -898,7 +898,7 @@
   <https://example.test/affinity/id/hh/H33> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H33/network/newsone> .
   <https://example.test/affinity/id/aff/H33/network/newsone> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H33/network/newsone> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/newsone> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H34> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Lakeside" .
+  <https://example.test/affinity/id/hh/H34> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Lakeside" .
   <https://example.test/affinity/id/hh/H34> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H34/app/youtube> .
   <https://example.test/affinity/id/aff/H34/app/youtube> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H34/app/youtube> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> ; <https://example.test/affinity/schema/score> "0.81"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -929,7 +929,7 @@
   <https://example.test/affinity/id/hh/H34> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H34/network/dramahouse> .
   <https://example.test/affinity/id/aff/H34/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H34/network/dramahouse> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> ; <https://example.test/affinity/schema/score> "0.11"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H35> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Metro East" .
+  <https://example.test/affinity/id/hh/H35> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Metro East" .
   <https://example.test/affinity/id/hh/H35> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H35/app/youtube> .
   <https://example.test/affinity/id/aff/H35/app/youtube> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H35/app/youtube> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -948,7 +948,7 @@
   <https://example.test/affinity/id/hh/H35> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H35/network/dramahouse> .
   <https://example.test/affinity/id/aff/H35/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H35/network/dramahouse> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> ; <https://example.test/affinity/schema/score> "0.67"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H36> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Metro West" .
+  <https://example.test/affinity/id/hh/H36> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Metro West" .
   <https://example.test/affinity/id/hh/H36> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H36/app/youtube> .
   <https://example.test/affinity/id/aff/H36/app/youtube> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H36/app/youtube> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -973,7 +973,7 @@
   <https://example.test/affinity/id/hh/H36> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H36/network/dramahouse> .
   <https://example.test/affinity/id/aff/H36/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H36/network/dramahouse> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H37> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Hill Country" .
+  <https://example.test/affinity/id/hh/H37> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Hill Country" .
   <https://example.test/affinity/id/hh/H37> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H37/app/streamflix> .
   <https://example.test/affinity/id/aff/H37/app/streamflix> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H37/app/streamflix> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/streamflix> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -995,7 +995,7 @@
   <https://example.test/affinity/id/hh/H37> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H37/network/sportsnet> .
   <https://example.test/affinity/id/aff/H37/network/sportsnet> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H37/network/sportsnet> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/sportsnet> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H38> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Hill Country" .
+  <https://example.test/affinity/id/hh/H38> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Hill Country" .
   <https://example.test/affinity/id/hh/H38> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H38/app/youtube> .
   <https://example.test/affinity/id/aff/H38/app/youtube> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H38/app/youtube> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -1020,7 +1020,7 @@
   <https://example.test/affinity/id/hh/H38> <https://example.test/affinity/schema/genreAffinity> <https://example.test/affinity/id/aff/H38/genre/comedy> .
   <https://example.test/affinity/id/aff/H38/genre/comedy> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H38/genre/comedy> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/genre/comedy> ; <https://example.test/affinity/schema/score> "0.41"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H39> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Hill Country" .
+  <https://example.test/affinity/id/hh/H39> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Hill Country" .
   <https://example.test/affinity/id/hh/H39> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H39/app/youtube_tv> .
   <https://example.test/affinity/id/aff/H39/app/youtube_tv> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H39/app/youtube_tv> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube_tv> ; <https://example.test/affinity/schema/score> "0.39"^^<http://www.w3.org/2001/XMLSchema#decimal> .
@@ -1051,7 +1051,7 @@
   <https://example.test/affinity/id/hh/H39> <https://example.test/affinity/schema/networkAffinity> <https://example.test/affinity/id/aff/H39/network/dramahouse> .
   <https://example.test/affinity/id/aff/H39/network/dramahouse> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H39/network/dramahouse> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/network/dramahouse> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .
-  <https://example.test/affinity/id/hh/H40> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Household> ; <https://example.test/affinity/schema/dma> "Metro West" .
+  <https://example.test/affinity/id/hh/H40> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Housemate> ; <https://example.test/affinity/schema/dma> "Metro West" .
   <https://example.test/affinity/id/hh/H40> <https://example.test/affinity/schema/appAffinity> <https://example.test/affinity/id/aff/H40/app/youtube_tv> .
   <https://example.test/affinity/id/aff/H40/app/youtube_tv> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.test/affinity/schema/Affinity> .
   <https://example.test/affinity/id/aff/H40/app/youtube_tv> <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/youtube_tv> ; <https://example.test/affinity/schema/score> "0.80"^^<http://www.w3.org/2001/XMLSchema#decimal> .

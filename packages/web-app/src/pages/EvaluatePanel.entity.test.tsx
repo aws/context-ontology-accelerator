@@ -32,9 +32,9 @@ const catalog: BoundCatalog = {
   entities: [
     { entityId: "E_OTHER", name: "unrelated", dimensions: ["other.region"] },
     {
-      entityId: "E_HOUSEHOLD",
-      name: "household",
-      dimensions: ["households.dma"],
+      entityId: "E_HOUSEMATE",
+      name: "housemate",
+      dimensions: ["housemates.dma"],
     },
   ],
   segments: [
@@ -42,7 +42,7 @@ const catalog: BoundCatalog = {
       segmentId: "appAffinity",
       name: "appAffinity",
       scope: { dataset: "app_scores" },
-      entity: "household",
+      entity: "housemate",
     },
   ],
   metrics: [
@@ -50,7 +50,7 @@ const catalog: BoundCatalog = {
       metricId: "score",
       name: "score",
       dataset: "app_scores",
-      entities: ["household"],
+      entities: ["housemate"],
     },
   ],
 };
@@ -74,7 +74,7 @@ describe("Evaluate member entity", () => {
     "uses the dataset segment's resolved entity regardless of catalog order",
     ({ entities }) => {
       expect(buildRequest({ ...catalog, entities }, choices).entity).toBe(
-        "household",
+        "housemate",
       );
     },
   );
@@ -83,21 +83,21 @@ describe("Evaluate member entity", () => {
     const segment = {
       ...catalog.segments[0],
       entity: undefined,
-      scope: { entityId: "E_HOUSEHOLD" },
+      scope: { entityId: "E_HOUSEMATE" },
     };
     expect(
       buildRequest(catalog, {
         ...choices,
         conditions: [{ preset: "", params: {}, segment }],
       }).entity,
-    ).toBe("household");
+    ).toBe("housemate");
   });
 
   it("uses the metric's unique member binding for a metric-only read", () => {
     expect(
       buildRequest(catalog, { ...choices, conditions: [], metric: "score" })
         .entity,
-    ).toBe("household");
+    ).toBe("housemate");
   });
 
   it("keeps the first selected segment's entity so a cross-member call is refused by the server", () => {
@@ -114,7 +114,7 @@ describe("Evaluate member entity", () => {
           { preset: "", params: {}, segment: other },
         ],
       }).entity,
-    ).toBe("household");
+    ).toBe("housemate");
   });
 
   it("uses the sole entity's name for an unscoped built-in read", () => {
@@ -123,7 +123,7 @@ describe("Evaluate member entity", () => {
         { ...catalog, entities: [catalog.entities[1]] },
         { ...choices, conditions: [], metric: undefined },
       ).entity,
-    ).toBe("household");
+    ).toBe("housemate");
   });
 
   it.each([
@@ -173,7 +173,7 @@ describe("Evaluate member entity", () => {
       {
         ...catalog,
         metrics: [
-          { ...catalog.metrics[0], entities: ["household", "unrelated"] },
+          { ...catalog.metrics[0], entities: ["housemate", "unrelated"] },
         ],
       },
     ],
@@ -256,20 +256,20 @@ describe("Evaluate member selection in the page", () => {
     dimensions.openDropdown();
     await waitFor(() =>
       expect(dimensions.findDropdown().getElement()).toHaveTextContent(
-        "households.dma",
+        "housemates.dma",
       ),
     );
     expect(dimensions.findDropdown().getElement()).not.toHaveTextContent(
       "other.region",
     );
-    dimensions.selectOptionByValue("households.dma");
+    dimensions.selectOptionByValue("housemates.dma");
     await userEvent.click(screen.getByRole("button", { name: "Run" }));
     await waitFor(() => expect(post).toHaveBeenCalledOnce());
     expect(post.mock.calls[0][1]).toEqual({
-      entity: "household",
+      entity: "housemate",
       segments: [{ segment: "appAffinity", params: {} }],
       metrics: ["member_count"],
-      groupBy: [{ field: "households.dma" }],
+      groupBy: [{ field: "housemates.dma" }],
     });
   });
 
@@ -277,7 +277,7 @@ describe("Evaluate member selection in the page", () => {
     const { wrapper, post } = renderCatalog({
       ...catalog,
       metrics: [
-        { ...catalog.metrics[0], entities: ["household", "unrelated"] },
+        { ...catalog.metrics[0], entities: ["housemate", "unrelated"] },
       ],
     });
     await screen.findByText("Evaluate metrics");

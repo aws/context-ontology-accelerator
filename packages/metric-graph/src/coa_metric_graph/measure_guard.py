@@ -26,13 +26,14 @@ from coa_metric_graph.guard import (
     typed_comparison,
 )
 from coa_metric_graph.measure_compiler import (
-    INLINE_COUNT_CELLS,
-    INVALID_MEMBER_BIND,
     cell_names,
     cells,
     dimension_line,
-    iri,
+    is_flat,
+    is_simple,
+    or_group,
     path_lines,
+    render_simple,
 )
 from coa_metric_graph.measure_filters import is_comparison, term_node
 from coa_metric_graph.measure_models import MeasureSpec
@@ -56,7 +57,8 @@ EXISTS_NODES = {"Filter", "BGP", "Join", "ToMultiSet", "values", "RelationalExpr
                 "Builtin_isNUMERIC"}  # fmt: skip
 IGNORED_KEYS = {"_vars", "res"}
 ANCHOR = "anchor"  # the tag of the one leading anchor subquery's atoms
-ANCHOR_NODES = {"Join", "ToMultiSet", "Distinct"}  # operators an anchor subquery adds to every read form's allowlist
+ANCHOR_NODES = {"Join", "ToMultiSet", "Distinct"}  # operators an anchor subquery adds (Union too for an OR group)
+GROUPED_SIDES = 3  # a grouped form's Graph blocks: the grouped side and its two totals
 
 
 def profile_refusal(message: str) -> AdmissionError:
@@ -99,10 +101,10 @@ def child(node: object, name: str) -> CompValue:
 
 
 def trusted_triples(triples: object, source: Source) -> list[tuple[object, ...]]:
-    """Return triples whose predicates are all trusted."""
+    """Return triples whose predicates are all constant IRIs (no variable or path predicate)."""
     result = [tuple(triple) for triple in cast(list[tuple[object, ...]], triples or [])]
-    if any(not isinstance(triple[1], URIRef) or str(triple[1]) not in source.predicates for triple in result):
-        raise AdmissionError("guard", "predicate_scope", "An emitted predicate is not trusted")
+    if any(not isinstance(triple[1], URIRef) for triple in result):
+        raise AdmissionError("guard", "predicate_scope", "An emitted predicate is not a constant IRI")
     return result
 
 
@@ -347,9 +349,9 @@ def peel_anchor(pattern: object) -> tuple[CompValue | None, object]:
 
 
 def anchor_atoms(node: CompValue, outer: set[Variable], source: Source) -> tuple[object, ...]:
-    """The anchor: SELECT DISTINCT ?member over a segment body, no LIMIT, ORDER, GROUP or nested subquery.
+    """The anchor: SELECT DISTINCT ?member over one segment body, or a UNION of them for an OR group.
 
-    The body passes the authoring rules of an EXISTS segment and shares only ?member with the measure path.
+    Each body passes the authoring rules of an EXISTS segment and shares only ?member with the measure path.
     """
     project = child(child(node, "Distinct"), "Project")
     if node_items(project).get("PV") != [MEMBER]:
@@ -357,11 +359,7 @@ def anchor_atoms(node: CompValue, outer: set[Variable], source: Source) -> tuple
     body = node_items(project).get("p")
     if not isinstance(body, CompValue):
         raise profile_refusal("The anchor must hold a segment body")
-    branches = union_branches(body)
-    if len(branches) == 1:
-        return (ANCHOR, *body_atoms(body, outer, source))
-    # an OR group's anchor: each UNION branch one segment body, compared as a multiset of tagged bodies
-    return (ANCHOR, *((ANCHOR, *body_atoms(branch, outer, source)) for branch in branches))
+    return (ANCHOR, *((ANCHOR, *body_atoms(branch, outer, source)) for branch in union_branches(body)))
 
 
 def union_branches(node: CompValue) -> list[CompValue]:
@@ -390,24 +388,50 @@ def expected_anchor(spec: MeasureSpec, source: Source) -> list[tuple[object, ...
     return [anchor_atoms(cast(CompValue, anchor), {MEMBER}, source)]
 
 
+def check_anchor_legal(spec: MeasureSpec) -> None:
+    """The spec's anchor is one the compiler may choose: it narrows the answer's members, never widens them.
+
+    An anchor is a set every answer member is in: an AND-ed, included condition (one, outside the caller's OR group),
+    or the OR group as a whole (each branch included). An excluded condition, a part of the OR group, or an anchor
+    beside bracketed segment groups would drop members the read must count.
+    """
+    anchor = spec.anchor
+    if not anchor:
+        if spec.anchor_text:
+            raise profile_refusal("The anchor text has no anchored condition")
+        return
+    group = or_group(spec)
+    whole_group = group > 0 and anchor == tuple(range(group))
+    one_outside = len(anchor) == 1 and anchor[0] >= group
+    if (
+        spec.segment_groups
+        or not spec.anchor_text
+        or any(index in spec.excluded for index in anchor)
+        or not (whole_group or one_outside)
+        or any(not 0 <= index < spec.segments for index in anchor)
+    ):
+        raise profile_refusal("The anchor is not a condition every member satisfies")
+
+
 def check_anchor(spec: MeasureSpec, atoms: list[tuple[object, ...]], source: Source) -> None:
     """The pattern holds exactly the anchor the spec registers (or none), up to renaming of its own helpers."""
+    check_anchor_legal(spec)
     found = [atom for atom in atoms if atom[:1] == (ANCHOR,)]
     expected = expected_anchor(spec, source)
     if len(found) != len(expected) or (expected and equivalent(expected, found, {}) is None):
         raise profile_refusal("The anchor differs from the registered anchor")
 
 
-def union_count(spec: MeasureSpec, sides: int) -> int:
-    """The UNION nodes a grouped form holds: its own one, plus each side's OR anchor's (branches - 1)."""
-    return 1 + sides * max(len(spec.anchor_branches) - 1, 0)
+def union_count(spec: MeasureSpec) -> int:
+    """The UNION nodes a grouped form holds: its own, plus an OR anchor's (branches - 1) on each side."""
+    return 1 + GROUPED_SIDES * max(len(spec.anchor) - 1, 0)
 
 
 def anchored(spec: MeasureSpec, nodes: set[str]) -> set[str]:
-    """The operator allowlist, plus what the spec's one anchor subquery needs."""
+    """The operator allowlist, plus what the spec's anchor subquery needs."""
     if not spec.anchor_text:
         return nodes
-    return nodes | ANCHOR_NODES | ({"Union"} if spec.anchor_branches else set())
+    return nodes | ANCHOR_NODES | ({"Union"} if len(spec.anchor) > 1 else set())
 
 
 PINNED_PATTERN = (
@@ -793,7 +817,7 @@ def guard_grouped(algebra: CompValue, spec: MeasureSpec, source: Source) -> None
     tables = {"values"} if spec.dimension is not None and spec.dimension.buckets else set()
     nodes = compiled_nodes(algebra, anchored(spec, OUTER_NODES | tables))
     counts = {name: sum(node.name == name for node in nodes) for name in ("Slice", "Union", "OrderBy", "Graph")}
-    if counts != {"Slice": 1, "Union": union_count(spec, 3), "OrderBy": 1, "Graph": 3}:  # 3 anchored sides
+    if counts != {"Slice": 1, "Union": union_count(spec), "OrderBy": 1, "Graph": GROUPED_SIDES}:
         raise profile_refusal("The grouped read must be exactly the registered UNION form")
     root = node_items(algebra)
     expected = [Variable(name) for name in ["d", *cell_names(spec), "allFacts", "anyFacts", "anyInvalid"]]
@@ -861,15 +885,6 @@ def scope(value: object, source: Source) -> None:
             scope(item, source)
 
 
-def guard_inline_count(raw: object, spec: MeasureSpec, source: Source) -> None:
-    """Pin the whole SELECT to the registered class, condition witnesses, diagnostic binding and bound."""
-    reference_member_segments(spec, source)  # enforce the shared-member triple roles and typed filters
-    pattern = " ".join([*path_lines(spec), spec.segment_text, INVALID_MEMBER_BIND])
-    registered = f"SELECT {INLINE_COUNT_CELLS} WHERE {{ GRAPH {iri(source.graph)} {{ {pattern} }} }} LIMIT 1"
-    if raw_form(raw) != raw_form(parse_query(registered)):
-        raise profile_refusal("The inline count differs from its registered shape")
-
-
 def guard_ungrouped(algebra: CompValue, spec: MeasureSpec, source: Source) -> None:
     """G-A: one SELECT, one Slice LIMIT 1, the pinned projection; no ordering, DISTINCT or subquery but the anchor."""
     nodes = compiled_nodes(
@@ -886,12 +901,100 @@ def guard_ungrouped(algebra: CompValue, spec: MeasureSpec, source: Source) -> No
     aggregate_chain(child(limit, "Project"), spec, source)
 
 
+FLAT_NODES = (OUTER_NODES - {"Union", "Join", "ToMultiSet", "OrderBy", "OrderCondition"}) - {
+    "Builtin_EXISTS",
+    "Builtin_NOTEXISTS",
+}
+
+
+def check_flat_legal(spec: MeasureSpec) -> None:
+    """A spec of the flat form is one the compiler may flatten (measure_compiler.is_flat), and carries no anchor."""
+    if spec.flat and (not is_flat(spec) or spec.anchor or spec.anchor_text):
+        raise profile_refusal("Only an AND-ed, included member read on the class takes the flat form")
+
+
+def guard_flat(algebra: CompValue, spec: MeasureSpec, source: Source) -> None:
+    """The flat member count: G-A's one SELECT, LIMIT 1 and pinned cells over one group with no EXISTS or subquery.
+
+    The group's triples and filters pass the shared-member authoring rules (member_atoms) and must equal the spec's
+    own flat pattern (its segments, then the class) up to renaming of the segments' helpers.
+    """
+    check_flat_legal(spec)
+    nodes = compiled_nodes(algebra, FLAT_NODES)
+    if sum(node.name == "Slice" for node in nodes) != 1 or sum(node.name == "Graph" for node in nodes) != 1:
+        raise profile_refusal("Exactly one output limit and one trusted GRAPH are required")
+    root = node_items(algebra)
+    if root.get("datasetClause") is not None or root.get("PV") != projection_names(spec):
+        raise profile_refusal("Unsupported dataset or projection")
+    limit = child(algebra, "Slice")
+    if (node_items(limit).get("start"), node_items(limit).get("length")) != (0, 1):
+        raise AdmissionError("guard", "resource_limit", "An ungrouped measure read must be LIMIT 1")
+    project = child(limit, "Project")
+    join, group = aggregates_of(project)
+    check_bindings(project, spec)
+    if normalized(node_items(join)["A"]) != pinned_aggregates(spec):
+        raise profile_refusal("Aggregates differ from the registered measure cells")
+    if node_items(group).get("expr") is not None:
+        raise profile_refusal("An ungrouped measure read must not group")
+    if equivalent(reference_member_segments(spec, source), member_atoms(group, source), {}) is None:
+        raise profile_refusal("The segments differ from the requested segments")
+
+
+def check_simple_legal(spec: MeasureSpec) -> None:
+    """A spec of the simple form is one the compiler may simplify (measure_compiler.is_simple), with no anchor."""
+    if spec.simple and (not is_simple(spec) or spec.flat or spec.anchor or spec.anchor_text):
+        raise profile_refusal("Only an AND-ed, included read on the class takes the simple form")
+
+
+def graph_nodes(value: object) -> list[CompValue]:
+    """Every GRAPH node of an algebra, subqueries included."""
+    found: list[CompValue] = []
+    if isinstance(value, CompValue):
+        if value.name == "Graph":
+            found.append(value)
+        for key, item in node_items(value).items():
+            if key != "_vars":
+                found.extend(graph_nodes(item))
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            found.extend(graph_nodes(item))
+    return found
+
+
+def guard_simple(query: str, algebra: CompValue, spec: MeasureSpec, source: Source, registered: str) -> None:
+    """The simple read is exactly the text its spec registers, and its one GRAPH holds a legal segment pattern.
+
+    ``registered`` is the spec's own rendering (count or measure read: render_simple; members read:
+    render_simple_members). The parsed algebra and the raw parse must both equal it, so any added, dropped or changed
+    triple, filter, aggregate, DISTINCT, ordering or limit refuses; the segments then pass the shared-member authoring
+    rules (member_atoms). The identity of members is not checked in this form (measure_compiler module docstring).
+    """
+    check_simple_legal(spec)
+    if normalized(algebra) != normalized(parse(registered)) or raw_form(parse_query(query)) != raw_form(
+        parse_query(registered)
+    ):
+        raise profile_refusal("The read differs from its registered simple shape")
+    graphs = graph_nodes(algebra)
+    if len(graphs) != 1:
+        raise profile_refusal("Exactly one trusted GRAPH is required")
+    graph_member_atoms(graphs[0], source)
+
+
+def guard_simple_measure(query: str, algebra: CompValue, spec: MeasureSpec, source: Source) -> None:
+    """A count or measure read of the simple form."""
+    guard_simple(query, algebra, spec, source, render_simple(spec, (), source))
+
+
 def member_atoms(group: CompValue, source: Source) -> list[tuple[object, ...]]:
     """A shared-member segment pattern: fixed-term triples, legacy parameter VALUES and typed filters only.
 
     With OR or NOT the segments are correlated EXISTS / NOT EXISTS bodies instead: see exists_atoms.
     """
-    graph = child(group, "Graph")
+    return graph_member_atoms(child(group, "Graph"), source)
+
+
+def graph_member_atoms(graph: CompValue, source: Source) -> list[tuple[object, ...]]:
+    """``member_atoms`` of one GRAPH node."""
     if node_items(graph).get("term") != URIRef(source.graph):
         raise AdmissionError("guard", "graph_scope", "The query requests a different graph")
     pattern = node_items(graph).get("p")
@@ -967,7 +1070,7 @@ def guard_member_coverage(algebra: CompValue, spec: MeasureSpec, source: Source)
     allowed = OUTER_NODES if either or spec.excluded or spec.segment_groups else OUTER_NODES - {"Builtin_EXISTS"}
     nodes = compiled_nodes(algebra, anchored(spec, allowed) | {"values", "Builtin_isNUMERIC"})
     counts = {name: sum(node.name == name for node in nodes) for name in ("Slice", "Union", "OrderBy", "Graph")}
-    if counts != {"Slice": 1, "Union": union_count(spec, 3), "OrderBy": 1, "Graph": 3}:  # 3 anchored sides
+    if counts != {"Slice": 1, "Union": union_count(spec), "OrderBy": 1, "Graph": GROUPED_SIDES}:
         raise profile_refusal("The grouped member count must be exactly the registered UNION form")
     root = node_items(algebra)
     names = ("d", "count", "invalid", "allMembers", "allInvalid", "dimMembers")
@@ -1081,11 +1184,14 @@ def guard_measure_query(query: str, spec: MeasureSpec, source: Source) -> None:
         raw = parse_query(query)  # parsed again: translation mutates EXISTS bodies
         pristine_segments(raw)
         check_negations(raw, spec)
-        if spec.inline_count:
-            guard_inline_count(raw, spec, source)
-            return
         if spec.as_of_predicate is not None:
             guard_as_of(algebra, spec, source)
+            return
+        if spec.simple:
+            guard_simple_measure(query, algebra, spec, source)
+            return
+        if spec.flat:
+            guard_flat(algebra, spec, source)
             return
         if spec.dimension is None:  # filtered member counts take the one-statement measure shape too
             guard_ungrouped(algebra, spec, source)

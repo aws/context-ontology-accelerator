@@ -87,19 +87,19 @@ function rowsOf(table: HTMLElement): string[][] {
 const APP = "https://example.test/affinity/id/app/";
 const fragmentMetric = {
   name: "appAffinity",
-  description: "Households with an app affinity to the chosen app.",
+  description: "Housemates with an app affinity to the chosen app.",
   dataSourceId: "ds-glue",
-  sourceTable: "households",
+  sourceTable: "housemates",
   returnType: "integer",
   definedBy: "import-worker",
   effectiveFrom: "2026-10-21",
   fragment: {
-    memberKey: "h.household_id",
+    memberKey: "h.housemate_id",
     joins: [
       {
         table: "app_scores",
         alias: "s",
-        on: [{ left: "s.household_id", right: "h.household_id" }],
+        on: [{ left: "s.housemate_id", right: "h.housemate_id" }],
         relationship: "ONE_TO_MANY",
       },
     ],
@@ -122,7 +122,7 @@ const fragmentMetric = {
       },
     ],
     dimensions: { dma: "h.dma" },
-    subject: ["households"],
+    subject: ["housemates"],
   },
 };
 
@@ -148,13 +148,13 @@ describe("MetricDetail fragment view", () => {
     renderDetail("appAffinity");
 
     const body = screen.getByTestId("metric-fragment");
-    expect(within(body).getByText("h.household_id")).toBeTruthy();
-    expect(within(body).getByText("households")).toBeTruthy();
+    expect(within(body).getByText("h.housemate_id")).toBeTruthy();
+    expect(within(body).getByText("housemates")).toBeTruthy();
 
     const [joins, filters, parameters, dimensions] =
       within(body).getAllByRole("table");
     expect(rowsOf(joins)).toEqual([
-      ["app_scores", "s", "s.household_id = h.household_id", "ONE_TO_MANY"],
+      ["app_scores", "s", "s.housemate_id = h.housemate_id", "ONE_TO_MANY"],
     ]);
     expect(rowsOf(filters)).toEqual([
       ["s.target", "=", ":app"],
@@ -251,7 +251,7 @@ describe("MetricDetail, where a SQL metric is answered", () => {
 });
 
 const COMPILED =
-  "SELECT COUNT(DISTINCT h.household_id) FROM households h JOIN app_scores s ON s.household_id = h.household_id";
+  "SELECT COUNT(DISTINCT h.housemate_id) FROM housemates h JOIN app_scores s ON s.housemate_id = h.housemate_id";
 
 describe("a fragment metric whose GET also returns its compiled SQL", () => {
   beforeEach(() => {
@@ -285,7 +285,7 @@ describe("a SPARQL metric's name on the SQL page", () => {
         {
           segmentId: "appAffinity",
           name: "appAffinity",
-          scope: { entityId: "household" },
+          scope: { entityId: "housemate" },
           body: { sparql: {} },
         },
       ],

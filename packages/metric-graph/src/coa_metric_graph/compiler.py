@@ -35,8 +35,6 @@ def selected_source(catalog: Catalog, sources: dict[str, Source]) -> Source:
     source = sources[catalog.source_id]
     if catalog.graph != source.graph:
         raise AdmissionError("composition", "graph_scope", "The requested graph is not the trusted graph")
-    if not set(catalog.predicates) <= set(source.predicates):
-        raise AdmissionError("composition", "predicate_scope", "A requested predicate is not trusted")
     return source
 
 

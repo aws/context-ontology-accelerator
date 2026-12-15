@@ -11,7 +11,6 @@ it", evaluated per member (``member_key``), never per member-table row.
 from __future__ import annotations
 
 import sqlite3
-from dataclasses import replace
 
 import pytest
 import sqlglot
@@ -66,62 +65,81 @@ _BOUGHT = FragmentMetric(
 )
 
 
-def _city(v: str, polarity: Polarity = Polarity.INCLUDE) -> Condition:
-    return Condition(
-        FragmentMetric(name="attr:city", filters=(Filter("c.customer_city", Op.EQ, value=v),)), polarity=polarity
-    )
+def _city(v: str) -> FragmentMetric:
+    return FragmentMetric(name="attr:city", filters=(Filter("c.customer_city", Op.EQ, value=v),))
 
 
-def _bought(cat: str, polarity: Polarity = Polarity.INCLUDE, metric: FragmentMetric = _BOUGHT) -> Condition:
-    return Condition(metric, params={"category": cat}, polarity=polarity)
-
-
-def _run(*conditions: Condition, read: Read = Read.COUNT, space: MemberSpace = _SPACE, **call) -> tuple[str, list]:
-    r = compose(ResolvedCall(space=space, conditions=conditions, read=read, **call))
+def _run(*conditions: Condition, read: Read = Read.COUNT) -> list[tuple]:
+    r = compose(ResolvedCall(space=_SPACE, conditions=conditions, read=read))
     assert isinstance(r, ComposeOk), r
     db = sqlite3.connect(":memory:")
     db.executescript(_ROWS)
-    return r.sql, sorted(db.execute(sqlglot.transpile(r.sql, read="trino", write="sqlite")[0]).fetchall())
+    sql = sqlglot.transpile(r.sql, read="trino", write="sqlite")[0]
+    return sorted(db.execute(sql).fetchall())
 
 
-_COUNTED = replace(_BOUGHT, measures={"buyers": MetricMeasure("buyers", Agg.COUNT)})
-_EXCLUDE_TELEPHONY = _bought("telephony", Polarity.EXCLUDE)
+def _bought(cat: str, polarity: Polarity = Polarity.INCLUDE) -> Condition:
+    return Condition(_BOUGHT, params={"category": cat}, polarity=polarity)
 
 
-@pytest.mark.parametrize(
-    "conditions,call,expected",
-    [
-        pytest.param(
-            (_bought("watches"), _bought("telephony")), {}, [(1,)], id="conditions-in-different-rows-count-the-member"
-        ),
-        pytest.param((_bought("watches"),), {"read": Read.MEMBERS}, [("P1",), ("P2",)], id="members-are-people"),
-        pytest.param(
-            (_bought("watches"), _EXCLUDE_TELEPHONY), {"read": Read.MEMBERS}, [("P2",)], id="exclusion-across-rows"
-        ),
-        pytest.param(
-            (_city("rio"), _bought("watches")), {"read": Read.MEMBERS}, [("P1",)], id="attribute-is-person-level"
-        ),
-        pytest.param(
-            (_city("sao paulo", Polarity.EXCLUDE),),
-            {"read": Read.MEMBERS},
-            [("P3",)],
-            id="attribute-exclusion-null-safe-person-level",
-        ),
-        # The measure path once used its own row-level NOT EXISTS and kept P1 (telephony on another row).
-        pytest.param(
-            (_bought("watches", metric=_COUNTED), _EXCLUDE_TELEPHONY),
-            {"measure": "buyers"},
-            [(1,)],
-            id="measure-exclusion-is-person-level",
-        ),
-    ],
-)
-def test_conditions_hold_per_member_not_per_row(conditions, call, expected) -> None:
-    assert _run(*conditions, **call)[1] == expected
+def test_two_conditions_satisfied_in_different_rows_count_the_member() -> None:
+    # P1 bought watches and telephony in DIFFERENT orders (different customer rows).
+    assert _run(_bought("watches"), _bought("telephony")) == [(1,)]
+
+
+def test_members_read_returns_people_not_rows() -> None:
+    assert _run(_bought("watches"), read=Read.MEMBERS) == [("P1",), ("P2",)]
+
+
+def test_exclusion_applies_across_all_of_the_members_rows() -> None:
+    # "watches but not telephony": P1 bought telephony in another order → excluded; only P2.
+    assert _run(_bought("watches"), _bought("telephony", Polarity.EXCLUDE), read=Read.MEMBERS) == [("P2",)]
+
+
+def test_member_attribute_is_person_level() -> None:
+    # "in rio and bought watches": P1 has a rio row and a watches order (other row) → counted.
+    assert _run(Condition(_city("rio")), _bought("watches"), read=Read.MEMBERS) == [("P1",)]
+
+
+def test_attribute_exclusion_is_null_safe_and_person_level() -> None:
+    # "not in sao paulo": P1 has a sao paulo row → excluded; P3 only rio → kept.
+    assert _run(Condition(_city("sao paulo"), polarity=Polarity.EXCLUDE), read=Read.MEMBERS) == [("P3",)]
 
 
 def test_unique_member_rows_give_the_same_answers() -> None:
-    # Keyed on the join anchor, nobody bought both in one row: 0, with no self-join.
-    sql, rows = _run(_bought("watches"), _bought("telephony"), space=MemberSpace("customers", "c.customer_id"))
-    assert "customers c_k" not in sql
-    assert rows == [(0,)]
+    # Where the member table IS one row per member (key = join anchor), the existence form
+    # correlates directly on the key — same answers as the plain join.
+    space = MemberSpace(source_table="customers", member_key="c.customer_id")
+    r = compose(ResolvedCall(space=space, conditions=(_bought("watches"), _bought("telephony")), read=Read.COUNT))
+    assert isinstance(r, ComposeOk)
+    assert "customers c_k" not in r.sql  # no self-join when anchored on the member key
+    db = sqlite3.connect(":memory:")
+    db.executescript(_ROWS)
+    # per customer row, nobody bought both in one row → 0 (row-level members, by definition)
+    assert db.execute(sqlglot.transpile(r.sql, read="trino", write="sqlite")[0]).fetchall() == [(0,)]
+
+
+def test_exclusion_with_a_measure_is_also_person_level() -> None:
+    # "buyers count, watches but not telephony" with a measure: the measure path used its own
+    # row-level NOT EXISTS, so P1 (telephony on ANOTHER customer row) was kept → 2. An
+    # exclusion means the same thing on every path: the person has no telephony → only P2.
+    counted = FragmentMetric(
+        name=_BOUGHT.name,
+        joins=_BOUGHT.joins,
+        filters=_BOUGHT.filters,
+        parameters=_BOUGHT.parameters,
+        measures={"buyers": MetricMeasure("buyers", Agg.COUNT)},
+    )
+    include = Condition(counted, params={"category": "watches"})
+    r = compose(
+        ResolvedCall(
+            space=_SPACE,
+            conditions=(include, _bought("telephony", Polarity.EXCLUDE)),
+            read=Read.COUNT,
+            measure="buyers",
+        )
+    )
+    assert isinstance(r, ComposeOk), r
+    db = sqlite3.connect(":memory:")
+    db.executescript(_ROWS)
+    assert db.execute(sqlglot.transpile(r.sql, read="trino", write="sqlite")[0]).fetchall() == [(1,)]

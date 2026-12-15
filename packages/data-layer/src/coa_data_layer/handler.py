@@ -37,6 +37,7 @@ from coa_common.constants import (
     validate_query_text,
 )
 from coa_common.principal_keys import authorizer_groups
+from coa_common.runtime_session import SESSION_HEADER, runtime_session_id
 from coa_common.smithy_shapes import normalize_dimensions
 
 from coa_data_layer import contract
@@ -103,6 +104,8 @@ _GATEWAY_RESPONSE_MARGIN_S = 1.0
 _UNANCHORED_BUDGET_S = REST_TIMEOUT_MS / 1000 - _GATEWAY_RESPONSE_MARGIN_S
 # Time kept back from the Lambda's own timeout for the same.
 _LAMBDA_EXIT_MARGIN_S = 1.0
+_SESSION_CONFLICT_RETRIES = 3  # AgentCore's 409 while a caller's runtime session starts or stops
+_SESSION_CONFLICT_BACKOFF_S = 0.25  # doubled on each retry: 0.25, 0.5, 1 s
 _READ_CHUNK_BYTES = 64 * 1024
 # Deadline (time.monotonic()) for the current request's Context Manager call.
 _cm_call_deadline: ContextVar[float | None] = ContextVar("_cm_call_deadline", default=None)
@@ -230,17 +233,37 @@ def _invoke_context_manager(payload: dict, token: str) -> dict:
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {token}",
+            # The caller's own runtime session: a call without one starts a new microVM, cold, every time.
+            **({SESSION_HEADER: session} if (session := runtime_session_id(token)) else {}),
         },
         method="POST",
     )
-    # Sync customer path behind API Gateway: bounded by the request's budget and
-    # no retry by design — fail fast and let the client decide when to retry.
-    deadline = _cm_call_deadline.get()
-    remaining_s = _UNANCHORED_BUDGET_S if deadline is None else deadline - time.monotonic()
-    if remaining_s <= 0:
-        raise TimeoutError("REST budget spent before the Context Manager call")
-    raw = _read_within(req, remaining_s).decode("utf-8")
-    return _parse_first_sse_event(raw)
+    # Sync customer path behind API Gateway: bounded by the request's deadline and no retry by design - fail fast
+    # and let the client decide when to retry. The one exception is AgentCore's own 409
+    # (RetryableConflictException): the caller's runtime session is starting or stopping, a condition AgentCore
+    # documents as temporary. It is retried briefly while the deadline leaves room, so a call that names the
+    # caller's session never fails on it.
+    attempt = 0
+    while True:
+        deadline = _cm_call_deadline.get()
+        remaining_s = _UNANCHORED_BUDGET_S if deadline is None else deadline - time.monotonic()
+        if remaining_s <= 0:
+            raise TimeoutError("REST budget spent before the Context Manager call")
+        try:
+            raw = _read_within(req, remaining_s).decode("utf-8")
+            return _parse_first_sse_event(raw)
+        except HTTPError as exc:
+            delay = _SESSION_CONFLICT_BACKOFF_S * 2**attempt
+            retryable = (
+                exc.code == 409
+                and attempt < _SESSION_CONFLICT_RETRIES
+                and (deadline is None or deadline - time.monotonic() > delay + 1.0)
+            )
+            if not retryable:
+                raise
+            logger.info("context_manager_session_conflict_retry attempt=%d delay_s=%.2f", attempt + 1, delay)
+            time.sleep(delay)
+            attempt += 1
 
 
 def _error_response(status_code: int, message: str, *, error_type: str | None = None, **extra) -> dict:

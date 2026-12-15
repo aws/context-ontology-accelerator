@@ -14,7 +14,6 @@ import json
 import logging
 import socket
 
-import httpx
 import pytest
 import structlog
 from coa_common.label_language import LabelPreference
@@ -42,6 +41,7 @@ from .graph_tier1_fakes import (
     graph_source,
     registry,
 )
+from .metric_route_stub import route_client
 
 pytestmark = pytest.mark.unit
 
@@ -61,7 +61,7 @@ class _Harness:
     ) -> None:
         self.route = route or Route(answers=_answers())
         self.endpoint = endpoint or FakeEndpoint()
-        client = structured_request.EvaluateMetricsClient(API, transport=httpx.MockTransport(self.route))
+        client = route_client(self.route, API)
         # The caches' clock stands still: no test here is about expiry, and a slow runner must not expire them.
         labels = GraphLabelReader(registry(source), client_cache=client_cache(self.endpoint), time_fn=_frozen_clock)
         self.graph = GraphTier1(client, GraphCatalogReader(client, time_fn=_frozen_clock), labels)
@@ -131,10 +131,10 @@ class TestAnswered:
     async def test_a_grouped_answer_is_one_row_per_group(self):
         outcome = await _Harness().resolve(SAMPLES[5]["question"])
         assert _result(outcome)["resultRows"] == [
-            {"households.dma": "Hill Country", "member_count": 1},
-            {"households.dma": "Lakeside", "member_count": 2},
-            {"households.dma": "Metro East", "member_count": 1},
-            {"households.dma": "Metro West", "member_count": 2},
+            {"housemates.dma": "Hill Country", "member_count": 1},
+            {"housemates.dma": "Lakeside", "member_count": 2},
+            {"housemates.dma": "Metro East", "member_count": 1},
+            {"housemates.dma": "Metro West", "member_count": 2},
         ]
 
     async def test_the_routes_refusal_is_the_answer_not_a_guess(self):
@@ -147,7 +147,7 @@ class TestAnswered:
 class TestDeclined:
     async def test_a_decline_that_recognised_a_segment_carries_it_to_tier2(self):
         h = _Harness()
-        outcome = await h.resolve("How many households have a TikTok app affinity above 0.8?")
+        outcome = await h.resolve("How many housemates have a TikTok app affinity above 0.8?")
         assert outcome.response is None and outcome.recognised
         declined = outcome.declined
         assert declined.match_source == GRAPH_MATCH_SOURCE
@@ -179,20 +179,20 @@ class TestDeclined:
     async def test_a_named_grouping_decline_carries_its_code_in_the_trace(self):
         """Only a grouping decline adds 'code'; every other decline's detail is as frozen."""
         h = _Harness()
-        await h.resolve("How many households have YouTube above 0.8 but not (news above 0.5 or comedy above 0.5)?")
+        await h.resolve("How many housemates have YouTube above 0.8 but not (news above 0.5 or comedy above 0.5)?")
         assert (h.step().status, h.step().detail["code"]) == ("declined", "excluded_group_not_served")
         assert h.route.posted() == []
 
     async def test_the_decline_log_never_quotes_the_question(self, monkeypatch):
         """The reason quotes the question, so it stays in the caller's trace and out of the log."""
         h = _Harness()
-        events = await _declined_events(h, monkeypatch, "How many households have a Zyxwerty app affinity above 0.8?")
+        events = await _declined_events(h, monkeypatch, "How many housemates have a Zyxwerty app affinity above 0.8?")
         assert [e.get("code") for e in events] == ["unnamed"]
         assert all("zyxwerty" not in str(value).lower() for event in events for value in event.values())
         assert "zyxwerty" in h.step().detail["reason"].lower()
 
     async def test_a_named_grouping_decline_logs_its_code(self, monkeypatch):
-        question = "How many households have YouTube above 0.8 but not (news above 0.5 or comedy above 0.5)?"
+        question = "How many housemates have YouTube above 0.8 but not (news above 0.5 or comedy above 0.5)?"
         events = await _declined_events(_Harness(), monkeypatch, question)
         assert [e.get("code") for e in events] == ["excluded_group_not_served"]
 
@@ -274,7 +274,7 @@ async def test_examples_page_passes_the_requested_bound_to_the_engine():
     members = [{"kind": "RDF_IRI", "value": "urn:member:0"}]
     h.route.answers[json.dumps(call, sort_keys=True)] = (200, {"status": "ok", "members": members})
     result = _result(
-        await h.resolve("Give me 2 examples of households with a YouTube app affinity above 0.8", maxResults=1)
+        await h.resolve("Give me 2 examples of housemates with a YouTube app affinity above 0.8", maxResults=1)
     )
     assert h.route.posted() == [call]
     assert result["resultRows"] == [{"member": members[0]}]
@@ -291,7 +291,7 @@ async def test_examples_use_a_deterministic_sample_instead_of_complete_cohort_ad
     h.route.answers[json.dumps(call, sort_keys=True)] = (200, {"status": "ok", "members": members})
 
     result = _result(
-        await h.resolve("Give me 2 examples of households with a YouTube app affinity above 0.8", maxResults=100)
+        await h.resolve("Give me 2 examples of housemates with a YouTube app affinity above 0.8", maxResults=100)
     )
 
     assert h.route.posted() == [call]
@@ -313,12 +313,11 @@ async def test_example_call_executes_with_a_real_metric_graph_source_bound_below
         id="graph",
         dataset_path="graph.nt",
         graph="https://example.test/graph",
-        predicates=(),
         max_rows=20,
         timeout_seconds=10.0,
     )
 
-    result = _result(await h.resolve("Give me 2 examples of households with a YouTube app affinity above 0.8"))
+    result = _result(await h.resolve("Give me 2 examples of housemates with a YouTube app affinity above 0.8"))
     _, _, _, bound = measure_members.members_request(h.route.posted()[0], source)
 
     assert h.route.posted() == [call]
@@ -341,12 +340,11 @@ async def test_example_call_preserves_the_hundred_member_compatibility_cap():
         id="graph",
         dataset_path="graph.nt",
         graph="https://example.test/graph",
-        predicates=(),
         max_rows=100,
         timeout_seconds=10.0,
     )
 
-    result = _result(await h.resolve("Give me 150 examples of households with a YouTube app affinity above 0.8"))
+    result = _result(await h.resolve("Give me 150 examples of housemates with a YouTube app affinity above 0.8"))
     _, _, _, bound = measure_members.members_request(h.route.posted()[0], source)
 
     assert h.route.posted() == [call]
@@ -363,13 +361,13 @@ async def test_graph_preset_before_value_applies_its_threshold():
     segment = body["segments"][0]
     segment["presets"] = {"fans of": {"minScore": "0.8"}}
     h = _Harness(Route(catalog=body))
-    await h.resolve("how many households are fans of YouTube?")
+    await h.resolve("how many housemates are fans of YouTube?")
     assert h.route.posted() == [SAMPLES[0]["request"]]
 
 
 async def test_graph_unregistered_qualifier_preserves_the_whole_question():
     h = _Harness()
-    await h.resolve("how many households are YouTube dads with sports affinity?")
+    await h.resolve("how many housemates are YouTube dads with sports affinity?")
     assert not h.route.posted()
 
 
@@ -381,18 +379,18 @@ async def test_a_graph_preset_cannot_swallow_a_negation():
     body = deepcopy(CATALOG_BODY)
     body["segments"][0]["presets"] = {"fans without": {"minScore": "0.8"}}
     h = _Harness(Route(catalog=body))
-    await h.resolve("how many households are fans without YouTube?")
+    await h.resolve("how many housemates are fans without YouTube?")
     assert not h.route.posted()
 
 
 async def test_natural_language_governed_graph_hop_uses_the_configured_budget(monkeypatch):
-    monkeypatch.setenv("QUERY_INTEGRATION_TIMEOUT_S", "60")
+    monkeypatch.setenv(structured_request.ROUTE_SECONDS_ENV, "60")
     h = _Harness()
     req = InvokeRequest(query=SAMPLES[0]["question"], namespace=NAMESPACE)
     outcome = await h.graph.resolve(req, TOKEN, TraceCollector(), deadline=Deadline(budget_s=105))
     assert outcome.response is not None
     (post,) = [request for request in h.route.requests if request.method == "POST"]
-    assert post.extensions["timeout"]["read"] == 61
+    assert post.extensions["timeout"]["read"] == 60
     assert post.headers["authorization"] == TOKEN
 
 
@@ -413,7 +411,7 @@ async def test_show_me_a_member_uses_the_authored_preset_and_returns_one_example
     }
     members = [{"kind": "RDF_IRI", "value": "urn:member:0"}]
     h.route.answers[json.dumps(call, sort_keys=True)] = (200, {"status": "ok", "members": members})
-    result = _result(await h.resolve(f"{request_prefix} household that watches sports"))
+    result = _result(await h.resolve(f"{request_prefix} housemate that watches sports"))
     assert h.route.posted() == [call]
     assert result["resultRows"] == [{"member": members[0]}]
     assert not result["partial"]
@@ -436,7 +434,7 @@ async def test_singular_example_keeps_its_answer_when_the_consumer_returns_extra
     members = [{"kind": "RDF_IRI", "value": f"urn:member:{n}"} for n in range(3)]
     h.route.answers[json.dumps(call, sort_keys=True)] = (200, {"status": "ok", "members": members})
 
-    result = _result(await h.resolve("Show me a household that watches sports"))
+    result = _result(await h.resolve("Show me a housemate that watches sports"))
 
     assert h.route.posted() == [call]
     assert result["resultRows"] == [{"member": members[0]}]
@@ -447,9 +445,9 @@ async def test_singular_example_keeps_its_answer_when_the_consumer_returns_extra
 @pytest.mark.parametrize(
     "question",
     [
-        "Show me a household that watches sports",  # The fixture declares no such preset.
+        "Show me a housemate that watches sports",  # The fixture declares no such preset.
         "Show me a winner with YouTube above 0.8",  # The named subject is not a catalog entity.
-        "Show me a household with YouTube above 0.8 ranked by score",
+        "Show me a housemate with YouTube above 0.8 ranked by score",
     ],
 )
 async def test_singular_example_preserves_the_subject_and_qualifiers(question):

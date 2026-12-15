@@ -24,6 +24,8 @@ from coa_serve.tier1.value_index import SqlValueIndex
 from coa_serve.tier2.cedar_authorizer import NullCedarAuthorizer
 from coa_serve.tier2.sql_firewall import SQLFirewall
 
+from .metric_route_stub import route_client
+
 pytestmark = pytest.mark.unit
 
 
@@ -72,6 +74,29 @@ async def test_schema_rights_still_apply_to_an_explicit_preview():
     executor.execute.assert_not_awaited()
 
 
+@pytest.mark.parametrize("options", [{"tierOverride": 3}, {"mode": "deep-reasoning"}])
+async def test_preview_for_retrieval_only_modes_does_not_enter_reasoning_loop(options):
+    service, executor, knowledge, structured = orchestrator()
+    req = InvokeRequest(query="orders", namespace="orders", options={"execute": False, **options})
+    result = (await service.resolve(req)).result
+    assert result.result_rows is None and result.metadata["previewReason"]
+    executor.execute.assert_not_awaited()
+    knowledge.resolve.assert_not_awaited()
+    structured.resolve.assert_not_awaited()
+
+
+async def test_preview_tier2_generates_nothing_without_execution():
+    # Tier 2 writes its statement through checks and a model call that may read the source: a preview skips it.
+    service, executor, knowledge, structured = orchestrator()
+    req = InvokeRequest(query="orders", namespace="orders", options={"execute": False, "tierOverride": 2})
+    result = (await service.resolve(req)).result
+    assert result.result_rows is None and result.metadata["previewReason"]
+    assert result.query_used is None and result.sparql_generated is None
+    executor.execute.assert_not_awaited()
+    knowledge.resolve.assert_not_awaited()
+    structured.resolve.assert_not_awaited()
+
+
 @pytest.mark.parametrize("language,field", [("SQL", "query_used"), ("SPARQL", "sparql_generated")])
 async def test_structured_preview_compiles_with_caller_token(language, field):
     seen = []
@@ -80,7 +105,7 @@ async def test_structured_preview_compiles_with_caller_token(language, field):
         seen.append((request.url.path, request.headers["authorization"], request.content))
         return httpx.Response(200, json={"status": "ok", "language": language, "query": "generated"})
 
-    client = structured_request.EvaluateMetricsClient("https://metric.example.test/", httpx.MockTransport(respond))
+    client = route_client(respond, "https://metric.example.test/")
     req = InvokeRequest(query="orders", namespace="orders", options={"execute": False})
     result = (
         await structured_request.resolve(
@@ -92,27 +117,37 @@ async def test_structured_preview_compiles_with_caller_token(language, field):
     assert result.metadata["preview"] == "first-generated"
 
 
-async def test_known_graph_cohort_previews_without_label_or_answer_execution():
-    from .graph_tier1_fakes import Route
-    from .test_graph_fixed_cohorts import _catalog
-    from .test_graph_tier1_route import _Harness
+async def test_cold_governed_preview_uses_authored_values_without_reading_or_poisoning_the_catalog():
+    from coa_serve.tier1.governed_route import GovernedCatalogReader, GovernedTier1
+    from coa_serve.tier1.matcher.spacy import SpacyMatcher
+    from coa_serve.trace import TraceCollector
 
-    class CompileRoute(Route):
-        def __call__(self, request):
-            if request.method == "POST":
-                self.requests.append(request)
-                assert request.url.path.endswith("/evaluate-metrics/compile")
-                return httpx.Response(200, json={"status": "ok", "language": "SPARQL", "query": "compiled statement"})
-            return super().__call__(request)
+    from .test_governed_route import API, NS, TOKEN, _body
 
-    route = CompileRoute(catalog=_catalog())
-    harness = _Harness(route)
-    result = await harness.resolve(
-        "how many households love reality", execute=False, includeDebugInfo=True, tierOverride=1
-    )
+    body = _body(False)
+    paths = []
+
+    def respond(request):
+        paths.append(request.url.path)
+        assert request.headers["authorization"] == TOKEN
+        if request.method == "GET":
+            return httpx.Response(200, json=body)
+        assert request.url.path.endswith("/evaluate-metrics/compile")
+        return httpx.Response(200, json={"status": "ok", "language": "SPARQL", "query": "compiled statement"})
+
+    client = route_client(respond, API)
+    values = AsyncMock()
+    reader = GovernedCatalogReader(client, values)
+    route = GovernedTier1(client, reader, SpacyMatcher())
+    request = InvokeRequest(query="how many customers bought jazz", namespace=NS, options={"execute": False})
+    result = await route.resolve(request, TOKEN, TraceCollector(), include_sql=True, include_sparql=True)
     assert result.response.result.sparql_generated == "compiled statement"
     assert result.response.result.result_rows is None
-    assert len(route.posted()) == 1 and harness.endpoint.queries == []
+    values.values.assert_not_awaited()
+    values.values.return_value = ({}, True)
+    await reader.read(NS, TOKEN, None)
+    # The decoded catalog is kept apart from the views, so the read after the preview is not a second catalog call.
+    assert [p.rsplit("/", 1)[-1] for p in paths] == ["catalog", "compile"]
 
 
 @pytest.mark.parametrize(("status", "compiled"), [("shipped", True), ("pending", False)])

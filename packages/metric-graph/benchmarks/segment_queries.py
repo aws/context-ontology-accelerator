@@ -19,7 +19,7 @@ from typing import cast
 
 import pyoxigraph
 import structlog
-from households import Inputs, cases, write_inputs
+from housemates import Inputs, cases, write_inputs
 from pydantic import BaseModel, Field
 
 from coa_metric_graph import measure_compiler, measure_runtime
@@ -41,7 +41,7 @@ class Timing(BaseModel):
 class Rung(BaseModel):
     """One scale or density experiment on a fresh store."""
 
-    households: int
+    housemates: int
     density: int
     triples: int
     load_seconds: float
@@ -197,14 +197,14 @@ def time_query(store: pyoxigraph.Store, label: str, shape: str, query: str) -> T
     )
 
 
-def run_rung(directory: Path, base: Path, households: int, density: int) -> Rung:
+def run_rung(directory: Path, base: Path, housemates: int, density: int) -> Rung:
     """Load a fresh disk-backed store, compare all results and remove owned synthetic stores."""
     if directory.exists():
         raise ValueError(f"Refusing an existing rung directory: {directory}")
     resource_check()
     store: pyoxigraph.Store | None = None
     try:
-        inputs = write_inputs(directory, households, density)
+        inputs = write_inputs(directory, housemates, density)
         old, new = base_queries(base, inputs), compiled_queries(inputs)
         if old.keys() != new.keys() or any(old[name] == new[name] for name in old):
             raise ValueError("Missing cases or unchanged query shapes")
@@ -225,14 +225,14 @@ def run_rung(directory: Path, base: Path, households: int, density: int) -> Rung
             timings.extend((before, after))
             LOG.info(
                 "benchmark_query",
-                households=households,
+                housemates=housemates,
                 density=density,
                 query=name,
                 base_seconds=before.median_seconds,
                 inline_seconds=after.median_seconds,
             )
         return Rung(
-            households=households,
+            housemates=housemates,
             density=density,
             triples=inputs.triples,
             load_seconds=elapsed,
@@ -247,7 +247,7 @@ def run_rung(directory: Path, base: Path, households: int, density: int) -> Rung
         store_path = directory / "store"
         if store_path.exists():
             shutil.rmtree(store_path)
-        (directory / "households.trig").unlink(missing_ok=True)
+        (directory / "housemates.trig").unlink(missing_ok=True)
 
 
 def write_report(directory: Path, report: Report) -> None:
@@ -270,14 +270,14 @@ def write_report(directory: Path, report: Report) -> None:
         "One warm query precedes five measured, fully consumed queries; medians are wall seconds.",
         "All old/new result cells agree. Synthetic stores are deleted after each rung.",
         "",
-        "| Households | Affinities/household | Triples | Query | Base seconds | Inline seconds | Base/inline |",
+        "| Housemates | Affinities/housemate | Triples | Query | Base seconds | Inline seconds | Base/inline |",
         "| ---: | ---: | ---: | --- | ---: | ---: | ---: |",
     ]
     for rung in report.rungs:
         for before, after in zip(rung.timings[::2], rung.timings[1::2], strict=True):
             ratio = before.median_seconds / after.median_seconds
             table.append(
-                f"| {rung.households:,} | {rung.density} | {rung.triples:,} | {before.label} | "
+                f"| {rung.housemates:,} | {rung.density} | {rung.triples:,} | {before.label} | "
                 f"{before.median_seconds:.6f} | {after.median_seconds:.6f} | {ratio:.2f} |"
             )
     (directory / "BENCHMARK.md").write_text("\n".join(table) + "\n")
@@ -297,7 +297,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.mode == "queries":
         d = args.directory
-        inputs = Inputs(d / "households.trig", d / "segments.yaml", d / "sources.json", d / "measures.json", 0)
+        inputs = Inputs(d / "housemates.trig", d / "segments.yaml", d / "sources.json", d / "measures.json", 0)
         sys.stdout.write(json.dumps(compiled_queries(inputs)) + "\n")
         return
     args.output.mkdir(parents=True, exist_ok=True)
@@ -316,8 +316,8 @@ def main() -> None:
     settings = [(size, 1) for size in args.sizes] + [
         (args.sizes[0], density) for density in args.densities if density != 1
     ]
-    for households, density in settings:
-        report.rungs.append(run_rung(args.output / f"data-{households}-{density}", args.base, households, density))
+    for housemates, density in settings:
+        report.rungs.append(run_rung(args.output / f"data-{housemates}-{density}", args.base, housemates, density))
         write_report(args.output, report)
     if not report.rungs or len(report.rungs) != len(settings):
         raise ValueError("Zero or short benchmark")

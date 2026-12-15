@@ -41,7 +41,7 @@ UNLISTED = {"segment": "appAffinity", "params": {"app": f"{IRI}app/netflix", "mi
 
 
 def _count(segments: list[dict[str, Any]]) -> dict[str, Any]:
-    return {"entity": "household", "read": "count", "segments": segments, "segmentLogic": "AND"}
+    return {"entity": "housemate", "read": "count", "segments": segments, "segmentLogic": "AND"}
 
 
 def _recorded(tmp_path: Path, call: dict[str, Any]) -> tuple[dict[str, Any], list[tuple[str, str, str]]]:

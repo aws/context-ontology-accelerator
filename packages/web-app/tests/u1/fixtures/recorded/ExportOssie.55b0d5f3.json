@@ -1,0 +1,98 @@
+{
+  "operationId": "ExportOssie",
+  "pathTemplate": "/namespaces/{namespaceId}/export-ossie",
+  "method": "GET",
+  "path": "/namespaces/55b0d5f3-72aa-4c02-850f-901ccb2140b0/export-ossie",
+  "query": {},
+  "status": 200,
+  "contentType": "application/json",
+  "body": {
+    "content": "{\n  \"version\": \"0.2.0.dev0\",\n  \"name\": \"55b0d5f3-72aa-4c02-850f-901ccb2140b0\",\n  \"datasets\": [\n    {\n      \"name\": \"app_scores\",\n      \"source\": \"app_scores\",\n      \"primary_key\": [\n        \"housemate_id\",\n        \"target\"\n      ],\n      \"fields\": [\n        {\n          \"name\": \"housemate_id\",\n          \"expression\": {\n            \"dialects\": [\n              {\n                \"dialect\": \"ANSI_SQL\",\n                \"expression\": \"housemate_id\"\n              }\n            ]\n          },\n          \"datatype\": \"String\"\n        },\n        {\n          \"name\": \"target\",\n          \"expression\": {\n            \"dialects\": [\n              {\n                \"dialect\": \"ANSI_SQL\",\n                \"expression\": \"target\"\n              }\n            ]\n          },\n          \"datatype\": \"String\"\n        },\n        {\n          \"name\": \"score\",\n          \"expression\": {\n            \"dialects\": [\n              {\n                \"dialect\": \"ANSI_SQL\",\n                \"expression\": \"score\"\n              }\n            ]\n          },\n          \"datatype\": \"Decimal\"\n        }\n      ],\n      \"custom_extensions\": [\n        {\n          \"vendor_name\": \"COA\",\n          \"data\": \"{\\\"dataSourceId\\\": \\\"db80f0f1-61a6-45a6-89d5-1b6071b55449\\\", \\\"sourceKind\\\": \\\"table\\\"}\"\n        }\n      ]\n    },\n    {\n      \"name\": \"brand_scores\",\n      \"source\": \"brand_scores\",\n      \"primary_key\": [\n        \"housemate_id\",\n        \"target\"\n      ],\n      \"fields\": [\n        {\n          \"name\": \"housemate_id\",\n          \"expression\": {\n            \"dialects\": [\n              {\n                \"dialect\": \"ANSI_SQL\",\n                \"expression\": \"housemate_id\"\n              }\n            ]\n          },\n          \"datatype\": \"String\"\n        },\n        {\n          \"name\": \"target\",\n          \"expression\": {\n            \"dialects\": [\n              {\n                \"dialect\": \"ANSI_SQL\",\n                \"expression\": \"target\"\n              }\n            ]\n          },\n          \"datatype\": \"String\"\n        },\n        {\n          \"name\": \"score\",\n          \"expression\": {\n            \"dialects\": [\n              {\n                \"dialect\": \"ANSI_SQL\",\n                \"expression\": \"score\"\n              }\n            ]\n          },\n          \"datatype\": \"Decimal\"\n        }\n      ],\n      \"custom_extensions\": [\n        {\n          \"vendor_name\": \"COA\",\n          \"data\": \"{\\\"dataSourceId\\\": \\\"db80f0f1-61a6-45a6-89d5-1b6071b55449\\\", \\\"sourceKind\\\": \\\"table\\\"}\"\n        }\n      ]\n    },\n    {\n      \"name\": \"genre_scores\",\n      \"source\": \"genre_scores\",\n      \"primary_key\": [\n        \"housemate_id\",\n        \"target\"\n      ],\n      \"fields\": [\n        {\n          \"name\": \"housemate_id\",\n          \"expression\": {\n            \"dialects\": [\n              {\n                \"dialect\": \"ANSI_SQL\",\n                \"expression\": \"housemate_id\"\n              }\n            ]\n          },\n          \"datatype\": \"String\"\n        },\n        {\n          \"name\": \"target\",\n          \"expression\": {\n            \"dialects\": [\n              {\n                \"dialect\": \"ANSI_SQL\",\n                \"expression\": \"target\"\n              }\n            ]\n          },\n          \"datatype\": \"String\"\n        },\n        {\n          \"name\": \"score\",\n          \"expression\": {\n            \"dialects\": [\n              {\n                \"dialect\": \"ANSI_SQL\",\n                \"expression\": \"score\"\n              }\n            ]\n          },\n          \"datatype\": \"Decimal\"\n        }\n      ],\n      \"custom_extensions\": [\n        {\n          \"vendor_name\": \"COA\",\n          \"data\": \"{\\\"dataSourceId\\\": \\\"db80f0f1-61a6-45a6-89d5-1b6071b55449\\\", \\\"sourceKind\\\": \\\"table\\\"}\"\n        }\n      ]\n    },\n    {\n      \"name\": \"housemates\",\n      \"source\": \"housemates\",\n      \"primary_key\": [\n        \"housemate_id\"\n      ],\n      \"fields\": [\n        {\n          \"name\": \"housemate_id\",\n          \"expression\": {\n            \"dialects\": [\n              {\n                \"dialect\": \"ANSI_SQL\",\n                \"expression\": \"housemate_id\"\n              }\n            ]\n          },\n          \"datatype\": \"String\"\n        },\n        {\n          \"name\": \"dma\",\n          \"expression\": {\n            \"dialects\": [\n              {\n                \"dialect\": \"ANSI_SQL\",\n                \"expression\": \"dma\"\n              }\n            ]\n          },\n          \"datatype\": \"String\",\n          \"dimension\": {\n            \"is_time\": false\n          }\n        }\n      ],\n      \"custom_extensions\": [\n        {\n          \"vendor_name\": \"COA\",\n          \"data\": \"{\\\"dataSourceId\\\": \\\"db80f0f1-61a6-45a6-89d5-1b6071b55449\\\", \\\"entity\\\": {\\\"dimensions\\\": [\\\"housemates.dma\\\"], \\\"entityId\\\": \\\"housemate\\\", \\\"identity\\\": {\\\"dataset\\\": \\\"housemates\\\", \\\"key\\\": [\\\"housemate_id\\\"], \\\"kind\\\": \\\"SQL_KEY\\\"}, \\\"matching\\\": {\\\"numeric\\\": [], \\\"subject\\\": []}, \\\"name\\\": \\\"housemate\\\"}, \\\"sourceKind\\\": \\\"table\\\"}\"\n        }\n      ]\n    },\n    {\n      \"name\": \"network_scores\",\n      \"source\": \"network_scores\",\n      \"primary_key\": [\n        \"housemate_id\",\n        \"target\"\n      ],\n      \"fields\": [\n        {\n          \"name\": \"housemate_id\",\n          \"expression\": {\n            \"dialects\": [\n              {\n                \"dialect\": \"ANSI_SQL\",\n                \"expression\": \"housemate_id\"\n              }\n            ]\n          },\n          \"datatype\": \"String\"\n        },\n        {\n          \"name\": \"target\",\n          \"expression\": {\n            \"dialects\": [\n              {\n                \"dialect\": \"ANSI_SQL\",\n                \"expression\": \"target\"\n              }\n            ]\n          },\n          \"datatype\": \"String\"\n        },\n        {\n          \"name\": \"score\",\n          \"expression\": {\n            \"dialects\": [\n              {\n                \"dialect\": \"ANSI_SQL\",\n                \"expression\": \"score\"\n              }\n            ]\n          },\n          \"datatype\": \"Decimal\"\n        }\n      ],\n      \"custom_extensions\": [\n        {\n          \"vendor_name\": \"COA\",\n          \"data\": \"{\\\"dataSourceId\\\": \\\"db80f0f1-61a6-45a6-89d5-1b6071b55449\\\", \\\"sourceKind\\\": \\\"table\\\"}\"\n        }\n      ]\n    }\n  ],\n  \"relationships\": [\n    {\n      \"name\": \"app_scores_to_housemates\",\n      \"from\": \"app_scores\",\n      \"to\": \"housemates\",\n      \"from_columns\": [\n        \"housemate_id\"\n      ],\n      \"to_columns\": [\n        \"housemate_id\"\n      ]\n    },\n    {\n      \"name\": \"brand_scores_to_housemates\",\n      \"from\": \"brand_scores\",\n      \"to\": \"housemates\",\n      \"from_columns\": [\n        \"housemate_id\"\n      ],\n      \"to_columns\": [\n        \"housemate_id\"\n      ]\n    },\n    {\n      \"name\": \"genre_scores_to_housemates\",\n      \"from\": \"genre_scores\",\n      \"to\": \"housemates\",\n      \"from_columns\": [\n        \"housemate_id\"\n      ],\n      \"to_columns\": [\n        \"housemate_id\"\n      ]\n    },\n    {\n      \"name\": \"network_scores_to_housemates\",\n      \"from\": \"network_scores\",\n      \"to\": \"housemates\",\n      \"from_columns\": [\n        \"housemate_id\"\n      ],\n      \"to_columns\": [\n        \"housemate_id\"\n      ]\n    }\n  ],\n  \"custom_extensions\": [\n    {\n      \"vendor_name\": \"COA\",\n      \"data\": \"{\\\"formatVersion\\\": 1, \\\"segments\\\": [{\\\"absence\\\": \\\"no_row_or_edge\\\", \\\"body\\\": {\\\"sql\\\": {\\\"predicate\\\": {\\\"all\\\": [{\\\"field\\\": \\\"target\\\", \\\"op\\\": \\\"EQ\\\", \\\"value\\\": {\\\"param\\\": \\\"app\\\"}}, {\\\"field\\\": \\\"score\\\", \\\"op\\\": \\\"GT\\\", \\\"value\\\": {\\\"param\\\": \\\"minScore\\\"}}]}}}, \\\"name\\\": \\\"appAffinity\\\", \\\"parameters\\\": [{\\\"allowedValues\\\": [\\\"https://example.test/affinity/id/app/shortclips\\\", \\\"https://example.test/affinity/id/app/streamflix\\\", \\\"https://example.test/affinity/id/app/youstream\\\", \\\"https://example.test/affinity/id/app/youstream_tv\\\"], \\\"name\\\": \\\"app\\\", \\\"operator\\\": \\\"=\\\", \\\"type\\\": \\\"enum\\\"}, {\\\"default\\\": \\\"0.5\\\", \\\"maximum\\\": \\\"1\\\", \\\"minimum\\\": \\\"0\\\", \\\"name\\\": \\\"minScore\\\", \\\"operator\\\": \\\">\\\", \\\"type\\\": \\\"number\\\"}], \\\"presets\\\": {}, \\\"scope\\\": {\\\"dataset\\\": \\\"app_scores\\\"}, \\\"segmentId\\\": \\\"appAffinity\\\"}, {\\\"absence\\\": \\\"no_row_or_edge\\\", \\\"body\\\": {\\\"sql\\\": {\\\"predicate\\\": {\\\"all\\\": [{\\\"field\\\": \\\"target\\\", \\\"op\\\": \\\"EQ\\\", \\\"value\\\": {\\\"param\\\": \\\"brand\\\"}}, {\\\"field\\\": \\\"score\\\", \\\"op\\\": \\\"GT\\\", \\\"value\\\": {\\\"param\\\": \\\"minScore\\\"}}]}}}, \\\"name\\\": \\\"brandAffinity\\\", \\\"parameters\\\": [{\\\"allowedValues\\\": [\\\"https://example.test/affinity/id/brand/chatgpt_ad\\\", \\\"https://example.test/affinity/id/brand/citycars\\\", \\\"https://example.test/affinity/id/brand/runfast_shoes\\\"], \\\"name\\\": \\\"brand\\\", \\\"operator\\\": \\\"=\\\", \\\"type\\\": \\\"enum\\\"}, {\\\"default\\\": \\\"0.5\\\", \\\"maximum\\\": \\\"1\\\", \\\"minimum\\\": \\\"0\\\", \\\"name\\\": \\\"minScore\\\", \\\"operator\\\": \\\">\\\", \\\"type\\\": \\\"number\\\"}], \\\"presets\\\": {}, \\\"scope\\\": {\\\"dataset\\\": \\\"brand_scores\\\"}, \\\"segmentId\\\": \\\"brandAffinity\\\"}, {\\\"absence\\\": \\\"no_row_or_edge\\\", \\\"body\\\": {\\\"sql\\\": {\\\"predicate\\\": {\\\"all\\\": [{\\\"field\\\": \\\"target\\\", \\\"op\\\": \\\"EQ\\\", \\\"value\\\": {\\\"param\\\": \\\"genre\\\"}}, {\\\"field\\\": \\\"score\\\", \\\"op\\\": \\\"GT\\\", \\\"value\\\": {\\\"param\\\": \\\"minScore\\\"}}]}}}, \\\"name\\\": \\\"genreAffinity\\\", \\\"parameters\\\": [{\\\"allowedValues\\\": [\\\"https://example.test/affinity/id/genre/comedy\\\", \\\"https://example.test/affinity/id/genre/drama\\\", \\\"https://example.test/affinity/id/genre/news\\\", \\\"https://example.test/affinity/id/genre/sports\\\"], \\\"name\\\": \\\"genre\\\", \\\"operator\\\": \\\"=\\\", \\\"type\\\": \\\"enum\\\"}, {\\\"default\\\": \\\"0.5\\\", \\\"maximum\\\": \\\"1\\\", \\\"minimum\\\": \\\"0\\\", \\\"name\\\": \\\"minScore\\\", \\\"operator\\\": \\\">\\\", \\\"type\\\": \\\"number\\\"}], \\\"presets\\\": {}, \\\"scope\\\": {\\\"dataset\\\": \\\"genre_scores\\\"}, \\\"segmentId\\\": \\\"genreAffinity\\\"}, {\\\"absence\\\": \\\"no_row_or_edge\\\", \\\"body\\\": {\\\"sql\\\": {\\\"predicate\\\": {\\\"all\\\": [{\\\"field\\\": \\\"target\\\", \\\"op\\\": \\\"EQ\\\", \\\"value\\\": {\\\"param\\\": \\\"network\\\"}}, {\\\"field\\\": \\\"score\\\", \\\"op\\\": \\\"GT\\\", \\\"value\\\": {\\\"param\\\": \\\"minScore\\\"}}]}}}, \\\"name\\\": \\\"networkAffinity\\\", \\\"parameters\\\": [{\\\"allowedValues\\\": [\\\"https://example.test/affinity/id/network/dramahouse\\\", \\\"https://example.test/affinity/id/network/newsone\\\", \\\"https://example.test/affinity/id/network/sportsnet\\\"], \\\"name\\\": \\\"network\\\", \\\"operator\\\": \\\"=\\\", \\\"type\\\": \\\"enum\\\"}, {\\\"default\\\": \\\"0.5\\\", \\\"maximum\\\": \\\"1\\\", \\\"minimum\\\": \\\"0\\\", \\\"name\\\": \\\"minScore\\\", \\\"operator\\\": \\\">\\\", \\\"type\\\": \\\"number\\\"}], \\\"presets\\\": {}, \\\"scope\\\": {\\\"dataset\\\": \\\"network_scores\\\"}, \\\"segmentId\\\": \\\"networkAffinity\\\"}], \\\"sources\\\": [{\\\"dataSourceId\\\": \\\"db80f0f1-61a6-45a6-89d5-1b6071b55449\\\", \\\"name\\\": \\\"affinity-demo-glue\\\", \\\"sourceSubType\\\": \\\"GLUE_DATABASE\\\"}]}\"\n    }\n  ]\n}\n",
+    "conversions": [],
+    "losses": [
+      {
+        "object": "dataset:housemates",
+        "path": "entity",
+        "reason": "extension_only",
+        "message": "entity has no native Ossie form; carried in the COA extension"
+      },
+      {
+        "object": "metric:appAffinity",
+        "path": "record",
+        "reason": "fragment_metric",
+        "message": "a metric of the legacy metric store, not of the governed model; export them with Export OSI (OSI 1.0), which reads the legacy metric store"
+      },
+      {
+        "object": "metric:brandAffinity",
+        "path": "record",
+        "reason": "fragment_metric",
+        "message": "a metric of the legacy metric store, not of the governed model; export them with Export OSI (OSI 1.0), which reads the legacy metric store"
+      },
+      {
+        "object": "metric:demo_housemates_0936",
+        "path": "record",
+        "reason": "legacy_metric",
+        "message": "a metric of the legacy metric store, not of the governed model; export them with Export OSI (OSI 1.0), which reads the legacy metric store"
+      },
+      {
+        "object": "metric:genreAffinity",
+        "path": "record",
+        "reason": "fragment_metric",
+        "message": "a metric of the legacy metric store, not of the governed model; export them with Export OSI (OSI 1.0), which reads the legacy metric store"
+      },
+      {
+        "object": "metric:networkAffinity",
+        "path": "record",
+        "reason": "fragment_metric",
+        "message": "a metric of the legacy metric store, not of the governed model; export them with Export OSI (OSI 1.0), which reads the legacy metric store"
+      },
+      {
+        "object": "metric:demo_avg_youstream_beta",
+        "path": "record",
+        "reason": "legacy_metric",
+        "message": "a metric of the legacy metric store, not of the governed model; export them with Export OSI (OSI 1.0), which reads the legacy metric store"
+      },
+      {
+        "object": "metric:demo_avg_youstream_comedy_not_news_gamma",
+        "path": "record",
+        "reason": "legacy_metric",
+        "message": "a metric of the legacy metric store, not of the governed model; export them with Export OSI (OSI 1.0), which reads the legacy metric store"
+      },
+      {
+        "object": "metric:demo_housemates_alpha",
+        "path": "record",
+        "reason": "legacy_metric",
+        "message": "a metric of the legacy metric store, not of the governed model; export them with Export OSI (OSI 1.0), which reads the legacy metric store"
+      },
+      {
+        "object": "segment:appAffinity",
+        "path": "segment",
+        "reason": "extension_only",
+        "message": "segment carried only in the COA extension"
+      },
+      {
+        "object": "segment:brandAffinity",
+        "path": "segment",
+        "reason": "extension_only",
+        "message": "segment carried only in the COA extension"
+      },
+      {
+        "object": "segment:genreAffinity",
+        "path": "segment",
+        "reason": "extension_only",
+        "message": "segment carried only in the COA extension"
+      },
+      {
+        "object": "segment:networkAffinity",
+        "path": "segment",
+        "reason": "extension_only",
+        "message": "segment carried only in the COA extension"
+      }
+    ]
+  },
+  "provenance": {
+    "source": "coa-dev, read-only GET as the demo user",
+    "deployedHead": "c493211f1",
+    "recordedAt": "20261025T051854Z"
+  }
+}

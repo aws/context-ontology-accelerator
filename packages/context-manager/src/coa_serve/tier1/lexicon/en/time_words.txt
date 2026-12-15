@@ -1,0 +1,73 @@
+# When or how often a fact held, as the model-path check reads a question (it fails closed): a question holding one
+# is answered only when the model's call accounts for it. Exempt: a word of the call's own metric or value, "each" /
+# "per" / "every" before the group-by dimension, a comparison word ("before", "after", "since", "until") before a
+# number the call uses, a period right after an amount ("$200k a year"), and a unit after a number ("30 years").
+ever
+yesterday
+today
+tonight
+tomorrow
+hourly
+daily
+nightly
+weekly
+monthly
+quarterly
+yearly
+annually
+earlier
+before
+after
+since
+until
+previous
+previously
+prior
+past
+last
+lately
+recently
+nowadays
+every
+each
+per
+ago
+once
+twice
+hour
+hours
+day
+days
+night
+nights
+morning
+mornings
+evening
+evenings
+week
+weeks
+weekend
+weekends
+month
+months
+quarter
+quarters
+year
+years
+monday
+mondays
+tuesday
+tuesdays
+wednesday
+wednesdays
+thursday
+thursdays
+friday
+fridays
+saturday
+saturdays
+sunday
+sundays
+a while
+at one point
+these days

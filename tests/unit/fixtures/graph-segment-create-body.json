@@ -5,22 +5,22 @@
     "name": "streamflixFan",
     "entity": {
       "kind": "new",
-      "name": "household",
-      "classIri": "https://example.test/affinity/schema/Household",
+      "name": "housemate",
+      "classIri": "https://example.test/affinity/schema/Housemate",
       "memberVariable": "member"
     },
     "text": "?member <https://example.test/affinity/schema/appAffinity> ?a .\n?a <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/streamflix> .\n?a <https://example.test/affinity/schema/score> ?score .\nFILTER (?score > ?minScore)",
     "parameters": [
       {"name": "minScore", "type": "number", "minimum": "0", "maximum": "1", "default": "0.5", "operator": ">"}
     ],
-    "description": "Households with a streamflix app affinity."
+    "description": "Housemates with a streamflix app affinity."
   },
   "body": {
     "dataSourceId": "affinity_graph",
     "documents": [
-      {"kind": "dataset", "key": "household_members", "document": {"name": "household_members", "source": {"dataSourceId": "affinity_graph", "graphClass": "https://example.test/affinity/schema/Household"}, "primaryKey": ["household"], "fields": [{"name": "household", "datatype": "iri"}]}},
-      {"kind": "entity", "key": "household", "document": {"name": "household", "identity": {"kind": "RDF_IRI", "class": "https://example.test/affinity/schema/Household", "memberVariable": "member"}}},
-      {"kind": "segment", "key": "streamflixFan", "document": {"name": "streamflixFan", "description": "Households with a streamflix app affinity.", "scope": {"entityId": "household"}, "parameters": [{"name": "minScore", "type": "number", "minimum": "0", "maximum": "1", "default": "0.5", "operator": ">"}], "absence": "no_row_or_edge", "body": {"sparql": {"languageVersion": "1.1", "memberVariable": "member", "text": "?member <https://example.test/affinity/schema/appAffinity> ?a .\n?a <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/streamflix> .\n?a <https://example.test/affinity/schema/score> ?score .\nFILTER (?score > ?minScore)"}}}}
+      {"kind": "dataset", "key": "housemate_members", "document": {"name": "housemate_members", "source": {"dataSourceId": "affinity_graph", "graphClass": "https://example.test/affinity/schema/Housemate"}, "primaryKey": ["housemate"], "fields": [{"name": "housemate", "datatype": "iri"}]}},
+      {"kind": "entity", "key": "housemate", "document": {"name": "housemate", "identity": {"kind": "RDF_IRI", "class": "https://example.test/affinity/schema/Housemate", "memberVariable": "member"}}},
+      {"kind": "segment", "key": "streamflixFan", "document": {"name": "streamflixFan", "description": "Housemates with a streamflix app affinity.", "scope": {"entityId": "housemate"}, "parameters": [{"name": "minScore", "type": "number", "minimum": "0", "maximum": "1", "default": "0.5", "operator": ">"}], "absence": "no_row_or_edge", "body": {"sparql": {"languageVersion": "1.1", "memberVariable": "member", "text": "?member <https://example.test/affinity/schema/appAffinity> ?a .\n?a <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/streamflix> .\n?a <https://example.test/affinity/schema/score> ?score .\nFILTER (?score > ?minScore)"}}}}
     ],
     "loss": [],
     "replace": false

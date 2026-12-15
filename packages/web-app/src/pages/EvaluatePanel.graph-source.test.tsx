@@ -22,7 +22,7 @@ const UNUSABLE = {
   status: "refused",
   code: "graph_source_unusable",
   message:
-    "graph source 'affinity-graph' declares no allowed predicates; add them on the source to evaluate its metrics",
+    "graph source 'affinity-graph' declares no named graph; add one on the source to evaluate its metrics",
   answerExecutions: 0,
 };
 

@@ -231,11 +231,11 @@ def line_column(text_value: str, offset: int) -> tuple[int, int]:
     return line, offset - (text_value.rfind("\n", 0, offset) + 1) + 1
 
 
-def located_body(raw: dict[str, object], member: str, parameters: set[str], predicates: set[str], at: str) -> Body:
+def located_body(raw: dict[str, object], member: str, parameters: set[str], at: str) -> Body:
     """Parse a text body; a syntax refusal names /body, the rule and the offending token's line and column."""
     body_text = text(raw["body"], "definition")
     try:
-        return parse_body(body_text, member, parameters, predicates)
+        return parse_body(body_text, member, parameters)
     except BodyRuleError as error:
         raise DefinitionRefusal(error, f"{at}/body", error.rule) from error
     except BodySyntaxError as error:
@@ -244,7 +244,7 @@ def located_body(raw: dict[str, object], member: str, parameters: set[str], pred
         ) from error
 
 
-def metric(raw: dict[str, object], source_id: str, predicates: set[str], at: str = "") -> Metric:
+def metric(raw: dict[str, object], source_id: str, at: str = "") -> Metric:
     """Admit a metric body, every governed default and every preset."""
     if raw["dataSourceId"] != source_id:
         with located(f"{at}/dataSourceId", "segment.source"):
@@ -256,7 +256,7 @@ def metric(raw: dict[str, object], source_id: str, predicates: set[str], at: str
         with located(at + pointer("presets", name), "segment.preset"):
             presets.append(preset_entry(name, mapping(values, "definition"), parameters))
     member = text(raw["memberKey"], "definition")[1:]
-    body = located_body(raw, member, set(parameter_map), predicates, at)
+    body = located_body(raw, member, set(parameter_map), at)
     return Metric(
         name=text(raw["name"], "definition"),
         source_id=source_id,
@@ -280,11 +280,11 @@ def preset_entry(name: str, preset: dict[str, object], parameters: tuple[Paramet
     return Preset(name=name, values=normalized)
 
 
-def located_metric(item: object, source_id: str, predicates: set[str], index: int) -> Metric:
+def located_metric(item: object, source_id: str, index: int) -> Metric:
     """Admit one segment; any refusal names its place in the payload and the rule."""
     at = pointer("metrics", str(index))
     with located(at, "segment"):
-        return metric(mapping(item, "definition"), source_id, predicates, at)
+        return metric(mapping(item, "definition"), source_id, at)
 
 
 def unique_names(metrics: tuple[Metric, ...]) -> None:
@@ -309,10 +309,8 @@ def catalog_from_yaml(raw: str) -> Catalog:
     source = mapping(payload["source"], "definition")
     source_id = text(source["id"], "definition")
     graph = valid_iri(source["graph"])
-    predicates = tuple(valid_iri(item) for item in sequence(source["allowedPredicates"], "definition"))
     metrics = tuple(
-        located_metric(item, source_id, set(predicates), index)
-        for index, item in enumerate(sequence(payload["metrics"], "definition"))
+        located_metric(item, source_id, index) for index, item in enumerate(sequence(payload["metrics"], "definition"))
     )
     unique_names(metrics)
     dataset = mapping(sequence(envelope["datasets"], "definition")[0], "definition")
@@ -322,7 +320,6 @@ def catalog_from_yaml(raw: str) -> Catalog:
         payload=payload,
         source_id=source_id,
         graph=graph,
-        predicates=predicates,
         metrics=metrics,
         admitted_yaml=raw,
     )
@@ -346,10 +343,9 @@ def local_trig(path: Path, directory: Path) -> Path:
     return path
 
 
-def predicate_declaration(predicate: str, value: object, trusted: tuple[str, ...]) -> PredicatePolicy:
-    """Admit one trusted predicate's cardinality, IRI-valuedness and datatype declarations."""
-    if predicate not in trusted:
-        raise AdmissionError("configuration", "predicate_scope", "A declared predicate is not trusted")
+def predicate_declaration(predicate: str, value: object) -> PredicatePolicy:
+    """Admit one predicate's cardinality, IRI-valuedness and datatype declarations."""
+    predicate = valid_iri(predicate, stage="configuration")
     raw = mapping(value, "configuration")
     keys(raw, set(), set(POLICY_FLAGS) | {"datatypes"}, "configuration")
     flags = {name: raw.get(key, False) for key, name in POLICY_FLAGS.items()}
@@ -386,21 +382,26 @@ def datetime_storage(value: object) -> Literal["lexical", "utc"]:
     return value
 
 
-def fact_identity(value: object, predicates: tuple[str, ...]) -> tuple[str, ...] | None:
-    """The trusted fact predicates whose objects each are one real fact with one IRI, or unrecorded."""
+def fact_identity(value: object) -> tuple[str, ...] | None:
+    """The fact predicates whose objects each are one real fact with one IRI, or unrecorded."""
     if value is None:
         return None
-    record = tuple(valid_iri(item, stage="configuration") for item in sequence(value, "configuration"))
-    if not set(record) <= set(predicates):
-        raise AdmissionError("configuration", "predicate_scope", "A fact identity predicate is not trusted")
-    return record
+    return tuple(valid_iri(item, stage="configuration") for item in sequence(value, "configuration"))
 
 
 def source_entry(name: str, value: object, directory: Path) -> Source:
     """Admit positive local execution settings without imported authority."""
     raw = mapping(value, "configuration")
-    required = {"dataset_path", "graph", "allowed_predicates", "max_rows", "timeout_seconds"}
-    optional = {"predicate_policy", "max_groups", "significant_digits", "datetime_storage", "fact_identity"}
+    required = {"dataset_path", "graph", "max_rows", "timeout_seconds"}
+    # ``allowed_predicates`` is accepted and ignored: a source row written with a list still loads, none is enforced.
+    optional = {
+        "allowed_predicates",
+        "predicate_policy",
+        "max_groups",
+        "significant_digits",
+        "datetime_storage",
+        "fact_identity",
+    }
     keys(raw, required, required | optional, "configuration")
     path_text = text(raw["dataset_path"], "configuration")
     if "://" in path_text or path_text.startswith("file:") or "\x00" in path_text:
@@ -413,21 +414,15 @@ def source_entry(name: str, value: object, directory: Path) -> Source:
     seconds = float(timeout)
     if timeout <= 0 or seconds <= 0 or not math.isfinite(seconds):
         raise AdmissionError("configuration", "invalid_type", "timeout_seconds must be positive and finite")
-    predicates = tuple(
-        valid_iri(item, stage="configuration") for item in sequence(raw["allowed_predicates"], "configuration")
-    )
-    if not predicates or len(set(predicates)) != len(predicates):
-        raise AdmissionError("configuration", "invalid_shape", "Trusted predicates must be nonempty and unique")
     declarations = mapping(raw.get("predicate_policy", {}), "configuration")
     return Source(
         id=name,
         dataset_path=str(path),
         graph=valid_iri(raw["graph"], stage="configuration"),
-        predicates=predicates,
         max_rows=rows,
         timeout_seconds=seconds,
-        predicate_policy=tuple(predicate_declaration(iri, item, predicates) for iri, item in declarations.items()),
-        fact_identity=fact_identity(raw.get("fact_identity"), predicates),
+        predicate_policy=tuple(predicate_declaration(iri, item) for iri, item in declarations.items()),
+        fact_identity=fact_identity(raw.get("fact_identity")),
         max_groups=group_limit(raw.get("max_groups", DEFAULT_MAX_GROUPS)),
         significant_digits=digit_limit(raw.get("significant_digits")),
         datetime_storage=datetime_storage(raw.get("datetime_storage", "lexical")),

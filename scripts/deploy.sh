@@ -31,8 +31,8 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 #   SCL_DB_SCAN_ENRICHMENT_TIMEOUT_MINUTES=180 make deploy-dev
 # Tier-1 curated metric SQL timeout (seconds; default 35):
 #   SCL_TIER1_METRIC_TIMEOUT_SECONDS=75 make deploy-dev
-# Tier-1 LLM matcher (off by default, so Tier 1 makes no model call; true turns it on):
-#   SCL_TIER1_LLM_MATCHER=true make deploy-dev
+# Tier-1 LLM matcher (on by default: spaCy first, the model only for what spaCy declines; false turns it off):
+#   SCL_TIER1_LLM_MATCHER=false make deploy-dev
 # Lambda reserved concurrency (default 5; set 0 to disable reserving on
 # accounts whose Lambda concurrent-executions quota is the reduced default 10):
 #   SCL_LAMBDA_RESERVED_CONCURRENCY=0 make deploy-dev
@@ -64,6 +64,14 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # persisted: set it on every deploy, or the next deploy turns them off again:
 #   SCL_MCP_METRIC_WRITE_TOOLS=true make deploy-dev
 
+# Governed Tier 1 settings (unset keeps serve's defaults): the refusal policy (fallthrough or answer), the members bound a
+# larger read is refused above, the LLM matcher's confidence, and its Bedrock guardrail (off by default):
+#   SCL_GOVERNED_REFUSAL_POLICY=answer SCL_TIER1_MAX_MEMBERS=5000 SCL_TIER1_LLM_MATCH_CONFIDENCE=0.95 make deploy-dev
+#   SCL_TIER1_MATCHER_GUARDRAIL=on make deploy-dev
+# Graph metric planner and timeouts (metric API; unset keeps the defaults):
+#   SCL_METRIC_GRAPH_MAX_MEMBERS=5000 SCL_METRIC_GRAPH_JOIN_ORDER=false make deploy-dev
+#   SCL_METRIC_API_TIMEOUT_SECONDS=150 SCL_METRIC_API_MEMORY_MB=3008 SCL_METRIC_MCP_BUDGET_SECONDS=140 make deploy-dev
+#   SCL_METRIC_GRAPH_SOURCE_TIMEOUT_SECONDS=145 SCL_SERVE_TIER1_ROUTE_SECONDS=130 SCL_MCP_CM_INVOKE_TIMEOUT_SECONDS=210 make deploy-dev
 # SMUS admin principal(s) — required, comma-separated IAM role/user ARN(s)
 # that human admins federate into (e.g. your IAM Identity Center
 # permission-set role): SCL_SMUS_ADMIN_ARNS=arn:aws:iam::123456789012:role/... make deploy-dev

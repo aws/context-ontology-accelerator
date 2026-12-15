@@ -41,7 +41,7 @@ def _serving(client: NeptuneGraphClient, body: bytes) -> list[httpx.Request]:
 
 class TestResponseByteCap:
     def test_a_graph_source_client_caps_responses_at_the_metric_graph_bound(self):
-        assert MAX_RESPONSE_BYTES == 16 * 1024 * 1024
+        assert MAX_RESPONSE_BYTES == 64 * 1024 * 1024  # holds the 100,000 rows of a value read
         assert _data_client()._max_body_bytes == MAX_RESPONSE_BYTES
 
     def test_the_shared_ontology_client_has_no_cap(self):
@@ -76,3 +76,17 @@ class TestServerTimeout:
     def test_a_short_client_timeout_still_leaves_the_server_a_bound(self, monkeypatch):
         monkeypatch.setenv("NEPTUNE_TIMEOUT", "1")
         assert 0 < neptune.server_timeout_ms() < 1000
+
+
+class TestValueReadTimeout:
+    async def test_a_graph_source_client_reads_as_long_as_a_tier_1_value_read_may_take(self, monkeypatch):
+        from coa_serve.timeouts import GRAPH_VALUE_TIMEOUT_S
+
+        monkeypatch.setenv("NEPTUNE_TIMEOUT", "30")
+        http = await _data_client()._get_http()
+        assert http.timeout.read == max(30.0, GRAPH_VALUE_TIMEOUT_S)
+
+    async def test_a_client_without_a_read_timeout_keeps_neptune_timeout(self, monkeypatch):
+        monkeypatch.setenv("NEPTUNE_TIMEOUT", "30")
+        http = await neptune.NeptuneGraphClient(endpoint=_HOST)._get_http()
+        assert http.timeout.read == 30.0

@@ -195,8 +195,8 @@ def test_plan_payload_rejects_an_unknown_schema_version() -> None:
     from coa_metrics.api.import_plan_payload import canonical_plan_payload_bytes, parse_plan_payload
 
     raw = json.loads(canonical_plan_payload_bytes(_payload()))
-    raw["schemaVersion"] = 5  # v4 is the fragment schema (test_osi_fragment_roundtrip.py)
-    with pytest.raises(ValueError, match="schema version 5"):
+    raw["schemaVersion"] = 99  # past the newest (4, a fragment plan)
+    with pytest.raises(ValueError, match="schema version 99"):
         parse_plan_payload(json.dumps(raw).encode())
 
 

@@ -103,7 +103,7 @@ def test_the_console_measure_requests_validate_import_and_answer(case: dict[str,
         answers = []
         for request in case["requests"]:
             answers.append((h2._send("POST", VALIDATE, request), h2._send("POST", IMPORT, request)))
-        answer = h2._send("POST", h2.EVALUATE, {"entity": "household", "metrics": [_metric(case)["name"]]})
+        answer = h2._send("POST", h2.EVALUATE, {"entity": "housemate", "metrics": [_metric(case)["name"]]})
     for validated, imported in answers:
         assert (validated["status"], validated["body"]) == (200, {"valid": True}), validated
         assert (imported["status"], imported["body"]["refused"]) == (200, []), imported
@@ -120,7 +120,7 @@ def test_a_segment_and_metric_saved_meanwhile_are_refused_not_overwritten(case: 
     for d in theirs:
         d["document"]["description"] = "THEIRS"
         if d["kind"] == "metric":  # a COUNT of the member field, which the stored dataset already declares
-            d["document"]["measure"] = {"agg": "COUNT", "field": f"{d['document']['dataset']}.household"}
+            d["document"]["measure"] = {"agg": "COUNT", "field": f"{d['document']['dataset']}.housemate"}
             d["document"].pop("scale")
     a, b, c, d = _harness()
     with a, b, c, d:

@@ -36,10 +36,10 @@ class SourceBound:
         return self.engine.row_cap
 
     def select(self, query: GuardedQuery, timeout_seconds: float) -> bytes:
-        """Refuse a query issued for another graph or predicate scope; else send it."""
+        """Refuse a query issued for another source or graph; else send it."""
         # Fail closed on a caller that passes something other than its annotation; widen it to object (rps).
         issued = query.source if isinstance(query, GuardedQuery) else None  # type: ignore[redundant-expr]
-        if issued is None or (issued.graph, issued.predicates) != (self.source.graph, self.source.predicates):  # type: ignore[redundant-expr]
+        if issued is None or (issued.id, issued.graph) != (self.source.id, self.source.graph):  # type: ignore[redundant-expr]
             raise AdmissionError("guard", "graph_scope", "A query for another source than the catalog's")
         return self.engine.select(query, timeout_seconds)
 
@@ -86,7 +86,7 @@ def compile_graph(
         NeptuneExecutor.from_env()  # configuration only: raises when evaluate_graph could not send either
     try:
         compiled = compiled_query(metrics_path, sources_path, measures_path, request, anchor=True)
-        if (compiled.source.graph, compiled.source.predicates) != (trusted.graph, trusted.predicates):
+        if (compiled.source.id, compiled.source.graph) != (trusted.id, trusted.graph):
             raise AdmissionError("guard", "graph_scope", "A query for another source than the catalog's")
     except AdmissionError as error:
         return error.payload.model_dump(mode="json")

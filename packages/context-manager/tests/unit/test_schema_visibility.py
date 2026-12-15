@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import pytest
-from coa_serve.models import ConfidenceScore, QueryResult, TraceStep
+from coa_serve.models import ConfidenceScore, DroppedResultModel, QueryResult, TraceStep
 from coa_serve.schema_visibility import (
     FULL_VISIBILITY,
     SchemaVisibility,
@@ -429,6 +429,17 @@ class TestReplayParity:
             graph_context={"entities": [{"type": f"{_BASE}Customer"}]},
             supporting_content=[{"chunkId": f"{_BASE}Customer#stmt1", "text": "sales_db.customers"}],
             metadata={"retrieved_tables": ["sales_db.customers"], "expanded_tables": [], "columns": ["v"]},
+            fallback=True,
+            fallback_reason="tier2_low_confidence",
+            dropped_result=DroppedResultModel(
+                strategy="nl_to_sql",
+                confidence=0.1,
+                threshold=0.3,
+                rowCount=5,
+                truncated=False,
+                queryUsed="SELECT v FROM sales_db.orders",
+                sparqlGenerated=f"SELECT ?o WHERE {{ ?o a <{_BASE}Order> }}",
+            ),
         )
 
     @pytest.mark.parametrize("vis", [_BLIND, _SOURCE_ONLY_HIDDEN, _ONTOLOGY_ONLY_HIDDEN])
@@ -441,6 +452,21 @@ class TestReplayParity:
         replayed = scrub_session_messages([{"role": "assistant", "content": "", "metadata": stored}], vis)
         replay_dump = QueryResult.model_validate(replayed[0]["metadata"]).model_dump(by_alias=True, exclude_none=True)
         assert replay_dump == live.model_dump(by_alias=True, exclude_none=True)
+
+    def test_a_turn_stored_with_schema_access_replays_without_the_dropped_query_after_a_downgrade(self):
+        from coa_serve.schema_visibility import scrub_session_messages
+
+        stored = self._full_result()
+        scrub_query_result(stored, FULL_VISIBILITY)
+        metadata = stored.model_dump(by_alias=True, exclude_none=True)
+        assert metadata["droppedResult"]["queryUsed"] and metadata["droppedResult"]["sparqlGenerated"]
+
+        replayed = scrub_session_messages([{"role": "assistant", "content": "", "metadata": metadata}], _BLIND)
+        dropped = replayed[0]["metadata"]["droppedResult"]
+        assert "queryUsed" not in dropped
+        assert "sparqlGenerated" not in dropped
+        assert dropped["rowCount"] == 5
+        assert metadata["droppedResult"]["queryUsed"], "replay must not modify the stored turn"
 
     def _compound_result(self) -> QueryResult:
         from coa_serve.models import SqlSourceModel, StructuredRowModel, SubAnswerModel, SubQuestionModel, TaskPlanModel

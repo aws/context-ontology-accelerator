@@ -37,6 +37,9 @@ make test
 
 # Run integration tests (requires deployed dev stack)
 make test-integ
+
+# Run the integration tests that need no AWS account (moto on loopback; run `uv sync --all-packages` once first)
+make test-local-integ
 ```
 
 ### CDK (infrastructure)
@@ -64,6 +67,7 @@ All stacks use context-driven configuration via `CoaStack` base class:
 | `vpc_id`                   | (none)             | Import an existing VPC instead of creating one. See [Deploying into an existing VPC](deploying.md#deploying-into-an-existing-vpc) |
 | `aoss_vpc_endpoint_id`     | (none)             | Required with `vpc_id`: the VPC's OpenSearch Serverless `aoss-data` interface endpoint |
 | `vpc_subnet_ids`           | (none)             | With `vpc_id`: comma-separated private subnet IDs to pin every workload to, e.g. larger secondary-CIDR subnets when the VPC's primary subnets are too small. JDBC sources outside the primary CIDR block need their ranges in `jdbc_peer_cidrs` |
+| `deployment_mode`          | `public`           | `private`: no public entry point (internal ALB on `ui_domain`, private API, AgentCore through VPC endpoints). See [Private Deployment Mode](deploying-private.md) |
 | `aoss_max_ocu`             | `96`               | Max OCU capacity for OpenSearch Serverless (indexing + search); `SCL_AOSS_MAX_OCU` with `make deploy-dev` |
 | `aoss_min_ocu`             | `2`                | Min OCU capacity for OpenSearch Serverless (indexing + search); `SCL_AOSS_MIN_OCU` with `make deploy-dev`. Set to `0` for scale-to-zero — see below |
 | `api_throttle_rate_limit`  | `50`               | API Gateway stage requests-per-second rate limit               |
@@ -228,16 +232,21 @@ pnpm dev        # opens at http://localhost:5173
 
 | Target             | Description                                                                      |
 | ------------------ | -------------------------------------------------------------------------------- |
-| `make setup`       | Install uv + pnpm, sync packages, set up pre-commit                              |
+| `make setup`       | Install uv + pnpm, sync packages, set up pre-commit. Rerun it after pulling a change to `uv.lock` |
 | `make generate`    | Run Smithy codegen → populate `smithy-generated/`                                |
 | `make format`      | Auto-format Python (ruff) + TypeScript (prettier) via Nx                         |
 | `make lint`        | Lint + type-check all packages via Nx                                            |
 | `make test`        | Run unit tests via Nx                                                            |
 | `make test-integ`  | Run integration tests                                                            |
+| `make test-local-integ` | Run the integration tests listed in `LOCAL_INTEG_TESTS` with no AWS account, against moto on loopback (see `libs/local-aws/README.md`) |
 | `make build`       | Build all packages via Nx                                                        |
 | `make deploy-dev`  | Deploy to dev environment via CDK (`SCL_*` env vars, see Customizing deployments) |
 | `make destroy-dev` | Tear down all dev stacks. One run deletes everything that runs continuously; the VPC and two security groups stay until AWS releases the AgentCore ENIs, about 8 hours later, and running it again then deletes them — see the [Deploying guide](deploying.md), "Tearing Down" section |
 | `make docs`        | Serve docs site locally (MkDocs)                                                 |
+
+The Nx lint and test targets run `uv run --no-sync`, so they work offline after `make setup` but do not install
+dependencies you pull. After a change to `uv.lock` or a package's dependencies, run `uv sync --all-packages --locked`
+(or `make setup`, which also runs Smithy codegen). `make test` installs the locked dependencies first.
 
 ## Next Steps
 

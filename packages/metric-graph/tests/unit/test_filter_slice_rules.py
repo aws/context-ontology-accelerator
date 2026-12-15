@@ -41,7 +41,7 @@ def paths(tmp_path: Path, *, member_class: bool = True, allowed: bool = False) -
         measures["memberClass"] = CUSTOMER
     if allowed:
         measures["filterable"]["region"]["allowedValues"] = ["West", "East", "North"]  # type: ignore[index]
-    files = write_fixture(tmp_path, measures=measures, policy=SKU_FUNCTIONAL, extra_predicates=(RDF_TYPE,),
+    files = write_fixture(tmp_path, measures=measures, policy=SKU_FUNCTIONAL,
                           **({} if member_class else {"member_class": None}))  # fmt: skip
     trig = Path(json.loads(files[1].read_text())["sources"]["fm"]["dataset_path"])
     typed = "".join(f"id:{c} a <{CUSTOMER}> . " for c in ("C1", "C2", "C3"))

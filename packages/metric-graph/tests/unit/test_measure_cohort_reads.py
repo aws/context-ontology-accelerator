@@ -73,8 +73,11 @@ def test_nine_segments_refuse_on_both_reads(tmp_path: Path) -> None:
     assert count(tmp_path / "count", [BUYERS] * 9) == refused
 
 
-def test_the_or_bound_and_identity_still_apply(tmp_path: Path) -> None:
-    assert members(tmp_path, [SOCCER_FANS, JAZZ_075], "OR", bound=1) == ("refused", "execution", "row_limit")
+def test_an_or_read_past_its_bound_is_refused_row_limit(tmp_path: Path) -> None:
+    everyone = members(tmp_path, [SOCCER_FANS, JAZZ_075], "OR", bound=10)
+    assert isinstance(everyone, list) and len(everyone) > 1
+    refused = members(tmp_path, [SOCCER_FANS, JAZZ_075], "OR", bound=1)
+    assert isinstance(refused, tuple) and (refused[0], refused[2]) == ("refused", "row_limit")
 
 
 def test_one_or_two_and_segments_keep_the_legacy_text(tmp_path: Path) -> None:

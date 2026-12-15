@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """A word joined by a hyphen or dash is never dropped as filler by the deterministic matcher, whatever spaCy tags it:
-"non‑Netflix" (a non-breaking hyphen) declines as "non-Netflix" does, rather than answering the Hulu households."""
+"non‑Netflix" (a non-breaking hyphen) declines as "non-Netflix" does, rather than answering the Hulu housemates."""
 
 from __future__ import annotations
 
@@ -24,8 +24,8 @@ def _match(question: str) -> object:
 
 @pytest.mark.parametrize("join", ["-", "‐", "‑", "­"])
 def test_a_joined_negation_is_never_dropped(join: str) -> None:
-    assert isinstance(_match(f"non{join}Netflix households that use Hulu"), MatchDecline)
+    assert isinstance(_match(f"non{join}Netflix housemates that use Hulu"), MatchDecline)
 
 
 def test_a_plain_question_still_answers() -> None:
-    assert isinstance(_match("households that use Hulu"), ResolvedCall)
+    assert isinstance(_match("housemates that use Hulu"), ResolvedCall)

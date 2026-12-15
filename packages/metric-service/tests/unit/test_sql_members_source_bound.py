@@ -26,6 +26,11 @@ from .test_governed_store import neptune  # noqa: F401  (the local SPARQL engine
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("neptune")]
 
 
+def _bare(body: dict[str, Any]) -> dict[str, Any]:
+    """A refusal without its ``message`` (every refusal says why; these tests pin the code and the counters)."""
+    return {k: v for k, v in body.items() if k != "message"}
+
+
 def _source(**configuration: Any) -> dict[str, Any]:
     return {**PG_ITEM, "configuration": json.dumps({"engine": "postgresql", **configuration})}
 
@@ -47,7 +52,10 @@ def _members(bound: int, item: dict[str, Any]) -> tuple[dict[str, Any], _SqliteE
 
 def test_above_the_source_bound_is_out_of_bounds_with_nothing_run() -> None:
     body, executor = _members(4, _source(maxRows=3))
-    assert (body, executor.statements) == ({"status": "refused", "code": "out_of_bounds", "answerExecutions": 0}, [])
+    assert (_bare(body), executor.statements) == (
+        {"status": "refused", "code": "out_of_bounds", "answerExecutions": 0},
+        [],
+    )
 
 
 def test_at_the_source_bound_the_read_runs_once() -> None:
@@ -68,4 +76,7 @@ def test_without_a_declared_bound_the_default_is_1000(bound: int, status: str) -
 @pytest.mark.parametrize("rows", [True, "10", 0, 100001])
 def test_a_source_whose_bound_is_not_admitted_answers_nothing(rows: Any) -> None:
     body, executor = _members(10, _source(maxRows=rows))
-    assert (body, executor.statements) == ({"status": "refused", "code": "invalid_type", "answerExecutions": 0}, [])
+    assert (_bare(body), executor.statements) == (
+        {"status": "refused", "code": "invalid_type", "answerExecutions": 0},
+        [],
+    )

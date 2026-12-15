@@ -1,0 +1,10 @@
+# Verbs that ask for an answer ("could you TELL me", "I want to KNOW"): with a request subject next to it, a
+# modal or desire word before one of these frames the question and is not unread wording.
+tell
+show
+give
+know
+see
+list
+count
+find

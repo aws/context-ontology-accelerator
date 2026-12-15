@@ -1,0 +1,37 @@
+{
+  "operationId": "GetSource",
+  "pathTemplate": "/namespaces/{namespaceId}/sources/{sourceId}",
+  "method": "GET",
+  "path": "/namespaces/55b0d5f3-72aa-4c02-850f-901ccb2140b0/sources/db80f0f1-61a6-45a6-89d5-1b6071b55449",
+  "query": {},
+  "status": 200,
+  "contentType": "application/json",
+  "body": {
+    "sourceId": "db80f0f1-61a6-45a6-89d5-1b6071b55449",
+    "namespaceId": "55b0d5f3-72aa-4c02-850f-901ccb2140b0",
+    "name": "affinity-demo-glue",
+    "sourceType": "DATABASE",
+    "sourceSubType": "GLUE_DATABASE",
+    "status": "APPROVED",
+    "createdAt": 1792573791,
+    "updatedAt": 1792576802,
+    "databaseDetails": {
+      "glueConfiguration": {
+        "catalogId": "111122223333",
+        "region": "us-west-2",
+        "databaseName": "coa_dev_affinity_demo"
+      },
+      "metadataEnrichmentEnabled": false,
+      "queryEngine": "ATHENA",
+      "tablesDiscovered": 5.0,
+      "tablesApproved": 5.0,
+      "lastScanJobId": "2026-10-21T09:59:27.688920Z",
+      "lastScanAt": 1792576775
+    }
+  },
+  "provenance": {
+    "source": "coa-dev, read-only GET as the demo user",
+    "deployedHead": "c493211f1",
+    "recordedAt": "20261025T052604Z"
+  }
+}

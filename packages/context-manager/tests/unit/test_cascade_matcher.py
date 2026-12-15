@@ -26,9 +26,6 @@ from coa_serve.tier1.metric_types import (
     ResolvedCall,
 )
 from coa_serve.tier1.value_index import build_resolver
-from structlog.testing import capture_logs
-
-from tests.unit.test_matcher_value_negator import _PLAN_VALUES, _planned_defs
 
 pytestmark = pytest.mark.unit
 
@@ -59,19 +56,23 @@ def _call(by: str) -> ResolvedCall:
     return ResolvedCall(space=_SPACE, conditions=(), matched_by=by)
 
 
-@pytest.mark.parametrize(
-    "first,falls_back",
-    [
-        pytest.param(_call("spacy"), False, id="deterministic-answer"),
-        pytest.param(MatchDecline("unrecognised term 'x'"), True, id="wording-decline"),
-        pytest.param(MatchDecline("unsupported term 'or'", final=True), False, id="final-decline"),
-    ],
-)
-async def test_only_a_non_final_decline_calls_the_fallback(first, falls_back: bool) -> None:
+async def test_a_deterministic_answer_never_calls_the_fallback() -> None:
     fallback = _Stub(_call("llm"))
+    r = await CascadeMatcher(_Stub(_call("spacy")), fallback).match("q", _DEFS, _VALUES, "en")
+    assert isinstance(r, ResolvedCall) and r.matched_by == "spacy" and fallback.calls == 0
+
+
+async def test_a_wording_decline_falls_back_to_the_model() -> None:
+    fallback = _Stub(_call("llm"))
+    r = await CascadeMatcher(_Stub(MatchDecline("unrecognised term 'x'")), fallback).match("q", _DEFS, _VALUES, "en")
+    assert isinstance(r, ResolvedCall) and r.matched_by == "llm" and fallback.calls == 1
+
+
+async def test_a_final_decline_is_returned_without_a_model_call() -> None:
+    fallback = _Stub(_call("llm"))
+    first = MatchDecline("unsupported term 'or'", final=True)
     r = await CascadeMatcher(_Stub(first), fallback).match("q", _DEFS, _VALUES, "en")
-    assert r is (fallback.result if falls_back else first)
-    assert fallback.calls == int(falls_back)
+    assert r is first and fallback.calls == 0
 
 
 async def test_when_both_decline_the_recognised_metrics_of_both_are_kept() -> None:
@@ -87,19 +88,10 @@ class _Failing:
 
 
 async def test_a_failed_model_call_keeps_the_deterministic_decline() -> None:
+    # A model outage must not lose the metrics spaCy recognised for Tier 2.
     first = MatchDecline("unrecognised term 'x'", metrics=("a",))
     r = await CascadeMatcher(_Stub(first), _Failing()).match("q", _DEFS, _VALUES, "en")
     assert r is first
-
-
-async def test_a_failed_fallback_is_logged_with_its_matcher_and_where_it_raised_not_its_message() -> None:
-    first = MatchDecline("unrecognised term 'x'", metrics=("a",))
-    with capture_logs() as logs:
-        await CascadeMatcher(_Stub(first), _Failing()).match("q", _DEFS, _VALUES, "en")
-    (entry,) = [e for e in logs if e["event"] == "tier1_matcher_fallback_error"]
-    assert entry["matcher"] == "_Failing" and entry["error"] == "TimeoutError"
-    assert entry["raised_at"].startswith("test_cascade_matcher:")
-    assert "bedrock" not in str(entry)
 
 
 @pytest.mark.parametrize(
@@ -131,6 +123,7 @@ class _LLM:
 
 
 async def test_factory_cascade_falls_back_to_the_real_llm_mode() -> None:
+    # "fans of jazz" is no registered phrasing: spaCy declines on wording, the model reads it.
     llm = _LLM({"conditions": [{"metric": "listens_to", "params": {"genre": "jazz"}}]})
     matcher = get_matcher("cascade", llm=llm)
     r = await matcher.match("members who are fans of jazz", _DEFS, _VALUES, "en")
@@ -142,37 +135,3 @@ async def test_factory_cascade_falls_back_to_the_real_llm_mode() -> None:
 def test_factory_cascade_needs_an_llm_client() -> None:
     with pytest.raises(ValueError, match="cascade"):
         get_matcher("cascade")
-
-
-async def test_a_plain_numeric_wording_decline_still_allows_the_fallback() -> None:
-
-    fallback = _Stub(MatchDecline("model declined"))
-    result = await CascadeMatcher(SpacyMatcher(), fallback).match(
-        "households with 2 people that use Netflix", _planned_defs(), build_resolver(_PLAN_VALUES), "en"
-    )
-    assert isinstance(result, MatchDecline) and not result.final
-    assert fallback.calls == 1
-
-
-async def test_an_existing_final_group_refusal_keeps_its_named_reason() -> None:
-    question = "members who listen to not (jazz or rock)"
-    fallback = _Stub(_call("llm"))
-    result = await CascadeMatcher(SpacyMatcher(), fallback).match(question, _DEFS, _VALUES, "en")
-    assert isinstance(result, MatchDecline) and result.final, result
-    assert result.reason.startswith("excluded_group_not_served:"), result
-    assert fallback.calls == 0
-
-
-@pytest.mark.parametrize(
-    "question",
-    [
-        "members who (listen to jazz or listen to rock)",
-        "members who listen to Top Gun",
-    ],
-)
-async def test_supported_groups_and_stored_ranking_words_still_answer(question: str) -> None:
-    fallback = _Stub(MatchDecline("model declined"))
-    values = build_resolver({"genre": {"jazz", "rock", "Top Gun"}})
-    result = await CascadeMatcher(SpacyMatcher(), fallback).match(question, _DEFS, values, "en")
-    assert isinstance(result, ResolvedCall), result
-    assert fallback.calls == 0

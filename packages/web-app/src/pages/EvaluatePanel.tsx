@@ -131,6 +131,8 @@ const REFUSAL_MESSAGES: Record<string, AppMessage> = {
     "The answer has more rows or groups than the call's limit; nothing partial is shown.",
   timeout: "The engine did not answer in time; try again, or narrow the call.",
   alias_conflict: "Two definitions in this namespace claim the same alias.",
+  ambiguous_term:
+    "A phrase used in questions would have two meanings: two metrics or segments answer to it. Give each phrase to one definition.",
   backfill_pending:
     "A stored object waits for a backfill and cannot be answered yet.",
   conflicting_entity: "An entity is declared again with a different identity.",
@@ -140,6 +142,8 @@ const REFUSAL_MESSAGES: Record<string, AppMessage> = {
     "A graph body's patterns do not all connect to the member variable.",
   duplicate_key: "A document repeats a key.",
   duplicate_metric: "Two metric definitions in one import share a name.",
+  duplicate_definition:
+    "This metric repeats the measure and filters of a stored metric that answers to the same phrase.",
   duplicate_name:
     "A definition with that name already exists in this namespace.",
   already_exists:

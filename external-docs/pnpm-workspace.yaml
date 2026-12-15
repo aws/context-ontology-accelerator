@@ -26,9 +26,10 @@ overrides:
   # Only mermaid 11 pulls it (for math in diagram labels, which these docs don't use);
   # mermaid 12 is a major bump, so pin the patched katex under mermaid 11 instead.
   "katex@<0.18.2": 0.18.11
-  # dompurify <3.4.17 — sanitizer bypasses (GHSA, CRITICAL/HIGH). Only mermaid 11 pulls it,
-  # for diagram labels; 3.4.17 is the patched floor on the same minor line.
-  "dompurify@<3.4.17": 3.4.17
+  # dompurify <3.5.0 — sanitizer bypasses (GHSA, CRITICAL/HIGH), most recently the
+  # SAFE_FOR_TEMPLATES nested-<form> bypass (GHSA-hrxw-jjj6-2g2j, HIGH) fixed in 3.5.0.
+  # Only mermaid 11 pulls it, for diagram labels; 3.5.1 is the latest 3.x.
+  "dompurify@<3.5.0": 3.5.1
   # @scalar/typebox <0.1.4 — code injection in TypeCompiler through crafted schema strings
   # (GHSA-79vm-p7cq-37v7, HIGH). Transitive via @scalar/api-reference-react, whose
   # @scalar/workspace-store pins 0.1.3 exactly; 0.1.4 is the patched floor on the same line.

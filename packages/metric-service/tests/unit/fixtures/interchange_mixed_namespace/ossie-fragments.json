@@ -1,7 +1,7 @@
 {
  "export": {
   "body": {
-   "content": "{\n  \"version\": \"0.2.0.dev0\",\n  \"name\": \"GOLDEN\",\n  \"datasets\": [\n    {\n      \"name\": \"customers\",\n      \"source\": \"customers\",\n      \"custom_extensions\": [\n        {\n          \"vendor_name\": \"COA\",\n          \"data\": \"{\\\"dataSourceId\\\": \\\"ds-1\\\", \\\"sourceKind\\\": \\\"table\\\"}\"\n        }\n      ]\n    },\n    {\n      \"name\": \"orders\",\n      \"source\": \"sales.orders\",\n      \"primary_key\": [\n        \"order_id\"\n      ],\n      \"fields\": [\n        {\n          \"name\": \"order_id\",\n          \"expression\": {\n            \"dialects\": [\n              {\n                \"dialect\": \"ANSI_SQL\",\n                \"expression\": \"order_id\"\n              }\n            ]\n          },\n          \"datatype\": \"String\"\n        },\n        {\n          \"name\": \"amount\",\n          \"expression\": {\n            \"dialects\": [\n              {\n                \"dialect\": \"ANSI_SQL\",\n                \"expression\": \"amount\"\n              }\n            ]\n          },\n          \"datatype\": \"Decimal\",\n          \"custom_extensions\": [\n            {\n              \"vendor_name\": \"COA\",\n              \"data\": \"{\\\"scale\\\": 2}\"\n            }\n          ]\n        },\n        {\n          \"name\": \"status\",\n          \"expression\": {\n            \"dialects\": [\n              {\n                \"dialect\": \"ANSI_SQL\",\n                \"expression\": \"status\"\n              }\n            ]\n          },\n          \"datatype\": \"String\",\n          \"dimension\": {\n            \"is_time\": false\n          },\n          \"custom_extensions\": [\n            {\n              \"vendor_name\": \"COA\",\n              \"data\": \"{\\\"filterable\\\": true}\"\n            }\n          ]\n        }\n      ],\n      \"custom_extensions\": [\n        {\n          \"vendor_name\": \"COA\",\n          \"data\": \"{\\\"dataSourceId\\\": \\\"affinity_sql\\\", \\\"sourceKind\\\": \\\"table\\\"}\"\n        }\n      ]\n    }\n  ],\n  \"metrics\": [\n    {\n      \"name\": \"order_count\",\n      \"expression\": {\n        \"dialects\": [\n          {\n            \"dialect\": \"ANSI_SQL\",\n            \"expression\": \"COUNT(orders.order_id)\"\n          }\n        ]\n      },\n      \"custom_extensions\": [\n        {\n          \"vendor_name\": \"COA\",\n          \"data\": \"{\\\"metric\\\": {\\\"dataset\\\": \\\"orders\\\", \\\"metricId\\\": \\\"order_count\\\"}}\"\n        }\n      ]\n    },\n    {\n      \"name\": \"revenue\",\n      \"expression\": {\n        \"dialects\": [\n          {\n            \"dialect\": \"ANSI_SQL\",\n            \"expression\": \"SUM(orders.amount)\"\n          }\n        ]\n      },\n      \"description\": \"Total order amount\",\n      \"custom_extensions\": [\n        {\n          \"vendor_name\": \"COA\",\n          \"data\": \"{\\\"metric\\\": {\\\"dataset\\\": \\\"orders\\\", \\\"metricId\\\": \\\"revenue\\\"}}\"\n        }\n      ]\n    },\n    {\n      \"name\": \"paid_with\",\n      \"expression\": {\n        \"dialects\": [\n          {\n            \"dialect\": \"ANSI_SQL\",\n            \"expression\": \"COUNT(DISTINCT customers.customer_unique_id)\"\n          }\n        ]\n      },\n      \"description\": \"Customers who paid with a payment type\",\n      \"custom_extensions\": [\n        {\n          \"vendor_name\": \"COA\",\n          \"data\": \"{\\\"fragmentMetric\\\": \\\"{\\\\\\\"dataSourceId\\\\\\\": \\\\\\\"ds-1\\\\\\\", \\\\\\\"description\\\\\\\": \\\\\\\"Customers who paid with a payment type\\\\\\\", \\\\\\\"expression\\\\\\\": {\\\\\\\"dialects\\\\\\\": [{\\\\\\\"dialect\\\\\\\": \\\\\\\"TRINO\\\\\\\", \\\\\\\"expression\\\\\\\": \\\\\\\"SELECT COUNT(DISTINCT c.customer_unique_id) AS n\\\\\\\\nFROM customers c\\\\\\\\nWHERE EXISTS (SELECT 1 FROM customers c_k0 JOIN orders o_0 ON o_0.customer_id = c_k0.customer_id WHERE c_k0.customer_unique_id = c.customer_unique_id AND o_0.payment_type = :payment_type)\\\\\\\"}]}, \\\\\\\"fragment\\\\\\\": {\\\\\\\"dimensions\\\\\\\": {\\\\\\\"state\\\\\\\": \\\\\\\"c.customer_state\\\\\\\"}, \\\\\\\"filters\\\\\\\": [{\\\\\\\"column\\\\\\\": \\\\\\\"o.payment_type\\\\\\\", \\\\\\\"op\\\\\\\": \\\\\\\"EQ\\\\\\\", \\\\\\\"param\\\\\\\": \\\\\\\"payment_type\\\\\\\"}], \\\\\\\"joins\\\\\\\": [{\\\\\\\"alias\\\\\\\": \\\\\\\"o\\\\\\\", \\\\\\\"on\\\\\\\": [{\\\\\\\"left\\\\\\\": \\\\\\\"o.customer_id\\\\\\\", \\\\\\\"right\\\\\\\": \\\\\\\"c.customer_id\\\\\\\"}], \\\\\\\"relationship\\\\\\\": \\\\\\\"ONE_TO_MANY\\\\\\\", \\\\\\\"table\\\\\\\": \\\\\\\"orders\\\\\\\"}], \\\\\\\"memberKey\\\\\\\": \\\\\\\"c.customer_unique_id\\\\\\\", \\\\\\\"parameters\\\\\\\": [{\\\\\\\"entityClass\\\\\\\": \\\\\\\"payment_type\\\\\\\", \\\\\\\"name\\\\\\\": \\\\\\\"payment_type\\\\\\\", \\\\\\\"type\\\\\\\": \\\\\\\"ENTITY\\\\\\\"}], \\\\\\\"subject\\\\\\\": [\\\\\\\"customers\\\\\\\"]}, \\\\\\\"name\\\\\\\": \\\\\\\"paid_with\\\\\\\", \\\\\\\"sourceTable\\\\\\\": \\\\\\\"customers\\\\\\\"}\\\"}\"\n        }\n      ]\n    }\n  ],\n  \"custom_extensions\": [\n    {\n      \"vendor_name\": \"COA\",\n      \"data\": \"{\\\"formatVersion\\\": 1, \\\"metrics\\\": [{\\\"description\\\": \\\"Every household\\\", \\\"effectiveFrom\\\": \\\"2026-01-15\\\", \\\"measure\\\": {\\\"sqlStatement\\\": {\\\"dataSourceId\\\": \\\"affinity_sql\\\", \\\"dialects\\\": {\\\"POSTGRESQL\\\": \\\"SELECT COUNT(*) FROM households\\\"}, \\\"sourceTable\\\": \\\"households\\\"}}, \\\"metricId\\\": \\\"<id:1>\\\", \\\"name\\\": \\\"household_total\\\"}], \\\"sources\\\": [{\\\"dataSourceId\\\": \\\"affinity_sql\\\", \\\"name\\\": \\\"affinity_sql\\\", \\\"sourceSubType\\\": \\\"GLUE_DATABASE\\\"}]}\"\n    }\n  ]\n}\n",
+   "content": "{\n  \"version\": \"0.2.0.dev0\",\n  \"name\": \"GOLDEN\",\n  \"datasets\": [\n    {\n      \"name\": \"customers\",\n      \"source\": \"customers\",\n      \"custom_extensions\": [\n        {\n          \"vendor_name\": \"COA\",\n          \"data\": \"{\\\"dataSourceId\\\": \\\"ds-1\\\", \\\"sourceKind\\\": \\\"table\\\"}\"\n        }\n      ]\n    },\n    {\n      \"name\": \"orders\",\n      \"source\": \"sales.orders\",\n      \"primary_key\": [\n        \"order_id\"\n      ],\n      \"fields\": [\n        {\n          \"name\": \"order_id\",\n          \"expression\": {\n            \"dialects\": [\n              {\n                \"dialect\": \"ANSI_SQL\",\n                \"expression\": \"order_id\"\n              }\n            ]\n          },\n          \"datatype\": \"String\"\n        },\n        {\n          \"name\": \"amount\",\n          \"expression\": {\n            \"dialects\": [\n              {\n                \"dialect\": \"ANSI_SQL\",\n                \"expression\": \"amount\"\n              }\n            ]\n          },\n          \"datatype\": \"Decimal\",\n          \"custom_extensions\": [\n            {\n              \"vendor_name\": \"COA\",\n              \"data\": \"{\\\"scale\\\": 2}\"\n            }\n          ]\n        },\n        {\n          \"name\": \"status\",\n          \"expression\": {\n            \"dialects\": [\n              {\n                \"dialect\": \"ANSI_SQL\",\n                \"expression\": \"status\"\n              }\n            ]\n          },\n          \"datatype\": \"String\",\n          \"dimension\": {\n            \"is_time\": false\n          },\n          \"custom_extensions\": [\n            {\n              \"vendor_name\": \"COA\",\n              \"data\": \"{\\\"filterable\\\": true}\"\n            }\n          ]\n        }\n      ],\n      \"custom_extensions\": [\n        {\n          \"vendor_name\": \"COA\",\n          \"data\": \"{\\\"dataSourceId\\\": \\\"affinity_sql\\\", \\\"sourceKind\\\": \\\"table\\\"}\"\n        }\n      ]\n    }\n  ],\n  \"metrics\": [\n    {\n      \"name\": \"order_count\",\n      \"expression\": {\n        \"dialects\": [\n          {\n            \"dialect\": \"ANSI_SQL\",\n            \"expression\": \"COUNT(orders.order_id)\"\n          }\n        ]\n      },\n      \"custom_extensions\": [\n        {\n          \"vendor_name\": \"COA\",\n          \"data\": \"{\\\"metric\\\": {\\\"dataset\\\": \\\"orders\\\", \\\"metricId\\\": \\\"order_count\\\"}}\"\n        }\n      ]\n    },\n    {\n      \"name\": \"revenue\",\n      \"expression\": {\n        \"dialects\": [\n          {\n            \"dialect\": \"ANSI_SQL\",\n            \"expression\": \"SUM(orders.amount)\"\n          }\n        ]\n      },\n      \"description\": \"Total order amount\",\n      \"custom_extensions\": [\n        {\n          \"vendor_name\": \"COA\",\n          \"data\": \"{\\\"metric\\\": {\\\"dataset\\\": \\\"orders\\\", \\\"metricId\\\": \\\"revenue\\\"}}\"\n        }\n      ]\n    },\n    {\n      \"name\": \"paid_with\",\n      \"expression\": {\n        \"dialects\": [\n          {\n            \"dialect\": \"ANSI_SQL\",\n            \"expression\": \"COUNT(DISTINCT customers.customer_unique_id)\"\n          }\n        ]\n      },\n      \"description\": \"Customers who paid with a payment type\",\n      \"custom_extensions\": [\n        {\n          \"vendor_name\": \"COA\",\n          \"data\": \"{\\\"fragmentMetric\\\": \\\"{\\\\\\\"dataSourceId\\\\\\\": \\\\\\\"ds-1\\\\\\\", \\\\\\\"description\\\\\\\": \\\\\\\"Customers who paid with a payment type\\\\\\\", \\\\\\\"expression\\\\\\\": {\\\\\\\"dialects\\\\\\\": [{\\\\\\\"dialect\\\\\\\": \\\\\\\"TRINO\\\\\\\", \\\\\\\"expression\\\\\\\": \\\\\\\"SELECT COUNT(DISTINCT c.customer_unique_id) AS n\\\\\\\\nFROM customers c\\\\\\\\nWHERE EXISTS (SELECT 1 FROM customers c_k0 JOIN orders o_0 ON o_0.customer_id = c_k0.customer_id WHERE c_k0.customer_unique_id = c.customer_unique_id AND o_0.payment_type = :payment_type)\\\\\\\"}]}, \\\\\\\"fragment\\\\\\\": {\\\\\\\"dimensions\\\\\\\": {\\\\\\\"state\\\\\\\": \\\\\\\"c.customer_state\\\\\\\"}, \\\\\\\"filters\\\\\\\": [{\\\\\\\"column\\\\\\\": \\\\\\\"o.payment_type\\\\\\\", \\\\\\\"op\\\\\\\": \\\\\\\"EQ\\\\\\\", \\\\\\\"param\\\\\\\": \\\\\\\"payment_type\\\\\\\"}], \\\\\\\"joins\\\\\\\": [{\\\\\\\"alias\\\\\\\": \\\\\\\"o\\\\\\\", \\\\\\\"on\\\\\\\": [{\\\\\\\"left\\\\\\\": \\\\\\\"o.customer_id\\\\\\\", \\\\\\\"right\\\\\\\": \\\\\\\"c.customer_id\\\\\\\"}], \\\\\\\"relationship\\\\\\\": \\\\\\\"ONE_TO_MANY\\\\\\\", \\\\\\\"table\\\\\\\": \\\\\\\"orders\\\\\\\"}], \\\\\\\"memberKey\\\\\\\": \\\\\\\"c.customer_unique_id\\\\\\\", \\\\\\\"parameters\\\\\\\": [{\\\\\\\"entityClass\\\\\\\": \\\\\\\"payment_type\\\\\\\", \\\\\\\"name\\\\\\\": \\\\\\\"payment_type\\\\\\\", \\\\\\\"type\\\\\\\": \\\\\\\"ENTITY\\\\\\\"}], \\\\\\\"subject\\\\\\\": [\\\\\\\"customers\\\\\\\"]}, \\\\\\\"name\\\\\\\": \\\\\\\"paid_with\\\\\\\", \\\\\\\"sourceTable\\\\\\\": \\\\\\\"customers\\\\\\\"}\\\"}\"\n        }\n      ]\n    }\n  ],\n  \"custom_extensions\": [\n    {\n      \"vendor_name\": \"COA\",\n      \"data\": \"{\\\"formatVersion\\\": 1, \\\"metrics\\\": [{\\\"description\\\": \\\"Every housemate\\\", \\\"effectiveFrom\\\": \\\"2026-01-15\\\", \\\"measure\\\": {\\\"sqlStatement\\\": {\\\"dataSourceId\\\": \\\"affinity_sql\\\", \\\"dialects\\\": {\\\"POSTGRESQL\\\": \\\"SELECT COUNT(*) FROM housemates\\\"}, \\\"sourceTable\\\": \\\"housemates\\\"}}, \\\"metricId\\\": \\\"<id:1>\\\", \\\"name\\\": \\\"housemate_total\\\"}], \\\"sources\\\": [{\\\"dataSourceId\\\": \\\"affinity_sql\\\", \\\"name\\\": \\\"affinity_sql\\\", \\\"sourceSubType\\\": \\\"GLUE_DATABASE\\\"}]}\"\n    }\n  ]\n}\n",
    "conversions": [],
    "losses": [
     {
@@ -30,7 +30,7 @@
     },
     {
      "message": "a graph object; it is exported in the COA-native format (coa-native-governed-model), never in Ossie",
-     "object": "dataset:households",
+     "object": "dataset:housemates",
      "path": "dataset",
      "reason": "graph_source"
     },
@@ -42,7 +42,7 @@
     },
     {
      "message": "a graph object; it is exported in the COA-native format (coa-native-governed-model), never in Ossie",
-     "object": "entity:household",
+     "object": "entity:housemate",
      "path": "entity",
      "reason": "graph_source"
     },
@@ -102,13 +102,13 @@
     },
     {
      "message": "a graph object; it is exported in the COA-native format (coa-native-governed-model), never in Ossie",
-     "object": "field:households.dma",
+     "object": "field:housemates.dma",
      "path": "field",
      "reason": "graph_source"
     },
     {
      "message": "a graph object; it is exported in the COA-native format (coa-native-governed-model), never in Ossie",
-     "object": "field:households.household",
+     "object": "field:housemates.housemate",
      "path": "field",
      "reason": "graph_source"
     },
@@ -198,7 +198,7 @@
     },
     {
      "message": "POSTGRESQL has no exact Ossie dialect; kept in the COA extension",
-     "object": "metric:household_total",
+     "object": "metric:housemate_total",
      "path": "measure.sqlStatement.dialects.POSTGRESQL",
      "reason": "dialect_not_exact"
     },
@@ -298,23 +298,23 @@
    "status": 200
   },
   "getMetric": {
-   "household_total": {
+   "housemate_total": {
     "body": {
      "metric": {
       "dataSourceId": "affinity_sql",
       "definedBy": "golden-importer",
-      "description": "Every household",
+      "description": "Every housemate",
       "effectiveFrom": "2026-01-15",
       "expression": {
        "dialects": [
         {
          "dialect": "POSTGRESQL",
-         "expression": "SELECT COUNT(*) FROM households"
+         "expression": "SELECT COUNT(*) FROM housemates"
         }
        ]
       },
-      "name": "household_total",
-      "sourceTable": "households"
+      "name": "housemate_total",
+      "sourceTable": "housemates"
      }
     },
     "status": 200
@@ -364,18 +364,18 @@
     },
     {
      "document": {
-      "description": "Every household",
+      "description": "Every housemate",
       "effectiveFrom": "2026-01-15",
       "measure": {
        "sqlStatement": {
         "dataSourceId": "affinity_sql",
         "dialects": {
-         "POSTGRESQL": "SELECT COUNT(*) FROM households"
+         "POSTGRESQL": "SELECT COUNT(*) FROM housemates"
         },
-        "sourceTable": "households"
+        "sourceTable": "housemates"
        }
       },
-      "name": "household_total"
+      "name": "housemate_total"
      },
      "key": "<id:1>",
      "kind": "metric"
@@ -414,37 +414,37 @@
      {
       "dataSourceId": "affinity_sql",
       "definedBy": "golden-importer",
-      "description": "Every household",
+      "description": "Every housemate",
       "effectiveFrom": "2026-01-15",
       "expression": {
        "dialects": [
         {
          "dialect": "POSTGRESQL",
-         "expression": "SELECT COUNT(*) FROM households"
+         "expression": "SELECT COUNT(*) FROM housemates"
         }
        ]
       },
-      "name": "household_total",
-      "sourceTable": "households"
+      "name": "housemate_total",
+      "sourceTable": "housemates"
      }
     ]
    },
    "status": 200
   },
   "metricRecords": {
-   "household_total": {
+   "housemate_total": {
     "dataSourceId": "affinity_sql",
-    "description": "Every household",
+    "description": "Every housemate",
     "expression": {
      "dialects": [
       {
        "dialect": "POSTGRESQL",
-       "expression": "SELECT COUNT(*) FROM households"
+       "expression": "SELECT COUNT(*) FROM housemates"
       }
      ]
     },
-    "name": "household_total",
-    "sourceTable": "households"
+    "name": "housemate_total",
+    "sourceTable": "housemates"
    },
    "paid_with": {
     "dataSourceId": "ds-1",

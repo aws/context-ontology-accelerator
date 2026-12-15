@@ -1,13 +1,12 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The deployed graph route answers any namespace whose graph source declares its allowlist.
+"""The deployed graph route answers any namespace whose graph source declares its named graph.
 
-Until now the deployed route served one namespace (COA_GRAPH_NAMESPACE) from a bundled catalog and source policy.
-A namespace whose registered RDF_SPARQL source carries allowedPredicates (and its named graph) is now answered with
-a source policy built from that registration: the graph, the allowed predicates and the predicate policy are the
-registration's, the segments the store's. Fail closed: no allowlist, no named graph, or an endpoint other than the
-cluster this Lambda queries, and the call is refused graph_source_unusable with no execution.
+A namespace whose registered RDF_SPARQL source carries its named graph is answered with a source policy built from that
+registration: the graph and the predicate policy are the registration's, the segments the store's. There is no
+predicate allowlist: a stored ``allowedPredicates`` is accepted and ignored. Fail closed: no named graph, or an
+endpoint other than the cluster this Lambda queries, and the call is refused graph_source_unusable with no execution.
 """
 
 from __future__ import annotations
@@ -56,7 +55,7 @@ def _evaluate(tmp_path: Path, row: dict[str, Any]) -> tuple[dict[str, Any], list
                            {"dataSourceId": SOURCE_ID, "documents": _documents(), "loss": []}, row)  # fmt: skip
     assert status == 200, answer
     request = {
-        "entity": "household",
+        "entity": "housemate",
         "segments": [{"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube"}}],
         "read": "members",
         "maxMembers": 40,
@@ -67,31 +66,29 @@ def _evaluate(tmp_path: Path, row: dict[str, Any]) -> tuple[dict[str, Any], list
     return {"statusCode": status, **answer}, calls
 
 
-def test_a_registered_source_with_an_allowlist_is_answered_from_its_registration(tmp_path: Path) -> None:
+def test_a_registered_source_is_answered_from_its_registration(tmp_path: Path) -> None:
     answer, calls = _evaluate(tmp_path, _row())
     assert (answer["statusCode"], answer["status"], len(calls)) == (200, "ok", 1), answer
     (call,) = calls
     sources = load_sources(call["sources"])  # the prototype's own admission
     (source,) = sources.values()
     assert source.id == SOURCE_ID and source.graph == GRAPH
-    assert source.predicates == tuple(BUNDLED_SOURCES["allowed_predicates"])
     assert {p.predicate for p in source.predicate_policy} == set(BUNDLED_SOURCES["predicate_policy"])
     catalog = load_catalog(call["metrics"])
     assert (catalog.source_id, catalog.graph) == (SOURCE_ID, GRAPH)
     assert [m.name for m in catalog.metrics] == ["appAffinity"]
     measures = load_measure_catalog(call["measures"])
-    assert measures.member_class == SCHEMA + "Household"
+    assert measures.member_class == SCHEMA + "Housemate"
     assert [d.predicate for d in measures.dimensions] == [SCHEMA + "dma"]
 
 
 @pytest.mark.parametrize(
     "row",
     [
-        _row(allowedPredicates=None, predicatePolicy=None),  # no allowlist: never answered
         _row(dataNamedGraph=None),  # the default graph is never read
         _row(dataEndpoint="other.cluster-abc.us-west-2.neptune.amazonaws.com"),  # not the cluster this Lambda queries
     ],
-    ids=["no-allowlist", "no-named-graph", "other-cluster"],
+    ids=["no-named-graph", "other-cluster"],
 )
 def test_a_source_the_route_cannot_confine_is_refused_with_no_execution(tmp_path: Path, row: dict[str, Any]) -> None:
     answer, calls = _evaluate(tmp_path, row)
@@ -158,7 +155,7 @@ def test_registered_source_passes_remaining_route_deadline_to_executor(
     engine.select.return_value = b'{"head":{"vars":["member"]},"results":{"bindings":[]}}'
     monkeypatch.setattr(graph_source, "_executor", lambda _files: engine)
     call = {
-        "entity": "household",
+        "entity": "housemate",
         "segments": [{"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube"}}],
         "read": "members",
         "maxMembers": 40,

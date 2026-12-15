@@ -107,7 +107,7 @@ async def test_only_evaluate_metrics_uses_the_longer_transport():
         default.invoke.return_value = _make_lambda_response(200, {"status": "ok"})
         metric.invoke.return_value = _make_lambda_response(200, {"status": "ok"})
         client = LambdaClient(region="us-east-1")
-        assert [call.kwargs["read_timeout"] for call in config.call_args_list] == [30, 125]
+        assert [call.kwargs["read_timeout"] for call in config.call_args_list] == [30, 155]
         await client.invoke_api(
             function_name="metric-api",
             method="POST",

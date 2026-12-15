@@ -65,7 +65,7 @@ AGGREGATES: Mapping[tuple[str, ...], str] = {
 # An aggregate answers only a question that asks for the value itself:
 #   [what is] [the] AGGREGATE <value words> MEASURE [scope], or
 #   [what is] [the] AGGREGATE MEASURE of [the] <value words> [scope],
-# where the scope is "of any household", "across all households", ... or "households have". Anything else declines.
+# where the scope is "of any housemate", "across all housemates", ... or "housemates have". Anything else declines.
 VALUE_OPENERS: tuple[tuple[str, ...], ...] = (("what", "is"), ())
 SCOPE_PREFIXES: tuple[tuple[str, ...], ...] = (
     ("of", "any"),

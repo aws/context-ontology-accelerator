@@ -72,6 +72,9 @@ class _Sources:
     def __init__(self, items: dict[tuple[str, str], dict[str, Any]]) -> None:
         self.items = items
 
+    async def lookup_source(self, namespace: str, data_source_id: str) -> dict[str, Any]:
+        return await self.get_source(namespace, data_source_id)
+
     async def get_source(self, namespace: str, data_source_id: str) -> dict[str, Any]:
         item = self.items.get((namespace, data_source_id), {})
         return {**item, "status": item.get("status", "APPROVED")} if item else {}  # a verified source
@@ -392,6 +395,9 @@ def test_a_malformed_coa_native_item_is_a_400_not_a_retry(item: object) -> None:
 
 
 class _UnavailableSources(_Sources):
+    async def lookup_source(self, namespace: str, data_source_id: str) -> dict[str, Any]:
+        return await self.get_source(namespace, data_source_id)
+
     async def get_source(self, namespace: str, data_source_id: str) -> dict[str, Any]:
         raise ConnectionError("registry down")
 

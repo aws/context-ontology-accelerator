@@ -114,9 +114,9 @@ def test_the_import_route_takes_the_body_against_the_console_row() -> None:
     ]
 
 
-def _households_source() -> str:
+def _housemates_source() -> str:
     store = NeptuneEnvelopeStore([NAMESPACE])
-    return str(store.get((NAMESPACE, "dataset", "households")).document["source"]["dataSourceId"])
+    return str(store.get((NAMESPACE, "dataset", "housemates")).document["source"]["dataSourceId"])
 
 
 def _script_row_import() -> None:
@@ -128,7 +128,7 @@ def test_a_re_import_without_replace_is_still_refused_as_a_duplicate() -> None:
     _script_row_import()
     status, body = _send("POST", IMPORT_ROUTE, _tool().import_body(CATALOG, CONSOLE_ID))
     assert (status, body["code"]) == (400, "duplicate_name"), body
-    assert _households_source() == SCRIPT_ROW["sourceId"]
+    assert _housemates_source() == SCRIPT_ROW["sourceId"]
 
 
 def test_replace_repoints_a_namespace_that_holds_the_script_row_import() -> None:
@@ -136,7 +136,7 @@ def test_replace_repoints_a_namespace_that_holds_the_script_row_import() -> None
     _script_row_import()
     body = {**_tool().import_body(CATALOG, CONSOLE_ID), "replace": True}
     assert _send("POST", IMPORT_ROUTE, body) == (200, {"imported": len(CATALOG["documents"]), "refused": []})
-    assert _households_source() == CONSOLE_ID
+    assert _housemates_source() == CONSOLE_ID
     assert len(_segments()) == 5
 
 
@@ -147,5 +147,5 @@ def test_a_refused_replace_leaves_the_previous_import_in_place() -> None:
         item["document"].pop("absence", None)
     status, refused = _send("POST", IMPORT_ROUTE, body)
     assert (status, refused["code"]) == (400, "schema_validation"), refused
-    assert _households_source() == SCRIPT_ROW["sourceId"]
+    assert _housemates_source() == SCRIPT_ROW["sourceId"]
     assert len(_segments()) == 5

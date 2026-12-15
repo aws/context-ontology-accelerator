@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from .test_evaluate_metrics_graph import SOCCER_MOMS_INTO_JAZZ, declare_member
+from .test_evaluate_metrics_graph import SOCCER_FANS_INTO_JAZZ, declare_member
 from .test_evaluate_metrics_operators_and_numbers import _governed
 from .test_evaluate_metrics_segment_logic import _graph, _sql
 from .test_governed_store import neptune  # noqa: F401  (the local SPARQL engine fixture)
@@ -71,6 +71,6 @@ def test_evaluate_refuses_query_text_and_scope_fields_on_sql(member: str, place:
 @pytest.mark.parametrize("member", list(FORBIDDEN))
 def test_evaluate_refuses_query_text_and_scope_fields_on_graph(member: str, place: str, tmp_path: Path) -> None:
     declare_member()
-    body, runtime = _graph(tmp_path, _carrying(SOCCER_MOMS_INTO_JAZZ, place, member, "members.age"))
+    body, runtime = _graph(tmp_path, _carrying(SOCCER_FANS_INTO_JAZZ, place, member, "members.age"))
     assert (body["status"], body.get("code"), body["answerExecutions"]) == ("refused", "undeclared_field", 0), body
     assert runtime.requests == []

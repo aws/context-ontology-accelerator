@@ -1,7 +1,7 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Grouped graph measure reads in the UNION form: the duplicate checks, missing dimension values, overflow first
-and exactly one totals row; grouped-first RDFLib scope leak regression."""
+and exactly one totals row; grouped-first RDFLib scope leak regression (B1)."""
 
 from __future__ import annotations
 

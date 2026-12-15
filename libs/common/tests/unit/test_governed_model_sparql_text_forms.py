@@ -60,8 +60,8 @@ def _tree(text: str) -> dict:
             id="prefixed-datatype",
         ),
         pytest.param(
-            f"PREFIX s: <{S}>\n?member a s:Household .",
-            f"?member <{RDF_TYPE}> <{S}Household> .",
+            f"PREFIX s: <{S}>\n?member a s:Housemate .",
+            f"?member <{RDF_TYPE}> <{S}Housemate> .",
             id="a",
         ),
         pytest.param(
@@ -71,8 +71,8 @@ def _tree(text: str) -> dict:
             id="semicolon",
         ),
         pytest.param(
-            f"?member <{S}appAffinity> ?a ;\n  <{S}household> ?h ; .",
-            f"?member <{S}appAffinity> ?a .\n?member <{S}household> ?h .",
+            f"?member <{S}appAffinity> ?a ;\n  <{S}housemate> ?h ; .",
+            f"?member <{S}appAffinity> ?a .\n?member <{S}housemate> ?h .",
             id="semicolon-trailing",
         ),
         pytest.param(

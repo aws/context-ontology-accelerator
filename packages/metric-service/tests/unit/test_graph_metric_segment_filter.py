@@ -4,7 +4,7 @@
 """A graph metric filtered by a segment answers on the graph route, and the console can save one.
 
 A SPARQL SUM, AVG, MIN or MAX measure is stored as SQL stores it: a metric on the entity's dataset, filtered by the
-segment with its bound values (here COUNT_DISTINCT of the households' market, of those that love YouTube). The graph
+segment with its bound values (here COUNT_DISTINCT of the housemates' market, of those that love YouTube). The graph
 route carries that filter into the runtime as the call's own segment, the path a call-time segment takes, so the
 filtered metric answers exactly as the unfiltered metric named with that segment in the call: the same value and the
 same query. A segment the call adds is ANDed with it. A call that names a filtered metric beside a metric with
@@ -59,13 +59,13 @@ def _catalog(registered: bool = False) -> Catalog:
 def _with_filtered_metric() -> None:
     catalog = _catalog()
     (segment,) = [s for s in catalog.segments(h2.NS) if s.name == "appAffinity"]
-    count = {"dataset": "households", "measure": {"agg": "COUNT_DISTINCT", "field": "households.dma"}}
-    catalog.create_metric(h2.NS, {"name": UNFILTERED, "description": "Markets with a household", **count}, "author")
+    count = {"dataset": "housemates", "measure": {"agg": "COUNT_DISTINCT", "field": "housemates.dma"}}
+    catalog.create_metric(h2.NS, {"name": UNFILTERED, "description": "Markets with a housemate", **count}, "author")
     catalog.create_metric(
         h2.NS,
         {
             "name": FILTERED,
-            "description": "Markets with a household that loves YouTube",
+            "description": "Markets with a housemate that loves YouTube",
             **count,
             "filters": [{"segment": segment.segment_id, "values": YOUTUBE}],
         },
@@ -74,7 +74,7 @@ def _with_filtered_metric() -> None:
 
 
 def _call(metric: str, *segments: dict[str, Any], logic: str | None = None) -> dict[str, Any]:
-    call: dict[str, Any] = {"entity": "household", "metrics": [metric]}
+    call: dict[str, Any] = {"entity": "housemate", "metrics": [metric]}
     if segments:
         call["segments"] = list(segments)
     if logic is not None:
@@ -126,8 +126,8 @@ _GROUPS = [{"segments": [SPORTS]}, {"segments": [{"segment": "brandAffinity", "p
 @pytest.mark.parametrize(
     "call",
     [
-        {"entity": "household", "metrics": [FILTERED, UNFILTERED]},
-        {"entity": "household", "metrics": [FILTERED], "segmentGroups": _GROUPS, "segmentLogic": "OR"},
+        {"entity": "housemate", "metrics": [FILTERED, UNFILTERED]},
+        {"entity": "housemate", "metrics": [FILTERED], "segmentGroups": _GROUPS, "segmentLogic": "OR"},
     ],
     ids=["beside-another", "segment-groups-the-call-ors"],
 )
@@ -180,9 +180,9 @@ def test_a_carried_filter_is_translated_and_any_other_filtered_metric_is_still_r
     with h2.built("graph-aggregates"), h2._caller(None):
         _with_filtered_metric()
         catalog = _catalog()
-        carried = graph_source.prototype_measures(catalog, h2.NS, "household", [FILTERED], carried=[FILTERED])
+        carried = graph_source.prototype_measures(catalog, h2.NS, "housemate", [FILTERED], carried=[FILTERED])
         with pytest.raises(ModelError) as refused:
-            graph_source.prototype_measures(catalog, h2.NS, "household", [FILTERED])
+            graph_source.prototype_measures(catalog, h2.NS, "housemate", [FILTERED])
     assert FILTERED in carried["measures"]
     assert refused.value.code == "unsupported_capability" and "filters" in refused.value.message
 
@@ -203,15 +203,15 @@ def test_the_graph_files_refuse_a_filtered_metric_the_call_does_not_carry() -> N
 
 
 def test_a_filter_on_a_segment_scoped_by_the_entity_s_dataset_answers_as_its_twin() -> None:
-    """A segment scoped ``{"dataset": "households"}`` is on the household entity (its dataset declares the class)."""
+    """A segment scoped ``{"dataset": "housemates"}`` is on the housemate entity (its dataset declares the class)."""
     with h2.built("graph-aggregates"), h2._caller(None):
         catalog = _catalog(registered=True)
         (segment,) = [s for s in catalog.segments(h2.NS) if s.name == "appAffinity"]
         stored = next(r for r in catalog.listing(h2.NS) if r.kind == "segment" and r.key == segment.segment_id)
-        document = {**catalog.stored_document(h2.NS, stored), "name": "appAffinityOfHouseholds",
-                    "scope": {"dataset": "households"}}  # fmt: skip
+        document = {**catalog.stored_document(h2.NS, stored), "name": "appAffinityOfHousemates",
+                    "scope": {"dataset": "housemates"}}  # fmt: skip
         on_dataset = catalog.create_segment(h2.NS, document, segment_id="01JSEGMENTDATASETSCOPED000")
-        count = {"dataset": "households", "measure": {"agg": "COUNT_DISTINCT", "field": "households.dma"}}
+        count = {"dataset": "housemates", "measure": {"agg": "COUNT_DISTINCT", "field": "housemates.dma"}}
         catalog.create_metric(h2.NS, {"name": UNFILTERED, **count}, "author")
         catalog.create_metric(
             h2.NS,
@@ -244,13 +244,15 @@ _AVG_SCORE = {"entity": "affinity", "metrics": ["avg_score"]}
     ids=["metric", "metric-and-segment"],
 )
 def test_a_call_on_another_entity_of_the_graph_source_is_refused_before_any_execution(call: dict[str, Any]) -> None:
-    """The runtime has one member space per source (households here): a call on another entity can't be answered
+    """The runtime has one member space per source (housemates here): a call on another entity can't be answered
     over its own members, so it is refused, not answered empty."""
     with h2.built("graph-aggregates"), h2._caller(None):
         _with_a_second_entity()
         answer = h2._send("POST", h2.EVALUATE, call)
     assert answer["status"] == 200, answer
-    assert answer["body"] == {"status": "refused", "code": "incompatible_member", "answerExecutions": 0}, answer
+    body = {k: v for k, v in answer["body"].items() if k != "message"}
+    assert body == {"status": "refused", "code": "incompatible_member", "answerExecutions": 0}, answer
+    assert answer["body"]["message"], answer  # a refusal says why
 
 
 def test_under_a_grant_naming_only_the_filtered_metric_it_answers_as_unrestricted() -> None:
@@ -270,17 +272,17 @@ def test_the_save_adds_the_measured_property_to_the_member_dataset_and_the_metri
     with h2.built("graph-aggregates"), h2._caller(None):
         catalog = _catalog()
         (segment,) = [s for s in catalog.segments(h2.NS) if s.name == "appAffinity"]
-        households = next(r for r in catalog.listing(h2.NS) if r.kind == "dataset" and r.key == "households")
-        dataset = dict(catalog.stored_document(h2.NS, households))
+        housemates = next(r for r in catalog.listing(h2.NS) if r.kind == "dataset" and r.key == "housemates")
+        dataset = dict(catalog.stored_document(h2.NS, housemates))
         dataset["fields"] = [*dataset["fields"], {"name": "market", "datatype": "string", "expr": {"predicate": DMA}}]
         metric = {
             "name": "youtube_fans_market_count",
-            "dataset": "households",
-            "measure": {"agg": "COUNT_DISTINCT", "field": "households.market"},
+            "dataset": "housemates",
+            "measure": {"agg": "COUNT_DISTINCT", "field": "housemates.market"},
             "filters": [{"segment": segment.segment_id, "values": YOUTUBE}],
         }
         documents = [
-            {"kind": "dataset", "key": "households", "document": dataset},
+            {"kind": "dataset", "key": "housemates", "document": dataset},
             {"kind": "metric", "key": "01JSAVEDMEASURE00000000000", "document": metric},
         ]
         body = {"dataSourceId": "affinity_graph", "documents": documents, "replace": True}
@@ -295,7 +297,7 @@ def test_the_save_adds_the_measured_property_to_the_member_dataset_and_the_metri
 
 # -- SUM, AVG, MIN and MAX of a numeric member property ----------------------------------------------------------------
 
-INCOME = json.loads((Path(__file__).parent / "fixtures" / "graph_measures" / "household_income.json").read_text())
+INCOME = json.loads((Path(__file__).parent / "fixtures" / "graph_measures" / "housemate_income.json").read_text())
 DATA = json.loads((h2.gc.AFFINITY / "data.json").read_text())
 FANS = sorted(
     h for h, item in DATA.items() if Decimal(item["scores"].get("app", {}).get("youtube", "0")) > Decimal("0.8")
@@ -303,18 +305,18 @@ FANS = sorted(
 AGGREGATES = ("SUM", "AVG", "MIN", "MAX")
 
 
-def _expected(agg: str, households: list[str]) -> Decimal:
-    values = [Decimal(INCOME["values"][h]) for h in households]
+def _expected(agg: str, housemates: list[str]) -> Decimal:
+    values = [Decimal(INCOME["values"][h]) for h in housemates]
     exact = {"SUM": sum(values), "MIN": min(values), "MAX": max(values), "AVG": sum(values) / len(values)}[agg]
     assert exact == exact.quantize(Decimal("0.01")), (agg, exact)  # the fixture keeps every answer exact
     return exact
 
 
 def _with_income() -> None:
-    """The member property in the runtime's graph and policy, and as a field of the member dataset households."""
+    """The member property in the runtime's graph and policy, and as a field of the member dataset housemates."""
     folder = Path(os.environ["COA_DEMO_GRAPH_CATALOG"]).parent
     triples = "\n".join(
-        f'  <{INCOME["member"].format(household=h)}> <{INCOME["predicate"]}> "{v}"^^<{XSD_DECIMAL}> .'
+        f'  <{INCOME["member"].format(housemate=h)}> <{INCOME["predicate"]}> "{v}"^^<{XSD_DECIMAL}> .'
         for h, v in INCOME["values"].items()
     )
     with (folder / "graph.trig").open("a") as trig:
@@ -333,8 +335,8 @@ def _income_field() -> dict[str, Any]:
 def _income_metric(agg: str, filtered: bool, segment_id: str) -> dict[str, Any]:
     metric: dict[str, Any] = {
         "name": f"income_{agg.lower()}{'_youtube_fans' if filtered else ''}",
-        "dataset": "households",
-        "measure": {"agg": agg, "field": "households.income"},
+        "dataset": "housemates",
+        "measure": {"agg": agg, "field": "housemates.income"},
         "scale": 2,
     }
     return {**metric, "filters": [{"segment": segment_id, "values": YOUTUBE}]} if filtered else metric
@@ -355,10 +357,10 @@ def test_each_aggregate_of_a_member_property_answers_exactly_filtered_and_unfilt
         _with_income()
         catalog = _catalog(registered=True)
         (segment,) = [s for s in catalog.segments(h2.NS) if s.name == "appAffinity"]
-        households = catalog.get_dataset(h2.NS, "households")
-        stored = dict(catalog.stored_document(h2.NS, next(r for r in catalog.listing(h2.NS) if r.key == "households")))
-        catalog.update(h2.NS, "dataset", "households", {**stored, "fields": [*stored["fields"], _income_field()]},
-                       catalog.revision(h2.NS, "dataset", households.name), "author")  # fmt: skip
+        housemates = catalog.get_dataset(h2.NS, "housemates")
+        stored = dict(catalog.stored_document(h2.NS, next(r for r in catalog.listing(h2.NS) if r.key == "housemates")))
+        catalog.update(h2.NS, "dataset", "housemates", {**stored, "fields": [*stored["fields"], _income_field()]},
+                       catalog.revision(h2.NS, "dataset", housemates.name), "author")  # fmt: skip
         for filtered in (False, True):
             catalog.create_metric(h2.NS, _income_metric(agg, filtered, segment.segment_id), "author")
         unfiltered = h2._send("POST", h2.EVALUATE, _call(f"income_{agg.lower()}"))
@@ -374,9 +376,9 @@ def test_each_aggregate_saved_as_the_console_saves_it_answers_exactly(agg: str) 
         _with_income()
         catalog = _catalog()
         (segment,) = [s for s in catalog.segments(h2.NS) if s.name == "appAffinity"]
-        stored = dict(catalog.stored_document(h2.NS, next(r for r in catalog.listing(h2.NS) if r.key == "households")))
+        stored = dict(catalog.stored_document(h2.NS, next(r for r in catalog.listing(h2.NS) if r.key == "housemates")))
         documents = [
-            {"kind": "dataset", "key": "households",
+            {"kind": "dataset", "key": "housemates",
              "document": {**stored, "fields": [*stored["fields"], _income_field()]}},
             {"kind": "metric", "key": "01JSAVEDINCOME000000000000",
              "document": _income_metric(agg, True, segment.segment_id)},

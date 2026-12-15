@@ -25,7 +25,15 @@ from typing import Any
 import structlog
 from coa_common.governed_model.catalog import Catalog
 from coa_common.governed_model.metrics import Metric
-from coa_common.governed_model.refusals import CORRUPT_RECORD, DUPLICATE_NAME, IN_USE, UNKNOWN_REFERENCE, ModelError
+from coa_common.governed_model.refusals import (
+    AMBIGUOUS_TERM,
+    CORRUPT_RECORD,
+    DUPLICATE_DEFINITION,
+    DUPLICATE_NAME,
+    IN_USE,
+    UNKNOWN_REFERENCE,
+    ModelError,
+)
 from coa_common.governed_model.segments import Segment
 
 from coa_metrics.governed_sides import field_segment
@@ -275,6 +283,12 @@ def redacted(err: ModelError, outside: Outside) -> dict[str, Any]:
     """Keep integrity feedback to dependency existence, regardless of dependent kind or grant visibility."""
     if err.code == IN_USE:
         return {"code": err.code, "message": "Other objects depend on this one; remove those references first."}
+    if err.code in (AMBIGUOUS_TERM, DUPLICATE_DEFINITION) and any(outside.holds(d) for d in err.dependents):
+        return {  # one code whatever the hidden object is: neither its kind nor its definition is the caller's to learn
+            "code": AMBIGUOUS_TERM,
+            "message": "a phrase of this definition is already answered to by an object outside your grant; "
+            "choose another name, synonym or trigger",
+        }
     if err.code == CORRUPT_RECORD:  # the store's message carries the decoder's exception text: logged, not shown
         logger.warning("governed_refusal_corrupt_record", detail=err.message)
         return {"code": err.code, "message": CORRUPT_RECORD_MESSAGE}

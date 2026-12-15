@@ -1,6 +1,6 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Segment content is compared per EXISTS body, without flattening.
+"""M-1 (probes S15/S16): segment content is compared per EXISTS body, not flattened.
 
 Moving the interest segment's topic triple into the buyers EXISTS keeps the flattened atom multiset but lets the
 interest segment match any topic (opera: null becomes 180.00); it must refuse. Reordering whole bodies is equivalent."""

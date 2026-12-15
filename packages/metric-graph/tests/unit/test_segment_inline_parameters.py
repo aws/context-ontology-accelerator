@@ -31,7 +31,7 @@ def condition(body: str, parameters: tuple[Parameter, ...], values: dict[str, ob
         name="typed",
         source_id="demo",
         member="member",
-        body=parse_body(body, "member", {item.name for item in parameters}, {PREDICATE}),
+        body=parse_body(body, "member", {item.name for item in parameters}),
         parameters=parameters,
         presets=(),
     )
@@ -157,7 +157,7 @@ def test_non_numeric_parameter_numeric_filter_remains_false_and_guarded(
             "threshold": {"type": "number", "binding": {"kind": "literal", "datatype": DECIMAL}},
         },
     }
-    metrics, sources, catalog = write_fixture(tmp_path, extra_predicates=(PREDICATE,), extra_segments=(segment,))
+    metrics, sources, catalog = write_fixture(tmp_path, extra_segments=(segment,))
     selection = {"segment": "mixed", "params": {"topic": JAZZ, "threshold": Decimal("0.8")}}
     item = compile_measure(metrics, sources, catalog, request(metric, selection, group_by=group_by))
     false_filter = f'FILTER ("0"^^<{DECIMAL}> = "1"^^<{DECIMAL}>)'
@@ -175,7 +175,7 @@ def test_inline_entity_keeps_the_render_boundary_iri_validation(value: str) -> N
         name="entity",
         source_id="demo",
         member="member",
-        body=parse_body(f"?member <{PREDICATE}> ?target .", "member", {"target"}, {PREDICATE}),
+        body=parse_body(f"?member <{PREDICATE}> ?target .", "member", {"target"}),
         parameters=(Parameter(name="target", type="entity"),),
         presets=(),
     )

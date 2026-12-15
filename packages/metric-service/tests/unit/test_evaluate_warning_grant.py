@@ -25,7 +25,7 @@ pytestmark = [pytest.mark.unit, pytest.mark.real_metric_grants]
 
 @pytest.mark.parametrize("allowed_kind", ["id_only", "name", "unrestricted"])
 def test_shadow_warning_requires_the_metric_store_name_grant(allowed_kind: str) -> None:
-    call = {"entity": "household", "metrics": [UNFILTERED]}
+    call = {"entity": "housemate", "metrics": [UNFILTERED]}
     with h2.built("graph-aggregates"), h2._caller(None):
         _with_filtered_metric()
         catalog = Catalog(store=NeptuneEnvelopeStore([h2.NS]), require_segment_semantics=False)
@@ -62,6 +62,6 @@ def test_shadow_warning_requires_the_metric_store_name_grant(allowed_kind: str) 
 def test_the_sql_demo_answers_are_what_the_data_says() -> None:
     with h2.built("sql-demo-mixed"):
         for name, (call, expected) in FLOW.items():
-            body = {"entity": "household", "metrics": ["member_count"], **call}
+            body = {"entity": "housemate", "metrics": ["member_count"], **call}
             answer = h2._send("POST", h2.EVALUATE, body, engine=h2._engine("sql-demo-mixed"))
             assert (answer["body"]["status"], answer["body"]["value"]) == ("ok", expected), name

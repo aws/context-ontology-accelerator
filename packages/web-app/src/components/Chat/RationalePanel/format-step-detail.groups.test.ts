@@ -19,7 +19,7 @@ const seg = (
 describe("t1.graph_match with one level of grouping", () => {
   it("shows the brackets carried by a grouped call", () => {
     const call = {
-      entity: "household",
+      entity: "housemate",
       metrics: ["member_count"],
       segmentLogic: "AND",
       segments: [seg("genre", "news", 0.5, true)],
@@ -30,15 +30,15 @@ describe("t1.graph_match with one level of grouping", () => {
         },
       ],
     };
-    expect(formatStepDetail("t1.graph_match", { call })).toBe(
+    expect(formatStepDetail({ step: "t1.graph_match", detail: { call } })).toBe(
       "Matched (appAffinity (app = youtube, minScore = 0.8) or genreAffinity (genre = sports, minScore = 0.5))" +
-        " and not genreAffinity (genre = news, minScore = 0.5) on household, counting members.",
+        " and not genreAffinity (genre = news, minScore = 0.5) on housemate, counting members.",
     );
   });
 
   it("shows an AND group under an OR call, and a call with groups only", () => {
     const andUnderOr = {
-      entity: "household",
+      entity: "housemate",
       segmentLogic: "OR",
       segments: [seg("genre", "sports", 0.5)],
       segmentGroups: [
@@ -51,12 +51,17 @@ describe("t1.graph_match with one level of grouping", () => {
         },
       ],
     };
-    expect(formatStepDetail("t1.graph_match", { call: andUnderOr })).toBe(
+    expect(
+      formatStepDetail({
+        step: "t1.graph_match",
+        detail: { call: andUnderOr },
+      }),
+    ).toBe(
       "Matched genreAffinity (genre = sports, minScore = 0.5) or (appAffinity (app = youtube, minScore = 0.8)" +
-        " and not appAffinity (app = youtube_tv, minScore = 0.8)) on household, counting members.",
+        " and not appAffinity (app = youtube_tv, minScore = 0.8)) on housemate, counting members.",
     );
     const groupsOnly = {
-      entity: "household",
+      entity: "housemate",
       segmentLogic: "AND",
       segments: [],
       segmentGroups: [
@@ -70,20 +75,27 @@ describe("t1.graph_match with one level of grouping", () => {
         },
       ],
     };
-    expect(formatStepDetail("t1.graph_match", { call: groupsOnly })).toBe(
+    expect(
+      formatStepDetail({
+        step: "t1.graph_match",
+        detail: { call: groupsOnly },
+      }),
+    ).toBe(
       "Matched (appAffinity (app = youtube, minScore = 0.5) or genreAffinity (genre = sports, minScore = 0.5))" +
         " and (genreAffinity (genre = comedy, minScore = 0.5) or genreAffinity (genre = drama, minScore = 0.5))" +
-        " on household, counting members.",
+        " on housemate, counting members.",
     );
   });
 
   it("leaves a flat call exactly as before", () => {
     const flat = {
-      entity: "household",
+      entity: "housemate",
       segments: [seg("app", "youtube", 0.8)],
     };
-    expect(formatStepDetail("t1.graph_match", { call: flat })).toBe(
-      "Matched appAffinity (app = youtube, minScore = 0.8) on household, counting members.",
+    expect(
+      formatStepDetail({ step: "t1.graph_match", detail: { call: flat } }),
+    ).toBe(
+      "Matched appAffinity (app = youtube, minScore = 0.8) on housemate, counting members.",
     );
   });
 
@@ -99,6 +111,8 @@ describe("t1.graph_match with one level of grouping", () => {
     ],
     ["a segment is not an object", { segments: ["appAffinity"] }],
   ])("shows nothing, rather than failing, for a call where %s", (_, call) => {
-    expect(formatStepDetail("t1.graph_match", { call })).toBe("");
+    expect(formatStepDetail({ step: "t1.graph_match", detail: { call } })).toBe(
+      "",
+    );
   });
 });

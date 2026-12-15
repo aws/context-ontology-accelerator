@@ -180,10 +180,10 @@ class MeasureSpec(Frozen):
     segments: int = 0
     multi_valued_dimension: bool = False
     segment_text: str = ""  # the requested segments as rendered; the guard binds query content to it
-    inline_count: bool = False  # the registered count joins its positive segments directly on the member
-    anchor_index: int | None = None  # the condition rendered as the leading anchor subquery, if any
-    anchor_branches: tuple[int, ...] = ()  # or an OR group's conditions, anchored as one UNION subquery
+    anchor: tuple[int, ...] = ()  # the conditions rendered as the leading anchor subquery: one, or an OR group's UNION
     anchor_text: str = ""  # that anchor as rendered (no side prefix); the guard binds the query's anchor to it
+    flat: bool = False  # the flat form (measure_compiler.is_flat): segments inline, the class last, no EXISTS
+    simple: bool = False  # the simple form (measure_compiler.is_simple): the flat pattern, answer cells only, no hints
     path_filters: tuple[PathFilter, ...] = ()
     time_window: TimeWindow | None = None
     as_of_predicate: str | None = None  # an as-of metric's snapshot date: one as-of point per read

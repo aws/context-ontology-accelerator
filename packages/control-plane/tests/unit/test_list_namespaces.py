@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -511,6 +512,36 @@ class TestResponseShape:
         assert ns["displayName"] == "Sales"
         assert ns["status"] == "ACTIVE"
         assert ns["sourceCount"] == 3
+
+    @patch("coa_control_plane.namespace.list_handler.DynamoDBDAO")
+    def test_source_count_from_dynamodb_decimal_is_an_integer(self, mock_dao_cls):
+        """DynamoDB returns the counter as a Decimal; the Smithy shape is Integer."""
+        mock_ns_dao = MagicMock()
+        mock_dao_cls.side_effect = [mock_ns_dao, MagicMock()]
+        mock_ns_dao.scan.return_value = PaginatedResult(
+            items=[{**NS_ITEM, "sourceCount": Decimal("3")}, {**NS_ITEM_2, "sourceCount": Decimal("0")}]
+        )
+
+        resp = handler(_event(global_roles="platform-admin"), None)
+
+        counts = {ns["name"]: ns["sourceCount"] for ns in json.loads(resp["body"])["namespaces"]}
+        assert counts == {"sales": 3, "marketing": 0}
+        assert all(type(c) is int for c in counts.values())
+
+    @patch("coa_control_plane.namespace.list_handler.DynamoDBDAO")
+    def test_null_source_count_reads_as_zero_and_does_not_fail_the_list(self, mock_dao_cls):
+        """A row whose counter is DynamoDB NULL must not turn the whole list into a 500."""
+        mock_ns_dao = MagicMock()
+        mock_dao_cls.side_effect = [mock_ns_dao, MagicMock()]
+        mock_ns_dao.scan.return_value = PaginatedResult(
+            items=[{**NS_ITEM, "sourceCount": None}, {**NS_ITEM_2, "sourceCount": Decimal("2")}]
+        )
+
+        resp = handler(_event(global_roles="platform-admin"), None)
+
+        assert resp["statusCode"] == 200
+        counts = {ns["name"]: ns["sourceCount"] for ns in json.loads(resp["body"])["namespaces"]}
+        assert counts == {"sales": 0, "marketing": 2}
 
 
 class TestErrorHandling:

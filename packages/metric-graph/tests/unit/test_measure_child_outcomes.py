@@ -1,6 +1,6 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Every child outcome is typed.
+"""m-1 and m-3 (probes T03, T05, T06, T07): every child outcome is typed.
 
 An engine child that exits without a status (os._exit, SystemExit, an OOM kill) is a typed execution refusal
 (engine_error); a result that fails validation is malformed (malformed_result); the engine_error message does not echo

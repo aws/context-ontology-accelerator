@@ -1,0 +1,46 @@
+{
+  "operationId": "ListNamespaceRoles",
+  "pathTemplate": "/namespaces/{namespaceId}/roles",
+  "method": "GET",
+  "path": "/namespaces/224f8966-246c-4d6f-beba-d601478660ee/roles",
+  "query": {},
+  "status": 200,
+  "contentType": "application/json",
+  "body": {
+    "roles": [
+      {
+        "roleId": "data-analyst",
+        "name": "Data Analyst",
+        "description": "Query and read access within a namespace",
+        "scope": "NAMESPACE",
+        "isBuiltIn": true
+      },
+      {
+        "roleId": "data-steward",
+        "name": "Data Steward",
+        "description": "Manage data sources, ontologies, metrics, and documents within a namespace",
+        "scope": "NAMESPACE",
+        "isBuiltIn": true
+      },
+      {
+        "roleId": "namespace-maintainer",
+        "name": "Namespace Maintainer",
+        "description": "Full control within a namespace",
+        "scope": "NAMESPACE",
+        "isBuiltIn": true
+      },
+      {
+        "roleId": "namespace-owner",
+        "name": "Namespace Owner",
+        "description": "Full control within a namespace",
+        "scope": "NAMESPACE",
+        "isBuiltIn": true
+      }
+    ]
+  },
+  "provenance": {
+    "source": "coa-dev, read-only GET as the demo user",
+    "deployedHead": "c493211f1",
+    "recordedAt": "20261025T051609Z"
+  }
+}

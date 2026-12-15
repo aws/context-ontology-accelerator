@@ -1,7 +1,7 @@
-# Words that negate but carry no negation the parser marks. Tier 1 reads them only to decline a stored value
-# that is one of them ("None"): one of Tier 1's two deliberate exceptions to the base lexicon,
-# because without it "households where none use Netflix" binds the state None. Single words only; the
-# phrases ("none of", "instead of") need the LLM reading check, which is not in this release.
+# Words and phrases that negate (or set aside) what they reach but carry no negation the parser marks ("NONE of the
+# members", "MISSING Hulu", "neither ... NOR", "not to mention", "Hulu INSTEAD OF Netflix", "Georgia EXCLUDED"). The
+# model-path wording check declines on any of them outside the call's values: nothing yet reads which condition they
+# negate. The spaCy matcher reads it only to decline a stored value that is one of these words ("None").
 none
 nobody
 nothing
@@ -14,19 +14,35 @@ lacking
 missing
 absent
 besides
+not to mention
+let alone
+free of
+instead of
+rather than
+as opposed to
+save for
 barring
 excluded
+leaving out
+leave out
+in place of
+with the exception of
 omitting
 omit
 leaving
 zero
+few if any
 noone
 no-one
+in preference to
+in lieu of
 skipping
 ignoring
 bar
 omitted
 omits
+left out
+leaves out
 aside
 former
 ex

@@ -209,6 +209,8 @@ def test_with_timeout_passes_output_and_status_through_and_kills_a_hang(tmp_path
     tools = ["bash", "python3", "sleep"] + (["timeout"] if has_timeout else [])
     for tool in tools:
         found = shutil.which(tool)
+        if tool == "timeout" and not found:
+            pytest.skip("no timeout(1) on this machine (macOS has none); the python fallback case covers it")
         assert found, tool
         (bindir / tool).symlink_to(found)
     script = f"""PATH="{bindir}"

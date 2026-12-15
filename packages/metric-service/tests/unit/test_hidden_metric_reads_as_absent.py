@@ -22,6 +22,6 @@ def test_an_ungranted_metric_on_a_broken_store_answers_as_an_absent_one(method: 
     with h2.built("sql-demo-mixed"), h2._caller(["some_granted_metric"]):
         absent = h2._send(method, ONE, name="no_such_metric", query={"view": "models"})
         with patch.object(metric_reader, "read_one", side_effect=RuntimeError("store unreadable")):
-            hidden = h2._send(method, ONE, name="household_total", query={"view": "models"})
+            hidden = h2._send(method, ONE, name="housemate_total", query={"view": "models"})
     assert absent["status"] == 404, absent
     assert hidden == absent

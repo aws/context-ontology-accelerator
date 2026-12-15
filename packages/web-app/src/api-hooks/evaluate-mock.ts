@@ -27,16 +27,16 @@ export const DEMO_NAMESPACE = "demo-namespace";
 export const DEMO_CATALOG: EvaluateCatalog = {
   entities: [
     {
-      entityId: "household",
-      name: "household",
-      dimensions: ["households.region"],
+      entityId: "housemate",
+      name: "housemate",
+      dimensions: ["housemates.region"],
     },
   ],
   segments: [
     {
       segmentId: "interested_in",
       name: "interested_in",
-      scope: { entityId: "household" },
+      scope: { entityId: "housemate" },
       parameters: [
         {
           name: "topic",
@@ -63,7 +63,7 @@ export const DEMO_CATALOG: EvaluateCatalog = {
     {
       segmentId: "watched_since",
       name: "watched_since",
-      scope: { entityId: "household" },
+      scope: { entityId: "housemate" },
       parameters: [{ name: "since", type: "date", default: "2026-01-01" }],
     },
   ],
@@ -71,32 +71,32 @@ export const DEMO_CATALOG: EvaluateCatalog = {
     {
       metricId: "watch_minutes",
       name: "watch_minutes",
-      entities: ["household"],
+      entities: ["housemate"],
       description: "Total minutes watched",
-      allowedDimensions: ["households.region", "viewing.watched_on"],
+      allowedDimensions: ["housemates.region", "viewing.watched_on"],
       timeDimension: "viewing.watched_on",
       defaultTimeGrain: "MONTH",
     },
     {
       metricId: "avg_watch_minutes",
       name: "avg_watch_minutes",
-      entities: ["household"],
+      entities: ["housemate"],
       description: "Average minutes watched per viewing",
-      allowedDimensions: ["households.region"],
+      allowedDimensions: ["housemates.region"],
     },
   ],
 };
 
 const SERVED_GRAINS = ["DAY", "MONTH"];
 
-interface Household {
+interface Housemate {
   id: string;
   region: string;
   interests: Record<string, { score: number; evidence: string }>;
   viewings: Array<{ on: string; minutes: number }>;
 }
 
-const HOUSEHOLDS: Household[] = [
+const HOUSEMATES: Housemate[] = [
   {
     id: "H1",
     region: "East",
@@ -224,7 +224,7 @@ function bindSegments(input: EvaluateMetricsInput): Bound[] | { code: string } {
   return bound;
 }
 
-function selects(h: Household, b: Bound): boolean {
+function selects(h: Housemate, b: Bound): boolean {
   if (b.segment === "watched_since")
     return h.viewings.some((v) => v.on >= b.values.since);
   const interest = h.interests[b.values.topic];
@@ -244,7 +244,7 @@ const decimal = (n: number) => n.toFixed(2);
 
 function valueOf(
   metric: string | undefined,
-  members: Household[],
+  members: Housemate[],
   input: EvaluateMetricsInput,
   bucket: (on: string) => boolean = () => true,
 ): EvaluateValue {
@@ -275,9 +275,9 @@ function compiledQuery(input: EvaluateMetricsInput, bound: Bound[]): string {
   const target =
     input.read === "members" ? "members" : (input.metrics?.[0] ?? MEMBER_COUNT);
   return [
-    `# mock API: ${target} over households`,
+    `# mock API: ${target} over housemates`,
     "SELECT ... WHERE {",
-    "  ?member a ex:Household .",
+    "  ?member a ex:Housemate .",
     ...(input.segmentLogic === "OR" && filters.length > 1
       ? [
           "  # any one of the conditions (segmentLogic OR)",
@@ -289,12 +289,12 @@ function compiledQuery(input: EvaluateMetricsInput, bound: Bound[]): string {
 }
 
 function groupKey(
-  h: Household,
+  h: Housemate,
   field: string,
   grain: string | undefined,
   input: EvaluateMetricsInput,
 ): Array<string> {
-  if (field === "households.region") return [h.region];
+  if (field === "housemates.region") return [h.region];
   const width = grain === "DAY" ? 10 : 7;
   return [
     ...new Set(
@@ -307,7 +307,7 @@ function groupKey(
 
 function grouped(
   input: EvaluateMetricsInput,
-  members: Household[],
+  members: Housemate[],
 ): EvaluateGroup[] | { code: string } {
   const by = input.groupBy![0];
   const metric = DEMO_CATALOG.metrics.find(
@@ -352,7 +352,7 @@ function wireEnumRefusal(input: EvaluateMetricsInput): string | undefined {
   return undefined;
 }
 
-/** Answer one EvaluateMetrics request against the synthetic households. */
+/** Answer one EvaluateMetrics request against the synthetic housemates. */
 export function evaluateMock(
   input: EvaluateMetricsInput,
 ): EvaluateMetricsOutput {
@@ -390,7 +390,7 @@ export function evaluateMock(
   const bound = bindSegments(input);
   if (!Array.isArray(bound)) return refused(bound.code);
   const anyOf = input.segmentLogic === "OR" && bound.length > 0;
-  const members = HOUSEHOLDS.filter((h) =>
+  const members = HOUSEMATES.filter((h) =>
     anyOf
       ? bound.some((b) => selects(h, b))
       : bound.every((b) => selects(h, b) !== b.exclude),

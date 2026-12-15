@@ -26,7 +26,13 @@ from .test_governed_store import neptune  # noqa: F401  (the local SPARQL engine
 
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("neptune")]
 
-LAKESIDE = [{"dimension": "households.dma", "operator": "equals", "values": ["Lakeside"]}]
+
+def _bare(body: dict[str, Any]) -> dict[str, Any]:
+    """A refusal without its ``message`` (every refusal says why; these tests pin the code and the counters)."""
+    return {k: v for k, v in body.items() if k != "message"}
+
+
+LAKESIDE = [{"dimension": "housemates.dma", "operator": "equals", "values": ["Lakeside"]}]
 READS = {
     "members": BODIES["members"],
     "members_filtered": {**BODIES["members"], "filters": LAKESIDE},
@@ -78,5 +84,5 @@ def test_the_firewall_sees_the_statement_before_it_runs(name: str) -> None:
 @pytest.mark.parametrize("name", sorted(READS))
 def test_a_firewall_denial_is_final_with_nothing_run(name: str) -> None:
     body, log = _read(name, deny=True)
-    assert body == {"status": "refused", "code": "guard_denied", "answerExecutions": 0}
+    assert _bare(body) == {"status": "refused", "code": "guard_denied", "answerExecutions": 0}
     assert [step for step, _ in log] == ["firewall"]

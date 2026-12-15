@@ -14,10 +14,26 @@ import pytest
 # Set before any handler imports so api_response() can build CORS headers for responses.
 os.environ.setdefault("ALLOWED_ORIGIN", "https://test.example.com")
 
+import structlog
+from coa_common import logging as coa_logging
 from coa_common.governed_model.metrics import decode_metric
 from coa_common.governed_model.refusals import DUPLICATE_NAME, ModelError
 from coa_metrics import export_report, governed_store, metric_grant, metric_grant_names, metric_reader, neptune_client
 from coa_metrics.api import create_metric, export_osi, import_osi, import_worker, metric_records, update_metric
+
+# ``setup_logging`` caches each logger on its first use. A module logger first used by one test then keeps that test's
+# processor chain for the rest of the session, so a later test's ``capture_logs`` sees none of its events, and whether
+# it passes depends on test order. In tests, loggers are never cached: each call reads the current configuration.
+_setup_logging = coa_logging.setup_logging
+
+
+def _setup_logging_uncached(*args: Any, **kwargs: Any) -> None:
+    _setup_logging(*args, **kwargs)
+    structlog.configure(cache_logger_on_first_use=False)
+
+
+coa_logging.setup_logging = _setup_logging_uncached  # handlers imported from here on call this one
+structlog.configure(cache_logger_on_first_use=False)  # the handlers imported above already called the original
 
 
 @pytest.fixture

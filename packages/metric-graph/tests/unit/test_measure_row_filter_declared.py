@@ -29,9 +29,7 @@ def answer(tmp_path: Path, variant: str, metric: dict[str, object], policy: dict
                 ORDER_DATE: {"functional": True, "datatypes": [XSD + "date"]},
                 ORDER_TS: {"functional": True, "datatypes": [XSD + "dateTime"]},
                 FLAG: {"functional": True, "datatypes": [XSD + "boolean"]}, **(policy or {})}  # fmt: skip
-    paths = write_fixture(
-        tmp_path, variant, measures=catalog, policy=declared, extra_predicates=(ORDER_DATE, ORDER_TS, FLAG)
-    )
+    paths = write_fixture(tmp_path, variant, measures=catalog, policy=declared)
     result = execute_measure(*paths, {"segments": [BUYERS], "metrics": ["probe"]})
     if result["status"] != "ok":
         return (result["status"], result["stage"], result["code"], result.get("pending"))

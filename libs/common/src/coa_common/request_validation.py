@@ -1,10 +1,28 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The one EvaluateMetrics request validator for every layer: ``validate_request(call, catalog)``.
+"""ONE request validator for EvaluateMetrics on every layer: ``validate_request(call, catalog)``.
 
-It stops at the first failing step: shape, metric and entity, segments, ``groupBy``, filters, then the
-filter-only cohort rule. Standard library only, like ``filter_options``, so every layer can load it.
+It runs the whole request-level order and stops at the first failing step:
+
+1. the request shape: members, containers and names, ``segmentLogic`` and polarity (the shared reading), served
+   features, one metric, the condition cap, and the exclusion rule; ``segmentGroups`` (one level of grouping)
+   first, when present: groups served, the empty list, nesting, undeclared members, types, one spelling per question;
+   the cap counts every segment and the exclusion rule holds at each level;
+2. the metric and the entity: ``wrong_kind``, ``unknown_metric``, ``incompatible_member``, and whether the
+   metric's dataset reaches the entity (``unreachable_dimension``, ``ambiguous_join_path``, ``fan_out_refused``);
+3. the segments: their kind (``wrong_kind``, ``unknown_metric``), the member they select (``incompatible_member``)
+   and their dataset's reach, then their parameters (presets, declared names, single values of the declared type,
+   IRIs, bounds and enums, preset conflicts, unbound parameters);
+4. ``groupBy``: a declared dimension the metric allows (``undeclared_dimension``);
+5. the filters, by ``filter_options.validate``, on the fields this read may
+   filter: declared filterable AND, if the metric lists ``allowedFilters``, listed;
+
+and last the filter-only cohort rule: a member count names a segment or a filter on the entity's own dimensions.
+Steps 2 to 5 read a grouped call's segments as one list: the call's, then each group's.
+
+``catalog`` is read structurally (``RequestCatalog``); tier1's ``MeasureCatalog`` has this shape, and the handler
+and graph pass theirs. Standard library only, like ``filter_options``: the graph prototype loads it from the checkout.
 """
 
 from __future__ import annotations
@@ -19,7 +37,7 @@ from .filter_options import Refusal, validate
 from .segment_options import SegmentOptionError, exclusion_allowed, polarity, segment_logic
 
 MEMBER_COUNT = "member_count"
-MAX_MEMBERS = 1000
+MAX_MEMBERS = 100_000  # governed_model.sources.MAX_ROWS (this reader imports no model; a test pins them equal)
 REQUEST_KEYS = frozenset(
     {
         "entity",
@@ -57,7 +75,7 @@ class ReachCatalog(Protocol):
 
 
 class RequestCatalog(ReachCatalog, Protocol):
-    """What the request validator reads, structurally."""
+    """What the request validator reads; tier1's MeasureCatalog has exactly this shape."""
 
     @property
     def entities(self) -> Mapping[str, Any]:
@@ -98,8 +116,9 @@ def validate_request(
 ) -> Refusal | None:
     """None when the call is valid against ``catalog``, else the first refusal in the shared order.
 
-    ``allow_exclusion`` defaults to COA_ALLOW_EXCLUSION, ``serves_groups`` to the catalog's ``serves_segment_groups``;
-    ``max_members`` is the answering source's bound on a members read.
+    ``allow_exclusion`` is COA_ALLOW_EXCLUSION unless the caller pins it (tier1's catalog carries its own).
+    ``max_members`` is the highest maxMembers a members read may name; 100,000 unless the caller passes it.
+    ``serves_groups`` is the catalog's ``serves_segment_groups`` (False when absent) unless the caller pins it.
     """
     allowed = exclusion_allowed() if allow_exclusion is None else allow_exclusion
     groups = getattr(catalog, "serves_segment_groups", False) if serves_groups is None else serves_groups
@@ -122,7 +141,7 @@ def shape_refusal(
     max_members: int = MAX_MEMBERS,
     serves_groups: bool = False,
 ) -> Refusal | None:
-    """The shape step alone, for a layer whose catalog is not in RequestCatalog's shape."""
+    """Step 1 alone, for a layer whose catalog is not yet in RequestCatalog's shape (the graph route)."""
     allowed = exclusion_allowed() if allow_exclusion is None else allow_exclusion
     try:
         _shape(call, _Limits(max_segments), allowed, max_members, serves_groups)
@@ -134,6 +153,9 @@ def shape_refusal(
 class _Limits:
     def __init__(self, max_segments: int) -> None:
         self.max_segments = max_segments
+
+
+# --- step 1: shape ---------------------------------------------------------------------
 
 
 def _list(request: Mapping[str, Any], key: str) -> list[Any]:
@@ -153,7 +175,10 @@ def _undeclared(entries: list[Any], allowed: frozenset[str], where: str) -> None
 def _shape(
     call: object, catalog: RequestCatalog | _Limits, allow_exclusion: bool, max_members: int, serves_groups: bool
 ) -> dict[str, Any]:
-    """Unknown members, groups, containers and names, served features, arity and exclusion; a grouped view lists all."""
+    """Unknown members anywhere first, then the groups, containers and names, served features, arity and exclusion.
+
+    The call itself is returned for a flat call; a grouped call's view for steps 2 to 5 lists every segment.
+    """
     if not isinstance(call, dict):
         raise _refuse("invalid_shape", "the request must be an object")
     unknown = sorted(set(call) - REQUEST_KEYS - set(_RESERVED_KEYS))
@@ -176,6 +201,7 @@ def _shape(
 
 
 def _segment_groups(call: dict[str, Any], serves: bool) -> list[dict[str, Any]]:
+    """The group rules, in the contract note's order; the groups when they pass."""
     groups = _group_container(call, serves)
     inner = [s for g in groups if isinstance(g.get("segments"), list) for s in g["segments"]]
     logic = _group_members(groups, inner)
@@ -241,7 +267,7 @@ def _call_logic(call: dict[str, Any]) -> str:
     try:
         return segment_logic(call.get("segmentLogic"), "wire")
     except SegmentOptionError:
-        return ""  # _types refuses it next, with its own code
+        return ""  # _types refuses it next, with today's code
 
 
 def _types(request: dict[str, Any]) -> None:
@@ -336,7 +362,7 @@ def _arity(request: dict[str, Any], catalog: RequestCatalog | _Limits, grouped: 
 
 
 def _exclusion(request: dict[str, Any], groups: list[dict[str, Any]]) -> None:
-    """The exclusion rule at each level: a group counts as one positive item of the call's level."""
+    """Today's rule at each level: a group counts as one positive item of the call's level."""
     _level_exclusion(request.get("segmentLogic"), _list(request, "segments"), positive_items=len(groups))
     for group in groups:
         _level_exclusion(group["logic"], group["segments"], positive_items=0)
@@ -349,6 +375,9 @@ def _level_exclusion(logic: object, segments: list[Any], *, positive_items: int)
         raise _refuse("unsupported_feature", "an excluded segment needs an AND group")
     if excluded and excluded == items:
         raise _refuse("unsupported_feature", "exclusion needs at least one positive segment")
+
+
+# --- step 2: metric and entity ---------------------------------------------------------
 
 
 def _metric_and_entity(request: dict[str, Any], catalog: RequestCatalog) -> None:
@@ -383,7 +412,7 @@ def _cardinality(rel: Any) -> str:
 
 
 def _paths(catalog: ReachCatalog, start: str, goal: str) -> int:
-    """How many simple many->one paths lead from ``start`` to ``goal``."""
+    """How many simple many->one paths lead from ``start`` to ``goal`` (tier1's _paths, counted)."""
     found = 0
     frontier: list[tuple[Any, ...]] = [()]
     for _ in range(len(catalog.datasets)):
@@ -405,6 +434,9 @@ def _reaches(catalog: ReachCatalog, dataset: str, entity: Any, *, many_to_one: b
         raise _refuse("unreachable_dimension", f"{dataset!r} has no declared relationship to the entity")
     if many_to_one and _cardinality(rels[0]) not in _MANY_TO_ONE:
         raise _refuse("fan_out_refused", f"{getattr(rels[0], 'name', '')!r} has no declared many->one cardinality")
+
+
+# --- step 3: segments ------------------------------------------------------------------
 
 
 def _segments(request: dict[str, Any], catalog: RequestCatalog) -> None:
@@ -483,7 +515,7 @@ def _value(param: Any, value: object) -> None:
 
 
 def _domain(param: Any, kind: str, value: object) -> None:
-    """Bounds for a number, the enum's values, and no TIME_WINDOW."""
+    """tier1's validate_value: bounds for a number, the enum's values, and no TIME_WINDOW."""
     if kind == "number":
         number = _number(value)
         low, high = getattr(param, "minimum", None), getattr(param, "maximum", None)
@@ -495,6 +527,9 @@ def _domain(param: Any, kind: str, value: object) -> None:
         raise _refuse("not_in_enum", f"{value!r} not allowed")  # an entity's declared member IRIs too
     elif kind == "time_window":
         raise _refuse("bad_definition", f"{param.name!r} is a TIME_WINDOW, which is unsupported")
+
+
+# --- step 4: groupBy -------------------------------------------------------------------
 
 
 def _group_by(request: dict[str, Any], catalog: RequestCatalog) -> None:
@@ -510,6 +545,9 @@ def _group_by(request: dict[str, Any], catalog: RequestCatalog) -> None:
     allowed = catalog.metrics[metric].allowed_dimensions if metric in catalog.metrics else ()
     if allowed and name not in allowed:
         raise _refuse("undeclared_dimension", f"{metric!r} does not allow {name!r}")
+
+
+# --- step 5: filters, then the cohort rule ---------------------------------------------
 
 
 class _ReadField:

@@ -32,7 +32,7 @@ is trusted for query resolution, it is run through a 6-check validation system.
 From the repo root:
 
 ```bash
-uv sync
+uv sync --all-packages
 ```
 
 ### Run Tests
@@ -162,12 +162,6 @@ On import, OSI `datasets` entries must resolve to onboarded data sources. Resolu
 1. If the dataset has a `data_source_id` in `custom_extensions`, verify it exists
 2. Otherwise, attempt name-based matching against known sources
 3. ALL datasets must resolve — unresolved datasets block the import
-
-### Metadata Reconciliation
-
-When importing over existing metrics, metadata is merged additively with priority:
-`STEWARD > OSI_IMPORTED > AI_GENERATED`. Steward edits are never overwritten.
-Synonyms are unioned (case-insensitive dedup); descriptions only update if the current source priority is lower.
 
 ### Sample
 

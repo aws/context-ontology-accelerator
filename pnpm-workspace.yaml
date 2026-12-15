@@ -86,14 +86,27 @@ overrides:
   # react-router 7.18.x — open redirect via backslash in <Link>/useNavigate and
   # constructor injection via turbo-stream deserialization (GHSA, MEDIUM). No 6.x fix
   # exists. The web app uses declarative routing only, which v7 keeps API-compatible.
-  react-router: 7.18.4
-  react-router-dom: 7.18.4
+  # 7.18.5 also fixes route-manifest SSR DoS (GHSA-2rq8-3rm6-2w8f, HIGH) and turbo-stream
+  # prototype pollution (GHSA-qhgm-jj2j-75wj, HIGH); 7.18.7 is the latest 7.x.
+  react-router: 7.18.7
+  react-router-dom: 7.18.7
   tmp: 0.2.7
-  # vite 6.4.5 — launch-editor command-injection / fs.allow bypass fixes in the
-  # dev server (GHSA, HIGH), plus an HTML-entity server.fs bypass fixed in 6.4.5
-  # (GHSA-8g5g-mxqh-grgj / CVE-2026-118662, MEDIUM). Same minor line as web-app's ^6.4.3.
-  vite: 6.4.5
-  ws: 8.21.0
+  # vite 6.4.6 — launch-editor command-injection / fs.allow bypass fixes in the
+  # dev server (GHSA, HIGH), an HTML-entity server.fs bypass fixed in 6.4.5
+  # (GHSA-8g5g-mxqh-grgj / CVE-2026-118662, MEDIUM), and unescaped request-derived
+  # ids in the __vite-browser-external / __vite-optional-peer-dep virtual modules
+  # fixed in 6.4.6 (GHSA-p4f5-76q4-ffq7 / CVE-2026-140097, CRITICAL). Same minor
+  # line as web-app's ^6.4.6.
+  vite: 6.4.6
+  # cross-spawn <7.1.1 — Windows command injection when spawning batch files
+  # (GHSA-ghv9-86vm-4v8m / CVE-2026-137199, CRITICAL) and when the command is not
+  # a plain program name or path (GHSA-w3gc-668g-rf8f / CVE-2026-137197, HIGH).
+  # Transitive via execa 5 (jest-changed-files). 7.1.2 is the latest 7.x; same major.
+  "cross-spawn@>=7.0.0 <7.1.2": 7.1.2
+  # ws <8.23.0 — memory exhaustion via unbounded automatic pong responses
+  # (GHSA-37g9-w4hg-h9qr, HIGH). Transitive via happy-dom (web-app tests). 8.23.1 is
+  # the newest release past the 7-day minimumReleaseAge; same major.
+  ws: 8.23.1
   # Dependabot CVE transitive bumps (upgrade-only; scoped to avoid cross-major downgrades)
   nanoid@3: 3.3.19
   browserslist: 4.28.8

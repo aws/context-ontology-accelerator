@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from .test_evaluate_metrics_graph import SOCCER_MOMS_INTO_JAZZ, declare_member
+from .test_evaluate_metrics_graph import SOCCER_FANS_INTO_JAZZ, declare_member
 from .test_evaluate_metrics_operators_and_numbers import _governed
 from .test_evaluate_metrics_segment_logic import _graph, _sql
 from .test_governed_store import neptune  # noqa: F401  (the local SPARQL engine fixture)
@@ -94,7 +94,7 @@ def test_the_graph_route_checks_the_entity_and_segments_before_the_filters(
     change: dict[str, Any], tmp_path: Path
 ) -> None:
     declare_member()
-    body = {**SOCCER_MOMS_INTO_JAZZ, **change}
+    body = {**SOCCER_FANS_INTO_JAZZ, **change}
     without, _ = _graph(tmp_path, body)
     with_filter, runtime = _graph(tmp_path, {**body, "filters": [{**UNDECLARED, "dimension": "members.nosuch"}]})
     assert without["status"] == "refused" and with_filter.get("code") == without.get("code"), (without, with_filter)

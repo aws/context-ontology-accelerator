@@ -189,6 +189,8 @@ class Tier2Result:
 
     query_result: QueryResult | None
     vkg_result: VKGResult | None = None
+    #: The SPARQL that was resolved, when a strategy re-translated it (a retry); empty for the first attempt.
+    sparql: str = ""
     firewall_result: FirewallResult | None = None
     trace_steps: list[TraceStep] = field(default_factory=list)
     error: str | None = None
@@ -246,6 +248,10 @@ class VKGTranslator:
         )
 
     _MAX_CACHED_CLIENTS = 64
+
+    def authorize_namespace(self, namespace: str, profile: dict[str, Any]) -> FirewallResult:
+        """Check namespace admission for a SPARQL preview before requesting any physical plan."""
+        return self._firewall.authorize_namespace(namespace, profile)
 
     def known_skew(self, namespace: str) -> dict[str, str] | None:
         """Return the trace detail of a version skew confirmed for ``namespace`` in the last 30 s, else ``None``.

@@ -25,6 +25,10 @@ COMMON = Path(__file__).resolve().parents[4] / "libs" / "common" / "src" / "coa_
 
 @pytest.fixture
 def bundle() -> Iterator[Path]:
+    if Path("/tmp").resolve() != Path("/tmp"):
+        # macOS: /tmp is a link to /private/tmp, one level deeper than /var/task, so no bundle here has the
+        # Lambda layout's depth. Linux CI runs it.
+        pytest.skip("/tmp is not at the filesystem root here, so the Lambda layout's depth cannot be reproduced")
     root = Path(tempfile.mkdtemp(prefix="coa-layout-", dir="/tmp"))
     try:
         shutil.copytree(PROTOTYPE, root / "coa_metric_graph", ignore=shutil.ignore_patterns("__pycache__"))

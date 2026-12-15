@@ -1,0 +1,235 @@
+{
+ "changes": [
+  {
+   "file": "ossie-0.2-upstream-cube-fixtureA.yaml.dataSourceId-affinity_sql.json",
+   "path": "/answer/losses",
+   "reason": "F1 §5.7: another tool's file that would lose items is still refused with the same code and message, and the refusal now lists every item it would not store (7 here), so the console can show them before the user accepts.",
+   "decision": "Approved: the import previews every loss by name and reason; acceptLosses imports the rest",
+   "new_sha256": "e256590ccdffa8174beb627e847dd4cc2ba2a4db708c4993ed21cf4dc731aa5e"
+  },
+  {
+   "file": "coa-native-1-affinity-graph-demo.json.json",
+   "path": "/answer/warnings",
+   "reason": "ImportCoaNative now answers warnings: each SQL record a COA-native file holds still imports and is named there as one Ossie carries (acceptance criterion D1). A graph-only file answers an empty list.",
+   "decision": "Approved: acceptance criterion D1 (a COA-native file holding SQL records still imports, with a warning)",
+   "new_sha256": "1ca18a0527f18fabec0e7e9a3a151c1de417f5fa910ad35d694d9112991231f1"
+  },
+  {
+   "file": "coa-native-1-t1a-seed.json.json",
+   "path": "/answer/warnings",
+   "reason": "ImportCoaNative now answers warnings: each SQL record a COA-native file holds still imports and is named there as one Ossie carries (acceptance criterion D1). A graph-only file answers an empty list.",
+   "decision": "Approved: acceptance criterion D1 (a COA-native file holding SQL records still imports, with a warning)",
+   "new_sha256": "f45a10dcee398be283db574bb95cd479998ad392cb82a30db2ccee95b7d166d6"
+  },
+  {
+   "file": "osi-1.0-384982ba-fragments-export.yaml.json",
+   "path": "/legacy_metrics/0/label",
+   "reason": "Merging main's display-only metric label into feat/metric-fragments: every stored metric record now carries label, null for a metric the file gives none. Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from main's metric label feature (merge of main into feat/metric-fragments)",
+   "new_sha256": "84f0840a9c0dafca1e2618797f02f2c62e76f60b065334b6f5659c790302f80a"
+  },
+  {
+   "file": "osi-1.0-384982ba-fragments-export.yaml.json",
+   "path": "/legacy_metrics/1/label",
+   "reason": "Merging main's display-only metric label into feat/metric-fragments: every stored metric record now carries label, null for a metric the file gives none. Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from main's metric label feature (merge of main into feat/metric-fragments)",
+   "new_sha256": "84f0840a9c0dafca1e2618797f02f2c62e76f60b065334b6f5659c790302f80a"
+  },
+  {
+   "file": "osi-1.0-384982ba-fragments-export.yaml.json",
+   "path": "/legacy_metrics/2/label",
+   "reason": "Merging main's display-only metric label into feat/metric-fragments: every stored metric record now carries label, null for a metric the file gives none. Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from main's metric label feature (merge of main into feat/metric-fragments)",
+   "new_sha256": "84f0840a9c0dafca1e2618797f02f2c62e76f60b065334b6f5659c790302f80a"
+  },
+  {
+   "file": "osi-1.0-fragments.yaml.json",
+   "path": "/legacy_metrics/0/label",
+   "reason": "Merging main's display-only metric label into feat/metric-fragments: every stored metric record now carries label, null for a metric the file gives none. Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from main's metric label feature (merge of main into feat/metric-fragments)",
+   "new_sha256": "f0fe009f5c0483280b38fa6996022e161fde661b9fc35e5e5bbbc2b2d52982c3"
+  },
+  {
+   "file": "osi-1.0-fragments.yaml.json",
+   "path": "/legacy_metrics/1/label",
+   "reason": "Merging main's display-only metric label into feat/metric-fragments: every stored metric record now carries label, null for a metric the file gives none. Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from main's metric label feature (merge of main into feat/metric-fragments)",
+   "new_sha256": "f0fe009f5c0483280b38fa6996022e161fde661b9fc35e5e5bbbc2b2d52982c3"
+  },
+  {
+   "file": "osi-1.0-pc-insurance.yaml.json",
+   "path": "/legacy_metrics/0/label",
+   "reason": "Merging main's display-only metric label into feat/metric-fragments: every stored metric record now carries label, null for a metric the file gives none. Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from main's metric label feature (merge of main into feat/metric-fragments)",
+   "new_sha256": "ee8bdeb1bcefffb0bcad7c325a7dcb50ce32dd8c93187d19d9be68e3d7ac8e57"
+  },
+  {
+   "file": "osi-1.0-pc-insurance.yaml.json",
+   "path": "/legacy_metrics/1/label",
+   "reason": "Merging main's display-only metric label into feat/metric-fragments: every stored metric record now carries label, null for a metric the file gives none. Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from main's metric label feature (merge of main into feat/metric-fragments)",
+   "new_sha256": "ee8bdeb1bcefffb0bcad7c325a7dcb50ce32dd8c93187d19d9be68e3d7ac8e57"
+  },
+  {
+   "file": "osi-1.0-pc-insurance.yaml.json",
+   "path": "/legacy_metrics/2/label",
+   "reason": "Merging main's display-only metric label into feat/metric-fragments: every stored metric record now carries label, null for a metric the file gives none. Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from main's metric label feature (merge of main into feat/metric-fragments)",
+   "new_sha256": "ee8bdeb1bcefffb0bcad7c325a7dcb50ce32dd8c93187d19d9be68e3d7ac8e57"
+  },
+  {
+   "file": "osi-1.0-pc-insurance.yaml.json",
+   "path": "/legacy_metrics/3/label",
+   "reason": "Merging main's display-only metric label into feat/metric-fragments: every stored metric record now carries label, null for a metric the file gives none. Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from main's metric label feature (merge of main into feat/metric-fragments)",
+   "new_sha256": "ee8bdeb1bcefffb0bcad7c325a7dcb50ce32dd8c93187d19d9be68e3d7ac8e57"
+  },
+  {
+   "file": "osi-1.0-pc-insurance.yaml.json",
+   "path": "/legacy_metrics/4/label",
+   "reason": "Merging main's display-only metric label into feat/metric-fragments: every stored metric record now carries label, null for a metric the file gives none. Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from main's metric label feature (merge of main into feat/metric-fragments)",
+   "new_sha256": "ee8bdeb1bcefffb0bcad7c325a7dcb50ce32dd8c93187d19d9be68e3d7ac8e57"
+  },
+  {
+   "file": "osi-1.0-sample.yaml.json",
+   "path": "/legacy_metrics/0/label",
+   "reason": "Merging main's display-only metric label into feat/metric-fragments: every stored metric record now carries label, null for a metric the file gives none. Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from main's metric label feature (merge of main into feat/metric-fragments)",
+   "new_sha256": "6d5e8e05908505ba4eea6b324a12e478ab20a9cf65cdc5b06dfd19638e9e276c"
+  },
+  {
+   "file": "osi-1.0-sample.yaml.json",
+   "path": "/legacy_metrics/1/label",
+   "reason": "Merging main's display-only metric label into feat/metric-fragments: every stored metric record now carries label, null for a metric the file gives none. Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from main's metric label feature (merge of main into feat/metric-fragments)",
+   "new_sha256": "6d5e8e05908505ba4eea6b324a12e478ab20a9cf65cdc5b06dfd19638e9e276c"
+  },
+  {
+   "file": "osi-1.0-sample.yaml.json",
+   "path": "/legacy_metrics/2/label",
+   "reason": "Merging main's display-only metric label into feat/metric-fragments: every stored metric record now carries label, null for a metric the file gives none. Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from main's metric label feature (merge of main into feat/metric-fragments)",
+   "new_sha256": "6d5e8e05908505ba4eea6b324a12e478ab20a9cf65cdc5b06dfd19638e9e276c"
+  },
+  {
+   "file": "osi-1.0-v0.3.6-export.yaml.json",
+   "path": "/legacy_metrics/0/label",
+   "reason": "Merging main's display-only metric label into feat/metric-fragments: every stored metric record now carries label, null for a metric the file gives none. Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from main's metric label feature (merge of main into feat/metric-fragments)",
+   "new_sha256": "b4ce320764313fec66d2dcf97d7b3396209dbaa4557b5e412d7d87de488dbe14"
+  },
+  {
+   "file": "osi-1.0-v0.3.6-export.yaml.json",
+   "path": "/legacy_metrics/1/label",
+   "reason": "Merging main's display-only metric label into feat/metric-fragments: every stored metric record now carries label, null for a metric the file gives none. Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from main's metric label feature (merge of main into feat/metric-fragments)",
+   "new_sha256": "b4ce320764313fec66d2dcf97d7b3396209dbaa4557b5e412d7d87de488dbe14"
+  },
+  {
+   "file": "osi-1.0-384982ba-fragments-export.yaml.json",
+   "path": "/legacy_metrics/0/query_backend",
+   "reason": "A metric's queryBackend (its expression's language, SQL or SPARQL): every stored metric record now carries query_backend, SQL for every metric an OSI file imports (OSI carries SQL only). Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from the SPARQL traditional-metric feature (queryBackend)",
+   "new_sha256": "84f0840a9c0dafca1e2618797f02f2c62e76f60b065334b6f5659c790302f80a"
+  },
+  {
+   "file": "osi-1.0-384982ba-fragments-export.yaml.json",
+   "path": "/legacy_metrics/1/query_backend",
+   "reason": "A metric's queryBackend (its expression's language, SQL or SPARQL): every stored metric record now carries query_backend, SQL for every metric an OSI file imports (OSI carries SQL only). Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from the SPARQL traditional-metric feature (queryBackend)",
+   "new_sha256": "84f0840a9c0dafca1e2618797f02f2c62e76f60b065334b6f5659c790302f80a"
+  },
+  {
+   "file": "osi-1.0-384982ba-fragments-export.yaml.json",
+   "path": "/legacy_metrics/2/query_backend",
+   "reason": "A metric's queryBackend (its expression's language, SQL or SPARQL): every stored metric record now carries query_backend, SQL for every metric an OSI file imports (OSI carries SQL only). Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from the SPARQL traditional-metric feature (queryBackend)",
+   "new_sha256": "84f0840a9c0dafca1e2618797f02f2c62e76f60b065334b6f5659c790302f80a"
+  },
+  {
+   "file": "osi-1.0-fragments.yaml.json",
+   "path": "/legacy_metrics/0/query_backend",
+   "reason": "A metric's queryBackend (its expression's language, SQL or SPARQL): every stored metric record now carries query_backend, SQL for every metric an OSI file imports (OSI carries SQL only). Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from the SPARQL traditional-metric feature (queryBackend)",
+   "new_sha256": "f0fe009f5c0483280b38fa6996022e161fde661b9fc35e5e5bbbc2b2d52982c3"
+  },
+  {
+   "file": "osi-1.0-fragments.yaml.json",
+   "path": "/legacy_metrics/1/query_backend",
+   "reason": "A metric's queryBackend (its expression's language, SQL or SPARQL): every stored metric record now carries query_backend, SQL for every metric an OSI file imports (OSI carries SQL only). Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from the SPARQL traditional-metric feature (queryBackend)",
+   "new_sha256": "f0fe009f5c0483280b38fa6996022e161fde661b9fc35e5e5bbbc2b2d52982c3"
+  },
+  {
+   "file": "osi-1.0-pc-insurance.yaml.json",
+   "path": "/legacy_metrics/0/query_backend",
+   "reason": "A metric's queryBackend (its expression's language, SQL or SPARQL): every stored metric record now carries query_backend, SQL for every metric an OSI file imports (OSI carries SQL only). Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from the SPARQL traditional-metric feature (queryBackend)",
+   "new_sha256": "ee8bdeb1bcefffb0bcad7c325a7dcb50ce32dd8c93187d19d9be68e3d7ac8e57"
+  },
+  {
+   "file": "osi-1.0-pc-insurance.yaml.json",
+   "path": "/legacy_metrics/1/query_backend",
+   "reason": "A metric's queryBackend (its expression's language, SQL or SPARQL): every stored metric record now carries query_backend, SQL for every metric an OSI file imports (OSI carries SQL only). Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from the SPARQL traditional-metric feature (queryBackend)",
+   "new_sha256": "ee8bdeb1bcefffb0bcad7c325a7dcb50ce32dd8c93187d19d9be68e3d7ac8e57"
+  },
+  {
+   "file": "osi-1.0-pc-insurance.yaml.json",
+   "path": "/legacy_metrics/2/query_backend",
+   "reason": "A metric's queryBackend (its expression's language, SQL or SPARQL): every stored metric record now carries query_backend, SQL for every metric an OSI file imports (OSI carries SQL only). Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from the SPARQL traditional-metric feature (queryBackend)",
+   "new_sha256": "ee8bdeb1bcefffb0bcad7c325a7dcb50ce32dd8c93187d19d9be68e3d7ac8e57"
+  },
+  {
+   "file": "osi-1.0-pc-insurance.yaml.json",
+   "path": "/legacy_metrics/3/query_backend",
+   "reason": "A metric's queryBackend (its expression's language, SQL or SPARQL): every stored metric record now carries query_backend, SQL for every metric an OSI file imports (OSI carries SQL only). Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from the SPARQL traditional-metric feature (queryBackend)",
+   "new_sha256": "ee8bdeb1bcefffb0bcad7c325a7dcb50ce32dd8c93187d19d9be68e3d7ac8e57"
+  },
+  {
+   "file": "osi-1.0-pc-insurance.yaml.json",
+   "path": "/legacy_metrics/4/query_backend",
+   "reason": "A metric's queryBackend (its expression's language, SQL or SPARQL): every stored metric record now carries query_backend, SQL for every metric an OSI file imports (OSI carries SQL only). Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from the SPARQL traditional-metric feature (queryBackend)",
+   "new_sha256": "ee8bdeb1bcefffb0bcad7c325a7dcb50ce32dd8c93187d19d9be68e3d7ac8e57"
+  },
+  {
+   "file": "osi-1.0-sample.yaml.json",
+   "path": "/legacy_metrics/0/query_backend",
+   "reason": "A metric's queryBackend (its expression's language, SQL or SPARQL): every stored metric record now carries query_backend, SQL for every metric an OSI file imports (OSI carries SQL only). Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from the SPARQL traditional-metric feature (queryBackend)",
+   "new_sha256": "6d5e8e05908505ba4eea6b324a12e478ab20a9cf65cdc5b06dfd19638e9e276c"
+  },
+  {
+   "file": "osi-1.0-sample.yaml.json",
+   "path": "/legacy_metrics/1/query_backend",
+   "reason": "A metric's queryBackend (its expression's language, SQL or SPARQL): every stored metric record now carries query_backend, SQL for every metric an OSI file imports (OSI carries SQL only). Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from the SPARQL traditional-metric feature (queryBackend)",
+   "new_sha256": "6d5e8e05908505ba4eea6b324a12e478ab20a9cf65cdc5b06dfd19638e9e276c"
+  },
+  {
+   "file": "osi-1.0-sample.yaml.json",
+   "path": "/legacy_metrics/2/query_backend",
+   "reason": "A metric's queryBackend (its expression's language, SQL or SPARQL): every stored metric record now carries query_backend, SQL for every metric an OSI file imports (OSI carries SQL only). Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from the SPARQL traditional-metric feature (queryBackend)",
+   "new_sha256": "6d5e8e05908505ba4eea6b324a12e478ab20a9cf65cdc5b06dfd19638e9e276c"
+  },
+  {
+   "file": "osi-1.0-v0.3.6-export.yaml.json",
+   "path": "/legacy_metrics/0/query_backend",
+   "reason": "A metric's queryBackend (its expression's language, SQL or SPARQL): every stored metric record now carries query_backend, SQL for every metric an OSI file imports (OSI carries SQL only). Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from the SPARQL traditional-metric feature (queryBackend)",
+   "new_sha256": "b4ce320764313fec66d2dcf97d7b3396209dbaa4557b5e412d7d87de488dbe14"
+  },
+  {
+   "file": "osi-1.0-v0.3.6-export.yaml.json",
+   "path": "/legacy_metrics/1/query_backend",
+   "reason": "A metric's queryBackend (its expression's language, SQL or SPARQL): every stored metric record now carries query_backend, SQL for every metric an OSI file imports (OSI carries SQL only). Nothing else changes.",
+   "decision": "Needs reviewer confirmation: additive member from the SPARQL traditional-metric feature (queryBackend)",
+   "new_sha256": "b4ce320764313fec66d2dcf97d7b3396209dbaa4557b5e412d7d87de488dbe14"
+  }
+ ]
+}

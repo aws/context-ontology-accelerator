@@ -1,0 +1,10 @@
+# Units a number may carry whatever the catalog, because they change neither its value nor its scale:
+# "aged over 30 years", "30 years old", "$200k per year". Read only right after a number the call compares.
+year
+years
+yr
+yrs
+old
+# Period abbreviations, the class of "yr", added by ruling to restore faithful readings ("earning over $200k pa").
+pa
+p.a.

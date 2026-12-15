@@ -3,10 +3,8 @@
 
 """A registered data source: the authority a dataset binds to, and what it can answer.
 
-A source declares its capabilities. Discovery shows exactly that declaration, and the
-call gate checks it, so a call that needs an undeclared capability is refused before
-anything is compiled or executed. A source that declares nothing gets its
-language's conservative default.
+A source declares its capabilities; a source that declares nothing gets its language's
+conservative default. No read path checks the declaration yet.
 """
 
 from __future__ import annotations

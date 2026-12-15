@@ -837,14 +837,16 @@ def _compile_member_count(
 def compile_members(read: MetricRead, catalog: MeasureCatalog) -> CompiledRead | ComposeRefusal:
     """The members a member-count ``read`` counts, one row per member key."""
     if not read.segments and not read.segment_groups and not read.filters:  # never bound; refused here too
-        return _refuse(RefusalReason.UNSUPPORTED_COMPOSITION, "a members read names a cohort: a segment or a filter")
+        return _refuse(
+            RefusalReason.UNSUPPORTED_COMPOSITION, "a members read names its member set: a segment or a filter"
+        )
     return compile_read(read, catalog, members=True)
 
 
 def compile_read(read: MetricRead, catalog: MeasureCatalog, *, members: bool = False) -> CompiledRead | ComposeRefusal:
     """Compile ``read`` against ``catalog`` to one statement, or refuse with a typed reason."""
     if members and read.metric != MEMBER_COUNT:
-        return _refuse(RefusalReason.UNSUPPORTED_FEATURE, f"members are the cohort of a {MEMBER_COUNT} read")
+        return _refuse(RefusalReason.UNSUPPORTED_FEATURE, f"members are the member set of a {MEMBER_COUNT} read")
     try:
         compiled = _compile_member_count(read, catalog, members=True) if members else _compile(read, catalog)
     except KeyError as missing:

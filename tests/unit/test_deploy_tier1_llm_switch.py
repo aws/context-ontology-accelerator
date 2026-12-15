@@ -4,9 +4,9 @@
 """Both scripts that deploy serve, deploy.sh and deploy-serve.sh, pass the Tier-1 LLM matcher switch through.
 
 The switch is a CDK context value (``serve_tier1_llm_matcher``), and serve-stack turns the matcher on
-whenever it is absent. A script that deploys the serve stack without passing ``SCL_TIER1_LLM_MATCHER``
-on would turn a deployment's matcher back on, sending Tier 1 questions to the model again.
-CI's cdk deploy jobs pass no switch, so they deploy the default: on.
+whenever it is absent (cascade, the default). A script that deploys the serve stack without passing
+``SCL_TIER1_LLM_MATCHER`` would turn a deployment's matcher back on after it was switched off, sending Tier 1
+questions to the model again. CI's cdk deploy jobs pass no switch, so they deploy the default: on.
 """
 
 from __future__ import annotations

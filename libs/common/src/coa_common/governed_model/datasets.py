@@ -63,13 +63,6 @@ class Field:
     precision: int | None = None  # a decimal's total digits, beside its scale; None is the engine's
     entity_class: str | None = None  # the class of an iri field's values, as a segment's entity parameter
 
-    @property
-    def time_queryable(self) -> bool:
-        """A time field is queryable by time only if its values carry an offset or a zone is declared."""
-        if self.dimension is None or not self.dimension.is_time:
-            return False
-        return self.datatype == "dateTimeStamp" or self.dimension.stored_timezone is not None
-
 
 @dataclass(frozen=True)
 class Dataset:

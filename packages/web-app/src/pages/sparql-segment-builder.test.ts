@@ -52,7 +52,7 @@ const PROPERTIES: PropertyInfo[] = [
   {
     uri: `${S}appAffinity`,
     label: "App affinity",
-    domain: `${S}Household`,
+    domain: `${S}Housemate`,
     range: `${S}AppAffinity`,
     kind: "object",
   },
@@ -73,13 +73,13 @@ const PROPERTIES: PropertyInfo[] = [
   {
     uri: `${S}dma`,
     label: "DMA",
-    domain: `${S}Household`,
+    domain: `${S}Housemate`,
     range: "http://www.w3.org/2001/XMLSchema#string",
     kind: "datatype",
   },
 ];
 
-/** Household, COUNT, YouTube affinity > ?threshold (0.8), built through the form. */
+/** Housemate, COUNT, YouTube affinity > ?threshold (0.8), built through the form. */
 function youtubeExample(): BuilderState {
   let state: BuilderState = { memberVariable: "member", conditions: [] };
   const target = newCondition(state, [`${S}appAffinity`, `${S}target`], "iri");
@@ -114,7 +114,7 @@ describe("the SPARQL Aggregation builder", () => {
     const state = youtubeExample();
     expect(
       segmentQuery(
-        `${S}Household`,
+        `${S}Housemate`,
         builderTree(state),
         builderParameters(state),
       ),
@@ -122,7 +122,7 @@ describe("the SPARQL Aggregation builder", () => {
       [
         `PREFIX : <${S}>`,
         "SELECT (COUNT(DISTINCT ?member) AS ?value) WHERE {",
-        "  ?member a :Household .",
+        "  ?member a :Housemate .",
         "  ?member :appAffinity ?appAffinity .",
         `  ?appAffinity :target <${YOUTUBE}> .`,
         "  ?appAffinity :score ?score .",
@@ -138,7 +138,7 @@ describe("the SPARQL Aggregation builder", () => {
       const state = youtubeExample();
       expect(
         segmentQuery(
-          `${S}Household`,
+          `${S}Housemate`,
           builderTree(state),
           builderParameters(state),
           { agg, property: "" },
@@ -150,7 +150,7 @@ describe("the SPARQL Aggregation builder", () => {
   it("previews SUM of a property once per member, not once per matching pattern", () => {
     const state = youtubeExample();
     const query = segmentQuery(
-      `${S}Household`,
+      `${S}Housemate`,
       builderTree(state),
       builderParameters(state),
       { agg: "SUM", property: `${S}income` },
@@ -161,7 +161,7 @@ describe("the SPARQL Aggregation builder", () => {
         "SELECT (SUM(?measured) AS ?value) WHERE {",
         "  {",
         "    SELECT DISTINCT ?member WHERE {",
-        "      ?member a :Household .",
+        "      ?member a :Housemate .",
         "      ?member :appAffinity ?appAffinity .",
         `      ?appAffinity :target <${YOUTUBE}> .`,
         "      ?appAffinity :score ?score .",
@@ -188,7 +188,7 @@ describe("the SPARQL Aggregation builder", () => {
     const note = newCondition(state, [`${S}note`], "text");
     note.value = { kind: "value", text: `<${S}App>` };
     const query = segmentQuery(
-      `${S}Household`,
+      `${S}Housemate`,
       builderTree({ ...state, conditions: [note] }),
       [],
     );
@@ -239,7 +239,7 @@ describe("the SPARQL Aggregation builder", () => {
 
   it("offers each property of the class, and each property one relationship away", () => {
     expect(
-      pathChoices(`${S}Household`, PROPERTIES).map((c) => [
+      pathChoices(`${S}Housemate`, PROPERTIES).map((c) => [
         c.label,
         c.valueKind,
       ]),
@@ -323,7 +323,7 @@ describe("a stored segment opens in the builder only when it fits", () => {
     expect(conditionsFromTree(tree, [])).toBeNull();
   });
 
-  it("opens as raw when a triple states a type (?member a :Household): the builder takes the class from the entity", () => {
+  it("opens as raw when a triple states a type (?member a :Housemate): the builder takes the class from the entity", () => {
     const tree: SparqlTree = {
       languageVersion: "1.1",
       memberVariable: "member",
@@ -331,7 +331,7 @@ describe("a stored segment opens in the builder only when it fits", () => {
         {
           s: { var: "member" },
           p: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
-          o: { iri: `${S}Household` },
+          o: { iri: `${S}Housemate` },
         },
       ],
     };
@@ -451,7 +451,7 @@ describe("raw SPARQL needs a full SELECT", () => {
 
 describe("the properties a measure can aggregate", () => {
   const XSD_ = "http://www.w3.org/2001/XMLSchema#";
-  const H = "https://example.test/affinity/schema/Household";
+  const H = "https://example.test/affinity/schema/Housemate";
   const property = (name: string, range: string) => ({
     uri: `https://example.test/affinity/schema/${name}`,
     label: name,

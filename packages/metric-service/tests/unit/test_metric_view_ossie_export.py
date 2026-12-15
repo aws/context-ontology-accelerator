@@ -79,11 +79,11 @@ def test_metric_store_sql_metrics_are_in_the_ossie_export_with_every_field() -> 
 
 def test_a_metric_only_main_wrote_is_exported_under_the_id_derived_from_its_namespace_and_name() -> None:
     doc, answer = _export("sql-demo-mixed")
-    household = _metrics(doc)["household_total"]
-    assert household["metricId"] == metric_store_id(gc.NAMESPACE, "household_total")
-    statement = household.get("sqlStatement") or household["measure"]["sqlStatement"]
-    assert statement["sourceTable"] == "households"
-    assert ("metric:household_total", "legacy_metric") not in {(x["object"], x["reason"]) for x in answer["losses"]}
+    housemate = _metrics(doc)["housemate_total"]
+    assert housemate["metricId"] == metric_store_id(gc.NAMESPACE, "housemate_total")
+    statement = housemate.get("sqlStatement") or housemate["measure"]["sqlStatement"]
+    assert statement["sourceTable"] == "housemates"
+    assert ("metric:housemate_total", "legacy_metric") not in {(x["object"], x["reason"]) for x in answer["losses"]}
 
 
 def test_the_dialects_keep_their_stored_order() -> None:

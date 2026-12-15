@@ -8,6 +8,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from coa_common.settings import env_seconds
+
 DEMO_ENV = "COA_DEMO_GRAPH_CATALOG"
 
 
@@ -30,7 +32,10 @@ CATALOG_GRAPH_BASE = "https://ontology-workbench.local"  # the store's default g
 PROFILE = {"profile": "coa.parameterized-metrics", "profileVersion": "0.1.0"}
 
 
-REGISTERED_MAX_ROWS = 100
+MAX_MEMBERS_SETTING = "METRIC_GRAPH_MAX_MEMBERS"  # the most members one members read returns
+
+
+DEFAULT_MAX_MEMBERS = 10_000
 
 
 ENGINE_HTTP = re.compile(r"\(HTTP (?P<engine_status>[0-9]{3})(?: (?P<engine_code>[A-Za-z][A-Za-z0-9]*))?\)$")
@@ -39,7 +44,11 @@ ENGINE_HTTP = re.compile(r"\(HTTP (?P<engine_status>[0-9]{3})(?: (?P<engine_code
 ENGINE_CONNECTION = re.compile(r"\(connection failed \((?P<engine_cause>[A-Za-z][A-Za-z0-9]*)\)\)$")
 
 
-REGISTERED_TIMEOUT_SECONDS = 30
+# The registered source's own ceiling, above every channel's budget: the call's deadline (29 s on REST, 140 s on a
+# direct call; evaluate_metrics.channel_budget_s) is what bounds a query. The source's cluster ends a query at its own
+# ``neptune_query_timeout``: a count longer than that needs the cluster parameter raised, which this service cannot do.
+# ``METRIC_GRAPH_SOURCE_TIMEOUT_S`` sets it (the deployment sets the direct budget + 5 s).
+REGISTERED_TIMEOUT_SECONDS = env_seconds("METRIC_GRAPH_SOURCE_TIMEOUT_S", 145.0)
 
 
 REGISTERED_MAX_SEGMENTS = 8

@@ -23,11 +23,6 @@ from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
 
-# Smallest budget we will accept from a caller. Below this a request cannot do
-# useful work (a single LLM generation alone exceeds it), so we floor it rather
-# than let a ``timeoutMs: 1`` degenerate into "skip everything, return nothing".
-_MIN_BUDGET_S = 1.0
-
 
 @dataclass
 class Deadline:
@@ -63,7 +58,7 @@ class Deadline:
                 requested_s = budget_s
             if requested_s > 0:
                 budget_s = min(budget_s, requested_s)
-        budget_s = max(_MIN_BUDGET_S, budget_s)
+        budget_s = max(0.0, budget_s)
         return cls(budget_s=budget_s)
 
     def elapsed_s(self) -> float:

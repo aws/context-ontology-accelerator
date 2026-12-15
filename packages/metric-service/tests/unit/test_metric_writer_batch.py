@@ -19,14 +19,14 @@ from . import h2_recorder as h2
 
 pytestmark = [pytest.mark.unit, pytest.mark.real_metric_grants]
 
-RAW = replace(h2.HOUSEHOLD_TOTAL, name="household_count", defined_by=None)
+RAW = replace(h2.HOUSEMATE_TOTAL, name="housemate_count", defined_by=None)
 FRAGMENT = MetricDefinition(
-    name="household_spend",
-    description="Spend per household",
+    name="housemate_spend",
+    description="Spend per housemate",
     expression_dialects=[],
     data_source_id=gc.SQL_SOURCE["sourceId"],
-    source_table="households",
-    fragment=FragmentSpec(member_key="h.household_id", measures=[MetricMeasure("spend", "sum", column="h.amount")]),
+    source_table="housemates",
+    fragment=FragmentSpec(member_key="h.housemate_id", measures=[MetricMeasure("spend", "sum", column="h.amount")]),
 )
 
 
@@ -54,7 +54,7 @@ def test_a_metric_store_name_refuses_the_batch_and_writes_none() -> None:
     """The store refuses a name a metric main wrote holds when it writes; nothing of the batch is stored then."""
     with h2.built("sql-demo-mixed"):
         before = _stored()
-        refused = MetricWriter(h2.NS).write_all([FRAGMENT, replace(RAW, name="household_total")], "importer")
+        refused = MetricWriter(h2.NS).write_all([FRAGMENT, replace(RAW, name="housemate_total")], "importer")
         after = _stored()
     assert [(index, err.code) for index, err in refused] == [(1, "duplicate_name")]
     assert after == before

@@ -189,7 +189,8 @@ def import_coa_native(
                 catalog.carry(namespace, path, items)
 
     try:
-        catalog.atomically(write)
+        with catalog.tolerating_ambiguity():  # an export carries what its catalog held, ambiguity and all
+            catalog.atomically(write)
     except (KeyError, TypeError, AttributeError, IndexError) as exc:
         logger.warning("coa_native_malformed_item", namespace=namespace, error=type(exc).__name__)
         raise ModelError(INVALID_SHAPE, f"a {FORMAT} document item is malformed, so nothing is imported") from exc

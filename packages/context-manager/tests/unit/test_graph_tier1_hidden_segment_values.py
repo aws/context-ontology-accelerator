@@ -13,10 +13,8 @@ from __future__ import annotations
 
 import copy
 
-import httpx
 import pytest
 import rdflib
-from coa_serve import structured_request
 from coa_serve.models import InvokeRequest
 from coa_serve.tier1.graph.catalog import GraphCatalogReader
 from coa_serve.tier1.graph.labels import GraphLabelReader
@@ -35,6 +33,7 @@ from .graph_tier1_fakes import (
     client_cache,
     registry,
 )
+from .metric_route_stub import route_client
 
 pytestmark = pytest.mark.unit
 
@@ -66,11 +65,11 @@ def _body(*, hidden: bool) -> dict:
 
 
 def _endpoint() -> FakeEndpoint:
-    """The demo graph plus one household that churned from secretapp, reachable only by the hidden pattern."""
-    household = rdflib.URIRef(f"{ID}household/secret-1")
+    """The demo graph plus one housemate that churned from secretapp, reachable only by the hidden pattern."""
+    housemate = rdflib.URIRef(f"{ID}housemate/secret-1")
     return FakeEndpoint(
         extra=(
-            (household, rdflib.URIRef(f"{SCHEMA}churnedApp"), _EDGE),
+            (housemate, rdflib.URIRef(f"{SCHEMA}churnedApp"), _EDGE),
             (_EDGE, rdflib.URIRef(f"{SCHEMA}target"), _SECRET),
             (_EDGE, rdflib.URIRef(f"{SCHEMA}score"), rdflib.Literal(0.9)),
             (_SECRET, rdflib.RDFS.label, rdflib.Literal("secretapp")),
@@ -80,7 +79,7 @@ def _endpoint() -> FakeEndpoint:
 
 async def _outcome(question: str, *, hidden: bool):
     route = Route(catalog=_body(hidden=hidden))
-    client = structured_request.EvaluateMetricsClient(API, transport=httpx.MockTransport(route))
+    client = route_client(route, API)
     labels = GraphLabelReader(registry(), client_cache=client_cache(_endpoint()))
     graph = GraphTier1(client, GraphCatalogReader(client), labels)
     trace = TraceCollector()
@@ -91,7 +90,7 @@ async def _outcome(question: str, *, hidden: bool):
 
 @pytest.mark.parametrize(
     "question",
-    ["What is the average secretapp app affinity score?", "How many households are secretapp fans?"],
+    ["What is the average secretapp app affinity score?", "How many housemates are secretapp fans?"],
 )
 async def test_a_value_only_a_hidden_segment_holds_reads_as_missing(question: str) -> None:
     assert await _outcome(question, hidden=True) == await _outcome(question, hidden=False)

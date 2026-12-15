@@ -39,6 +39,9 @@ from coa_metrics.neptune_client import (
 )
 from coa_metrics.opensearch_client import _build_embedding_text
 from coa_metrics.osi_parser import OsiDocument, parse_osi_yaml, serialize_osi_yaml
+
+# The import job's grant; these plans are about labels, not about allowedMetrics.
+_UNRESTRICTED = metric_grant.MetricGrant(surface="ImportOsi", namespace="test-ns", allowed=None, strict=True)
 from coa_metrics.source_status import PERMISSIVE_ENV, SourceValidationUnavailableError
 
 _UNRESTRICTED = metric_grant.MetricGrant(surface="ImportOsi", namespace="test-ns", allowed=None, strict=True)

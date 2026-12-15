@@ -203,7 +203,7 @@ describe("useExportOssie", () => {
   it("the Ossie export's losses that are in neither file are returned, the others are not", async () => {
     const losses = [
       {
-        object: "dataset:households",
+        object: "dataset:housemates",
         path: "dataset",
         reason: "graph_source",
         message: "m",

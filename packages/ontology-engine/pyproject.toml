@@ -43,6 +43,8 @@ demo = [
 dev = [
     "rich>=13.7",
     "python-dotenv>=1.0",
+    # tests/integ/conftest.py provisions the credential-free local AWS lane (COA_AWS_TARGET=local)
+    "coa-local-aws",
 ]
 
 [build-system]
@@ -80,4 +82,5 @@ omit = [
 
 [tool.uv.sources]
 coa-common = { workspace = true }
+coa-local-aws = { workspace = true }
 coa-control-plane-server = { workspace = true }

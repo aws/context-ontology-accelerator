@@ -51,6 +51,11 @@ class TokenClaims:
         return cls._from_auth_header(auth_header) if auth_header else None
 
     @classmethod
+    def from_authorization(cls, auth_header: str) -> TokenClaims | None:
+        """Claims of an ``Authorization`` header value AgentCore forwarded (``Bearer <jwt>``), None when unreadable."""
+        return cls._from_auth_header(auth_header) if auth_header else None
+
+    @classmethod
     def _from_auth_header(cls, auth_header: str) -> TokenClaims | None:
         """Parse a Bearer token from an Authorization header value."""
         if not auth_header.startswith("Bearer "):

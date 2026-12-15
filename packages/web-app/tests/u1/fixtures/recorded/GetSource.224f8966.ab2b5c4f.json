@@ -1,0 +1,62 @@
+{
+  "operationId": "GetSource",
+  "pathTemplate": "/namespaces/{namespaceId}/sources/{sourceId}",
+  "method": "GET",
+  "path": "/namespaces/224f8966-246c-4d6f-beba-d601478660ee/sources/ab2b5c4f-4cdb-4efb-bc16-58b964008856",
+  "query": {},
+  "status": 200,
+  "contentType": "application/json",
+  "body": {
+    "sourceId": "ab2b5c4f-4cdb-4efb-bc16-58b964008856",
+    "namespaceId": "224f8966-246c-4d6f-beba-d601478660ee",
+    "name": "affinity-graph",
+    "sourceType": "DATABASE",
+    "sourceSubType": "RDF_SPARQL",
+    "status": "APPROVED",
+    "createdAt": 1792595058,
+    "updatedAt": 1792744380,
+    "databaseDetails": {
+      "sparqlConfiguration": {
+        "store": "neptune",
+        "dataEndpoint": "demo-graph.cluster-example.us-west-2.neptune.amazonaws.com",
+        "region": "us-west-2",
+        "port": 8182,
+        "dataNamedGraph": "https://example.test/affinity/graph",
+        "authMode": "sigv4",
+        "predicatePolicy": {
+          "https://example.test/affinity/schema/dma": {
+            "functional": true,
+            "datatypes": ["http://www.w3.org/2001/XMLSchema#string"]
+          },
+          "https://example.test/affinity/schema/target": {
+            "functional": true,
+            "iriValued": true
+          },
+          "https://example.test/affinity/schema/score": {
+            "functional": true,
+            "datatypes": ["http://www.w3.org/2001/XMLSchema#decimal"]
+          },
+          "https://example.test/affinity/schema/appAffinity": {
+            "inverseFunctional": true
+          },
+          "https://example.test/affinity/schema/brandAffinity": {
+            "inverseFunctional": true
+          },
+          "https://example.test/affinity/schema/genreAffinity": {
+            "inverseFunctional": true
+          },
+          "https://example.test/affinity/schema/networkAffinity": {
+            "inverseFunctional": true
+          }
+        }
+      },
+      "lastScanJobId": "2026-10-23T08:32:55.765840Z",
+      "lastScanAt": 1792744380
+    }
+  },
+  "provenance": {
+    "source": "coa-dev, read-only GET as the demo user",
+    "deployedHead": "c493211f1",
+    "recordedAt": "20261025T051609Z"
+  }
+}
