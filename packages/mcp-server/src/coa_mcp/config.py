@@ -5,17 +5,21 @@
 
 from __future__ import annotations
 
-import ipaddress
 import os
 from typing import Literal
 
 from coa_common.config import resolve_region
 from coa_common.flags import flag_on
+from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings
 
 # Set to "true" on the MCP runtime only with CDK context or Terraform variable ``mcp_metric_write_tools=true``.
 METRIC_WRITE_TOOLS_ENV = "MCP_METRIC_WRITE_TOOLS_ENABLED"
+
+# The SCL_MCP_HOST values that count as loopback: exactly the hosts FastMCP itself checks Host and Origin for, so a
+# server running with SCL_AUTH_ENABLED=false always has those checks. Other loopback addresses (127.0.0.2) do not count.
+_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 
 def metric_write_tools_on() -> bool:
@@ -48,8 +52,9 @@ class MCPConfig(BaseSettings):
     # env lookup precedence intact while making the fallback region-aware.
     aws_region: str = Field(default_factory=resolve_region)
 
-    # MCP Server. Loopback unless SCL_MCP_HOST says otherwise; the deployed container sets 0.0.0.0 behind
-    # AgentCore's ingress and authorizer (infra/lib/stacks/services/mcp-stack.ts).
+    # MCP Server. Loopback by default, so a local run (often with SCL_AUTH_ENABLED=false) is not reachable from
+    # other machines; the AgentCore container sets SCL_MCP_HOST=0.0.0.0 (mcp-stack.ts), where the runtime's VPC
+    # networking and JWT authorizer are the boundary.
     mcp_host: str = "127.0.0.1"
     mcp_port: int = 8000
 
@@ -70,18 +75,25 @@ class MCPConfig(BaseSettings):
                 "SCL_AUTH_ENABLED=false is for local development only and cannot be used "
                 "with SCL_MCP_MODE=true (the deployed MCP runtime)."
             )
-        if not self.auth_enabled and not _is_loopback(self.mcp_host):
+        if not self.auth_enabled and self.mcp_host not in _LOOPBACK_HOSTS:
             raise ValueError(
-                f"SCL_AUTH_ENABLED=false runs tools without authentication, so SCL_MCP_HOST must be a "
-                f"loopback address (for example 127.0.0.1), not {self.mcp_host!r}."
+                f"SCL_AUTH_ENABLED=false runs tools without authentication, so SCL_MCP_HOST must be "
+                f"127.0.0.1, localhost or ::1, not {self.mcp_host!r}."
             )
         return self
 
+    def transport_security(self) -> TransportSecuritySettings:
+        """FastMCP's Host and Origin checks (DNS-rebinding protection): on for the three loopback hosts, off otherwise.
 
-def _is_loopback(host: str) -> bool:
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
+        Passed to FastMCP explicitly, so the checks do not rest on FastMCP's own default. Any other bind runs with
+        authentication, because the validator refuses SCL_AUTH_ENABLED=false there; the deployed container binds
+        0.0.0.0 behind AgentCore's ingress and authorizer, as before.
+        """
+        if self.mcp_host not in _LOOPBACK_HOSTS:
+            return TransportSecuritySettings(enable_dns_rebinding_protection=False)
+        netlocs = [f"[{host}]" if ":" in host else host for host in _LOOPBACK_HOSTS]
+        return TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=[f"{netloc}:*" for netloc in netlocs],
+            allowed_origins=[f"http://{netloc}:*" for netloc in netlocs],
+        )

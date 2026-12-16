@@ -1188,3 +1188,59 @@ describe("ApiStack access log format", () => {
     }
   });
 });
+describe("ApiStack custom domain DNS", () => {
+  const mkApi = (hostedZoneId?: string) => {
+    const app = new cdk.App({ context: TEST_CONTEXT });
+    const depStack = new cdk.Stack(app, "DepStack", {
+      env: { account: "123456789012", region: "us-west-2" },
+    });
+    const vpc = new ec2.Vpc(depStack, "Vpc");
+    const mkTable = (id: string) => mkTestTable(depStack, id);
+    return Template.fromStack(
+      new ApiStack(app, "TestApiDomain", {
+        env: { account: "123456789012", region: "us-west-2" },
+        allowedOrigin: "https://app.example.com",
+        vpc,
+        ...mkTestSgs(depStack, vpc),
+        rolesTable: mkTable("Roles"),
+        resourceRoleMappingsTable: mkTable("RRM"),
+        cacheInvalidationTable: mkTable("Cache"),
+        customDomain: {
+          uiDomainName: "app.example.com",
+          uiCertificateArn:
+            "arn:aws:acm:us-east-1:123456789012:certificate/ui-cert",
+          apiDomainName: "api.example.com",
+          apiCertificateArn:
+            "arn:aws:acm:us-west-2:123456789012:certificate/api-cert",
+          ...(hostedZoneId ? { hostedZoneId } : {}),
+        },
+      }),
+    );
+  };
+  it("creates the API custom domain and no DNS record without a hosted zone", () => {
+    const template = mkApi();
+    template.hasResourceProperties("AWS::ApiGateway::DomainName", {
+      DomainName: "api.example.com",
+      RegionalCertificateArn:
+        "arn:aws:acm:us-west-2:123456789012:certificate/api-cert",
+    });
+    template.resourceCountIs("AWS::Route53::RecordSet", 0);
+    template.hasOutput("ApiDomainDnsTarget", {
+      Value: {
+        "Fn::GetAtt": [Match.anyValue(), "RegionalDomainName"],
+      },
+    });
+  });
+  it("creates the A alias in the hosted zone when one is given", () => {
+    const template = mkApi("Z123456ABCDEFG");
+    template.resourceCountIs("AWS::Route53::RecordSet", 1);
+    expect(
+      Object.keys(template.findOutputs("ApiDomainDnsTarget")),
+    ).toHaveLength(0);
+    template.hasResourceProperties("AWS::Route53::RecordSet", {
+      HostedZoneId: "Z123456ABCDEFG",
+      Name: "api.example.com.",
+      Type: "A",
+    });
+  });
+});

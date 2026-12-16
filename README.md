@@ -66,6 +66,7 @@ semantic-context/
 │   ├── context-manager/         # Serve layer Context Manager (query orchestration, upstream clients)
 │   └── web-app/                 # React + Cloudscape frontend
 ├── libs/common/         # Shared Python config, logging, exceptions
+├── libs/local-aws/      # Dev-only pytest plugin: integration tests with no AWS account
 ├── libs/ts-shared/      # Shared TypeScript interfaces and constants
 ├── connectors/          # Athena federation connectors: toolkit, reference connector, Databricks
 ├── coa-ai/skills/       # Agent skills for driving a deployed COA (control-plane)

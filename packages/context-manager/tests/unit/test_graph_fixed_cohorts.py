@@ -32,10 +32,10 @@ def _catalog() -> dict:
 @pytest.mark.parametrize(
     ("question", "expected"),
     [
-        ("how many households love reality", ("reality", 0.8)),
-        ("which households are fans of comedy", ("comedy", 0.5)),
-        ("how many households love drama", None),
-        ("how many households love", None),
+        ("how many housemates love reality", ("reality", 0.8)),
+        ("which housemates are fans of comedy", ("comedy", 0.5)),
+        ("how many housemates love drama", None),
+        ("how many housemates love", None),
     ],
 )
 async def test_fixed_name_selects_its_own_threshold(question: str, expected: tuple[str, float] | None) -> None:
@@ -47,7 +47,7 @@ async def test_fixed_name_selects_its_own_threshold(question: str, expected: tup
     else:
         name, score = expected
         assert [(c["entity"], c["segments"]) for c in route.posted()] == [
-            ("household", [{"segment": name, "params": {"minScore": score}}])
+            ("housemate", [{"segment": name, "params": {"minScore": score}}])
         ]
     assert harness.endpoint.queries == []
 
@@ -55,9 +55,9 @@ async def test_fixed_name_selects_its_own_threshold(question: str, expected: tup
 @pytest.mark.parametrize(
     ("question", "expected"),
     [
-        ("which households love reality", []),
+        ("which housemates love reality", []),
         ("which individuals love reality", ["individual"]),
-        ("which households", []),
+        ("which housemates", []),
     ],
 )
 async def test_named_entity_owns_the_member_selection(question: str, expected: list[str]) -> None:
@@ -66,7 +66,7 @@ async def test_named_entity_owns_the_member_selection(question: str, expected: l
     for segment in body["segments"]:
         segment["scope"] = {"entityId": "individual"}
     # An unrelated cohort can also be named after the requested members.
-    body["segments"][0]["name"] = "households"
+    body["segments"][0]["name"] = "housemates"
     route = Route(catalog=body)
     await _Harness(route).resolve(question)
     assert [call["entity"] for call in route.posted()] == expected
@@ -87,7 +87,7 @@ async def test_fixed_binding_waits_for_competing_typed_labels_in_a_cold_preview(
     body["segments"].append(CATALOG_BODY["segments"][0])
     route = Route(catalog=body)
     harness = _Harness(route, endpoint=Labels())
-    question = f"how many households love {value}"
+    question = f"how many housemates love {value}"
     await harness.resolve(question, tierOverride=1, execute=False)
     assert route.posted() == [] and harness.endpoint.queries == []
     await harness.resolve(question)
@@ -109,7 +109,7 @@ async def test_matching_preset_spelling_is_independent_of_insertion_order(scores
         name: {"minScore": score} for name, score in zip(("LOVE", "love"), scores, strict=True)
     }
     harness = _Harness(Route(catalog=body))
-    await harness.resolve("how many households love comedy")
+    await harness.resolve("how many housemates love comedy")
     if scores[0] == scores[1]:
         assert harness.route.posted()[0]["segments"] == [{"segment": "comedy", "params": {"minScore": 0.5}}]
     else:
@@ -121,6 +121,6 @@ async def test_matching_preset_spelling_is_independent_of_insertion_order(scores
 async def test_unrepresentable_wire_threshold_declines_before_dispatch(cohort: str) -> None:
     body = _catalog() if cohort == "reality" else CATALOG_BODY
     harness = _Harness(Route(catalog=body))
-    await harness.resolve(f"how many households with {cohort} above 0.60000000000000001")
+    await harness.resolve(f"how many housemates with {cohort} above 0.60000000000000001")
     assert harness.route.posted() == []
     assert "precis" in harness.step().detail["reason"]

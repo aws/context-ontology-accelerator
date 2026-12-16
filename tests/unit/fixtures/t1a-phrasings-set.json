@@ -1,0 +1,901 @@
+{
+ "_comment": "A review's T1A phrasing set: 54 adversarial, 39 from a later round, 35 golden, with the expected outcome and the base 22cbc937 tier. decline = no Tier 1 answer; bind = a Tier 1 answer; bind:<metric> = that metric answers; as base = what 22cbc937 did. Copied for packages/context-manager/tests/unit/test_graph_tier1_aggregates_allow_rule.py.",
+ "rows": [
+  {
+   "set": "adversarial",
+   "section": "spec Tier 2 controls",
+   "question": "How many housemates are in the Metro West DMA?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "spec Tier 2 controls",
+   "question": "How many housemates are in the Hill Country DMA?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "other senses of aggregate words",
+   "question": "How many high-income housemates have a YouStream app affinity above 0.8?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "other senses of aggregate words",
+   "question": "Which housemates max out their YouStream app affinity?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "other senses of aggregate words",
+   "question": "What are the top apps?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "other senses of aggregate words",
+   "question": "What are the top apps of housemates with a sports genre affinity above 0.5?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "other senses of aggregate words",
+   "question": "What are the top YouStream housemates?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "other senses of aggregate words",
+   "question": "Who are the top YouStream housemates?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "other senses of aggregate words",
+   "question": "What are the top YouStream TV housemates?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "other senses of aggregate words",
+   "question": "Who has the highest YouStream app affinity?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "other senses of aggregate words",
+   "question": "Who has the highest YouStream app affinity score?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "other senses of aggregate words",
+   "question": "Which housemate has the highest YouStream app affinity score?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "other senses of aggregate words",
+   "question": "Which housemates have the highest YouStream app affinity score?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "other senses of aggregate words",
+   "question": "How many housemates have the highest YouStream app affinity score?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "other senses of aggregate words",
+   "question": "What does a YouStream app affinity score mean?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "other senses of aggregate words",
+   "question": "What does YouStream mean?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "other senses of aggregate words",
+   "question": "Who are the average YouStream housemates?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "other senses of aggregate words",
+   "question": "What are average YouStream housemates?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "other senses of aggregate words",
+   "question": "How many average housemates have a YouStream app affinity above 0.8?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "other senses of aggregate words",
+   "question": "Which DMA has the lowest number of housemates?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "other senses of aggregate words",
+   "question": "What is the lowest number of housemates with a YouStream app affinity above 0.5?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "other senses of aggregate words",
+   "question": "What is the highest number of housemates with YouStream above 0.5?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "other senses of aggregate words",
+   "question": "What is the average count of housemates with a YouStream app affinity above 0.5?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "other senses of aggregate words",
+   "question": "Top 5 YouStream app affinity scores",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "other senses of aggregate words",
+   "question": "What is the min YouStream app affinity score?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "other senses of aggregate words",
+   "question": "What is the max YouStream app affinity score?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "other senses of aggregate words",
+   "question": "Is the average YouStream app affinity score above 0.8?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "other senses of aggregate words",
+   "question": "What is the lowest score?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "other senses of aggregate words",
+   "question": "What is the average app affinity score?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "ambiguous or wrong class / unknown target",
+   "question": "What is the average YouStream genre affinity score?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "ambiguous or wrong class / unknown target",
+   "question": "What is the average Netflix app affinity score?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "ambiguous or wrong class / unknown target",
+   "question": "What is the average YouStream and YouStream TV app affinity score?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "ambiguous or wrong class / unknown target",
+   "question": "What is the average or highest YouStream app affinity score?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "ambiguous or wrong class / unknown target",
+   "question": "What is the average highest YouStream app affinity score?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "ambiguous or wrong class / unknown target",
+   "question": "What is the average YouStream app affinity score by DMA?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "ambiguous or wrong class / unknown target",
+   "question": "What is the average YouStream app affinity score above 0.5?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "ambiguous or wrong class / unknown target",
+   "question": "What is the average YouStream app affinity score of housemates with a sports genre affinity above 0.5?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "ambiguous or wrong class / unknown target",
+   "question": "What is the average YouStream app affinity score excluding YouStream TV?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "ambiguous or wrong class / unknown target",
+   "question": "What is the highest YouStream app affinity score of any DMA?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "legitimate variants (expected bind)",
+   "question": "What is the top YouStream app affinity score?",
+   "expected": "bind",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "legitimate variants (expected bind)",
+   "question": "What is the mean YouStream app affinity score?",
+   "expected": "bind",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "legitimate variants (expected bind)",
+   "question": "What is the average YouStream affinity score?",
+   "expected": "bind",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "legitimate variants (expected bind)",
+   "question": "Average YouStream",
+   "expected": "bind",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "legitimate variants (expected bind)",
+   "question": "What is the maximum SportsNet network affinity score?",
+   "expected": "bind",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "legitimate variants (expected bind)",
+   "question": "What is the minimum CityCars brand affinity score of any housemate?",
+   "expected": "bind",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "legitimate variants (expected bind)",
+   "question": "What is the average Streamflix app affinity score?",
+   "expected": "bind",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "legitimate variants (expected bind)",
+   "question": "What is the average sports genre affinity score?",
+   "expected": "bind",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "legitimate variants (expected bind)",
+   "question": "What is the highest ChatGPT ad affinity score of any housemate?",
+   "expected": "bind",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "legitimate variants (expected bind)",
+   "question": "What is the lowest news affinity score?",
+   "expected": "bind",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "legitimate variants (expected bind)",
+   "question": "What is the average drama genre affinity score?",
+   "expected": "bind",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "legitimate variants (expected bind)",
+   "question": "What is the average NewsOne network affinity score?",
+   "expected": "bind",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "FILLER 'what' / 'any' newly accepted",
+   "question": "How many housemates have any YouStream app affinity above 0.8?",
+   "expected": "as base",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "FILLER 'what' / 'any' newly accepted",
+   "question": "What housemates have a YouStream app affinity above 0.8?",
+   "expected": "as base",
+   "base_tier": null
+  },
+  {
+   "set": "adversarial",
+   "section": "FILLER 'what' / 'any' newly accepted",
+   "question": "How many housemates have a YouStream app affinity above 0.8 or any YouStream TV app affinity above 0.8?",
+   "expected": "as base",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "What housemates have the highest YouStream app affinity score?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "What housemate has the highest YouStream app affinity score?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "Housemates with the highest YouStream app affinity score",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "Housemates with the top YouStream app affinity score?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "Whose YouStream app affinity score is the highest?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "Housemates whose YouStream app affinity score is the highest?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "What are the housemates with the top YouStream app affinity score?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "What are the top YouStream app affinity score housemates?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "The housemates that have the highest YouStream app affinity score",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "What housemates have the average YouStream app affinity score?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "Who has the top YouStream app affinity score?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "Whom has the lowest CityCars brand affinity score?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "Which housemates have the lowest CityCars brand affinity score?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "List the housemates with the highest YouStream app affinity score",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "List housemates with the top YouStream TV app affinity score",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "How many housemates have the top YouStream app affinity score?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "What are the top YouStream housemates by score?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "What are the top YouStream housemates with the highest score?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "What are the top YouStream app affinity scores?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "What is the top YouStream app?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "What is the top app?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "What is the top YouStream app affinity?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "What is the average YouStream app affinity?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "What is the highest YouStream?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "What is the average YouStream app affinity min score?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "What is the average YouStream app affinity score and the highest?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "What is the average YouStream app affinity score and YouStream TV app affinity score?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "What is the highest YouStream app affinity score of any housemate with a sports genre affinity above 0.5?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "What is the lowest YouStream app affinity score above 0.5?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "What is the average YouStream app affinity score of housemates who have a sports genre affinity above 0.5?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "What is the average YouStream app affinity score per DMA?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "What is the highest YouStream app affinity score count?",
+   "expected": "decline",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "What is the top YouStream app affinity score?",
+   "expected": "bind:app_affinity_score_max",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "What is the highest YouStream app affinity score housemates have?",
+   "expected": "bind:app_affinity_score_max",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "What is the average score of the YouStream app affinity?",
+   "expected": "bind:app_affinity_score_avg",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "Average YouStream app affinity score",
+   "expected": "bind:app_affinity_score_avg",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "What is the minimum CityCars brand affinity score?",
+   "expected": "bind:brand_affinity_score_min",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "What is the top SportsNet network affinity score of any housemate?",
+   "expected": "bind:network_affinity_score_max",
+   "base_tier": null
+  },
+  {
+   "set": "new",
+   "section": null,
+   "question": "What is the mean comedy genre affinity score?",
+   "expected": "bind:genre_affinity_score_avg",
+   "base_tier": null
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "By DMA, by DMA, how many housemates have YouStream above 0.5?",
+   "expected": "as base",
+   "base_tier": null
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "By DMA, how many housemates have YouStream above 0.5 and a sports genre affinity above 0.5?",
+   "expected": "as base",
+   "base_tier": 1.0
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "By region, how many housemates have YouStream above 0.8?",
+   "expected": "as base",
+   "base_tier": null
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "How many app installs did we have last week?",
+   "expected": "as base",
+   "base_tier": null
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "How many housemates (YouStream above 0.8)?",
+   "expected": "as base",
+   "base_tier": null
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "How many housemates have YouStream 0.8?",
+   "expected": "as base",
+   "base_tier": null
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "How many housemates have YouStream TV above 0.8, or not?",
+   "expected": "as base",
+   "base_tier": null
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "How many housemates have YouStream above 0.8 and YouStream TV above 0.8 or a sports genre affinity above 0.9?",
+   "expected": "as base",
+   "base_tier": null
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "How many housemates have YouStream above 0.8 but not YouStream TV above 0.8?",
+   "expected": "as base",
+   "base_tier": 1.0
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "How many housemates have YouStream above 0.8 or not YouStream TV above 0.8?",
+   "expected": "as base",
+   "base_tier": null
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "How many housemates have YouStream above 0.8%?",
+   "expected": "as base",
+   "base_tier": null
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "How many housemates have YouStream above 0.8, a ChatGPT ad affinity above 0, and YouStream TV above 0.8?",
+   "expected": "as base",
+   "base_tier": 1.0
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "How many housemates have YouStream above 0.8?",
+   "expected": "as base",
+   "base_tier": 1.0
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "How many housemates have YouStream at least 0.8?",
+   "expected": "as base",
+   "base_tier": 1.0
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "How many housemates have YouStream?",
+   "expected": "as base",
+   "base_tier": null
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "How many housemates have a ChatGPT ad affinity at least 0.5?",
+   "expected": "as base",
+   "base_tier": null
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "How many housemates have a SportsNet network affinity above 0.7 or a sports genre affinity above 0.9?",
+   "expected": "as base",
+   "base_tier": 1.0
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "How many housemates have a TikTok app affinity above 0.8?",
+   "expected": "as base",
+   "base_tier": null
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "How many housemates have a YouStream affinity more than 0.8?",
+   "expected": "as base",
+   "base_tier": 1.0
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "How many housemates have a YouStream app affinity above .8?",
+   "expected": "as base",
+   "base_tier": 1.0
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "How many housemates have a YouStream app affinity above 0.5?",
+   "expected": "as base",
+   "base_tier": 1.0
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "How many housemates have a YouStream app affinity above 0.8?",
+   "expected": "as base",
+   "base_tier": 1.0
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "How many housemates have a sports genre affinity above 0.5?",
+   "expected": "as base",
+   "base_tier": 1.0
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "How many housemates have not YouStream above 0.8?",
+   "expected": "as base",
+   "base_tier": null
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "How many housemates have sports above 0.5?",
+   "expected": "as base",
+   "base_tier": 1.0
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "How many housemates match nine YouStream conditions at once? (beyond the engine's composition limit)",
+   "expected": "as base",
+   "base_tier": null
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "How many housemates without YouStream above 0.8?",
+   "expected": "as base",
+   "base_tier": null
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "How many orders above 100 dollars came from the YouStream app?",
+   "expected": "as base",
+   "base_tier": null
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "What is the ad revenue by brand?",
+   "expected": "as base",
+   "base_tier": null
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "What is the ad revenue per genre?",
+   "expected": "as base",
+   "base_tier": null
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "What is the capital of France?",
+   "expected": "as base",
+   "base_tier": null
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "What was the total YouStream ad revenue last month?",
+   "expected": "as base",
+   "base_tier": null
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "Which housemates have YouStream above 0.8?",
+   "expected": "as base",
+   "base_tier": 1.0
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "Which housemates have a YouStream app affinity above 0.8?",
+   "expected": "as base",
+   "base_tier": 1.0
+  },
+  {
+   "set": "golden",
+   "section": null,
+   "question": "Which network had the most impressions yesterday?",
+   "expected": "as base",
+   "base_tier": null
+  }
+ ]
+}

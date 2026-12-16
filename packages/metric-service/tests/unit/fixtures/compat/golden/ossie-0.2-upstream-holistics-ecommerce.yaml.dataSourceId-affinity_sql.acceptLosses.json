@@ -1,0 +1,836 @@
+{
+ "answer": {
+  "carried": [
+   {
+    "object": "model",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "dataset:ecommerce_orders",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "field:ecommerce_orders.id",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "field:ecommerce_orders.user_id",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "field:ecommerce_orders.created_at",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "field:ecommerce_orders.created_date",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "field:ecommerce_orders.created_month",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "field:ecommerce_orders.status",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "field:ecommerce_orders.delivered",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "dataset:ecommerce_users",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "dataset:order_items",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "field:order_items.order_id",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "field:order_items.product_id",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "field:order_items.quantity",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "field:order_items.item_value",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "dataset:products",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "field:products.id",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "field:products.name",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "field:products.merchant_id",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "field:products.price",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "dataset:merchants",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "field:merchants.id",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "field:merchants.name",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "field:merchants.admin_id",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "field:merchants.city_id",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "field:merchants.country_code",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "dataset:cities",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "field:cities.id",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "field:cities.name",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "field:cities.country_code",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "field:cities.in_vietnam",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "dataset:reporting__calendar",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "field:reporting__calendar.date",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "field:reporting__calendar.year",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "field:reporting__calendar.is_weekend",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "dataset:delivered_orders",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "relationship:order_items_to_ecommerce_orders",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "relationship:order_items_to_products",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "relationship:ecommerce_orders_to_ecommerce_users",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "relationship:products_to_merchants",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "relationship:merchants_to_cities",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "relationship:delivered_orders_to_ecommerce_users",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "relationship:merchants_to_ecommerce_users",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "relationship:ecommerce_orders_to_reporting__calendar",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "metric:ecommerce_orders__last_created_at",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "metric:ecommerce_orders__count_orders",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "metric:ecommerce_orders__delivered_orders",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "metric:ecommerce_users__count_users",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "metric:order_items__total_quantity",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "metric:order_items__custom_total_quantity",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "metric:cities__upstream_measure",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "metric:cities__downstream_measure",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "metric:total_revenue",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "metric:count_orders",
+    "vendorName": "HOLISTICS"
+   },
+   {
+    "object": "metric:revenue_share_of_all_merchants",
+    "vendorName": "HOLISTICS"
+   }
+  ],
+  "conversions": [
+   {
+    "message": "stored as ecommerce.orders",
+    "object": "dataset:ecommerce_orders",
+    "path": "source",
+    "reason": "quoted_table_name"
+   },
+   {
+    "message": "stored as ecommerce.order_items",
+    "object": "dataset:order_items",
+    "path": "source",
+    "reason": "quoted_table_name"
+   },
+   {
+    "message": "stored without a key, and with no entity",
+    "object": "dataset:order_items",
+    "path": "primary_key",
+    "reason": "no_primary_key"
+   },
+   {
+    "message": "stored as ecommerce.products",
+    "object": "dataset:products",
+    "path": "source",
+    "reason": "quoted_table_name"
+   },
+   {
+    "message": "stored as ecommerce.merchants",
+    "object": "dataset:merchants",
+    "path": "source",
+    "reason": "quoted_table_name"
+   },
+   {
+    "message": "stored as ecommerce.cities",
+    "object": "dataset:cities",
+    "path": "source",
+    "reason": "quoted_table_name"
+   },
+   {
+    "message": "stored as ecommerce.calendar",
+    "object": "dataset:reporting__calendar",
+    "path": "source",
+    "reason": "quoted_table_name"
+   },
+   {
+    "message": "no COA extension: fail-closed defaults",
+    "object": "model",
+    "path": "",
+    "reason": "foreign_defaults"
+   }
+  ],
+  "imported": 8,
+  "losses": [
+   {
+    "message": "a computed field is not stored as a field",
+    "object": "field:ecommerce_orders.created_date",
+    "path": "expression",
+    "reason": "computed_field"
+   },
+   {
+    "message": "a computed field is not stored as a field",
+    "object": "field:ecommerce_orders.created_month",
+    "path": "expression",
+    "reason": "computed_field"
+   },
+   {
+    "message": "a computed field is not stored as a field",
+    "object": "field:ecommerce_orders.delivered",
+    "path": "expression",
+    "reason": "computed_field"
+   },
+   {
+    "message": "dataset.source.table must be a name of letters, digits and _, starting with a letter or _, optionally qualified once as schema.table (got 'select * from `ecommerce`.`users`')",
+    "object": "dataset:ecommerce_users",
+    "path": "",
+    "reason": "dataset_not_stored"
+   },
+   {
+    "message": "a computed field is not stored as a field",
+    "object": "field:order_items.item_value",
+    "path": "expression",
+    "reason": "computed_field"
+   },
+   {
+    "message": "a computed field is not stored as a field",
+    "object": "field:cities.in_vietnam",
+    "path": "expression",
+    "reason": "computed_field"
+   },
+   {
+    "message": "dataset.source.table must be a name of letters, digits and _, starting with a letter or _, optionally qualified once as schema.table (got 'select {{ #ecommerce_orders.* }}\\nfrom {{ #ecommerce_orde\u2026')",
+    "object": "dataset:delivered_orders",
+    "path": "",
+    "reason": "dataset_not_stored"
+   },
+   {
+    "message": "no dataset 'ecommerce_users' in namespace 'GOLDEN'",
+    "object": "relationship:ecommerce_orders_to_ecommerce_users",
+    "path": "",
+    "reason": "relationship_not_stored"
+   },
+   {
+    "message": "'merchants_to_cities' must join cities on its key ('id',)",
+    "object": "relationship:merchants_to_cities",
+    "path": "",
+    "reason": "relationship_not_stored"
+   },
+   {
+    "message": "no dataset 'delivered_orders' in namespace 'GOLDEN'",
+    "object": "relationship:delivered_orders_to_ecommerce_users",
+    "path": "",
+    "reason": "relationship_not_stored"
+   },
+   {
+    "message": "no dataset 'ecommerce_users' in namespace 'GOLDEN'",
+    "object": "relationship:merchants_to_ecommerce_users",
+    "path": "",
+    "reason": "relationship_not_stored"
+   },
+   {
+    "message": "dataset 'ecommerce_orders' declares no fields ['created_date']",
+    "object": "relationship:ecommerce_orders_to_reporting__calendar",
+    "path": "",
+    "reason": "relationship_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:ecommerce_orders__count_orders",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:ecommerce_orders__delivered_orders",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:ecommerce_users__count_users",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:order_items__total_quantity",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:order_items__custom_total_quantity",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:cities__downstream_measure",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:total_revenue",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:count_orders",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:revenue_share_of_all_merchants",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   }
+  ],
+  "refused": []
+ },
+ "body": [
+  "acceptLosses",
+  "content",
+  "dataSourceId"
+ ],
+ "dataSourceId": "affinity_sql",
+ "governed": {
+  "documents": [
+   {
+    "document": {
+     "fields": [
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "id"
+       },
+       "name": "id"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "name"
+       },
+       "name": "name"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "country_code"
+       },
+       "name": "country_code"
+      }
+     ],
+     "name": "cities",
+     "primaryKey": [
+      "id"
+     ],
+     "source": {
+      "dataSourceId": "affinity_sql",
+      "table": "ecommerce.cities"
+     }
+    },
+    "key": "cities",
+    "kind": "dataset"
+   },
+   {
+    "document": {
+     "fields": [
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "id"
+       },
+       "name": "id"
+      },
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "user_id"
+       },
+       "name": "user_id"
+      },
+      {
+       "datatype": "dateTime",
+       "expr": {
+        "column": "created_at"
+       },
+       "name": "created_at"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "status"
+       },
+       "name": "status"
+      }
+     ],
+     "name": "ecommerce_orders",
+     "primaryKey": [
+      "id"
+     ],
+     "source": {
+      "dataSourceId": "affinity_sql",
+      "table": "ecommerce.orders"
+     }
+    },
+    "key": "ecommerce_orders",
+    "kind": "dataset"
+   },
+   {
+    "document": {
+     "fields": [
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "id"
+       },
+       "name": "id"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "name"
+       },
+       "name": "name"
+      },
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "admin_id"
+       },
+       "name": "admin_id"
+      },
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "city_id"
+       },
+       "name": "city_id"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "country_code"
+       },
+       "name": "country_code"
+      }
+     ],
+     "name": "merchants",
+     "primaryKey": [
+      "id"
+     ],
+     "source": {
+      "dataSourceId": "affinity_sql",
+      "table": "ecommerce.merchants"
+     }
+    },
+    "key": "merchants",
+    "kind": "dataset"
+   },
+   {
+    "document": {
+     "fields": [
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "order_id"
+       },
+       "name": "order_id"
+      },
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "product_id"
+       },
+       "name": "product_id"
+      },
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "quantity"
+       },
+       "name": "quantity"
+      }
+     ],
+     "name": "order_items",
+     "primaryKey": [],
+     "source": {
+      "dataSourceId": "affinity_sql",
+      "table": "ecommerce.order_items"
+     }
+    },
+    "key": "order_items",
+    "kind": "dataset"
+   },
+   {
+    "document": {
+     "fields": [
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "id"
+       },
+       "name": "id"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "name"
+       },
+       "name": "name"
+      },
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "merchant_id"
+       },
+       "name": "merchant_id"
+      },
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "price"
+       },
+       "name": "price"
+      }
+     ],
+     "name": "products",
+     "primaryKey": [
+      "id"
+     ],
+     "source": {
+      "dataSourceId": "affinity_sql",
+      "table": "ecommerce.products"
+     }
+    },
+    "key": "products",
+    "kind": "dataset"
+   },
+   {
+    "document": {
+     "fields": [
+      {
+       "datatype": "date",
+       "expr": {
+        "column": "date"
+       },
+       "name": "date"
+      },
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "year"
+       },
+       "name": "year"
+      },
+      {
+       "datatype": "boolean",
+       "expr": {
+        "column": "is_weekend"
+       },
+       "name": "is_weekend"
+      }
+     ],
+     "name": "reporting__calendar",
+     "primaryKey": [
+      "date"
+     ],
+     "source": {
+      "dataSourceId": "affinity_sql",
+      "table": "ecommerce.calendar"
+     }
+    },
+    "key": "reporting__calendar",
+    "kind": "dataset"
+   },
+   {
+    "document": {
+     "dimensions": [],
+     "identity": {
+      "dataset": "cities",
+      "key": [
+       "id"
+      ],
+      "kind": "SQL_KEY"
+     },
+     "matching": {
+      "numeric": [],
+      "subject": []
+     },
+     "name": "cities_entity"
+    },
+    "key": "<id:1>",
+    "kind": "entity"
+   },
+   {
+    "document": {
+     "dimensions": [],
+     "identity": {
+      "dataset": "ecommerce_orders",
+      "key": [
+       "id"
+      ],
+      "kind": "SQL_KEY"
+     },
+     "matching": {
+      "numeric": [],
+      "subject": []
+     },
+     "name": "ecommerce_orders_entity"
+    },
+    "key": "<id:2>",
+    "kind": "entity"
+   },
+   {
+    "document": {
+     "dimensions": [],
+     "identity": {
+      "dataset": "merchants",
+      "key": [
+       "id"
+      ],
+      "kind": "SQL_KEY"
+     },
+     "matching": {
+      "numeric": [],
+      "subject": []
+     },
+     "name": "merchants_entity"
+    },
+    "key": "<id:3>",
+    "kind": "entity"
+   },
+   {
+    "document": {
+     "dimensions": [],
+     "identity": {
+      "dataset": "products",
+      "key": [
+       "id"
+      ],
+      "kind": "SQL_KEY"
+     },
+     "matching": {
+      "numeric": [],
+      "subject": []
+     },
+     "name": "products_entity"
+    },
+    "key": "<id:4>",
+    "kind": "entity"
+   },
+   {
+    "document": {
+     "dimensions": [],
+     "identity": {
+      "dataset": "reporting__calendar",
+      "key": [
+       "date"
+      ],
+      "kind": "SQL_KEY"
+     },
+     "matching": {
+      "numeric": [],
+      "subject": []
+     },
+     "name": "reporting__calendar_entity"
+    },
+    "key": "<id:5>",
+    "kind": "entity"
+   },
+   {
+    "document": {
+     "dataset": "cities",
+     "measure": {
+      "agg": "COUNT",
+      "field": "cities.id"
+     },
+     "name": "cities__upstream_measure"
+    },
+    "key": "<id:6>",
+    "kind": "metric"
+   },
+   {
+    "document": {
+     "dataset": "ecommerce_orders",
+     "measure": {
+      "agg": "MAX",
+      "field": "ecommerce_orders.created_at"
+     },
+     "name": "ecommerce_orders__last_created_at"
+    },
+    "key": "<id:7>",
+    "kind": "metric"
+   },
+   {
+    "document": {
+     "cardinality": "MANY_TO_ONE",
+     "from": "order_items",
+     "fromColumns": [
+      "order_id"
+     ],
+     "name": "order_items_to_ecommerce_orders",
+     "to": "ecommerce_orders",
+     "toColumns": [
+      "id"
+     ]
+    },
+    "key": "order_items_to_ecommerce_orders",
+    "kind": "relationship"
+   },
+   {
+    "document": {
+     "cardinality": "MANY_TO_ONE",
+     "from": "order_items",
+     "fromColumns": [
+      "product_id"
+     ],
+     "name": "order_items_to_products",
+     "to": "products",
+     "toColumns": [
+      "id"
+     ]
+    },
+    "key": "order_items_to_products",
+    "kind": "relationship"
+   },
+   {
+    "document": {
+     "cardinality": "MANY_TO_ONE",
+     "from": "products",
+     "fromColumns": [
+      "merchant_id"
+     ],
+     "name": "products_to_merchants",
+     "to": "merchants",
+     "toColumns": [
+      "id"
+     ]
+    },
+    "key": "products_to_merchants",
+    "kind": "relationship"
+   }
+  ],
+  "loss": []
+ },
+ "input": "ossie-0.2-upstream-holistics-ecommerce.yaml",
+ "legacy_metrics": [],
+ "route": "/namespaces/{namespaceId}/import-ossie",
+ "status": 200
+}

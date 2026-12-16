@@ -96,7 +96,7 @@ describe("EvaluatePanel", () => {
     // On the wire a number parameter is a JSON number (the graph API refuses "0.5" as
     // invalid_type), written with the digits typed.
     expect(exactJsonStringify(post.mock.calls[0][1])).toBe(
-      '{"entity":"household","segments":[{"segment":"interested_in","params":' +
+      '{"entity":"housemate","segments":[{"segment":"interested_in","params":' +
         '{"topic":"sports","threshold":0.5,"evidence":"observed"}}],"metrics":["watch_minutes"]}',
     );
     expect(screen.getByText("Compiled query")).toBeInTheDocument();
@@ -272,7 +272,7 @@ describe("EvaluatePanel edge cases", () => {
       {
         status: "refused",
         code: "undeclared_dimension",
-        message: "households.segment is not allowed",
+        message: "housemates.segment is not allowed",
         answerExecutions: 0,
       },
       {
@@ -296,7 +296,7 @@ describe("EvaluatePanel edge cases", () => {
     await run();
     const refusal = await screen.findByTestId("evaluate-refusal");
     expect(refusal).toHaveTextContent("undeclared_dimension");
-    expect(refusal).toHaveTextContent("households.segment is not allowed");
+    expect(refusal).toHaveTextContent("housemates.segment is not allowed");
     await run();
     expect(await screen.findByTestId("evaluate-overlap")).toHaveTextContent(
       "more than one group",

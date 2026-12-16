@@ -49,14 +49,14 @@ def test_benchmark_removes_data_when_compilation_fails(monkeypatch: MonkeyPatch,
     rung = tmp_path / "rung"
     with pytest.raises(RuntimeError, match="compiler failed"):
         segment_queries.run_rung(rung, tmp_path, 4, 1)
-    assert not (rung / "households.trig").exists()
+    assert not (rung / "housemates.trig").exists()
     assert not (rung / "store").exists()
 
 
 def test_benchmark_removes_partial_data_when_generation_fails(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
-    def fail_generate(directory: Path, _households: int, _density: int) -> segment_queries.Inputs:
+    def fail_generate(directory: Path, _housemates: int, _density: int) -> segment_queries.Inputs:
         directory.mkdir()
-        (directory / "households.trig").write_text("partial data")
+        (directory / "housemates.trig").write_text("partial data")
         raise RuntimeError("generator failed")
 
     monkeypatch.setattr(segment_queries, "resource_check", lambda: None)
@@ -64,7 +64,7 @@ def test_benchmark_removes_partial_data_when_generation_fails(monkeypatch: Monke
     rung = tmp_path / "rung"
     with pytest.raises(RuntimeError, match="generator failed"):
         segment_queries.run_rung(rung, tmp_path, 4, 1)
-    assert not (rung / "households.trig").exists()
+    assert not (rung / "housemates.trig").exists()
     assert not (rung / "store").exists()
 
 
@@ -85,7 +85,7 @@ def test_benchmark_records_the_imported_compiler_instead_of_an_unrelated_cwd(
     monkeypatch.setattr(segment_queries, "revision", lambda path: identities[path])
     monkeypatch.setattr(segment_queries.subprocess, "check_output", lambda *args, **kwargs: str(checkout))
     rung = segment_queries.Rung(
-        households=1, density=1, triples=1, load_seconds=0, timings=[], declared=6, exercised=6, passed=6
+        housemates=1, density=1, triples=1, load_seconds=0, timings=[], declared=6, exercised=6, passed=6
     )
     monkeypatch.setattr(segment_queries, "run_rung", lambda *args: rung)
     reports: list[segment_queries.Report] = []

@@ -16,14 +16,14 @@ import type { GovernedDocument } from "./graph-metric-documents";
 import { ApiError } from "@components/ApiClientProvider";
 
 const S = "https://example.test/affinity/schema/";
-const HOUSEHOLD = {
+const HOUSEMATE = {
   kind: "entity" as const,
-  key: "household",
+  key: "housemate",
   document: {
-    name: "household",
+    name: "housemate",
     identity: {
       kind: "RDF_IRI",
-      class: `${S}Household`,
+      class: `${S}Housemate`,
       memberVariable: "member",
     },
   },
@@ -55,7 +55,7 @@ vi.mock("../api-hooks/use-graph-definitions", async (importOriginal) => ({
     error: mockStoredError,
   }),
   useOntologyVocabulary: () => ({
-    classes: [{ uri: `${S}Household`, label: "Household" }],
+    classes: [{ uri: `${S}Housemate`, label: "Housemate" }],
     properties: [
       { uri: `${S}appAffinity`, label: "App affinity", kind: "object" },
       { uri: `${S}target`, label: "Target", kind: "object" },
@@ -116,14 +116,14 @@ describe("a graph metric's page: its definition, query preview and export, and e
     mockCatalogError = null;
     mockStored = {
       segment: structuredClone(definition.entry) as GovernedDocument,
-      entity: HOUSEHOLD,
+      entity: HOUSEMATE,
       dataSourceId: "affinity_graph",
     };
   });
 
   it("shows the segment definition: class, mode, measure, conditions, SPARQL and parameters", () => {
     renderPage();
-    expect(screen.getByText(`Household (${S}Household)`)).toBeInTheDocument();
+    expect(screen.getByText(`Housemate (${S}Housemate)`)).toBeInTheDocument();
     expect(screen.getByText("Aggregation")).toBeInTheDocument();
     expect(screen.getByText("COUNT of members")).toBeInTheDocument();
     expect(screen.getByText("No description")).toBeInTheDocument();
@@ -207,7 +207,7 @@ describe("a graph metric's page: its definition, query preview and export, and e
       [
         `PREFIX : <${S}>`,
         "SELECT (COUNT(DISTINCT ?member) AS ?value) WHERE {",
-        "  ?member a :Household .",
+        "  ?member a :Housemate .",
         "  ?member :appAffinity ?a .",
         "  ?a :target ?app .",
         "  ?a :score ?score .",
@@ -306,14 +306,14 @@ describe("a graph metric's page: its definition, query preview and export, and e
   it("shows a caller who may not read definitions the metric's name and parameters, not an error", () => {
     mockStoredError = new ApiError(403, "FORBIDDEN", "User is not authorized");
     mockCatalog = {
-      entities: [{ entityId: "household", name: "household" }],
+      entities: [{ entityId: "housemate", name: "housemate" }],
       metrics: [],
       segments: [
         {
           segmentId: "appAffinityAtLeast",
           name: "appAffinityAtLeast",
-          description: "Households with an affinity for an app",
-          scope: { entityId: "household" },
+          description: "Housemates with an affinity for an app",
+          scope: { entityId: "housemate" },
           parameters: [{ name: "minScore", type: "number", default: "0.5" }],
           bodyKind: "sparql",
         },
@@ -330,7 +330,7 @@ describe("a graph metric's page: its definition, query preview and export, and e
       screen.getByRole("heading", { name: "appAffinityAtLeast" }),
     ).toBeInTheDocument();
     expect(
-      screen.getByText("Households with an affinity for an app"),
+      screen.getByText("Housemates with an affinity for an app"),
     ).toBeInTheDocument();
     expect(
       within(screen.getByTestId("graph-definition-parameters")).getByText(

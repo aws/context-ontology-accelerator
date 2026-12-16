@@ -4126,10 +4126,7 @@ def _update_sparql_policy(
             400,
             {"error": "RDF_SPARQL connection fields and dataNamedGraph cannot change; register a new source."},
         )
-    if (config.allowed_predicates, config.predicate_policy) == (
-        previous.allowed_predicates,
-        previous.predicate_policy,
-    ):
+    if config.predicate_policy == previous.predicate_policy:
         # Keep the original connection representation; a semantic echo needs no verify.
         if update_fields:
             return None

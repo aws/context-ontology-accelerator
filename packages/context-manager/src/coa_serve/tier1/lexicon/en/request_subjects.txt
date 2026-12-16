@@ -1,0 +1,5 @@
+# The speaker or the addressee of a request ("could YOU tell me", "I want to know"): a modal or desire word
+# next to one frames the question, it does not qualify the fact (see request_verbs.txt).
+you
+i
+we

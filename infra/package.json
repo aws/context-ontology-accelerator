@@ -6,10 +6,10 @@
   "scripts": {
     "build": "tsc",
     "watch": "tsc -w",
-    "lint": "tsc --noEmit && uv run ruff check lambda lib/lambdas test && uv run ruff format --check lambda lib/lambdas test",
+    "lint": "tsc --noEmit && uv run --no-sync ruff check lambda lib/lambdas test && uv run --no-sync ruff format --check lambda lib/lambdas test",
     "format": "prettier --write \"bin/**/*.ts\" \"lib/**/*.ts\"",
     "format:check": "prettier --check \"bin/**/*.ts\" \"lib/**/*.ts\"",
-    "test": "jest --maxWorkers=4 && uv run pytest test/lambdas -q",
+    "test": "jest --maxWorkers=4 && uv run --no-sync pytest test/lambdas -q",
     "cdk": "cdk"
   },
   "devDependencies": {

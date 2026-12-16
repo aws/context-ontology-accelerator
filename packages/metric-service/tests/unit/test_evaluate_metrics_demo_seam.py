@@ -16,7 +16,7 @@ import pytest
 from coa_serve.tier2.cedar_authorizer import NullCedarAuthorizer
 from coa_serve.tier2.sql_firewall import SQLFirewall
 
-from .test_evaluate_metrics_graph import SOCCER_MOMS_INTO_JAZZ, _demo, declare_member
+from .test_evaluate_metrics_graph import SOCCER_FANS_INTO_JAZZ, _demo, declare_member
 from .test_evaluate_metrics_handler import CALL, CELLS, PG_ITEM, ROUTE, _Executor, _governed, _Sources
 from .test_governed_store import neptune  # noqa: F401  (the local SPARQL engine fixture)
 
@@ -51,7 +51,7 @@ def _handle(body: dict[str, Any], env: dict[str, str]) -> tuple[dict[str, Any], 
 def test_the_manifest_alone_does_not_enable_the_seam(tmp_path: Path) -> None:
     declare_member()
     with patch("coa_metrics.api.graph_source._runtime", return_value=ANSWERING_RUNTIME):
-        _, answer, _ = _handle(SOCCER_MOMS_INTO_JAZZ, {"COA_DEMO_GRAPH_CATALOG": str(_demo(tmp_path))})
+        _, answer, _ = _handle(SOCCER_FANS_INTO_JAZZ, {"COA_DEMO_GRAPH_CATALOG": str(_demo(tmp_path))})
     assert (answer["status"], answer.get("code")) == ("refused", "unsupported_kind")
 
 
@@ -63,7 +63,7 @@ def test_the_demo_seam_never_runs_inside_a_lambda(tmp_path: Path) -> None:
         "AWS_LAMBDA_FUNCTION_NAME": "metric-api",
     }
     with patch("coa_metrics.api.graph_source._runtime", return_value=ANSWERING_RUNTIME):
-        _, answer, _ = _handle(SOCCER_MOMS_INTO_JAZZ, env)
+        _, answer, _ = _handle(SOCCER_FANS_INTO_JAZZ, env)
     # In a Lambda the call goes to the registered source, and G1 (no status, no configuration) is unusable
     assert (answer["status"], answer.get("code")) == ("refused", "graph_source_unusable")
 
@@ -74,7 +74,7 @@ def test_a_missing_manifest_is_503_for_graph_sources_only(tmp_path: Path) -> Non
     sql, answer, _ = _handle(CALL, env)
     assert (sql["statusCode"], answer["status"]) == (200, "ok")
     declare_member()
-    graph, body, _ = _handle(SOCCER_MOMS_INTO_JAZZ, env)
+    graph, body, _ = _handle(SOCCER_FANS_INTO_JAZZ, env)
     assert graph["statusCode"] == 503 and "missing.json" not in body["message"]
 
 
@@ -86,7 +86,7 @@ def test_a_prototype_failure_is_503(tmp_path: Path) -> None:
     declare_member()
     env = {"COA_DEMO_GRAPH_CATALOG": str(_demo(tmp_path)), "COA_LOCAL_DEMO": "1"}
     with patch("coa_metrics.api.graph_source._runtime", return_value=runtime):
-        response, body, _ = _handle(SOCCER_MOMS_INTO_JAZZ, env)
+        response, body, _ = _handle(SOCCER_FANS_INTO_JAZZ, env)
     assert response["statusCode"] == 503 and "secret" not in body["message"]
 
 

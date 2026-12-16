@@ -233,7 +233,7 @@ def test_a_2048_character_description_is_admitted() -> None:
 # A stored graph segment from an evaluate catalog, without its id.
 REAL_STORED = {
     "name": "appAffinity",
-    "scope": {"entityId": "household"},
+    "scope": {"entityId": "housemate"},
     "parameters": [
         {"name": "app", "type": "entity", "entityClass": "https://example.test/affinity/schema/App"},
         {"name": "minScore", "type": "number", "minimum": "0", "maximum": "1", "default": "0.5", "operator": ">"},
@@ -259,5 +259,5 @@ def test_a_stored_segment_without_a_description_encodes_byte_identically() -> No
     """Decode then encode gives back the stored document, so no stored digest changes."""
     encoded = encode_segment(decode_segment(REAL_STORED, "appAffinity"))
     assert json.dumps(encoded, sort_keys=True) == json.dumps(REAL_STORED, sort_keys=True)
-    described = {**REAL_STORED, "description": "Households with an app affinity above the threshold."}
+    described = {**REAL_STORED, "description": "Housemates with an app affinity above the threshold."}
     assert encode_segment(decode_segment(described, "appAffinity")) == described

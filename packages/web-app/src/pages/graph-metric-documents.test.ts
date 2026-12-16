@@ -156,10 +156,10 @@ describe("measuredMetricRequests: SUM, AVG, MIN and MAX of a member property", (
         c.stored as GovernedDocument[],
       ).widened;
     expect(plan(widened)).toEqual({
-      dataset: "household_members",
+      dataset: "housemate_members",
       field: "income",
     });
-    expect(plan(demo)).toEqual({ dataset: "households", field: "income" });
+    expect(plan(demo)).toEqual({ dataset: "housemates", field: "income" });
     expect(plan(newEntity)).toBeUndefined();
   });
 
@@ -172,7 +172,7 @@ describe("measuredMetricRequests: SUM, AVG, MIN and MAX of a member property", (
       );
       expect(last(requests).measure).toEqual({
         agg,
-        field: "household_members.income",
+        field: "housemate_members.income",
       });
       expect(last(requests).scale).toBe(2);
     },
@@ -226,13 +226,13 @@ describe("measuredMetricRequests: SUM, AVG, MIN and MAX of a member property", (
 
   it("refuses to choose between two member datasets when neither is <entity>_members", () => {
     const stored = demo.stored as GovernedDocument[];
-    const households = stored.find(
-      (d) => d.kind === "dataset" && d.key === "households",
+    const housemates = stored.find(
+      (d) => d.kind === "dataset" && d.key === "housemates",
     )!;
     const twin = {
-      ...households,
-      key: "households_copy",
-      document: { ...households.document, name: "households_copy" },
+      ...housemates,
+      key: "housemates_copy",
+      document: { ...housemates.document, name: "housemates_copy" },
     };
     expect(() =>
       measuredMetricRequests(demo.input as MeasuredMetricInput, [
@@ -286,7 +286,7 @@ describe("measuredMetricRequests: SUM, AVG, MIN and MAX of a member property", (
     );
     expect(last(requests).measure).toEqual({
       agg: "AVG",
-      field: "household_members.income2",
+      field: "housemate_members.income2",
     });
   });
 
@@ -338,28 +338,28 @@ describe("entityNameTaken: a new entity's name, and its member dataset's", () =>
         kind: "entity",
         key: "01JENT",
         document: {
-          name: "household",
+          name: "housemate",
           identity: { kind: "RDF_IRI", class: `${S}Other` },
         },
       },
     ],
     [
       "an entity keyed by that name",
-      { kind: "entity", key: "household", document: { name: "x" } },
+      { kind: "entity", key: "housemate", document: { name: "x" } },
     ],
     [
       "the member dataset it would create",
-      { kind: "dataset", key: "household_members", document: { name: "x" } },
+      { kind: "dataset", key: "housemate_members", document: { name: "x" } },
     ],
   ])("finds it taken by %s", (_name, doc) => {
-    expect(entityNameTaken("household", [doc as GovernedDocument])).toBe(true);
+    expect(entityNameTaken("housemate", [doc as GovernedDocument])).toBe(true);
   });
 
   it("finds it free otherwise, and case-sensitively", () => {
     const stored = [
-      { kind: "entity", key: "01JE", document: { name: "Household" } },
-      { kind: "dataset", key: "households", document: { name: "households" } },
+      { kind: "entity", key: "01JE", document: { name: "Housemate" } },
+      { kind: "dataset", key: "housemates", document: { name: "housemates" } },
     ] as GovernedDocument[];
-    expect(entityNameTaken("household", stored)).toBe(false);
+    expect(entityNameTaken("housemate", stored)).toBe(false);
   });
 });

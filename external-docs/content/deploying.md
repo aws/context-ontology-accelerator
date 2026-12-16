@@ -239,6 +239,7 @@ exactly as it does today; outside the US the defaults are unusable (see the warn
 | `bedrockChatModelId` | Source enrichment, constraint inference, document-ingestion extraction | `us.anthropic.claude-haiku-4-5-20251001-v1:0` |
 | `bedrockGroundingLlmModelId` | Ontology-engine grounding reranker | *follows `bedrockChatModelId`* |
 | `bedrockRouterModelId` | Serve query router (picks the answer path for each question) | `us.anthropic.claude-haiku-5-5` in the US; *follows `bedrockChatModelId`* elsewhere |
+| `bedrockRuleModelId` | Governance rule drafting (Describe & generate, Import rules from a document) | `us.anthropic.claude-opus-5-5` in the US; *follows `bedrockChatModelId`* elsewhere (set a `global.` or geography profile of Opus, e.g. `global.anthropic.claude-opus-5-5`, to keep Opus) |
 | `allowedOverrideModels` | Model IDs accepted in `options.modelId` | Configured query model outside `dev`, any well-formed model ID in `dev` |
 | `bedrockVisionModelId` | Rendered PDF page reading (`pdfTextExtraction: vision_llm`) | `global.anthropic.claude-sonnet-5-5` |
 
@@ -310,6 +311,20 @@ IDs** (e.g. `cohere.embed-v4:0`) are accepted — bare IDs matter because some m
 profiles for only a subset of regions. The same resolved values also drive the Bedrock IAM grants and
 the CloudWatch dashboards' `ModelId` dimensions, so permissions and cost widgets follow your
 configuration automatically.
+
+The ontology dashboard's estimated-cost widget reads those series but prices them from AWS Price List
+rates copied into the code: Claude Sonnet 5 for induction and Claude Haiku 4.5 for chat and grounding,
+whatever model you configure. The profile prefix only picks the usage type, the Standard rate for
+geographic profiles and bare IDs and the Standard, Global rate for `global.` profiles. The
+`InductionJobCostUsd` metric prices each call by the model ID it actually used. When AWS changes Bedrock
+prices, update every copy:
+
+- `infra/lib/utils/bedrock-prices.ts`, which the CDK ontology dashboard uses;
+- `bedrock_prices` in `terraform/ontology/monitoring.tf`, its Terraform mirror;
+- `_PRICING` in `libs/common/src/coa_common/bedrock_metrics.py`, for `InductionJobCostUsd` and the enrichment cost metric.
+
+The structured scan dashboard's vision-model estimate has its own per-1K table, `visionPricesPer1K` in
+`infra/lib/stacks/services/sources-stack.ts`, mirrored in `terraform/sources/monitoring.tf`.
 
 `bedrockVisionModelId` defaults to Claude Sonnet 5.5 through its `global.` profile, which Bedrock
 publishes in every commercial region, and does not follow `bedrockLlmModelId`. A `global.` profile
@@ -580,6 +595,7 @@ do not provide `SCL_*` environment-variable equivalents for them.
 | `serve` | Off when `playground=false` | With `-c playground=false -c serve=true`, includes Serve, Data Layer and VKG, with MCP omitted. The metric Lambda remains the query consumer. It has no effect when playground is on. |
 | `deny_bedrock` | `false` | With `-c deny_bedrock=true`, omits the guardrail stack and adds explicit Bedrock and AgentCore Deny policies to the app's roles, with the exceptions described below. |
 | `evaluate_panel` | `false` | With `-c evaluate_panel=true`, writes `evaluatePanel: true` to the web app's runtime configuration, for the namespace Evaluate page. The page reads the EvaluateMetrics and catalog routes; the switch deploys nothing itself. |
+| `agent_access_enabled` | `false` | Reserved for standalone agent registration and access, which is not available yet. Setting `-c agent_access_enabled=true` fails synth until every agent-access prerequisite has shipped. Leave this key unset or set it to `false`. |
 
 With `deny_bedrock=true`, the Deny policies leave `bedrock:InvokeModel` open for
 `us.cohere.embed-v4:0` and `amazon.titan-embed-text-v2:0`; each role still needs an
@@ -658,13 +674,26 @@ SCL_ASSET_BUILD_CONCURRENCY=2 make deploy-dev
 SCL_SMUS_ADMIN_ARNS=arn:aws:iam::123456789012:role/aws-reserved/sso.amazonaws.com/us-east-1/AWSReservedSSO_AdministratorAccess_abc123 \
 make deploy-dev
 
-# Custom domain for the web app and API — all five are required together
-# (all-or-nothing; CDK fails synth if only some are set)
+# Custom domain for the web app and API — both domains and both certificates are
+# required together (all-or-nothing; CDK fails synth if only some are set).
+# SCL_HOSTED_ZONE_ID is optional: with it the deploy creates the alias records in
+# that zone; without it (for example, the zone is in another account) it creates
+# none and outputs each domain's DNS target (UiDomainDnsTarget on the web stack,
+# ApiDomainDnsTarget on the API stack) for you to point the domain at
 SCL_UI_DOMAIN=ontology.example.com \
 SCL_UI_CERT_ARN=arn:aws:acm:us-east-1:123456789012:certificate/ui-cert-id \
 SCL_API_DOMAIN=api.ontology.example.com \
 SCL_API_CERT_ARN=arn:aws:acm:us-west-2:123456789012:certificate/api-cert-id \
 SCL_HOSTED_ZONE_ID=Z0123456789ABCDEFGHIJ \
+make deploy-dev
+
+# Private deployment mode: no public entry point (see "Private deployment mode" below).
+# SCL_UI_DOMAIN and SCL_UI_CERT_ARN are then the internal load balancer's name and
+# certificate (in the deploy region); the API custom-domain keys are not used.
+SCL_DEPLOYMENT_MODE=private \
+SCL_UI_DOMAIN=coa.corp.example.com \
+SCL_UI_CERT_ARN=arn:aws:acm:us-west-2:123456789012:certificate/alb-cert-id \
+SCL_INGRESS_CIDRS=10.0.0.0/8 \
 make deploy-dev
 
 # OpenSearch Serverless capacity floor and ceiling in OCU (default 2 / 96; 0 scales
@@ -693,7 +722,7 @@ SCL_OOPS_ENDPOINT=https://oops.example.internal/rest make deploy-dev
     deployments that relied on that must now set the endpoint explicitly.
 
 !!! note "Custom domain certificate regions"
-    `SCL_UI_CERT_ARN` must be an ACM certificate in `us-east-1` (CloudFront requirement) regardless of your deploy region. `SCL_API_CERT_ARN` must be in the same region you're deploying to (API Gateway requirement). CDK validates both at synth time and fails fast with a clear error if either is in the wrong region.
+    `SCL_UI_CERT_ARN` must be an ACM certificate in `us-east-1` (CloudFront requirement) regardless of your deploy region. In private deployment mode there is no CloudFront: `SCL_UI_CERT_ARN` is the internal load balancer's certificate and must be in the deploy region. `SCL_API_CERT_ARN` must be in the same region you're deploying to (API Gateway requirement). CDK validates both at synth time and fails fast with a clear error if either is in the wrong region.
 
 !!! warning "Set `SCL_VPC_CIDR` only on a new deployment"
     Changing (or adding) it on an existing deployment makes CloudFormation **replace the VPC** and everything in it — Neptune, the OpenSearch endpoints, Lambdas and the AgentCore runtime — which is a full rebuild with data loss. Leave it unset to keep the default `10.0.0.0/16`. The integration-test and demo database stacks (`tests/cdk`) admit `10.0.0.0/16` by default; deploy them with `peer_cidrs=<your CIDR>` to match.
@@ -703,6 +732,27 @@ SCL_OOPS_ENDPOINT=https://oops.example.internal/rest make deploy-dev
 
 !!! warning "Prefer no hyphen in `env` or the prefix"
     Grants match a deployment's resources by name (`{prefix}-{env}-*`). With a `-` in the `env` name another environment's grants in the same account can match this one's resources: `dev`'s grants also match an environment named `dev-x`. Synth accepts such a name and warns (`coa:envNameHyphen`), so an existing deployment keeps working. Choose an `env` name without `-` for a new deployment. A prefix may contain `-` too, and synth warns (`coa:resourcePrefixHyphen`): prefix `coa` with env `dev` also matches prefix `coa-dev` with env `x`. Prefer a prefix without hyphens.
+
+#### Private deployment mode
+
+To deploy with no public entry point (an internal load balancer on your own
+domain, a private API, and AgentCore reachable only through VPC endpoints), set
+`SCL_DEPLOYMENT_MODE=private`. See [Private Deployment Mode](deploying-private.md)
+and the step-by-step [Private Mode Setup Guide](private-mode-setup-guide.md).
+
+| Variable (CDK context key) | Default | Values and when it is needed |
+|---|---|---|
+| `SCL_DEPLOYMENT_MODE` (`deployment_mode`) | `public` | `public` or `private`; any other value fails synth. Unset keeps the deployment exactly as before |
+| `SCL_UI_DOMAIN` (`ui_domain`) | (none) | Required in private mode: the name users type, served by the internal load balancer |
+| `SCL_UI_CERT_ARN` (`ui_cert_arn`) | (none) | Required in private mode: ACM certificate for `SCL_UI_DOMAIN`, in the deploy region |
+| `SCL_INGRESS_CIDRS` (`ingress_cidrs`) | (none) | Required in private mode: comma-separated CIDRs allowed to reach the load balancer on 443. `0.0.0.0/0` and `::/0` fail synth |
+| `SCL_PRIVATE_ZONE_ID` (`private_zone_id`) | (none) | Optional: Route 53 private hosted zone where COA adds an alias record for `SCL_UI_DOMAIN`. Without it, point the name at the `AlbDnsName` output yourself |
+| `SCL_PRIVATE_WAF` (`private_waf`) | `on` | `on` or `off`: a REGIONAL WAF on the load balancer |
+| `SCL_AGENTCORE_VPC_ENDPOINT_ID` (`agentcore_vpc_endpoint_id`) | (none) | Required in private mode with `SCL_VPC_ID`: see [Deploying into an existing VPC](#deploying-into-an-existing-vpc) |
+
+In private mode the API custom-domain keys (`SCL_API_DOMAIN`, `SCL_API_CERT_ARN`,
+`SCL_HOSTED_ZONE_ID`) are not used: the load balancer is the only entry point.
+Pass the same variables to `make destroy-dev`.
 
 #### Deploying into an existing VPC
 
@@ -716,7 +766,9 @@ With `SCL_VPC_ID`, COA looks up your VPC and creates no VPC endpoints, NAT gatew
 - **Subnets (optional).** By default COA spreads its workloads over every private subnet of the VPC. To place every Lambda function, ECS service, the Neptune subnet group and the AgentCore Runtimes in chosen subnets instead (for example, larger subnets from a secondary CIDR block when the primary ones are too small), set the CDK context key `vpc_subnet_ids` to a comma-separated list of private subnet IDs of the VPC. Synth fails if an ID is not a private subnet of the VPC. The Availability Zones note above applies to these subnets too.
 - **Database connectivity.** COA provisions no peering, Transit Gateway or PrivateLink in an imported VPC; see [Cross-network connectivity](cross-network-connectivity.md). The query runtime reaches databases in the VPC's primary CIDR block. For databases in a secondary block, or in a network you route yourself, list their ranges in the CDK context key `jdbc_peer_cidrs`. Without `jdbc_peer_vpc_id` this creates no peering; it only opens the runtime's database ports to those ranges.
 
-Pass the same two variables to `make destroy-dev`.
+- **AgentCore endpoint (private deployment mode only).** Pass the ID of the VPC's `com.amazonaws.<region>.bedrock-agentcore` interface endpoint as `SCL_AGENTCORE_VPC_ENDPOINT_ID` (CDK context `agentcore_vpc_endpoint_id`); synth fails without it. The internal load balancer forwards `/agentcore/*` to it, and COA's AgentCore runtimes accept calls only through it. It needs private DNS on, one subnet in each Availability Zone COA's private subnets use, and a security group that allows HTTPS (TCP 443) from the VPC CIDR. See [Private Deployment Mode](deploying-private.md#option-a-coa-in-your-vpc).
+
+Pass the same variables to `make destroy-dev`.
 
 #### Tier-1 metric execution timeout
 
@@ -744,21 +796,22 @@ runtime variable is normally managed by the stack rather than set manually.
 
 #### Tier-1 LLM matcher
 
-Tier 1 reads a question with a deterministic spaCy matcher. The check that confirms the
-Tier 1 LLM matcher's reading isn't part of this release, so the matcher declines every
-question before calling a model (`serve_tier1_llm_matcher=true` changes nothing yet).
+Tier 1 reads a question with a deterministic spaCy matcher first. A question spaCy
+declines goes to the LLM matcher: the model proposes a reading and a deterministic
+grounder confirms every value, number and word against the governed catalog, declining
+on anything it cannot confirm.
 
-The LLM matcher is **off by default**: Tier 1 is deterministic only and makes no
-model call. Turn it on per deployment:
+The LLM matcher is **on by default** (matcher mode `cascade`). Turn it off per
+deployment to make Tier 1 deterministic only, with no model call:
 
 ```bash
-SCL_TIER1_LLM_MATCHER=true make deploy-dev
+SCL_TIER1_LLM_MATCHER=false make deploy-dev
 ```
 
 `scripts/deploy.sh` maps the variable to the CDK context parameter
 `serve_tier1_llm_matcher` (`true` or `false`; any other value fails the synth).
-For a direct CDK deployment, pass `--context serve_tier1_llm_matcher=true`. Pass
-it on every deploy: a deploy without it turns the matcher off again.
+For a direct CDK deployment, pass `--context serve_tier1_llm_matcher=false`. Pass
+it on every deploy: a deploy without it turns the matcher on again.
 
 #### Database scan enrichment timeout
 
@@ -801,10 +854,10 @@ Valid values are any Graviton (`db.r8g.*`) Neptune instance class offered in you
 
 #### Whole-request budget
 
-Every `/query` request shares one wall clock across all tiers and strategies, defaulting to **170 seconds**. It is the outer bound that each per-stage timeout — including the translation budget below — sits inside, so raising a stage above it buys nothing.
+Every `/query` request shares one wall clock across all tiers and strategies, defaulting to **200 seconds**. It is the outer bound that each per-stage timeout — including the translation budget below — sits inside, so raising a stage above it buys nothing.
 
 ```bash
-# Allow up to 240 seconds per request (default is 170)
+# Allow up to 240 seconds per request (default is 200)
 cdk deploy --context resolve_timeout_s=240
 ```
 
@@ -821,7 +874,7 @@ aws service-quotas get-service-quota --service-code apigateway --quota-code L-E5
 SCL_API_ENDPOINT_TYPE=REGIONAL SCL_QUERY_INTEGRATION_TIMEOUT_S=60 make deploy-dev
 ```
 
-The equivalent CDK context keys are `api_endpoint_type` and `query_integration_timeout_s`. COA accepts whole seconds from 29 through 120. Plan an endpoint-type migration separately for an existing edge-optimized deployment. The setting applies to those metric integrations, their handler budget, and the governed metric call from Serve. Synchronous `/query` keeps its 29-second integration timeout. A shorter caller, source, or runtime deadline still applies. MCP `query` and the streaming Playground reach Serve directly, but when Serve evaluates a governed metric it calls the authenticated REST route. The MCP `evaluate_metrics` tool invokes the metric Lambda directly and can use its independent 110-second budget on either endpoint type.
+The equivalent CDK context keys are `api_endpoint_type` and `query_integration_timeout_s`. COA accepts whole seconds from 29 through 120. Plan an endpoint-type migration separately for an existing edge-optimized deployment. The setting applies to those metric integrations and their handler budget. Synchronous `/query` keeps its 29-second integration timeout. A shorter caller, source, or runtime deadline still applies. MCP `query` and the streaming Playground reach Serve directly. When Serve evaluates a governed metric, and when the MCP `evaluate_metrics` tool runs, they invoke the metric Lambda directly: the setting does not bound them, the metric function's own budget does (140 seconds by default, `metric_mcp_budget_s`), on either endpoint type.
 
 #### Deep-reasoning gather budget
 
@@ -984,11 +1037,21 @@ Changing the tier updates the existing guardrails in place, and their IDs stay t
 
 #### PII masking in questions
 
-The user-query guardrail (`coa-dev-guardrail`) anonymizes names, email addresses, phone numbers, US Social Security numbers and card numbers on both the question and the answer, so personal data is masked in what the model reads and returns. The retrieval guardrail does not, because named entities are what ingested documents are about. The Ontology designer's assistant is screened with the retrieval guardrail, so it masks nothing either: a name in a steward's message, in the draft or in the documents reaches the assistant as it is written.
+The user-query guardrail (`coa-dev-guardrail`) anonymizes email addresses, phone numbers, US Social Security numbers and card numbers on both the question and the answer, so that personal data is masked in what the model reads and returns. Names are masked in the answer only: a question names the entities it asks about (shows, artists, brands, customers), and a name masked on the way in would reach the model as `{NAME}` instead. The question is not shown to anyone else, and data is read under the caller's own grants. The retrieval guardrail masks nothing, because named entities are what ingested documents are about. The Ontology designer's assistant is screened with the retrieval guardrail, so a name in a steward's message, in the draft or in the documents reaches the assistant as it is written.
 
-The trade-off is answer quality: the guardrail cannot tell a person's name from a title, a customer or a product, and in a text-to-SQL question those values are the filter. The NL-to-SQL strategy refuses to run SQL that filters on a masked placeholder (see [Tier 2](serve.md#tier-2--structured-query-nl-to-sql)), so it does not return a confident wrong number for such a question, but the question is not answered from the tables. The VKG (Ontop) strategy and Deep Reasoning do not yet apply this check.
+The NL-to-SQL strategy refuses to run SQL that filters on a masked placeholder (see [Tier 2](serve.md#tier-2--structured-query-nl-to-sql)), so a question whose value the guardrail masked does not return a confident wrong number. The VKG (Ontop) strategy and Deep Reasoning do not yet apply this check.
 
 For benchmarking only, a non-production deployment can make serve ignore both guardrails with `npx cdk deploy <prefix>-dev-serve --exclusively -c serve_guardrails_disabled=true`. This also removes the prompt-attack and denied-topic filters from serve, so it is refused in `env=prod`, and serve logs `guardrails_disabled_by_configuration` at ERROR on every cold start. There is no per-request or per-entity switch.
+
+#### Contextual grounding check (provisioned, not active)
+
+The user-query guardrail is created with contextual grounding filters (GROUNDING and RELEVANCE, threshold 0.7), but they do not score any answer today. Bedrock runs this check only when a request marks a grounding source and a query, and no COA call marks them, so Tier 3 answers are not checked for grounding or relevance. The guardrail's other policies (content filters, denied topics, PII masking) are unaffected.
+
+The check is not turned on yet because of these constraints:
+
+- **A Bedrock limit:** the check accepts at most 100,000 characters of grounding source, 1,000 of query and 5,000 of response (see [contextual grounding check](https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails-contextual-grounding-check.html)). A Tier 3 synthesis context can be several times the source limit.
+- **How COA configures it:** the Bedrock API has a tier setting for the grounding filters, but the CloudFormation guardrail resource this stack uses does not expose it, so the filters run on the Classic tier even when `guardrail_tier=standard` moves the content filters and denied topics to Standard. Classic grounding supports English, French and Spanish only.
+- **How COA builds the prompt:** the grounding source would be the text the model reads, and Tier 3 marks retrieved document text against prompt injection. As sent, it is not the plain text the check needs to compare the answer with.
 
 #### Tier-2 NL→SQL ontology foreign-key expansion
 
@@ -1020,16 +1083,19 @@ A Deep Reasoning request that leaves an option unset gets the recommended value
 A request on the streaming endpoint can turn any option off itself; a REST
 `Query` carries no per-request options, so for REST callers the deployment
 setting is the only switch. To put every option back to off for the whole
-deployment, pass the CDK context parameter:
+deployment:
 
 ```bash
-cdk deploy <prefix>-dev-serve --context serve_deep_reasoning_default_options=off
+SCL_DEEP_REASONING_DEFAULT_OPTIONS=off make deploy-dev
 ```
 
-The stack then sets `DEEP_REASONING_DEFAULT_OPTIONS` on the Serve runtime; `off`,
-`false`, `0` and `no` all switch the defaults off.
-Left unset, the variable is not set and the recommended options apply. Changing
-it is a stack update, not an image rebuild.
+`make deploy-serve` takes the same variable and updates only the serve stack.
+The deploy scripts (`scripts/lib/deploy-context.sh`) map it to the CDK context
+parameter `serve_deep_reasoning_default_options`, and the stack then sets
+`DEEP_REASONING_DEFAULT_OPTIONS` on the Serve runtime; `off`, `false`, `0` and
+`no` all switch the defaults off. It is not stored: a deploy without it turns
+the recommended options back on. Changing it is a stack update, not an image
+rebuild.
 
 #### Graph sources
 
@@ -1146,8 +1212,23 @@ Serve-only deployment uses the same values.
 | Context key | Default | Values and effect |
 |---|---|---|
 | `serve_graph_tier1` | Off | Sets `SERVE_GRAPH_TIER1`. The runtime enables graph Tier 1 ahead of the SQL Tier-1 steps for `1`, `true`, `on` or `yes` (case-insensitive, with surrounding whitespace ignored). Other values keep it off. For example, `-c serve_graph_tier1=true`. |
-| `serve_evaluate_api_url` | Unset; no EvaluateMetrics route configured for Serve | Sets `COA_EVALUATE_API_URL` to an HTTPS API Gateway execute-api URL in the deployment's region, with exactly one stage path segment, such as `https://<api-id>.execute-api.<region>.amazonaws.com/<stage>/`. Ports, query strings and credentials are rejected. Structured requests and graph Tier 1 use the caller's own token. Without the route, `structuredRequest` is not read (the body is answered by the tiers as a question) and graph Tier 1 stays off (Serve logs `graph_tier1_unavailable`; SQL Tier 1 still runs). |
+| `resolve_timeout_s` | `200` | Sets `RESOLVE_TIMEOUT_S`, serve's whole-request budget, from `10` to `300`. It sits above `serve_tier1_route_seconds`: the timeout chain of a governed Tier 1 call is MCP invoke `210` > serve request `200` > one governed call `130` <= metric API budget `140` < metric API Lambda `150` (seconds). |
+| `serve_tier1_route_seconds` | `130` (or the metric API budget when lower) | Sets `SERVE_TIER1_ROUTE_SECONDS`, the most one governed Tier 1 call may take; serve's own default is `130` too, so the variable is set only for another value. Must be below `resolve_timeout_s` and within `metric_mcp_budget_s`. |
+| `metric_api_timeout_s` | `150` | The metric API Lambda's timeout in seconds, `30` to `900`. A direct invocation (serve's governed Tier 1, the MCP server) is not bounded by API Gateway's 29 s, only by this and the budget below. |
+| `metric_mcp_budget_s` | `140` (or 5 s under `metric_api_timeout_s` when lower) | Sets `METRIC_MCP_BUDGET_S`: the longest a direct invocation of the metric API may work. The caller's `timeoutMs` can only narrow it. Must be at least 5 s under `metric_api_timeout_s`, which the function needs to return its typed answer, so raising it past `140` means raising `metric_api_timeout_s` first (the MCP server's read timeout follows that timeout plus 5 s). The function takes the value as set and still stops early when the Lambda has less than the budget left. |
+| `metric_graph_source_timeout_s` | `metric_mcp_budget_s` + `5` | Sets `METRIC_GRAPH_SOURCE_TIMEOUT_S`, a registered graph source's own query ceiling, above the budget so the call's deadline ends a long count. At most `metric_api_timeout_s`. |
+| `metric_api_memory_mb` | `1769` | The metric API Lambda's memory, `128` to `10240`. The graph route is CPU-bound and Lambda CPU scales with memory: one vCPU at `1769` MB (a count that took 35 to 48 s at `512` MB took 4 to 5 s at `1769`). |
+| `mcp_cm_invoke_timeout_s` | `210` | Sets `CM_INVOKE_TIMEOUT_S` on the MCP server: how long it waits for serve, over serve's request cap. |
 | `serve_tier1_refresh_interval_s` | `3600` seconds (one hour) | Sets `SERVE_TIER1_REFRESH_INTERVAL_S`, the periodic metric refresh interval. CDK accepts whole seconds from `60` through `86400` and rejects other values. For example, `-c serve_tier1_refresh_interval_s=60`. |
+
+Serve reaches EvaluateMetrics, its catalog and CompileMetrics by invoking the metric API function directly (the
+`METRIC_SERVICE_LAMBDA_ARN` the MCP server reads too), not through API Gateway, so a long count is not cut off at 29 s.
+Serve's runtime is always named the function and holds `lambda:InvokeFunction` on that one function and no other; serve
+builds the caller's identity from the validated token, checks `readMetric` and the schema-visibility rights itself, and
+the function applies the caller's own metric grant. Where the setting is absent (a local run, say), `structuredRequest`
+is not read (the body is answered by the tiers as a question) and governed and graph Tier 1 stay off. REST
+EvaluateMetrics through API Gateway is unchanged for other callers. `serve_evaluate_api_url` and
+`serve_metric_transport` are removed: synth fails if either is set.
 
 !!! note "Graph Tier 1 and metric-only grants"
     Graph Tier 1 reads a graph metric's filter values from the segments of the metric's value class that the catalog lists for the caller. Under a strict grant, the catalog lists only the segments `allowedMetrics` names, so a caller whose grant names a graph metric but none of those segments can't filter that metric by a value: Graph Tier 1 declines and the question falls through to SQL Tier 1 and Tier 2. Granting one of the class's segments as well restores it. While the metric grant runs in report mode, the catalog lists every segment, so with Graph Tier 1 on, a segment the grant would hide can lend its values to a question about a permitted metric of the same value class. Report mode serves unrestricted answers by design.
@@ -1292,8 +1373,14 @@ when tuning a large or pathological source.
 | `SCL_CM_SESSION_SCOPE` | MCP server `config.py` default | How MCP tool calls map onto Context Manager runtime sessions. `mcp_session` (default): one per (caller, MCP session). `caller`: one per (caller, namespace), shared across that caller's MCP sessions, for clients that open a new MCP session per tool call. Not set by `mcp-stack.ts`; to change it, add it to the MCP runtime's environment there. |
 | `MCP_METRIC_WRITE_TOOLS_ENABLED` | `mcp-stack.ts`, only with the `mcp_metric_write_tools` context (Terraform: the `mcp` root's variable of that name) | `"true"` registers the MCP metric tools that write or delete. Absent by default. See [MCP metric write tools](#mcp-metric-write-tools). |
 | `SCL_MCP_MODE` | `mcp-stack.ts` | Switches the container entrypoint between Context Manager (default) and MCP Server. When set to `"true"`, the container starts in MCP mode. |
+| `SCL_MCP_HOST` | `mcp-stack.ts` | Address the MCP server listens on. The code default is `127.0.0.1`, so a local run can't be reached from another host or from outside its Docker container. The stack sets `"0.0.0.0"`, because AgentCore's ingress and authorizer sit in front of the container. With `SCL_AUTH_ENABLED=false` the server refuses to start unless this is exactly `127.0.0.1`, `localhost` or `::1`. To run the MCP server from the shared image in Docker locally with authentication on, set `SCL_MCP_MODE=true` and `SCL_MCP_HOST=0.0.0.0` inside the container and publish the port on loopback only (`-p 127.0.0.1:8000:8000`): without `SCL_MCP_MODE=true` the image starts Context Manager on 8080 instead (`packages/context-manager/Dockerfile`). |
 | `SERVE_TIER1_LOOKUP_TTL_S` | `metric_resolver.py` default | Seconds (default `300`, accepted range 1–3600) a query-serving instance uses a namespace's cached metrics before reading them again, so a created, updated or deleted metric reaches queries within this time of the instance's last read of that namespace. Besides the hourly full refresh, each instance reads a namespace on its own at most once per interval, including after a failed read (so a metric created during a failed read can take up to two intervals to appear); concurrent questions share one read, and a question waits at most 2 seconds for a namespace read. That limit doesn't cover the first full load on a newly started instance, which a question waits for in full. Each namespace read is scoped to that namespace's metric graph. Not set by the stack; a malformed or out-of-range value logs `tier1_setting_ignored` and falls back to the default. |
 | `SERVE_TIER1_MAX_CONCURRENT_READS` | `metric_resolver.py` default | Namespace metric reads a query-serving instance runs at once (default `2`, a whole number from 1 to 16); further reads wait for a slot, within the same 2-second limit per question, so while slow reads hold every slot a question on another stale namespace waits the full 2 seconds. Not set by the stack; a malformed or out-of-range value logs `tier1_setting_ignored` and falls back to the default. |
+| `SERVE_GRAPH_VALUE_TIMEOUT_S` | `20` | Seconds one Tier 1 value read from a graph source may take. The graph store is given the same limit, so it stops a read serve has given up on. A request whose deadline leaves less than this reads no values, so keep it under the request budget: on the REST path (API Gateway ends a call at 29 s) leave it at the default; raise it (for example to `60`) only where requests get more time, as under the direct Lambda transport, for a class too large to read in 20 s |
+| `SERVE_GRAPH_VALUE_LIMIT` | `50000` | The most distinct values one read takes (below `SERVE_GRAPH_VALUE_ROW_LIMIT`). A read with more recognises none of its values, logs `governed_tier1_value_read_capped`, and a question that names one declines with "values for <parameter> exceed SERVE_GRAPH_VALUE_LIMIT"; raise it when a class has more members |
+| `SERVE_GRAPH_VALUE_ROW_LIMIT` | `100000` | The most rows one value read takes, one per label of a value (never below 10,000, the cap on a model-written query). The answer must also fit `SERVE_GRAPH_RESPONSE_MAX_BYTES` |
+| `SERVE_GRAPH_RESPONSE_MAX_BYTES` | `67108864` | The largest answer one graph-source query may return, in bytes; a larger one fails the read (a value read then backs off and retries). 64 MiB holds the default row limit at up to about 600 bytes a row |
+| `SERVE_GRAPH_VALUE_MAX_CONCURRENT` | `2` | Value reads in flight at once; the others wait their turn (a read's time starts when it does). One full read holds tens of MiB and several times that parsed |
 | `BULK_REVIEW_PAGE_BUDGET` | `worker.py` default | Per-invocation table budget for the bulk-review worker (default `1000`); when a source has more tables, the worker processes one page, re-enqueues a continuation, and resumes across chained invocations rather than silently capping. |
 | `BULK_REVIEW_WALL_CLOCK_BUDGET_S` | `worker.py` default | Per-invocation wall-clock budget in seconds (default `240`), a second guard under the 5-minute Lambda timeout that stops the worker after the current search page and continues in a fresh invocation when neared. |
 | `REVIEW_QUEUE_URL` | `sources-stack.ts` | SQS review-queue URL the bulk-review worker re-enqueues page continuations to, wiring its own self-continuation. |
@@ -1632,7 +1719,7 @@ Alongside the metrics, each decision writes one JSON log line
 |-------|---------|---------|
 | `component` | `nl-to-sparql` | Which decision site emitted the line. |
 | `decision` | `ALLOW` / `BLOCK` | The guardrail outcome. |
-| `filter_type` | `CONTENT` / `PII` / `TOPIC` / `NONE` | Which policy family fired (most-severe wins; `NONE` on an allow). |
+| `filter_type` | `CONTENT` / `TOPIC` / `GROUNDING` / `PII` / `NONE` | Which policy family fired (most-severe first, in that order; `NONE` on an allow). Reported by Converse and ApplyGuardrail (screener) calls; streamed (ConverseStream) calls always report `NONE`. |
 | `latency_ms` | `142.3` | Wall-clock of the guarded call. |
 
 The log **never** carries the matched content or the PII value — only the
@@ -2239,6 +2326,7 @@ An earlier release that has no graph sources or governed metrics cannot read som
 - **Ossie, COA-native and metric-record files.** An earlier release has no `ImportMetrics` with `documentFormat: "ossie"`, `ImportMetrics` with `documentFormat: "coa-native"` or `ImportMetrics` with `documentFormat: "metric-records"` route, so it imports none of these files. A release that imports Ossie files but not fragment metrics refuses the whole of a file exported with `fragmentMetrics=true` (`400`, `undeclared_field`), because the metrics' COA entry `fragmentMetric` is a field it does not declare. The default export leaves each fragment metric out as a `fragment_metric` loss, and such a release imports that file.
 - **Ingestion runs and stopped ingestions.** Roll the sources and serve stacks back together, with no document ingestion or stop in flight. An earlier release has no `STOPPING`, `SCAN_STOPPED` or `STOP_FAILED` status, so in a namespace with such a source `ListSources` fails, and so does `GetSource` on that source. Before you roll back, wait for `STOPPING` to end, then re-scan each `SCAN_STOPPED` source until it completes and delete each `STOP_FAILED` one (or stop it again first). Its knowledge graph build reads every file under `{namespaceId}/staging/{sourceId}/`, including each run's staging that this release keeps, so its next re-scan builds every kept copy again. Its serve has no run filter, so answers can hold more than one run's copy of a file. A sources stack rolled back without serve leaves serve answering from each source's last committed run, without what the earlier release builds afterwards.
 - **Graph metrics filtered by a segment.** A release that imports COA-native files but not graph metrics filtered by a segment refuses the whole of a COA-native file that holds one (`400`, `unreachable_dimension`); the same file without that metric imports. A filtered graph metric already stored answers `unknown_metric` there when evaluated, never a wrong value.
+- **Queued metric imports that update metrics.** An earlier release cannot read the offset plans (schema version 5) that this release writes for an import that overwrites an existing metric. It refuses such an offset, SQS retries it, the dead-letter handler redrives it once, and the import job is then marked failed. Let in-flight metric imports finish before you roll back, or run those imports again afterwards. When you deploy, update the metric service before you start an import, for the same reason.
 
 ## Tearing Down
 

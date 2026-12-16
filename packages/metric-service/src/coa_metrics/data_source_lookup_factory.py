@@ -20,6 +20,7 @@ silently accepting unverified references.
 from __future__ import annotations
 
 import os
+from typing import Any
 
 import structlog
 from botocore.exceptions import ClientError
@@ -64,7 +65,7 @@ def _resolve_project_id(namespace_id: str, namespaces_table: str, region: str) -
     return project_id
 
 
-def build_data_source_lookup(namespace_id: str) -> DataSourceLookup | None:
+def build_data_source_lookup(namespace_id: str, *, boto_config: Any = None) -> DataSourceLookup | None:
     """Build the SMUS-backed data source lookup for a namespace.
 
     Returns None if required configuration is missing or the namespace has
@@ -98,4 +99,5 @@ def build_data_source_lookup(namespace_id: str) -> DataSourceLookup | None:
         namespace_id=namespace_id,
         datasources_table=sources_table,
         region=region,
+        boto_config=boto_config,
     )

@@ -3,10 +3,10 @@
 
 """The affinity demo as SQL tables and a governed SQL catalog.
 
-The rows come unchanged from the graph demo's synthetic ``data.json`` (40 households, illustrative names): one
-``households`` table and one ``<kind>_scores`` table per score kind. The catalog is the graph demo's, re-declared
+The rows come unchanged from the graph demo's synthetic ``data.json`` (40 housemates, illustrative names): one
+``housemates`` table and one ``<kind>_scores`` table per score kind. The catalog is the graph demo's, re-declared
 over those tables: the same entity, the same four segments with the same parameter names and target IRIs, strict
-``>`` on ``minScore``. It is in the ``legacy.import_namespace`` form that the governed-model import route takes.
+``>`` on ``minScore``. It is in the ``legacy.import_namespace`` form that the import-metrics route takes.
 
 Run: ``python affinity_sql.py <data.json> <out dir> [--source-id ID]`` writes the CSV files and ``catalog.json``.
 """
@@ -36,9 +36,9 @@ def load_data(path: Path) -> dict[str, Any]:
     return data
 
 
-def household_id(household: str) -> str:
-    """The household's key: the IRI the graph demo gives it."""
-    return f"{ID}hh/{household}"
+def housemate_id(housemate: str) -> str:
+    """The housemate's key: the IRI the graph demo gives it."""
+    return f"{ID}hh/{housemate}"
 
 
 def target_id(kind: str, target: str) -> str:
@@ -48,13 +48,13 @@ def target_id(kind: str, target: str) -> str:
 
 def tables(data: dict[str, Any]) -> dict[str, list[list[str]]]:
     """Each table's rows, header first; scores keep the data's exact decimal spelling."""
-    out: dict[str, list[list[str]]] = {"households": [["household_id", "dma"]]}
-    out |= {f"{kind}_scores": [["household_id", "target", "score"]] for kind in KINDS}
-    for household, row in sorted(data.items()):
-        out["households"].append([household_id(household), row["dma"]])
+    out: dict[str, list[list[str]]] = {"housemates": [["housemate_id", "dma"]]}
+    out |= {f"{kind}_scores": [["housemate_id", "target", "score"]] for kind in KINDS}
+    for housemate, row in sorted(data.items()):
+        out["housemates"].append([housemate_id(housemate), row["dma"]])
         for kind in KINDS:
             for target, score in sorted(row["scores"].get(kind, {}).items()):
-                out[f"{kind}_scores"].append([household_id(household), target_id(kind, target), score])
+                out[f"{kind}_scores"].append([housemate_id(housemate), target_id(kind, target), score])
     return out
 
 
@@ -70,17 +70,17 @@ def _dataset(name: str, source_id: str, key: list[str], fields: list[dict[str, A
 def _score_documents(data: dict[str, Any], source_id: str, kind: str) -> list[dict[str, Any]]:
     table = f"{kind}_scores"
     fields = [
-        {"name": "household_id", "datatype": "string"},
+        {"name": "housemate_id", "datatype": "string"},
         {"name": "target", "datatype": "string"},
         {"name": "score", "datatype": "decimal"},
     ]
     relationship = {
-        "name": f"{table}_to_households",
+        "name": f"{table}_to_housemates",
         "from": table,
-        "to": "households",
+        "to": "housemates",
         "cardinality": "MANY_TO_ONE",
-        "fromColumns": ["household_id"],
-        "toColumns": ["household_id"],
+        "fromColumns": ["housemate_id"],
+        "toColumns": ["housemate_id"],
     }
     segment = {
         "name": f"{kind}{SEGMENT_SUFFIX}",
@@ -93,7 +93,7 @@ def _score_documents(data: dict[str, Any], source_id: str, kind: str) -> list[di
         "body": {"sqlText": f"target = :{kind} AND score > :minScore"},
     }
     return [
-        _dataset(table, source_id, ["household_id", "target"], fields),
+        _dataset(table, source_id, ["housemate_id", "target"], fields),
         {"kind": "relationship", "key": relationship["name"], "document": relationship},
         {"kind": "segment", "key": segment["name"], "document": segment},
     ]
@@ -101,18 +101,18 @@ def _score_documents(data: dict[str, Any], source_id: str, kind: str) -> list[di
 
 def catalog(data: dict[str, Any], source_id: str) -> dict[str, Any]:
     """The governed documents over the registered SQL source ``source_id``."""
-    households = _dataset(
-        "households",
+    housemates = _dataset(
+        "housemates",
         source_id,
-        ["household_id"],
-        [{"name": "household_id", "datatype": "string"}, {"name": "dma", "datatype": "string", "dimension": True}],
+        ["housemate_id"],
+        [{"name": "housemate_id", "datatype": "string"}, {"name": "dma", "datatype": "string", "dimension": True}],
     )
     entity = {
-        "name": "household",
-        "identity": {"kind": "SQL_KEY", "dataset": "households", "key": ["household_id"]},
-        "dimensions": ["households.dma"],
+        "name": "housemate",
+        "identity": {"kind": "SQL_KEY", "dataset": "housemates", "key": ["housemate_id"]},
+        "dimensions": ["housemates.dma"],
     }
-    documents = [households, {"kind": "entity", "key": "household", "document": entity}]
+    documents = [housemates, {"kind": "entity", "key": "housemate", "document": entity}]
     for kind in KINDS:
         documents += _score_documents(data, source_id, kind)
     return {"documents": documents, "loss": []}

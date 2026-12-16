@@ -77,7 +77,13 @@ def test_no_metric_service_test_skips_on_a_missing_metric_graph() -> None:
 
 
 def _python_projects() -> set[str]:
-    return {str(_project(package)["name"]) for package in PACKAGES}
+    extra = [
+        p.parent
+        for tree in ("coa-ai", "context-edition")
+        for p in (ROOT / tree).glob("*/pyproject.toml")
+        if (p.parent / "project.json").is_file()
+    ]
+    return {str(_project(package)["name"]) for package in [*PACKAGES, *extra]}
 
 
 class _CiLoader(yaml.SafeLoader):

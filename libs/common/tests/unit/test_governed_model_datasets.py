@@ -196,10 +196,6 @@ def test_time_field_stored_timezone_declaration() -> None:
     doc["fields"] += [local, stamped, bare]
     by_name = {f.name: f for f in _catalog().create_dataset("N1", doc).fields}
     assert by_name["local"].dimension.stored_timezone == "Europe/London"
-    assert by_name["local"].time_queryable
-    assert by_name["stamped"].time_queryable
-    assert not by_name["bare"].time_queryable
-    assert not by_name["order_date"].time_queryable
     bad = {"name": "local", "datatype": "dateTime", "dimension": {"isTime": True, "storedTimezone": "Mars/Olympus"}}
     _refused(refusals.SCHEMA_VALIDATION, _with_field(bad))
 

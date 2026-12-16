@@ -637,3 +637,13 @@ def test_loss_report_order_is_deterministic() -> None:
 )
 def test_a_fragment_record_has_its_own_source_mapped_whatever_its_spelling(record: str, mapped: str) -> None:
     assert ossie._mapped_record(record, {"old": "new"}) == mapped
+
+
+def test_foreign_metric_outside_the_grammar_refused_nothing_stored() -> None:
+    bad = json.loads(json.dumps(FOREIGN))
+    bad["metrics"][0]["expression"]["dialects"][0]["expression"] = "SUM(amount) OVER ()"
+    target = _fresh()
+    with pytest.raises(refusals.ModelError) as caught:
+        ossie.import_ossie(json.dumps(bad), target, "N1", principal="R", data_source_id="S1")
+    assert caught.value.code == refusals.UNSUPPORTED_SYNTAX
+    assert target.record_keys("N1") == []

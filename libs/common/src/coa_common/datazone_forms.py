@@ -31,6 +31,16 @@ FORM_TYPE_NAME = f"{_DZ_TYPE_PREFIX}TableMetadata"
 ASSET_TYPE_NAME = f"{_DZ_TYPE_PREFIX}RelationalTable"
 
 
+def _dumps(value: Any) -> str:
+    """Encode ``value`` as JSON without escaping non-ASCII text.
+
+    The form is JSON inside JSON, so an escaped character (6 characters, a backslash,
+    ``u`` and four hex digits) has its backslash escaped again (7 characters) and Japanese
+    text became 7x as long. Use this for every member and for the form content (#1683).
+    """
+    return json.dumps(value, ensure_ascii=False)
+
+
 def serialize_form(table: Table) -> dict[str, Any]:
     """Convert a Table into a flat dict matching the CoaTableMetadata Smithy structure.
 
@@ -52,24 +62,24 @@ def serialize_form(table: Table) -> dict[str, Any]:
         "databaseDescription": table.database_description,
         "description": biz.description or "",
         "columnCount": tech.column_count or len(table.columns),
-        "partitionKeys": json.dumps(tech.partition_keys),
+        "partitionKeys": _dumps(tech.partition_keys),
         "format": tech.format or "",
         "location": tech.location or "",
-        "synonyms": json.dumps(biz.synonyms),
-        "glossaryTerms": json.dumps(biz.glossary_terms),
-        "tags": json.dumps(biz.tags),
+        "synonyms": _dumps(biz.synonyms),
+        "glossaryTerms": _dumps(biz.glossary_terms),
+        "tags": _dumps(biz.tags),
         "enrichmentSource": biz.enrichment_source or "",
         "reviewStatus": biz.review_status or "",
-        "primaryKeyColumns": json.dumps(pk.columns) if pk else "[]",
+        "primaryKeyColumns": _dumps(pk.columns) if pk else "[]",
         "primaryKeySource": pk.source if pk else "",
         "primaryKeyConfidence": pk.confidence if pk else 0.0,
-        "foreignKeys": json.dumps([to_dict(fk) for fk in table.foreign_keys]),
-        "columns": json.dumps([to_dict(col) for col in table.columns]),
+        "foreignKeys": _dumps([to_dict(fk) for fk in table.foreign_keys]),
+        "columns": _dumps([to_dict(col) for col in table.columns]),
     }
     # Only write the member when there is a proof to record, so English and legacy
     # tables keep the exact content they had before the form gained the member.
     if biz.generated_fields:
-        form["generatedFields"] = json.dumps(biz.generated_fields)
+        form["generatedFields"] = _dumps(biz.generated_fields)
     return form
 
 
@@ -78,7 +88,7 @@ def build_forms_input(table: Table) -> list[dict[str, str]]:
     return [
         {
             "formName": FORM_TYPE_NAME,
-            "content": json.dumps(serialize_form(table)),
+            "content": _dumps(serialize_form(table)),
             "typeIdentifier": FORM_TYPE_NAME,
         }
     ]

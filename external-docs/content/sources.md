@@ -723,16 +723,13 @@ selects the `RDF_SPARQL` sub-type. See **CreateSource** in the
 4. Enter a name, the SPARQL endpoint, and optionally the region and port. Enter the
    named graph too if graph metrics should be answered from this source: they are
    evaluated only on a source that names one
-5. List the **Allowed predicates**: the predicate IRIs graph metrics may read from
-   this source, one per line (for example `https://example.com/schema/appAffinity`).
-   Left empty, graph metrics are not answered from this source
-6. If splits, filters or measures need property constraints, enter **Predicate
-   policy** as a JSON object keyed by an allowed predicate IRI. For example,
+5. If splits, filters or measures need property constraints, enter **Predicate
+   policy** as a JSON object keyed by a predicate IRI. For example,
    `{"https://example.com/schema/dma":{"functional":true}}` declares that a
-   household has at most one DMA value. Enter only constraints the source
+   housemate has at most one DMA value. Enter only constraints the source
    actually guarantees; COA does not infer them. Members and counts do not need
    these declarations
-7. Click **Connect source** — the source is verified in the background
+6. Click **Connect source** — the source is verified in the background
 
 ### SPARQL Configuration Fields
 
@@ -745,15 +742,15 @@ selects the `RDF_SPARQL` sub-type. See **CreateSource** in the
 | `dataNamedGraph` | No (graph metrics need it) | Absolute `http(s)` IRI of the named graph holding the data. When set, every generated query is confined to that graph. Graph metrics are answered only from a source that names one, outside COA's own catalog graphs; without one, Tier-2 NL→SPARQL queries the store's default graph and graph metrics are refused |
 | `authMode` | No | Authentication mode. Only `sigv4`, the default |
 | `credentialSecretArn` | No | Reserved for future non-SigV4 modes. **Rejected** for `neptune` |
-| `allowedPredicates` | No | The predicate IRIs (absolute, unique) that graph metrics on this source may read. Graph metrics are answered from the source only when it lists them, and a metric query that reads any other predicate is refused before it is sent. The **Allowed predicates** field in the Web UI, one IRI per line |
-| `predicatePolicy` | No | Trusted declarations keyed by an allowed predicate IRI. Each declaration may contain boolean `functional`, `inverseFunctional` or `iriValued`, and a `datatypes` list of absolute datatype IRIs. Enter this JSON object in the Web UI's **Predicate policy** field |
+| `predicatePolicy` | No | Trusted declarations keyed by predicate IRI. Each declaration may contain boolean `functional`, `inverseFunctional` or `iriValued`, and a `datatypes` list of absolute datatype IRIs. A date field's `datatypes` names `xsd:date` or `xsd:dateTime`, not both: a stored dateTime never equals a date, so graph metrics refuse such a policy with `bad_definition`, naming the field, predicate and source (use `xsd:dateTime` if values carry a time). Enter this JSON object in the Web UI's **Predicate policy** field |
+| `allowedPredicates` | No (removed) | No longer used: graph sources have no predicate allowlist, and a graph metric may read any predicate of the source's named graph (each a fixed absolute IRI). A configuration that sends the field, or a source stored with it, is accepted; the list is ignored and never written back. **Breaking change:** a source owner who relied on the list to keep graph metrics off some predicates must restrict callers through their grants instead (see [Denying predicates of a graph source](#denying-predicates-of-a-graph-source): any denied predicate keeps that caller from graph metrics on the source) |
 
 ### Update predicate policy after connecting
 
 Use `PUT /namespaces/{namespaceId}/sources/{sourceId}/metadata` with the
 `manageSource` grant. The generated `UpdateSourceMetadata` clients accept
 `sparqlConfiguration` in the same shape as registration. Supply the current full
-configuration with the desired `allowedPredicates` and `predicatePolicy`:
+configuration with the desired `predicatePolicy`:
 
 ```json
 {
@@ -763,7 +760,6 @@ configuration with the desired `allowedPredicates` and `predicatePolicy`:
     "region": "us-east-1",
     "authMode": "sigv4",
     "dataNamedGraph": "https://example.com/data",
-    "allowedPredicates": ["https://example.com/schema/dma"],
     "predicatePolicy": {
       "https://example.com/schema/dma": {"functional": true}
     }
@@ -773,9 +769,8 @@ configuration with the desired `allowedPredicates` and `predicatePolicy`:
 
 The endpoint, region, port, authentication and named graph must remain unchanged.
 Changing those connection facts requires a new source. Policy updates use the
-registration validation: predicate IRIs must be absolute and unique, policy keys
-must be allowed, declaration flags must be booleans, and datatype IRIs must be
-absolute.
+registration validation: policy keys must be absolute predicate IRIs,
+declaration flags must be booleans, and datatype IRIs must be absolute.
 
 A changed policy returns `200` with status `REGISTERED`, pauses queries and
 enqueues reachability re-verification. Queries resume after the source becomes
@@ -815,8 +810,8 @@ upload (see [Ontologies](ontologies.md)), give each graph-backed class a
 ```turtle
 @prefix coa_import: <http://coa.amazon.com/vocab/coa_import#> .
 
-graph:Household a owl:Class ;
-    rdfs:label "Household" ;
+graph:Housemate a owl:Class ;
+    rdfs:label "Housemate" ;
     coa_import:dataSourceName "orders-knowledge-graph" .
 ```
 

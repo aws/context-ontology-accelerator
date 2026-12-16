@@ -265,3 +265,69 @@ def test_http_error_body_read_in_full_is_still_forwarded_over_a_real_socket():
 
     assert result["statusCode"] == 500
     assert json.loads(result["body"]) == {"message": "No result for the requested tier", "error": "NoResultError"}
+
+
+def _unsigned_token(sub: str) -> str:
+    import base64
+
+    return "e30." + base64.urlsafe_b64encode(json.dumps({"sub": sub}).encode()).decode().rstrip("=") + ".sig"
+
+
+def test_a_query_names_the_callers_own_runtime_session_so_the_next_call_reaches_the_same_microvm():
+    event = _api_event()
+    event["headers"] = {"Authorization": f"Bearer {_unsigned_token('3f2b1c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d')}"}
+    sessions = set()
+    for _ in range(2):
+        with patch.object(handler_module.urllib_request, "urlopen", _urlopen_answering()) as urlopen:
+            assert handler(event, _lambda_context(121_000))["statusCode"] == 200
+        sessions.add(urlopen.call_args.args[0].get_header("X-amzn-bedrock-agentcore-runtime-session-id"))
+    assert sessions == {"036-3f2b1c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"}
+
+
+def test_a_token_without_a_sub_names_no_session():
+    with patch.object(handler_module.urllib_request, "urlopen", _urlopen_answering()) as urlopen:
+        assert handler(_api_event(), _lambda_context(121_000))["statusCode"] == 200
+    assert urlopen.call_args.args[0].get_header("X-amzn-bedrock-agentcore-runtime-session-id") is None
+
+
+def _conflict() -> HTTPError:
+    return HTTPError("https://agentcore", 409, "Conflict", {}, io.BytesIO(b'{"message": "RetryableConflictException"}'))  # type: ignore[arg-type]
+
+
+def test_a_409_while_the_callers_session_starts_is_retried_within_the_budget():
+    answer = _urlopen_answering()
+    calls = [_conflict(), _conflict(), answer.return_value]
+    with (
+        patch.object(handler_module.urllib_request, "urlopen", MagicMock(side_effect=calls)) as urlopen,
+        patch.object(handler_module.time, "sleep") as sleep,
+    ):
+        assert handler(_api_event(), _lambda_context(121_000))["statusCode"] == 200
+    assert urlopen.call_count == 3
+    assert [c.args[0] for c in sleep.call_args_list] == [0.25, 0.5]
+
+
+def test_a_409_is_not_retried_past_the_retry_limit():
+    with (
+        patch.object(
+            handler_module.urllib_request,
+            "urlopen",
+            MagicMock(side_effect=lambda *a, **k: (_ for _ in ()).throw(_conflict())),
+        ) as urlopen,
+        patch.object(handler_module.time, "sleep"),
+    ):
+        response = handler(_api_event(), _lambda_context(121_000))
+    assert response["statusCode"] == 409 and urlopen.call_count == 4
+
+
+def test_a_409_is_not_retried_when_the_budget_has_no_room_for_it(monkeypatch):
+    monkeypatch.setattr(handler_module, "_SESSION_CONFLICT_BACKOFF_S", 60.0)
+    with (
+        patch.object(
+            handler_module.urllib_request,
+            "urlopen",
+            MagicMock(side_effect=lambda *a, **k: (_ for _ in ()).throw(_conflict())),
+        ) as urlopen,
+        patch.object(handler_module.time, "sleep") as sleep,
+    ):
+        response = handler(_api_event(), _lambda_context(121_000))
+    assert response["statusCode"] == 409 and urlopen.call_count == 1 and not sleep.called

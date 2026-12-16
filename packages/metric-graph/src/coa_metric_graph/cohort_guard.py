@@ -36,7 +36,7 @@ def algebra(query: str) -> CompValue:
         node: CompValue = query_algebra(query)
         return node
     except (ParseBaseException, ValueError, TypeError, KeyError) as error:
-        raise AdmissionError("guard", "invalid_query", "The cohort query did not parse") from error
+        raise AdmissionError("guard", "invalid_query", "The member-set query did not parse") from error
 
 
 def bound(left: Variable, right: Variable, names: Names) -> bool:
@@ -96,7 +96,7 @@ def graph_of(node: CompValue) -> CompValue:
     while node.name != "Graph":
         child = dict.get(node, "p")
         if not isinstance(child, CompValue):
-            raise refused("The cohort query has no trusted GRAPH")
+            raise refused("The member-set query has no trusted GRAPH")
         node = child
     return node
 
@@ -116,10 +116,10 @@ def guard_union(
     expected = algebra(render_query(conditions[:1], source, read))
     inner, outer = graph_of(submitted), graph_of(expected)
     if dict.get(outer, "term") != URIRef(source.graph) or not same(submitted, expected, ({}, {}), (inner, outer)):
-        raise refused("The OR cohort read is not the registered projection, limit and graph")
+        raise refused("The OR member-set read is not the registered projection, limit and graph")
     parts = branches(dict.get(inner, "p"))
     if len(parts) != len(conditions):
-        raise refused("The OR cohort read must have one UNION branch per condition")
+        raise refused("The OR member-set read must have one UNION branch per condition")
     for part, condition in zip(parts, conditions, strict=True):
         own = dict.get(graph_of(algebra(render_query((condition,), source, read))), "p")
         if not same(part, cast(object, own), ({}, {})):
@@ -179,10 +179,10 @@ def guard_exclusion(
     submitted, expected = algebra(query), algebra(render_query(included, source, read))
     inner, outer = graph_of(submitted), graph_of(expected)
     if dict.get(outer, "term") != URIRef(source.graph) or not same(submitted, expected, ({}, {}), (inner, outer)):
-        raise refused("The excluding cohort read is not the registered projection, limit and graph")
+        raise refused("The excluding member-set read is not the registered projection, limit and graph")
     pattern = dict.get(inner, "p")
     if not isinstance(pattern, CompValue) or pattern.name != "Filter":
-        raise refused("The excluding cohort read must filter its included pattern with NOT EXISTS")
+        raise refused("The excluding member-set read must filter its included pattern with NOT EXISTS")
     if not same(dict.get(pattern, "p"), dict.get(outer, "p"), ({}, {})):
         raise refused("The included pattern is not the registered one")
     bodies = negated_bodies(dict.get(pattern, "expr"))
@@ -190,7 +190,7 @@ def guard_exclusion(
     if any(variables_of(negated_pattern(body)) & shared for body in bodies):  # only ?member is shared
         raise refused("A NOT EXISTS segment may share only ?member with the included pattern")
     if len(bodies) != len(excluded):
-        raise refused("The excluding cohort read must have one NOT EXISTS per excluded segment")
+        raise refused("The excluding member-set read must have one NOT EXISTS per excluded segment")
     for body, index in zip(bodies, excluded, strict=True):
         if not same(negated_pattern(body), own_pattern(conditions[index], source), ({}, {})):
             raise refused("A NOT EXISTS is not its excluded segment's registered pattern")

@@ -6,7 +6,8 @@
 A body is stored as a syntax tree, never as query text. SQL predicate text is only an
 authoring syntax, parsed against a finite allow-list grammar (comparisons of a field
 with a literal or a parameter, joined by AND). A SPARQL body is a list of typed triple
-patterns plus comparison filters. Neither tree has a subquery node.
+patterns plus comparison filters, or the triple patterns of a count threshold (``count``). Neither tree has a
+subquery node.
 
 ``BODY_CODECS`` maps each language member to its (decoder, encoder) pair, so adding a
 language adds one entry and leaves every existing document unchanged.
@@ -100,13 +101,23 @@ class GraphFilter:
 
 
 @dataclass(frozen=True)
+class CountTest:
+    """``COUNT(DISTINCT ?var) op ?param`` per member over the pattern; a member it never reaches counts 0."""
+
+    var: str
+    op: str
+    param: str
+
+
+@dataclass(frozen=True)
 class SparqlBody:
-    """A basic graph pattern whose members bind ``member_variable``."""
+    """A basic graph pattern whose members bind ``member_variable``; with ``count``, the members it counts."""
 
     language_version: str
     member_variable: str
     pattern: tuple[Triple, ...]
     filters: tuple[GraphFilter, ...] = ()
+    count: CountTest | None = None
 
 
 # -- SQL predicate grammar ---------------------------------------------------------------
@@ -267,9 +278,24 @@ def _pattern_variables(pattern: tuple[Triple, ...]) -> set[str]:
     return {t.value for triple in pattern for t in (triple.s, triple.o) if t.kind == "var"}
 
 
+def _decode_count(value: Any, member: str, bound: set[str], filters: tuple[GraphFilter, ...]) -> CountTest:
+    doc = _shape.mapping(value, "body.sparql.count")
+    _shape.members(doc, "body.sparql.count", ("var", "op", "param"))
+    count = CountTest(
+        _shape.ident(doc["var"], "count.var"),
+        _shape.choice(doc["op"], frozenset(_RENDER_OPS), "count.op"),
+        _shape.ident(doc["param"], "count.param"),
+    )
+    if count.var == member or count.var not in bound:
+        raise ModelError(UNBOUND_VARIABLE, f"the counted ?{count.var} must be a pattern variable other than ?{member}")
+    if filters:
+        raise ModelError(UNSUPPORTED_SYNTAX, "a counted pattern has no FILTER")
+    return count
+
+
 def _decode_sparql(value: Any) -> SparqlBody:
     doc = _shape.mapping(value, "body.sparql")
-    _shape.members(doc, "body.sparql", ("languageVersion", "memberVariable", "pattern"), ("filters",))
+    _shape.members(doc, "body.sparql", ("languageVersion", "memberVariable", "pattern"), ("filters", "count"))
     pattern = tuple(_decode_triple(t) for t in _shape.listed(doc["pattern"], "body.sparql.pattern"))
     filters = tuple(_decode_graph_filter(f) for f in _shape.listed(doc.get("filters", []), "filters", True))
     member = _shape.ident(doc["memberVariable"], "body.sparql.memberVariable")
@@ -281,7 +307,8 @@ def _decode_sparql(value: Any) -> SparqlBody:
     if unbound:
         raise ModelError(UNBOUND_VARIABLE, f"filters use variables no pattern binds: {unbound}")
     version = _shape.choice(doc["languageVersion"], frozenset({"1.1"}), "body.sparql.languageVersion")
-    return SparqlBody(version, member, pattern, filters)
+    count = _decode_count(doc["count"], member, bound, filters) if "count" in doc else None
+    return SparqlBody(version, member, pattern, filters, count)
 
 
 def _encode_term(term: Term) -> dict[str, Any]:
@@ -299,6 +326,8 @@ def _encode_sparql(body: SparqlBody) -> dict[str, Any]:
     }
     if body.filters:
         out["filters"] = [{"var": f.var, "op": f.op, "value": _encode_term(f.value)} for f in body.filters]
+    if body.count is not None:
+        out["count"] = {"var": body.count.var, "op": body.count.op, "param": body.count.param}
     return {"sparql": out}
 
 
@@ -339,7 +368,7 @@ def body_parameters(body: Any) -> set[str]:
     if not isinstance(body, SparqlBody):
         return set()
     terms = [t for triple in body.pattern for t in (triple.s, triple.o)] + [f.value for f in body.filters]
-    return {t.value for t in terms if t.kind == "param"}
+    return {t.value for t in terms if t.kind == "param"} | ({body.count.param} if body.count else set())
 
 
 def parameter_operators(body: Any) -> dict[str, set[str]]:
@@ -348,6 +377,7 @@ def parameter_operators(body: Any) -> dict[str, set[str]]:
         pairs = [(c.value.name, c.op) for c in body.conditions if isinstance(c.value, Param)]
     elif isinstance(body, SparqlBody):
         pairs = [(f.value.value, f.op) for f in body.filters if f.value.kind == "param"]
+        pairs += [(body.count.param, body.count.op)] if body.count else []
     else:
         pairs = []
     out: dict[str, set[str]] = {}

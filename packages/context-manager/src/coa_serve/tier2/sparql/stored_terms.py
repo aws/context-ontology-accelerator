@@ -11,7 +11,6 @@ against the data graph too. The caller confines each probe to the named graph an
 from __future__ import annotations
 
 import asyncio
-import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
@@ -33,8 +32,6 @@ _MAX_CONCURRENT_ASKS = 8
 # Above this size, limit the search for triples the parent does not restate.
 RESTATED_FULL_MAX = 100_000
 RESTATED_SAMPLE = 10_000
-_CACHE_TTL_S = 600.0
-_CACHE_MAX = 4096
 
 
 @dataclass(frozen=True)
@@ -196,29 +193,6 @@ def descendants(iri: str, hierarchy: Mapping[str, Iterable[str]]) -> tuple[str, 
             ordered.append(child)
             pending.extend(hierarchy.get(child, ()))
     return tuple(ordered)
-
-
-class StoredTermCache:
-    """Per-source presence answers, so a term is asked about once per TTL, not once per question."""
-
-    def __init__(self, ttl_s: float = _CACHE_TTL_S, max_entries: int = _CACHE_MAX) -> None:
-        """Hold answers for ``ttl_s`` seconds, at most ``max_entries`` of them."""
-        self._ttl_s = ttl_s
-        self._max = max_entries
-        self._entries: dict[tuple[str, ...], tuple[float, bool]] = {}
-
-    def get(self, key: tuple[str, ...]) -> bool | None:
-        """The cached answer, or None when absent or stale."""
-        hit = self._entries.get(key)
-        if hit is None or hit[0] <= time.monotonic():
-            return None
-        return hit[1]
-
-    def put(self, key: tuple[str, ...], value: bool) -> None:
-        """Remember ``value``; the oldest entry goes when full."""
-        if len(self._entries) >= self._max:
-            self._entries.pop(next(iter(self._entries)))
-        self._entries[key] = (time.monotonic() + self._ttl_s, value)
 
 
 def _pattern(kind: str, iri: str) -> tuple[str, str]:

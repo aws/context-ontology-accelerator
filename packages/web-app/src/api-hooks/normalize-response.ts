@@ -5,6 +5,7 @@ import type {
   ConfidenceScore,
   ClarificationOptionView,
   ClarificationView,
+  DroppedResultView,
   PlaygroundResponse,
   SqlSourceView,
   SubAnswerView,
@@ -21,6 +22,49 @@ function isTraceStep(value: unknown): value is TraceStep {
     typeof value.status === "string" &&
     typeof value.durationMs === "number"
   );
+}
+
+/** The step, keeping `message` only when it is text. */
+function normalizeTraceStep(value: unknown): TraceStep[] {
+  if (!isTraceStep(value)) return [];
+  const { message, ...step } = value;
+  return [typeof message === "string" ? { ...step, message } : step];
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value)
+    ? value
+    : undefined;
+}
+
+/**
+ * The Tier-2 result that was not used, keeping only its well-formed members,
+ * or undefined when the value is not an object.
+ */
+export function normalizeDroppedResult(
+  value: unknown,
+): DroppedResultView | undefined {
+  if (!isRecord(value)) return undefined;
+  const tier = finiteNumber(value.tier);
+  const confidence = finiteNumber(value.confidence);
+  const threshold = finiteNumber(value.threshold);
+  const rowCount = finiteNumber(value.rowCount);
+  return {
+    ...(tier !== undefined && { tier }),
+    ...(typeof value.strategy === "string" && { strategy: value.strategy }),
+    ...(confidence !== undefined && { confidence }),
+    ...(threshold !== undefined && { threshold }),
+    ...(rowCount !== undefined && { rowCount }),
+    ...(typeof value.truncated === "boolean" && {
+      truncated: value.truncated,
+    }),
+    ...(typeof value.queryUsed === "string" && {
+      queryUsed: value.queryUsed,
+    }),
+    ...(typeof value.sparqlGenerated === "string" && {
+      sparqlGenerated: value.sparqlGenerated,
+    }),
+  };
 }
 
 function isNonEmptyString(value: unknown): value is string {
@@ -121,7 +165,7 @@ export function normalizeResponse(raw: unknown): PlaygroundResponse | null {
   };
 
   const trace = Array.isArray(rawResult.trace)
-    ? rawResult.trace.filter(isTraceStep)
+    ? rawResult.trace.flatMap(normalizeTraceStep)
     : [];
 
   const partial =
@@ -140,6 +184,7 @@ export function normalizeResponse(raw: unknown): PlaygroundResponse | null {
 
   const subAnswers = normalizeSubAnswers(rawResult.subAnswers);
   const sqlSources = normalizeSqlSources(rawResult.sqlSources);
+  const droppedResult = normalizeDroppedResult(rawResult.droppedResult);
 
   const result = {
     tier,
@@ -170,6 +215,13 @@ export function normalizeResponse(raw: unknown): PlaygroundResponse | null {
     ...(clarification && { clarification }),
     ...(subAnswers.length > 0 && { subAnswers }),
     ...(sqlSources.length > 0 && { sqlSources }),
+    ...(typeof rawResult.fallback === "boolean" && {
+      fallback: rawResult.fallback,
+    }),
+    ...(typeof rawResult.fallbackReason === "string" && {
+      fallbackReason: rawResult.fallbackReason,
+    }),
+    ...(droppedResult && { droppedResult }),
     ...(Array.isArray(rawResult.dataSources) && {
       dataSources: rawResult.dataSources as string[],
     }),

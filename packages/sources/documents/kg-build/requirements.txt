@@ -3,7 +3,7 @@
 # The boto3 trio is pinned EXACTLY to eliminate pip backtracking (~50 metadata
 # downloads per build). These are known-good versions: the last end-to-end
 # doc-ingest validation ran 2026-07-10 on graphrag-lexical-graph 3.19.1 (itself
-# carried forward from the 3.18.7 run). The 3.20.0 and 3.21.0 bumps have NOT been
+# carried forward from the 3.18.7 run). Bumps since then have NOT been
 # re-validated by a doc-ingest run — they are covered by unit tests and the
 # kg-build image builds and deploys — and 3.20.0 rewrote
 # batch_inference_utils.get_request_body, which changes the batch-inference code
@@ -15,7 +15,7 @@
 boto3==1.43.45
 botocore==1.43.45
 s3transfer==0.19.0
-graphrag-lexical-graph==3.21.0
+graphrag-lexical-graph==3.21.1
 # Pin the LlamaIndex OpenSearch vector-store stack EXACTLY. These were left
 # floating and a rebuild pulled newer releases whose VectorStoreFactory /
 # VectorIndexing integration broke against graphrag-lexical-graph
@@ -31,10 +31,11 @@ certifi>=2026.10.19
 # Floors for transitive deps (graphrag-lexical-graph / llama-index) that a stale
 # resolve left on vulnerable releases: pillow 13.0.0 (CVE-2026-112390..112406,
 # CVE-2026-112891..112901, CVE-2026-96639/96640/96644/96778), nltk 3.10.4
-# (CVE-2026-81726), filelock 4.2.1 (CVE-2026-112940).
+# (CVE-2026-81726), filelock 4.2.1 (CVE-2026-112940),
+# filelock 4.3.0 (CVE-2026-144333..144405 lock-recovery and ReadWriteLock flaws).
 pillow>=13.0.0
 nltk>=3.10.4
-filelock>=4.2.1
+filelock>=4.3.0
 # 0.15.4 is the first release that knows all three Claude 5.5 models (0.15.3
 # lacks Haiku 5.5). Older ones fail to build the extraction LLM for them and
 # still send `temperature`, which these models reject. Every 0.15.x release

@@ -13,10 +13,8 @@ from __future__ import annotations
 import contextlib
 from unittest.mock import AsyncMock, MagicMock
 
-import httpx
 import pytest
 from coa_common.constants import StructuredBackend
-from coa_serve import structured_request
 from coa_serve.clients.sources_registry import SourceComposition
 from coa_serve.exceptions import NoResultError
 from coa_serve.models import ConfidenceScore, InvokeRequest, InvokeResponse, QueryResult
@@ -31,6 +29,7 @@ from coa_serve.tier3.knowledge_retriever import Tier3Result
 from coa_serve.trace import TraceCollector
 
 from .graph_tier1_fakes import API, NAMESPACE, SAMPLES, TOKEN, FakeEndpoint, Route, client_cache, registry
+from .metric_route_stub import route_client
 from .test_orchestrator_fragment import _fragment_orch
 from .tier1_test_stubs import StubLLM
 
@@ -218,7 +217,7 @@ class TestSqlQuestionsOnAMixedNamespace:
     async def _run(question: str, graph_on: bool) -> tuple[list, object, dict]:
         graph = None
         if graph_on:
-            client = structured_request.EvaluateMetricsClient(API, transport=httpx.MockTransport(Route()))
+            client = route_client(Route(), API)
             labels = GraphLabelReader(registry(), client_cache=client_cache(FakeEndpoint()))
             graph = GraphTier1(client, GraphCatalogReader(client), labels)
         orch, parts = _orchestrator(SQL, GRAPH, graph=graph)
@@ -240,7 +239,7 @@ class TestEndToEnd:
     @pytest.mark.parametrize("sample", SAMPLES[:6], ids=[s["label"] for s in SAMPLES[:6]])
     async def test_a_typed_sample_on_a_graph_namespace_sends_the_samples_call(self, sample):
         route = Route()
-        client = structured_request.EvaluateMetricsClient(API, transport=httpx.MockTransport(route))
+        client = route_client(route, API)
         labels = GraphLabelReader(registry(), client_cache=client_cache(FakeEndpoint()))
         orch, parts = _orchestrator(GRAPH, graph=GraphTier1(client, GraphCatalogReader(client), labels))
         response = await orch.resolve(InvokeRequest(query=sample["question"], namespace=NAMESPACE), authorization=TOKEN)
@@ -254,13 +253,13 @@ class TestEndToEnd:
 async def test_member_limit_refusal_reaches_the_caller(bounded):
     import json
 
-    cohort = "households with a YouTube app affinity above 0.8"
+    cohort = "housemates with a YouTube app affinity above 0.8"
     query = ("give me 3 examples of " if bounded else "list ") + cohort
     call = {"segments": SAMPLES[0]["request"]["segments"], "read": "members", "maxMembers": 3 if bounded else 100}
     if not bounded:
-        call["entity"] = "household"
+        call["entity"] = "housemate"
     route = Route(answers={json.dumps(call, sort_keys=True): (200, {"status": "refused", "code": "row_limit"})})
-    client = structured_request.EvaluateMetricsClient(API, transport=httpx.MockTransport(route))
+    client = route_client(route, API)
     graph = GraphTier1(
         client, GraphCatalogReader(client), GraphLabelReader(registry(), client_cache=client_cache(FakeEndpoint()))
     )

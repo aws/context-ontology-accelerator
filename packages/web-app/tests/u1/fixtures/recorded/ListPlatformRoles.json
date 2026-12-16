@@ -1,0 +1,32 @@
+{
+  "operationId": "ListPlatformRoles",
+  "pathTemplate": "/roles",
+  "method": "GET",
+  "path": "/roles",
+  "query": {},
+  "status": 200,
+  "contentType": "application/json",
+  "body": {
+    "roles": [
+      {
+        "roleId": "platform-admin",
+        "name": "Platform Admin",
+        "description": "Full access to all resources across all namespaces",
+        "scope": "PLATFORM",
+        "isBuiltIn": true
+      },
+      {
+        "roleId": "platform-viewer",
+        "name": "Platform Viewer",
+        "description": "Read-only access across all namespaces",
+        "scope": "PLATFORM",
+        "isBuiltIn": true
+      }
+    ]
+  },
+  "provenance": {
+    "source": "coa-dev, read-only GET as the demo user",
+    "deployedHead": "c493211f1",
+    "recordedAt": "20261025T051609Z"
+  }
+}

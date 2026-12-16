@@ -22,7 +22,7 @@ AVERAGE = {"avg": "0.7725", "sum": "18.54", "count": 24}
 
 
 def _call(metric: str) -> dict[str, Any]:
-    return {"entity": "household", "metrics": [metric]}
+    return {"entity": "member", "metrics": [metric]}
 
 
 def _assemble(metric: str, answer: dict[str, Any], **flag: bool) -> tuple[str | None, Any]:

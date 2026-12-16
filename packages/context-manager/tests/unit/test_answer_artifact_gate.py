@@ -27,6 +27,7 @@ from coa_serve.tier2.cedar_authorizer import RealCedarAuthorizer
 from coa_serve.tier2.sql_firewall import SQLFirewall
 from coa_serve.trace import TraceCollector
 
+from .metric_route_stub import route_client
 from .test_orchestrator import _make_orchestrator
 
 pytestmark = pytest.mark.unit
@@ -45,11 +46,9 @@ OWNER = {"userId": "u", "resourceRoles": [{"role": "namespace-owner", "resourceU
 
 async def _resolve(name: str, *, options: dict | None = None, **kwargs):
     route_body = REPLIES[name]["body"]
-    client = structured_request.EvaluateMetricsClient(
-        API, transport=httpx.MockTransport(lambda _: httpx.Response(200, json=route_body))
-    )
+    client = route_client(lambda _: httpx.Response(200, json=route_body), API)
     request = InvokeRequest(
-        query="How many households have a YouTube affinity above 0.8?",
+        query="How many housemates have a YouTube affinity above 0.8?",
         namespace=NAMESPACE,
         profile=DEMO_USER,
         options=options or {"mode": "standard"},

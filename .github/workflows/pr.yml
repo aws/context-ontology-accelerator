@@ -51,6 +51,10 @@ env:
   # This tree is the public mirror: no .npmignore, ci/ or git history, so the repository checks that read them
   # skip. Internal CI never sets it, so there the same absence fails.
   COA_PUBLIC_MIRROR: "1"
+  # Install packages as copies, not hardlinks into uv's cache. On GitHub runners the cache shares the
+  # filesystem, so uv hardlinks, and NLTK 3.10's path hardening refuses a data file with more than one
+  # link (pathsec.open, CWE-59): every test that loads NLTK's stopwords, such as document chunking, fails.
+  UV_LINK_MODE: copy
 
 jobs:
   # smithy-generated/ is not committed, and both the uv workspace and the pnpm
@@ -135,7 +139,10 @@ jobs:
     needs: smithy-generate
     if: github.event_name != 'merge_group'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # A release sync differs from the mirror's main in nearly every project, so `affected` runs almost
+    # the whole suite: the 0.4.0 sync's test step alone took 27-30 min (#416) and the 30 min cap
+    # cancelled it before the repo-level suite.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -208,7 +215,7 @@ jobs:
     needs: smithy-generate
     if: github.event_name == 'merge_group'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4

@@ -1,0 +1,12 @@
+# Prepositions that only link a phrase of degree or frequency to its object ("a lot OF Netflix", "a lot ABOUT
+# cars", "tons ON"). Trailing ones are not part of what a preset phrase says: the question may use another.
+of
+about
+on
+in
+for
+at
+with
+to
+into
+around

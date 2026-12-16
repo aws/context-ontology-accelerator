@@ -334,6 +334,12 @@ Upload an existing ontology file:
 2. Select your file (formats: Turtle `.ttl`, RDF/XML `.xml`, OWL/XML, JSON-LD)
 3. The ontology is ingested into the knowledge graph
 
+A JSON-LD file must carry its `@context` inline, as an object. A `@context`
+given by reference (a URL with any scheme, such as `https://` or `file://`, or
+a file path) and any `@import` are not loaded, and the file is refused as a
+parse error. This also applies to a foundational ontology whose source serves
+JSON-LD.
+
 To have a class answered by a graph source, see the graph-backed classes in
 [Mapped classes and Tier-2 answerability](#mapped-classes-and-tier-2-answerability).
 

@@ -1,8 +1,8 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Refusal precedence is independent of group-key order: identity first, then
+"""m-1/m-2: refusal precedence does not depend on group-key order: identity first, then
 validity, then duplicates, then missing values; a non-IRI member without a dimension value still refuses
-invalid_member."""
+invalid_member (the original 69c0e08 red fixture, restored)."""
 
 from __future__ import annotations
 

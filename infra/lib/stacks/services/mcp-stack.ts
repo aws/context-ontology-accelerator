@@ -9,6 +9,7 @@ import * as iam from "aws-cdk-lib/aws-iam";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import { DockerImageAsset, Platform } from "aws-cdk-lib/aws-ecr-assets";
 import { Construct } from "constructs";
+import { addVpceOnlyRuntimePolicies } from "../../utils/agentcore-policy";
 import {
   contextFlag,
   prefixedLambdaArn,
@@ -20,10 +21,13 @@ import { retainAgentCoreSecurityGroup } from "../../utils/agentcore-teardown";
 import { brandEnv } from "../../utils/brand-env";
 import { parseEcrImageUri } from "../../utils/ecr-utils";
 import { Paths } from "../../paths";
+import { METRIC_API_FUNCTION_NAME } from "./metric-service-stack";
 import {
-  METRIC_API_FUNCTION_NAME,
-  METRIC_EVALUATION_TIMEOUT_SECONDS,
-} from "./metric-service-stack";
+  MCP_CM_INVOKE_DEFAULT_S,
+  MCP_LAMBDA_READ_GRACE_S,
+  metricApiTimeoutSeconds,
+  secondsContext,
+} from "../../utils/metric-timeouts";
 import { ONTOLOGY_API_PROXY_FUNCTION_NAME } from "./ontology-stack";
 import { SCLStack } from "../../constructs";
 
@@ -36,6 +40,12 @@ export interface McpStackProps extends cdk.StackProps {
   readonly resourceRoleMappingsTable: dynamodb.ITable;
   /** AgentCore-supported AZ names for subnet filtering. */
   readonly agentCoreAzNames?: string[];
+  /**
+   * Private mode (#1769): the AgentCore VPC endpoint the runtime may be invoked
+   * through. When set, the runtime and its DEFAULT endpoint get resource
+   * policies that deny every other source.
+   */
+  readonly agentCoreVpcEndpointId?: string;
 }
 
 /**
@@ -212,8 +222,21 @@ export class McpStack extends SCLStack {
         // Discovery tools invoke backend Lambdas directly
         NAMESPACE_API_LAMBDA_ARN: namespaceApiLambdaArn,
         METRIC_SERVICE_LAMBDA_ARN: metricServiceLambdaArn,
+        // Past the function's own timeout (metric_api_timeout_s, 150 s), so its answer or its typed refusal
+        // arrives before this client gives up.
         METRIC_LAMBDA_INVOKE_TIMEOUT_S: String(
-          METRIC_EVALUATION_TIMEOUT_SECONDS + 5,
+          metricApiTimeoutSeconds(this.node) + MCP_LAMBDA_READ_GRACE_S,
+        ),
+        // How long the MCP server waits for Context Manager: over serve's request cap (resolve_timeout_s, 200 s),
+        // so serve's own typed answer arrives first.
+        CM_INVOKE_TIMEOUT_S: String(
+          secondsContext(
+            this.node,
+            "mcp_cm_invoke_timeout_s",
+            MCP_CM_INVOKE_DEFAULT_S,
+            10,
+            900,
+          ),
         ),
         ONTOLOGY_PROXY_LAMBDA_ARN: ontologyProxyLambdaArn,
         // Registers the metric tools that write or delete (coa_mcp/config.py).
@@ -330,6 +353,14 @@ export class McpStack extends SCLStack {
     });
 
     this.agentRuntimeArn = runtime.agentRuntimeArn;
+    if (props.agentCoreVpcEndpointId) {
+      addVpceOnlyRuntimePolicies(
+        this,
+        "McpRuntime",
+        runtime.agentRuntimeArn,
+        props.agentCoreVpcEndpointId,
+      );
+    }
 
     // ── Outputs ───────────────────────────────────────────────────────
     new cdk.CfnOutput(this, "McpRuntimeArn", {

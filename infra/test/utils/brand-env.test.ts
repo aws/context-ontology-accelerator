@@ -2,11 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import * as cdk from "aws-cdk-lib";
-import { Template } from "aws-cdk-lib/assertions";
+import * as cloudfront from "aws-cdk-lib/aws-cloudfront";
+import { Match, Template } from "aws-cdk-lib/assertions";
 import * as lambda from "aws-cdk-lib/aws-lambda";
 
 import { resolveContext } from "../../lib/context";
-import { BrandEnvAspect, brandEnv } from "../../lib/utils/brand-env";
+import {
+  BrandEnvAspect,
+  brandEnv,
+  excludeFromBrandEnv,
+} from "../../lib/utils/brand-env";
 
 /** Minimal app/stack pair with an optional resource_prefix context value. */
 function appWith(context: Record<string, string> = {}) {
@@ -93,6 +98,24 @@ describe("BrandEnvAspect", () => {
           EVENT_SOURCE_PREFIX: "scl",
         },
       },
+    });
+  });
+
+  it("removes the brand tokens from Lambda@Edge functions", () => {
+    const app = new cdk.App({ context: { resource_prefix: "scl" } });
+    const stack = new cdk.Stack(app, "edge-stack", {
+      env: { account: "123456789012", region: "us-east-1" },
+    });
+    const edgeFn = new cloudfront.experimental.EdgeFunction(stack, "EdgeFn", {
+      runtime: lambda.Runtime.NODEJS_22_X,
+      handler: "index.handler",
+      code: lambda.Code.fromInline("exports.handler = async (event) => event;"),
+    });
+    excludeFromBrandEnv(edgeFn.lambda);
+    cdk.Aspects.of(app).add(new BrandEnvAspect());
+
+    Template.fromStack(stack).hasResourceProperties("AWS::Lambda::Function", {
+      Environment: Match.absent(),
     });
   });
 });

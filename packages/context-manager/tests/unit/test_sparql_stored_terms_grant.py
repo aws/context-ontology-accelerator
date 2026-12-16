@@ -34,7 +34,7 @@ DENIES_NETWORK = {"columnDenylist": {"src-g1": [_NETWORK]}}
 
 
 def test_the_t_box_hierarchy_leaves_out_a_denied_child_and_a_denied_parent() -> None:
-    tbox = TBoxContext(classes=[{"uri": _O + "Household"}], properties=[], hierarchy=dict(_HIERARCHY))
+    tbox = TBoxContext(classes=[{"uri": _O + "Housemate"}], properties=[], hierarchy=dict(_HIERARCHY))
     assert _without_properties(tbox, frozenset({_NETWORK})).hierarchy[_HAS] == (_GENRE,)
     assert _HAS not in _without_properties(tbox, frozenset({_HAS})).hierarchy
 
@@ -45,11 +45,11 @@ async def test_a_denied_child_is_never_hinted_or_traced_even_after_another_calle
         [_translation(_PARENT_QUERY), _translation(_CHILD_QUERY)] * 2, {_HAS: False, _GENRE: True, _NETWORK: True}
     )
     unrestricted = StrategyContext(embedding=None, options={}, trace=TraceCollector(), deadline=None, profile={})
-    await strategy.resolve("households with a comedy affinity", "ns", unrestricted)
+    await strategy.resolve("housemates with a comedy affinity", "ns", unrestricted)
     asked_before = client.ask.await_count
     trace = TraceCollector()
     restricted = StrategyContext(embedding=None, options={}, trace=trace, deadline=None, profile=DENIES_NETWORK)
-    await strategy.resolve("households with a comedy affinity", "ns", restricted)
+    await strategy.resolve("housemates with a comedy affinity", "ns", restricted)
     later = [call.args[0] for call in client.ask.await_args_list[asked_before:]]
     assert not any(f"<{_NETWORK}>" in sparql for sparql in later)
     hint = translator.translate.await_args_list[3].kwargs["vkg_error_hint"]

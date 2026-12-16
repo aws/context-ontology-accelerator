@@ -30,7 +30,7 @@ from coa_serve.exceptions import (
 )
 from coa_serve.model_validation import ModelOverrideRefusedError
 from coa_serve.models import InvokeRequest
-from coa_serve.orchestrator import Orchestrator
+from coa_serve.orchestrator import Orchestrator, _TierAttempts
 from coa_serve.preflight import (
     RejectionCode,
     SystemPreflight,
@@ -50,6 +50,7 @@ from coa_serve.router import (
 from coa_serve.router.types import Tier
 from coa_serve.step_ids import StepId
 from coa_serve.tier1.metric_resolver import MetricMatch
+from coa_serve.tier1.metric_types import GRAPH_MATCH_SOURCE
 from coa_serve.tier2.strategy import StrategyOption, StrategyResult, StructuredQueryTier
 from coa_serve.tier3.knowledge_retriever import Tier3Result
 from coa_serve.trace import TraceCollector
@@ -1327,6 +1328,102 @@ async def test_routed_metric_decline_records_the_bypass_in_the_trace():
     assert step.status == "residual_qualifier_bypass"
     assert step.detail["unhandledQualifier"] == "by region"
     assert step.detail["governedDefinitionForwarded"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tier", "residual", "match_source", "withheld"),
+    [
+        ("metric", "last quarter", "name", frozenset({"m1"})),
+        ("structured", "", "name", frozenset()),
+        # Fragment and graph declines carry joined ids or segments, not one metric.
+        ("metric", "last quarter", "fragment", frozenset()),
+        ("metric", "last quarter", GRAPH_MATCH_SOURCE, frozenset()),
+    ],
+)
+async def test_deep_reasoning_after_a_qualifier_decline_withholds_the_declined_metric(
+    tier, residual, match_source, withheld
+):
+    # Tier 1 declined "last quarter" and Tier 2 found no rows: deep reasoning must not
+    # answer with the metric run over its whole period. A structured plan that finds
+    # no rows escalates with nothing withheld.
+    match = MetricMatch(
+        found=True,
+        match_count=1,
+        metric_id="m1",
+        metric_name="revenue",
+        match_source=match_source,
+        matched_text="revenue",
+        residual=residual,
+        sql_template="SELECT sum(amount) AS total FROM orders",
+        columns=["total"],
+        data_source_id="ds-orders",
+    )
+    env = _build(
+        verdict=f'{{"tiers": ["{tier}"], "operation": "aggregate"}}',
+        metric_resolver=_FakeMetricResolver(match_result=match),
+        strategy_result=_strategy_result(rows=[], confidence=0.1),
+    )
+    resp = await env.orch.resolve(_request(f"revenue {residual}".strip()))
+    assert resp.result.synthesized_answer == "deep answer"
+    assert env.agentic.resolve.await_args.kwargs["withheld_metrics"] == withheld
+
+
+def _declined_revenue_match() -> MetricMatch:
+    return MetricMatch(
+        found=True,
+        match_count=1,
+        metric_id="m1",
+        metric_name="revenue",
+        match_source="name",
+        matched_text="revenue",
+        residual="last quarter",
+        sql_template="SELECT sum(amount) AS total FROM orders",
+        columns=["total"],
+        data_source_id="ds-orders",
+    )
+
+
+@pytest.mark.asyncio
+async def test_deep_reasoning_after_tier_2_raises_still_withholds_the_declined_metric():
+    # Tier 1 declined "last quarter", then Tier 2 raised: the execution-error fallback's
+    # deep reasoning must keep the decline, as the empty-answer fallback does.
+    env = _build(
+        verdict='{"tiers": ["metric"], "operation": "aggregate"}',
+        metric_resolver=_FakeMetricResolver(match_result=_declined_revenue_match()),
+    )
+    # A strategy's own error is caught inside the tier, so the tier itself raises here.
+    env.orch._structured_query_tier.resolve = AsyncMock(side_effect=RuntimeError("warehouse down"))
+    env.knowledge.resolve = AsyncMock(side_effect=RuntimeError("no index"))  # nothing left but deep reasoning
+    with structlog.testing.capture_logs() as logs:
+        resp = await env.orch.resolve(_request("revenue last quarter"))
+    assert _route_log(logs)["outcome"] == "execution-error-fallback"
+    assert resp.result.synthesized_answer == "deep answer"
+    assert env.agentic.resolve.await_args.kwargs["withheld_metrics"] == frozenset({"m1"})
+
+
+@pytest.mark.asyncio
+async def test_the_execution_error_fallback_to_relevant_documents_keeps_the_withheld_metrics():
+    # The fallback's other deep-reasoning call, taken when the document search found a
+    # relevant document (the test above takes the one after the remaining tiers).
+    env = _build()
+    attempts = _TierAttempts(tiers=[Tier.METRIC, Tier.STRUCTURED], withheld_metrics=frozenset({"m1"}))
+    await env.orch._execution_error_fallback(
+        Tier.METRIC,
+        _request("revenue last quarter"),
+        "revenue last quarter",
+        TraceCollector(),
+        composition=_composition(),
+        embedding=None,
+        model_id=None,
+        on_token=None,
+        conversation_history=None,
+        deadline=None,
+        documents_relevant=True,
+        error=RuntimeError("warehouse down"),
+        attempts=attempts,
+    )
+    assert env.agentic.resolve.await_args.kwargs["withheld_metrics"] == frozenset({"m1"})
 
 
 # ── Confident-empty and empty-answer fallback ─────────────────────────────────

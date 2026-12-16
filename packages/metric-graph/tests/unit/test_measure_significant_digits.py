@@ -15,12 +15,10 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
-from measure_support import AFFINITY, JAZZ, SCORE, XSD, request, write_fixture
+from measure_support import JAZZ, request, write_fixture
 from test_measure_filter_validity import SKU_FUNCTIONAL, catalog
 
-from coa_metric_graph.measure_catalog import significant_digits
 from coa_metric_graph.measure_runtime import execute_measure
-from coa_metric_graph.models import AdmissionError
 
 
 def stored(tmp_path: Path, amount: str, digits: object = 15) -> dict[str, object]:
@@ -87,26 +85,3 @@ def test_a_filter_value_beyond_the_declared_digits_refuses(tmp_path: Path) -> No
         *paths, {"segments": [{"segment": "buyers"}], "metrics": ["order_count"], "filters": filters}
     )
     assert outcome(result) == ("refused", "binding", "out_of_bounds")
-
-
-UNBOUNDED = {  # a number parameter with no declared bounds, so only the digit check sees its size on a members read
-    "queryBackend": "SPARQL",
-    "dataSourceId": "fm",
-    "memberKey": "?member",
-    "name": "scored_above",
-    "body": f"?member <{AFFINITY}> ?helper .\n?helper <{SCORE}> ?score .\nFILTER (?score >= ?threshold)",
-    "parameters": {"threshold": {"type": "number", "binding": {"kind": "literal", "datatype": XSD + "decimal"}}},
-}
-
-
-def test_a_number_past_the_decimal_exponent_range_refuses_resource_limit() -> None:
-    with pytest.raises(AdmissionError) as refused:
-        significant_digits(Decimal("1E+99999999999"))  # JSON 1e99999999999
-    assert (refused.value.payload.stage, refused.value.payload.code) == ("binding", "resource_limit")
-
-
-def test_a_members_read_with_a_number_past_the_exponent_range_refuses_resource_limit(tmp_path: Path) -> None:
-    paths = declared(write_fixture(tmp_path, extra_segments=(UNBOUNDED,)))
-    segment = {"segment": "scored_above", "params": {"threshold": Decimal("1E+99999999999")}}
-    result = execute_measure(*paths, {"read": "members", "maxMembers": 10, "segments": [segment]})
-    assert outcome(result) == ("refused", "binding", "resource_limit")

@@ -43,37 +43,40 @@ class RaisingCloudWatch:
 
 
 class TestCostFor:
+    # Rates below are the AWS Price List "Standard" usage type that us. profiles
+    # bill at (see TestPriceListRates for the sources).
+
     def test_haiku_exact_math(self) -> None:
-        # 1M input * $1/1M + 1M output * $5/1M = 6.00
-        assert cost_for(HAIKU, 1_000_000, 1_000_000) == pytest.approx(6.00)
+        # 1M input * $1.10/1M + 1M output * $5.50/1M = 6.60
+        assert cost_for(HAIKU, 1_000_000, 1_000_000) == pytest.approx(6.60)
 
     def test_sonnet_exact_math(self) -> None:
-        # 1M input * $2/1M + 1M output * $10/1M = 12.00 (promotional pricing)
-        assert cost_for(SONNET, 1_000_000, 1_000_000) == pytest.approx(12.00)
+        # 1M input * $2.20/1M + 1M output * $11.00/1M = 13.20
+        assert cost_for(SONNET, 1_000_000, 1_000_000) == pytest.approx(13.20)
 
     def test_haiku_5_5_router_rate(self) -> None:
         # The router model: 1M input * $0.10/1M + 1M output * $0.50/1M = 0.60.
         assert cost_for("us.anthropic.claude-haiku-5-5", 1_000_000, 1_000_000) == pytest.approx(0.60)
 
     def test_input_and_output_priced_separately(self) -> None:
-        # Haiku: 1000 input = $0.001, 0 output = $0
-        assert cost_for(HAIKU, 1000, 0) == pytest.approx(0.001)
-        # Haiku: 0 input, 1000 output = $0.005
-        assert cost_for(HAIKU, 0, 1000) == pytest.approx(0.005)
+        # Haiku: 1000 input = $0.0011, 0 output = $0
+        assert cost_for(HAIKU, 1000, 0) == pytest.approx(0.0011)
+        # Haiku: 0 input, 1000 output = $0.0055
+        assert cost_for(HAIKU, 0, 1000) == pytest.approx(0.0055)
 
     def test_unknown_sonnet_version_falls_back_to_sonnet_rate(self) -> None:
         # A model-version bump (id not in _PRICING) must not silently zero out.
-        assert cost_for("us.anthropic.claude-sonnet-4-7", 1_000_000, 1_000_000) == pytest.approx(12.00)
+        assert cost_for("us.anthropic.claude-sonnet-4-7", 1_000_000, 1_000_000) == pytest.approx(13.20)
 
     def test_unknown_haiku_version_falls_back_to_haiku_rate(self) -> None:
-        assert cost_for("us.anthropic.claude-haiku-9-9-vNext", 1_000_000, 1_000_000) == pytest.approx(6.00)
+        assert cost_for("us.anthropic.claude-haiku-9-9-vNext", 1_000_000, 1_000_000) == pytest.approx(6.60)
 
     def test_unknown_embed_model_falls_back_to_cohere_embed_rate(self) -> None:
-        # Cohere embed is the embed default; input-only pricing at $0.10/1M.
-        assert cost_for("some-new.embed-model:0", 1_000_000, 999) == pytest.approx(0.10)
+        # Cohere embed is the embed default; input-only pricing at $0.12/1M.
+        assert cost_for("some-new.embed-model:0", 1_000_000, 999) == pytest.approx(0.12)
 
     def test_family_fallback_is_case_insensitive(self) -> None:
-        assert cost_for("US.ANTHROPIC.CLAUDE-SONNET-XYZ", 1_000_000, 1_000_000) == pytest.approx(12.00)
+        assert cost_for("US.ANTHROPIC.CLAUDE-SONNET-XYZ", 1_000_000, 1_000_000) == pytest.approx(13.20)
 
     def test_truly_unknown_model_zero_cost_and_warns(self, monkeypatch: pytest.MonkeyPatch) -> None:
         warnings: list[tuple] = []
@@ -85,10 +88,10 @@ class TestCostFor:
         assert warnings and warnings[0][0][0] == "bedrock_metrics_unknown_model_id"
 
     def test_cohere_embed_input_priced_output_free(self) -> None:
-        # Cohere Embed v4: $0.10 / 1M input tokens, no output billing.
-        assert cost_for(COHERE_EMBED, 1_000_000, 0) == pytest.approx(0.10)
+        # Cohere Embed v4: $0.12 / 1M input tokens, no output billing.
+        assert cost_for(COHERE_EMBED, 1_000_000, 0) == pytest.approx(0.12)
         # Output tokens (should always be 0 for embeddings) never add cost.
-        assert cost_for(COHERE_EMBED, 1_000_000, 999) == pytest.approx(0.10)
+        assert cost_for(COHERE_EMBED, 1_000_000, 999) == pytest.approx(0.12)
 
     @pytest.mark.parametrize(
         ("model_id", "expected"),
@@ -107,8 +110,8 @@ class TestCostFor:
     @pytest.mark.parametrize(
         ("model_id", "expected"),
         [
-            # The benchmark drives cross-region inference profiles ("us." prefixed),
-            # which are not in _PRICING and must resolve via the per-variant family keys.
+            # The benchmark drives cross-region inference profiles ("us." prefixed);
+            # the prefix is stripped, so each resolves to its own variant's entry.
             ("us.amazon.nova-lite-v1:0", 0.06 + 0.24),
             ("us.amazon.nova-pro-v1:0", 0.80 + 3.20),
             ("us.amazon.nova-premier-v1:0", 2.50 + 12.50),
@@ -126,6 +129,71 @@ class TestCostFor:
         # Titan Text Embeddings V2: $0.02 / 1M input tokens, no output billing.
         assert cost_for(TITAN_EMBED, 1_000_000, 0) == pytest.approx(0.02)
         assert cost_for(TITAN_EMBED, 1_000_000, 999) == pytest.approx(0.02)
+
+
+# AWS Price List rates (#1506). Expected USD per 1M tokens, read from the AWS
+# Price List API (service AmazonBedrockFoundationModels, on-demand) on 2026-11-05. Claude rates are
+# effective 2026-09-01 and Cohere Embed v4 2026-07-01; each is the same in
+# us-east-1, us-west-2, ap-northeast-1 and eu-west-1. Geographic inference
+# profiles (us./eu./apac./jp.) and bare in-region ids bill at the "Standard"
+# usage type; global. profiles bill at "Standard, Global".
+
+
+class TestPriceListRates:
+    @pytest.mark.parametrize(
+        ("model_id", "input_per_1m", "output_per_1m"),
+        [
+            ("us.anthropic.claude-sonnet-5", 2.20, 11.00),
+            ("eu.anthropic.claude-sonnet-5", 2.20, 11.00),
+            ("apac.anthropic.claude-sonnet-5", 2.20, 11.00),
+            ("jp.anthropic.claude-sonnet-5", 2.20, 11.00),
+            ("anthropic.claude-sonnet-5", 2.20, 11.00),
+            ("global.anthropic.claude-sonnet-5", 2.00, 10.00),
+            ("GLOBAL.anthropic.claude-sonnet-5", 2.00, 10.00),
+            ("us.anthropic.claude-haiku-4-5-20251001-v1:0", 1.10, 5.50),
+            ("jp.anthropic.claude-haiku-4-5-20251001-v1:0", 1.10, 5.50),
+            ("global.anthropic.claude-haiku-4-5-20251001-v1:0", 1.00, 5.00),
+            ("us.anthropic.claude-sonnet-4-6", 3.30, 16.50),
+            ("jp.anthropic.claude-sonnet-4-6", 3.30, 16.50),
+            ("global.anthropic.claude-sonnet-4-6", 3.00, 15.00),
+            # Not in the table: the sonnet family fallback keeps the profile's
+            # usage type. Claude Sonnet 5.5 lists the same input/output rates.
+            ("us.anthropic.claude-sonnet-5-5", 2.20, 11.00),
+            ("global.anthropic.claude-sonnet-5-5", 2.00, 10.00),
+        ],
+    )
+    def test_text_model_rate_follows_profile_usage_type(
+        self, model_id: str, input_per_1m: float, output_per_1m: float
+    ) -> None:
+        assert cost_for(model_id, 1_000_000, 0) == pytest.approx(input_per_1m)
+        assert cost_for(model_id, 0, 1_000_000) == pytest.approx(output_per_1m)
+
+    @pytest.mark.parametrize("model_id", [COHERE_EMBED, "cohere.embed-v4:0"])
+    def test_cohere_embed_v4_rate(self, model_id: str) -> None:
+        assert cost_for(model_id, 1_000_000, 0) == pytest.approx(0.12)
+
+    def test_global_profile_without_a_global_rate_uses_the_listed_rate(self) -> None:
+        # The Price List gives Cohere Embed v4 a single input-token usage type,
+        # so a global. id is priced at that rate rather than at $0.
+        assert cost_for("global.cohere.embed-v4:0", 1_000_000, 0) == pytest.approx(0.12)
+
+    @pytest.mark.parametrize(
+        ("model_id", "per_million_input"),
+        [
+            # An inference-profile ARN is priced like the profile id in its resource part.
+            ("arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-6", 3.30),
+            ("arn:aws:bedrock:us-east-1:123456789012:inference-profile/global.anthropic.claude-sonnet-4-6", 3.00),
+            ("arn:aws:bedrock:us-east-1:123456789012:inference-profile/global.anthropic.claude-sonnet-5", 2.00),
+            ("arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-5", 2.20),
+            # A foundation-model ARN is an exact entry, not the Haiku 4.5 family fallback.
+            ("arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-haiku-5-5", 0.10),
+            # The lookup ignores case, so an upper-case id does not fall back to the sonnet family.
+            ("US.ANTHROPIC.CLAUDE-SONNET-4-6", 3.30),
+            ("GLOBAL.ANTHROPIC.CLAUDE-SONNET-4-6", 3.00),
+        ],
+    )
+    def test_arn_and_upper_case_ids_hit_the_exact_entry(self, model_id: str, per_million_input: float) -> None:
+        assert cost_for(model_id, 1_000_000, 0) == pytest.approx(per_million_input)
 
 
 class TestCostTracker:
@@ -148,9 +216,9 @@ class TestCostTracker:
 
     def test_total_cost_sums_per_call_costs(self) -> None:
         tracker = CostTracker()
-        tracker.record("generate", HAIKU, 1_000_000, 1_000_000)  # 6.00
-        tracker.record("rerank", SONNET, 1_000_000, 1_000_000)  # 12.00
-        assert tracker.total_cost_usd == pytest.approx(18.00)
+        tracker.record("generate", HAIKU, 1_000_000, 1_000_000)  # 6.60
+        tracker.record("rerank", SONNET, 1_000_000, 1_000_000)  # 13.20
+        assert tracker.total_cost_usd == pytest.approx(19.80)
 
     def test_embed_stage_accumulates_input_tokens_and_cost(self) -> None:
         tracker = CostTracker()
@@ -160,17 +228,17 @@ class TestCostTracker:
         # Input tokens accumulate under the "embed" stage; no output tokens.
         assert tracker.input_tokens_by_stage == {"embed": 1_500_000}
         assert tracker.output_tokens_by_stage == {"embed": 0}
-        # 1.5M input tokens * $0.10/1M = $0.15
-        assert tracker.total_cost_usd == pytest.approx(0.15)
+        # 1.5M input tokens * $0.12/1M = $0.18
+        assert tracker.total_cost_usd == pytest.approx(0.18)
         # Embed is not a rerank — no invocation/latency side effects.
         assert tracker.rerank_invocations == 0
 
     def test_embed_cost_sums_with_generate_and_rerank(self) -> None:
         tracker = CostTracker()
-        tracker.record("generate", HAIKU, 1_000_000, 1_000_000)  # 6.00
-        tracker.record("rerank", SONNET, 1_000_000, 1_000_000)  # 12.00
+        tracker.record("generate", HAIKU, 1_000_000, 1_000_000)  # 6.60
+        tracker.record("rerank", SONNET, 1_000_000, 1_000_000)  # 13.20
         tracker.record("embed", TITAN_EMBED, 1_000_000, 0)  # 0.02
-        assert tracker.total_cost_usd == pytest.approx(18.02)
+        assert tracker.total_cost_usd == pytest.approx(19.82)
 
     def test_unknown_model_counts_tokens_but_no_cost(self) -> None:
         tracker = CostTracker()
@@ -352,9 +420,9 @@ class TestEmitInductionJobMetrics:
         assert {"Name": "NamespaceId", "Value": "ns-1"} in in_embed["Dimensions"]
         # Zero output tokens for embeddings -> no output datum emitted.
         assert _metric_by_name(call, "BedrockOutputTokens") == []
-        # Cost includes the embed spend: 4200 * $0.10/1M.
+        # Cost includes the embed spend: 4200 * $0.12/1M.
         cost = _metric_by_name(call, "InductionJobCostUsd")[0]
-        assert cost["Value"] == pytest.approx(4200 * 0.10 / 1_000_000)
+        assert cost["Value"] == pytest.approx(4200 * 0.12 / 1_000_000)
 
     def test_cost_always_emitted_even_at_zero(self) -> None:
         tracker = CostTracker()  # nothing recorded

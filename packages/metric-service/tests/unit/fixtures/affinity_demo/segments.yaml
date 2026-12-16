@@ -1,7 +1,7 @@
 version: 0.2.0.dev0
 name: affinity_demo
 datasets:
-- name: households
+- name: housemates
   source: SELECT DISTINCT ?member WHERE { GRAPH <https://example.test/affinity/graph> { ?member ?predicate ?object . FILTER
     (?predicate IN (<https://example.test/affinity/schema/appAffinity>, <https://example.test/affinity/schema/brandAffinity>,
     <https://example.test/affinity/schema/genreAffinity>, <https://example.test/affinity/schema/networkAffinity>)) } }

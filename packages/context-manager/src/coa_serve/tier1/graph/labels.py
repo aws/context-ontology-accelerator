@@ -68,7 +68,8 @@ Rows = tuple[tuple[str, str | None], ...]
 def value_query(segment: GraphSegment, *, typed: bool = False) -> str:
     """Project the value and label from its declared class or its legacy segment pattern."""
     value = segment.value_name
-    pattern = f"?{value} a <{segment.value_class}> ." if typed else render_sparql(replace(segment.body, filters=()))
+    triples = replace(segment.body, filters=(), count=None)
+    pattern = f"?{value} a <{segment.value_class}> ." if typed else render_sparql(triples)
     limit = CLASS_LIMIT if typed else LABEL_LIMIT
     return (
         f"SELECT DISTINCT ?{value} ?label WHERE {{ {pattern} "

@@ -41,14 +41,14 @@ export class StorageStack extends SCLStack {
   /** Neptune cluster writer endpoint (host reachable from VPC). */
   public readonly neptuneClusterEndpoint: string;
 
+  /** Neptune cluster identifier: graph-verify refuses this cluster's endpoints as a graph source. */
+  public readonly neptuneClusterIdentifier: string;
+
   /** Neptune Gremlin/SPARQL port. */
   public readonly neptunePort: number;
 
   /** Neptune cluster resource ARN (for IAM policies). */
   public readonly neptuneClusterArn: string;
-
-  /** Neptune cluster identifier: graph-verify refuses this cluster's endpoints as a graph source. */
-  public readonly neptuneClusterIdentifier: string;
 
   /** Neptune subnet group name (the demo graph cluster shares it). */
   public readonly neptuneSubnetGroupName: string;

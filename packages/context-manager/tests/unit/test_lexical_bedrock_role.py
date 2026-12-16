@@ -29,6 +29,8 @@ from coa_serve.lexical.baseline_retriever import _ACTIVE_MODEL, BaselineLexicalR
 from coa_serve.lexical.role_embedding import RoleEmbedding
 from graphrag_toolkit.lexical_graph import GraphRAGConfig
 
+from .lexical_helpers import EXPECTED_GRAPHRAG_LEXICAL_GRAPH_VERSION
+
 pytestmark = pytest.mark.unit
 
 ROLE = "arn:aws:iam::111122223333:role/coa-dev-serve-bedrock"
@@ -71,7 +73,7 @@ def test_with_the_role_the_toolkit_llms_and_embeddings_run_on_the_role_session(m
 
 
 def test_the_toolkit_version_is_the_one_these_extension_points_were_checked_against():
-    assert importlib.metadata.version("graphrag-lexical-graph") == "3.21.0"
+    assert importlib.metadata.version("graphrag-lexical-graph") == EXPECTED_GRAPHRAG_LEXICAL_GRAPH_VERSION
 
 
 def test_the_toolkit_retrieval_code_builds_no_bedrock_client_but_the_known_model_rerankers():

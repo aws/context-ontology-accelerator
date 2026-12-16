@@ -1,0 +1,232 @@
+{
+  "operationId": "GetEvaluateCatalog",
+  "pathTemplate": "/namespaces/{namespaceId}/evaluate-metrics/catalog",
+  "method": "GET",
+  "path": "/namespaces/55b0d5f3-72aa-4c02-850f-901ccb2140b0/evaluate-metrics/catalog",
+  "query": {},
+  "status": 200,
+  "contentType": "application/json",
+  "body": {
+    "entities": [
+      {
+        "entityId": "housemate",
+        "name": "housemate",
+        "dimensions": ["housemates.dma"]
+      }
+    ],
+    "segments": [
+      {
+        "segmentId": "appAffinity",
+        "name": "appAffinity",
+        "scope": {
+          "dataset": "app_scores"
+        },
+        "parameters": [
+          {
+            "name": "app",
+            "type": "enum",
+            "allowedValues": [
+              "https://example.test/affinity/id/app/shortclips",
+              "https://example.test/affinity/id/app/streamflix",
+              "https://example.test/affinity/id/app/youstream",
+              "https://example.test/affinity/id/app/youstream_tv"
+            ],
+            "operator": "="
+          },
+          {
+            "name": "minScore",
+            "type": "number",
+            "minimum": "0",
+            "maximum": "1",
+            "default": "0.5",
+            "operator": ">"
+          }
+        ],
+        "presets": {},
+        "body": {
+          "sql": {
+            "predicate": {
+              "all": [
+                {
+                  "field": "target",
+                  "op": "EQ",
+                  "value": {
+                    "param": "app"
+                  }
+                },
+                {
+                  "field": "score",
+                  "op": "GT",
+                  "value": {
+                    "param": "minScore"
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "absence": "no_row_or_edge"
+      },
+      {
+        "segmentId": "brandAffinity",
+        "name": "brandAffinity",
+        "scope": {
+          "dataset": "brand_scores"
+        },
+        "parameters": [
+          {
+            "name": "brand",
+            "type": "enum",
+            "allowedValues": [
+              "https://example.test/affinity/id/brand/chatgpt_ad",
+              "https://example.test/affinity/id/brand/citycars",
+              "https://example.test/affinity/id/brand/runfast_shoes"
+            ],
+            "operator": "="
+          },
+          {
+            "name": "minScore",
+            "type": "number",
+            "minimum": "0",
+            "maximum": "1",
+            "default": "0.5",
+            "operator": ">"
+          }
+        ],
+        "presets": {},
+        "body": {
+          "sql": {
+            "predicate": {
+              "all": [
+                {
+                  "field": "target",
+                  "op": "EQ",
+                  "value": {
+                    "param": "brand"
+                  }
+                },
+                {
+                  "field": "score",
+                  "op": "GT",
+                  "value": {
+                    "param": "minScore"
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "absence": "no_row_or_edge"
+      },
+      {
+        "segmentId": "genreAffinity",
+        "name": "genreAffinity",
+        "scope": {
+          "dataset": "genre_scores"
+        },
+        "parameters": [
+          {
+            "name": "genre",
+            "type": "enum",
+            "allowedValues": [
+              "https://example.test/affinity/id/genre/comedy",
+              "https://example.test/affinity/id/genre/drama",
+              "https://example.test/affinity/id/genre/news",
+              "https://example.test/affinity/id/genre/sports"
+            ],
+            "operator": "="
+          },
+          {
+            "name": "minScore",
+            "type": "number",
+            "minimum": "0",
+            "maximum": "1",
+            "default": "0.5",
+            "operator": ">"
+          }
+        ],
+        "presets": {},
+        "body": {
+          "sql": {
+            "predicate": {
+              "all": [
+                {
+                  "field": "target",
+                  "op": "EQ",
+                  "value": {
+                    "param": "genre"
+                  }
+                },
+                {
+                  "field": "score",
+                  "op": "GT",
+                  "value": {
+                    "param": "minScore"
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "absence": "no_row_or_edge"
+      },
+      {
+        "segmentId": "networkAffinity",
+        "name": "networkAffinity",
+        "scope": {
+          "dataset": "network_scores"
+        },
+        "parameters": [
+          {
+            "name": "network",
+            "type": "enum",
+            "allowedValues": [
+              "https://example.test/affinity/id/network/dramahouse",
+              "https://example.test/affinity/id/network/newsone",
+              "https://example.test/affinity/id/network/sportsnet"
+            ],
+            "operator": "="
+          },
+          {
+            "name": "minScore",
+            "type": "number",
+            "minimum": "0",
+            "maximum": "1",
+            "default": "0.5",
+            "operator": ">"
+          }
+        ],
+        "presets": {},
+        "body": {
+          "sql": {
+            "predicate": {
+              "all": [
+                {
+                  "field": "target",
+                  "op": "EQ",
+                  "value": {
+                    "param": "network"
+                  }
+                },
+                {
+                  "field": "score",
+                  "op": "GT",
+                  "value": {
+                    "param": "minScore"
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "absence": "no_row_or_edge"
+      }
+    ],
+    "metrics": []
+  },
+  "provenance": {
+    "source": "coa-dev, read-only GET as the demo user",
+    "deployedHead": "c493211f1",
+    "recordedAt": "20261025T051854Z"
+  }
+}

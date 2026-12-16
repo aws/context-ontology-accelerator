@@ -4,7 +4,7 @@
 """A mixed namespace leaves and comes back through Ossie 0.2 and COA-native as the previous release wrote it.
 
 The namespace holds governed SQL (the orders dataset, revenue and order_count), a raw SQL metric only the metric
-store holds (household_total), a fragment metric (paid_with, from the OSI 1.0 fragments file) and the graph demo
+store holds (housemate_total), a fragment metric (paid_with, from the OSI 1.0 fragments file) and the graph demo
 with its T1A graph metrics. Each export (Ossie with and without ``fragmentMetrics=true``, and COA-native) is
 compared with a golden recorded on the previous release: the file byte for byte and the route's report, with
 generated ids and today's date normalised. Each file imported into an empty namespace leaves the same objects there
@@ -18,7 +18,7 @@ only in the COA-native file.
 
 ``COA_RECORD_INTERCHANGE_GOLDENS=1`` rewrites the goldens instead of comparing. The goldens in
 ``fixtures/interchange_mixed_namespace`` were recorded on the previous release's interchange commit (374aa770f).
-The two Ossie import counts include the corrected count of the root COA SQL metric ``household_total``;
+The two Ossie import counts include the corrected count of the root COA SQL metric ``housemate_total``;
 all other golden values remain from that release.
 """
 
@@ -65,7 +65,7 @@ def _fragment_metric_only() -> str:
 
 def _mixed() -> None:
     gc._sql_metrics()
-    MetricNeptuneClient().create_metric(gc.NAMESPACE, h2.HOUSEHOLD_TOTAL)
+    MetricNeptuneClient().create_metric(gc.NAMESPACE, h2.HOUSEMATE_TOTAL)
     answer = h2._send("POST", gc.ROUTES["osi"], {"content": _fragment_metric_only()})
     assert answer["status"] == 200, answer
     gc._t1a_seed()
@@ -214,6 +214,6 @@ def test_sparql_is_never_presented_as_ossie() -> None:
     graph_lost = {loss["object"] for loss in ossie_answer["body"]["losses"] if loss["reason"] == "graph_source"}
     carried = _carried(native)
     assert graph_lost and {_owner(lost) for lost in graph_lost} <= carried, (graph_lost, carried)
-    assert {"segment:appAffinity", "dataset:households"} <= graph_lost, graph_lost
+    assert {"segment:appAffinity", "dataset:housemates"} <= graph_lost, graph_lost
     native_text = native["body"]["content"]
-    assert "revenue" not in native_text and "household_total" not in native_text and "paid_with" not in native_text
+    assert "revenue" not in native_text and "housemate_total" not in native_text and "paid_with" not in native_text

@@ -1,0 +1,19 @@
+{
+  "operationId": "ListMetrics",
+  "pathTemplate": "/namespaces/{namespaceId}/metrics",
+  "method": "GET",
+  "path": "/namespaces/224f8966-246c-4d6f-beba-d601478660ee/metrics",
+  "query": {
+    "maxResults": "100"
+  },
+  "status": 200,
+  "contentType": "application/json",
+  "body": {
+    "metrics": []
+  },
+  "provenance": {
+    "source": "coa-dev, read-only GET as the demo user",
+    "deployedHead": "c493211f1",
+    "recordedAt": "20261025T051854Z"
+  }
+}

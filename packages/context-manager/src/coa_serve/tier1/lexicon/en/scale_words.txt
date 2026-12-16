@@ -1,0 +1,24 @@
+# Words that scale the number before them ("200 THOUSAND", "1.2 MILLION", "50 GRAND"). The model-path wording check
+# declines a number followed by one: read as the bare number it is off by the scale. "200k" and "$1.2m" are read
+# whole by the amount parser.
+thousand
+thousands
+million
+millions
+mil
+mn
+billion
+billions
+bn
+trillion
+grand
+k
+m
+mm
+hundred
+hundreds
+thou
+lakh
+lakhs
+crore
+crores

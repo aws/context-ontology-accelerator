@@ -9,6 +9,8 @@ import json
 import logging
 import os
 
+from botocore.config import Config
+
 from coa_common.datazone_forms import (
     FORM_TYPE_NAME,
     deserialize_form,
@@ -73,13 +75,22 @@ def read_assets_for_datasource(domain_id: str, project_id: str, data_source_id: 
     return tables
 
 
-def _client(domain_id: str, session_name: str) -> SMUSClient:
+# A write gate's reads (does this source have table X?): each call fails fast rather than retrying for a minute, so a
+# slow catalog is a quick, retryable 503 instead of a timed-out request. ``total_max_attempts`` counts every attempt
+# (``max_attempts`` would count retries, and botocore rewrites it in place on first use).
+VALIDATION_READ_CONFIG = Config(
+    connect_timeout=2, read_timeout=4, retries={"total_max_attempts": 2, "mode": "standard"}
+)
+
+
+def _client(domain_id: str, session_name: str, boto_config: Config | None = None) -> SMUSClient:
     """SMUSClient for a DataZone domain, with the project-access role when set."""
     return SMUSClient(
         domain_id=domain_id,
         region_name=AWS_REGION,
         assume_role_arn=os.getenv("PROJECT_ACCESS_ROLE_ARN") or None,
         session_name=session_name,
+        config=boto_config,
     )
 
 
@@ -97,7 +108,12 @@ def _qualified_name_from_asset(asset_name: str, ds_key: str) -> str:
     return asset_name[len(ds_key) + 1 :].lower()
 
 
-def read_asset_names_for_datasource(domain_id: str, project_id: str, data_source_id: str) -> dict[str, str]:
+def read_asset_names_for_datasource(
+    domain_id: str,
+    project_id: str,
+    data_source_id: str,
+    boto_config: Config | None = None,
+) -> dict[str, str]:
     """Map lower-cased ``{database}.{table}`` name → DataZone asset id, from search pages ALONE.
 
     The cheap half of :func:`read_assets_for_datasource`. Existence questions
@@ -119,7 +135,7 @@ def read_asset_names_for_datasource(domain_id: str, project_id: str, data_source
         raise ValueError("data_source_id is required for asset filtering")
 
     ds_key = f"DS#{data_source_id}" if not data_source_id.startswith("DS#") else data_source_id
-    client = _client(domain_id, "catalog-names-reader")
+    client = _client(domain_id, "catalog-names-reader", boto_config)
 
     names: dict[str, str] = {}
     pages = 0
@@ -151,7 +167,9 @@ def read_asset_names_for_datasource(domain_id: str, project_id: str, data_source
     return names
 
 
-def read_table_for_asset(domain_id: str, asset_id: str, asset_name: str, data_source_id: str) -> Table | None:
+def read_table_for_asset(
+    domain_id: str, asset_id: str, asset_name: str, data_source_id: str, boto_config: Config | None = None
+) -> Table | None:
     """Full ``Table`` for ONE asset — the per-asset cost, paid only when needed.
 
     ``None`` when the asset has no metadata form or its form cannot be parsed,
@@ -160,7 +178,7 @@ def read_table_for_asset(domain_id: str, asset_id: str, asset_name: str, data_so
     definitive absence.
     """
     return _parse_asset(
-        _client(domain_id, "catalog-asset-reader"),
+        _client(domain_id, "catalog-asset-reader", boto_config),
         asset_id,
         asset_name,
         data_source_id,

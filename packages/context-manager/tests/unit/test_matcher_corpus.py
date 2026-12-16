@@ -40,9 +40,9 @@ def _registry() -> MetricRegistry:
     space = MemberSpace(
         source_table="members", member_key="m.id", dimensions={"region": "m.region"}, subject=("customers",)
     )
-    soccermoms = FragmentMetric(
-        name="soccermoms",
-        filters=(Filter("m.segment", Op.EQ, value="soccermom"),),
+    soccerfans = FragmentMetric(
+        name="soccerfans",
+        filters=(Filter("m.segment", Op.EQ, value="soccerfan"),),
     )
     affinity = FragmentMetric(
         name="affinity_to",
@@ -60,7 +60,7 @@ def _registry() -> MetricRegistry:
         filters=(Filter("v.genre", Op.EQ, value="news"),),
     )
     values = SetValueResolver({"jazz", "rock", "opera", "classical music"})
-    return MetricRegistry(space, values).add(soccermoms).add(affinity).add(news, triggers=("news watchers",))
+    return MetricRegistry(space, values).add(soccerfans).add(affinity).add(news, triggers=("news watchers",))
 
 
 def _shape(r: ResolvedCall) -> dict:
@@ -72,65 +72,90 @@ def _shape(r: ResolvedCall) -> dict:
     }
 
 
-SM = ("soccermoms", "include", {})
-NO_NEWS = ("news_watchers", "exclude", {})
-DECLINE = {"decline": True}
+# Shorthands for the expected `conditions` entries.
+def SM() -> tuple:  # noqa: N802 — terse table helper
+    return ("soccerfans", "include", {})
 
 
-def _aff(topic: str, threshold: str = "0.5", *, exclude: bool = False) -> tuple:
+def AFF(topic: str, threshold: str = "0.5", *, exclude: bool = False) -> tuple:  # noqa: N802
     return ("affinity_to", "exclude" if exclude else "include", {"threshold": threshold, "topic": topic})
 
 
-def _count(*conditions: tuple, group_by: str | None = None) -> dict:
-    return {"read": "count", "group_by": group_by, "conditions": list(conditions)}
+def NEWS(*, exclude: bool = True) -> tuple:  # noqa: N802
+    return ("news_watchers", "exclude" if exclude else "include", {})
 
 
-def _members(*conditions: tuple) -> dict:
-    return {"read": "members", "group_by": None, "conditions": list(conditions)}
-
-
-# (sentence, expected) — expected is either a shape dict or DECLINE.
+# (sentence, expected) — expected is either a shape dict or {"decline": True}.
 CASES: list[tuple[str, dict]] = [
     # --- counts / reads ---
-    ("how many soccermoms interested in jazz", _count(SM, _aff("jazz"))),
-    ("count soccermoms interested in jazz", _count(SM, _aff("jazz"))),
-    ("number of soccermoms interested in jazz", _count(SM, _aff("jazz"))),
-    ("soccermoms interested in jazz", _members(SM, _aff("jazz"))),
-    ("show me soccermoms interested in jazz", _members(SM, _aff("jazz"))),
+    ("how many soccerfans interested in jazz", {"read": "count", "group_by": None, "conditions": [SM(), AFF("jazz")]}),
+    ("count soccerfans interested in jazz", {"read": "count", "group_by": None, "conditions": [SM(), AFF("jazz")]}),
+    ("number of soccerfans interested in jazz", {"read": "count", "group_by": None, "conditions": [SM(), AFF("jazz")]}),
+    ("soccerfans interested in jazz", {"read": "members", "group_by": None, "conditions": [SM(), AFF("jazz")]}),
+    ("show me soccerfans interested in jazz", {"read": "members", "group_by": None, "conditions": [SM(), AFF("jazz")]}),
     # --- punctuation / case / whitespace ---
-    ("How many soccermoms interested in jazz?", _count(SM, _aff("jazz"))),
-    ("SOCCERMOMS INTERESTED IN JAZZ", _members(SM, _aff("jazz"))),
-    ("soccermoms   interested  in   jazz", _members(SM, _aff("jazz"))),
+    ("How many soccerfans interested in jazz?", {"read": "count", "group_by": None, "conditions": [SM(), AFF("jazz")]}),
+    ("SOCCERFANS INTERESTED IN JAZZ", {"read": "members", "group_by": None, "conditions": [SM(), AFF("jazz")]}),
+    ("soccerfans   interested  in   jazz", {"read": "members", "group_by": None, "conditions": [SM(), AFF("jazz")]}),
     # --- singular / filler / member-noun ---
-    ("a soccermom interested in jazz", _members(SM, _aff("jazz"))),
-    ("soccermoms who are interested in jazz", _members(SM, _aff("jazz"))),
-    ("members interested in jazz", _members(_aff("jazz"))),
-    ("how many customers interested in jazz", _count(_aff("jazz"))),
+    ("a soccerfan interested in jazz", {"read": "members", "group_by": None, "conditions": [SM(), AFF("jazz")]}),
+    (
+        "soccerfans who are interested in jazz",
+        {"read": "members", "group_by": None, "conditions": [SM(), AFF("jazz")]},
+    ),
+    ("members interested in jazz", {"read": "members", "group_by": None, "conditions": [AFF("jazz")]}),
+    ("how many customers interested in jazz", {"read": "count", "group_by": None, "conditions": [AFF("jazz")]}),
     # --- values ---
-    ("soccermoms interested in classical music", _members(SM, _aff("classical music"))),
-    ("soccermoms interested in rock", _members(SM, _aff("rock"))),
+    (
+        "soccerfans interested in classical music",
+        {"read": "members", "group_by": None, "conditions": [SM(), AFF("classical music")]},
+    ),
+    ("soccerfans interested in rock", {"read": "members", "group_by": None, "conditions": [SM(), AFF("rock")]}),
     # --- presets ---
-    # "about" is in none of the base lists, so it declines rather than being skipped.
-    ("how many soccermoms are fanatics about jazz", DECLINE),
+    (
+        "how many soccerfans are fanatics about jazz",
+        {"read": "count", "group_by": None, "conditions": [SM(), AFF("jazz", "0.8")]},
+    ),
     # --- negation / exclusion synonyms ---
-    ("soccermoms not interested in jazz", _members(SM, _aff("jazz", exclude=True))),
-    ("soccermoms interested in jazz but not news watchers", _members(SM, _aff("jazz"), NO_NEWS)),
-    ("soccermoms interested in jazz excluding news watchers", _members(SM, _aff("jazz"), NO_NEWS)),
-    ("soccermoms interested in jazz without news watchers", _members(SM, _aff("jazz"), NO_NEWS)),
+    (
+        "soccerfans not interested in jazz",
+        {"read": "members", "group_by": None, "conditions": [SM(), AFF("jazz", exclude=True)]},
+    ),
+    (
+        "soccerfans interested in jazz but not news watchers",
+        {"read": "members", "group_by": None, "conditions": [SM(), AFF("jazz"), NEWS()]},
+    ),
+    (
+        "soccerfans interested in jazz excluding news watchers",
+        {"read": "members", "group_by": None, "conditions": [SM(), AFF("jazz"), NEWS()]},
+    ),
+    (
+        "soccerfans interested in jazz without news watchers",
+        {"read": "members", "group_by": None, "conditions": [SM(), AFF("jazz"), NEWS()]},
+    ),
     # --- group-by (implies count) + the full stack ---
-    ("soccermoms interested in jazz by region", _count(SM, _aff("jazz"), group_by="region")),
-    ("how many soccermoms are fanatics about jazz but not news watchers by region", DECLINE),  # "about", as above
+    (
+        "soccerfans interested in jazz by region",
+        {"read": "count", "group_by": "region", "conditions": [SM(), AFF("jazz")]},
+    ),
+    (
+        "how many soccerfans are fanatics about jazz but not news watchers by region",
+        {"read": "count", "group_by": "region", "conditions": [SM(), AFF("jazz", "0.8"), NEWS()]},
+    ),
     # --- multi-condition, same metric twice ---
-    ("soccermoms interested in jazz and interested in rock", _members(SM, _aff("jazz"), _aff("rock"))),
+    (
+        "soccerfans interested in jazz and interested in rock",
+        {"read": "members", "group_by": None, "conditions": [SM(), AFF("jazz"), AFF("rock")]},
+    ),
     # --- declines (out of scope, by design) ---
-    ("soccermoms interested in jazz or rock", DECLINE),
-    ("top 10 soccermoms interested in jazz", DECLINE),
-    ("soccermoms more interested in jazz than rock", DECLINE),
-    ("soccermoms interested in jazz and rock", DECLINE),  # elided predicate
-    ("soccermoms that like jazz", DECLINE),  # unregistered synonym
-    ("widgets shipped last quarter", DECLINE),  # unknown metric
-    ("soccermoms interested in", DECLINE),  # value expected, none
-    ("", DECLINE),
+    ("soccerfans interested in jazz or rock", {"decline": True}),
+    ("top 10 soccerfans interested in jazz", {"decline": True}),
+    ("soccerfans more interested in jazz than rock", {"decline": True}),
+    ("soccerfans interested in jazz and rock", {"decline": True}),  # elided predicate
+    ("soccerfans that like jazz", {"decline": True}),  # unregistered synonym
+    ("widgets shipped last quarter", {"decline": True}),  # unknown metric
+    ("soccerfans interested in", {"decline": True}),  # value expected, none
+    ("", {"decline": True}),
 ]
 
 
@@ -146,13 +171,14 @@ def test_matcher_corpus(sentence: str, expected: dict) -> None:
 
 # ── Generative: templates × values, assert invariants (not hand-picked) ─────
 
-_SUBJECTS = ["soccermoms", "a soccermom", "members", "people", "customers"]
+_SUBJECTS = ["soccerfans", "a soccerfan", "members", "people", "customers"]
 _VALUES = ["jazz", "rock", "opera", "classical music"]
 _RESOLVE_TEMPLATES = [
     "{s} interested in {v}",
     "how many {s} interested in {v}",
     "count {s} interested in {v}",
     "show me {s} interested in {v}",
+    "{s} fanatics about {v}",
     "{s} interested in {v} by region",
     "{s} interested in {v} but not news watchers",
 ]
@@ -171,18 +197,6 @@ def test_generated_sentences_resolve_and_compose(tmpl: str, subject: str, value:
     composed = compose(result)
     assert isinstance(composed, ComposeOk), f"{sentence!r} -> {composed!r}"
     assert len(sqlglot.parse(composed.sql, read="trino")) == 1
-
-
-# "about" is in none of the base lists: the matcher declines it rather than skip it.
-_UNREAD_TEMPLATES = ["{s} fanatics about {v}"]
-
-
-@pytest.mark.parametrize("tmpl", _UNREAD_TEMPLATES)
-@pytest.mark.parametrize("subject", _SUBJECTS)
-@pytest.mark.parametrize("value", _VALUES)
-def test_generated_sentences_with_an_unlisted_word_decline(tmpl: str, subject: str, value: str) -> None:
-    sentence = tmpl.format(s=subject, v=value)
-    assert isinstance(match(sentence, _registry()), MatchDecline), f"{sentence!r} should decline"
 
 
 _DECLINE_TEMPLATES = [

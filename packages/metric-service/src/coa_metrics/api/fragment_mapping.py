@@ -1,11 +1,17 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Mapping between the Smithy-generated fragment models and the storage dataclasses.
+"""Mapping between the generated fragment contract and the storage dataclasses.
 
-Enum values travel UPPER on the wire and are stored lower-case to match the compute-layer
-vocabulary. Scalar values (parameter defaults, filter literals, preset bindings) are carried
-through as strings; the compute layer coerces them to their declared types.
+The Smithy-generated request/response models (`coa_control_plane_server.models`)
+and the Neptune storage dataclasses (`coa_metrics.neptune_client`) are separate
+bounded contexts. This module is the single place they translate — so the three
+write handlers (create / update / validate) don't each re-implement the mapping.
+
+Enum values travel UPPER on the wire (Smithy idiom) and are stored lower-case to
+match the compute-layer vocabulary. Scalar values (parameter defaults, filter
+literals, preset bindings) are carried through as strings; the compute layer
+coerces them to their declared types when it builds the composer's metric.
 """
 
 from __future__ import annotations
@@ -13,17 +19,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from coa_common.fragment_contract import (
-    AGGREGATIONS,
-    FILTER_OPERATORS,
-    JOIN_RELATIONSHIPS,
-    STORED_PARAMETER_TYPES,
     Filter,
     FragmentSpec,
     Join,
     JoinOn,
     MetricMeasure,
     MetricParameter,
-    storage_enum,
 )
 
 if TYPE_CHECKING:
@@ -32,6 +33,14 @@ if TYPE_CHECKING:
     from coa_control_plane_server.models.metric_join import MetricJoin as MetricJoinRequest
     from coa_control_plane_server.models.metric_measure import MetricMeasure as MetricMeasureRequest
     from coa_control_plane_server.models.metric_parameter import MetricParameter as MetricParameterRequest
+
+
+def _enum_value(value: Any) -> str:
+    """Return a Smithy enum's string value (``member.value`` or the bare string)."""
+    return value.value if hasattr(value, "value") else str(value)
+
+
+# ── Request (generated) → storage dataclass ─────────────────────────────
 
 
 def fragment_from_request(fragment: FragmentSpecRequest | None) -> FragmentSpec | None:
@@ -57,25 +66,18 @@ def _join_from_request(j: MetricJoinRequest) -> Join:
         table=j.table,
         alias=j.alias,
         on=[JoinOn(left=o.left, right=o.right) for o in j.on],
-        relationship=storage_enum(j.relationship.lower(), JOIN_RELATIONSHIPS, "join relationship")
-        if j.relationship
-        else "one_to_many",
+        relationship=_enum_value(j.relationship).lower() if j.relationship else "one_to_many",
     )
 
 
 def _filter_from_request(f: MetricFilterRequest) -> Filter:
-    return Filter(
-        column=f.column,
-        op=storage_enum(f.op.lower(), FILTER_OPERATORS, "filter operator"),
-        param=f.param,
-        value=f.value,
-    )
+    return Filter(column=f.column, op=_enum_value(f.op).lower(), param=f.param, value=f.value)
 
 
 def _param_from_request(p: MetricParameterRequest) -> MetricParameter:
     return MetricParameter(
         name=p.name,
-        type=storage_enum(p.type.lower(), STORED_PARAMETER_TYPES, "parameter type"),
+        type=_enum_value(p.type).lower(),
         default=p.default_value,
         minimum=p.minimum,
         maximum=p.maximum,
@@ -88,12 +90,15 @@ def _param_from_request(p: MetricParameterRequest) -> MetricParameter:
 def _measure_from_request(m: MetricMeasureRequest) -> MetricMeasure:
     return MetricMeasure(
         name=m.name,
-        agg=storage_enum(m.agg.lower(), AGGREGATIONS, "aggregation"),
+        agg=_enum_value(m.agg).lower(),
         joins=[_join_from_request(j) for j in m.joins or []],
         column=m.column or "",
         parameters=[_param_from_request(p) for p in m.parameters or []],
         filters=[_filter_from_request(f) for f in m.filters or []],
     )
+
+
+# ── Storage dataclass → response dict (camelCase, UPPER enums) ───────────
 
 
 def fragment_to_dict(fragment: FragmentSpec | None) -> dict[str, Any] | None:

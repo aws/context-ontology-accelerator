@@ -90,10 +90,7 @@ def test_the_store_still_answers_with_the_datasets_prefixes() -> None:
 
 @pytest.mark.parametrize("attempt", range(2))
 def test_store_queries_beside_guard_parses_leave_the_grammar_whole(attempt: int) -> None:
-    # The generated Smithy servers too: evaluate_metrics imports their models, which an installed copy may predate.
-    paths = sorted(
-        [*ROOT.glob("libs/*/src"), *ROOT.glob("packages/*/src"), *ROOT.glob("smithy-generated/*-python-server")]
-    )
+    paths = sorted([*ROOT.glob("libs/*/src"), *ROOT.glob("packages/*/src")])
     done = subprocess.run(
         [sys.executable, "-I", "-B", "-W", "ignore", "-c", RACE, str(ROOT), *map(str, paths)],
         capture_output=True,

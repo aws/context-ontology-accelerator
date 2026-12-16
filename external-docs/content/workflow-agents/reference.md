@@ -1193,7 +1193,7 @@ Takes the same arguments as `create_metric`. Problems come back as findings, not
 - `unit` (string, optional): E.g. `USD`.
 - `return_type` (string, optional): E.g. `decimal`.
 - `ai_context` (object, optional): `{"synonyms": [...], "instructions": "...", "examples": [...]}`.
-- `ontology_concepts` (array, optional): Ontology class labels or URIs it relates to.
+- `ontology_concepts` (array, optional): Ontology class labels, synonyms (skos:altLabel, skos:prefLabel) or URIs it relates to.
 
 **Returns**
 
@@ -1217,7 +1217,7 @@ The data source must be `APPROVED`. COA rejects SQL that is not a complete read-
 - `unit` (string, optional): E.g. `USD`.
 - `return_type` (string, optional): E.g. `decimal`.
 - `ai_context` (object, optional): `{"synonyms": [...], "instructions": "...", "examples": [...]}`.
-- `ontology_concepts` (array, optional): Ontology class labels or URIs it relates to.
+- `ontology_concepts` (array, optional): Ontology class labels, synonyms (skos:altLabel, skos:prefLabel) or URIs it relates to.
 
 **Returns**
 

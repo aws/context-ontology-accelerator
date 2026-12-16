@@ -31,24 +31,28 @@ from coa_common.governed_model.refusals import (
 )
 from coa_common.governed_model.segments import Parameter, Segment
 from coa_common.governed_model.sparql_text import render_sparql
+from coa_common.settings import env_count
 
 from coa_metrics.api.graph_contract import (
     _BINDINGS,
     _EXECUTED_STAGES,
     _GRAPH_DATATYPES,
     CATALOG_FILES,
+    DEFAULT_MAX_MEMBERS,
     EXECUTOR_FILE,
     INCOHERENT_METADATA,
     INCOMPATIBLE_MEMBER,
+    MAX_MEMBERS_SETTING,
     MISSING_DECLARATION,
     PROFILE,
-    REGISTERED_MAX_ROWS,
     REGISTERED_MAX_SEGMENTS,
     REGISTERED_TIMEOUT_SECONDS,
     RENDERABLE_DIRECTION,
     GraphFiles,
     GraphRouteUnavailable,
 )
+
+RDF_TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
 
 
 def _measures(catalog: Catalog, namespace: str, entity_name: str) -> dict[str, Any] | None:
@@ -275,6 +279,23 @@ def prototype_measures(
     return out
 
 
+def registered_max_rows() -> int:
+    """The most members a members read returns: ``METRIC_GRAPH_MAX_MEMBERS``, below the executor's row cap.
+
+    A members read asks for one row past it to tell a complete answer from a refused one, so it stays at least one
+    under ``COA_GRAPH_ROW_CAP``.
+    """
+    executor = importlib.import_module("coa_metric_graph.neptune_executor")  # bundled in the metric Lambda
+    try:
+        cap = executor.parsed_row_cap(os.environ.get(executor.ROW_CAP_ENV))
+    except executor.NeptuneConfigError as exc:  # the seam is unusable, not a 500
+        raise GraphRouteUnavailable(str(exc)) from exc
+    if cap < 2:  # one member and the row past it must both fit
+        raise GraphRouteUnavailable(f"{executor.ROW_CAP_ENV} must be at least 2 for members reads")
+    wanted = env_count(MAX_MEMBERS_SETTING, DEFAULT_MAX_MEMBERS) or DEFAULT_MAX_MEMBERS
+    return max(1, min(wanted, cap - 1))
+
+
 def registered_files(
     item: dict[str, Any],
     config: Any,
@@ -287,20 +308,19 @@ def registered_files(
 ) -> GraphFiles | None:
     """The deployed route's files for a usable registered graph source (``usable_config``).
 
-    The source policy (graph, allowed predicates, predicate policy) is the registration's; the segments are filled
+    The source policy (graph, predicate policy) is the registration's; the segments are filled
     in from the store by ``stored_files``. None when the entity is not a graph entity: the call is then refused as
     before.
     """
     measures = _measures(catalog, namespace, entity_name)
     if measures is None:
         return None
-    source_id, graph, allowed = item["sourceId"], config.data_named_graph, list(config.allowed_predicates)
-    listed = ", ".join(f"<{p}>" for p in allowed)
+    source_id, graph = item["sourceId"], config.data_named_graph
     members = (
         f"SELECT DISTINCT ?member WHERE {{ GRAPH <{graph}> {{ ?member ?predicate ?object . "
-        f"FILTER (?predicate IN ({listed})) }} }}"
+        f"FILTER (?predicate IN (<{RDF_TYPE}>)) }} }}"
     )
-    extension = {**PROFILE, "source": {"id": source_id, "graph": graph, "allowedPredicates": allowed}, "metrics": []}
+    extension = {**PROFILE, "source": {"id": source_id, "graph": graph}, "metrics": []}
     envelope = {
         "version": "0.2.0.dev0",
         "name": namespace,
@@ -314,8 +334,7 @@ def registered_files(
     source = {
         "dataset_path": "registered.trig",  # the deployed executor reads Neptune; the loader wants a local file
         "graph": graph,
-        "allowed_predicates": allowed,
-        "max_rows": REGISTERED_MAX_ROWS,
+        "max_rows": registered_max_rows(),
         "timeout_seconds": timeout_s,
         "predicate_policy": policy,
     }
@@ -399,11 +418,10 @@ def _admissible(metrics: list[dict[str, Any]], source: dict[str, Any]) -> list[d
         refusal = importlib.import_module("coa_metric_graph.models").AdmissionError
     except ImportError:
         return metrics
-    allowed = set(source["allowedPredicates"])
     retained = []
     for item in metrics:
         try:
-            admission.metric(item, source["id"], allowed)
+            admission.metric(item, source["id"])
         except refusal:
             continue
         retained.append(item)
@@ -419,7 +437,7 @@ def stored_catalog_text(
 ) -> str:
     """The bundled catalog with its segments replaced by the namespace's stored graph segments.
 
-    The bundled file keeps what the store does not hold: the source (graph, allowed predicates) and the member
+    The bundled file keeps what the store does not hold: the source (its named graph) and the member
     dataset. Every segment the prototype compiles is then the one EvaluateMetrics bound. ``extra``
     adds the segments of the call's metric filters, each under its request's private name (``metric_filters``).
     An unscoped catalog omits stored segments the engine refuses. A scoped call keeps each named segment so the
@@ -458,9 +476,8 @@ def _member_query(payload: dict[str, Any]) -> str | None:
     except ImportError:
         return None
     source = payload["source"]
-    allowed = set(source["allowedPredicates"])
     try:
-        admitted = tuple(admission.metric(m, source["id"], allowed) for m in payload["metrics"])
+        admitted = tuple(admission.metric(m, source["id"]) for m in payload["metrics"])
         anchors = sorted(str(a) for a in metadata.anchors(admitted))
     except refusal:  # the runtime re-admits the catalog and answers the typed refusal
         return None
@@ -637,7 +654,10 @@ def to_wire(answer: dict[str, Any]) -> dict[str, Any]:
     """The prototype's answer in the EvaluateMetrics output shape."""
     if answer.get("status") != "ok":
         executed = 1 if answer.get("stage") in _EXECUTED_STAGES else 0
-        return {"status": "refused", "code": answer.get("code", ""), "answerExecutions": executed}
+        message = answer.get("message")
+        # The compiler's reason for a refusal before execution; an engine failure's text can carry the engine's reply.
+        reason = {"message": message} if not executed and isinstance(message, str) and message else {}
+        return {"status": "refused", "code": answer.get("code", ""), **reason, "answerExecutions": executed}
     body: dict[str, Any] = {"status": "ok"}
     body.update({k: answer[k] for k in ("value", "groups", "members", "overlap", "grain") if k in answer})
     if "resolved_range" in answer:

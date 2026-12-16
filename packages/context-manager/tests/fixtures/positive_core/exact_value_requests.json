@@ -1,0 +1,1052 @@
+{
+    "provenance": {
+        "source_commit": "fd42fc5bd660fcf97cf058f3d564cbfb88447784",
+        "source_paths": [
+            "packages/context-manager/tests/fixtures/positive_core/request_input.json",
+            "packages/context-manager/tests/fixtures/positive_core/acceptance_cases.json",
+            "packages/context-manager/tests/fixtures/positive_core/request_adapter.py",
+            "packages/context-manager/tests/integ/positive_core/test_composer_sqlite.py",
+            "packages/context-manager/tests/unit/positive_core/test_metric_types.py",
+            "packages/context-manager/src/coa_serve/tier1/_composer_values.py"
+        ],
+        "source_sha256": {
+            "packages/context-manager/tests/fixtures/positive_core/request_input.json": "9d10cfaffe2c22ef442f7806467f17c324be4706b485f56a721586764434abe6",
+            "packages/context-manager/tests/fixtures/positive_core/acceptance_cases.json": "d28c837ddd31e64c96b8f5bda281052bdf99f4b1143c1dbbaf1410a3181f2527",
+            "packages/context-manager/tests/fixtures/positive_core/request_adapter.py": "43358e86a9aac9a9259a858c7605a4b2c30e270340aa85dcf10c3070792d4a29",
+            "packages/context-manager/tests/integ/positive_core/test_composer_sqlite.py": "adf477b3f45195feb9762759121e57249c7aabe24749043b41b10b9bcbbb3756",
+            "packages/context-manager/tests/unit/positive_core/test_metric_types.py": "288d51ed0ffdc2f1258713fc2fd7a2495f2b82edc34b463b88e8b71ab74a4006",
+            "packages/context-manager/src/coa_serve/tier1/_composer_values.py": "ff6b36ce86d079818ff2597cb6e65d4ad789323e6fdec2f8f1d2616107df6ba7"
+        },
+        "selected_case_ids": [
+            "case_18",
+            "case_20",
+            "case_22",
+            "case_24",
+            "case_26",
+            "case_27",
+            "case_28",
+            "case_29",
+            "case_31",
+            "case_32",
+            "case_34",
+            "case_37",
+            "case_39",
+            "case_40",
+            "case_42",
+            "case_43",
+            "case_44",
+            "case_46",
+            "case_49",
+            "case_50",
+            "case_51",
+            "case_53",
+            "case_55",
+            "case_58",
+            "case_59",
+            "case_61",
+            "case_62",
+            "case_63",
+            "case_64",
+            "case_69",
+            "case_70",
+            "case_73"
+        ],
+        "selection_rule": "Cases of pack 1 (parameter admission) of fd42fc5 request_input.json whose outcome turns on exact numeric handling of a NUMBER value: numeric-string grammar vs JSON numbers, bool-as-number, NaN/Infinity/overflow, inclusive bounds compared exactly at the edge, governed defaults/presets/bounds checked as exact decimals, and preset/caller equality as exact decimals. Excluded: cases whose expected code exists only in the retired helper (PROFILE_UNSUPPORTED_MEANING, incompatible_source, incompatible_space, unsupported_dependency; none is exact-value), and non-numeric cases (enum/entity/injection/identity/unknown preset/dimension). Floats in the carriers are kept as their exact JSON tokens and must be read with json.loads(parse_float=Decimal) (O-A1); case_43 is the JSON number 1e999 and case_27 the JSON number 40.0. Native mapping drops the retired-only carrier fields source_id, space_id, member_key, dependencies and bridge (all at their default or matching values for the selected cases); rows are compared by value, not by the retired count column label.",
+        "source_pack_index": 1,
+        "expectations": "packages/context-manager/tests/fixtures/positive_core/acceptance_cases.json (kept at HEAD, byte-identical to fd42fc5bd660fcf97cf058f3d564cbfb88447784)"
+    },
+    "schema_version": 2,
+    "packs": [
+        {
+            "name": "pack_02",
+            "data_source": {"setup_sql_sha256": "df10dc5b0f0390624c0a10699a5baf1ae02bf95eaef878fff0536f944582b7f7"},
+            "catalog": {
+                "member_spaces": {
+                    "members_space": {
+                        "_type": "MemberSpace",
+                        "source_table": "members",
+                        "member_key": "m.member_id",
+                        "dimensions": {"segment": "m.segment"},
+                        "dimension_joins": {},
+                        "subject": ["members"],
+                        "numeric": [],
+                        "source_id": "df10dc5b0f0390624c0a10699a5baf1ae02bf95eaef878fff0536f944582b7f7",
+                        "space_id": "members_space"
+                    }
+                },
+                "fragments": {
+                    "frg_06": {
+                        "_type": "FragmentMetric",
+                        "name": "frg_06",
+                        "joins": [
+                            {
+                                "_type": "Join",
+                                "table": "purchases",
+                                "alias": "p",
+                                "on": [{"_type": "JoinOn", "left": "p.member_id", "right": "m.member_id"}],
+                                "relationship": "one_to_many"
+                            }
+                        ],
+                        "filters": [
+                            {"_type": "Filter", "column": "p.amount", "op": "gte", "param": "min_amount", "value": null}
+                        ],
+                        "parameters": {
+                            "min_amount": {
+                                "_type": "MetricParameter",
+                                "name": "min_amount",
+                                "type": "number",
+                                "default": 20,
+                                "minimum": 10,
+                                "maximum": 40,
+                                "allowed_values": [],
+                                "entity_class": ""
+                            }
+                        },
+                        "presets": {"huge": {"min_amount": 99}},
+                        "measures": {},
+                        "source_id": "df10dc5b0f0390624c0a10699a5baf1ae02bf95eaef878fff0536f944582b7f7",
+                        "space_id": "members_space",
+                        "member_key": "m.member_id",
+                        "dependencies": []
+                    },
+                    "frg_08": {
+                        "_type": "FragmentMetric",
+                        "name": "frg_08",
+                        "joins": [
+                            {
+                                "_type": "Join",
+                                "table": "purchases",
+                                "alias": "p",
+                                "on": [{"_type": "JoinOn", "left": "p.member_id", "right": "m.member_id"}],
+                                "relationship": "one_to_many"
+                            }
+                        ],
+                        "filters": [
+                            {"_type": "Filter", "column": "p.amount", "op": "gte", "param": "min_amount", "value": null}
+                        ],
+                        "parameters": {
+                            "min_amount": {
+                                "_type": "MetricParameter",
+                                "name": "min_amount",
+                                "type": "number",
+                                "default": 50,
+                                "minimum": 10,
+                                "maximum": 40,
+                                "allowed_values": [],
+                                "entity_class": ""
+                            }
+                        },
+                        "presets": {},
+                        "measures": {},
+                        "source_id": "df10dc5b0f0390624c0a10699a5baf1ae02bf95eaef878fff0536f944582b7f7",
+                        "space_id": "members_space",
+                        "member_key": "m.member_id",
+                        "dependencies": []
+                    },
+                    "frg_10": {
+                        "_type": "FragmentMetric",
+                        "name": "frg_10",
+                        "joins": [
+                            {
+                                "_type": "Join",
+                                "table": "purchases",
+                                "alias": "p",
+                                "on": [{"_type": "JoinOn", "left": "p.member_id", "right": "m.member_id"}],
+                                "relationship": "one_to_many"
+                            }
+                        ],
+                        "filters": [
+                            {"_type": "Filter", "column": "p.amount", "op": "gte", "param": "min_amount", "value": null}
+                        ],
+                        "parameters": {
+                            "min_amount": {
+                                "_type": "MetricParameter",
+                                "name": "min_amount",
+                                "type": "number",
+                                "default": 20,
+                                "minimum": 40,
+                                "maximum": 10,
+                                "allowed_values": [],
+                                "entity_class": ""
+                            }
+                        },
+                        "presets": {},
+                        "measures": {},
+                        "source_id": "df10dc5b0f0390624c0a10699a5baf1ae02bf95eaef878fff0536f944582b7f7",
+                        "space_id": "members_space",
+                        "member_key": "m.member_id",
+                        "dependencies": []
+                    },
+                    "frg_11": {
+                        "_type": "FragmentMetric",
+                        "name": "frg_11",
+                        "joins": [
+                            {
+                                "_type": "Join",
+                                "table": "purchases",
+                                "alias": "p",
+                                "on": [{"_type": "JoinOn", "left": "p.member_id", "right": "m.member_id"}],
+                                "relationship": "one_to_many"
+                            }
+                        ],
+                        "filters": [
+                            {"_type": "Filter", "column": "p.amount", "op": "gte", "param": "min_amount", "value": null}
+                        ],
+                        "parameters": {
+                            "min_amount": {
+                                "_type": "MetricParameter",
+                                "name": "min_amount",
+                                "type": "number",
+                                "default": 20,
+                                "minimum": 10,
+                                "maximum": 40,
+                                "allowed_values": [],
+                                "entity_class": ""
+                            }
+                        },
+                        "presets": {"big_spender": {"min_amount": 40}, "any_spender": {"min_amount": 10}},
+                        "measures": {},
+                        "source_id": "df10dc5b0f0390624c0a10699a5baf1ae02bf95eaef878fff0536f944582b7f7",
+                        "space_id": "members_space",
+                        "member_key": "m.member_id",
+                        "dependencies": []
+                    }
+                }
+            },
+            "requests": [
+                {
+                    "id": "case_18",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {"min_amount": "30\n"},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_20",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {"min_amount": 40},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_22",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {"min_amount": "41"},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_24",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_06",
+                                "params": {},
+                                "polarity": "include",
+                                "preset": "huge"
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_26",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {"min_amount": "0x1E"},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_27",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {"min_amount": 40.0},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_28",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {"min_amount": "Infinity"},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_29",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {"min_amount": "true"},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_31",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {},
+                                "polarity": "include",
+                                "preset": "big_spender"
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_32",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {"min_amount": " 30"},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_34",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {"min_amount": 41},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_37",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {"min_amount": 9},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_39",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {"min_amount": 20},
+                                "polarity": "include",
+                                "preset": "big_spender"
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_40",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {"min_amount": true},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_42",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {"min_amount": "30"},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_43",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {"min_amount": 1e999},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_44",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {"min_amount": ".4e2"},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_46",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {"min_amount": "030"},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_49",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {"min_amount": "300e-1"},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_50",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {"min_amount": "3E+1"},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_51",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {"min_amount": "1_000"},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_53",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {"min_amount": 10},
+                                "polarity": "include",
+                                "preset": "any_spender"
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_55",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_08",
+                                "params": {"min_amount": 20},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_58",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {"min_amount": "40.0000000000000000001"},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_59",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {"min_amount": "30 OR 1=1"},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_61",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {"min_amount": "30."},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_62",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {"min_amount": "+30"},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_63",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {"min_amount": 10},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_64",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_08",
+                                "params": {},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_69",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_10",
+                                "params": {},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_70",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {"min_amount": "-30"},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                },
+                {
+                    "id": "case_73",
+                    "typed_input": {
+                        "_type": "ResolvedCall",
+                        "space": "members_space",
+                        "conditions": [
+                            {
+                                "_type": "Condition",
+                                "metric": "frg_11",
+                                "params": {"min_amount": "NaN"},
+                                "polarity": "include",
+                                "preset": null
+                            }
+                        ],
+                        "read": "count",
+                        "measure": null,
+                        "measure_params": {},
+                        "group_by": null,
+                        "bridge": {
+                            "group_universe": "qualifying_members",
+                            "correlation": [],
+                            "additional_measures": [],
+                            "aggregation_policy": "fact_grain"
+                        }
+                    }
+                }
+            ]
+        }
+    ]
+}

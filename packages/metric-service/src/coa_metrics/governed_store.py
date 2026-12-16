@@ -14,6 +14,14 @@ fragment and target metrics are never ``GovernedMetric`` classes, so ListMetrics
 
 A metric only main wrote keeps its metric-store subject until it is edited: the edit adopts it under
 ``metric_store_id`` (migrate-on-edit), guarded on the subject as it was read (``adopting``).
+
+Envelopes, revisions, the catalog revision and flush markers live in the namespace's envelope graph
+(``coa_common.constants.governed_envelope_graph``), apart from the ontology graph; that graph holds only main's
+metric-store subjects (a sqlStatement metric's projection). An earlier release wrote them into the ontology graph:
+``move_envelopes_to_envelope_graph`` copies them across, once, when a namespace is first loaded.
+
+``DualReader`` reads what the governed writer did not write: metrics stored by main (legacy triples) and raw
+``fragmentSpec`` literals. A corrupt literal is listed with ``corrupt_record`` and never dropped.
 """
 
 from __future__ import annotations
@@ -22,15 +30,22 @@ import json
 import random
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, fields
 from typing import Any
 
 import structlog
 from coa_common.fragment_contract import FragmentSpec
 from coa_common.governed_model.catalog import Catalog
+from coa_common.governed_model.fragment_reader import ReadResult, read_fragment_records
 from coa_common.governed_model.ids import derived_ulid
-from coa_common.governed_model.metrics import canonical_metric_request
+from coa_common.governed_model.metrics import (
+    SqlStatementMeasure,
+    canonical_metric_request,
+    decode_metric,
+    encode_metric,
+)
 from coa_common.governed_model.refusals import (
     CORRUPT_RECORD,
     DUPLICATE_NAME,
@@ -43,6 +58,7 @@ from coa_common.governed_model.store import EnvelopeStore, Key, Stored
 from coa_common.read_deadline import check_read_deadline
 
 from coa_metrics import neptune_client as nc
+from coa_metrics import term_matching  # noqa: F401  (registers the matcher's word comparison for the write checks)
 
 logger = structlog.get_logger(__name__)
 
@@ -54,6 +70,7 @@ REVISION = nc.COA_VOCAB + "revision"
 DIGEST = nc.COA_VOCAB + "revisionDigest"
 GOVERNED_OBJECT = nc.COA_VOCAB + "GovernedObject"
 GOVERNED_REVISION = nc.COA_VOCAB + "GovernedRevision"
+FRAGMENT_SPEC = nc.COA_VOCAB + "fragmentSpec"
 CATALOG_REVISION = nc.COA_VOCAB + "catalogRevision"
 FLUSH_TOKEN = nc.COA_VOCAB + "flushToken"
 _TYPE = nc.RDF + "type"
@@ -153,6 +170,35 @@ def _update_retrying(update: str) -> None:
             time.sleep(random.uniform(0.02, 0.1) * (attempt + 1))  # noqa: S311  jitter, not security
 
 
+def move_envelopes_to_envelope_graph(namespace: str) -> bool:
+    """Copy the envelopes an earlier release wrote into the ontology graph to the envelope graph; True when it did.
+
+    That release wrote the envelopes, revision records, catalog revision and flush markers into the namespace's
+    ontology graph, which ontology reads can reach, and read them back there; this one keeps them in the envelope
+    graph alone. A namespace the envelope graph has no catalog revision for, and whose ontology graph holds governed
+    objects, is one it never wrote: its governed subjects are moved, in one update (one transaction), so nothing
+    is half moved and a second writer finds nothing left to move. Main's metric subjects stay where they are.
+
+    Raises:
+        Exception: the transport's, when the read or the update fails: the store must not read as empty, or a write
+            would start a catalog beside the unmoved one and strand it.
+    """
+    old, new = nc._iri(nc._named_graph(namespace)), _envelope_graph(namespace)
+    held = nc._sparql_query(f"ASK {{ GRAPH {old} {{ ?s {nc._iri(_TYPE)} {nc._iri(GOVERNED_OBJECT)} }} }}")
+    if not held.get("boolean"):
+        return False
+    prefix = f"{nc.COA}{namespace}:governed"
+    catalog = nc._iri(_catalog_subject(namespace))
+    _update_retrying(
+        f"DELETE {{ GRAPH {old} {{ ?s ?p ?o }} }} INSERT {{ GRAPH {new} {{ ?s ?p ?o }} }} WHERE {{ "
+        f"GRAPH {old} {{ ?s ?p ?o FILTER(STRSTARTS(STR(?s), {nc._literal(prefix + ':')}) "
+        f"|| STRSTARTS(STR(?s), {nc._literal(prefix + 'Catalog')})) }} "
+        f"FILTER NOT EXISTS {{ GRAPH {new} {{ {catalog} {nc._iri(CATALOG_REVISION)} ?r }} }} }}"
+    )
+    logger.info("governed_envelopes_moved_to_envelope_graph", namespace=namespace)
+    return True
+
+
 def _guarded_delete(graph: str, subject: str, guard: str) -> str:
     return f"DELETE {{ GRAPH {graph} {{ {subject} ?p ?o }} }} WHERE {{ {guard} GRAPH {graph} {{ {subject} ?p ?o }} }}"
 
@@ -250,6 +296,12 @@ class NeptuneEnvelopeStore(EnvelopeStore):
     def _load(self, namespace: str) -> None:
         """Read every governed subject; one that is incomplete, repeated or ill-typed is kept as corrupt."""
         self._catalog_revisions[namespace] = self._read_catalog_revision(namespace)
+        if (
+            self._catalog_revisions[namespace] is None
+            and namespace not in self._catalog_corrupt
+            and move_envelopes_to_envelope_graph(namespace)
+        ):
+            self._catalog_revisions[namespace] = self._read_catalog_revision(namespace)
         check_read_deadline()
         prefix = f"{nc.COA}{namespace}:governed:"
         scope = ""
@@ -959,3 +1011,135 @@ def delete_metric_envelopes(catalog: Catalog, namespace: str, names: set[str], b
     for start in range(0, len(keys), size):  # each batch is its own change and its own update
         catalog.delete_all(namespace, keys[start : start + size], tolerate_existing=True)
     return {name for name, _ in found}
+
+
+class DualReader:
+    """Reads the records the governed writer did not write: main's legacy metrics and raw fragment literals."""
+
+    def __init__(self, namespace: str) -> None:
+        """Read from ``namespace``'s governed-metrics graph."""
+        self.namespace = namespace
+
+    def legacy_metrics(self) -> list[nc.MetricDefinition]:
+        """Every metric main's reader serves, by name."""
+        client = nc.MetricNeptuneClient()
+        return sorted(client.list_metrics(self.namespace, limit=10_000), key=lambda m: m.name)
+
+    def fragment_records(self, names: set[str] | None = None) -> list[ReadResult]:
+        """Every stored fragmentSpec literal, readable or flagged corrupt (never dropped); only ``names`` when given.
+
+        The names are filtered before any literal is parsed, so a record outside them is never read as a fragment.
+        """
+        graph = nc._iri(nc._named_graph(self.namespace))
+        rows = _bindings(f"""SELECT ?s ?spec ?ds ?table WHERE {{ GRAPH {graph} {{
+            ?s {nc._iri(FRAGMENT_SPEC)} ?spec .
+            OPTIONAL {{ ?s {nc._iri(nc.COA_VOCAB + "dataSourceId")} ?ds }}
+            OPTIONAL {{ ?s {nc._iri(nc.COA_VOCAB + "sourceTable")} ?table }} }} }} ORDER BY ?s""")
+        raw = []
+        for row in rows:
+            entry = {"name": row["s"]["value"].rsplit(":", 1)[-1], "fragmentSpec": row["spec"]["value"]}
+            if names is not None and entry["name"] not in names:
+                continue
+            entry.update(
+                {k: row[v]["value"] for k, v in (("dataSourceId", "ds"), ("sourceTable", "table")) if v in row}
+            )
+            raw.append(entry)
+        return read_fragment_records(raw)
+
+
+@dataclass(frozen=True)
+class AdoptionRow:
+    """What adoption did with one metric main wrote: ``adopted``, ``already_governed`` or ``refused``."""
+
+    name: str
+    status: str
+    code: str | None = None
+    reason: str | None = None
+
+
+def _refuse_unless_served_unchanged(metric: nc.MetricDefinition, request: dict[str, Any]) -> None:
+    """Adoption may not change what main serves, and so what Tier 1 executes; refuse naming what differs."""
+    if metric.fragment is not None:
+        raise ModelError(UNSUPPORTED_KIND, f"metric {metric.name!r} is a fragment metric; it does not adopt as SQL")
+    governed = decode_metric(request, "adoption", (metric.defined_by or "", ""))
+    measure = governed.measure
+    if not isinstance(measure, SqlStatementMeasure):
+        raise ModelError(UNSUPPORTED_KIND, f"metric {metric.name!r} does not adopt as a sqlStatement metric")
+    projection = {
+        "expressionDialects": [{"dialect": d, "expression": e} for d, e in measure.dialects],
+        "dataSourceId": measure.data_source_id,
+        "sourceTable": measure.source_table,
+    }
+    served = served_definition(metric.name, encode_metric(governed), projection, metric.defined_by or None)
+    changed = [f.name for f in fields(nc.MetricDefinition) if getattr(served, f.name) != getattr(metric, f.name)]
+    if changed:
+        raise ModelError(UNSUPPORTED_KIND, f"adopting {metric.name!r} would change what main serves: {changed}")
+
+
+def _adopt_one(
+    catalog: Catalog,
+    store: NeptuneEnvelopeStore,
+    namespace: str,
+    name: str,
+    adopter: tuple[str, Callable[[], str] | None],
+) -> AdoptionRow:
+    """Adopt one main metric from a single snapshot of its subject, guarded on that snapshot."""
+    principal, new_id = adopter
+    try:
+        snapshot = store.main_subject(namespace, name)
+        if not snapshot:
+            raise ModelError(REVISION_CONFLICT, f"main's metric {name!r} was deleted after it was listed")
+        metric = nc.MetricNeptuneClient()._parse_metric(name, snapshot)
+        request = governed_request(metric)
+        _refuse_unless_served_unchanged(metric, request)
+        with store.adopting(namespace, name, snapshot), catalog.tolerating_ambiguity():  # main already serves it
+            metric_id = new_id() if new_id is not None else metric_store_id(namespace, name)
+            catalog.create_metric(
+                namespace, request, metric.defined_by or "", metric_id=metric_id, updated_by=principal
+            )
+    except ModelError as error:
+        return AdoptionRow(name, "refused", error.code, error.message)
+    return AdoptionRow(name, "adopted")
+
+
+def adopt_main_metrics(
+    catalog: Catalog, namespace: str, principal: str, new_id: Callable[[], str] | None = None
+) -> list[AdoptionRow]:
+    """Explicitly migrate every metric main wrote into a governed sqlStatement metric (A5, a-M2).
+
+    Each adoption is its own write: main's subject is replaced by the governed projection of the same
+    definition, so main's reader serves what it served before, and ``definedBy`` stays main's author
+    (left unrecorded when main recorded none); ``principal`` is ``updatedBy``. An adoption that would change
+    the served definition (dialect order, a repeated dialect) is refused. Nothing else may land on a
+    main-written subject.
+    The governed metric takes ``metric_store_id`` (as ``migrate_on_edit`` does, so a grant by id keeps meaning the same
+    metric), or ``new_id()`` when given. A metric adoption cannot carry is refused with the reason and left untouched;
+    a re-run is idempotent.
+    """
+    store = catalog.store
+    if not isinstance(store, NeptuneEnvelopeStore):
+        raise ModelError(UNSUPPORTED_KIND, "adoption needs the catalog's Neptune envelope store")
+    governed = {m.name for m in catalog.metrics(namespace) if isinstance(m.measure, SqlStatementMeasure)}
+    rows = []
+    for name in sorted({m.name for m in DualReader(namespace).legacy_metrics()}):
+        if name in governed:
+            rows.append(AdoptionRow(name, "already_governed"))
+            continue
+        rows.append(_adopt_one(catalog, store, namespace, name, (principal, new_id)))
+    return rows
+
+
+def governed_names(catalog: Catalog, namespace: str) -> frozenset[str]:
+    """The names ``catalog``'s governed metrics hold."""
+    return frozenset(
+        str(document.get("name", ""))
+        for row in catalog.listing(namespace)
+        if row.kind == "metric" and row.status == "ok"
+        for document in [catalog.stored_document(namespace, row)]
+        if isinstance(document, dict)
+    )
+
+
+def governed_metric_names(namespace: str) -> frozenset[str]:
+    """The names the namespace's governed metrics hold, read from the governed store itself (not the metric view)."""
+    return governed_names(Catalog(store=NeptuneEnvelopeStore([namespace])), namespace)

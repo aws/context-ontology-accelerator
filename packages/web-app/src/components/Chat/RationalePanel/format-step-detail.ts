@@ -21,6 +21,14 @@ import {
 } from "@components/Chat/shacl-summary";
 
 type DetailRecord = Record<string, unknown>;
+
+/** The last segment of an IRI ("…/ontology#hasAffinity" → "hasAffinity"); anything else as it is. */
+const localName = (value: unknown): string => {
+  const text = String(value);
+  return /^https?:\/\//.test(text)
+    ? (text.split(/[#/]/).filter(Boolean).pop() ?? text)
+    : text;
+};
 type Formatter = (detail: DetailRecord, t: AppTranslate) => string;
 
 const englishTranslate: AppTranslate = (
@@ -52,6 +60,10 @@ const ERROR_CODE_LABELS: Readonly<Record<string, AppMessage>> = {
   sparql_client_build_failed: "the graph source's engine is not supported",
   sparql_strategy_exec_failed: "the graph endpoint returned an error",
   sparql_firewall_rejected: "the generated SPARQL was rejected as unsafe",
+  sparql_unstored_term:
+    "the query names a term the data stores only under its sub-terms, and the rewrite did not fix it",
+  sparql_label_mismatch:
+    "a name in the query is stored differently in the data",
 };
 
 /** Plain-language reason for a SPARQL firewall rule (backend FirewallRule values). */
@@ -242,7 +254,7 @@ function graphConditions(call: GraphCall, t: AppTranslate): string {
   );
 }
 
-/** "Matched appAffinity (app = youtube, minScore = 0.8) on household, counting members." */
+/** "Matched appAffinity (app = youtube, minScore = 0.8) on housemate, counting members." */
 const _graphMatchFormatter: Formatter = (d, t) => {
   const call = d.call;
   if (!isGraphCall(call)) return "";
@@ -563,6 +575,69 @@ const stepFormatters: Record<string, Formatter> = {
   "t2.vkg.failed": (d, t) => strategyFailedDetail(d, t),
   "t2.sparql.failed": (d, t) => strategyFailedDetail(d, t),
 
+  // The data checks a graph query passes before it runs (backend StepId.T2_SPARQL_VALIDATE with a reason): a term
+  // the store holds no data under, and names compared the way they are not stored. Each names what was found, so
+  // the trace says why the query was rewritten rather than showing the reason code.
+  "t2.sparql.validate": (d, t) => {
+    if (d.reason === "sparql_unstored_term") {
+      const children = isRecord(d.storedChildren) ? d.storedChildren : {};
+      const pairs = Object.entries(children)
+        .map(([term, kids]) =>
+          t("{term} (its data is under {children})", {
+            term: localName(term),
+            children: (Array.isArray(kids) ? kids : [])
+              .map(localName)
+              .join(", "),
+          }),
+        )
+        .join("; ");
+      return t(
+        "No data is stored under {pairs}. The store does not infer, so the query was rewritten to name the stored terms.",
+        {
+          pairs:
+            pairs ||
+            (Array.isArray(d.terms) ? d.terms.map(localName).join(", ") : ""),
+        },
+      );
+    }
+    if (d.reason === "sparql_label_mismatch") {
+      const names = isRecord(d.names) ? d.names : {};
+      const parts = Object.entries(names).map(([name, info]) => {
+        const entry: { stored?: unknown; reason?: unknown } = isRecord(info)
+          ? info
+          : {};
+        const raw = Array.isArray(info)
+          ? info
+          : Array.isArray(entry.stored)
+            ? entry.stored
+            : [];
+        const stored = raw.map((s) => `"${localName(s)}"`).join(", ");
+        if (entry.reason === "pattern")
+          return t(
+            '"{name}" was a pattern of spellings; asked for the name itself',
+            { name },
+          );
+        if (entry.reason === "similar")
+          return stored
+            ? t(
+                '"{name}" is not stored; the closest stored names are {stored}',
+                { name, stored },
+              )
+            : t('"{name}" is not stored', { name });
+        return stored
+          ? t('"{name}" is stored as {stored}', { name, stored })
+          : t('"{name}" is not stored as written', { name });
+      });
+      return t(
+        "Names checked against the data: {parts}. The query was rewritten once.",
+        {
+          parts: parts.join("; "),
+        },
+      );
+    }
+    return "";
+  },
+
   "t2.sparql.firewall": (d, t) => {
     if (d.rule) {
       const rule = SPARQL_FIREWALL_RULES[String(d.rule)];
@@ -716,20 +791,30 @@ const STEP_FALLBACKS = {
   "t2.sparql.execute": "Graph query executed.",
   "t2.sparql.failed": "NL→SPARQL strategy abandoned.",
   "t2.strategy_selected": "Strategy selected.",
+  "t2.dropped": "A Tier 2 result was not used because its confidence was low.",
   "routing.select": "Intent routed.",
   shacl_validate: "Result rows validated against rules.",
   shacl_blocking: "Non-conforming rows withheld from the answer (strict mode).",
 } satisfies Record<string, AppMessage>;
 
+/** The parts of a trace step its description is built from. */
+export interface StepDetailSource {
+  readonly step: string;
+  readonly detail?: string | Record<string, unknown> | null;
+  readonly message?: string | null;
+}
+
 /**
- * Format a trace step's detail for display in the execution plan, using
- * fallback descriptions when the backend sends no structured detail.
+ * Describe a trace step for the execution plan. Serve's plain-language
+ * `message` wins: it is shown as is, even when `detail` was withheld from the
+ * caller. Otherwise the detail is formatted, with a fallback description when
+ * the backend sends no structured detail.
  */
 export function formatStepDetail(
-  stepName: string,
-  detail: string | Record<string, unknown> | undefined | null,
+  { step: stepName, detail, message }: StepDetailSource,
   translate: AppTranslate = englishTranslate,
 ): string {
+  if (message) return message;
   const fallback = STEP_FALLBACKS[stepName as keyof typeof STEP_FALLBACKS];
   if (!detail) return fallback ? translate(fallback) : "";
 

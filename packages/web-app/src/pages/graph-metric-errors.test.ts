@@ -46,10 +46,10 @@ describe("fieldError (the real validate route's answers, tests/unit/fixtures/gra
   it("keeps the rule and the value the server names", () => {
     const shown = fieldError(
       "schema_validation",
-      "dataset.source.graphClass must be a full IRI such as https://example.test/schema/Household (got 'Household')",
+      "dataset.source.graphClass must be a full IRI such as https://example.test/schema/Housemate (got 'Housemate')",
     );
     expect(shown.text).toBe(
-      "Member class IRI must be a full IRI such as https://example.test/schema/Household (got 'Household')",
+      "Member class IRI must be a full IRI such as https://example.test/schema/Housemate (got 'Housemate')",
     );
   });
 

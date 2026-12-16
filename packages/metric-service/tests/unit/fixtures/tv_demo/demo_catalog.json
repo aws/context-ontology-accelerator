@@ -9,19 +9,19 @@
  "documents": [
   {
    "kind": "dataset",
-   "key": "households",
+   "key": "housemates",
    "document": {
-    "name": "households",
+    "name": "housemates",
     "source": {
      "dataSourceId": "tv_graph",
-     "graphClass": "https://example.test/tv/schema/Household"
+     "graphClass": "https://example.test/tv/schema/Housemate"
     },
     "primaryKey": [
-     "household"
+     "housemate"
     ],
     "fields": [
      {
-      "name": "household",
+      "name": "housemate",
       "datatype": "iri"
      },
      {
@@ -138,11 +138,11 @@
   },
   {
    "kind": "relationship",
-   "key": "events_to_households",
+   "key": "events_to_housemates",
    "document": {
-    "name": "events_to_households",
+    "name": "events_to_housemates",
     "from": "events",
-    "to": "households",
+    "to": "housemates",
     "cardinality": "MANY_TO_ONE",
     "graph": {
      "predicate": "https://example.test/tv/schema/watched",
@@ -166,11 +166,11 @@
   },
   {
    "kind": "relationship",
-   "key": "viewers_to_households",
+   "key": "viewers_to_housemates",
    "document": {
-    "name": "viewers_to_households",
+    "name": "viewers_to_housemates",
     "from": "viewers",
-    "to": "households",
+    "to": "housemates",
     "cardinality": "MANY_TO_ONE",
     "graph": {
      "predicate": "https://example.test/tv/schema/hasViewer",
@@ -180,16 +180,16 @@
   },
   {
    "kind": "entity",
-   "key": "household",
+   "key": "housemate",
    "document": {
-    "name": "household",
+    "name": "housemate",
     "identity": {
      "kind": "RDF_IRI",
-     "class": "https://example.test/tv/schema/Household",
+     "class": "https://example.test/tv/schema/Housemate",
      "memberVariable": "member"
     },
     "dimensions": [
-     "households.dma"
+     "housemates.dma"
     ]
    }
   },
@@ -199,7 +199,7 @@
    "document": {
     "name": "watched_genre",
     "scope": {
-     "entityId": "household"
+     "entityId": "housemate"
     },
     "parameters": [
      {
@@ -252,7 +252,7 @@
     "timezone": "America/New_York",
     "defaultTimeGrain": "MONTH",
     "allowedDimensions": [
-     "households.dma",
+     "housemates.dma",
      "events.started_at"
     ]
    }
@@ -272,7 +272,7 @@
     "timezone": "America/New_York",
     "defaultTimeGrain": "MONTH",
     "allowedDimensions": [
-     "households.dma",
+     "housemates.dma",
      "events.started_at"
     ]
    }

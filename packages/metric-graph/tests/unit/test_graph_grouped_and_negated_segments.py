@@ -3,10 +3,10 @@
 
 """Grouped and negated segment conditions on the graph engine.
 
-- Q1 "By DMA, how many households have YouTube above 0.5 and comedy above 0.5 but not news above 0.5?"
+- Q1 "By DMA, how many housemates have YouTube above 0.5 and comedy above 0.5 but not news above 0.5?"
   = Hill Country 1, Lakeside 2, Metro East 2, Metro West 1: NOT with a split by a dimension, today refused as
   "OR or NOT on grouped member counts is not served" (measure_runtime.py).
-- Q2 "How many households have YouTube above 0.8 or sports above 0.5 but not news above 0.5?" = 15:
+- Q2 "How many housemates have YouTube above 0.8 or sports above 0.5 but not news above 0.5?" = 15:
   '(A or B) and not C', one level of grouping, today refused by the flat-group rule (request_validation.py).
 
 Every expected value is also computed here straight from the demo's data.json (an oracle independent of the engine)
@@ -40,7 +40,7 @@ DATA = json.loads((AFFINITY / "data.json").read_text())
 ID = "https://example.test/affinity/id/"
 SCHEMA = "https://example.test/affinity/schema/"
 HALF = '"0.5"^^<http://www.w3.org/2001/XMLSchema#decimal>'
-BY_DMA = [{"field": "households.dma"}]
+BY_DMA = [{"field": "housemates.dma"}]
 
 
 def segment(kind: str, target: str, min_score: float, *, exclude: bool = False) -> dict[str, object]:
@@ -97,9 +97,9 @@ def run(request: dict[str, object]) -> dict:
     return measure_runtime.execute_measure(*files, request)
 
 
-def _above(household: dict, kind: str, target: str, threshold: float) -> bool:
-    """A score strictly above the threshold; a household with no score for the target is not above it."""
-    score = household["scores"].get(kind, {}).get(target)
+def _above(housemate: dict, kind: str, target: str, threshold: float) -> bool:
+    """A score strictly above the threshold; a housemate with no score for the target is not above it."""
+    score = housemate["scores"].get(kind, {}).get(target)
     return score is not None and Decimal(score) > Decimal(str(threshold))
 
 
@@ -190,7 +190,7 @@ class TestQ2OneLevelOfGrouping:
     def test_the_sql_sides_a_and_not_b_or_c_call_is_the_same_18(self):
         """Cross-check with the SQL route's call: sports > 0.5 OR (YouTube > 0.8 AND NOT YouTube TV > 0.8).
 
-        A = 9, B = 8, C = 14 households (strict >), 18 in all, on both workspaces.
+        A = 9, B = 8, C = 14 housemates (strict >), 18 in all, on both workspaces.
         """
         call = grouped(
             [YOUTUBE_08, segment("app", "youtube_tv", 0.8, exclude=True)], SPORTS_05, group_logic="AND", logic="OR"
@@ -198,7 +198,7 @@ class TestQ2OneLevelOfGrouping:
         result = run({**call, "metrics": ["member_count"]})
         assert (result["status"], result.get("value")) == ("ok", 18)
 
-    def test_the_grouped_members_read_lists_exactly_the_counted_households(self):
+    def test_the_grouped_members_read_lists_exactly_the_counted_housemates(self):
         result = run({**grouped([YOUTUBE_08, SPORTS_05], NOT_NEWS_05), "read": "members", "maxMembers": 40})
         assert result["status"] == "ok" and len(result["members"]) == _oracle_q2()
 

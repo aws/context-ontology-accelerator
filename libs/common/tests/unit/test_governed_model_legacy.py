@@ -10,7 +10,6 @@ import re
 
 import pytest
 from coa_common.governed_model import refusals
-from coa_common.governed_model.calls import evaluate, plan_call
 from coa_common.governed_model.catalog import Catalog
 from coa_common.governed_model.legacy import (
     WriteGate,
@@ -169,7 +168,7 @@ def test_mixed_page_is_read_by_a_legacy_consumer() -> None:
     assert target["measure"] == {"agg": "SUM", "field": "orders.total"}
 
 
-def test_call_and_export_on_corrupt_record() -> None:
+def test_read_and_export_on_corrupt_record() -> None:
     catalog, records = _imported()
     good = catalog.create_metric(
         "N1", {"name": "total_v2", "dataset": "orders", "measure": {"agg": "SUM", "field": "orders.total"}}, "P"
@@ -177,42 +176,14 @@ def test_call_and_export_on_corrupt_record() -> None:
     raw = json.loads(catalog.raw("N1", "metric", good.metric_id))
     raw["document"]["measure"] = {"agg": "SUM"}
     catalog.load_raw("N1", "metric", good.metric_id, json.dumps(raw))
-    executions: list[object] = []
     with pytest.raises(refusals.ModelError) as caught:
-        evaluate(catalog, "N1", {"read": "MEASURE", "metrics": [good.metric_id]}, executions.append)
-    assert caught.value.code == refusals.SCHEMA_VALIDATION
-    assert executions == []
+        catalog.get_metric("N1", good.metric_id)
+    assert caught.value.code == refusals.CORRUPT_RECORD
     exported = export_namespace(catalog, "N1")
     assert good.metric_id not in {d["key"] for d in exported["documents"]}
     assert {"kind": "metric", "key": good.metric_id, "code": refusals.CORRUPT_RECORD} in exported["loss"]
     assert {d["key"] for d in exported["documents"]} >= {records[0]["metricId"], "orders", "members"}
     assert all("document" in d and d["document"] for d in exported["documents"])
-
-
-def test_request_response_language_neutral() -> None:
-    catalog = _catalog()
-    catalog.create_dataset(
-        "N1",
-        {
-            "name": "customers",
-            "source": {"dataSourceId": "S1", "table": "customers"},
-            "primaryKey": ["customer_id"],
-            "fields": [{"name": "customer_id", "datatype": "string"}],
-        },
-    )
-    sql_entity = catalog.create_entity(
-        "N1", {"name": "customer", "identity": {"kind": "SQL_KEY", "dataset": "customers", "key": ["customer_id"]}}
-    )
-    graph_entity = catalog.create_entity(
-        "N1",
-        {
-            "name": "member",
-            "identity": {"kind": "RDF_IRI", "class": "https://example.test/Member", "memberVariable": "member"},
-        },
-    )
-    plans = [plan_call(catalog, "N1", {"read": "COUNT", "entity": e.entity_id}) for e in (sql_entity, graph_entity)]
-    assert [sorted(vars(p)) for p in plans] == [sorted(vars(plans[0]))] * 2
-    assert [p.required for p in plans] == [("read:COUNT",), ("read:COUNT",)]
 
 
 def test_new_refusal_codes_are_language_neutral() -> None:

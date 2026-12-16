@@ -26,6 +26,7 @@ from typing import Any, cast
 import structlog
 from botocore.exceptions import BotoCoreError, ClientError
 from coa_common.dao import DynamoDBDAO
+from coa_common.metadata_store.reader import VALIDATION_READ_CONFIG
 from coa_control_plane_server.models.source_status import SourceStatus
 
 from coa_metrics import data_source_lookup_factory
@@ -177,7 +178,8 @@ def build_validation_lookup(namespace: str) -> DataSourceLookup | None:
     return a 503.
     """
     try:
-        return data_source_lookup_factory.build_data_source_lookup(namespace)
+        # A write gate: each catalog read is bounded (coa_common.metadata_store.reader.VALIDATION_READ_CONFIG).
+        return data_source_lookup_factory.build_data_source_lookup(namespace, boto_config=VALIDATION_READ_CONFIG)
     except Exception as exc:
         if permissive_lookup_enabled():
             logger.warning("data_source_lookup_init_failed_non_blocking", namespace=namespace, error=str(exc))

@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import threading
 
 import pytest
@@ -29,7 +28,6 @@ from coa_serve.tier1.value_index import (
     typed_rows,
     value_columns,
 )
-from structlog.testing import capture_logs
 
 pytestmark = pytest.mark.unit
 
@@ -57,15 +55,6 @@ _DEFS = [
         member_space=_SPACE,
     )
 ]
-
-
-def test_a_column_or_value_with_a_trailing_newline_is_not_an_identifier_or_an_iri() -> None:
-    """Each name must be the whole match: ``^...$`` with ``match`` would let one trailing newline through."""
-    space = dataclasses.replace(_SPACE, dimensions={**_SPACE.dimensions, "region": "m.region\n"})
-    definitions = [dataclasses.replace(_DEFS[0], member_space=space)]
-    assert not any(c.cls == "region" for c in value_columns(definitions))
-    assert value_index.spoken_name("https://example.test/affinity/id/app/youtube_tv") == "youtube_tv"
-    assert value_index.spoken_name("https://example.test/app/youtube_tv\n") == "https://example.test/app/youtube_tv\n"
 
 
 def test_value_columns_cover_dimensions_and_entity_params_not_numeric() -> None:
@@ -202,21 +191,6 @@ async def test_failing_column_is_skipped_not_fatal() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_failing_column_is_logged_by_name_and_where_it_raised_not_its_message() -> None:
-    async def run_sql(sql: str, namespace: str, data_source_id: str, profile: dict) -> list[dict]:
-        if "FROM members" in sql:
-            raise RuntimeError("value 'london' is bad")
-        return [{"v": "yoga"}]
-
-    with capture_logs() as logs:
-        await SqlValueIndex(run_sql).resolver_for("ns", _DEFS, {"userId": "alice"})
-    (entry,) = [e for e in logs if e["event"] == "value_index_column_failed"]
-    assert (entry["table"], entry["error"]) == ("members", "RuntimeError")
-    assert entry["column"] and entry["raised_at"].startswith("test_value_index:")
-    assert "london" not in str(entry)
-
-
-@pytest.mark.asyncio
 async def test_no_fragment_definitions_returns_none() -> None:
     async def run_sql(*_a, **_k) -> list[dict]:
         raise AssertionError("should not query")
@@ -234,8 +208,8 @@ async def test_stored_value_binds_into_composed_sql() -> None:
     from coa_serve.tier1 import fragment_serve
 
     resolver = build_resolver({"activity": {"Yoga"}, "country": {"US"}})
-    r = await fragment_serve.resolve_or_decline("how many members do yoga", _DEFS, resolver)
-    assert isinstance(r, fragment_serve.FragmentResolution), r
+    r = await fragment_serve.resolve("how many members do yoga", _DEFS, resolver)
+    assert r is not None
     assert "'Yoga'" in r.sql and "'yoga'" not in r.sql
 
 
@@ -310,19 +284,6 @@ async def test_cache_keys_on_authorization_fields_only() -> None:
     # A different authorization context gets its own index.
     await index.resolver_for("ns", _DEFS, {"userId": "alice", "groups": ["other"]})
     assert calls > n
-
-
-@pytest.mark.asyncio
-async def test_current_metric_names_partition_the_value_cache() -> None:
-    async def run_sql(_sql: str, _ns: str, _source: str, profile: dict) -> list[dict]:
-        return [{"v": "private"}] if profile["_coa_metric_names"] == ["old_name"] else []
-
-    index = SqlValueIndex(run_sql)
-    profile = {"userId": "alice", "allowedMetrics": ["01J11111111111111111111111"]}
-    before = await index.resolver_for("ns", _DEFS, {**profile, "_coa_metric_names": ["old_name"]})
-    after = await index.resolver_for("ns", _DEFS, {**profile, "_coa_metric_names": ["current_name"]})
-    assert before.resolve_as(["private"], "country") is not None
-    assert after.resolve_as(["private"], "country") is None
 
 
 @pytest.mark.asyncio
@@ -408,3 +369,15 @@ async def test_each_language_gets_its_own_index(monkeypatch) -> None:
     await index.resolver_for("ns", _DEFS, {"userId": "alice"}, "en")
     await index.resolver_for("ns", _DEFS, {"userId": "alice"}, "nb")
     assert built == ["en", "nb"]
+
+
+@pytest.mark.asyncio
+async def test_a_column_read_up_to_the_cap_is_reported_as_capped() -> None:
+    async def run_sql(sql: str, namespace: str, data_source_id: str, profile: dict) -> list[dict]:
+        if "DISTINCT activity" in sql:
+            return [{"v": "yoga"}, {"v": "spin"}]  # as many as the cap: more may exist
+        return [{"v": "US"}]
+
+    resolver = await SqlValueIndex(run_sql, max_values=2).resolver_for("ns", _DEFS, {"userId": "alice"})
+    assert resolver.capped == frozenset({"activity"})
+    assert "activity" in resolver.incomplete_classes

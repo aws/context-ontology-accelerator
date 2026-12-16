@@ -54,7 +54,7 @@ def _sparql_prompt(governed: str, schema: str = "schema", examples: str = "") ->
 
 class TestTier2GovernedSegments:
     def test_a_stored_value_stays_inside_the_governed_segments(self) -> None:
-        template = f"Segment s (selects household members):\n- parameter tier, enum, one of {INJECTION}\n"
+        template = f"Segment s (selects housemate members):\n- parameter tier, enum, one of {INJECTION}\n"
         template += f"SPARQL pattern:\n?member {_IRI} ?a .\nFILTER (?a > ?minScore)"
         block = DeclinedMetricContext("s", "s", template, "", match_source=GRAPH_MATCH_SOURCE).prompt_block
         prompt = _sparql_prompt(block)

@@ -1,0 +1,32 @@
+{
+  "operationId": "GetNamespace",
+  "pathTemplate": "/namespaces/{namespaceId}",
+  "method": "GET",
+  "path": "/namespaces/224f8966-246c-4d6f-beba-d601478660ee",
+  "query": {},
+  "status": 200,
+  "contentType": "application/json",
+  "body": {
+    "namespace": {
+      "namespaceId": "224f8966-246c-4d6f-beba-d601478660ee",
+      "name": "affinity-graph-demo",
+      "displayName": "Affinity graph demo (synthetic, Neptune)",
+      "owner": "coa-demo@example.com",
+      "status": "ACTIVE",
+      "language": "en",
+      "dataZoneProjectId": "6ey8rq3ry2f5e8",
+      "sourceCount": "1",
+      "createdAt": "2026-10-21T10:14:03Z",
+      "updatedAt": "2026-10-21T10:14:03Z",
+      "athenaWorkgroupName": "coa-dev-224f8966-246c-4d6f-beba-d601478660ee",
+      "datasourceExternalId": "coa-dev-224f8966-246c-4d6f-beba-d601478660ee",
+      "vkgHealth": "UNKNOWN",
+      "vkgHealthReason": "VKG service state could not be determined"
+    }
+  },
+  "provenance": {
+    "source": "coa-dev, read-only GET as the demo user",
+    "deployedHead": "c493211f1",
+    "recordedAt": "20261025T051609Z"
+  }
+}

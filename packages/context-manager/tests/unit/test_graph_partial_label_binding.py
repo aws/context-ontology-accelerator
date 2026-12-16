@@ -59,12 +59,12 @@ async def test_missing_competing_segment_keeps_the_value_ambiguous(
     # With a shared typed class, only the per-segment pattern fallback can fail separately.
     endpoint = _PartialEndpoint(brand_result, empty_typed_class=same_class)
     harness = _Harness(route, endpoint=endpoint)
-    question = f"how many households have {term} above 0.8?"
+    question = f"how many housemates have {term} above 0.8?"
     await harness.resolve(question)
     calls = route.posted()
     assert len(calls) == int(answers)
     if answers:
-        assert calls[0]["entity"] == "household"
+        assert calls[0]["entity"] == "housemate"
         assert calls[0]["segments"] == [
             {"segment": "appAffinity", "params": {"app": "https://example.test/app/1", "minScore": 0.8}}
         ]

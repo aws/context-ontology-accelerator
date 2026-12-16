@@ -47,7 +47,8 @@ def import_legacy_metrics(catalog: Any, namespace: str, records: list[dict[str, 
             doc = canonical_metric_request({k: v for k, v in record.items() if k != "metricId"})
             imported.append(catalog.create_metric(namespace, doc, principal, metric_id=record["metricId"]))
 
-    catalog.atomically(write)
+    with catalog.tolerating_ambiguity():  # main's records are already stored and served as they are
+        catalog.atomically(write)
     return imported
 
 
@@ -141,7 +142,8 @@ def import_namespace(
     An export with a loss report is refused: importing it would silently drop those records.
     The importing principal becomes ``definedBy`` and ``updatedBy``. With ``replace``, each imported
     record that already exists is removed first, as one change inside the same write; a dataset that only gains
-    fields is updated in place instead, so the entities, segments and relationships on it stay.
+    fields, and a segment, is updated in place instead (a new revision), so the entities, segments, relationships
+    and metrics that stand on it stay. An in-place change that would leave one of them broken is refused ``in_use``.
     """
     if exported.get("loss"):
         raise ModelError(CORRUPT_RECORD, f"the export lost {len(exported['loss'])} records; refusing a partial import")
@@ -159,15 +161,35 @@ def import_namespace(
                 for i in items
                 if (i["kind"], i["key"]) in existing and _widens(catalog, namespace, i)
             }
+            # A segment is referenced by metrics, so deleting it first would refuse every edit of a used one:
+            # it is updated in place, and the write is refused only if a metric no longer holds. When the import
+            # also recreates what a segment stands on (a dataset, entity or relationship), the whole set is
+            # deleted and recreated together, as before, since those cannot be deleted under a kept segment.
+            foundations = {"dataset", "entity", "relationship"}
+            if not any(i["kind"] in foundations and (i["kind"], i["key"]) in existing - widened for i in items):
+                widened |= {
+                    (i["kind"], i["key"]) for i in items if i["kind"] == "segment" and (i["kind"], i["key"]) in existing
+                }
             replaced = [(i["kind"], i["key"]) for i in items if (i["kind"], i["key"]) in existing - widened]
+            superseded.update(catalog.stored_objects(namespace, replaced))
             catalog.delete_all(namespace, replaced)
-        for item in items:
-            if (item["kind"], item["key"]) in widened:
-                revision = catalog.revision(namespace, item["kind"], item["key"])
-                catalog.update(namespace, item["kind"], item["key"], item["document"], revision, principal)
-            else:
-                _import_one(catalog, namespace, item, principal)
+        with catalog.replacing(superseded):  # a phrase a replaced object already answered to is not new ambiguity
+            for item in items:
+                if (item["kind"], item["key"]) in widened:
+                    revision = catalog.revision(namespace, item["kind"], item["key"])
+                    catalog.update(
+                        namespace,
+                        item["kind"],
+                        item["key"],
+                        item["document"],
+                        revision,
+                        principal,
+                        tolerate_existing=True,
+                    )
+                else:
+                    _import_one(catalog, namespace, item, principal)
 
+    superseded: dict[tuple[str, str], Any] = {}
     with catalog.rewriting(rewritten):  # a key an earlier build stored is written again as it was
         catalog.atomically(write)
     return {"imported": len(items), "refused": []}

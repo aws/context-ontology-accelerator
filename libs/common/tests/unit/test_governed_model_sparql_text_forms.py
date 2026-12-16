@@ -60,8 +60,8 @@ def _tree(text: str) -> dict:
             id="prefixed-datatype",
         ),
         pytest.param(
-            f"PREFIX s: <{S}>\n?member a s:Household .",
-            f"?member <{RDF_TYPE}> <{S}Household> .",
+            f"PREFIX s: <{S}>\n?member a s:Housemate .",
+            f"?member <{RDF_TYPE}> <{S}Housemate> .",
             id="a",
         ),
         pytest.param(
@@ -71,8 +71,8 @@ def _tree(text: str) -> dict:
             id="semicolon",
         ),
         pytest.param(
-            f"?member <{S}appAffinity> ?a ;\n  <{S}household> ?h ; .",
-            f"?member <{S}appAffinity> ?a .\n?member <{S}household> ?h .",
+            f"?member <{S}appAffinity> ?a ;\n  <{S}housemate> ?h ; .",
+            f"?member <{S}appAffinity> ?a .\n?member <{S}housemate> ?h .",
             id="semicolon-trailing",
         ),
         pytest.param(
@@ -173,7 +173,7 @@ def test_a_hash_inside_an_iri_or_a_string_is_not_a_comment() -> None:
         ("SELECT * WHERE { " + EXPANDED + " }", "a SELECT of anything but ?member", "*"),
         ("SELECT ?member WHERE { " + EXPANDED + " } LIMIT 10", "LIMIT", "LIMIT"),
         ("SELECT ?member WHERE { " + EXPANDED + " } ORDER BY ?member", "ORDER", "ORDER"),
-        ("SELECT ?member WHERE { " + EXPANDED + " } GROUP BY ?member", "GROUP", "GROUP"),
+        ("SELECT ?member WHERE { " + EXPANDED + " } GROUP BY ?a", "a GROUP BY of anything but ?member", "GROUP"),
         ("CONSTRUCT { ?member <urn:x> ?a } WHERE { " + EXPANDED + " }", "CONSTRUCT", "CONSTRUCT"),
         ("ASK { " + EXPANDED + " }", "ASK", "ASK"),
         ("DESCRIBE ?member", "DESCRIBE", "DESCRIBE"),

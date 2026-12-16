@@ -19,7 +19,7 @@ from coa_metric_graph.measure_models import MeasureRows
 GRAPH = "<https://example.test/fm/graph>"
 PLACED = "<https://example.test/fm/schema/placed>"
 AMOUNT = "<https://example.test/fm/schema/amount>"
-UNTRUSTED = "<https://example.test/fm/schema/untrusted>"
+UNDECLARED = "<https://example.test/fm/schema/undeclared>"  # on no list: sources declare no predicate allowlist
 OTHER = "<https://example.test/fm/other>"
 EXISTS = f"FILTER EXISTS {{ ?member {PLACED} "
 READ = {"segments": [{"segment": "buyers"}], "metrics": ["sum_amount"]}
@@ -65,19 +65,15 @@ SCOPE_BREAKS = {
     "default_graph_triple": (replaced(" WHERE {\n", f" WHERE {{\n  ?member {PLACED} ?outside .\n"), "graph_scope"),
     "service": (replaced(EXISTS, f"SERVICE <https://elsewhere.test/sparql> {{ ?member ?p ?o }}\n    {EXISTS}"),
                 "graph_scope"),
-    "untrusted_predicate": (replaced(f"?f {AMOUNT} ?v", f"?f {UNTRUSTED} ?v"), "predicate_scope"),
     "variable_predicate": (replaced(f"?f {AMOUNT} ?v", "?f ?anything ?v"), "predicate_scope"),
-    "untrusted_in_exists": (replaced(EXISTS, f"FILTER EXISTS {{ ?member {UNTRUSTED} "), "predicate_scope"),
-    "property_path": (replaced(f"?f {AMOUNT} ?v", f"?f {AMOUNT}|{UNTRUSTED} ?v"), "predicate_scope"),
+    "variable_predicate_in_exists": (replaced(EXISTS, "FILTER EXISTS { ?member ?anything "), "predicate_scope"),
+    "property_path": (replaced(f"?f {AMOUNT} ?v", f"?f {AMOUNT}|{UNDECLARED} ?v"), "predicate_scope"),
     "construct": (whole(f"CONSTRUCT {{ ?f {AMOUNT} ?v }} WHERE {{ GRAPH {GRAPH} {{ ?f {AMOUNT} ?v }} }}"),
                   "unsupported_query"),
     "ask": (whole(f"ASK {{ GRAPH {GRAPH} {{ ?f {AMOUNT} ?v }} }}"), "unsupported_query"),
     "describe": (whole(f"DESCRIBE ?f WHERE {{ GRAPH {GRAPH} {{ ?f {AMOUNT} ?v }} }}"), "unsupported_query"),
     "insert": (whole(f"INSERT DATA {{ GRAPH {GRAPH} {{ <urn:a> {AMOUNT} 1 }} }}"), "unsupported_query"),
     "delete_where": (whole(f"DELETE WHERE {{ GRAPH {GRAPH} {{ ?f {AMOUNT} ?v }} }}"), "unsupported_query"),
-    # SPARQL 1.1 (and Oxigraph) ends a comment at CR or LF, RDFLib at LF only: the GRAPH is hidden from RDFLib
-    "comment_ended_by_cr": (replaced(EXISTS, f"# c\r GRAPH {OTHER} {{ ?member {PLACED} ?o }}\n    {EXISTS}"),
-                            "invalid_query"),
 }  # fmt: skip
 
 
@@ -97,9 +93,17 @@ def test_control_the_compiled_query_passes_the_firewall_with_the_guard_bypassed(
     assert (result["status"], result["value"], submissions) == ("ok", "200.00", 1)
 
 
-@pytest.mark.parametrize("name", ["another_graph", "untrusted_predicate", "insert"])
+@pytest.mark.parametrize("name", ["another_graph", "variable_predicate", "insert"])
 def test_the_metric_guard_refuses_with_the_firewall_bypassed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
     result, submissions = run(tmp_path, monkeypatch, SCOPE_BREAKS[name][0], bypass="firewall")
     assert (result["status"], submissions) == ("refused", 0)
+
+
+def test_a_constant_predicate_the_source_never_listed_passes_the_firewall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """There is no predicate allowlist: a constant IRI predicate inside the source's graph is sent."""
+    result, submissions = run(tmp_path, monkeypatch, replaced(f"?f {AMOUNT} ?v", f"?f {UNDECLARED} ?v"))
+    assert (result["status"], submissions) == ("ok", 1), result

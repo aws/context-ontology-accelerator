@@ -1311,6 +1311,7 @@ def upload_ontology_file(
 
 _FETCH_ALLOWED_SCHEMES = {"https"}
 _FETCH_MAX_RESPONSE_BYTES = 64 * 1024 * 1024  # 64 MB cap on remote ontology size
+_FETCH_PARSE_ERROR_LOG_CHARS = 500  # cap on the parse error text /fetch logs
 _FETCH_TIMEOUT_SECS = 60
 
 
@@ -1615,9 +1616,17 @@ def fetch_ontology_from_source(
 
     except RemoteJsonLdContextError:
         log.warning("ontology_fetch_jsonld_remote_context_refused: namespace=%s id=%s", namespace, ontology_id)
-    except Exception:  # noqa: BLE001 — we want any parse failure recorded, not crashed
+    except Exception as e:  # noqa: BLE001 — we want any parse failure recorded, not crashed
         # parse_status already 'parse_error'; leave counts as None
-        pass
+        # The error text can quote the fetched document (rdflib's BadSyntax repr holds all
+        # of it), so log a bounded slice of str(e), with %r escaping its newlines.
+        log.warning(
+            "ontology_fetch_parse_failed: id=%r format=%s error_type=%s error=%r",
+            ontology_id,
+            rdflib_fmt,
+            type(e).__name__,
+            str(e)[:_FETCH_PARSE_ERROR_LOG_CHARS],
+        )
 
     updates["parse_status"] = parse_status
     graph.update_ontology(ontology_id, updates)

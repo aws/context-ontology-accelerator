@@ -1,7 +1,7 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Source capabilities and the call gate; one writer and legacy aliases."""
+"""Source capabilities: what a source declares and what it defaults to; one writer and legacy aliases."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import json
 
 import pytest
 from coa_common.governed_model import refusals
-from coa_common.governed_model.calls import evaluate
 from coa_common.governed_model.catalog import Catalog
 from coa_common.governed_model.metrics import canonical_metric_request
 from coa_common.governed_model.sources import Capabilities, Source, encode_capabilities
@@ -38,15 +37,6 @@ SQL_CAPS = Capabilities(
 GRAPH_CAPS = Capabilities(reads=("MEMBERS", "COUNT"), aggregates=(), group_by=False, time_grains=(), max_rows=500)
 
 
-class SpyExecutor:
-    def __init__(self) -> None:
-        self.calls = 0
-
-    def __call__(self, plan: object) -> str:
-        self.calls += 1
-        return "answered"
-
-
 def _catalog() -> Catalog:
     catalog = Catalog()
     catalog.register_source("N1", Source("S1", "sql", "POSTGRESQL", SQL_CAPS))
@@ -66,58 +56,6 @@ def test_capability_encoding_of_a_sql_source() -> None:
         "timeGrains": [],
         "maxRows": 1000,
     }
-
-
-def test_undeclared_capability_refused_zero_executions() -> None:
-    catalog = _catalog()
-    total = catalog.create_metric(
-        "N1", {"name": "total", "dataset": "orders", "measure": {"agg": "SUM", "field": "orders.amount"}}, "P"
-    )
-    mean = catalog.create_metric(
-        "N1", {"name": "mean", "dataset": "orders", "measure": {"agg": "AVG", "field": "orders.amount"}}, "P"
-    )
-    member = catalog.create_entity(
-        "N1",
-        {
-            "name": "member",
-            "identity": {"kind": "RDF_IRI", "class": "https://example.test/Member", "memberVariable": "member"},
-        },
-    )
-    spy = SpyExecutor()
-    assert evaluate(catalog, "N1", {"read": "MEASURE", "metrics": [total.metric_id]}, spy) == "answered"
-    assert evaluate(catalog, "N1", {"read": "COUNT", "entity": member.entity_id}, spy) == "answered"
-    assert spy.calls == 2
-    refused = [
-        ({"read": "MEASURE", "metrics": [mean.metric_id]}, "aggregate:AVG"),
-        ({"read": "MEASURE", "metrics": [total.metric_id], "groupBy": [{"field": "orders.status"}]}, "groupBy"),
-        (
-            {"read": "MEASURE", "metrics": [total.metric_id], "groupBy": [{"field": "orders.status", "grain": "DAY"}]},
-            "groupBy",
-        ),
-    ]
-    for call, missing in refused:
-        with pytest.raises(refusals.ModelError) as caught:
-            evaluate(catalog, "N1", call, spy)
-        assert caught.value.code == refusals.UNSUPPORTED_CAPABILITY
-        assert missing in caught.value.message
-    assert spy.calls == 2
-
-
-def test_graph_source_without_measure_profile_refuses_measure_read() -> None:
-    catalog = _catalog()
-    member = catalog.create_entity(
-        "N1",
-        {
-            "name": "member",
-            "identity": {"kind": "RDF_IRI", "class": "https://example.test/Member", "memberVariable": "member"},
-        },
-    )
-    spy = SpyExecutor()
-    with pytest.raises(refusals.ModelError) as caught:
-        evaluate(catalog, "N1", {"read": "MEASURE", "entity": member.entity_id, "metrics": []}, spy)
-    assert caught.value.code == refusals.UNSUPPORTED_CAPABILITY
-    assert "read:MEASURE" in caught.value.message
-    assert spy.calls == 0
 
 
 def test_default_capabilities_by_language() -> None:

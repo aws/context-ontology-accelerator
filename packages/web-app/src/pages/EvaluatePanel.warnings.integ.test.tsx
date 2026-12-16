@@ -14,9 +14,9 @@ import type {
 const api = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }));
 vi.mock("@components/ApiClientProvider", () => ({ useApiClient: () => api }));
 const catalog: EvaluateCatalog = {
-  entities: [{ entityId: "household", name: "household", dimensions: [] }],
+  entities: [{ entityId: "housemate", name: "housemate", dimensions: [] }],
   segments: [
-    { segmentId: "fans", name: "fans", scope: { entityId: "household" } },
+    { segmentId: "fans", name: "fans", scope: { entityId: "housemate" } },
   ],
   metrics: [],
 };

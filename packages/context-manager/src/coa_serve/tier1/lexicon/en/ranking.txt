@@ -9,3 +9,5 @@ only
 solely
 exclusively
 nothing
+most
+least

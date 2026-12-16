@@ -22,6 +22,7 @@ from unittest.mock import patch
 
 import pytest
 from coa_common.governed_model.catalog import Catalog
+from coa_common.governed_model.sources import Source
 from coa_control_plane_server.models.evaluate_metrics_response_content import EvaluateMetricsResponseContent
 from coa_metrics import governed_store
 from coa_metrics.api import evaluate_metrics
@@ -47,20 +48,20 @@ def _segment(kind: str, target: str, threshold: str, excluded: bool = False) -> 
 
 def _call(conditions: list[Condition], logic: str = "and", **extra: Any) -> dict[str, Any]:
     segments = [_segment(*c) for c in conditions]
-    return {"entity": "household", "segments": segments, "segmentLogic": logic.upper(), "read": "members", **extra}
+    return {"entity": "housemate", "segments": segments, "segmentLogic": logic.upper(), "read": "members", **extra}
 
 
 def _expected(conditions: list[Condition], logic: str) -> list[str]:
-    """Households in every (AND) or any (OR) condition: a score strictly above the threshold; NOT for an exclusion."""
+    """Housemates in every (AND) or any (OR) condition: a score strictly above the threshold; NOT for an exclusion."""
     members = []
-    for household, row in DATA.items():
+    for housemate, row in DATA.items():
         hits = []
         for kind, target, threshold, excluded in conditions:
             score = row["scores"].get(kind, {}).get(target)
             selected = score is not None and Decimal(score) > Decimal(threshold)
             hits.append(selected is not excluded)
         if all(hits) if logic == "and" else any(hits):
-            members.append(f"{ID}hh/{household}")
+            members.append(f"{ID}hh/{housemate}")
     return sorted(members)
 
 
@@ -105,6 +106,63 @@ def test_a_segment_is_found_by_its_id_as_by_its_name() -> None:
     by_id_call["segments"][0]["segment"] = segment_id
     by_id, executor = _handle(by_id_call)
     assert (by_id["status"], by_id["members"], len(executor.statements)) == ("ok", by_name["members"], 1), by_id
+
+
+def test_a_metric_over_another_dataset_filtering_by_the_segment_does_not_break_its_members_read() -> None:
+    """A filtering metric's measure dataset is not joined into the segment's own compile; the members read is served."""
+    _sql_catalog()
+    catalog = Catalog(store=governed_store.NeptuneEnvelopeStore(["N1"]), require_segment_semantics=True)
+    catalog.register_source("N1", Source("S1", "sql", "POSTGRESQL"))
+    dmas = sorted({row["dma"] for row in DATA.values()})
+    segment = catalog.create_segment(
+        "N1",
+        {
+            "name": "inDma",
+            "scope": {"dataset": "housemates"},
+            "parameters": [{"name": "dma", "type": "enum", "allowedValues": dmas, "operator": "="}],
+            "absence": "no_row_or_edge",
+            "body": {"sqlText": "dma = :dma"},
+        },
+    )
+    catalog.create_dataset(
+        "N1",
+        {
+            "name": "orders",
+            "source": {"dataSourceId": "S1", "table": "orders"},
+            "primaryKey": ["order_id"],
+            "fields": [
+                {"name": "order_id", "datatype": "string"},
+                {"name": "housemate_id", "datatype": "string"},
+                {"name": "amount", "datatype": "decimal"},
+            ],
+        },
+    )
+    catalog.create_relationship(
+        "N1",
+        {
+            "name": "orders_to_housemates",
+            "from": "orders",
+            "to": "housemates",
+            "cardinality": "MANY_TO_ONE",
+            "fromColumns": ["housemate_id"],
+            "toColumns": ["housemate_id"],
+        },
+    )
+    catalog.create_metric(
+        "N1",
+        {
+            "name": "dma_revenue",
+            "dataset": "orders",
+            "measure": {"agg": "SUM", "field": "orders.amount"},
+            "filters": [{"segment": segment.segment_id, "values": {"dma": dmas[0]}}],
+        },
+        "P",
+    )
+    call = {"entity": "housemate", "segments": [{"segment": "inDma", "params": {"dma": dmas[0]}}], "read": "members"}
+    body, _ = _handle({**call, "maxMembers": 1000})
+    expected = sorted(f"{ID}hh/{h}" for h, row in DATA.items() if row["dma"] == dmas[0])
+    assert (body["status"], [m["value"] for m in body["members"]]) == ("ok", expected), body
+    assert expected, "the fixture selects someone"
 
 
 def _random_conditions(rng: random.Random, logic: str) -> list[Condition]:
@@ -165,7 +223,7 @@ def test_member_limit_returns_a_deterministic_sample_without_complete_cohort_ref
         ({"maxMembers": 10, "limit": 0}, "out_of_bounds"),
         ({"maxMembers": 10, "limit": 11}, "out_of_bounds"),
         ({"maxMembers": 10, "metrics": ["member_count"]}, "unsupported_feature"),
-        ({"maxMembers": 10, "groupBy": [{"field": "households.dma"}]}, "unsupported_feature"),
+        ({"maxMembers": 10, "groupBy": [{"field": "housemates.dma"}]}, "unsupported_feature"),
         ({"maxMembers": 10, "timeRange": {"start": "2026-01-01"}}, "unsupported_feature"),
     ],
     ids=[
@@ -188,7 +246,7 @@ def test_the_members_shape_refuses_as_the_graph_route_does(extra: dict[str, Any]
 
 def test_a_members_read_needs_a_segment() -> None:
     _sql_catalog()
-    body, _ = _handle({"entity": "household", "segments": [], "read": "members", "maxMembers": 10})
+    body, _ = _handle({"entity": "housemate", "segments": [], "read": "members", "maxMembers": 10})
     _refused(body, "unsupported_composition", 0)
 
 
@@ -199,8 +257,8 @@ def test_a_members_read_needs_a_segment() -> None:
 )
 def test_a_call_the_count_read_refuses_is_refused_with_the_same_code(segment: dict[str, Any], code: str | None) -> None:
     _sql_catalog()
-    call = {"entity": "household", "segments": [segment], "read": "members", "maxMembers": 10}
-    count, _ = _handle({"entity": "household", "segments": [segment], "read": "count"})
+    call = {"entity": "housemate", "segments": [segment], "read": "members", "maxMembers": 10}
+    count, _ = _handle({"entity": "housemate", "segments": [segment], "read": "count"})
     expected = code or count["code"]
     body, executor = _handle(call)
     _refused(body, expected, 0)

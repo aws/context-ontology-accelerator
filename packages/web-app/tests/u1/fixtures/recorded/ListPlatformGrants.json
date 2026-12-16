@@ -1,0 +1,26 @@
+{
+  "operationId": "ListPlatformGrants",
+  "pathTemplate": "/grants",
+  "method": "GET",
+  "path": "/grants",
+  "query": {},
+  "status": 200,
+  "contentType": "application/json",
+  "body": {
+    "grants": [
+      {
+        "grantId": "UGxhdGZvcm06OkdMT0JBTCNHcm91cDo6QWRtaW58Uk9MRSNwbGF0Zm9ybS1hZG1pbg",
+        "principalType": "Group",
+        "principalId": "Admin",
+        "role": "platform-admin",
+        "grantedBy": "system",
+        "grantedAt": "2026-10-23T07:36:45.499Z"
+      }
+    ]
+  },
+  "provenance": {
+    "source": "coa-dev, read-only GET as the demo user",
+    "deployedHead": "c493211f1",
+    "recordedAt": "20261025T051609Z"
+  }
+}

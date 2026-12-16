@@ -16,7 +16,7 @@ from unittest.mock import patch
 import pytest
 
 from .test_evaluate_metrics_demo_seam import _handle
-from .test_evaluate_metrics_graph import SOCCER_MOMS_INTO_JAZZ, _demo, declare_member
+from .test_evaluate_metrics_graph import SOCCER_FANS_INTO_JAZZ, _demo, declare_member
 from .test_governed_store import neptune  # noqa: F401  (the local SPARQL engine fixture)
 
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("neptune")]
@@ -41,7 +41,7 @@ def _graph_call(tmp_path: Path, env: dict[str, str]) -> tuple[dict[str, Any], li
     runtime, calls = _recording_runtime()
     manifest = {"COA_DEMO_GRAPH_CATALOG": str(_demo(tmp_path))}
     with patch("coa_metrics.api.graph_source._runtime", return_value=runtime):
-        response, answer, executor = _handle(SOCCER_MOMS_INTO_JAZZ, manifest | env)
+        response, answer, executor = _handle(SOCCER_FANS_INTO_JAZZ, manifest | env)
     assert response["statusCode"] == 200
     return answer, calls, len(executor.calls)
 
@@ -50,7 +50,12 @@ def _graph_call(tmp_path: Path, env: dict[str, str]) -> tuple[dict[str, Any], li
 def test_a_graph_source_is_refused_unless_the_flag_is_exactly_1(tmp_path: Path, flag: str | None) -> None:
     env = {} if flag is None else {"COA_LOCAL_DEMO": flag}
     answer, runtime_calls, sql_calls = _graph_call(tmp_path, env)
-    assert answer == {"status": "refused", "code": "unsupported_kind", "answerExecutions": 0}
+    assert {k: v for k, v in answer.items() if k != "message"} == {
+        "status": "refused",
+        "code": "unsupported_kind",
+        "answerExecutions": 0,
+    }
+    assert answer["message"]  # a refusal says why
     assert (runtime_calls, sql_calls) == ([], 0)
 
 

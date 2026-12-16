@@ -31,10 +31,10 @@ database_routes = importlib.import_module("coa_sources.api.database_routes")
 
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("neptune")]
 GROUPED = {
-    "entity": "household",
+    "entity": "housemate",
     "metrics": ["member_count"],
     "segments": REQUEST["segments"],
-    "groupBy": [{"field": "households.dma"}],
+    "groupBy": [{"field": "housemates.dma"}],
 }
 CONFIG = {
     "store": "neptune",
@@ -110,7 +110,8 @@ def test_created_or_updated_policy_allows_grouping_after_verification(
                 rows,
                 LAMBDA,
             )
-            assert waiting["code"] == "graph_source_unusable", waiting
+            # Nothing is sent by a compile: the updated policy confines it before the source is verified again.
+            assert waiting["status"] == "ok", waiting
             rows.update(status="APPROVED", queryable=True)
             code, compiled = _send(
                 "/namespaces/{namespaceId}/evaluate-metrics/compile",

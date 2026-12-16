@@ -20,18 +20,13 @@ dev = [
     "types-requests>=2.32.0",
     "types-PyYAML>=6.0",
     "boto3-stubs[bedrock-runtime]>=1.35",
-    "moto[dynamodb,sqs]>=5.0",
+    "moto[dynamodb,sqs]>=5.2.1",
     # Real-PDF unit tests for the sources preprocessing module (parse + render)
     "pypdfium2>=4.30.0",
     "pillow>=13.0.0",
 ]
 
 [tool.uv]
-# Install packages as copies, not hardlinks into uv's cache. NLTK 3.10's path hardening refuses a data
-# file with more than one link (pathsec.open, CWE-59), so a hardlinked install (uv's default where the
-# cache shares the filesystem, as on GitHub runners) fails every code path that loads NLTK's stopwords,
-# including document chunking.
-link-mode = "copy"
 # uv < 0.13.4 embeds roots that trust the compromised eMudhra/emSign intermediates
 # (GHSA-hq85-5cpj-mr62); refuse to run with an older uv instead of fetching wheels with it.
 required-version = ">=0.13.4"
@@ -64,7 +59,7 @@ required-version = ">=0.13.4"
 constraint-dependencies = [
     "werkzeug>=3.1.9",
     "fsspec>=2026.6.0",
-    "filelock>=4.2.1",
+    "filelock>=4.3.0",
     "aiohttp>=3.14.4",
     "pyasn1>=0.6.5",
     "multidict>=6.9.1",
@@ -84,6 +79,7 @@ members = [
     "packages/sources",
     "coa-ai/workflow-agents",
     "libs/common",
+    "libs/local-aws",
     "smithy-generated/control-plane-python-server",
     "smithy-generated/data-layer-python-server",
 ]
@@ -104,6 +100,7 @@ markers = [
     "batch_inference: Runs a real Bedrock batch job; CI excludes it from integ-test-sources and runs it in the nightly submit/verify jobs",
     "batch_inference_submit: Submit phase of the split batch test — registers the source and records its identity, does not wait",
     "batch_inference_verify: Verify phase of the split batch test — polls the night-old source to COMPLETED, asserts, and cleans up",
+    "cloudfront_routing: Guarded isolated CloudFront routing and WAF integration tests",
 ]
 
 [tool.mypy]

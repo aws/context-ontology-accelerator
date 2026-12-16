@@ -76,7 +76,7 @@ def test_an_edited_governed_metric_is_refused_not_answered_by_the_bundled_measur
         ({"timezone": "UTC"}, None),  # FD-1 probe: a timezone-only edit
         ({"timeSemantics": "AS_OF"}, None),
         ({"defaultTimeGrain": "QUARTER"}, None),
-        ({"allowedDimensions": ["households.dma"]}, None),
+        ({"allowedDimensions": ["housemates.dma"]}, None),
         (None, {"scale": 2}),  # the measured field's declared scale
     ],
     ids=["scale", "timezone", "time-semantics", "default-grain", "allowed-dimensions", "field-scale"],

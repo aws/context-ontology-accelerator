@@ -27,7 +27,7 @@ All pipelines are wired to `SourcesStack`.
 From the repo root:
 
 ```bash
-uv sync
+uv sync --all-packages
 ```
 
 This installs the `coa-sources` package and its workspace dependencies (`coa-common`, `coa-control-plane-server`).
@@ -472,6 +472,7 @@ Consumes SQS messages from the bulk review queue and applies the review decision
 | `SMUS_DOMAIN_ID` | Yes | DataZone domain ID |
 | `PROJECT_ACCESS_ROLE_ARN` | Yes | IAM role ARN for DataZone project access |
 | `BULK_REVIEW_PARALLELISM` | No | Number of parallel `create_asset_revision` calls (default `10`) |
+| `BULK_REVIEW_MAX_RECEIVE_COUNT` | No | The bulk review queue's `maxReceiveCount` (default `3`, set by the stack). On that delivery a `ClientError` marks the source `APPROVAL_FAILED`/`REJECTION_FAILED` before SQS dead-letters the message |
 
 ## Environment Variables (Documents Pipeline)
 
@@ -984,7 +985,7 @@ saved queries / BI tools to the 4-part `AwsDataCatalog` syntax (see
 | `POST /sources` returns 400 with no useful message | Request body failed Pydantic validation (`CreateSourceInput`) | Check that `sourceType`, `sourceSubType`, and type-specific fields are all present |
 | Scan stuck in `SCANNING` indefinitely | Step Functions execution failed silently or the trigger Lambda dropped the SQS message | Check the DLQ for the scan queue; inspect the Step Functions execution history |
 | Source counter drift (namespace shows wrong count) | `adjust_namespace_source_count` swallowed a DDB error | Re-count manually via `GET /sources?sourceType=DATABASE` and fix the namespace record |
-| Bulk approve returns 202 but status goes to `APPROVAL_FAILED` | Worker Lambda timed out or hit a DataZone throttle | Check worker CloudWatch logs; increase `BULK_REVIEW_PARALLELISM` if throttle-related; retry the POST |
+| Bulk approve returns 202 but status goes to `APPROVAL_FAILED` | Worker Lambda timed out, or an AWS `ClientError` (for example a DataZone throttle) persisted across all 3 SQS deliveries. A source stuck in `APPROVING`/`REJECTING` from before this change needs manual recovery | Check worker CloudWatch logs; increase `BULK_REVIEW_PARALLELISM` if throttle-related; retry the POST |
 
 ### Database Sources
 

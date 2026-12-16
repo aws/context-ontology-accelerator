@@ -1,4 +1,4 @@
-.PHONY: setup generate format lint test test-unit test-integ build load-test load-test-slow load-test-teardown deploy-dev deploy-serve deploy-example-connector deploy-databricks-connector destroy-dev gc-assets preflight docs web-dev vkg-dev version version-check tf-sync-check tf-drift-check
+.PHONY: setup generate format lint test test-unit test-integ test-local-integ build load-test load-test-slow load-test-teardown deploy-dev deploy-serve deploy-example-connector deploy-databricks-connector destroy-dev gc-assets preflight docs web-dev vkg-dev version version-check tf-sync-check tf-drift-check
 
 # smithy-generate.sh needs pnpm, and setup-dev.sh needs the members it generates,
 # so setup first installs the pnpm version .mise.toml pins when pnpm is missing.
@@ -11,8 +11,8 @@ generate:
 	./scripts/smithy-generate.sh
 
 format:
-	uv run ruff format .
-	uv run ruff check --fix .
+	uv run --no-sync ruff format .
+	uv run --no-sync ruff check --fix .
 	pnpm nx run-many -t format
 
 ## Propagate the repo-root VERSION into every package manifest. Bump VERSION,
@@ -44,13 +44,33 @@ test: test-unit
 ## and belongs to no single Nx project, and ci/tests, which pins internal CI and
 ## integ-test contracts and is not published to the public mirror.
 test-unit:
+	uv sync --frozen --all-packages
 	pnpm nx run-many -t test
-	uv run pytest tests/unit -q
-	@if [ -d ci/tests ]; then uv run pytest ci/tests -q; fi
-	uv run pytest scripts/agents -q
+	uv run --no-sync pytest tests/unit -q
+	@if [ -d ci/tests ]; then uv run --no-sync pytest ci/tests -q; fi
+	uv run --no-sync pytest scripts/agents -q
 
 coverage:
 	@python3 scripts/coverage-summary.py
+
+## Integration tests that need no AWS account: the coa_local_aws lane gives them hermetic fake
+## credentials, a moto server on 127.0.0.1 and a guard that refuses any non-loopback connection.
+## wildcard drops the tests/integ files that the public mirror does not ship; --no-sync keeps it offline
+## after the first `uv sync --all-packages` (a plain uv run re-fetches direct-URL dependency metadata).
+LOCAL_INTEG_TESTS = \
+	libs/local-aws/tests \
+	packages/ontology-engine/tests/integ/test_databricks_datasource_visibility_integ.py \
+	packages/ontology-engine/tests/integ/test_delete_ontology_induced_guard_integ.py \
+	packages/ontology-engine/tests/integ/test_induce_unstructured_router_integ.py \
+	packages/ontology-engine/tests/integ/test_induction_status_enum_roundtrip_integ.py \
+	packages/ontology-engine/tests/integ/test_rdf_sparql_import_integ.py \
+	packages/ontology-engine/tests/integ/test_source_type_schema_delta_integ.py
+
+# The six skips need a sources table or a Databricks workspace; any further integ skip fails the run.
+LOCAL_INTEG_MAX_SKIPS = 6
+
+test-local-integ:
+	COA_AWS_TARGET=local COA_LANE_MAX_SKIPS=$(LOCAL_INTEG_MAX_SKIPS) uv run --no-sync python -m pytest $(wildcard $(LOCAL_INTEG_TESTS)) -m "integ or unit" -rs --tb=short --import-mode=importlib
 
 ## Run integration tests against all packages with deployed stacks.
 ## Optional env vars (all auto-resolved if not set):

@@ -32,7 +32,8 @@ import structlog
 from coa_common import resolve_region
 from coa_common.sparql_config import SparqlSourceConfig, SparqlStore
 
-from .neptune import NeptuneGraphClient
+from ..timeouts import GRAPH_VALUE_TIMEOUT_S, env_count
+from .neptune import NeptuneGraphClient, read_timeout_s
 from .ttl_cache import TtlLruCache
 
 logger = structlog.get_logger(__name__)
@@ -41,8 +42,10 @@ logger = structlog.get_logger(__name__)
 # serving many sources cannot accumulate connection pools without limit.
 CLIENT_CACHE_MAX_SIZE = 64
 CLIENT_CACHE_TTL_S = 600.0
-# The largest answer one graph-source query may return, as metric-graph bounds its bodies.
-MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+# The largest answer one graph-source query may return (``SERVE_GRAPH_RESPONSE_MAX_BYTES``). 64 MiB holds the
+# 100,000 rows a Tier 1 value read may take (``SERVE_GRAPH_VALUE_ROW_LIMIT``) at up to about 600 bytes a row: an
+# indented result with a URI and a language-tagged label is 300 to 400.
+MAX_RESPONSE_BYTES = env_count("SERVE_GRAPH_RESPONSE_MAX_BYTES", 64 * 1024 * 1024) or 64 * 1024 * 1024
 
 
 class SparqlEndpointClient(Protocol):
@@ -91,6 +94,9 @@ def build_sparql_client(config: SparqlSourceConfig, *, default_region: str | Non
                 enforce_read_only=False,
                 retry_timeouts=False,
                 max_body_bytes=MAX_RESPONSE_BYTES,
+                # A Tier 1 value read may run as long as ``SERVE_GRAPH_VALUE_TIMEOUT_S``, and its own server-side hint
+                # bounds it; every other query carries the shorter hint of ``NEPTUNE_TIMEOUT``, so it stops first.
+                read_timeout=max(read_timeout_s(), GRAPH_VALUE_TIMEOUT_S),
             )
         case other:
             raise UnsupportedSparqlEngineError(f"No SPARQL client for store {other!r}")
