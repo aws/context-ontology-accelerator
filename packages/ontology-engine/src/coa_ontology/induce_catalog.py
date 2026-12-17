@@ -1738,7 +1738,11 @@ def count_active_jobs(namespace: str) -> dict[str, int]:
     )
 
     ingest_jobs = dynamo_store.list_ingest_jobs(namespace=namespace, limit=1000)
-    active_ingest_jobs = sum(1 for job in ingest_jobs if job.get("status") not in _TERMINAL_INGEST_STATUSES)
+    active_ingest_jobs = sum(
+        1
+        for job in ingest_jobs
+        if dynamo_store.sweep_stale_ingest_job(job, namespace).get("status") not in _TERMINAL_INGEST_STATUSES
+    )
 
     accepting_proposals = dynamo_store.list_proposals(
         namespace=namespace, status=_ACCEPTING_PROPOSAL_STATUS, limit=1000

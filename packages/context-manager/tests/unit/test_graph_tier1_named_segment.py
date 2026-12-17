@@ -51,7 +51,7 @@ def test_the_named_segment_takes_the_value_both_segments_hold():
 
 
 def test_the_unnamed_value_still_fits_several_segments():
-    result = _bind("How many households have YouTube above 0.8?")
+    result = _bind("How many housemates have YouTube above 0.8?")
     assert isinstance(result, GraphDecline), result
     assert result.reason == f"'youtube' > fits several segments: {_NAMED}, {_OTHER}"
 

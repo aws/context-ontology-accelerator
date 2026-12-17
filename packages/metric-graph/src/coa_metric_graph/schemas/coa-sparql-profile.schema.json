@@ -10,7 +10,7 @@
     "profileVersion": {"const": "0.1.0"},
     "source": {
       "type": "object",
-      "required": ["id", "graph", "allowedPredicates"],
+      "required": ["id", "graph"],
       "additionalProperties": false,
       "properties": {
         "id": {"type": "string", "minLength": 1},

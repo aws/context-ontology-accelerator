@@ -139,6 +139,9 @@ enum StudioChatEventType {
     /// A query the assistant ran (`language`, `target`, `query`, `rowCount`); the chat offers to open it in the query console.
     QUERY = "query"
 
+    /// Competency questions the assistant suggested (`questions`); the chat offers to add each to the namespace's questions.
+    QUESTION_SUGGESTIONS = "question_suggestions"
+
     /// The end of the turn (`status`, `message`, `messageCode`).
     TURN_ENDED = "turn_ended"
 }
@@ -591,8 +594,12 @@ structure StudioHistoryEntry {
     @required
     source: StudioChangeSource
 
-    /// The assistant's reason, for an applied change set.
+    /// The assistant's reason, for an applied change set; null when `rationaleWithheld`.
     rationale: String
+
+    /// True when the caller's grant declares `allowedMetrics` and the turn that proposed the applied change set ran
+    /// with the governed metrics shown, or before turns recorded it: the reason may name them. Absent otherwise.
+    rationaleWithheld: Boolean
 
     /// The applied change set, for an assistant revision.
     changeSetId: String
@@ -1309,11 +1316,38 @@ operation GetStudioAcceptPreview {
         /// The structured-query check of `GetStudioChecks`, limited to the terms the diff adds or changes, the classes the base version answers and the draft does not (an edit to another term can leave a parent unanswered), and the attributes and relationships the base version maps and the draft does not (a re-induced source can keep an attribute whose column it no longer maps); `mapsNoTable`, `removedMappedClasses` and `removedMappedProperties` are about the whole draft.
         @required
         structured: StudioStructuredCheck
+
+        /// The namespace's competency questions, counted by the latest check of each on this draft.
+        @required
+        questions: StudioQuestionCoverage
     }
 
     errors: [
         NotFoundError
     ]
+}
+
+/// The namespace's competency questions by the verdict of their latest check on one draft.
+structure StudioQuestionCoverage {
+    /// Every question of the namespace.
+    @required
+    total: Integer
+
+    /// Latest check on this draft: `answerable`.
+    @required
+    answerable: Integer
+
+    /// Latest check on this draft: `expressible`.
+    @required
+    expressible: Integer
+
+    /// Latest check on this draft: `not_expressible`.
+    @required
+    notExpressible: Integer
+
+    /// Not checked, or last checked on another proposal's draft.
+    @required
+    unchecked: Integer
 }
 
 // ── Chat with the assistant and its change sets ─────────────────────────
@@ -1401,6 +1435,30 @@ structure StudioChatEvent {
 
     /// Rows the query returned, at most 1,000 (`query`).
     rowCount: Integer
+
+    /// The suggested questions, 1 to 5, none of them one the namespace had when they were suggested (`question_suggestions`).
+    questions: StudioSuggestedQuestionList
+
+    /// True on a `user_message`, `thinking`, `tool_call`, `tool_result`, `query`, `answer` or `question_suggestions`
+    /// event when the caller's grant declares `allowedMetrics` and the turn ran with the governed metrics shown, or
+    /// before turns recorded it: what its sender and the assistant wrote may name them, so its `text`, `input`,
+    /// `summary` or `query` is empty, or its `questions` list. Absent otherwise.
+    withheld: Boolean
+}
+
+/// A competency question the assistant suggested; saved only when the user adds it.
+structure StudioSuggestedQuestion {
+    /// The question (1-1000 characters).
+    @required
+    text: String
+
+    /// What a good answer looks like (at most 500 characters).
+    expectation: String
+}
+
+/// Suggested questions, in the assistant's order.
+list StudioSuggestedQuestionList {
+    member: StudioSuggestedQuestion
 }
 
 /// Chat events, oldest first.
@@ -1467,9 +1525,14 @@ structure StudioChangeSetFields {
     /// Who sent the message it answers.
     createdBy: String
 
-    /// The assistant's reason.
+    /// The assistant's reason; empty when `rationaleWithheld`.
     @required
     rationale: String
+
+    /// True when the caller's grant declares `allowedMetrics` and the turn that proposed it ran with the governed
+    /// metrics shown, or before turns recorded it: the reason may name them. Absent otherwise. Its `ops` and summary
+    /// lines are shown as written even then, also while it is pending: they are what applying it writes into the draft.
+    rationaleWithheld: Boolean
 
     /// Its ops, in order, as typed ops (see `StudioOpList`).
     @required
@@ -1591,7 +1654,7 @@ structure StudioPreviewError {
 ///
 /// Each call starts a new turn; send a `clientToken` to make a retry safe.
 ///
-/// Errors: 404 `ProposalNotFound` or `StudioDraftNotOpen`. 409 `ProposalNotEditable` (with `status`), `TurnInProgress` (with the running `turnId`) or `ConversationFull` (the conversation holds 300 messages), each a `StudioConflictError` (`{"detail": {"code", "message", ...}}`); a `clientToken` reused with a different message, or sent again while the first request runs, is a 409 `ConflictError` (`{"message": "..."}`). 422 `InvalidMessage` (empty or too long, or more than 20 selected terms) or `InvalidIri`.
+/// Errors: 404 `ProposalNotFound` or `StudioDraftNotOpen`. 409 `ProposalNotEditable` (with `status`), `TurnInProgress` (with the running `turnId`) or `ConversationFull` (the conversation holds 300 messages), each a `StudioConflictError` (`{"detail": {"code", "message", ...}}`). Reusing a `clientToken` within 24 hours is a 409 `ConflictError` (`{"message": "..."}`) when the message differs, when the first request is still running, or when the governed metrics are hidden from the caller now but were shown to the first turn, or the other way round. 422 `InvalidMessage` (empty or too long, or more than 20 selected terms) or `InvalidIri`.
 ///
 /// Through the REST API, the web application firewall refuses a request body over 8 KB with a bare 403 before the service sees it, so shorten a longer message: 4000 characters of Japanese text are over that size.
 @http(method: "POST", uri: "/namespaces/{namespaceId}/proposals/{proposalId}/studio/messages", code: 202)
@@ -1616,10 +1679,12 @@ operation SendStudioMessage {
         @length(max: 20)
         selection: StudioIriList
 
-        /// Optional idempotency token. A retry with the same token and the same
-        /// message within 24 hours returns the original turn instead of
-        /// starting a second one; reusing the token with a different message
-        /// is rejected with a 409.
+        /// Optional idempotency token. A retry within 24 hours with the same
+        /// token and the same message returns the original turn instead of
+        /// starting a second one when the governed metrics are hidden from the
+        /// caller now as they were from that turn, or shown now as they were
+        /// then; otherwise, as with a different message, it is rejected with a
+        /// 409. After 24 hours the token starts a new turn.
         @idempotencyToken
         clientToken: ClientToken
     }
@@ -2104,7 +2169,108 @@ structure StudioDataChecks {
     metrics: StudioMetricsCheck
 }
 
-/// Check the current revision: its structural findings, what structured queries cannot answer in it, and its comparison with the data. The full SHACL validation is the proposal's validate job.
+/// A term of the version the draft was built on that a rule names and the draft no longer has under that IRI.
+structure StudioRuleTerm {
+    /// The term's IRI.
+    @required
+    iri: String
+
+    /// Its label in that version.
+    label: String
+
+    /// Where the draft renamed or merged it; absent for a removed term.
+    newIri: String
+}
+
+/// Terms a rule names.
+list StudioRuleTermList {
+    member: StudioRuleTerm
+}
+
+/// A rule of Governance > Rules that names terms the draft removed or renamed, or checks a datatype other than the
+/// attribute's range.
+structure StudioRuleFinding {
+    /// Rule id.
+    @required
+    ruleId: String
+
+    /// Rule name.
+    @required
+    name: String
+
+    /// The terms it names that the draft removed (`removed`), or renamed or merged (`renamed`).
+    terms: StudioRuleTermList
+
+    /// The attributes whose values it checks against a datatype other than their range (`datatypes`).
+    attributes: StudioRuleAttributeList
+}
+
+/// An attribute whose values a rule checks against a datatype other than the attribute's range in the draft.
+structure StudioRuleAttribute {
+    /// The attribute's IRI.
+    @required
+    iri: String
+
+    /// Its label.
+    @required
+    label: String
+
+    /// The datatype the rule checks its values against.
+    @required
+    datatype: String
+
+    /// Its range in the draft.
+    @required
+    range: String
+}
+
+/// Attributes a rule checks.
+list StudioRuleAttributeList {
+    member: StudioRuleAttribute
+}
+
+/// Rules sorted by name: at most 100.
+@length(max: 100)
+list StudioRuleFindingList {
+    member: StudioRuleFinding
+}
+
+/// Rules of one kind.
+structure StudioRuleGroup {
+    /// Every rule of the kind, counted.
+    @required
+    count: Integer
+
+    /// The first 100 of them.
+    @required
+    rules: StudioRuleFindingList
+}
+
+/// The Active rules of Governance > Rules compared with the draft. A term is removed or renamed only when the version
+/// the draft was built on has it, so a rule about the terms of another ontology of the namespace is not listed. A rule
+/// is read by its class, the properties and classes its SHACL or spec names and the datatypes it checks; the SPARQL
+/// of a rule is not read. Best effort, as a data section is: `error` says it could not be checked.
+structure StudioRulesCheck {
+    /// How many rules are Active.
+    active: Integer
+
+    /// The rules that name terms the draft removed.
+    removed: StudioRuleGroup
+
+    /// The rules that name terms the draft renamed or merged into another: they still name the old IRI.
+    renamed: StudioRuleGroup
+
+    /// The rules that check an attribute's values against a datatype other than its range in the draft.
+    datatypes: StudioRuleGroup
+
+    /// Why the section could not be checked ("The rules could not be checked."); absent when it was.
+    error: String
+
+    /// The code of `error`, `RULES_UNCHECKED`; absent when it was checked.
+    errorCode: StudioMessageCode
+}
+
+/// Check the current revision: its structural findings, what structured queries cannot answer in it, its comparison with the data, and the Active rules that name terms it removed or renamed, or check another datatype. The full SHACL validation is the proposal's validate job.
 ///
 /// Errors: 404 `ProposalNotFound` or `StudioDraftNotOpen`.
 @readonly
@@ -2138,6 +2304,9 @@ operation GetStudioChecks {
         /// Comparison with the data.
         @required
         data: StudioDataChecks
+
+        /// The Active rules compared with the draft.
+        rules: StudioRulesCheck
     }
 
     errors: [
@@ -2337,23 +2506,36 @@ structure StudioQuestionCheck {
     @required
     status: StudioQuestionStatus
 
-    /// The SPARQL query that answers the question; absent for `not_expressible`.
+    /// The SPARQL query that answers the question; absent for `not_expressible`, and null when `withheld`.
     query: String
 
     /// Rows the query returned.
     @required
     rowCount: Integer
 
-    /// The first rows (at most 5).
+    /// True when the query matched more rows than a query returns (1,000), so `rowCount` is that cap. Absent
+    /// otherwise.
+    truncated: Boolean
+
+    /// The first rows (at most 5); empty when `withheld`, as they can echo the query's literals.
     @required
     sample: StudioQueryRowList
 
-    /// The assistant's explanation.
+    /// The assistant's explanation; null when `withheld`.
     explanation: String
+
+    /// For `not_expressible`, the change set of this proposal that the check's turn proposed to make the question
+    /// expressible, the latest one when it proposed several. Absent otherwise.
+    changeSetId: String
 
     /// When it was checked.
     @required
     checkedAt: String
+
+    /// True when the caller's grant declares `allowedMetrics` and the turn that checked it ran with the governed
+    /// metrics shown, or before turns recorded it: `query`, `explanation` and `sample` may name them; the first two
+    /// are null and `sample` is empty. Absent otherwise.
+    withheld: Boolean
 }
 
 /// The fields of a competency question.
@@ -2529,5 +2711,42 @@ operation CheckStudioQuestion {
         NotFoundError
         StudioConflictError
         ValidationError
+    ]
+}
+
+/// Ask the assistant to suggest competency questions for the namespace. It begins a turn like `SendStudioMessage`: the assistant reads the draft's classes, relationships, attributes and table mappings, and the documents' lexical graph when the namespace has one, then shows them in a `question_suggestions` event: up to 5, as it is asked for 3 to 5, without a repeat of a question the namespace holds and none past its 200. None is saved: the user adds the ones they want with `PutStudioQuestion`. The database's rows are not read. The turn hides the governed metrics whoever asks, so its questions name none and every caller reads them.
+///
+/// The turn's message is fixed, so the content filter has nothing of it to screen; the namespace's newest questions, which go with it so that the assistant suggests others, and the tools' results are screened as in any turn.
+///
+/// No `clientToken`: a repeat while the turn runs is a 409 `TurnInProgress` naming its `turnId`, and a repeat after it ended suggests again.
+///
+/// Errors: 404 `ProposalNotFound` or `StudioDraftNotOpen`. 409 `ProposalNotEditable` (with `status`), `TurnInProgress` (with the running `turnId`), `ConversationFull` or `TooManyQuestions` (the namespace holds 200 questions already).
+@http(method: "POST", uri: "/namespaces/{namespaceId}/proposals/{proposalId}/studio/question-suggestions", code: 202)
+operation SuggestStudioQuestions {
+    input := {
+        /// Namespace id.
+        @required
+        @httpLabel
+        namespaceId: Uuid
+
+        /// Proposal id.
+        @required
+        @httpLabel
+        proposalId: Uuid
+    }
+
+    output := {
+        /// The turn that suggests the questions.
+        @required
+        turnId: String
+
+        /// Seq of the turn's first event.
+        @required
+        seq: Integer
+    }
+
+    errors: [
+        NotFoundError
+        StudioConflictError
     ]
 }

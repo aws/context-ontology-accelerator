@@ -4,13 +4,17 @@
 import { describe, it, expect, vi } from "vitest";
 import { render } from "@testing-library/react";
 import { ProposalStatus } from "@coa/control-plane-client";
+import { ApiError } from "@components/ApiClientProvider";
 import {
   proposalScope,
   proposalScopeSortKey,
   proposalSourceTypeLabel,
   proposalStatusIndicator,
+  proposalStatusLabel,
   resolveConstraintConfig,
   shouldRehydratePaste,
+  validationBusyMessage,
+  validationStartFailure,
 } from "./helpers";
 import { formatAppMessage } from "../../../i18n/appMessages";
 import type { AppTranslate } from "../../../i18n/LocaleProvider";
@@ -24,6 +28,59 @@ describe("shouldRehydratePaste (ProposalDetail unsaved-paste guard)", () => {
     // This is the regression: a refresh()/poll must not clobber the steward's
     // in-progress typing with the persisted value.
     expect(shouldRehydratePaste(true)).toBe(false);
+  });
+});
+
+describe("validationBusyMessage — a 429 from Validate is a retry, not a failure", () => {
+  it("returns a retry message for an HTTP 429", () => {
+    const msg = validationBusyMessage(
+      new ApiError(
+        429,
+        "UNKNOWN_ERROR",
+        "At most 4 proposal validations run at once; retry shortly",
+      ),
+    );
+    expect(msg).toMatch(/busy/i);
+    expect(msg).toMatch(/Validate again/);
+  });
+
+  it("returns null for other API errors and non-API errors", () => {
+    expect(validationBusyMessage(new ApiError(500, "X", "boom"))).toBeNull();
+    expect(validationBusyMessage(new ApiError(404, "X", "missing"))).toBeNull();
+    expect(validationBusyMessage(new Error("network"))).toBeNull();
+    expect(validationBusyMessage("429")).toBeNull();
+  });
+});
+
+describe("validationStartFailure — what Validate shows when it fails", () => {
+  const busy = new ApiError(429, "UNKNOWN_ERROR", "retry shortly");
+
+  it("shows a refused start as busy, not as an error", () => {
+    const failure = validationStartFailure(busy, false);
+    expect(failure.busy).toMatch(/busy/i);
+    expect(failure.error).toBeNull();
+  });
+
+  it("shows a 429 after the job started as an error", () => {
+    expect(validationStartFailure(busy, true)).toEqual({
+      busy: null,
+      error: "retry shortly",
+    });
+  });
+
+  it("shows an Error's message", () => {
+    expect(validationStartFailure(new Error("network"), false)).toEqual({
+      busy: null,
+      error: "network",
+    });
+  });
+
+  it("shows a thrown value that is not an Error as text, never as empty", () => {
+    expect(validationStartFailure("socket hang up", false)).toEqual({
+      busy: null,
+      error: "socket hang up",
+    });
+    expect(validationStartFailure(undefined, true).error).toBe("undefined");
   });
 });
 
@@ -51,6 +108,34 @@ describe("proposalStatusIndicator", () => {
     }
     const { container } = render(proposalStatusIndicator("failed", ja));
     expect(container.textContent).toBe("失敗");
+  });
+
+  it.each([
+    // Running: the list polls until it ends.
+    ["inducing", "in-progress", "Inducing…"],
+    ["accepting", "in-progress", "Accepting…"],
+    ["embeddings_sync", "in-progress", "Syncing embeddings…"],
+    // Waiting for review, edited or not.
+    ["pending", "pending", "Pending"],
+    ["updated", "pending", "Proposal updated"],
+    ["accepted", "success", "Accepted"],
+    // A failed accept is an error, not a fresh proposal.
+    ["accept_failed", "error", "Accept failed"],
+    ["rejected", "error", "Rejected"],
+    ["failed", "error", "Failed"],
+    ["cancelled", "stopped", "Cancelled"],
+  ])("shows a %s proposal as %s, %s", (status, type, label) => {
+    const { container } = render(proposalStatusIndicator(status));
+    const indicator = container.firstElementChild;
+    expect(indicator?.textContent).toBe(label);
+    expect(indicator?.className).toMatch(new RegExp(`status-${type}_`));
+    expect(proposalStatusLabel(status)).toBe(label);
+  });
+
+  it("shows a status it does not know as it is", () => {
+    const { container } = render(proposalStatusIndicator("mystery"));
+    expect(container.textContent).toBe("mystery");
+    expect(proposalStatusLabel("mystery")).toBe("mystery");
   });
 });
 

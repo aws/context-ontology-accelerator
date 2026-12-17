@@ -196,7 +196,7 @@ def test_identifier_words_ignore_casing_convention(name: str) -> None:
     assert binding.identifier_words(name) == ["customer", "state"]
 
 
-@pytest.mark.parametrize("a,b", [("soccermom", "soccermoms"), ("box", "boxes"), ("category", "categories")])
+@pytest.mark.parametrize("a,b", [("soccerfan", "soccerfans"), ("box", "boxes"), ("category", "categories")])
 def test_token_equality_tolerates_regular_plurals(a: str, b: str) -> None:
     assert binding._tok_eq(a, b) and binding._tok_eq(b, a)
 

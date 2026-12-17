@@ -127,6 +127,7 @@ class RequestCatalog:
     max_segments: int
     allow_exclusion: bool = field(default_factory=allow_exclusion)
     serves_segment_groups: bool = True  # the graph compiler serves one level of grouping
+    serves_param_operators: bool = True  # and a number parameter that states its comparison (grammar.stated_body)
 
 
 def called(name: str) -> str:
@@ -214,14 +215,15 @@ def request_catalog(catalog: Catalog, measures: MeasureCatalog | None, limit: in
     fact = side_dataset(named, "fact", member)
     found = datasets(measures) if measures is not None else {}
     found.setdefault(member, Dataset(member, {}))
-    joins = declared_joins(measures, member) or (
-        (Relationship("fact_to_member", fact, member, (KEY,), "many_to_one"),) if fact != member else ()
+    facts = {fact, *(item.dataset for item in (measures.measures if measures is not None else ()) if item.dataset)}
+    joins = declared_joins(measures, member) or tuple(
+        Relationship(f"{name}_to_member", name, member, (KEY,), "many_to_one") for name in sorted(facts - {member})
     )
     own = tuple(called(name) for name, subject in named if subject == "member")
     metrics = {
         item.name: Metric(
             item.name,
-            fact if item.fact is not None else member,
+            (item.dataset or fact) if item.fact_path else member,
             tuple(called(name) for name in item.allowed_dimensions),
             tuple(called(name) for name in item.allowed_filters),
         )  # fmt: skip

@@ -204,9 +204,10 @@ the caller having reviewed it, unless they've explicitly told you to \
 auto-accept this run.
 2. Optionally call validate_proposal to run consistency/quality checks before \
 accepting — recommend this for anything the caller seems unsure about. \
-tiers=["tier1_blocking"] is the quick blocking-only check; \
-competency_questions (questions the ontology should answer) feed the tier-3 \
-LLM review.
+tiers=["tier1_blocking"] is the quick check of the core validators, whose \
+findings do not block accepting; \
+competency_questions (questions the ontology should answer) are only listed \
+back as not yet evaluated; nothing checks them.
    - Constraint (SHACL) checks: get the proposal's constraint config with \
 get_proposal(include_constraints=true), optionally have COA's LLM propose more \
 with infer_constraints (billable; nothing is saved; use its \
@@ -284,7 +285,8 @@ check get_ingest_status).
 loaded; get_ingest_status checks an ingest job from an earlier call.
 
 Changing (each needs the caller's explicit intent):
-- upload_ontology uploads a local ontology file and waits for it to ingest.
+- upload_ontology uploads a local ontology file and waits for it to ingest; COA \
+refuses it (409) while an ontology delete runs in the namespace.
 - load_foundational_ontology loads a catalog ontology (for grounding) and waits.
 - fetch_ontology refreshes an already-registered ontology's catalog record \
 (parse status, counts) from its source URL. It does not rewrite the graph: to \

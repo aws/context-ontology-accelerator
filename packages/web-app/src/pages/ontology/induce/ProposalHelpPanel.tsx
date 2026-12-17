@@ -124,7 +124,7 @@ export function ProposalHelpPanel({
       </p>
       <p>
         {t(
-          "Classes that did match are reused (grounded) and not counted here. The graph colors grounded and novel classes differently.",
+          "Classes that did match are reused (grounded) and not counted here. The graph colors them apart from the classes that are not grounded.",
         )}
       </p>
       <h3>{t("R2RML mapping")}</h3>

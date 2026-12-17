@@ -1,0 +1,40 @@
+store_name,city
+Austin Store 11,Austin
+Austin Store 19,Boston
+Austin Store 27,Chicago
+Austin Store 35,Denver
+Boston Store 06,Miami
+Boston Store 14,Phoenix
+Boston Store 22,Portland
+Boston Store 30,Seattle
+Boston Store 38,
+Chicago Store 05,
+Chicago Store 13,
+Chicago Store 21,
+Chicago Store 29,
+Chicago Store 37,
+Denver Store 10,
+Denver Store 18,
+Denver Store 26,
+Denver Store 34,
+Downtown,
+Miami Store 07,
+Miami Store 15,
+Miami Store 23,
+Miami Store 31,
+Miami Store 39,
+Phoenix Store 08,
+Phoenix Store 16,
+Phoenix Store 24,
+Phoenix Store 32,
+Phoenix Store 40,
+Portland Store 09,
+Portland Store 17,
+Portland Store 25,
+Portland Store 33,
+Seattle Store 04,
+Seattle Store 12,
+Seattle Store 20,
+Seattle Store 28,
+Seattle Store 36,
+downtown,

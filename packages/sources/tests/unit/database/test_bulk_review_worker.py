@@ -18,6 +18,7 @@ from typing import Any
 from unittest.mock import MagicMock, call, patch
 
 import pytest
+from botocore.exceptions import ClientError
 
 # Environment must be set before importing the worker module
 os.environ.setdefault("SOURCES_TABLE", "test-sources")
@@ -484,13 +485,16 @@ class TestProcessBulkReview:
         assert final_update.args[1] == {"status": "APPROVED", "tablesApproved": 0}
 
 
-def _make_paginated_client(tables: list[Table]) -> MagicMock:
+def _make_paginated_client(tables: list[Table], asset_names: list[str] | None = None) -> MagicMock:
     """Mocked SMUSClient that pages assets 50-at-a-time via next_token.
 
     next_token is the string offset into the full asset list; search_assets
     honours max_results and returns None once the list is exhausted. This lets
     a test drive the worker across many search pages (and, with a small page
     budget, across many chained invocations).
+
+    Assets are named ``t{i}`` unless ``asset_names`` gives the table ids, which a
+    test needs when the worker looks an asset up by name (re-scan removals).
     """
     from coa_common.datazone_forms import FORM_TYPE_NAME, serialize_form
 
@@ -499,7 +503,7 @@ def _make_paginated_client(tables: list[Table]) -> MagicMock:
     forms: dict[str, dict] = {}
     for i, table in enumerate(tables):
         asset = MagicMock()
-        asset.name = f"DS#{_SOURCE_ID}:t{i}"
+        asset.name = f"DS#{_SOURCE_ID}:{asset_names[i] if asset_names else f't{i}'}"
         asset.asset_id = f"asset-{i}"
         all_items.append(asset)
         forms[asset.asset_id] = {
@@ -671,6 +675,38 @@ class TestBulkReviewPaging:
         final_update = next(c for c in mock_dao.update.call_args_list if "tablesApproved" in c.args[1])
         # 5 carried + 10 approved this page = 15
         assert final_update.args[1] == {"status": "APPROVED", "tablesApproved": 15}
+
+    def test_multi_page_rescan_approve_keeps_is_rescan_on_the_last_page(self):
+        """The continuation message carries ``isRescan``, so the last page of a
+        multi-page re-scan approve still removes flagged tables, clears the
+        backup and writes a re-scan REVIEW row."""
+        # 50 pending tables fill search page 0; "legacy" (flagged removed by the re-scan) is on page 1.
+        tables = [_make_table(table_name=f"t{i}", status="PENDING_REVIEW") for i in range(50)]
+        tables.append(_make_table(table_name="legacy", status="APPROVED"))
+        client = _make_paginated_client(tables, asset_names=[f"t{i}" for i in range(50)] + ["db.legacy"])
+        client.delete_asset = _RecordingCall()
+        backup = {"removed_tables": ["db.legacy"], "added_tables": [], "removed_columns": {}, "modified_backup": {}}
+        mock_dao = MagicMock()
+        mock_dao.get.return_value = {"status": "APPROVING"}
+        mock_sqs = MagicMock()
+        msg = worker.parse_message(
+            {"namespaceId": _NAMESPACE_ID, "sourceId": _SOURCE_ID, "decision": "APPROVED", "isRescan": True}
+        )
+        with (
+            patch.object(worker, "_PAGE_TABLE_BUDGET", 1),  # stop after search page 0 -> continuation
+            patch.object(worker, "_read_backup", return_value=backup),
+            patch.object(worker, "_delete_backup") as mock_delete,
+        ):
+            self._drive_chain(msg, client, mock_dao, mock_sqs)
+
+        assert mock_sqs.send_message.call_count == 1  # exactly two pages
+        assert json.loads(mock_sqs.send_message.call_args.kwargs["MessageBody"])["isRescan"] is True
+        assert [c.kwargs for c in client.delete_asset.call_args_list] == [{"asset_id": "asset-50"}]
+        assert any(c.args[1].get("status") == "APPROVED" for c in mock_dao.update.call_args_list)
+        mock_delete.assert_called_once_with(_SOURCE_ID)
+        review_rows = [c.args[0] for c in mock_dao.put.call_args_list if c.args[0].get("eventType") == "REVIEW"]
+        assert len(review_rows) == 1
+        assert review_rows[0]["isRescan"] is True
 
     def test_continuation_skipped_when_source_terminal(self):
         """A continuation message for an already-terminal source is skipped."""
@@ -1374,3 +1410,46 @@ class TestReviewScanJobWrite:
         assert result.tables_failed == []
         final = next(c for c in mock_dao.update.call_args_list if "tablesApproved" in c.args[1])
         assert final.args[1]["status"] == "APPROVED"
+
+
+@pytest.mark.unit
+class TestHandlerRetryExhaustion:
+    """A ClientError is retried by SQS; the last allowed delivery must fail the source.
+
+    Otherwise the message lands in the alarm-only DLQ and the source stays in
+    APPROVING/REJECTING, where neither approve nor reject accepts it.
+    """
+
+    @staticmethod
+    def _throttle() -> ClientError:
+        return ClientError({"Error": {"Code": "ThrottlingException", "Message": "slow down"}}, "UpdateItem")
+
+    def _deliver(self, receive_count: int | str | None, decision: str = "APPROVED") -> MagicMock:
+        body = json.dumps({"namespaceId": _NAMESPACE_ID, "sourceId": _SOURCE_ID, "decision": decision})
+        record: dict = {"messageId": "m1", "body": body}
+        if receive_count is not None:
+            record["attributes"] = {"ApproximateReceiveCount": str(receive_count)}
+        mock_dao = MagicMock()
+        mock_dao.get.return_value = {"dataZoneProjectId": "proj-1"}
+        with (
+            patch.object(worker, "DynamoDBDAO", return_value=mock_dao),
+            patch.object(worker, "_build_smus_client", return_value=object()),
+            patch.object(worker, "process_bulk_review", side_effect=self._throttle()),
+            pytest.raises(ClientError),
+        ):
+            worker.handler({"Records": [record]}, None)
+        return mock_dao
+
+    @pytest.mark.parametrize(
+        ("decision", "expected"), [("APPROVED", "APPROVAL_FAILED"), ("REJECTED", "REJECTION_FAILED")]
+    )
+    @pytest.mark.parametrize("above_limit", [0, 1])  # a count past the limit still fails the source
+    def test_last_delivery_marks_the_source_failed_and_still_raises(self, decision, expected, above_limit):
+        mock_dao = self._deliver(worker._MAX_RECEIVE_COUNT + above_limit, decision)
+        assert [c.args[1]["status"] for c in mock_dao.update.call_args_list] == [expected]
+
+    @pytest.mark.parametrize("receive_count", [1, worker._MAX_RECEIVE_COUNT - 1, None, "abc"])
+    def test_earlier_or_unreadable_deliveries_leave_the_source_in_its_transient_state(self, receive_count):
+        # A missing or malformed count is read as the first delivery.
+        mock_dao = self._deliver(receive_count)
+        mock_dao.update.assert_not_called()

@@ -131,8 +131,9 @@ class TestTBoxContextBuilder:
         context = await builder.build([], "demo", query="How many policies exist?")
 
         assert len(context.classes) >= 1
-        # graph resolution, count, matched classes, their datatype properties, steward annotations.
-        assert client.query.call_count == 5
+        # graph resolution, count, matched classes, the labels they matched through, their datatype
+        # properties, steward annotations.
+        assert client.query.call_count == 6
 
     async def test_build_empty_result_from_neptune(self):
         client = _make_graph_client([])

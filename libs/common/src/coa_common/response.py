@@ -55,9 +55,24 @@ def cors_headers() -> dict[str, str]:
     }
 
 
+def security_headers() -> dict[str, str]:
+    """The security headers of an API Gateway proxy response.
+
+    API Gateway sends a Lambda proxy response as the Lambda wrote it, so the Lambda writes them. The values are
+    ``API_SECURITY_HEADERS`` in ``infra/lib/constants.ts``, which GET /health and the API's own 4XX/5XX answers send.
+    """
+    return {
+        "Strict-Transport-Security": "max-age=63072000; includeSubDomains; preload",
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "strict-origin-when-cross-origin",
+        "Cache-Control": "no-store",
+    }
+
+
 def api_response(status: int, body: dict, extra_headers: dict | None = None) -> dict[str, Any]:
-    """Build an API Gateway proxy response with CORS headers."""
-    headers = {"Content-Type": "application/json", **cors_headers()}
+    """Build an API Gateway proxy response with CORS and security headers; ``extra_headers`` win."""
+    headers = {"Content-Type": "application/json", **cors_headers(), **security_headers()}
     if extra_headers:
         headers.update(extra_headers)
     return {"statusCode": status, "headers": headers, "body": json.dumps(body, default=str)}

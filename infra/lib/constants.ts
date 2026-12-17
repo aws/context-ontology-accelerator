@@ -52,6 +52,18 @@ export const CTX_GUARDRAIL_TIER = "guardrail_tier";
 /** System-defined guardrail profile for the Standard tier, e.g. "apac.guardrail.v1:0". */
 export const CTX_GUARDRAIL_PROFILE = "guardrail_profile";
 export const CTX_PREFER_IPV4 = "prefer_ipv4";
+/** How entry points are exposed: "public" (default) or "private" (#1769). */
+export const CTX_DEPLOYMENT_MODE = "deployment_mode";
+/** Private mode: comma-separated CIDRs allowed to reach the internal ALB. */
+export const CTX_INGRESS_CIDRS = "ingress_cidrs";
+/** Private mode: optional Route 53 private hosted zone ID for the ALB record. */
+export const CTX_PRIVATE_ZONE_ID = "private_zone_id";
+/** Private mode: REGIONAL WAF on the internal ALB, "on" (default) or "off". */
+export const CTX_PRIVATE_WAF = "private_waf";
+/** Private mode with `vpc_id`: the imported VPC's bedrock-agentcore interface endpoint. */
+export const CTX_AGENTCORE_VPC_ENDPOINT_ID = "agentcore_vpc_endpoint_id";
+/** Deployment-level gate for standalone agent registration and access. */
+export const CTX_AGENT_ACCESS_ENABLED = "agent_access_enabled";
 
 /** Default values when context keys are not provided. */
 export const DEFAULT_PROJECT_TAG = "semantic-context";
@@ -77,7 +89,11 @@ export const DEFAULT_GROUP_CLAIM = "cognito:groups";
  * standard OIDC scopes are always requested. A custom scope an IdP needs to
  * emit a claim (e.g. an Okta group scope) goes in `extraScopes`.
  */
-export const DEFAULT_OIDC_SCOPES: readonly string[] = ["openid", "email", "profile"];
+export const DEFAULT_OIDC_SCOPES: readonly string[] = [
+  "openid",
+  "email",
+  "profile",
+];
 
 /** Default initial Cognito user attributes. */
 export const DEFAULT_ADMIN_USERNAME = "nobody@amazon.com";
@@ -133,6 +149,25 @@ export const DEFAULT_THROTTLE_BURST_LIMIT = 100;
  */
 export const DEFAULT_EXPENSIVE_THROTTLE_RATE_LIMIT = 5;
 export const DEFAULT_EXPENSIVE_THROTTLE_BURST_LIMIT = 10;
+
+/**
+ * The security headers the REST API's answers carry, with their values: every
+ * answer but the CORS preflights, which Smithy's mocks answer with the CORS
+ * headers alone. API Gateway sends a Lambda proxy answer as its Lambda wrote
+ * it, so the Lambdas write these themselves (`security_headers()` in
+ * libs/common/src/coa_common/response.py, the same values), the 501 stub
+ * included, whose code the stack writes. The stack puts them on what API
+ * Gateway answers itself: GET /health and the DEFAULT_4XX and DEFAULT_5XX
+ * gateway responses. X-Frame-Options and Referrer-Policy take the web app's
+ * values (public-ui-construct.ts).
+ */
+export const API_SECURITY_HEADERS: Readonly<Record<string, string>> = {
+  "Strict-Transport-Security": "max-age=63072000; includeSubDomains; preload",
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "strict-origin-when-cross-origin",
+  "Cache-Control": "no-store",
+};
 
 /**
  * Expensive API operations that receive the tighter per-operation throttle.
@@ -202,6 +237,11 @@ export const EXPENSIVE_API_OPERATIONS: ReadonlyArray<{
   {
     method: "POST",
     path: "/namespaces/{namespaceId}/proposals/{proposalId}/studio/questions/{questionId}/check",
+  },
+  // Ontology designer question suggestions: an agent turn, like a message.
+  {
+    method: "POST",
+    path: "/namespaces/{namespaceId}/proposals/{proposalId}/studio/question-suggestions",
   },
   // Metric evaluation — runs composed SQL on the customer's warehouse within the request.
   { method: "POST", path: "/namespaces/{namespaceId}/evaluate-metrics" },

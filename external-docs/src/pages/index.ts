@@ -3,6 +3,8 @@
 
 import architecture from '@docs/architecture.md?raw'
 import deploying from '@docs/deploying.md?raw'
+import deployingPrivate from '@docs/deploying-private.md?raw'
+import privateModeSetupGuide from '@docs/private-mode-setup-guide.md?raw'
 import namespaces from '@docs/namespaces.md?raw'
 import authenticationSetup from '@docs/authentication-setup.md?raw'
 import rolePermissions from '@docs/role-permission-management.md?raw'
@@ -32,6 +34,8 @@ import smithyCodegen from '@docs/smithy-codegen.md?raw'
 export type PageId =
   | 'architecture'
   | 'deploying'
+  | 'deploying-private'
+  | 'private-mode-setup-guide'
   | 'namespaces'
   | 'authentication-setup'
   | 'role-permissions'
@@ -61,6 +65,8 @@ export type PageId =
 export const pages: Record<PageId, string> = {
   architecture,
   deploying,
+  'deploying-private': deployingPrivate,
+  'private-mode-setup-guide': privateModeSetupGuide,
   namespaces,
   'authentication-setup': authenticationSetup,
   'role-permissions': rolePermissions,

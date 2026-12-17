@@ -17,6 +17,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 from coa_common.definition_refusal import Located, pointer
+from coa_common.governed_model.aggregates import TABLE
 
 Refusal = tuple[str, str]
 """A definition-stage refusal: (stable code, message)."""
@@ -24,11 +25,17 @@ OUT_OF_BOUNDS = "out_of_bounds"
 SCHEMA_VALIDATION = "schema_validation"
 PARAMETER_TYPES = ("NUMBER", "ENUM", "TIME_WINDOW", "ENTITY")
 ParameterType = Literal["number", "enum", "time_window", "entity"]
-Aggregation = Literal["count", "sum", "avg", "min", "max"]
+Aggregation = str
 FilterOperator = Literal["eq", "ne", "gt", "lt", "gte", "lte"]
 JoinRelationship = Literal["one_to_one", "many_to_one", "one_to_many"]
 STORED_PARAMETER_TYPES: tuple[ParameterType, ...] = ("number", "enum", "time_window", "entity")
-AGGREGATIONS: tuple[Aggregation, ...] = ("count", "sum", "avg", "min", "max")
+BASE_AGGREGATIONS: tuple[Aggregation, ...] = ("count", "sum", "avg", "min", "max")
+AGGREGATIONS: tuple[Aggregation, ...] = (
+    *BASE_AGGREGATIONS,
+    *(name.lower() for name, row in TABLE.items() if row.one_column and name.lower() not in BASE_AGGREGATIONS),
+)
+# A fragment's count is of distinct members (the member key); every other aggregation is the table row of its name.
+TARGET_AGGREGATES: dict[Aggregation, str] = {a: a.upper() for a in AGGREGATIONS} | {"count": "COUNT_DISTINCT"}
 FILTER_OPERATORS: tuple[FilterOperator, ...] = ("eq", "ne", "gt", "lt", "gte", "lte")
 JOIN_RELATIONSHIPS: tuple[JoinRelationship, ...] = ("one_to_one", "many_to_one", "one_to_many")
 # Refused when a definition is written, not when a stored one is read: a previous release could store a TIME_WINDOW
@@ -708,8 +715,14 @@ def located_refusals(fragment: dict[str, Any], at: str = "/fragment") -> list[Lo
 def _measure_refusals(m: dict[str, Any], mparams: dict[str, tuple[int, dict[str, Any]]], at: str) -> list[Located]:
     mname = m.get("name", "?")
     errs: list[Located] = []
-    if _enum(m.get("agg")) in ("SUM", "AVG", "MIN", "MAX") and not m.get("column"):
-        message = f"Measure {mname!r} ({_enum(m.get('agg'))}) needs a column."
+    agg = _enum(m.get("agg"))
+    target = TARGET_AGGREGATES.get(agg.lower())
+    if target is not None and not TABLE[target].served_everywhere:
+        errs.append(
+            Located(SCHEMA_VALIDATION, pointer(at, "agg"), "fragment.measure.served", f"{agg} is not served yet")
+        )
+    if target is not None and agg != "COUNT" and not m.get("column"):
+        message = f"Measure {mname!r} ({agg}) needs a column."
         errs.append(Located(SCHEMA_VALIDATION, pointer(at, "column"), "fragment.measure.column", message))
     errs += _filter_errors(m.get("filters") or [], mparams, f"Measure {mname!r} ", pointer(at, "filters"))
     errs += _parameter_errors(mparams, f"Measure {mname!r} ", pointer(at, "parameters"))

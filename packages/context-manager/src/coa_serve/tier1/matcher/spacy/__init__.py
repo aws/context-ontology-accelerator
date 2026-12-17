@@ -3,34 +3,53 @@
 
 """The spaCy matcher mode: deterministic shaping from the model's parse and the lexicon.
 
-Its gazetteer, the ``MetricRegistry``, is rebuilt from the definitions on every call.
+The registry (``MetricRegistry``) is this mode's gazetteer — trigger phrases, presets and
+the author's vocabulary per metric — built from the definitions on every call.
 """
 
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Sequence
 from dataclasses import replace
 
 from coa_serve.tier1 import lexicon
 from coa_serve.tier1.matcher.base import MatchDecline, MatchResult
 from coa_serve.tier1.matcher.spacy.matcher import MetricRegistry, match, warm_up
+from coa_serve.tier1.matcher.timing import note_spacy
 from coa_serve.tier1.metric_types import MetricDefinition, ResolvedCall
 from coa_serve.tier1.values import ValueResolver
 
 
 def build_registry(definitions: Sequence[MetricDefinition], resolver: ValueResolver) -> MetricRegistry | None:
-    """Assemble a registry from ONE group of ``fragment_serve.group_definitions``, or None if empty."""
+    """Assemble a registry from a namespace's fragment metrics, or None if there is no member space.
+
+    Expects ONE group from ``fragment_serve.group_definitions`` (same member space + data
+    source); the registry takes that member space and registers every fragment on it (name +
+    preset phrases become triggers). A definition with a member space and no fragment (an entity whose only
+    segments are member-field values) gives the registry its space and registers nothing.
+    """
     registry: MetricRegistry | None = None
     for d in definitions:
-        if d.fragment is None or d.member_space is None:
+        if d.member_space is None:
             continue
         if registry is None:
             registry = MetricRegistry(d.member_space, resolver)
-        # The author's synonyms are the metric's own phrasings ("bought", "purchased") —
-        # declared predicates, so an unknown verb never stands in for one.
+        if d.fragment is None:  # a member space with no condition of its own: its member-field values still match
+            continue
+        # A governed segment declares its triggers apart from its synonyms; a legacy fragment's
+        # synonyms are its own phrasings ("bought", "purchased"), so they are its triggers too.
+        # Either way they are declared predicates, so an unknown verb never stands in for one.
         synonyms = tuple(s for s in d.synonyms if s)
-        registry.add(d.fragment, triggers=synonyms, vocabulary=(d.description, *synonyms))
+        triggers = tuple(t for t in d.triggers if t) or synonyms
+        registry.add(
+            d.fragment,
+            triggers=triggers,
+            vocabulary=(d.description, *synonyms),
+            fixed_aliases=synonyms,
+            synonyms=synonyms,
+        )
     return registry
 
 
@@ -43,7 +62,11 @@ class SpacyMatcher:
         self, question: str, definitions: Sequence[MetricDefinition], values: ValueResolver, language: str
     ) -> MatchResult:
         """Shape ``question`` in a worker thread: spaCy tagging is CPU-bound."""
-        return await asyncio.to_thread(self.match_sync, question, definitions, values, language)
+        started = time.perf_counter()
+        try:
+            return await asyncio.to_thread(self.match_sync, question, definitions, values, language)
+        finally:
+            note_spacy(started)
 
     def match_sync(
         self, question: str, definitions: Sequence[MetricDefinition], values: ValueResolver, language: str

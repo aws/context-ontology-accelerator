@@ -295,7 +295,9 @@ async function dialogFor(revision: number): Promise<HTMLElement> {
 
 async function confirmInDialog(revision: number) {
   const dialog = await dialogFor(revision);
-  fireEvent.click(within(dialog).getByRole("button", { name: "Accept" }));
+  fireEvent.click(
+    within(dialog).getByRole("button", { name: /^Accept and publish/ }),
+  );
 }
 
 /** Accept in the dialog of a proposal the page takes for one not open in the designer. */
@@ -677,7 +679,9 @@ describe("ProposalDetail with the Ontology designer", () => {
       expect(getStudioAcceptPreview).toHaveBeenCalledWith(api, "ns", "p-1");
       // Nothing is published before the user confirms.
       expect(acceptProposal).not.toHaveBeenCalled();
-      fireEvent.click(within(dialog).getByRole("button", { name: "Accept" }));
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: /^Accept and publish/ }),
+      );
       await waitFor(() =>
         expect(acceptProposal).toHaveBeenCalledWith(api, "ns", "p-1", {
           deploy: true,
@@ -735,7 +739,9 @@ describe("ProposalDetail with the Ontology designer", () => {
         }),
       ).toHaveAttribute("href", "/namespaces/ns/ontology?tab=versions");
       fireEvent.click(checkbox);
-      fireEvent.click(within(dialog).getByRole("button", { name: "Accept" }));
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: /^Accept and publish/ }),
+      );
       expect(await screen.findByText("boom")).toBeInTheDocument();
 
       await clickAccept();
@@ -743,7 +749,9 @@ describe("ProposalDetail with the Ontology designer", () => {
       expect(
         within(dialog).getByRole("checkbox", { name: "Deploy immediately" }),
       ).not.toBeChecked();
-      fireEvent.click(within(dialog).getByRole("button", { name: "Accept" }));
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: /^Accept and publish/ }),
+      );
       await waitFor(() => expect(acceptProposal).toHaveBeenCalledTimes(2));
       expect(acceptProposal).toHaveBeenLastCalledWith(api, "ns", "p-1", {
         deploy: false,
@@ -759,7 +767,9 @@ describe("ProposalDetail with the Ontology designer", () => {
       fireEvent.click(
         within(dialog).getByRole("checkbox", { name: "Deploy immediately" }),
       );
-      fireEvent.click(within(dialog).getByRole("button", { name: "Accept" }));
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: /^Accept and publish/ }),
+      );
       await waitFor(() =>
         expect(acceptProposal).toHaveBeenCalledWith(api, "ns", "p-1", {
           deploy: false,
@@ -836,7 +846,9 @@ describe("ProposalDetail with the Ontology designer", () => {
         within(dialog).getByText("Update to the latest version first"),
       ).toBeVisible();
       expect(
-        isDisabled(within(dialog).getByRole("button", { name: "Accept" })),
+        isDisabled(
+          within(dialog).getByRole("button", { name: /^Accept and publish/ }),
+        ),
       ).toBe(true);
       expect(acceptProposal).not.toHaveBeenCalled();
       fireEvent.click(
@@ -1122,6 +1134,18 @@ describe("ProposalDetail with the Ontology designer", () => {
           expectedRevision: 3,
         }),
       );
+    });
+
+    it("answers a refused Validate (429) with the retry prompt and no validation alert left behind", async () => {
+      getProposal.mockResolvedValue(IN_STUDIO);
+      validateProposal.mockRejectedValue(new ApiError(429, "Busy", "busy"));
+      renderPage();
+      await screen.findByText("Proposed classes");
+      fireEvent.click(await actionsItem("Validate"));
+      await tick();
+      expect(await screen.findByText("Validation not started")).toBeTruthy();
+      expect(screen.queryByText(/Validation pending/)).toBeNull();
+      expect(screen.queryByText(/Validation failed/)).toBeNull();
     });
 
     it("reloads the draft when the validation panel's repair finds another change landed first", async () => {

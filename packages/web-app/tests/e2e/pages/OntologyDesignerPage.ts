@@ -36,10 +36,27 @@ export interface UnmappedClasses {
   labels: string[];
 }
 
+/** What GET .../studio/checks answered, and what the Checks tab should write for it. */
+export interface ChecksAnswer {
+  unmapped: UnmappedClasses;
+  /** The Structured queries section's title, with its counts by severity. */
+  structuredTitle: string;
+  /** The line under the tab's heading that counts the lines of every section by severity. */
+  summary: string;
+}
+
 export type DesignerTab = "Inspector" | "Checks" | "Query" | "History";
 
 /** The toolbar's side panel button, named for what it does next. */
 export type SidePanelButton = "Hide side panel" | "Show side panel";
+
+/**
+ * The title of the Checks tab's Structured queries section: its counts by
+ * severity, such as "Structured queries (1 warning, 2 info)", or no counts
+ * when it has nothing to report.
+ */
+const STRUCTURED_QUERIES =
+  /^Structured queries(?: \(\d+ (?:errors?|warnings?|info)(?:, \d+ (?:errors?|warnings?|info))*\))?$/;
 
 /**
  * Page Object for the Ontology designer
@@ -136,7 +153,7 @@ export class OntologyDesignerPage {
     return classesOf(await (await graph).json());
   }
 
-  /** The page title: the proposal's label. */
+  /** The page title, which names the proposal (its label and the start of its id). */
   get title(): Locator {
     return this.page.getByRole("main").getByRole("heading", { level: 1 });
   }
@@ -339,25 +356,21 @@ export class OntologyDesignerPage {
     await expect(all).toHaveAttribute("aria-pressed", "true");
   }
 
-  /** Open the Checks tab; resolves the classes the checks found no table mapping for. */
-  async openChecks(): Promise<UnmappedClasses> {
+  /** Open the Checks tab; resolves what its checks answered and what the tab should write for that. */
+  async openChecks(): Promise<ChecksAnswer> {
     const checks = this.page.waitForResponse(isGet(/\/studio\/checks$/));
     await this.openTab("Checks");
-    return unmappedOf(await (await checks).json());
+    return checksAnswer(await (await checks).json());
   }
 
-  /** The Checks tab's Structured queries section, whose title counts its findings. */
+  /** The Checks tab's Structured queries section, whose title counts its findings by severity. */
   get structuredQueries(): Locator {
-    return this.page.getByRole("group", {
-      name: /^Structured queries \(\d+\)$/,
-    });
+    return this.page.getByRole("group", { name: STRUCTURED_QUERIES });
   }
 
   /** The toggle of the Checks tab's Structured queries section. */
   get structuredQueriesToggle(): Locator {
-    return this.page.getByRole("button", {
-      name: /^Structured queries \(\d+\)$/,
-    });
+    return this.page.getByRole("button", { name: STRUCTURED_QUERIES });
   }
 
   /** Run the Query tab's sample query (the draft's classes) on the draft; resolves the tab's panel. */
@@ -365,7 +378,7 @@ export class OntologyDesignerPage {
     const panel = await this.openTab("Query");
     await expect(
       panel.getByRole("button", { name: /What the query reads/ }),
-    ).toContainText("Draft (SPARQL)");
+    ).toContainText("This draft");
     await expect(
       panel.getByRole("textbox", { name: "Query text" }),
     ).toHaveValue(/SELECT \?class \?label/);
@@ -443,6 +456,123 @@ function termOf(term: unknown): DesignerTerm {
       const table = objectField(m, "table");
       return typeof table === "string" ? [tableName(table)] : [];
     }),
+  };
+}
+
+type Severity = "error" | "warning" | "info";
+type SeverityCounts = Record<Severity, number>;
+const SEVERITIES: Severity[] = ["error", "warning", "info"];
+
+/** The structural findings, by severity, as the answer counts them. */
+function instantLines(instant: unknown): SeverityCounts {
+  const counts = objectField(instant, "counts");
+  const count = (severity: Severity) => {
+    const n = objectField(counts, severity);
+    return typeof n === "number" ? n : 0;
+  };
+  return {
+    error: count("error"),
+    warning: count("warning"),
+    info: count("info"),
+  };
+}
+
+/**
+ * The structured-query section's lines, by severity: one for each kind of
+ * term it lists, one when the draft maps no table, and one when the version
+ * the draft was built on could not be read.
+ */
+function structuredLines(structured: unknown): SeverityCounts {
+  const listed = (key: string) => {
+    const n = objectField(objectField(structured, key), "count");
+    return typeof n === "number" && n > 0;
+  };
+  const warnings = [
+    "removedMappedClasses",
+    "removedMappedProperties",
+    "unmappedProperties",
+    "multiTableClasses",
+  ].filter(listed).length;
+  return {
+    error: 0,
+    warning:
+      warnings +
+      (objectField(structured, "mapsNoTable") === true ? 1 : 0) +
+      (objectField(structured, "error") ? 1 : 0),
+    info: ["unmappedClasses", "labelDiffers"].filter(listed).length,
+  };
+}
+
+/**
+ * The data sections' lines, by severity: the missing tables, the missing
+ * columns and the metrics that would break are an error line each, and a
+ * section that could not be checked is a warning.
+ */
+function dataLines(data: unknown): SeverityCounts {
+  const tables = objectField(data, "tables");
+  const metrics = objectField(data, "metrics");
+  const missing = ["missing", "missingColumns"].filter(
+    (key) => listOf(objectField(tables, key)).length > 0,
+  ).length;
+  const breaking =
+    listOf(objectField(metrics, "breaking")).length > 0 ||
+    objectField(metrics, "hidden") === true
+      ? 1
+      : 0;
+  return {
+    error:
+      (objectField(tables, "error") ? 0 : missing) +
+      (objectField(metrics, "error") ? 0 : breaking),
+    warning: [tables, metrics].filter((s) => objectField(s, "error")).length,
+    info: 0,
+  };
+}
+
+/**
+ * The rules section's lines: a warning for each kind of rule it lists, or one
+ * for the section when the rules could not be checked.
+ */
+function rulesLines(rules: unknown): SeverityCounts {
+  const listed = ["removed", "renamed", "datatypes"].filter((key) => {
+    const n = objectField(objectField(rules, key), "count");
+    return typeof n === "number" && n > 0;
+  }).length;
+  return {
+    error: 0,
+    warning: objectField(rules, "error") ? 1 : listed,
+    info: 0,
+  };
+}
+
+/** A count as the tab writes it in English: "1 error", "2 warnings", "3 info". */
+function countText(severity: Severity, n: number): string {
+  return severity === "info"
+    ? `${n} info`
+    : `${n} ${severity}${n === 1 ? "" : "s"}`;
+}
+
+function checksAnswer(checks: unknown): ChecksAnswer {
+  const structured = structuredLines(objectField(checks, "structured"));
+  const sections = [
+    instantLines(objectField(checks, "instant")),
+    structured,
+    dataLines(objectField(checks, "data")),
+    rulesLines(objectField(checks, "rules")),
+  ];
+  const held = SEVERITIES.filter((s) => structured[s] > 0).map((s) =>
+    countText(s, structured[s]),
+  );
+  return {
+    unmapped: unmappedOf(checks),
+    structuredTitle: held.length
+      ? `Structured queries (${held.join(", ")})`
+      : "Structured queries",
+    summary: SEVERITIES.map((s) =>
+      countText(
+        s,
+        sections.reduce((n, section) => n + section[s], 0),
+      ),
+    ).join(", "),
   };
 }
 

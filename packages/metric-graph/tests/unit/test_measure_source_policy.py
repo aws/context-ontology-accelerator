@@ -1,6 +1,6 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Trusted predicates declare cardinality and datatype in the source policy."""
+"""Cardinality and datatype declarations on predicates live in the source policy (REL, G1)."""
 
 from __future__ import annotations
 
@@ -52,9 +52,9 @@ def test_declarations_are_admitted_per_trusted_predicate(tmp_path: Path) -> None
     assert source.max_groups == 5
 
 
-def test_a_declaration_for_an_untrusted_predicate_is_refused(tmp_path: Path) -> None:
-    declared = {"https://example.test/schema/untrusted": {"functional": True}}
-    assert refusal(tmp_path, predicate_policy=declared) == ("configuration", "predicate_scope")
+def test_a_declaration_for_a_relative_predicate_is_refused(tmp_path: Path) -> None:
+    declared = {"relative": {"functional": True}}
+    assert refusal(tmp_path, predicate_policy=declared) == ("configuration", "invalid_iri")
 
 
 @pytest.mark.parametrize(

@@ -57,6 +57,8 @@ def describe(catalog: Catalog, namespace: str, segment: Segment) -> dict[str, An
         out["absence"] = stored["absence"]
     if "description" in stored:
         out["description"] = stored["description"]
+    if "matching" in stored:
+        out["matching"] = stored["matching"]
     return out
 
 

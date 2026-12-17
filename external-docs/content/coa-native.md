@@ -24,13 +24,13 @@ metrics you create with `CreateMetric` move as a metric-record file (see [Metric
   "documents": [
     {
       "kind": "dataset",
-      "key": "households",
+      "key": "housemates",
       "document": {
-        "name": "households",
-        "source": {"dataSourceId": "affinity_graph", "graphClass": "https://example.test/affinity/schema/Household"},
-        "primaryKey": ["household"],
+        "name": "housemates",
+        "source": {"dataSourceId": "affinity_graph", "graphClass": "https://example.test/affinity/schema/Housemate"},
+        "primaryKey": ["housemate"],
         "fields": [
-          {"name": "household", "datatype": "iri"},
+          {"name": "housemate", "datatype": "iri"},
           {"name": "dma", "datatype": "string", "dimension": true,
            "expr": {"predicate": "https://example.test/affinity/schema/dma"}}
         ]

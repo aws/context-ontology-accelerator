@@ -1,0 +1,5 @@
+# A count written as an adverb and as a number: both say the same count ("at least ONCE", "at least ONE").
+# adverb<TAB>number
+once	one
+twice	two
+thrice	three

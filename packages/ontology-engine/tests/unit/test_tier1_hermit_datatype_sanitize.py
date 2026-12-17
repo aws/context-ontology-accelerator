@@ -51,7 +51,8 @@ def _capture_owlready2(captured: dict[str, str]) -> MagicMock:
         return onto
 
     fake_owlready2 = MagicMock()
-    fake_owlready2.get_ontology.side_effect = _fake_get_ontology
+    # The validator loads into a fresh owlready2.World per run.
+    fake_owlready2.World.return_value.get_ontology.side_effect = _fake_get_ontology
     fake_owlready2.sync_reasoner_hermit.return_value = None
     return fake_owlready2
 
@@ -165,7 +166,7 @@ def test_reasoner_error_still_surfaces_on_genuine_failure() -> None:
     from coa_ontology.validation.validators.tier1 import ConsistencyValidator
 
     fake_owlready2 = MagicMock()
-    fake_owlready2.get_ontology.side_effect = RuntimeError("java exploded")
+    fake_owlready2.World.return_value.get_ontology.side_effect = RuntimeError("java exploded")
 
     with patch.dict("sys.modules", {"owlready2": fake_owlready2}):
         findings = ConsistencyValidator().validate(_date_ontology())

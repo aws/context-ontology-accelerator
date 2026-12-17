@@ -54,7 +54,7 @@ async def test_slow_presence_checks_are_cancelled_and_the_original_query_still_r
             raise
 
     client.ask = AsyncMock(side_effect=slow_ask)
-    result = await strategy.resolve("households", "ns", _context(1.0))
+    result = await strategy.resolve("housemates", "ns", _context(1.0))
     assert result is not None
     assert cancelled
     assert cancelled == [True] * client.ask.await_count
@@ -64,14 +64,14 @@ async def test_slow_presence_checks_are_cancelled_and_the_original_query_still_r
 
 async def test_nearly_spent_deadline_skips_presence_checks() -> None:
     strategy, translator, client = _strategy([_translation(_PARENT_QUERY)], {})
-    assert await strategy.resolve("households", "ns", _context(0.05)) is not None
+    assert await strategy.resolve("housemates", "ns", _context(0.05)) is not None
     client.ask.assert_not_awaited()
     assert translator.translate.await_count == 1
 
 
 async def test_presence_check_server_deadline_fits_the_remaining_optional_work() -> None:
     strategy, _, client = _strategy([_translation(_PARENT_QUERY)], {_HAS: True})
-    assert await strategy.resolve("households", "ns", _context(0.3)) is not None
+    assert await strategy.resolve("housemates", "ns", _context(0.3)) is not None
     for call in client.ask.await_args_list:
         timeout = re.search(r"queryTimeout>\s+(\d+)", call.args[0])
         assert timeout is not None
@@ -95,6 +95,6 @@ async def test_slow_rewrite_is_cancelled_and_a_known_unstored_query_is_not_execu
             raise
 
     translator.translate = AsyncMock(side_effect=translate)
-    assert await strategy.resolve("households", "ns", _context(1.0)) is None
+    assert await strategy.resolve("housemates", "ns", _context(1.0)) is None
     assert cancelled == [True]
     client.query.assert_not_awaited()

@@ -105,3 +105,41 @@ class TestModeledErrorType:
 
         named = response.api_response(404, {"message": "m"}, {"X-Amzn-ErrorType": "NamespaceNotFoundError"})
         assert response.with_modeled_error_type(named)["headers"]["X-Amzn-ErrorType"] == "NamespaceNotFoundError"
+
+
+SECURITY_HEADERS = {
+    "Strict-Transport-Security": "max-age=63072000; includeSubDomains; preload",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    "Cache-Control": "no-store",
+}
+
+
+class TestSecurityHeaders:
+    """API Gateway sends a Lambda proxy response as the Lambda wrote it: the Lambda writes the security headers."""
+
+    def test_api_response_any_answer_carries_security_headers_with_cors(self) -> None:
+        with patch.dict(os.environ, {"ALLOWED_ORIGIN": "https://test.example.com"}, clear=True):
+            from coa_common import response
+
+            headers = response.api_response(404, {"message": "Not found"})["headers"]
+
+        assert {k: headers[k] for k in SECURITY_HEADERS} == SECURITY_HEADERS
+        assert headers["Content-Type"] == "application/json"
+        assert headers["Access-Control-Allow-Origin"] == "https://test.example.com"
+
+    def test_api_response_extra_header_overrides_security_header(self) -> None:
+        with patch.dict(os.environ, {"ALLOWED_ORIGIN": "https://test.example.com"}, clear=True):
+            from coa_common import response
+
+            headers = response.api_response(200, {}, extra_headers={"Cache-Control": "max-age=60"})["headers"]
+
+        assert headers["Cache-Control"] == "max-age=60"
+        assert headers["Strict-Transport-Security"] == SECURITY_HEADERS["Strict-Transport-Security"]
+
+    def test_security_headers_mutating_result_leaves_next_call_unchanged(self) -> None:
+        from coa_common import response
+
+        response.security_headers()["X-Frame-Options"] = "SAMEORIGIN"
+        assert response.security_headers() == SECURITY_HEADERS

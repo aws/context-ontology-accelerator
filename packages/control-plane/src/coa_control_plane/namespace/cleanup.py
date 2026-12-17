@@ -20,7 +20,7 @@ from urllib.error import HTTPError, URLError
 import boto3
 import structlog
 from coa_common import async_boto_config
-from coa_common.constants import graphrag_index_names
+from coa_common.constants import NamespaceStatus, graphrag_index_names
 from coa_common.dao import DynamoDBDAO, QueryParams
 from coa_common.opensearch import AossVectorClient
 
@@ -108,28 +108,39 @@ def delete_roles(namespace_id: str) -> None:
         _delete_all_by_pk(table, f"NS#{namespace_id}")
 
 
-def delete_namespace_records(namespace_id: str, namespace_name: str | None) -> None:
+def delete_namespace_records(namespace_id: str, namespace_name: str | None, execution_arn: str | None = None) -> None:
     """Atomically delete namespace record + name reservation via transaction.
 
-    Idempotent: DynamoDB Delete operations in a transaction are no-ops when
-    the item doesn't exist (no ConditionExpression is set), so retries from
-    Step Functions succeed silently if the records were already removed.
+    Idempotent: a record already gone is deleted again as a no-op, so retries
+    from Step Functions succeed silently if the records were already removed.
+
+    With ``execution_arn`` the record is deleted only while it is DELETING and
+    owned by that execution (or by none), the same rule ``owned_deleting_record``
+    reads, so a reactivation or another deletion between that read and this
+    write cancels the transaction instead of losing the record.
     """
     region = os.environ["AWS_REGION"]
     dynamodb = boto3.client("dynamodb", region_name=region, config=async_boto_config())
     table_name = os.environ["NAMESPACES_TABLE"]
 
-    transact_items = [
-        {
-            "Delete": {
-                "TableName": table_name,
-                "Key": {
-                    "PK": {"S": f"NS#{namespace_id}"},
-                    "SK": {"S": "METADATA"},
-                },
-            }
+    record_delete: dict[str, Any] = {
+        "TableName": table_name,
+        "Key": {
+            "PK": {"S": f"NS#{namespace_id}"},
+            "SK": {"S": "METADATA"},
         },
-    ]
+    }
+    if execution_arn is not None:
+        record_delete["ConditionExpression"] = (
+            "attribute_not_exists(PK) OR (#s = :deleting AND "
+            "(attribute_not_exists(deletionExecutionArn) OR deletionExecutionArn = :arn))"
+        )
+        record_delete["ExpressionAttributeNames"] = {"#s": "status"}
+        record_delete["ExpressionAttributeValues"] = {
+            ":deleting": {"S": NamespaceStatus.DELETING.value},
+            ":arn": {"S": execution_arn},
+        }
+    transact_items = [{"Delete": record_delete}]
 
     if namespace_name:
         transact_items.append(
@@ -420,6 +431,10 @@ def delete_graphrag_indexes(namespace_id: str) -> list[str]:
     return removed
 
 
+class OntologyTeardownNotConfigured(RuntimeError):
+    """The deletion task cannot contact the engine until its endpoint is configured."""
+
+
 def delete_all_ontologies(namespace_id: str) -> None:
     """Call the ontology-engine to delete all ontology data for a namespace.
 
@@ -430,10 +445,11 @@ def delete_all_ontologies(namespace_id: str) -> None:
     collection and cannot be targeted once the namespace record is gone, so
     raising lets the pipeline retry or land in DELETE_FAILED instead of leaking.
     """
-    endpoint = os.environ.get("ONTOLOGY_ENGINE_ENDPOINT", "").rstrip("/")
+    endpoint = os.environ.get("ONTOLOGY_ENGINE_ENDPOINT", "").strip().rstrip("/")
     if not endpoint:
-        logger.warning("ontology_engine_endpoint_not_configured", namespace_id=namespace_id)
-        return
+        raise OntologyTeardownNotConfigured(
+            "Namespace teardown requires ONTOLOGY_ENGINE_ENDPOINT to delete ontology data"
+        )
 
     url = f"{endpoint}/ontologies/?namespace={namespace_id}"
     req = urllib_request.Request(url, method="DELETE")

@@ -1,0 +1,58 @@
+# Named times the model-path wording check reads past the landed time words: months, seasons, holidays, quarters,
+# halves, and phrases that place a fact in time. A call that leaves one out declines, unless the words are written
+# inside one of its values ("March Madness") or its group-by phrase. "May", "fall" and a bare "time" are left to the
+# entity recogniser, since they are also a modal, a verb and a noun ("may I see", "spend time").
+january
+february
+march
+april
+june
+july
+august
+september
+october
+november
+december
+spring
+summer
+autumn
+winter
+season
+seasons
+holiday
+holidays
+christmas
+easter
+thanksgiving
+halloween
+new year
+diwali
+hanukkah
+eid
+ramadan
+valentine's
+valentines
+noughties
+pandemic
+q1
+q2
+q3
+q4
+h1
+h2
+lunchtime
+first time
+some point
+the time
+during
+around the clock
+time to time
+anew
+24/7
+back then
+long time
+any more
+no more
+early on
+to begin with
+in the beginning

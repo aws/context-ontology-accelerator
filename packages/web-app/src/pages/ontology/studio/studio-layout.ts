@@ -9,8 +9,13 @@
 import { useCallback, useEffect, useRef } from "react";
 import type { PanelLayoutProps } from "@cloudscape-design/components/panel-layout";
 
-/** The side panel's width until the user drags it. */
-export const DEFAULT_PANEL_SIZE = 440;
+/**
+ * The side panel's width until the user drags it: room for the six tabs'
+ * names side by side, in English and Japanese, so none is behind a scroll
+ * arrow. A narrower layout gets less (maxPanelSize keeps the graph its
+ * room).
+ */
+export const DEFAULT_PANEL_SIZE = 560;
 /** The narrowest side panel: room for the Inspector's forms. */
 export const MIN_PANEL_SIZE = 320;
 /** The narrowest the graph gets beside the side panel. */

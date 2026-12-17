@@ -1,0 +1,115 @@
+{
+  "version": "0.2.0.dev0",
+  "name": "GOLDEN",
+  "datasets": [
+    {
+      "name": "orders",
+      "source": "sales.orders",
+      "primary_key": [
+        "order_id"
+      ],
+      "fields": [
+        {
+          "name": "order_id",
+          "expression": {
+            "dialects": [
+              {
+                "dialect": "ANSI_SQL",
+                "expression": "order_id"
+              }
+            ]
+          },
+          "datatype": "String"
+        },
+        {
+          "name": "amount",
+          "expression": {
+            "dialects": [
+              {
+                "dialect": "ANSI_SQL",
+                "expression": "amount"
+              }
+            ]
+          },
+          "datatype": "Decimal",
+          "custom_extensions": [
+            {
+              "vendor_name": "COA",
+              "data": "{\"scale\": 2}"
+            }
+          ]
+        },
+        {
+          "name": "status",
+          "expression": {
+            "dialects": [
+              {
+                "dialect": "ANSI_SQL",
+                "expression": "status"
+              }
+            ]
+          },
+          "datatype": "String",
+          "dimension": {
+            "is_time": false
+          },
+          "custom_extensions": [
+            {
+              "vendor_name": "COA",
+              "data": "{\"filterable\": true}"
+            }
+          ]
+        }
+      ],
+      "custom_extensions": [
+        {
+          "vendor_name": "COA",
+          "data": "{\"dataSourceId\": \"affinity_sql\", \"sourceKind\": \"table\"}"
+        }
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "name": "order_count",
+      "expression": {
+        "dialects": [
+          {
+            "dialect": "ANSI_SQL",
+            "expression": "COUNT(orders.order_id)"
+          }
+        ]
+      },
+      "custom_extensions": [
+        {
+          "vendor_name": "COA",
+          "data": "{\"metric\": {\"dataset\": \"orders\", \"metricId\": \"order_count\"}}"
+        }
+      ]
+    },
+    {
+      "name": "revenue",
+      "expression": {
+        "dialects": [
+          {
+            "dialect": "ANSI_SQL",
+            "expression": "SUM(orders.amount)"
+          }
+        ]
+      },
+      "description": "Total order amount",
+      "custom_extensions": [
+        {
+          "vendor_name": "COA",
+          "data": "{\"metric\": {\"dataset\": \"orders\", \"metricId\": \"revenue\"}}"
+        }
+      ]
+    }
+  ],
+  "custom_extensions": [
+    {
+      "vendor_name": "COA",
+      "data": "{\"formatVersion\": 1, \"sources\": [{\"dataSourceId\": \"affinity_sql\", \"name\": \"affinity_sql\", \"sourceSubType\": \"GLUE_DATABASE\"}]}"
+    }
+  ]
+}

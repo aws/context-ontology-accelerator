@@ -23,8 +23,14 @@ from .test_governed_store import neptune  # noqa: F401  (the local SPARQL engine
 
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("neptune")]
 
+
+def _bare(body: dict[str, Any]) -> dict[str, Any]:
+    """A refusal without its ``message`` (every refusal says why; these tests pin the code and the counters)."""
+    return {k: v for k, v in body.items() if k != "message"}
+
+
 YOUTUBE = [("app", "youtube", "0.5", False)]
-LAKESIDE = [{"dimension": "households.dma", "operator": "equals", "values": ["Lakeside"]}]
+LAKESIDE = [{"dimension": "housemates.dma", "operator": "equals", "values": ["Lakeside"]}]
 
 
 class _Clock:
@@ -54,7 +60,7 @@ def test_a_compilation_that_spends_the_budget_submits_nothing(name: str, extra: 
         patch.object(sql_members, name, _slow(clock, 2.0, getattr(sql_members, name))),
     ):
         body, executor = _handle({**_call(YOUTUBE, maxMembers=40, timeoutMs=1000), **extra})
-    assert (body, executor.statements) == (
+    assert (_bare(body), executor.statements) == (
         {"status": "refused", "code": "deadline_exhausted", "answerExecutions": 0},
         [],
     )

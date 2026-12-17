@@ -39,6 +39,7 @@ import {
 import type { OntologyRecord } from "../services/ontology-engine";
 import { formatAppMessage } from "../i18n/appMessages";
 import { LocaleProvider, type AppTranslate } from "../i18n/LocaleProvider";
+import { formatCloudscapeTimestamp } from "@utils/timestamps";
 
 function record(overrides: Partial<OntologyRecord>): OntologyRecord {
   return {
@@ -507,6 +508,37 @@ describe("OntologiesTab Actions cell", () => {
     );
   });
 
+  it("keeps a failed delete's Delete enabled while an induced ontology exists, for the API to finish it", async () => {
+    listOntologies.mockResolvedValue([
+      record({
+        ontologyId: "http://ex.org/mine",
+        uri: "http://ex.org/mine",
+        title: "My Uploaded Onto",
+        ontologyType: "user_uploaded",
+        parseStatus: "ok",
+        embeddingCount: 10,
+        status: "deleting",
+        deleteError: "Proposal delete failed: p-1",
+      }),
+      record({
+        ontologyId: "http://ex.org/induced",
+        uri: "http://ex.org/induced",
+        title: "Induced Onto",
+        ontologyType: "induced",
+        parseStatus: "ok",
+        embeddingCount: 10,
+      }),
+    ]);
+    listFoundationalOntologies.mockResolvedValue({ items: [] });
+
+    const view = await renderReferenceOntologiesTab();
+
+    await view.findByText("Delete failed");
+    await waitFor(() =>
+      expect(view.getByRole("button", { name: "Delete" })).toBeEnabled(),
+    );
+  });
+
   it.each([
     ["keeps polling while a delete runs", undefined, true],
     ["stops polling once a delete failed", "Neptune DROP timed out", false],
@@ -861,6 +893,8 @@ describe("Induction in-flight visibility + trigger lock", () => {
     listOntologies.mockResolvedValue([]);
     listFoundationalOntologies.mockResolvedValue({ items: [] });
     listAllProposals.mockResolvedValue([]);
+    // The page also reads the database sources: on its own, a test here needs it too.
+    mockApiGet.mockResolvedValue({ items: [] });
   });
 
   function proposal(overrides: Record<string, unknown>) {
@@ -877,35 +911,19 @@ describe("Induction in-flight visibility + trigger lock", () => {
     };
   }
 
-  it("maps proposal statuses to the right StatusIndicator (inducing/failed/pending)", () => {
+  it("words proposal statuses for a sentence (inducing/failed/pending)", () => {
     // Tested on the helper: the live poll keeps the Tabs render from settling.
-    expect(proposalStatusDisplay("inducing")).toEqual({
-      type: "in-progress",
-      label: "Inducing…",
-    });
-    expect(proposalStatusDisplay("failed")).toEqual({
-      type: "error",
-      label: "failed",
-    });
+    // The list's indicators are tested with proposalStatusIndicator.
+    expect(proposalStatusDisplay("inducing")).toEqual({ label: "Inducing…" });
+    expect(proposalStatusDisplay("failed")).toEqual({ label: "failed" });
     expect(proposalStatusDisplay("embeddings_sync")).toEqual({
-      type: "in-progress",
       label: "Syncing embeddings…",
     });
-    expect(proposalStatusDisplay("accepted")).toEqual({
-      type: "success",
-      label: "accepted",
-    });
-    // An accept whose pipeline step exhausted its retries.
-    // Must render as an ERROR, not fall through to the pending branch —
-    // otherwise a failed accept looks like a fresh proposal.
+    expect(proposalStatusDisplay("accepted")).toEqual({ label: "accepted" });
     expect(proposalStatusDisplay("accept_failed")).toEqual({
-      type: "error",
       label: "accept failed",
     });
-    expect(proposalStatusDisplay("pending")).toEqual({
-      type: "pending",
-      label: "pending",
-    });
+    expect(proposalStatusDisplay("pending")).toEqual({ label: "pending" });
   });
 
   it("locks the Start-induction button when a proposal is in flight (survives refresh via server state)", async () => {
@@ -928,6 +946,21 @@ describe("Induction in-flight visibility + trigger lock", () => {
       expect(btn).not.toHaveAttribute("aria-disabled", "true");
     });
   });
+
+  it.each([
+    ["updated", "Proposal updated"],
+    ["accepted", "Accepted"],
+    ["cancelled", "Cancelled"],
+    ["accept_failed", "Accept failed"],
+  ])(
+    "words a %s proposal's status as the proposal page does",
+    async (status, label) => {
+      listAllProposals.mockResolvedValue([proposal({ status })]);
+      renderPage();
+      expect(await screen.findByText(label)).toBeTruthy();
+      expect(screen.queryByText(status)).toBeNull();
+    },
+  );
 
   it("also locks when a completed proposal is awaiting review (pending)", async () => {
     listAllProposals.mockResolvedValue([proposal({ status: "pending" })]);
@@ -1866,11 +1899,12 @@ describe("Proposals tab in Japanese", () => {
         ).container,
       );
       expect(await view.findByText("キャンセル済み")).toBeInTheDocument();
+      // In the Cloudscape format, as the version pages write a time.
       expect(
-        view.getByText(new Date(CREATED).toLocaleString("ja")),
+        view.getByText(formatCloudscapeTimestamp(CREATED, "ja")),
       ).toBeInTheDocument();
       expect(
-        view.queryByText(new Date(CREATED).toLocaleString("en")),
+        view.queryByText(new Date(CREATED).toLocaleString("ja")),
       ).toBeNull();
     } finally {
       window.localStorage.removeItem("scl.locale");

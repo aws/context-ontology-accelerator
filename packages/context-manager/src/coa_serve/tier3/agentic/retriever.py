@@ -317,6 +317,7 @@ class AgenticRetriever:
         has_structured_source: bool = True,
         has_unstructured_source: bool = True,
         exclude_tools: frozenset[str] = frozenset(),
+        withheld_metrics: frozenset[str] = frozenset(),
         profile: dict | None = None,
         options: dict | None = None,
         model_id: str | None = None,
@@ -355,6 +356,9 @@ class AgenticRetriever:
                 when False the chunk/topic vector tools are withheld from the planner.
             exclude_tools: Additional tool names to withhold from the planner for
                 this request (per-request ablation via ``options.excludeTools``).
+            withheld_metrics: Ids of governed metrics Tier 1 declined because the
+                question qualifies them (e.g. "last quarter"). ``metric_lookup`` neither
+                lists nor runs them, since it runs a metric over its whole period.
             profile: Optional authenticated caller profile threaded to the tools
                 out-of-band (e.g. for structured-query authorization).
             options: Optional per-request options bag threaded to the tools
@@ -516,6 +520,8 @@ class AgenticRetriever:
         # request options by the writer, so a direct Tier-2 answer keeps its shape.
         if opts.get("sqlComputeMetric") is True:
             tool_context["compute_metric"] = True
+        if withheld_metrics:
+            tool_context["withheld_metrics"] = withheld_metrics
         if requested_gated:
             trace.record(
                 "tools_gated",
@@ -584,7 +590,16 @@ class AgenticRetriever:
         # concurrently with decomposition above). A non-empty catalogue is listed in the
         # tool's description so the planner can name from it; an empty one withholds the
         # tool from the planner — the first-pass fetch still runs and still grant-checks it.
-        metric_catalogue = await catalogue_task if catalogue_task is not None else []
+        fetched_catalogue = await catalogue_task if catalogue_task is not None else []
+        metric_catalogue = [m for m in fetched_catalogue if m.get("metric_id") not in withheld_metrics]
+        if withheld_metrics:
+            # Recorded as tools_gated, a step the trace UI already labels.
+            trace.record(
+                "tools_gated",
+                "success",
+                clock.elapsed_ms(),
+                detail=f"metric_lookup withholding {sorted(withheld_metrics)} (Tier 1 qualifier decline)",
+            )
         if metric_catalogue:
             overrides[METRIC_LOOKUP_TOOL] = metric_tool.for_request(metric_catalogue)
         else:
@@ -844,14 +859,18 @@ class AgenticRetriever:
         # metric answers the whole question on its own, so the SQL writer must not also
         # compute it: its number could differ from the metric's approved figure, which is
         # the deep-reasoning / standard-mode mismatch this is meant to remove. The metric
-        # fetch still runs and still enforces the grant, so a caller the matched metric's
-        # grant does not permit is denied here, exactly as Tier 1 denies them, rather than
-        # answered by nl_to_sql. A caller filtering through options.dimensions asked for a
+        # match reads only the metrics the caller's grant permits, as Tier 1's does, so a
+        # metric the grant hides is no match and the SQL writer answers from the tables
+        # the caller may read. A caller filtering through options.dimensions asked for a
         # slice the metric run as defined does not give; leave that to the SQL writer.
         metric_tool = tools.get(METRIC_LOOKUP_TOOL) if metric_allowed else None
         if metric_tool is not None and (tool_context.get("options") or {}).get("dimensions"):
             metric_tool = None
-        metric_name = await metric_tool.match_question(query, namespace) if metric_tool is not None else ""
+        metric_name = (
+            await metric_tool.match_question(query, namespace, tool_context.get("profile"))
+            if metric_tool is not None
+            else ""
+        )
 
         async def _sql() -> None:
             # A matched governed metric already answers the whole question (Tier 1's rule);

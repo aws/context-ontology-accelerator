@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 
+from .refusal_words import ANY_REASON
 from .test_evaluate_metrics_handler import CALL, _call, _Executor, _governed
 from .test_evaluate_metrics_operators_and_numbers import _handle
 from .test_evaluate_metrics_qualified_question import QUESTION, ROWS, _namespace
@@ -33,7 +34,10 @@ QUALIFIED: list[tuple[dict[str, Any], str]] = [
 def test_a_qualifier_the_metric_cannot_apply_is_refused_with_nothing_run(qualifier: dict[str, Any], code: str) -> None:
     _governed()
     response, body, executor, _ = _call({**CALL, **qualifier})
-    assert (response["statusCode"], body) == (200, {"status": "refused", "code": code, "answerExecutions": 0})
+    assert (response["statusCode"], body) == (
+        200,
+        {"status": "refused", "code": code, "message": ANY_REASON, "answerExecutions": 0},
+    )
     assert executor.calls == []
 
 

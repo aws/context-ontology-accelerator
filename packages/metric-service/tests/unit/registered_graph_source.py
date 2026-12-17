@@ -46,7 +46,6 @@ def _row(**configuration: Any) -> dict[str, Any]:
         "region": "us-west-2",
         "dataNamedGraph": GRAPH,
         "authMode": "sigv4",
-        "allowedPredicates": BUNDLED_SOURCES["allowed_predicates"],
         "predicatePolicy": BUNDLED_SOURCES["predicate_policy"],
         **configuration,
     }

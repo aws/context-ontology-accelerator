@@ -32,6 +32,7 @@ from coa_serve.clients.base import QueryResult
 from coa_serve.tier2.cedar_authorizer import NullCedarAuthorizer
 from coa_serve.tier2.sql_firewall import SQLFirewall
 
+from .refusal_words import ANY_REASON
 from .test_evaluate_metrics_handler import PG_ITEM, ROUTE, _Sources
 from .test_governed_store import neptune  # noqa: F401  (the local SPARQL engine fixture)
 
@@ -165,4 +166,7 @@ def test_the_filter_values_reach_the_statement_as_typed_literals() -> None:
 
 def test_a_field_not_declared_filterable_is_refused_with_nothing_run() -> None:
     body, engine = _sum("buyers", ("orders.amount", "30.00"))
-    assert (body, engine.statements) == ({"status": "refused", "code": "undeclared_filter", "answerExecutions": 0}, [])
+    assert (body, engine.statements) == (
+        {"status": "refused", "code": "undeclared_filter", "message": ANY_REASON, "answerExecutions": 0},
+        [],
+    )

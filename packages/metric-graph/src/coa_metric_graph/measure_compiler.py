@@ -1,6 +1,27 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Render the registered measure shapes: fact grain with FILTER EXISTS segments."""
+"""Render the registered measure shapes: G-A fact grain with FILTER EXISTS segments.
+
+The simple form (``METRIC_GRAPH_SIMPLE_READS``, on by default) is what an engine read of AND-ed, included segments
+on the member class is sent as instead: the segments inline on ``?member``, most selective first, the class (and a
+measure's own value triple) last, with no ``?invalid`` cell, no FILTER EXISTS, no anchor subquery and no Neptune hint
+but the query timeout. A count is ``COUNT(DISTINCT ?member)``, a MIN or MAX is the bare aggregate, a SUM or AVG is
+over ``SELECT DISTINCT ?member ?v`` (a member that matches a segment twice is summed once), and a members read is
+``SELECT DISTINCT ?member`` with no ordering. Measured on a large cluster these are the shapes Neptune's default
+engine answers in seconds where the EXISTS, ordered and DFE forms time out, run out of memory or are many times
+slower.
+
+A SUM or AVG carries ``?bad`` (values outside the declared datatype and lexical form) and ``?members`` beside ``?n``
+(a member with two values is ``fan_out_detected``); a MIN or MAX carries ``?bad``.
+
+Known and accepted gaps of the simple shapes (the older shapes, restored by the setting off, close them):
+- Members are not checked to be IRIs: a blank-node member is counted, summed and measured like any other (the older
+  shapes refuse it as ``invalid_member``); a members read still refuses one it returns.
+- The source's significant-digits bound on values is not checked.
+- A MIN or MAX over a member with two values is not refused (its rows are not de-duplicated, so no fan-out cell).
+- A members read past its bound is refused ``row_limit``; which members it saw (no ordering) is not reported.
+Every other read keeps its text.
+"""
 
 from __future__ import annotations
 
@@ -9,9 +30,16 @@ import re
 
 from rdflib import URIRef
 
-from coa_metric_graph.grammar import render_body, render_filter, variables
+from coa_metric_graph.grammar import render_body, render_filter, render_term, stated_body, variables
 from coa_metric_graph.measure_filters import FILTER_OPS, is_comparison, term_text
-from coa_metric_graph.measure_models import DUPLICATE_SENSITIVE, MeasureSpec, PathFilter
+from coa_metric_graph.measure_models import (
+    DUPLICATE_SENSITIVE,
+    MeasureSpec,
+    PathFilter,
+    dimension_triples,
+    filter_triples,
+    path_triples,
+)
 from coa_metric_graph.models import Body, Comparison, Condition, Parameter, Scalar, Source, Term, Triple
 from coa_metric_graph.values import decimal_text, decimal_value, valid_iri
 
@@ -23,15 +51,15 @@ XSD_DECIMAL = "http://www.w3.org/2001/XMLSchema#decimal"
 INEXACT = ("http://www.w3.org/2001/XMLSchema#double", "http://www.w3.org/2001/XMLSchema#float")
 IDENTITY_CELL = "(SUM(IF(isIRI(?member), 0, 1)) AS ?invalid)"
 MEMBER_CELLS = f"(COUNT(DISTINCT ?member) AS ?count) {IDENTITY_CELL}"
-INLINE_COUNT_CELLS = "(COUNT(DISTINCT ?member) AS ?count) (COUNT(DISTINCT ?bad) AS ?invalid)"
-# A SPARQL expression error leaves ?bad unbound, so COUNT skips every valid IRI.
-INVALID_MEMBER_BIND = "BIND(IF(isIRI(?member), 1/0, ?member) AS ?bad)"
 TOTALS = (("t_", "allFacts", True), ("a_", "anyFacts", False))  # (rename prefix, total, keeps the dimension triple)
 TOTAL_IDENTITY = {"anyFacts": "anyInvalid", "allMembers": "allInvalid"}  # identity over every qualifying member
 CELL_NAME = re.compile(r" AS \?([A-Za-z]+)\)")
 ANCHOR_SETTING = "METRIC_GRAPH_ANCHOR_SEGMENTS"  # read at compile time; "false", "0" or "no" turns the anchor off
 ANCHOR_OFF = frozenset({"false", "0", "no"})
 ANCHOR_PREFIX = "n_"  # the anchor's helper variables: distinct from the outer ones and from every EXISTS segment's
+FLAT_SETTING = "METRIC_GRAPH_FLAT_READS"  # "false", "0" or "no" keeps the EXISTS form for every engine read
+SIMPLE_SETTING = "METRIC_GRAPH_SIMPLE_READS"  # "false", "0" or "no" restores the flat DFE / EXISTS forms
+VALUE_AGGREGATES = frozenset({"SUM", "AVG", "MIN", "MAX"})
 
 
 TIME_FORMS = {
@@ -54,10 +82,15 @@ def lexical_pattern(datatype: str) -> str:
     return DECIMAL_PATTERN if datatype == XSD_DECIMAL else INTEGER_PATTERN
 
 
-def valid_value(spec: MeasureSpec) -> str:
-    """The value validity cell: one lexical pattern per declared datatype, never isNumeric alone."""
+def valid_value(spec: MeasureSpec, *, digits: bool = True) -> str:
+    """Validity cell v5 with one lexical pattern per declared datatype, never isNumeric alone.
+
+    A single declared datatype renders the reference v5 form; several render one such conjunct per datatype, joined
+    by ||. ``digits`` False leaves out the source's significant-digits bound (the simple form does not check it).
+    """
     conjuncts = [
-        f'DATATYPE(?v) IN ({iri(item)}) && REGEX(STR(?v), "{lexical_pattern(item)}"){precise(spec, item)}'
+        f'DATATYPE(?v) IN ({iri(item)}) && REGEX(STR(?v), "{lexical_pattern(item)}")'
+        f"{precise(spec, item) if digits else ''}"
         for item in spec.datatypes
     ]
     return conjuncts[0] if len(conjuncts) == 1 else "(" + ") || (".join(conjuncts) + ")"
@@ -78,7 +111,7 @@ def valid_key(spec: MeasureSpec) -> str:
 
 def fact_term(spec: MeasureSpec, prefix: str = "") -> str:
     """The fact variable: ?f on a fact path, or ?member itself for a measure on the member's own dataset."""
-    return "?member" if spec.measure.fact is None else f"?{prefix}f"
+    return f"?{prefix}f" if spec.measure.fact_path else "?member"
 
 
 XSD_DATE = "http://www.w3.org/2001/XMLSchema#date"
@@ -179,7 +212,9 @@ def time_cell(spec: MeasureSpec) -> str:
 
 
 def cells(spec: MeasureSpec) -> str:
-    """The pinned projection, plus the time validity cells."""
+    """The pinned projection, plus the time validity cells; the simple form carries its answer cells only."""
+    if spec.simple:
+        return simple_cells(spec)
     return measure_cells(spec) + time_cell(spec) + filter_cell(spec)
 
 
@@ -228,7 +263,7 @@ def path_lines(spec: MeasureSpec, prefix: str = "") -> list[str]:
     """The fact-grain path: the fact, the value or key triple, the fixed filters, then the time range."""
     item = spec.measure
     fact = fact_term(spec, prefix)
-    lines = [f"?member {iri(item.fact)} {fact} ."] if item.fact is not None else []
+    lines = [f"?{s} {iri(p)} ?{o} ." for s, p, o in path_triples(item.fact_path, prefix)]
     if spec.member_class is not None:  # every typed instance, with or without segment edges
         lines.insert(0, f"?member {iri(RDF_TYPE)} {iri(spec.member_class)} .")
     if item.value is not None:
@@ -236,8 +271,10 @@ def path_lines(spec: MeasureSpec, prefix: str = "") -> list[str]:
     if item.key is not None:
         lines.append(f"{fact} {iri(item.key)} ?{prefix}k .")
     compared = 0
-    for entry in spec.path_filters:
-        owner = "?member" if entry.subject == "member" else f"?{prefix}f"
+    for index, entry in enumerate(spec.path_filters):
+        hops, holder = filter_triples(entry, "member" if entry.subject == "member" else f"{prefix}f", index, prefix)
+        lines.extend(f"?{s} {iri(p)} ?{o} ." for s, p, o in hops)
+        owner = f"?{holder}"
         if not is_comparison(entry):
             lines.append(f"{owner} {iri(entry.predicate)} {term_text(entry.term)} .")
             continue
@@ -264,16 +301,31 @@ def path_lines(spec: MeasureSpec, prefix: str = "") -> list[str]:
 def dimension_line(spec: MeasureSpec, prefix: str = "") -> str:
     """The single declared dimension triple; a time grain binds ?d from the bucket holding the fact's time."""
     dimension = spec.dimension
-    owner = "?member" if dimension is None or dimension.subject == "member" else f"?{prefix}f"
-    if dimension is None or not dimension.buckets:
-        return f"{owner} {iri(dimension.predicate if dimension else '')} ?{prefix}d ."
+    if dimension is None:
+        return f"?member <> ?{prefix}d ."
+    owner = "member" if dimension.subject == "member" else f"{prefix}f"
+    value = f"{prefix}tg" if dimension.buckets else f"{prefix}d"
+    triples = " ".join(f"?{s} {iri(p)} ?{o} ." for s, p, o in dimension_triples(dimension, owner, value, prefix))
+    if not dimension.buckets:
+        return triples
     tg, d, lo, hi = (f"?{prefix}{name}" for name in ("tg", "d", "lo", "hi"))
     rows = " ".join(f"({key} {lower} {upper})" for key, lower, upper in dimension.buckets)
     if dimension.stored_utc:  # a UTC instant only in the declared form, never another datatype
         within = f"{valid_form('utc', tg)} && {utc_instant(tg)} >= {lo} && {utc_instant(tg)} < {hi}"
     else:
         within = f"{tg} >= {lo} && {tg} < {hi}"
-    return f"{owner} {iri(dimension.predicate)} {tg} . VALUES ({d} {lo} {hi}) {{ {rows} }} FILTER ({within})"
+    return f"{triples} VALUES ({d} {lo} {hi}) {{ {rows} }} FILTER ({within})"
+
+
+def nullable_dimension(spec: MeasureSpec) -> bool:
+    """A grouping dimension that is not a time grain: a fact without its value is the NULL group, as SQL groups it."""
+    dimension = spec.dimension
+    return dimension is not None and dimension.grain is None and not dimension.buckets
+
+
+def grouped_limit(spec: MeasureSpec) -> int:
+    """A grouped read's row bound: max_groups + 2 (one past the bound, and the totals row), and the NULL group."""
+    return spec.max_groups + 2 + nullable_dimension(spec)
 
 
 def parameter_node(parameter: Parameter, value: Scalar) -> Term:
@@ -318,27 +370,68 @@ def inline_body(condition: Condition) -> Body:
         parameter.name: parameter_node(parameter, values[parameter.name]) for parameter in condition.metric.parameters
     }
 
-    body = condition.metric.body
+    body = stated_body(condition)
     names = {name: name for name in variables(body)}
     numbers = frozenset(parameter.name for parameter in condition.metric.parameters if parameter.type == "number")
+    count = body.count
+    if count is not None:
+        tests = tuple(test.model_copy(update={"right": bound_term(test.right, bindings)}) for test in count.tests)
+        count = count.model_copy(update={"tests": tests})
     return Body(
         triples=tuple(
             Triple(subject=triple.subject, predicate=triple.predicate, object=bound_term(triple.object, bindings))
             for triple in body.triples
         ),
         filters=tuple(inline_comparison(item, bindings, names, numbers) for item in body.filters),
+        count=count,
     )
+
+
+def helper_names(condition: Condition, index: int, prefix: str = "") -> dict[str, str]:
+    """A segment's variables renamed apart on each query side; its member is ?member."""
+    names = {
+        name: f"{prefix}c{index}_v{ordinal}"
+        for ordinal, name in enumerate(sorted(variables(stated_body(condition))))
+        if name != condition.metric.member
+    }
+    names[condition.metric.member] = "member"
+    return names
 
 
 def segment_lines(condition: Condition, index: int, prefix: str = "") -> list[str]:
     """One segment with typed inline parameters and fresh helpers on each query side."""
-    names = {
-        name: f"{prefix}c{index}_v{ordinal}"
-        for ordinal, name in enumerate(sorted(variables(condition.metric.body)))
-        if name != condition.metric.member
-    }
-    names[condition.metric.member] = "member"
-    return render_body(inline_body(condition), names)
+    return render_body(inline_body(condition), helper_names(condition, index, prefix))
+
+
+NEGATED = {">=": "<", "<=": ">", ">": "<=", "<": ">=", "=": "!=", "!=": "="}
+
+
+def count_parts(condition: Condition, index: int, prefix: str = "") -> tuple[str, str]:
+    """A count threshold's OPTIONAL helper and its FILTER unit, which counts a member the helper misses as 0.
+
+    The helper is one uncorrelated subquery joined on ?member, never inside FILTER EXISTS (the guard refuses it). Two
+    tests (between) are one unit, ``!(n < low || n > high)``, so the unit stays one conjunct under AND, OR and NOT.
+    """
+    body = inline_body(condition)
+    count = body.count
+    assert count is not None
+    names = helper_names(condition, index, prefix)
+    n = f"?{prefix}c{index}_n"
+    triples = " ".join(render_body(body.model_copy(update={"count": None}), names))
+    helper = (
+        f"OPTIONAL {{ SELECT ?member (COUNT(DISTINCT {render_term(count.counted, names)}) AS {n}) "
+        f"WHERE {{ {triples} }} GROUP BY ?member }}"
+    )
+    tests = [(test.operator, render_term(test.right, names)) for test in count.tests]
+    if len(tests) == 1:
+        return helper, f"(COALESCE({n}, 0) {tests[0][0]} {tests[0][1]})"
+    outside = " || ".join(f"COALESCE({n}, 0) {NEGATED[op]} {bound}" for op, bound in tests)
+    return helper, f"(!({outside}))"
+
+
+def count_indexes(conditions: tuple[Condition, ...]) -> tuple[int, ...]:
+    """The conditions that are count thresholds."""
+    return tuple(index for index, condition in enumerate(conditions) if condition.metric.body.count is not None)
 
 
 def anchoring_enabled() -> bool:
@@ -346,34 +439,27 @@ def anchoring_enabled() -> bool:
     return os.environ.get(ANCHOR_SETTING, "true").strip().lower() not in ANCHOR_OFF
 
 
-def constant_objects(condition: Condition) -> int:
-    """The triples of a rendered segment body whose object is a constant (an IRI, a literal or a bound parameter).
-
-    A triple on rdf:type does not count: the class alone narrows nothing.
-    """
-    parameters = {parameter.name for parameter in condition.metric.parameters}
-    return sum(
-        triple.predicate.value != RDF_TYPE and (triple.object.kind != "variable" or triple.object.value in parameters)
-        for triple in condition.metric.body.triples
+def is_constant(triple: Triple, parameters: frozenset[str]) -> bool:
+    """A triple whose object is a constant (an IRI, a literal or a bound parameter); rdf:type narrows nothing."""
+    return triple.predicate.value != RDF_TYPE and (
+        triple.object.kind != "variable" or triple.object.value in parameters
     )
 
 
-def anchor_choice(spec: MeasureSpec, conditions: tuple[Condition, ...], enabled: bool = True) -> int | None:
-    """Choose the most selective mandatory positive condition. An optional OR branch cannot anchor the whole read."""
-    if not (enabled and anchoring_enabled()) or spec.segment_groups or inline_members(spec):
-        return None
-    group = or_group(spec)
-    best, most = None, 0
-    for index, condition in enumerate(conditions):
-        found = 0 if index in spec.excluded or index < group else constant_objects(condition)
-        if found > most:
-            best, most = index, found
-    return best
+def parameter_names(condition: Condition) -> frozenset[str]:
+    """The names of a condition's metric parameters."""
+    return frozenset(parameter.name for parameter in condition.metric.parameters)
+
+
+def constant_objects(condition: Condition) -> int:
+    """The triples of a rendered segment body whose object is a constant."""
+    parameters = parameter_names(condition)
+    return sum(is_constant(triple, parameters) for triple in condition.metric.body.triples)
 
 
 def inline_members(spec: MeasureSpec) -> bool:
     """A grouped member count whose segments inline on the member (member_lines): no EXISTS, so no anchor."""
-    plain = not (spec.excluded or or_group(spec) or spec.segment_groups)
+    plain = not (spec.excluded or or_group(spec) or spec.segment_groups or spec.counts)
     return spec.measure.aggregate == "MEMBER_COUNT" and spec.dimension is not None and plain
 
 
@@ -382,18 +468,35 @@ def or_group(spec: MeasureSpec) -> int:
     return spec.segment_group if spec.segment_logic == "OR" and spec.segment_group > 1 else 0
 
 
-def anchor_branches(spec: MeasureSpec, conditions: tuple[Condition, ...], enabled: bool = True) -> tuple[int, ...]:
-    """Anchor an OR group as a UNION only if each branch has a constant and includes its members."""
+def choose_anchor(spec: MeasureSpec, conditions: tuple[Condition, ...]) -> tuple[int, ...]:
+    """Condition indexes to anchor on, or empty for none.
+
+    The anchor is joined on ?member in place of the condition's correlated EXISTS (with_anchor). It is the AND-ed,
+    included one with the most constant-object triples, then the most triples (the first on a tie; under OR only a
+    mandatory one; a one-triple condition with no constant is cheap as EXISTS), or the caller's OR group when no
+    branch is excluded, and there is no such AND-ed one or the group's weakest branch has more constants.
+    """
+    if not anchoring_enabled() or spec.segment_groups or inline_members(spec):
+        return ()
     group = or_group(spec)
-    if not (enabled and anchoring_enabled()) or spec.segment_groups or inline_members(spec) or not group:
-        return ()
-    branches = tuple(range(group))
-    if any(index in spec.excluded or constant_objects(conditions[index]) == 0 for index in branches):
-        return ()
-    return branches
+    unanchored = set(spec.excluded) | set(spec.counts)  # a count may include members it never reaches
+    mandatory = [index for index in range(group, len(conditions)) if index not in unanchored]
+    weighty = [index for index in mandatory if anchor_weight(conditions[index]) > (0, 1)]
+    best = max(weighty, key=lambda index: anchor_weight(conditions[index]), default=None)
+    branches = tuple(range(group)) if not any(index in unanchored for index in range(group)) else ()
+    if best is None:
+        return branches
+    if branches and constant_objects(conditions[best]) < min(constant_objects(conditions[i]) for i in branches):
+        return branches
+    return (best,)
 
 
-def triple_variables(triple: Triple, parameters: frozenset[str] = frozenset()) -> set[str]:
+def anchor_weight(condition: Condition) -> tuple[int, int]:
+    """What joining a condition on ?member first saves: its constant-object triples, then its triples."""
+    return constant_objects(condition), len(condition.metric.body.triples)
+
+
+def triple_variables(triple: Triple, parameters: frozenset[str]) -> set[str]:
     """The variables a triple pattern binds; a bound parameter renders as a constant, so it binds nothing."""
     return {
         term.value
@@ -403,16 +506,14 @@ def triple_variables(triple: Triple, parameters: frozenset[str] = frozenset()) -
 
 
 def walk_order(condition: Condition) -> Condition:
-    """Order connected triples from a constant binding for Neptune’s ordered join hint."""
-    parameters = frozenset(parameter.name for parameter in condition.metric.parameters)
+    """The condition's triples in join order, for Neptune's joinOrder "Ordered".
 
-    def constant(triple: Triple) -> bool:
-        return triple.predicate.value != RDF_TYPE and (
-            triple.object.kind != "variable" or triple.object.value in parameters
-        )
-
+    Start at the first constant-object triple, then take connected triples, preferring one whose subject is bound
+    (among those, a constant-object one).
+    """
+    parameters = parameter_names(condition)
     remaining = list(condition.metric.body.triples)
-    start = next((triple for triple in remaining if constant(triple)), None)
+    start = next((triple for triple in remaining if is_constant(triple, parameters)), None)
     if start is None:
         return condition
     ordered, bound = [start], triple_variables(start, parameters)
@@ -425,7 +526,9 @@ def walk_order(condition: Condition) -> Condition:
         forward = [
             triple for triple in connected if triple.subject.kind == "variable" and triple.subject.value in bound
         ]
-        chosen = next((triple for triple in forward if constant(triple)), None) or (forward or connected)[0]
+        chosen = (
+            next((triple for triple in forward if is_constant(triple, parameters)), None) or (forward or connected)[0]
+        )
         ordered.append(chosen)
         bound |= triple_variables(chosen, parameters)
         remaining.remove(chosen)
@@ -433,65 +536,208 @@ def walk_order(condition: Condition) -> Condition:
     return condition.model_copy(update={"metric": condition.metric.model_copy(update={"body": body})})
 
 
-def anchor_line(spec: MeasureSpec, conditions: tuple[Condition, ...], prefix: str = "") -> str:
-    """The anchor subquery over the spec's anchored condition, its helpers renamed apart from the side's variables.
-
-    Its triples are in walk order (walk_order), so the remote engine starts from the segment's constant.
-    """
-    if spec.anchor_branches:  # an OR group: one UNION branch per condition, each walked from its constant
-        body = " UNION ".join(
-            "{ " + " ".join(segment_lines(walk_order(conditions[index]), index, prefix + ANCHOR_PREFIX)) + " }"
-            for index in spec.anchor_branches
-        )
-        return f"{{ SELECT DISTINCT ?member WHERE {{ {body} }} }}"
-    if spec.anchor_index is None:
-        return ""
-    walked = walk_order(conditions[spec.anchor_index])
-    body = " ".join(segment_lines(walked, spec.anchor_index, prefix + ANCHOR_PREFIX))
-    return f"{{ SELECT DISTINCT ?member WHERE {{ {body} }} }}"
-
-
-def anchor_lines(spec: MeasureSpec, conditions: tuple[Condition, ...], prefix: str = "") -> list[str]:
-    """The anchor as the first element of a side's pattern (empty without one)."""
-    line = anchor_line(spec, conditions, prefix)
-    return [line] if line else []
+def anchor_line(spec: MeasureSpec, conditions: tuple[Condition, ...], prefix: str = "") -> list[str]:
+    """The anchor subquery as the first element of a side's pattern (empty without one), walked from its constants."""
+    bodies = [
+        " ".join(segment_lines(walk_order(conditions[index]), index, prefix + ANCHOR_PREFIX)) for index in spec.anchor
+    ]
+    if len(bodies) > 1:
+        bodies = [f"{{ {body} }}" for body in bodies]
+    return [f"{{ SELECT DISTINCT ?member WHERE {{ {' UNION '.join(bodies)} }} }}"] if bodies else []
 
 
 def with_anchor(spec: MeasureSpec, conditions: tuple[Condition, ...], enabled: bool) -> MeasureSpec:
-    """The spec with its anchor decision and the anchor text the guard binds the query to."""
-    index = anchor_choice(spec, conditions, enabled)
-    branches = anchor_branches(spec, conditions, enabled)
-    if index is not None and branches:  # a mandatory AND-ed condition, or the caller's OR group: the narrower start
-        weakest = min(constant_objects(conditions[branch]) for branch in branches)
-        index, branches = (index, ()) if constant_objects(conditions[index]) >= weakest else (None, branches)
-    chosen = spec.model_copy(update={"anchor_index": index, "anchor_branches": branches})
-    return chosen.model_copy(update={"anchor_text": anchor_line(chosen, conditions)})
+    """The spec with its anchor and the anchor text the guard binds the query to (``enabled``: a remote engine).
+
+    An engine read of the simple form (is_simple, else the flat form, is_flat) takes no anchor: its segment text is the
+    inline pattern instead.
+    """
+    spec = spec.model_copy(update={"counts": count_indexes(conditions)})
+    if enabled and simple_reads_enabled() and is_simple(spec):
+        text = " ".join(flat_pattern(spec, conditions, simple=True))
+        return spec.model_copy(update={"simple": True, "anchor": (), "anchor_text": "", "segment_text": text})
+    if enabled and flat_reads_enabled() and is_flat(spec):
+        text = " ".join(flat_pattern(spec, conditions))
+        return spec.model_copy(update={"flat": True, "anchor": (), "anchor_text": "", "segment_text": text})
+    chosen = spec.model_copy(update={"anchor": choose_anchor(spec, conditions) if enabled else ()})
+    text = " ".join(anchor_line(chosen, conditions))
+    return chosen.model_copy(update={"anchor_text": text, "segment_text": segment_text(chosen, conditions)})
+
+
+def flat_reads_enabled() -> bool:
+    """Whether engine reads take the flat form where it applies: the environment setting, default on."""
+    return os.environ.get(FLAT_SETTING, "true").strip().lower() not in ANCHOR_OFF
+
+
+def is_flat(spec: MeasureSpec) -> bool:
+    """An ungrouped member count or members read on the class whose segments are all AND-ed and included.
+
+    Such a read is the conjunction of its segments and the class, so one group of their triples is the same set of
+    members as the EXISTS form, COUNT(DISTINCT ?member) (or GROUP BY ?member) removing what a member reached twice
+    adds. Neptune answers it on its DFE engine, which neither a subquery nor FILTER EXISTS lets it use. OR, an
+    exclusion, groups, filters, time and every other measure keep the EXISTS form.
+    """
+    return (
+        spec.measure.aggregate == "MEMBER_COUNT"
+        and spec.dimension is None
+        and spec.member_class is not None
+        and spec.segments > 0
+        and not (spec.excluded or or_group(spec) or spec.segment_groups or spec.path_filters or spec.counts)
+        and spec.time_window is None
+        and spec.as_of_predicate is None
+    )
+
+
+def simple_reads_enabled() -> bool:
+    """Whether engine reads take the simple form where it applies: the environment setting, default on."""
+    return os.environ.get(SIMPLE_SETTING, "true").strip().lower() not in ANCHOR_OFF
+
+
+def is_simple(spec: MeasureSpec) -> bool:
+    """An ungrouped member count, or a SUM, AVG, MIN or MAX of a member's own value, over AND-ed included segments.
+
+    The eligibility of ``is_flat`` (no OR, exclusion, groups, filter or time) for a member count; a value measure must
+    also have no fact, so ``?member <value> ?v`` is one row per member and the pattern is the conjunction of the
+    segments, the class and that triple.
+    """
+    plain = (
+        spec.dimension is None
+        and spec.member_class is not None
+        and not (spec.excluded or or_group(spec) or spec.segment_groups or spec.path_filters or spec.counts)
+        and spec.time_window is None
+        and spec.as_of_predicate is None
+    )
+    aggregate = spec.measure.aggregate
+    if aggregate == "MEMBER_COUNT":
+        return plain and spec.segments > 0
+    return plain and aggregate in VALUE_AGGREGATES and not spec.measure.fact_path and spec.measure.value is not None
+
+
+def is_bare(spec: MeasureSpec) -> bool:
+    """A simple read whose pattern is the class (and the value triple) alone: the universe, no segment narrows it."""
+    return spec.segment_text == " ".join(path_lines(spec))
+
+
+def simple_cells(spec: MeasureSpec) -> str:
+    """The simple form's projection: the answer cells and, for a value measure, two checks over the same rows.
+
+    ``?bad`` counts values outside the declared datatype and lexical form (the value check of the older forms, without
+    the significant-digits bound); a SUM or AVG also carries ``?n`` and ``?members``, the distinct (member, value) rows
+    and the distinct members among them, so a member with two values is seen (fan-out). A MIN or MAX reads raw rows
+    (a member may match a segment twice), so a member with two values is not seen there. No identity cell.
+    """
+    aggregate = spec.measure.aggregate
+    if aggregate == "MEMBER_COUNT":
+        return f"(COUNT({'' if is_bare(spec) else 'DISTINCT '}?member) AS ?count)"
+    bad = f"(SUM(IF({valid_value(spec, digits=False)}, 0, 1)) AS ?bad)"
+    if aggregate in {"MIN", "MAX"}:
+        return f"({aggregate}(?v) AS ?{aggregate.lower()}) {bad}"
+    ok = valid_value(spec, digits=False)
+    return f"(SUM(IF({ok}, ?v, 0)) AS ?sum) (COUNT(?v) AS ?n) (COUNT(DISTINCT ?member) AS ?members) {bad}"
+
+
+def render_simple(spec: MeasureSpec, conditions: tuple[Condition, ...], source: Source) -> str:
+    """The simple count or measure read: one pattern, LIMIT 1.
+
+    A SUM or AVG reads DISTINCT (?member, ?v) rows in a subquery, so a member that matches a segment twice is added
+    once; with no segment (the bare class) each member is already one row.
+    """
+    graph = f"GRAPH {iri(source.graph)} {{ {spec.segment_text} }}"
+    if spec.measure.aggregate in {"SUM", "AVG"} and not is_bare(spec):
+        graph = f"{{ SELECT DISTINCT ?member ?v WHERE {{ {graph} }} }}"
+    return f"SELECT {simple_cells(spec)} WHERE {{ {graph} }} LIMIT 1"
+
+
+def render_simple_members(spec: MeasureSpec, source: Source, *, limit: int) -> str:
+    """The simple members read: ``limit`` distinct members in no guaranteed order (no ORDER BY, no GROUP BY)."""
+    return f"SELECT DISTINCT ?member WHERE {{ GRAPH {iri(source.graph)} {{ {spec.segment_text} }} }} LIMIT {limit}"
+
+
+def flat_pattern(spec: MeasureSpec, conditions: tuple[Condition, ...], *, simple: bool = False) -> list[str]:
+    """The flat pattern: every segment inline on ?member, then the class once, last.
+
+    Under joinOrder "Ordered" the written order is the join order. With anchoring on, the segments go most constant
+    objects first (the anchor's own choice leads), a segment of the class alone last, request order on a tie, and each
+    is walked from its constants; helpers are named by that position, so the text does not depend on the request's
+    order. With anchoring off they stay in request order as authored. A segment's own class line is dropped: the
+    class is cheap last and a class-wide scan first.
+
+    ``simple`` (the simple form) also breaks a tie of constants by the shorter segment first (a direct affinity before
+    one reached through another entity), then by the segment's own text, so the same segments give the same text
+    whatever order the request lists them. The value triple of a measure, like the class, comes last.
+    """
+    typed = path_lines(spec)  # the class line (and a measure's value triple): no path filters on a flat read
+    walk = anchoring_enabled()
+    order = list(range(len(conditions)))
+    if walk:
+
+        def bare(index: int) -> bool:
+            return all(line in typed for line in segment_lines(conditions[index], index))
+
+        def rank(index: int) -> tuple[object, ...]:
+            found = (bare(index), -constant_objects(conditions[index]))
+            if not simple:
+                return found
+            walked = walk_order(conditions[index])
+            return (*found, len(walked.metric.body.triples), " ".join(segment_lines(walked, 0)))
+
+        order.sort(key=rank)
+    lines = [
+        line
+        for position, index in enumerate(order)
+        for line in segment_lines(walk_order(conditions[index]) if walk else conditions[index], position)
+        if line not in typed
+    ]
+    return list(dict.fromkeys(lines)) + typed
 
 
 def exists_lines(spec: MeasureSpec, conditions: tuple[Condition, ...], prefix: str = "") -> list[str]:
-    """Each segment is one EXISTS correlated only on ?member; mandatory segments stay AND-ed after an OR."""
-    bodies = [
-        "EXISTS { " + " ".join(segment_lines(condition, index, prefix)) + " }"
-        for index, condition in enumerate(conditions)
-    ]
+    """Each segment is one EXISTS correlated only on ?member; mandatory segments stay AND-ed after an OR.
+
+    An anchored condition (or the anchored OR group) has no EXISTS: the anchor subquery joined on ?member is the same
+    set of members, and an engine answers the join once where it evaluates a correlated EXISTS per row. A count
+    threshold's unit tests its helper's count instead (count_parts); the helpers lead the lines. Thresholds on the same
+    count ("at least 1 return", "not 2 or more returns") test one helper: the side counts those facts once.
+    """
+    helpers: list[str] = []
+    bodies: list[tuple[str, str]] = []  # each segment's test, and the test excluding it
+    counted: dict[str, int] = {}  # a count's helper text (named apart as one index) -> the index that renders it
+    for index, condition in enumerate(conditions):
+        if index in spec.counts:
+            shared = counted.setdefault(count_parts(condition, 0, prefix)[0], index)
+            helper, unit = count_parts(condition, shared, prefix)
+            if shared == index:
+                helpers.append(helper)
+            bodies.append((unit, f"(!{unit})"))
+        else:
+            body = "EXISTS { " + " ".join(segment_lines(condition, index, prefix)) + " }"
+            bodies.append((body, "NOT " + body))
     if spec.segment_groups:
-        return grouped_filters(spec, bodies)
-    group = spec.segment_group if spec.segment_logic == "OR" and spec.segment_group > 1 else 0
-    either = ["FILTER (" + " || ".join(bodies[:group]) + ")"] if group else []
-    return either + [
-        ("FILTER NOT " if index in spec.excluded else "FILTER ") + body
-        for index, body in enumerate(bodies)
-        if index >= group
-    ]
+        return helpers + grouped_filters(spec, bodies)
+    group = or_group(spec)
+    either = (
+        ["FILTER (" + " || ".join(b for b, _ in bodies[:group]) + ")"]
+        if group and spec.anchor != tuple(range(group))
+        else []
+    )
+    return (
+        helpers
+        + either
+        + [
+            "FILTER " + body[index in spec.excluded]
+            for index, body in enumerate(bodies)
+            if index >= group and index not in spec.anchor
+        ]
+    )
 
 
-def grouped_filters(spec: MeasureSpec, bodies: list[str]) -> list[str]:
+def grouped_filters(spec: MeasureSpec, bodies: list[tuple[str, str]]) -> list[str]:
     """One level of bracketed groups combined by segment_logic, then the mandatory segments, always AND-ed."""
     grouped = {index for _, members in spec.segment_groups for index in members}
     tops = [index for index in range(spec.segment_group) if index not in grouped]
 
     def item(index: int) -> str:
-        return ("NOT " if index in spec.excluded else "") + bodies[index]
+        return bodies[index][index in spec.excluded]
 
     def group(logic: str, members: tuple[int, ...]) -> str:
         return "(" + (" && " if logic == "AND" else " || ").join(item(index) for index in members) + ")"
@@ -502,7 +748,7 @@ def grouped_filters(spec: MeasureSpec, bodies: list[str]) -> list[str]:
     else:
         either = [item(index) for index in tops] + [group(logic, members) for logic, members in spec.segment_groups]
         lines = ["FILTER (" + " || ".join(either) + ")"]
-    return lines + ["FILTER " + bodies[index] for index in range(spec.segment_group, len(bodies))]
+    return lines + ["FILTER " + bodies[index][0] for index in range(spec.segment_group, len(bodies))]
 
 
 def shared_segment_lines(conditions: tuple[Condition, ...], prefix: str = "") -> list[str]:
@@ -510,48 +756,35 @@ def shared_segment_lines(conditions: tuple[Condition, ...], prefix: str = "") ->
     return [line for index, item in enumerate(conditions) for line in segment_lines(item, index, prefix)]
 
 
-def member_lines(spec: MeasureSpec, conditions: tuple[Condition, ...], prefix: str = "") -> list[str]:
-    """The shared-member pattern of a grouped member count: the member class, then the segments.
+def member_lines(
+    spec: MeasureSpec, conditions: tuple[Condition, ...], prefix: str = "", dimension: str = ""
+) -> list[str]:
+    """The shared-member pattern of a grouped member count: the member class and the segments, with ``dimension``.
 
-    Positive AND segments inline on the member. OR or excluded segments use correlated EXISTS, preceded by the
-    registered anchor when one applies. The inline form needs no anchor.
+    Positive AND segments inline on the member. OR, excluded or count segments use correlated EXISTS (or a count
+    helper), preceded by the registered anchor when one applies; ``dimension`` precedes a count helper so the helper
+    joins the whole pattern. The inline form needs no anchor.
     """
     typed = [f"?member {iri(RDF_TYPE)} {iri(spec.member_class)} ."] if spec.member_class is not None else []
+    given = [dimension] if dimension else []
     either = spec.segment_logic == "OR" and spec.segment_group > 1
+    if spec.counts:
+        return anchor_line(spec, conditions, prefix) + typed + given + exists_lines(spec, conditions, prefix)
     if either or spec.excluded or spec.segment_groups:
-        return anchor_lines(spec, conditions, prefix) + typed + exists_lines(spec, conditions, prefix)
-    return typed + shared_segment_lines(conditions, prefix)
-
-
-def can_inline_member_count(spec: MeasureSpec) -> bool:
-    """One or two positive segments on the typed member, with no other path or grouping."""
-    return (
-        spec.measure.aggregate == "MEMBER_COUNT"
-        and spec.segments in (1, 2)
-        and spec.member_class is not None
-        and spec.segment_logic == "AND"
-        and not (spec.segment_groups or spec.excluded or spec.path_filters)
-        and spec.dimension is None
-        and spec.time_window is None
-        and spec.as_of_predicate is None
-        and spec.measure.fact is None
-    )
+        return anchor_line(spec, conditions, prefix) + typed + exists_lines(spec, conditions, prefix) + given
+    return typed + shared_segment_lines(conditions, prefix) + given
 
 
 def register_measure_segments(spec: MeasureSpec, conditions: tuple[Condition, ...], anchor: bool) -> MeasureSpec:
-    """Register the condition text and the anchor decision for this measure's execution shape."""
-    if can_inline_member_count(spec) and (spec.segments == 2 or anchor_choice(spec, conditions, anchor) is not None):
-        return spec.model_copy(
-            update={"segment_text": " ".join(shared_segment_lines(conditions)), "inline_count": True}
-        )
-    return with_anchor(spec.model_copy(update={"segment_text": segment_text(spec, conditions)}), conditions, anchor)
+    """The measure's execution shape with its anchor decision; with_anchor registers the condition text."""
+    return with_anchor(spec, conditions, anchor)
 
 
 def segment_text(spec: MeasureSpec, conditions: tuple[Condition, ...]) -> str:
     """The requested segments exactly as the registered shape renders them on its main side (never the anchor)."""
-    spec = spec.model_copy(update={"anchor_index": None, "anchor_branches": ()})
     if spec.measure.aggregate == "MEMBER_COUNT" and spec.dimension is not None:  # the grouped coverage form
-        return " ".join(member_lines(spec, conditions))
+        anchor = anchor_line(spec, conditions)
+        return " ".join(line for line in member_lines(spec, conditions) if line not in anchor)
     return " ".join(exists_lines(spec, conditions))
 
 
@@ -563,7 +796,15 @@ def cell_names(spec: MeasureSpec) -> list[str]:
 def grouped_pattern(spec: MeasureSpec, conditions: tuple[Condition, ...], prefix: str, dimension: bool) -> str:
     """One side's pattern: the anchor, the fact path, optionally the dimension triple, then the segments."""
     lines = path_lines(spec, prefix) + ([dimension_line(spec, prefix)] if dimension else [])
-    return " ".join(anchor_lines(spec, conditions, prefix) + lines + exists_lines(spec, conditions, prefix))
+    return " ".join(anchor_line(spec, conditions, prefix) + lines + exists_lines(spec, conditions, prefix))
+
+
+def grouped_side(spec: MeasureSpec, conditions: tuple[Condition, ...]) -> str:
+    """The grouped side's pattern: a nullable dimension is OPTIONAL, so a fact without its value groups as unbound."""
+    if not nullable_dimension(spec):
+        return grouped_pattern(spec, conditions, "", True)
+    lines = [*path_lines(spec), f"OPTIONAL {{ {dimension_line(spec)} }}"]
+    return " ".join(anchor_line(spec, conditions) + lines + exists_lines(spec, conditions))
 
 
 def total_identity(total: str) -> str:
@@ -585,8 +826,7 @@ def render_grouped(spec: MeasureSpec, conditions: tuple[Condition, ...], source:
         for prefix, name, keep in TOTALS
     )
     group = (
-        f"{{ SELECT ?d {cells(spec)} WHERE {{ GRAPH {graph} {{ {grouped_pattern(spec, conditions, '', True)} }} }} "
-        "GROUP BY ?d }"
+        f"{{ SELECT ?d {cells(spec)} WHERE {{ GRAPH {graph} {{ {grouped_side(spec, conditions)} }} }} GROUP BY ?d }}"
     )
     names = ["d", *cell_names(spec), *(name for _, name, _ in TOTALS), TOTAL_IDENTITY["anyFacts"]]
     projection = " ".join(f"?{name}" for name in names)
@@ -597,26 +837,22 @@ def render_grouped(spec: MeasureSpec, conditions: tuple[Condition, ...], source:
             "  UNION",
             f"  {{ {group} }}",
             "}",
-            f"ORDER BY ?d LIMIT {spec.max_groups + 2}",
+            f"ORDER BY ?d LIMIT {grouped_limit(spec)}",
         ]
     )
 
 
 def side_lines(spec: MeasureSpec, conditions: tuple[Condition, ...]) -> list[str]:
-    """The ungrouped pattern: the anchor, the fact path, then the segments."""
-    return anchor_lines(spec, conditions) + path_lines(spec) + exists_lines(spec, conditions)
+    """The ungrouped pattern: the anchor, the fact path, then the segments; the flat form: the segments, the class."""
+    if spec.flat:
+        return flat_pattern(spec, conditions)
+    return anchor_line(spec, conditions) + path_lines(spec) + exists_lines(spec, conditions)
 
 
 def render_ungrouped(spec: MeasureSpec, conditions: tuple[Condition, ...], source: Source) -> str:
     """One statement, LIMIT 1, with only the optional registered anchor subquery."""
-    if spec.inline_count:
-        projection = INLINE_COUNT_CELLS
-        pattern = [*path_lines(spec), *shared_segment_lines(conditions), INVALID_MEMBER_BIND]
-    else:
-        projection = cells(spec)
-        pattern = side_lines(spec, conditions)
-    lines = [f"SELECT {projection} WHERE {{", f"  GRAPH {iri(source.graph)} {{"]
-    lines.extend("    " + line for line in pattern)
+    lines = [f"SELECT {cells(spec)} WHERE {{", f"  GRAPH {iri(source.graph)} {{"]
+    lines.extend("    " + line for line in side_lines(spec, conditions))
     lines.extend(["  }", "}", "LIMIT 1"])
     return "\n".join(lines)
 
@@ -642,11 +878,11 @@ def render_member_coverage(spec: MeasureSpec, conditions: tuple[Condition, ...],
         f"{{ SELECT (COUNT(DISTINCT ?member) AS ?allMembers){total_identity('allMembers')} "
         f"WHERE {{ GRAPH {graph} {{ {renamed} }} }} }}"
     )
-    pattern = " ".join([*segments(""), dimension_line(spec)])
+    pattern = " ".join(member_lines(spec, conditions, "", dimension_line(spec)))
     group = f"{{ SELECT ?d {MEMBER_CELLS} WHERE {{ GRAPH {graph} {{ {pattern} }} }} GROUP BY ?d }}"
     # Members with at least one value: coverage needs counts == ?dimMembers == ?allMembers (single-valued), so a
     # member counted twice cannot cancel a member with no value; multi-valued reports the overlap instead.
-    with_value = " ".join([*segments("m_"), dimension_line(spec, "m_")])
+    with_value = " ".join(member_lines(spec, conditions, "m_", dimension_line(spec, "m_")))
     total += f" {{ SELECT (COUNT(DISTINCT ?member) AS ?dimMembers) WHERE {{ GRAPH {graph} {{ {with_value} }} }} }}"
     head = "SELECT ?d ?count ?invalid ?allMembers ?allInvalid ?dimMembers"
     return "\n".join(

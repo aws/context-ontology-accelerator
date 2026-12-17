@@ -46,7 +46,7 @@ describe("ChatBubble engine caption in Japanese", () => {
   });
 
   it("keeps SQL as written", async () => {
-    renderJa({ queryUsed: "SELECT COUNT(*) FROM households" });
+    renderJa({ queryUsed: "SELECT COUNT(*) FROM housemates" });
     expect(
       await screen.findByText(
         "COA EvaluateMetrics がコンパイルして実行した SQL。",

@@ -1,0 +1,58 @@
+{
+  "operationId": "ListNamespaces",
+  "pathTemplate": "/namespaces",
+  "method": "GET",
+  "path": "/namespaces",
+  "query": {},
+  "status": 200,
+  "contentType": "application/json",
+  "body": {
+    "namespaces": [
+      {
+        "namespaceId": "224f8966-246c-4d6f-beba-d601478660ee",
+        "name": "affinity-graph-demo",
+        "displayName": "Affinity graph demo (synthetic, Neptune)",
+        "status": "ACTIVE",
+        "language": "en",
+        "sourceCount": "1",
+        "createdAt": "2026-10-21T10:14:03Z",
+        "updatedAt": "2026-10-21T10:14:03Z"
+      },
+      {
+        "namespaceId": "55b0d5f3-72aa-4c02-850f-901ccb2140b0",
+        "name": "affinity-demo",
+        "displayName": "Affinity demo (synthetic)",
+        "status": "ACTIVE",
+        "language": "en",
+        "sourceCount": "1",
+        "createdAt": "2026-10-21T09:09:24Z",
+        "updatedAt": "2026-10-21T09:09:24Z"
+      },
+      {
+        "namespaceId": "cd4f179b-6d61-4c92-9eb3-9cb67112100a",
+        "name": "demo-namespace",
+        "displayName": "demo-namespace",
+        "status": "ACTIVE",
+        "language": "en",
+        "sourceCount": "1",
+        "createdAt": "2026-10-22T19:33:50Z",
+        "updatedAt": "2026-10-22T19:33:50Z"
+      },
+      {
+        "namespaceId": "33ed542f-717e-461b-b2a0-c3eccafc6362",
+        "name": "test",
+        "displayName": "test",
+        "status": "ACTIVE",
+        "language": "en",
+        "sourceCount": "0",
+        "createdAt": "2026-10-23T13:41:45Z",
+        "updatedAt": "2026-10-23T13:41:45Z"
+      }
+    ]
+  },
+  "provenance": {
+    "source": "coa-dev, read-only GET as the demo user",
+    "deployedHead": "c493211f1",
+    "recordedAt": "20261025T052604Z"
+  }
+}

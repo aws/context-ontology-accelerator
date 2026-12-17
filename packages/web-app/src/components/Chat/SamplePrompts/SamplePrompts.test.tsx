@@ -8,9 +8,9 @@ import { STUB_DISCLOSURE, type StructuredSample } from "./structured-samples";
 
 const sample: StructuredSample = {
   label: "Single condition",
-  question: "How many households have a YouTube app affinity above 0.8?",
+  question: "How many housemates have a YouTube app affinity above 0.8?",
   request: {
-    entity: "household",
+    entity: "housemate",
     metrics: ["member_count"],
     segments: [
       {

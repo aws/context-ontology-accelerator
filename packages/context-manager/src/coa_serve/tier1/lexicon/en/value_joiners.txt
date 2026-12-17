@@ -1,0 +1,18 @@
+# Words that may stand between two values of one fact: each joins them as both ("Netflix as well as Hulu") or
+# excludes the second ("Netflix but not Hulu"). Anything else between them declines on the model path.
+and
+,
+as
+well
+plus
+also
+both
+but
+not
+n't
+nor
+never
+no
+without
+excluding
+except

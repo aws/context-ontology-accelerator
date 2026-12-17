@@ -196,7 +196,9 @@ describe("Inspector", () => {
         screen.getByRole("heading", { level: 2, name: "No class selected" }),
       ).toBeTruthy();
       expect(
-        screen.getByText("Select a class in the graph to inspect and edit it."),
+        screen.getByText(
+          "Select a class in the graph, or find one below, to inspect and edit it.",
+        ),
       ).toBeTruthy();
     });
 
@@ -206,9 +208,31 @@ describe("Inspector", () => {
         screen.getByRole("heading", { level: 2, name: "No class selected" }),
       ).toBeTruthy();
       expect(
-        screen.getByText("Select a class in the graph to inspect it."),
+        screen.getByText(
+          "Select a class in the graph, or find one below, to inspect it.",
+        ),
       ).toBeTruthy();
       expect(screen.queryByText(/inspect and edit/)).toBeNull();
+    });
+
+    it("finds a class to inspect from the empty state, read-only drafts included", async () => {
+      const p = renderInspector({ term: null, readOnly: true });
+      await searchAndPick(p, "Find a class to inspect", {
+        iri: "http://e/o#Customer",
+        label: "Customer",
+        kind: "class",
+      });
+      expect(p.search).toHaveBeenCalledWith("zzz", "class");
+      expect(p.onOpenTerm).toHaveBeenCalledWith("http://e/o#Customer");
+      // The box goes with the empty state: once the class shows, its title has the focus.
+      p.rerender({ term: null, loading: true });
+      p.rerender({ term: CLASS_TERM, loading: false });
+      await waitFor(() =>
+        expect(
+          document.activeElement?.getAttribute("data-inspector-focus"),
+        ).toBe(""),
+      );
+      expect(document.activeElement?.textContent).toContain("Customer");
     });
 
     it("shows no forms while a term is loading", () => {
@@ -722,8 +746,9 @@ describe("Inspector", () => {
       expect(document.activeElement).toBe(inDialog);
       p.rerender({ pageDialogOpen: false });
       expect(document.activeElement).toBe(
-        screen.getByText("Select a class in the graph to inspect and edit it.")
-          .parentElement,
+        screen.getByText(
+          "Select a class in the graph, or find one below, to inspect and edit it.",
+        ).parentElement,
       );
     });
 
@@ -1346,8 +1371,9 @@ describe("Inspector", () => {
       await act(async () => write.resolve("applied"));
       expect(screen.queryByRole("dialog")).toBeNull();
       expect(document.activeElement).toBe(
-        screen.getByText("Select a class in the graph to inspect and edit it.")
-          .parentElement,
+        screen.getByText(
+          "Select a class in the graph, or find one below, to inspect and edit it.",
+        ).parentElement,
       );
     });
 
@@ -1511,6 +1537,10 @@ describe("Inspector", () => {
       expect(
         screen.getByText("Structured queries cannot use this term."),
       ).toBeTruthy();
+      // With the info icon that says what structured queries are.
+      expect(
+        screen.getByRole("button", { name: "What structured queries are" }),
+      ).toBeTruthy();
     });
 
     it("says in the header how many maps a term has, or that it has none", () => {
@@ -1538,6 +1568,10 @@ describe("Inspector", () => {
       expect(screen.getByText("Not mapped to a table")).toBeTruthy();
       expect(screen.getByText(THROUGH)).toBeTruthy();
       expect(screen.queryByText(NOT_AT_ALL)).toBeNull();
+      // Structured queries do use it: no info icon that says they use only mapped classes.
+      expect(
+        screen.queryByRole("button", { name: "What structured queries are" }),
+      ).toBeNull();
 
       // Subclasses, none of them mapped: the Checks tab lists the class too.
       p.rerender({

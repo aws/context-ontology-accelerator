@@ -9,12 +9,15 @@ import asyncio
 import concurrent.futures
 import contextlib
 import inspect
+import re
 import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from functools import cache
+from typing import TYPE_CHECKING, Any, Protocol
 
 import sqlglot
 import structlog
@@ -71,11 +74,13 @@ from .tier2.sql_firewall import NamespaceSQLScopeError, tables_visible_to
 
 if TYPE_CHECKING:
     from coa_common.guardrail_screener import GuardrailScreener
+    from spacy.tokens import Doc, Token
 
     from .clients.sources_registry import SourceComposition, SourcesRegistry
     from .deadline import Deadline
     from .shacl import RuntimeShaclValidator
     from .shacl.metrics import ShaclMetrics
+    from .tier1.governed_route import GovernedOutcome, GovernedTier1
     from .tier1.graph import GraphTier1
     from .tier1.value_index import ValueResolverProvider
     from .tier2.skip import Tier2SkipEvaluator
@@ -90,12 +95,15 @@ from coa_common.shacl import (
     ValidationOutcome,
     group_violations,
     merge_outcomes,
+    rules_applied,
 )
 
 from .model_validation import validate_model_id as _validate_model_id
 from .models import (
+    FALLBACK_REASON_TIER2_LOW_CONFIDENCE,
     CitationModel,
     ConfidenceScore,
+    DroppedResultModel,
     InvokeRequest,
     InvokeResponse,
     SqlSourceModel,
@@ -107,7 +115,7 @@ from .models import (
 )
 from .models import QueryResult as ApiQueryResult
 from .namespace_language import current_label_preference
-from .query_preview import is_tier1_metric_preview, preview_response
+from .query_preview import is_preview, is_tier1_metric_preview, preview_response
 from .response_assembler import ResponseAssembler
 from .role_resolver import metric_allowed as _metric_allowed
 from .schema_visibility import (
@@ -121,11 +129,12 @@ from .step_ids import StepId
 from .tier1 import fragment_serve, lexicon
 from .tier1.graph import GraphOutcome
 from .tier1.matcher import STAGES, Matcher, get_matcher
+from .tier1.matcher.base import answering_as_asked, is_answering_as_asked
 from .tier1.matcher.cascade import CascadeMatcher
-from .tier1.matcher.llm.validation import GroundedMatcher
 from .tier1.metric_resolver import DeclinedMetricContext, MetricMatch, MetricResolver
-from .tier1.metric_types import MetricDefinition
+from .tier1.metric_types import GRAPH_MATCH_SOURCE, QUERY_LANGUAGE_SPARQL, MetricDefinition
 from .tier2.skip import Tier2SkipDecision
+from .tier2.sparql.strategy import MetricSparqlAnswer, MetricSparqlRefusal
 from .tier2.sql_firewall import FirewallResult, SQLFirewall
 from .tier2.strategy import (
     DEFAULT_STRATEGY,
@@ -136,9 +145,12 @@ from .tier2.strategy import (
     StrategyResult,
     StructuredQueryTier,
     capped_max_rows,
+    format_confidence,
+    format_rows,
     normalize_strategy_option,
     not_answerable_kind,
     not_answerable_reason,
+    strategy_label,
 )
 from .tier3.agentic.defaults import with_recommended_options
 from .tier3.hybrid import (
@@ -247,6 +259,20 @@ def _fragment_decline_context(
 
 _WITHHELD_REASON = "the question could not be shaped from the metrics this caller may read"
 
+
+def _qualified_metric_ids(declined: DeclinedMetricContext | None) -> frozenset[str]:
+    """The metric the legacy Tier 1 path declined for a qualifier it cannot apply, if any.
+
+    Deep reasoning's ``metric_lookup`` runs a metric over its whole period, so offering
+    it this metric invites an all-time value presented as the qualified answer.
+    """
+    if declined is None or not declined.metric_id or not declined.unhandled_qualifier:
+        return frozenset()
+    if declined.match_source in ("fragment", GRAPH_MATCH_SOURCE):
+        return frozenset()
+    return frozenset({declined.metric_id})
+
+
 _UNVALIDATED_ANSWER_WITHHELD = (
     "The answer was withheld: blocking mode requires rule validation, "
     "and answers from the metric engine are not validated yet."
@@ -338,6 +364,19 @@ _OUTPUT_BLOCKED_ANSWER: dict[str, str] = {
 }
 
 
+def _attach_rules_applied(detail: dict, outcome: ValidationOutcome) -> None:
+    """Name, on a ``shacl_validate`` detail, each rule the run applied and how it fared.
+
+    ``rulesApplied`` lists ``{name, result}`` (``passed`` / ``violated`` / ``not_checked``),
+    capped, with ``rulesAppliedCount`` the true total. Absent when no applied rule carries a
+    publish-time rule mark (artifacts published before rules were recorded on shapes).
+    """
+    applied, total = rules_applied(outcome)
+    if applied:
+        detail["rulesApplied"] = applied
+        detail["rulesAppliedCount"] = total
+
+
 def _drop_replaced_answer_faithfulness(steps: list[TraceStep]) -> None:
     """Remove the answer-faithfulness verdict from validation steps whose answer was replaced.
 
@@ -383,11 +422,94 @@ class _TierAttempts:
     it already ran, and logs the tier that really raised (the last one recorded).
     ``part`` marks a compound part or task step, which never escalates to deep
     reasoning (it would outlast the shared budget, as the router already avoids).
+    ``withheld_metrics`` keeps a Tier 1 qualifier decline for that fallback's deep
+    reasoning (see ``_qualified_metric_ids``).
     """
 
     part: bool = False
     tiers: list[Tier] = field(default_factory=list)
     deep: bool = False
+    withheld_metrics: frozenset[str] = frozenset()
+
+
+def _with_governed_refusal(response: InvokeResponse, refusal: dict[str, Any] | None) -> InvokeResponse:
+    """``response`` saying, in ``metadata.governedRefusal``, that a governed definition matched but was not evaluated.
+
+    The refusal is the EvaluateMetrics route's own reply to this caller (code and message), so the answer reveals
+    nothing the caller could not read by sending the call themselves.
+    """
+    if refusal is None:
+        return response
+    response.result.metadata = {**(response.result.metadata or {}), "governedRefusal": refusal}
+    return response
+
+
+@dataclass(frozen=True)
+class Tier2Drop:
+    """A Tier-2 result ``_run_tier2`` did not use because its confidence was below the threshold."""
+
+    strategy: str
+    confidence: float
+    threshold: float
+    row_count: int
+    truncated: bool
+    sql: str | None
+    sparql: str | None
+
+
+@dataclass
+class _DropScope:
+    """The Tier-2 drops of one ``resolve()`` call.
+
+    ``surfaced`` holds the drops that may reach the caller as fallback fields (the
+    cascade and the routed structured runner); ``pending`` holds every gate-drop
+    trace step recorded under this call with its drop-time message, which the call
+    completes with what produced its answer.
+    """
+
+    surfaced: list[Tier2Drop] = field(default_factory=list)
+    pending: list[tuple[TraceStep, str]] = field(default_factory=list)
+
+
+# Set by each resolve() call, so a nested part or task step keeps its own drops.
+_DROP_SCOPE: ContextVar[_DropScope | None] = ContextVar("tier2_drop_scope", default=None)
+
+
+def _drop_answer_source(result: ApiQueryResult | None, *, nested: bool) -> str:
+    """What produced a ``resolve()`` call's answer, for its gate-drop trace messages."""
+    if result is None:
+        return "a later step"
+    if result.execution_mode == "deep-reasoning":
+        return "Deep Reasoning"
+    tier = result.tier
+    if tier == 3:
+        return "Tier 3"
+    if tier == 2:
+        if (result.metadata or {}).get("strategy") == StrategyOption.DEEP_REASONING:
+            return "the Tier-2 SQL agent"
+        if nested and not result.result_rows:
+            return "no structured answer for this part"
+        return "another Tier-2 engine"
+    if tier == 1:
+        return "Tier 1"
+    if tier == 0:
+        return "the combined answer"
+    return "a later step"
+
+
+def _complete_drop_messages(scope: _DropScope, suffix: str, trace_steps: Sequence[TraceStep] = ()) -> None:
+    """Append ``suffix`` to every pending gate-drop message of ``scope``.
+
+    The trace collector's step objects are completed in place; ``trace_steps`` (a
+    response's own trace) is completed too, for any step that is a copy.
+    """
+    for step, original in scope.pending:
+        step.message = original + suffix
+    originals = {original for _, original in scope.pending}
+    for step in trace_steps:
+        if step.step == StepId.T2_DROPPED and step.message in originals:
+            step.message = step.message + suffix
+    scope.pending.clear()
 
 
 @dataclass(frozen=True)
@@ -473,6 +595,16 @@ class _CoreDeclines:
         return not self.final
 
 
+class SparqlMetricRunner(Protocol):
+    """Runs a SPARQL metric's query on its graph source (``SparqlStrategy.run_metric_query``)."""
+
+    async def run_metric_query(
+        self, sparql: str, namespace: str, data_source_id: str, *, profile: dict[str, Any] | None, timeout_s: float
+    ) -> MetricSparqlAnswer | MetricSparqlRefusal:
+        """The rows, or why the query was not run or did not answer; raises ``AccessDeniedError`` on a Cedar deny."""
+        ...
+
+
 def _stage(matcher_name: str) -> str:
     """How the trace names a matcher mode's stage to a reader ("spaCy (deterministic)", "LLM matcher")."""
     return STAGES.get(matcher_name, matcher_name)
@@ -501,6 +633,22 @@ def _failure_label(exc: BaseException) -> str:
     if isinstance(exc, ServeError) and exc.status_code < 500:
         return routing_metrics.with_kind(labels.CLIENT_ERROR, type(exc).__name__)
     return routing_metrics.with_kind(labels.EXCEPTION, type(exc).__name__)
+
+
+def _record_unplanned(exc: BaseException, start: float, *, part: bool, routing: bool) -> None:
+    """The one routing record of a request or part that ended before it had a plan.
+
+    A part whose deadline ran out before it started or a client that went away (``cancelled``), a
+    preflight rejection (``client-error``) or a lookup that raised (``exception``) never reaches
+    ``_log_route``, so it is recorded here with no plan type: the ``routing_select`` log and the metric.
+    ``start`` is when routing (or, before routing, the namespace lookup) began; ``route_ms`` is 0 before routing.
+    """
+    elapsed_ms = (time.perf_counter() - start) * 1000
+    label = _failure_label(exc)
+    outcome_name, _, error_kind = label.partition(":")
+    logger.info("routing_select", plan_type=None, outcome=outcome_name, error_kind=error_kind or None, task_id=None)
+    routing_metrics.record_routed(None, label, part=part, fast_path=False)
+    routing_metrics.record_latency(None, route_ms=elapsed_ms if routing else 0.0, total_ms=elapsed_ms, part=part)
 
 
 class Orchestrator:
@@ -546,9 +694,12 @@ class Orchestrator:
         hybrid_plan: HybridPlanDeps | None = None,
         routed_sql_mode: str = "writer_first",
         routed_sql_agent_below: float = 0.6,
+        tier2_confidence_floor: float = EMPTY_RESULT_CONFIDENCE_FLOOR,
         routed_exhaustive_deep: bool = False,
         speculative_deep_reasoning: bool = True,
         hybrid_fallback_reserve_s: float = 35.0,
+        governed_tier1: GovernedTier1 | None = None,
+        sparql_metric_runner: SparqlMetricRunner | None = None,
     ):
         """Wire the per-tier resolvers and optional gating/skip helpers.
 
@@ -582,7 +733,7 @@ class Orchestrator:
                 Tier 1's deterministic stages and its LLM matcher only after all of them declined
                 non-finally (graph Tier 1, the fragment match, the governed-metric match).
             graph_tier1: Graph Tier 1, run first on a namespace with an
-                RDF_SPARQL backend. None (graph sources or ``SERVE_GRAPH_TIER1`` off) disables it.
+                RDF_SPARQL backend. None (``SERVE_GRAPH_TIER1`` off, or the metric function not configured) disables it.
             shacl_validator: Optional runtime SHACL validator; None = no-op.
             shacl_blocking: Default per-request blocking mode; overridable per
                 request via options["shaclBlocking"].
@@ -634,6 +785,9 @@ class Orchestrator:
             routed_sql_mode: ``ROUTED_SQL_MODE`` (config.py): ``writer_first`` or ``agent``.
             routed_sql_agent_below: ``ROUTED_SQL_AGENT_BELOW``: writer confidence under
                 which its answer is weak.
+            tier2_confidence_floor: ``TIER2_CONFIDENCE_FLOOR``: Tier-2 confidence below
+                which ``_run_tier2`` does not use a result, also applied by the strategy
+                chain it runs. Other chains (the deep-reasoning structured tool) keep 0.3.
             routed_exhaustive_deep: ``ROUTED_EXHAUSTIVE_DEEP``: pass the enumeration flag
                 to a routed deep-reasoning plan.
             hybrid_fallback_reserve_s: Seconds of the request a hybrid plan's
@@ -641,6 +795,10 @@ class Orchestrator:
                 reasoning's own time budget plus a margin).
             speculative_deep_reasoning: ``SPECULATIVE_DEEP_REASONING``: start deep
                 reasoning alongside a document answer that may escalate.
+            governed_tier1: Governed Tier 1: the shared matcher over the namespace's governed SQL and graph
+                segments, answered through the EvaluateMetrics route. Run first; None disables it.
+            sparql_metric_runner: Runs a SPARQL metric's query on its graph source (the SPARQL strategy, once
+                it is built). None leaves a SPARQL metric unanswered: Tier 1 falls through.
         """
         self._metric_resolver = metric_resolver
         self._knowledge_retriever = knowledge_retriever
@@ -666,12 +824,16 @@ class Orchestrator:
         self._tier1_metric_timeout_s = tier1_metric_timeout_s
         self._value_provider = value_provider
         matcher = fragment_matcher or get_matcher()
-        cascade = isinstance(matcher, CascadeMatcher)
-        primary = matcher.primary if cascade else matcher
-        # A model-read call is grounded and validated (validate_call) before anything composes it.
-        self._fragment_matcher = GroundedMatcher(primary) if _matcher_name(primary) == "llm" else primary
-        self._llm_fallback = GroundedMatcher(matcher.fallback) if cascade else None
+        # The model matcher's call is grounded against the catalog and the value index inside the matcher itself.
+        if isinstance(matcher, CascadeMatcher):
+            self._fragment_matcher: Matcher = matcher.primary
+            self._llm_fallback: Matcher | None = matcher.fallback
+        else:
+            self._fragment_matcher = matcher
+            self._llm_fallback = None
         self._graph_tier1 = graph_tier1
+        self._governed_tier1 = governed_tier1
+        self._sparql_metric_runner = sparql_metric_runner
         # Runtime SHACL validation of Tier-1/Tier-2 result rows. When None
         # the feature is absent (no shapes loader wired) — no extra work, no
         # behavior change. Default mode is non-blocking: validation emits
@@ -733,6 +895,7 @@ class Orchestrator:
         self._hybrid_plan = hybrid_plan
         self._routed_sql_mode = routed_sql_mode
         self._routed_sql_agent_below = routed_sql_agent_below
+        self._tier2_confidence_floor = tier2_confidence_floor
         self._routed_exhaustive_deep = routed_exhaustive_deep
         self._speculative_deep_reasoning = speculative_deep_reasoning
         self._hybrid_fallback_reserve_s = hybrid_fallback_reserve_s
@@ -780,11 +943,78 @@ class Orchestrator:
                 of it, so the part is not classified again when that verdict is complete.
 
         Returns:
-            The assembled InvokeResponse.
+            The assembled InvokeResponse. A top-level response after a Tier-2 result
+            was dropped below the confidence threshold carries ``fallback``,
+            ``fallbackReason`` and ``droppedResult``.
         """
         if trace is None:
             trace = TraceCollector()
+        scope = _DropScope()
+        token = _DROP_SCOPE.set(scope)
+        try:
+            response = await self._resolve_impl(
+                request,
+                trace=trace,
+                on_token=on_token,
+                conversation_history=conversation_history,
+                deadline=deadline,
+                authorization=authorization,
+                nested=nested,
+                task_step=task_step,
+                planned_part=planned_part,
+            )
+        except BaseException:
+            # The error response carries no drop fields; the trace and the log keep the drop.
+            _complete_drop_messages(scope, " The request then ended with an error.")
+            raise
+        finally:
+            _DROP_SCOPE.reset(token)
+        source = _drop_answer_source(response.result, nested=nested)
+        _complete_drop_messages(scope, f" The answer came from {source}.", response.result.trace or ())
+        if not nested and scope.surfaced:
+            self._attach_drop_fields(response.result, scope.surfaced[-1], request)
+        return response
 
+    def _attach_drop_fields(self, result: ApiQueryResult, drop: Tier2Drop, request: InvokeRequest) -> None:
+        """Copy the request's last surfaced Tier-2 drop onto its response, with gated query text.
+
+        Visibility fails open: if building the fields fails, the error is logged and
+        the answer is returned without them.
+        """
+        try:
+            include_sql = self._resolve_include_sql(request.options, request.namespace, request.profile)
+            include_sparql = self._resolve_include_sparql(request.options, request.namespace, request.profile)
+            dropped = DroppedResultModel(
+                tier=2,
+                strategy=str(drop.strategy),
+                confidence=drop.confidence,
+                threshold=drop.threshold,
+                row_count=drop.row_count,
+                truncated=drop.truncated,
+                query_used=drop.sql if include_sql else None,
+                sparql_generated=drop.sparql if include_sparql else None,
+            )
+        except Exception:  # noqa: BLE001 — the answer is never blocked by its drop fields
+            logger.error("tier2_drop_fields_failed", namespace=request.namespace, exc_info=True)
+            return
+        result.fallback = True
+        result.fallback_reason = FALLBACK_REASON_TIER2_LOW_CONFIDENCE
+        result.dropped_result = dropped
+
+    async def _resolve_impl(
+        self,
+        request: InvokeRequest,
+        *,
+        trace: TraceCollector,
+        on_token: Callable[[str], Awaitable[None]] | None,
+        conversation_history: list[dict[str, str]] | None,
+        deadline: Deadline | None,
+        authorization: str | None,
+        nested: bool,
+        task_step: bool,
+        planned_part: QuestionPart | None,
+    ) -> InvokeResponse:
+        """The body of :meth:`resolve`, which wraps it to report Tier-2 drops once for every return path."""
         # No router wired → today's cascade, byte-for-byte. Every existing caller
         # (and every orchestrator built without a router) lands here.
         if self._router is None:
@@ -834,9 +1064,8 @@ class Orchestrator:
         # logged and the request proceeds, as the routing design requires — downstream validation
         # (the cascade's pin range-check, the entrypoint's namespace check) still runs.
         # The namespace language and source composition are independent lookups.
-        language, composition = await asyncio.gather(
-            self._namespace_language(namespace), self._composition_for(namespace)
-        )
+        part = nested or task_step
+        language, composition = await self._namespace_lookups(namespace, part=part)
         allowed = self._composition_allowed_tiers(composition)
         route_start = time.perf_counter()
         # The router (embedding, searches, classifier) starts now and runs alongside
@@ -873,8 +1102,9 @@ class Orchestrator:
                     if verdict.rejected:
                         raise self._rejection_error(verdict)
             outcome = await route_task
-        except BaseException:
+        except BaseException as exc:
             await self._cancel_speculation(route_task)
+            _record_unplanned(exc, route_start, part=part, routing=True)
             raise
 
         # A router error (classifier failed, timed out or returned an unusable
@@ -882,7 +1112,6 @@ class Orchestrator:
         # minimal ROUTING_SELECT record with outcome ``router-error``, so every
         # unpinned request leaves exactly one routing record.
         route_ms = (time.perf_counter() - route_start) * 1000
-        part = nested or task_step
         router_failed = outcome.router_error or outcome.plan is None
         plan_type = None if router_failed else outcome.plan.kind.value
         try:
@@ -925,6 +1154,18 @@ class Orchestrator:
                 plan_type, route_ms=route_ms, total_ms=(time.perf_counter() - route_start) * 1000, part=part
             )
 
+    async def _namespace_lookups(self, namespace: str, *, part: bool) -> tuple[str | None, SourceComposition]:
+        """The namespace's answer language and source composition; a failure here still leaves its routing record."""
+        start = time.perf_counter()
+        try:
+            language, composition = await asyncio.gather(
+                self._namespace_language(namespace), self._composition_for(namespace)
+            )
+        except BaseException as exc:
+            _record_unplanned(exc, start, part=part, routing=False)
+            raise
+        return language, composition
+
     async def _run_cascade(
         self,
         request: InvokeRequest,
@@ -960,8 +1201,7 @@ class Orchestrator:
             ValueError: If ``tierOverride`` is not 1, 2, or 3.
             NoResultError: If a pinned tier exhausts its fall-through with no result.
         """
-        if trace is None:
-            trace = TraceCollector()
+        trace = trace or TraceCollector()
         query = request.query
         namespace = request.namespace
         profile = request.profile
@@ -983,9 +1223,8 @@ class Orchestrator:
         # (see TierGating.from_composition). Applied only on the automatic path and
         # only on a positive zero-count signal; unknown/errors fail open.
         gating = await self._resolve_source_gating(namespace, tier_override, trace)
-        if is_tier1_metric_preview(options):
-            response, _ = await self._preview_tier1(request, gating, trace, authorization, deadline)
-            return response or preview_response(1, trace, reason="Tier 1 generated no statement.")
+        if is_preview(options):
+            return await self._preview(request, gating, trace, authorization, deadline)
 
         tier2_sparql: str | None = None
         metric_definitions: list[dict] | None = None
@@ -1017,8 +1256,11 @@ class Orchestrator:
                 deadline=deadline,
             )
 
-        # ── Tier 1: graph route, then the Metric Resolver ──────
-        result, declined_metric, metric_definitions = await self._run_tier1_routes(
+        # ── Tier 1: governed segments (SQL or graph), then the Metric Resolver ──
+        # The one Tier 1 entry the routed Metric plan and the previews share. Why a question governed Tier 1 shaped
+        # was not answered there: the answer of a later tier says so.
+        governed_refusal: dict[str, Any] | None
+        result, declined_metric, metric_definitions, governed_refusal = await self._run_tier1_routes(
             request, gating, tier_override, start_tier, trace, model_id_override, authorization, deadline
         )
         if result:
@@ -1045,16 +1287,17 @@ class Orchestrator:
                 declined_metric=declined_metric,
                 has_unstructured_source=not gating.skip_tier3_vector_search,
                 structured_backends=gating.structured_backends,
+                surface_drop=True,
             )
             if strategy_result:
-                return strategy_result
+                return _with_governed_refusal(strategy_result, governed_refusal)
 
         if self._should_run_tier3(tier_override):
             # For a structured-only namespace there is no chunk_ index, so pass
             # embedding=None: Tier 3's vector-search sub-step self-skips (via the
             # `embedding is not None` gate in KnowledgeRetriever.resolve) while graph
             # traversal + synthesis still run. tier2_sparql grounding used the real one.
-            return await self._run_tier3(
+            tier3 = await self._run_tier3(
                 query,
                 namespace,
                 trace,
@@ -1078,6 +1321,15 @@ class Orchestrator:
                 has_structured_source=gating.has_sql_backend,
                 has_unstructured_source=not gating.skip_tier3_vector_search,
                 deadline=deadline,
+            )
+            return _with_governed_refusal(tier3, governed_refusal)
+
+        if governed_refusal is not None:
+            # A pinned Tier 1 whose governed call the engine refused: say why there is no result.
+            raise NoResultError(
+                f"No result for the requested tier (tierOverride={tier_override}): a governed definition matched"
+                f" but could not be evaluated ({governed_refusal['code']})",
+                tier=tier_override if isinstance(tier_override, int) else None,
             )
 
         # A pinned tier that yields nothing is "no data found" (NoResultError, 404),
@@ -1196,7 +1448,7 @@ class Orchestrator:
         than adding another copy: Tier 1 needs a SQL backend (a graph-only
         namespace has no SQL for it), Tier 2 any structured backend, Tier 3 always.
         """
-        gating = TierGating.from_composition(composition, graph_tier1=self._graph_tier1 is not None)
+        gating = TierGating.from_composition(composition, graph_tier1=self._tier1_reads_graph_sources)
         allowed: set[Tier] = set()
         if not gating.skip_tier1:
             allowed.add(Tier.METRIC)
@@ -1235,6 +1487,20 @@ class Orchestrator:
         # fields; the execution outcome goes to the log record below, as the trace
         # snapshot is taken by the tier assembler before the outcome is known).
         self._record_routing_select(trace, outcome)
+
+        rewritten = _retry_as_asked(outcome, request.query)
+        if not part and (
+            rewritten or (outcome.interpretation is None and self._graph_tier1_skipped_by(plan, composition))
+        ):
+            as_asked = await self._tier1_as_asked(
+                request, trace, request.options.get("modelId") or None, authorization, deadline, rewritten=rewritten
+            )
+            if as_asked is not None:
+                response, outcome_label = as_asked
+                self._stamp_execution_mode(response)
+                self._stamp_metadata(response, request, request.options.get("modelId") or None)
+                self._log_route(outcome, outcome_label=outcome_label, part=part)
+                return response
 
         if plan.kind is PlanKind.CLARIFY:
             response = self._clarify_response(plan, trace, namespace)
@@ -1603,6 +1869,57 @@ class Orchestrator:
                 attempts=attempts,
             )
 
+    def _graph_tier1_skipped_by(self, plan: ExecutionPlan, composition: SourceComposition) -> bool:
+        """Whether a structured lookup plan leaves out the graph Tier 1 that runs first on a graph namespace.
+
+        The classifier is grounded only on governed metric names, so a question over a graph whose
+        Tier 1 is segments only is planned for Tier 2 and graph Tier 1 never reads it. Only a
+        single-tier structured plan is preempted: a knowledge or deep-reasoning plan is never
+        replaced by one graph count.
+        """
+        backends = composition.structured_backends or frozenset()
+        return (
+            plan.kind is PlanKind.SINGLE_TIER
+            and plan.tiers == (Tier.STRUCTURED,)
+            and self._graph_tier1 is not None
+            and StructuredBackend.RDF_SPARQL in backends
+        )
+
+    async def _tier1_as_asked(
+        self,
+        request: InvokeRequest,
+        trace: TraceCollector,
+        model_id: str | None,
+        authorization: str | None,
+        deadline: Deadline | None,
+        *,
+        rewritten: bool,
+    ) -> tuple[InvokeResponse, str] | None:
+        """Tier 1's answer to the question as the user wrote it, or None when Tier 1 declines it.
+
+        Two callers. ``rewritten``: a complete question stands alone, so a rewrite the classifier made from earlier
+        turns ("How many customers in Denver?" read as "How many big spenders in Seattle?") must not replace it; a
+        follow-up that needs the earlier turn ("In Denver?", "Big spenders?") is declined here and runs as rewritten.
+        Otherwise the plan left out the graph Tier 1 of a graph namespace, which runs first on the unrewritten
+        question, the graph route included.
+        """
+        started = time.perf_counter()
+        gating = await self._resolve_source_gating(request.namespace, None, trace, record=False)
+        with answering_as_asked() if rewritten else contextlib.nullcontext():
+            result, _, _, _ = await self._run_tier1_routes(
+                request, gating, None, 1, trace, model_id, authorization, deadline
+            )
+        if result is None:
+            # The Tier 1 steps above read the question as typed; the ones after this read the plan's question.
+            elapsed = int((time.perf_counter() - started) * 1000)
+            reason = "rewrite" if rewritten else "graph_first"
+            trace.record(
+                StepId.T1_METRIC_MATCH, "as_asked_declined", elapsed, detail={"asAsked": True, "reason": reason}
+            )
+            logger.info("tier1_as_asked_declined", namespace=request.namespace, reason=reason)
+            return None
+        return result, _tier1_outcome_label(result)
+
     async def _single_tier_metric(
         self,
         request: InvokeRequest,
@@ -1634,20 +1951,16 @@ class Orchestrator:
         # governed metric is matched on the original ambiguous text and returns the
         # unfiltered total while the answer claims to be the rewritten one.
         tier1_request = request if query == request.query else request.model_copy(update={"query": query})
-        result, declined, _ = await self._run_tier1_routes(
+        result, declined, _, refusal = await self._run_tier1_routes(
             tier1_request, gating, None, 1, trace, model_id, authorization, deadline
         )
         if result is not None:
             # A real empty Tier-1 answer is confident-empty, returned as is.
-            label = (
-                routing_metrics.OutcomeLabel.CONFIDENT_EMPTY
-                if not (result.result.result_rows or [])
-                else routing_metrics.OutcomeLabel.METRIC
-            )
-            return result, label
+            return result, _tier1_outcome_label(result)
         if declined is not None:
             # The sliced-metric route: Tier 2 extends the governed definition.
-            return await self._single_tier_structured(
+            attempts.withheld_metrics = _qualified_metric_ids(declined)
+            response, label = await self._single_tier_structured(
                 request,
                 query,
                 trace,
@@ -1660,12 +1973,13 @@ class Orchestrator:
                 declined_metric=declined,
                 attempts=attempts,
             )
+            return _with_governed_refusal(response, refusal), label
         # Tier 1 matched no governed metric, so the route was wrong rather than the
         # answer empty: Tier 2 answers the question, as the cascade would (and as the
         # Tier 1 trace step already says). With no database source there is nothing
         # else to run, and the empty answer stands.
         if composition.has_structured_source:
-            return await self._single_tier_structured(
+            response, label = await self._single_tier_structured(
                 request,
                 query,
                 trace,
@@ -1678,7 +1992,9 @@ class Orchestrator:
                 declined_metric=None,
                 attempts=attempts,
             )
-        return self._empty_result_response(trace, tier=1), routing_metrics.OutcomeLabel.CONFIDENT_EMPTY
+            return _with_governed_refusal(response, refusal), label
+        empty = _with_governed_refusal(self._empty_result_response(trace, tier=1), refusal)
+        return empty, routing_metrics.OutcomeLabel.CONFIDENT_EMPTY
 
     async def _single_tier_structured(
         self,
@@ -1739,6 +2055,7 @@ class Orchestrator:
                 declined_metric=declined_metric,
                 has_unstructured_source=composition.has_unstructured_source,
                 structured_backends=composition.structured_backends,
+                surface_drop=True,
             )
 
         response, sparql = await run(strategy)
@@ -1786,6 +2103,7 @@ class Orchestrator:
             model_id=model_id,
             composition=composition,
             tier2_sparql=sparql,
+            withheld_metrics=_qualified_metric_ids(declined_metric),
         )
         return agentic, routing_metrics.OutcomeLabel.EMPTY_ANSWER_FALLBACK
 
@@ -1993,6 +2311,7 @@ class Orchestrator:
         composition: SourceComposition,
         tier2_sparql: str | None = None,
         exhaustive: bool = False,
+        withheld_metrics: frozenset[str] = frozenset(),
     ) -> InvokeResponse:
         """Run deep reasoning for the routed path (AGENTIC and the empty-answer fallback).
 
@@ -2015,6 +2334,7 @@ class Orchestrator:
             deep=True,
             tier2_sparql=tier2_sparql,
             exhaustive=exhaustive,
+            withheld_metrics=withheld_metrics,
         )
 
     async def _routed_tier3(
@@ -2033,6 +2353,7 @@ class Orchestrator:
         deep: bool,
         tier2_sparql: str | None = None,
         exhaustive: bool = False,
+        withheld_metrics: frozenset[str] = frozenset(),
     ) -> InvokeResponse:
         """The one Tier 3 call of the routed path: standard (``deep=False``) or deep reasoning.
 
@@ -2058,6 +2379,7 @@ class Orchestrator:
             force_deep_reasoning=deep,
             force_standard=not deep,
             exhaustive=exhaustive,
+            withheld_metrics=withheld_metrics,
         )
 
     def _metric_catalog(self, namespace: str) -> list[dict] | None:
@@ -2593,7 +2915,7 @@ class Orchestrator:
             # Match on the query that actually runs (a clarification reply or opt-out
             # rewrites it), not the request's original ambiguous text.
             tier1_request = request if query == request.query else request.model_copy(update={"query": query})
-            result, _, _ = await self._run_tier1_routes(
+            result, _, _, _ = await self._run_tier1_routes(
                 tier1_request, gating, None, 1, trace, model_id, authorization, deadline
             )
             return result
@@ -2683,6 +3005,7 @@ class Orchestrator:
                 options=request.options,
                 model_id=model_id,
                 composition=composition,
+                withheld_metrics=attempts.withheld_metrics,
             )
             return response, label
 
@@ -2742,6 +3065,7 @@ class Orchestrator:
             options=request.options,
             model_id=model_id,
             composition=composition,
+            withheld_metrics=attempts.withheld_metrics,
         )
         return response, label
 
@@ -2987,6 +3311,51 @@ class Orchestrator:
             return False
         return (tier_override is None or tier_override == 1) and start_tier <= 1
 
+    @property
+    def _tier1_reads_graph_sources(self) -> bool:
+        """Whether Tier 1 has anything to run on a graph source: graph or governed Tier 1, or a SPARQL metric runner."""
+        return (
+            self._graph_tier1 is not None or self._governed_tier1 is not None or self._sparql_metric_runner is not None
+        )
+
+    def _sparql_metrics_only(self, tier_override: int | None, start_tier: int, gating: TierGating) -> bool:
+        """Whether Tier 1's legacy path runs for SPARQL metrics alone: a namespace whose only backend is a graph.
+
+        Such a namespace has nothing for a SQL metric to run on, but a SPARQL metric runs on its graph source. Only
+        when a SPARQL runner exists, on the automatic path or a Tier-1 pin.
+        """
+        backends = gating.structured_backends
+        return (
+            self._sparql_metric_runner is not None
+            and backends is not None
+            and StructuredBackend.RDF_SPARQL in backends
+            and StructuredBackend.SQL not in backends
+            and (tier_override is None or tier_override == 1)
+            and start_tier <= 1
+        )
+
+    async def _run_governed_tier1(
+        self,
+        request: InvokeRequest,
+        authorization: str | None,
+        trace: TraceCollector,
+        deadline: Deadline | None,
+    ) -> GovernedOutcome:
+        """Governed Tier 1, the one entry every path uses: the cascade, the routed Metric plan and the previews.
+
+        Its answer comes from the EvaluateMetrics route, so it is guarded as every metric-engine answer is
+        (``guard_unvalidated_answer``): the skip is recorded, and under blocking the rows are withheld.
+        """
+        assert self._governed_tier1 is not None
+        include_sql, include_sparql = self.artifact_gates_for(request)
+        governed = await self._governed_tier1.resolve(
+            request, authorization, trace, deadline, include_sql=include_sql, include_sparql=include_sparql
+        )
+        if governed.response is None:
+            return governed
+        guarded = await self.guard_unvalidated_answer(governed.response, request.options, request.namespace, trace)
+        return replace(governed, response=guarded)
+
     async def _run_tier1_routes(
         self,
         request: InvokeRequest,
@@ -2997,24 +3366,59 @@ class Orchestrator:
         model_id: str | None,
         authorization: str | None,
         deadline: Deadline | None,
-    ) -> tuple[InvokeResponse | None, DeclinedMetricContext | None, list[dict] | None]:
-        """Graph Tier 1, then the SQL Tier-1 steps: ``(response, declined_metric, metric_definitions)``.
+    ) -> tuple[InvokeResponse | None, DeclinedMetricContext | None, list[dict] | None, dict[str, Any] | None]:
+        """Governed Tier 1, then the SQL Tier-1 steps: ``(response, declined_metric, metric_definitions, refusal)``.
 
-        Only a complete graph call claims the question (an answer from the EvaluateMetrics route). A graph decline
-        falls through to the SQL steps, which a mixed namespace still runs; Tier 2 then gets the SQL decline, or
-        the graph one when SQL has none.
+        The same order as the cascade, so a routed Metric plan reaches exactly the Tier 1 the cascade would. Governed
+        Tier 1 (segments over SQL or graph, answered by the EvaluateMetrics route) runs first. A question it shaped
+        but did not answer goes on to Tier 2 without the legacy metric path, which must not answer what the governed
+        step declined; ``refusal`` is then why, for the answer of the later tier. Without governed Tier 1 wired,
+        the graph route runs in its place. The SQL steps follow for a namespace with a SQL backend.
         """
-        graph = await self._run_graph_tier1(request, gating, tier_override, start_tier, trace, authorization, deadline)
-        if graph.response is not None:
-            guarded = await self.guard_unvalidated_answer(graph.response, request.options, request.namespace, trace)
-            return guarded, None, None
+        recognised = False
+        refusal: dict[str, Any] | None = None
+        graph = GraphOutcome()
+        if self._governed_tier1 is not None:
+            if self._should_run_tier1(tier_override, start_tier, gating):
+                governed = await self._run_governed_tier1(request, authorization, trace, deadline)
+                if governed.response is not None:
+                    return governed.response, None, None, None
+                recognised = governed.recognised
+                refusal = governed.refusal.metadata() if governed.refusal is not None else None
+        else:
+            graph = await self._run_graph_tier1(
+                request, gating, tier_override, start_tier, trace, authorization, deadline
+            )
+            if graph.response is not None:
+                guarded = await self.guard_unvalidated_answer(graph.response, request.options, request.namespace, trace)
+                return guarded, None, None, None
+            recognised = graph.recognised
         if not self._should_run_tier1(tier_override, start_tier, gating):
-            return None, graph.declined, None
+            return None, graph.declined, None, refusal
         if not gating.has_sql_backend:
-            # A graph-only namespace: graph Tier 1 alone ran, and Tier 3 still gets the metric definitions.
-            return None, graph.declined, self._metric_resolver.list_all(request.namespace) or None
+            # A graph-only namespace: governed or graph Tier 1 ran, and Tier 3 still gets the metric definitions.
+            declined = graph.declined
+            if not recognised and self._sparql_metrics_only(tier_override, start_tier, gating):
+                # The legacy path answers this namespace's SPARQL metrics only. A question naming none leaves no trace
+                # and goes on exactly as it did before SPARQL metrics existed.
+                result, metric_declined = await self._run_tier1_metric(
+                    request.query,
+                    request.namespace,
+                    request.profile,
+                    request.options,
+                    trace,
+                    model_id,
+                    deadline,
+                    sparql_only=True,
+                )
+                if result:
+                    return result, None, None, None
+                declined = metric_declined or declined
+            return None, declined, self._metric_resolver.list_all(request.namespace) or None, refusal
+        if recognised and self._governed_tier1 is not None:
+            return None, None, None, refusal  # the legacy metric path must not answer what governed Tier 1 declined
         core = _CoreDeclines()
-        if graph.recognised:
+        if recognised:
             core.close("graph Tier 1 recognised the question")
         result, declined = await self._run_tier1(
             request.query,
@@ -3027,23 +3431,9 @@ class Orchestrator:
             core=core,
         )
         if result:
-            return result, None, None
+            return result, None, None, None
         # The grant's scope is applied where Tier 3 reads the catalog (_run_tier3), as for every other path.
-        return None, declined or graph.declined, self._metric_resolver.list_all(request.namespace) or None
-
-    async def _readable_match(self, query: str, namespace: str, profile: dict) -> MetricMatch:
-        """The governed-metric match over what the caller's grant permits only (V1 T1, T4).
-
-        A metric the grant denies is no candidate: it neither matches, counts nor decides the route, so a question
-        naming it, by its name, a synonym or a misspelling, reads as one naming a missing metric. The grant check
-        after the match (``_enforce_allowed_metrics``) stays as the backstop.
-        """
-        compose_fragments = self._value_provider is not None
-        if profile.get("allowedMetrics") is None:
-            return await self._metric_resolver.match(query, namespace, compose_fragments=compose_fragments)
-        return await self._metric_resolver.match(
-            query, namespace, lambda d: _grant_permits(profile, d), compose_fragments=compose_fragments
-        )
+        return None, declined or graph.declined, self._metric_resolver.list_all(request.namespace) or None, refusal
 
     async def _run_graph_tier1(
         self,
@@ -3061,7 +3451,8 @@ class Orchestrator:
         and the SQL steps after it check ``has_sql_backend``.
         """
         backends = gating.structured_backends or frozenset()
-        if self._graph_tier1 is None or StructuredBackend.RDF_SPARQL not in backends:
+        if self._graph_tier1 is None or StructuredBackend.RDF_SPARQL not in backends or is_answering_as_asked():
+            # The graph binder cannot tell a follow-up fragment from a complete question: it answers the rewrite only.
             return GraphOutcome()
         if not self._should_run_tier1(tier_override, start_tier, gating):
             return GraphOutcome()
@@ -3249,7 +3640,7 @@ class Orchestrator:
         if tier_override is not None or composition.unknown:
             return TierGating(structured_backends=composition.structured_backends or None)
 
-        gating = TierGating.from_composition(composition, graph_tier1=self._graph_tier1 is not None)
+        gating = TierGating.from_composition(composition, graph_tier1=self._tier1_reads_graph_sources)
 
         if gating.any_skipped and record:
             logger.info(
@@ -3323,6 +3714,27 @@ class Orchestrator:
 
         return DEFAULT_STRATEGY
 
+    async def _preview(
+        self,
+        request: InvokeRequest,
+        gating: TierGating,
+        trace: TraceCollector,
+        authorization: str | None,
+        deadline: Deadline | None,
+    ) -> InvokeResponse:
+        """Generate a statement through the Tier 1 preview paths. Tier 2, retrieval and reasoning require execution."""
+        options = request.options
+        tier = options.get("tierOverride")
+        if tier == 3 or (tier is None and self._is_deep_reasoning_engaged(options)):
+            return preview_response(3, trace, reason="This mode requires retrieval to produce an answer.")
+        if self._should_run_tier1(tier, options.get("startTier", 1), gating):
+            response, _ = await self._preview_tier1(request, gating, trace, authorization, deadline)
+            if response is not None:
+                return response
+        # Tier 2 writes its statement through a run of its own checks and a model call that may read the source, so
+        # nothing is generated there without execution.
+        return preview_response(tier or 2, trace, reason="No statement could be generated without execution.")
+
     async def _preview_tier1(
         self,
         request: InvokeRequest,
@@ -3335,11 +3747,25 @@ class Orchestrator:
         options = request.options
         if not self._should_run_tier1(options.get("tierOverride"), options.get("startTier", 1), gating):
             return None, None
-        graph = await self._run_graph_tier1(
-            request, gating, options.get("tierOverride"), options.get("startTier", 1), trace, authorization, deadline
-        )
-        if graph.response is not None or not gating.has_sql_backend:
-            return graph.response, graph.declined
+        if self._governed_tier1 is not None:
+            governed = await self._run_governed_tier1(request, authorization, trace, deadline)
+            if governed.response is not None or governed.recognised:
+                return governed.response, None
+            graph = GraphOutcome()
+            if not gating.has_sql_backend:
+                return None, None
+        else:
+            graph = await self._run_graph_tier1(
+                request,
+                gating,
+                options.get("tierOverride"),
+                options.get("startTier", 1),
+                trace,
+                authorization,
+                deadline,
+            )
+            if graph.response is not None or not gating.has_sql_backend:
+                return graph.response, graph.declined
         if self._value_provider is not None:
             await self._metric_resolver.ensure_namespace_loaded(request.namespace)
             definitions = self._metric_resolver.fragment_definitions(request.namespace)
@@ -3460,6 +3886,7 @@ class Orchestrator:
         declined_metric: DeclinedMetricContext | None = None,
         has_unstructured_source: bool = True,
         structured_backends: frozenset[StructuredBackend] | None = None,
+        surface_drop: bool = False,
     ) -> tuple[InvokeResponse | None, str | None]:
         """Run Tier 2 strategies and return (response, sparql_for_tier3_grounding).
 
@@ -3469,7 +3896,13 @@ class Orchestrator:
         ``declined_metric`` carries the governed definition Tier-1 matched but
         declined, so the SQL writer extends the authored formula rather than
         composing a replacement for it.
+
+        A result below the confidence threshold (``TIER2_CONFIDENCE_FLOOR``) is
+        dropped unless Tier 2 is pinned: the drop is logged and traced, and with
+        ``surface_drop`` (the cascade and the routed structured runner) it is also
+        kept for the enclosing ``resolve()`` call to report to the caller.
         """
+        floor = self._tier2_confidence_floor
         context = StrategyContext(
             embedding=embedding,
             profile=profile,
@@ -3478,6 +3911,9 @@ class Orchestrator:
             model_id=model_id,
             deadline=deadline,
             declined_metric=declined_metric,
+            schema_visible=self._resolve_include_sql(options, namespace, profile)
+            or self._resolve_include_sparql(options, namespace, profile),
+            confidence_floor=floor,
         )
 
         result = await self._structured_query_tier.resolve(
@@ -3488,6 +3924,9 @@ class Orchestrator:
             tier3_follows=self._should_run_tier3(tier_override),
             structured_backends=structured_backends,
         )
+        chain_returned_none = result is None
+        field_fallthrough = False
+        gate_drop = False
 
         if result is not None:
             max_rows = capped_max_rows(options)
@@ -3503,7 +3942,7 @@ class Orchestrator:
             refusal_kind = not_answerable_kind(result)
             field_to_tier3 = refusal_kind == NOT_ANSWERABLE_FIELD and has_unstructured_source
             keep_refusal = refusal_kind is not None and not field_to_tier3
-            low_confidence = result.confidence < EMPTY_RESULT_CONFIDENCE_FLOOR
+            low_confidence = result.confidence < floor
             if keep_refusal:
                 # The structured data reported it cannot answer: a period the tables do not
                 # cover (RANGE), or — with no unstructured source to fall through to — a
@@ -3536,14 +3975,29 @@ class Orchestrator:
                     )
                 )
                 return response, None
-            if tier_override != 2 and (field_to_tier3 or low_confidence):
+            # A FIELD fall-through is never a gate drop, even at low confidence.
+            field_fallthrough = tier_override != 2 and field_to_tier3
+            gate_drop = low_confidence and not field_to_tier3 and tier_override != 2
+            if field_fallthrough:
                 logger.info(
-                    "tier2_not_answerable_field_fallthrough" if field_to_tier3 else "tier2_low_confidence_fallthrough",
+                    "tier2_not_answerable_field_fallthrough",
                     tier2_confidence=result.confidence,
                     row_count=result.row_count,
                     strategy=result.strategy_name,
                     namespace=namespace,
                 )
+                result = None
+            elif gate_drop:
+                logger.info(
+                    "tier2_dropped_low_confidence",
+                    strategy=result.strategy_name,
+                    confidence=result.confidence,
+                    threshold=floor,
+                    row_count=result.row_count,
+                    truncated=result.truncated,
+                    namespace=namespace,
+                )
+                self._record_tier2_drop(result, trace, floor, surface=surface_drop)
                 result = None
 
         if result is None:
@@ -3551,11 +4005,19 @@ class Orchestrator:
                 # A pinned Tier-2 miss, including a low-confidence empty result, is
                 # "no data found" (404), not a server fault.
                 raise NoResultError("No result for the requested tier (tierOverride=2)", tier=2)
+            if field_fallthrough:
+                failure_reason = "tier2_not_answerable_field"
+            elif gate_drop:
+                failure_reason = "tier2_low_confidence"
+            elif chain_returned_none and context.low_confidence_rejections > 0:
+                failure_reason = "tier2_rejected_low_confidence"
+            else:
+                failure_reason = "all_strategies_failed"
             logger.info(
                 "tier2_fallback_decision",
                 query_length=len(query),
                 namespace=namespace,
-                failure_reason="all_strategies_failed",
+                failure_reason=failure_reason,
             )
             return None, None
 
@@ -3607,6 +4069,48 @@ class Orchestrator:
         )
         return response, result.sparql or None
 
+    @staticmethod
+    def _record_tier2_drop(result: StrategyResult, trace: TraceCollector, floor: float, *, surface: bool) -> None:
+        """Trace a gate drop and keep it on the enclosing ``resolve()`` call's scope.
+
+        The step's message is completed with what produced the answer when that call
+        returns (see :meth:`resolve`). Outside a ``resolve()`` call only the step is recorded.
+        """
+        message = (
+            f"Tier 2 ({strategy_label(result.strategy_name)}) found {format_rows(result.row_count)}, "
+            f"but its confidence ({format_confidence(result.confidence)}) is below the "
+            f"{format_confidence(floor)} threshold, so they were not used."
+        )
+        step = trace.record(
+            StepId.T2_DROPPED,
+            "skipped",
+            0,
+            detail={
+                "strategy": result.strategy_name,
+                "confidence": result.confidence,
+                "threshold": floor,
+                "rowCount": result.row_count,
+                "truncated": result.truncated,
+            },
+            message=message,
+        )
+        scope = _DROP_SCOPE.get()
+        if scope is None:
+            return
+        scope.pending.append((step, message))
+        if surface:
+            scope.surfaced.append(
+                Tier2Drop(
+                    strategy=result.strategy_name,
+                    confidence=result.confidence,
+                    threshold=floor,
+                    row_count=result.row_count,
+                    truncated=result.truncated,
+                    sql=result.sql or None,
+                    sparql=result.sparql or None,
+                )
+            )
+
     def _strategy_result_to_response(
         self,
         result: StrategyResult,
@@ -3653,6 +4157,9 @@ class Orchestrator:
                     include_sql=include_sql,
                     include_sparql=include_sparql,
                     withheld_count=withheld_count,
+                    name_findings=result.name_findings,
+                    empty_answer=result.empty_answer,
+                    names_unchecked=result.names_unchecked,
                 )
             )
         else:
@@ -3698,7 +4205,7 @@ class Orchestrator:
         failure — returns ``None`` for it.
         """
         # Fragment (composed-metric) path first: the matcher + composer answer multi-condition
-        # questions ("soccermoms interested in jazz") from the namespace's parameterized metrics.
+        # questions ("fans interested in jazz") from the namespace's parameterized metrics.
         # When it declines, the legacy single-metric match below runs exactly as before; the
         # fragment metrics it recognised go on to Tier 2 as context unless the legacy path
         # forwards its own declined metric.
@@ -3756,6 +4263,22 @@ class Orchestrator:
             return None, fragment_context
         return response, declined
 
+    async def _readable_match(self, query: str, namespace: str, profile: dict) -> MetricMatch:
+        """The legacy metric match over what the caller's grant permits only.
+
+        A metric the grant denies is no candidate: it neither matches, counts nor decides the route, so a question
+        naming it, by its name, a synonym or a misspelling, reads as one naming a missing metric.
+        """
+        compose_fragments = self._value_provider is not None
+        if profile.get("allowedMetrics") is None:
+            return await self._metric_resolver.match(query, namespace, compose_fragments=compose_fragments)
+        return await self._metric_resolver.match(
+            query,
+            namespace,
+            lambda d: _metric_allowed(profile, d.metric_id, d.name),
+            compose_fragments=compose_fragments,
+        )
+
     async def _run_tier1_metric(
         self,
         query: str,
@@ -3768,11 +4291,26 @@ class Orchestrator:
         core: _CoreDeclines | None = None,
         *,
         matched: MetricMatch | None = None,
+        sparql_only: bool = False,
     ) -> tuple[InvokeResponse | None, DeclinedMetricContext | None]:
-        """The legacy single-metric match: ``(response, declined_metric_context)`` as in ``_run_tier1``."""
+        """The legacy single-metric match: ``(response, declined_metric_context)`` as in ``_run_tier1``.
+
+        ``sparql_only`` (a graph-only namespace) matches SPARQL metrics alone, and a miss records nothing.
+        """
+        if sparql_only and self._metric_resolver.known_without_sparql_metrics(namespace) is True:
+            return None, None  # nothing to match, and nothing a match would read: skip it (no Neptune wait)
         t1_start = time.perf_counter()
-        metric_match = matched or await self._readable_match(query, namespace, profile)
+        if sparql_only:
+            metric_match = await self._metric_resolver.match(
+                query,
+                namespace,
+                lambda d: _metric_allowed(profile, d.metric_id, d.name) and d.query_language == QUERY_LANGUAGE_SPARQL,
+            )
+        else:
+            metric_match = matched or await self._readable_match(query, namespace, profile)
         t1_ms = int((time.perf_counter() - t1_start) * 1000)
+        if sparql_only and not (metric_match.found and metric_match.query_language == QUERY_LANGUAGE_SPARQL):
+            return None, None
         if metric_match.found and core is not None:
             core.close("a governed metric matched")
 
@@ -3836,7 +4374,13 @@ class Orchestrator:
                 },
             )
 
-            if not metric_match.sql_template or (not self._query_executor and not is_tier1_metric_preview(options)):
+            if metric_match.query_language == QUERY_LANGUAGE_SPARQL:
+                response = await self._execute_metric_sparql(
+                    metric_match, profile, namespace, options, trace, model_id, deadline
+                )
+                return response, None
+
+            if not metric_match.sql_template or (not self._query_executor and not is_preview(options)):
                 trace.record(StepId.T1_EXECUTE, "skipped", 0, detail="no executor or sql_template")
                 return None, None
 
@@ -3937,7 +4481,9 @@ class Orchestrator:
             return None, None
         # An exact governed-metric name/synonym match is the business's own phrasing for a
         # legacy metric — it wins over composing an answer from fragments.
-        exact = self._metric_resolver.exact_name_synonym_match(query, namespace, lambda d: _grant_permits(profile, d))
+        exact = self._metric_resolver.exact_name_synonym_match(
+            query, namespace, lambda d: _metric_allowed(profile, d.metric_id, d.name)
+        )
         if exact.found and not self._metric_resolver.is_fragment(exact.metric_id):
             return None, None
         matcher = self._llm_fallback if fallback and self._llm_fallback is not None else self._fragment_matcher
@@ -4109,6 +4655,154 @@ class Orchestrator:
             groups = fragment_serve.group_definitions(definitions, query)
         results = await asyncio.gather(*(one(g) for g in groups))
         return [r for r in results if r is not None]
+
+    def _metric_timeout_s(self, deadline: Deadline | None) -> int | None:
+        """The Tier-1 statement timeout within the request deadline; None when less than a second is left."""
+        remaining_s = deadline.remaining_s() if deadline is not None else None
+        if remaining_s is not None and remaining_s < 1:
+            return None
+        if remaining_s is None:
+            return self._tier1_metric_timeout_s
+        return min(self._tier1_metric_timeout_s, max(1, int(remaining_s)))
+
+    async def _execute_metric_sparql(
+        self,
+        metric_match: MetricMatch,
+        profile: dict,
+        namespace: str,
+        options: dict,
+        trace: TraceCollector,
+        model_id: str | None,
+        deadline: Deadline | None,
+    ) -> InvokeResponse | None:
+        """Run a SPARQL metric's query on its graph source and assemble the Tier-1 answer, as the SQL path does.
+
+        The query runs as written through the SPARQL firewall Tier 2 uses (``SparqlStrategy.run_metric_query``).
+        A SPARQL metric takes no dimensions: a request that sends some is declined rather than answered with the
+        unfiltered value. Without a runner, a source, a firewall pass or an answer, the step is
+        traced and Tier 1 falls through: never a guessed answer. A Cedar deny raises, as on the SQL path.
+        """
+        language = {"queryLanguage": QUERY_LANGUAGE_SPARQL}
+        if options.get("dimensions"):
+            trace.record(
+                StepId.T1_EXECUTE,
+                "skipped",
+                0,
+                detail={**language, "reason": "a SPARQL metric takes no dimensions"},
+                tool_used="sparql-engine",
+            )
+            return None
+        if self._sparql_metric_runner is None or not metric_match.sparql_query.strip():
+            reason = "graph sources are not enabled" if self._sparql_metric_runner is None else "empty SPARQL query"
+            trace.record(
+                StepId.T1_EXECUTE, "skipped", 0, detail={**language, "reason": reason}, tool_used="sparql-engine"
+            )
+            return None
+        timeout_seconds = self._metric_timeout_s(deadline)
+        if timeout_seconds is None:
+            trace.record(
+                StepId.T1_EXECUTE,
+                "skipped",
+                0,
+                detail={**language, "reason": "request deadline exhausted"},
+                tool_used="sparql-engine",
+            )
+            return None
+
+        logger.debug("t1_sparql_query", sparql=metric_match.sparql_query[:2000])
+        principal_label = display_principal(profile) or "unknown"
+        start = time.perf_counter()
+        try:
+            outcome = await self._sparql_metric_runner.run_metric_query(
+                metric_match.sparql_query,
+                namespace,
+                metric_match.data_source_id,
+                profile=profile,
+                timeout_s=timeout_seconds,
+            )
+        except AccessDeniedError as e:
+            trace.record(
+                StepId.T1_AUTHORIZE,
+                "denied",
+                int((time.perf_counter() - start) * 1000),
+                detail={"principal": principal_label, "decision": "deny", "reason": str(e)},
+                tool_used="cedar",
+            )
+            raise
+        # Cedar admitted the principal to the namespace (the runner raises otherwise), as on the SQL path.
+        allow = {"principal": principal_label, "decision": "allow"}
+        trace.record(StepId.T1_AUTHORIZE, "allow", 0, detail=allow, tool_used="cedar")
+        if isinstance(outcome, MetricSparqlRefusal):
+            step = StepId.T1_FIREWALL if outcome.step == "firewall" else StepId.T1_EXECUTE
+            tool = "sparql-firewall" if outcome.step == "firewall" else "sparql-engine"
+            trace.record(
+                step, "error", outcome.elapsed_ms, detail={**language, "reason": outcome.reason, **outcome.detail},
+                tool_used=tool,
+            )  # fmt: skip
+            logger.info(
+                "tier1_sparql_metric_not_answered",
+                namespace=namespace,
+                metric=metric_match.metric_name,
+                step=outcome.step,
+                reason=outcome.reason,
+            )
+            return None
+
+        trace.record(
+            StepId.T1_FIREWALL,
+            "success",
+            outcome.firewall_ms,
+            detail={**language, "decision": "authorized"},
+            tool_used="sparql-firewall",
+        )
+        if outcome.truncated:
+            # The firewall's result cap bounded the read: what came back is a first page, never the answer.
+            trace.record(
+                StepId.T1_EXECUTE,
+                "error",
+                outcome.execute_ms,
+                detail={**language, "reason": "row_limit", "rowCount": len(outcome.rows)},
+                tool_used="sparql-engine",
+            )
+            logger.info(
+                "tier1_sparql_metric_not_answered",
+                namespace=namespace,
+                metric=metric_match.metric_name,
+                step="execute",
+                reason="row_limit",
+            )
+            return None
+        trace.record(
+            StepId.T1_EXECUTE,
+            "success",
+            outcome.execute_ms,
+            detail={
+                **language,
+                "rowCount": len(outcome.rows),
+                "dataSourceId": outcome.data_source_id,
+                "timeoutSeconds": timeout_seconds,
+                "engine": outcome.engine or "unknown",
+            },
+            tool_used="sparql-engine",
+        )
+        columns = metric_match.columns or outcome.columns
+        return InvokeResponse(
+            result=self._assembler.assemble_tier1(
+                rows=outcome.rows,
+                columns=columns,
+                metric_name=metric_match.metric_name,
+                sql_used=metric_match.sparql_query,
+                trace=trace,
+                namespace=namespace,
+                principal=display_principal(profile),
+                # A fuzzy near miss reports its similarity (<1.0), as on the SQL path.
+                match_confidence=metric_match.match_confidence,
+                match_source=metric_match.match_source,
+                model_id=model_id,
+                query_language=QUERY_LANGUAGE_SPARQL,
+                include_sparql=self._resolve_include_sparql(options, namespace, profile),
+            )
+        )
 
     def _metric_execution_timeout(
         self,
@@ -4467,6 +5161,17 @@ class Orchestrator:
             )
         )
 
+    def _fragment_budget_s(self, deadline: Deadline | None) -> float:
+        """Time the fragment path may spend before execution (value index + matching).
+
+        Capped so a cold value index can't eat the request; leaves room for the query and
+        for lower tiers if it times out.
+        """
+        cap = _FRAGMENT_RESOLVE_BUDGET_S
+        if deadline is None:
+            return cap
+        return max(0.1, min(cap, deadline.remaining_s() / 2))
+
     def _matched_by(self, match_source: str) -> str | None:
         """The answer's ``matchedBy``: the fragment path's matcher mode; None for a governed-metric match."""
         if match_source == "fragment":
@@ -4770,6 +5475,7 @@ class Orchestrator:
             "shapesWithViolations": shapes_with_violations,
             "violationsByGroup": violations_by_group,
         }
+        _attach_rules_applied(detail, outcome)
         if outcome.rules_skipped_unprojected:
             # Cross-field rules left out because a column they read was not returned.
             detail["rulesSkippedUnprojected"] = outcome.rules_skipped_unprojected
@@ -5122,6 +5828,7 @@ class Orchestrator:
             "graphSubjectCount": adapter.subject_count,
             "truncated": adapter.truncated,
         }
+        _attach_rules_applied(detail, outcome)
         if outcome.reason:
             # One plugin errored or timed out: the violations shown are from the
             # plugins that did run, and the step status is "partial".
@@ -5500,6 +6207,7 @@ class Orchestrator:
         force_deep_reasoning: bool = False,
         force_standard: bool = False,
         exhaustive: bool = False,
+        withheld_metrics: frozenset[str] = frozenset(),
     ) -> InvokeResponse:
         # options.includeSupporting=False omits supportingContent from the response
         # (default True). Tier 3 still retrieves and synthesizes over the chunks;
@@ -5636,6 +6344,8 @@ class Orchestrator:
                 # Per-request tool ablation (benchmark/diagnostic lever): withhold
                 # named tools from the planner on top of composition gating.
                 exclude_tools=frozenset((options or {}).get("excludeTools") or ()),
+                # Metrics Tier 1 declined for a qualifier: metric_lookup would drop it.
+                withheld_metrics=withheld_metrics,
                 # Without the profile, SQLFirewall/Cedar fail closed (no resolved
                 # roles). options carries the row cap; model_id the per-request model.
                 profile=profile,
@@ -5797,3 +6507,96 @@ class Orchestrator:
         result.mark_could_not_answer(tier3_result.could_not_answer)
         result.mark_insufficient_context(tier3_result.insufficient_context)
         return InvokeResponse(result=result)
+
+
+# The tags and parts of speech of the pinned English model (en_core_web_sm in pyproject.toml).
+_WH_TAGS = frozenset({"WRB", "WP", "WDT", "WP$"})
+_VERBAL_POS = frozenset({"VERB", "AUX"})
+
+
+@cache
+def _follow_up_cue(language: str) -> re.Pattern[str]:
+    """The words of ``language``'s lexicon that mark a question as continuing the last one.
+
+    An opening ("and big spenders?", "what about Denver?"; connectors may stack) or a closing ("big spenders too?").
+    """
+    cues = lexicon.load(language).follow_up_cues
+    if missing := {"connector", "opening", "closing"} - cues.keys():
+        raise ValueError(f"lexicon {language!r}: follow_up_cues.tsv has no rows for {sorted(missing)}")
+    words = {
+        role: "|".join(r"\s+".join(map(re.escape, lexicon.tokens(phrase, language))) for phrase in phrases)
+        for role, phrases in cues.items()
+    }
+    return re.compile(
+        rf"^\s*(?:(?:{words['connector']})[\s,]+)*(?:{words['connector']}|{words['opening']})\b"
+        rf"|\b(?:{words['closing']})\s*[?.!]*\s*$",
+        re.IGNORECASE,
+    )
+
+
+def _relative_clause(word: Token) -> Token | None:
+    """The relative clause a wh-word opens ("the ones who spent"), or None.
+
+    A clause that hangs on a verb or on "me" is no relative clause ("show me who spent"). The model reads "list
+    which customers spent" as a clause of the noun "list", so a request or presentation word of the lexicon is no
+    antecedent either.
+    """
+    lex = lexicon.active()
+    labels = lexicon.dep_labels("relative_clause")
+    return next(
+        (
+            clause
+            for clause in (word.head, word.head.head)
+            if clause.dep_ in labels
+            and clause.head.pos_ not in _VERBAL_POS
+            and clause.head.tag_ != "PRP"
+            and clause.head.lower_ not in lex.request_verbs | lex.presentation_words
+        ),
+        None,
+    )
+
+
+def _asks_a_question(doc: Doc) -> bool:
+    """Whether a wh-word of ``doc`` asks: one that opens a relative clause does not, and a clause opens with only one.
+
+    A word that begins the question or follows a comma starts a clause of its own ("Also, how many ...?"), and a
+    second wh-word of a clause asks ("customers who ordered what").
+    """
+    claimed: set[int] = set()
+    for word in doc:
+        if word.tag_ not in _WH_TAGS:
+            continue
+        clause = _relative_clause(word)
+        if word.tag_ == "WRB" or word.i == 0 or doc[word.i - 1].is_punct or clause is None or clause.i in claimed:
+            return True
+        claimed.add(clause.i)
+    return False
+
+
+def _is_follow_up_fragment(asked: str) -> bool:
+    """Whether ``asked`` is a fragment continuing the last question: a follow-up cue and no question word besides."""
+    cue = _follow_up_cue(lexicon.active().language).search(asked)
+    if cue is None:
+        return False
+    return not _asks_a_question(lexicon.nlp()((asked[: cue.start()] + " " + asked[cue.end() :]).strip()))
+
+
+def _retry_as_asked(outcome: RouteOutcome, asked: str) -> bool:
+    """Whether Tier 1 should first read the question as typed: the router rewrote it from earlier turns.
+
+    A question with a follow-up cue ("and big spenders?") leans on the earlier turn even when Tier 1
+    matches its bare words, so its rewrite stands and there is no retry.
+    """
+    interpretation = outcome.interpretation
+    return (
+        interpretation is not None
+        and interpretation.id == "follow_up"
+        and outcome.query != asked
+        and not _is_follow_up_fragment(asked)
+    )
+
+
+def _tier1_outcome_label(result: InvokeResponse) -> routing_metrics.OutcomeLabel:
+    """A Tier 1 answer's outcome: a metric, or confident-empty when it has no rows."""
+    rows = result.result.result_rows or []
+    return routing_metrics.OutcomeLabel.METRIC if rows else routing_metrics.OutcomeLabel.CONFIDENT_EMPTY

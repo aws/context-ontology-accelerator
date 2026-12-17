@@ -265,6 +265,10 @@ def scrub_query_result(result: QueryResult, vis: SchemaVisibility) -> QueryResul
                 if source.query:
                     source.query = None
                     withheld.append("sqlSources.query")
+        if result.dropped_result is not None and result.dropped_result.query_used:
+            # Gated at assembly too; withheld here as well so it follows queryUsed.
+            result.dropped_result.query_used = None
+            withheld.append("droppedResult.queryUsed")
         if result.metadata:
             for key in _SOURCE_METADATA_KEYS:
                 if result.metadata.get(key):
@@ -274,6 +278,9 @@ def scrub_query_result(result: QueryResult, vis: SchemaVisibility) -> QueryResul
         if result.sparql_generated:
             result.sparql_generated = None
             withheld.append("sparqlGenerated")
+        if result.dropped_result is not None and result.dropped_result.sparql_generated:
+            result.dropped_result.sparql_generated = None
+            withheld.append("droppedResult.sparqlGenerated")
         if result.graph_context and result.graph_context != _EMPTY_GRAPH_CONTEXT:
             result.graph_context = {"entities": []}
             withheld.append("graphContext")
@@ -794,6 +801,13 @@ def _scrub_turn_metadata(
         clean.pop("sparqlGenerated", None)
         if clean.get("graphContext"):
             clean["graphContext"] = {"entities": []}
+    if isinstance(clean.get("droppedResult"), dict):
+        dropped = dict(clean["droppedResult"])
+        if not vis.source:
+            dropped.pop("queryUsed", None)
+        if not vis.ontology:
+            dropped.pop("sparqlGenerated", None)
+        clean["droppedResult"] = dropped
     if isinstance(clean.get("trace"), list):
         clean["trace"] = scrub_trace(clean["trace"], vis)
     if isinstance(clean.get("resultRows"), list):

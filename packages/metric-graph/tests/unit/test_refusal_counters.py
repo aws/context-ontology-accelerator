@@ -28,7 +28,6 @@ from measure_support import (
     PLACED,
     PRODUCT,
     REGION,
-    SCORE,
     TARGET,
     WEIGHT,
     XSD,
@@ -70,14 +69,6 @@ def sources(change: Callable[[dict[str, object]], None]) -> Callable[[Paths], No
         paths[1].write_text(json.dumps(value))
 
     return apply
-
-
-def untrusted(*predicates: str) -> Callable[[Paths], None]:
-    def drop(source: dict[str, object]) -> None:
-        source["allowed_predicates"] = [p for p in source["allowed_predicates"] if p not in predicates]  # type: ignore
-        source["predicate_policy"] = {k: v for k, v in source["predicate_policy"].items() if k not in predicates}  # type: ignore
-
-    return sources(drop)
 
 
 def surrogate_dataset(paths: Paths) -> None:
@@ -127,8 +118,8 @@ CASES = {
     "max-rows-boolean": Case("configuration", "invalid_type", change=sources(lambda s: s.update(max_rows=True))),
     "extra-source-field": Case("configuration", "undeclared_field", change=sources(lambda s: s.update(extra=1))),
     "relative-graph": Case("configuration", "invalid_iri", change=sources(lambda s: s.update(graph="relative"))),
-    "untrusted-declaration": Case("configuration", "predicate_scope",
-                                  change=sources(lambda s: s["predicate_policy"].update({"urn:x": {}}))),  # type: ignore
+    "relative-declaration": Case("configuration", "invalid_iri",
+                                 change=sources(lambda s: s["predicate_policy"].update({"relative": {}}))),  # type: ignore
     "surrogate-dataset": Case("configuration", "invalid_dataset", change=surrogate_dataset),
     "oversized-sources": Case("configuration", "resource_limit", change=oversized_sources),  # over 128 KiB
     "long-timeout": Case("configuration", "resource_limit",
@@ -138,10 +129,6 @@ CASES = {
     "unknown-source": Case("composition", "unknown_source", change=unknown_source),
     "other-graph": Case("composition", "graph_scope",
                         change=sources(lambda s: s.update(graph="https://example.test/other"))),
-    "untrusted-segment-predicate": Case("composition", "predicate_scope", change=untrusted(SCORE)),
-    "untrusted-hop": Case("composition", "predicate_scope", request=grouped("topic"),
-                          fixture={"measures": measures(dimensions={"topic": {"predicate": TARGET,
-                                                                             "through": "urn:untrusted"}})}),
     "mixed-member-sum": Case("composition", "incompatible_member", request={**MIXED, "metrics": ["sum_amount"]},
                              fixture={"extra_segments": (OTHER,)}),
     "mixed-member-count": Case("composition", "incompatible_member", request={**MIXED, "metrics": ["member_count"]},
@@ -220,10 +207,10 @@ def test_a_refusal_has_no_execution_and_no_fallback_and_counts_its_lookups(
 def test_every_configuration_and_composition_code_on_graph_is_covered() -> None:
     codes = {(case.stage, case.code) for case in CASES.values()}
     assert {code for stage, code in codes if stage == "configuration"} == {
-        "invalid_file", "invalid_shape", "invalid_type", "undeclared_field", "invalid_iri", "predicate_scope",
+        "invalid_file", "invalid_shape", "invalid_type", "undeclared_field", "invalid_iri",
         "invalid_dataset", "stale_registration", "resource_limit"}  # fmt: skip
     assert {code for stage, code in codes if stage == "composition"} == {
-        "unknown_source", "graph_scope", "predicate_scope", "incompatible_member", "inexact_measure_type",
+        "unknown_source", "graph_scope", "incompatible_member", "inexact_measure_type",
         "missing_declaration", "fan_out_refused", "unsupported_feature", "unreachable_dimension",
         "invalid_type"}  # fmt: skip
 

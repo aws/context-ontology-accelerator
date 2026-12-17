@@ -119,43 +119,43 @@ def _sql_catalog() -> Catalog:
     return catalog
 
 
-def _households() -> None:
-    """A member space whose entity declares its own dimension, households.dma."""
+def _housemates() -> None:
+    """A member space whose entity declares its own dimension, housemates.dma."""
     catalog = _sql_catalog()
     fields = [
-        {"name": "household_id", "datatype": "string"},
+        {"name": "housemate_id", "datatype": "string"},
         {"name": "dma", "datatype": "string", "dimension": True, "filterable": True},
         {"name": "vip", "datatype": "boolean", "dimension": True, "filterable": True},
     ]
-    for name in ("households", "visits"):
+    for name in ("housemates", "visits"):
         source = {"dataSourceId": "S1", "table": name}
-        catalog.create_dataset("N1", {"name": name, "source": source, "primaryKey": ["household_id"], "fields": fields})
-    identity = {"kind": "SQL_KEY", "dataset": "households", "key": ["household_id"]}
-    dimensions = ["households.dma", "households.vip"]
-    catalog.create_entity("N1", {"name": "household", "identity": identity, "dimensions": dimensions})
+        catalog.create_dataset("N1", {"name": name, "source": source, "primaryKey": ["housemate_id"], "fields": fields})
+    identity = {"kind": "SQL_KEY", "dataset": "housemates", "key": ["housemate_id"]}
+    dimensions = ["housemates.dma", "housemates.vip"]
+    catalog.create_entity("N1", {"name": "housemate", "identity": identity, "dimensions": dimensions})
 
 
-DMA_ONLY = {"entity": "household", "filters": [{"dimension": "households.dma", "operator": "equals", "values": ["X"]}]}
+DMA_ONLY = {"entity": "housemate", "filters": [{"dimension": "housemates.dma", "operator": "equals", "values": ["X"]}]}
 
 
 @pytest.mark.parametrize("read", [{"metrics": ["member_count"]}, {"read": "count"}], ids=["member-count", "count"])
 def test_a_filter_only_count_on_the_entity_reaches_the_tier1_seam(read: dict[str, Any]) -> None:
     """The handler forwards it; answering it is tier1's half (sql-agg)."""
-    _households()
+    _housemates()
     _, body, _, seen = _sql({**DMA_ONLY, **read})
     assert len(seen) == 1 and not seen[0].get("segments"), body
 
 
 def test_a_filter_only_members_read_on_the_entity_is_not_refused_by_the_handler() -> None:
     """Tier 1 compile_members serves this filter form."""
-    _households()
+    _housemates()
     _, body, _, _ = _sql({**DMA_ONLY, "read": "members", "maxMembers": 10})
     assert body.get("code") not in ("unsupported_feature", "unsupported_composition"), body
 
 
 def test_a_filter_only_cohort_off_the_entity_is_unsupported_composition() -> None:
-    _households()
-    call = {"entity": "household", "metrics": ["member_count"]}
+    _housemates()
+    call = {"entity": "housemate", "metrics": ["member_count"]}
     call["filters"] = [{"dimension": "visits.dma", "operator": "equals", "values": ["X"]}]
     status, body, executor, seen = _sql(call)
     refused = (200, "unsupported_composition", 0, [], [])
@@ -182,9 +182,9 @@ def test_no_segments_and_no_filters_is_unsupported_composition_on_both_routes(
 ) -> None:
     """With neither segments nor filters the call is refused, with profileVersion, the same on
     the SQL route and the graph route, whether segments is omitted or empty."""
-    _households()
+    _housemates()
     for segments in ({}, {"segments": []}):
-        status, body, executor, seen = _sql({"entity": "household", **read, **segments})
+        status, body, executor, seen = _sql({"entity": "housemate", **read, **segments})
         assert (status, body["code"], body["answerExecutions"], executor.calls) == (
             200,
             "unsupported_composition",
@@ -202,9 +202,9 @@ def test_no_segments_and_no_filters_is_unsupported_composition_on_both_routes(
 @pytest.mark.parametrize(("value", "typed"), [(True, True), (False, True), ("true", False), (1, False), (0, False)])
 def test_a_boolean_field_takes_only_json_booleans(value: object, typed: bool) -> None:
     """A boolean accepts only true or false; "true", 1 and 0 are invalid_type, on every layer."""
-    _households()
-    filters = [{"dimension": "households.vip", "operator": "equals", "values": [value]}]
-    _, body, _, _ = _sql({"entity": "household", "metrics": ["member_count"], "filters": filters})
+    _housemates()
+    filters = [{"dimension": "housemates.vip", "operator": "equals", "values": [value]}]
+    _, body, _, _ = _sql({"entity": "housemate", "metrics": ["member_count"], "filters": filters})
     assert (body.get("code") != "invalid_type") is typed, body
 
 
@@ -289,9 +289,9 @@ def test_the_graph_route_coerces_nothing(tmp_path: Path, dimension: str, value: 
 @pytest.mark.parametrize("read", [{"metrics": ["member_count"]}, {"read": "members", "maxMembers": 10}])
 def test_no_segments_and_an_undeclared_dimension_is_undeclared_filter(read: dict[str, Any]) -> None:
     """The field step comes before the filter-only composition rule."""
-    _households()
-    filters = [{"dimension": "households.nosuch", "operator": "equals", "values": ["X"]}]
-    status, body, executor, _ = _sql({"entity": "household", **read, "filters": filters})
+    _housemates()
+    filters = [{"dimension": "housemates.nosuch", "operator": "equals", "values": ["X"]}]
+    status, body, executor, _ = _sql({"entity": "housemate", **read, "filters": filters})
     assert (status, body["code"], body["answerExecutions"], executor.calls) == (200, "undeclared_filter", 0, []), body
 
 
@@ -301,8 +301,8 @@ def test_the_graph_request_keeps_each_filter_in_the_form_the_seam_sent(
 ) -> None:
     """Only a legacy filter's op is upper-cased; a Smithy-form filter gains no op member."""
     monkeypatch.setenv(filter_rules.SMITHY_SEAM_FLAG, seam)
-    sent = filter_rules.seam_filters([{"dimension": "households.dma", "operator": "equals", "values": ["Lakeside"]}])
-    request = graph_source.graph_request({"entity": "household", "read": "count", "filters": sent})
+    sent = filter_rules.seam_filters([{"dimension": "housemates.dma", "operator": "equals", "values": ["Lakeside"]}])
+    request = graph_source.graph_request({"entity": "housemate", "read": "count", "filters": sent})
     assert request["filters"] == sent
     assert all("op" not in f for f in request["filters"] if "operator" in f)
 
@@ -327,13 +327,13 @@ def test_the_seam_form_tier1_receives_is_what_the_shared_validator_takes(
     assert [f["op"] for f in sent] == [{"gte": "gte", "ne": "ne"}[entry.get("operator", entry.get("op"))]]
 
 
-def _households_with_a_band() -> None:
+def _housemates_with_a_band() -> None:
     """A member space whose entity declares bands.band as a dimension, but not filterable."""
     catalog = _sql_catalog()
-    fields = [{"name": "household_id", "datatype": "string"}, {"name": "band", "datatype": "string", "dimension": True}]
+    fields = [{"name": "housemate_id", "datatype": "string"}, {"name": "band", "datatype": "string", "dimension": True}]
     source = {"dataSourceId": "S1", "table": "bands"}
-    catalog.create_dataset("N1", {"name": "bands", "source": source, "primaryKey": ["household_id"], "fields": fields})
-    identity = {"kind": "SQL_KEY", "dataset": "bands", "key": ["household_id"]}
+    catalog.create_dataset("N1", {"name": "bands", "source": source, "primaryKey": ["housemate_id"], "fields": fields})
+    identity = {"kind": "SQL_KEY", "dataset": "bands", "key": ["housemate_id"]}
     catalog.create_entity("N1", {"name": "banded", "identity": identity, "dimensions": ["bands.band"]})
 
 
@@ -348,7 +348,7 @@ def _households_with_a_band() -> None:
 )
 def test_an_entity_dimension_not_declared_filterable_is_undeclared_filter_on_every_read(read: dict[str, Any]) -> None:
     """Being an entity dimension does not make a field filterable; only filterable does."""
-    _households_with_a_band()
+    _housemates_with_a_band()
     filters = [{"dimension": "bands.band", "operator": "equals", "values": ["b1"]}]
     status, body, executor, seen = _sql({"entity": "banded", **read, "filters": filters})
     refused = (200, "refused", "undeclared_filter", 0)

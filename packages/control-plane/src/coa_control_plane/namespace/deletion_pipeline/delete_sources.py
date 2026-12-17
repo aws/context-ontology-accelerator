@@ -25,6 +25,7 @@ import structlog
 from coa_common.dao import DynamoDBDAO, QueryParams
 
 from coa_control_plane.namespace.cleanup import delete_graphrag_indexes
+from coa_control_plane.namespace.deletion_pipeline.ownership import owned_deleting_record
 
 logger = structlog.get_logger(__name__)
 
@@ -37,6 +38,14 @@ _XSRC_LOCK_SK = "XSRC_LOCK"
 _SECRET_BINDING_PK_PREFIX = "SECRETDEST#"
 
 _lambda_client: Any | None = None
+_ns_dao: DynamoDBDAO | None = None
+
+
+def _get_ns_dao() -> DynamoDBDAO:
+    global _ns_dao  # noqa: PLW0603
+    if _ns_dao is None:
+        _ns_dao = DynamoDBDAO(os.environ["NAMESPACES_TABLE"], region=os.environ["AWS_REGION"])
+    return _ns_dao
 
 
 def _get_lambda_client() -> Any:
@@ -91,7 +100,7 @@ def _delete_source(namespace_id: str, source_id: str) -> None:
 def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     """Step Functions task: delete every source for the namespace.
 
-    Input: {"namespaceId": str}
+    Input: {"namespaceId": str, "execution": {"arn": str}}
     Output: {"sourcesDeleted": int, "graphragIndexesDeleted": list[str]}
 
     Raises on any failure so the state machine's retry/catch policy applies
@@ -103,6 +112,9 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     individual source delete must not remove.
     """
     namespace_id = event["namespaceId"]
+    if owned_deleting_record(_get_ns_dao(), event) is None:
+        raise RuntimeError(f"namespace {namespace_id} has no record, not DELETING")
+
     deleted = 0
     next_token: str | None = None
 

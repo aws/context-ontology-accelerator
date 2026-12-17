@@ -9,6 +9,8 @@ import { Template, Match, Capture } from "aws-cdk-lib/assertions";
 import { NamespaceDeletionPipeline } from "../../lib/stacks/services/namespace-deletion-pipeline";
 import { expectAossGrantsCoveredByDataPolicies } from "../utils/aoss-access-assertions";
 
+const TEST_ONTOLOGY_ENDPOINT = "http://ontology-engine.example.internal:8001";
+
 describe("NamespaceDeletionPipeline", () => {
   let template: Template;
   let stack: cdk.Stack;
@@ -29,6 +31,7 @@ describe("NamespaceDeletionPipeline", () => {
     });
 
     new NamespaceDeletionPipeline(stack, "DeletionPipeline", {
+      ontologyEngineEndpoint: TEST_ONTOLOGY_ENDPOINT,
       prefixed: (name: string) => `coa-dev-${name}`,
       aossName: (name: string) => `coa-dev-${name}`,
       lambdaCode: lambda.Code.fromInline("def handler(event, context): pass"),
@@ -104,6 +107,65 @@ describe("NamespaceDeletionPipeline", () => {
     const markFailedOccurrences =
       definitionStr.split('"Next":"MarkFailed"').length - 1;
     expect(markFailedOccurrences).toBeGreaterThanOrEqual(5);
+  });
+
+  test("DeleteSources retries long enough to wait out the API's DELETING write", () => {
+    const definitionCapture = new Capture();
+    template.hasResourceProperties("AWS::StepFunctions::StateMachine", {
+      DefinitionString: definitionCapture,
+    });
+    // Tokens (ARNs) sit inside JSON strings, so a placeholder keeps it parseable.
+    const joinParts: unknown[] = definitionCapture.asObject()["Fn::Join"][1];
+    const definition = JSON.parse(
+      joinParts.map((p) => (typeof p === "string" ? p : "TOKEN")).join(""),
+    );
+    const retry = definition.States.DeleteSources.Retry.find(
+      (r: { ErrorEquals: string[] }) => r.ErrorEquals.includes("States.ALL"),
+    );
+    expect(retry).toBeDefined();
+    expect(retry.IntervalSeconds).toBe(5);
+    expect(retry.MaxAttempts).toBeGreaterThanOrEqual(3);
+  });
+
+  test("DeleteOntology skips retries for missing configuration and retains retries for other errors", () => {
+    const capture = new Capture();
+    template.hasResourceProperties("AWS::StepFunctions::StateMachine", {
+      DefinitionString: capture,
+    });
+    const parts: unknown[] = capture.asObject()["Fn::Join"][1];
+    const { DeleteOntology } = JSON.parse(
+      parts.map((p) => (typeof p === "string" ? p : "TOKEN")).join(""),
+    ).States;
+    const matchingRetry = (error: string) =>
+      DeleteOntology.Retry.find((r: { ErrorEquals: string[] }) =>
+        r.ErrorEquals.some((name) => name === error || name === "States.ALL"),
+      );
+    expect(matchingRetry("OntologyTeardownNotConfigured")?.MaxAttempts).toBe(0);
+    expect(matchingRetry("TimeoutError")?.MaxAttempts).toBe(3);
+    expect(DeleteOntology.Catch).toContainEqual(
+      expect.objectContaining({
+        ErrorEquals: ["States.ALL"],
+        Next: "MarkFailed",
+      }),
+    );
+  });
+
+  test("the first state records the execution's ARN for the steps to check ownership", () => {
+    const definitionCapture = new Capture();
+    template.hasResourceProperties("AWS::StepFunctions::StateMachine", {
+      DefinitionString: definitionCapture,
+    });
+    const joinParts: unknown[] = definitionCapture.asObject()["Fn::Join"][1];
+    const definition = JSON.parse(
+      joinParts.map((p) => (typeof p === "string" ? p : "TOKEN")).join(""),
+    );
+    expect(definition.StartAt).toBe("RecordExecution");
+    expect(definition.States.RecordExecution).toEqual({
+      Type: "Pass",
+      ResultPath: "$.execution",
+      Parameters: { "arn.$": "$$.Execution.Id" },
+      Next: "DeleteSources",
+    });
   });
 
   test("all 6 pipeline Lambdas are deployed in the VPC with private subnets", () => {
@@ -235,6 +297,30 @@ describe("NamespaceDeletionPipeline", () => {
     expect(hasDirectDeleteProject).toBe(false);
   });
 
+  test("DeleteSourcesFn can read the namespace record it checks before acting", () => {
+    template.hasResourceProperties("AWS::Lambda::Function", {
+      FunctionName: Match.stringLikeRegexp("ns-deletion-sources"),
+      Environment: {
+        Variables: Match.objectLike({ NAMESPACES_TABLE: Match.anyValue() }),
+      },
+    });
+    template.hasResourceProperties("AWS::IAM::Policy", {
+      PolicyDocument: {
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Action: "dynamodb:GetItem",
+            Resource: Match.objectLike({
+              "Fn::GetAtt": Match.arrayWith([
+                Match.stringLikeRegexp("Namespaces"),
+              ]),
+            }),
+          }),
+        ]),
+      },
+      PolicyName: Match.stringLikeRegexp("DeleteSourcesFn"),
+    });
+  });
+
   test("DeletePlatformFn can read the namespace record it checks before acting", () => {
     template.hasResourceProperties("AWS::Lambda::Function", {
       FunctionName: Match.stringLikeRegexp("ns-deletion-platform"),
@@ -295,9 +381,7 @@ describe("NamespaceDeletionPipeline", () => {
   test("DeletePlatformFn may delete only the per-namespace VKG task roles under the strict prefix", () => {
     const policies = template.findResources("AWS::IAM::Policy");
     const deletePlatformPolicy = Object.values(policies).find((p) =>
-      (
-        (p.Properties?.PolicyName as string) ?? ""
-      ).includes("DeletePlatformFn"),
+      ((p.Properties?.PolicyName as string) ?? "").includes("DeletePlatformFn"),
     );
     const statements = (
       deletePlatformPolicy?.Properties?.PolicyDocument as {
@@ -329,6 +413,7 @@ describe("NamespaceDeletionPipeline", () => {
         partitionKey: { name: "PK", type: dynamodb.AttributeType.STRING },
       });
     new NamespaceDeletionPipeline(noVkgStack, "DeletionPipeline", {
+      ontologyEngineEndpoint: TEST_ONTOLOGY_ENDPOINT,
       prefixed: (name: string) => `coa-dev-${name}`,
       aossName: (name: string) => `coa-dev-${name}`,
       lambdaCode: lambda.Code.fromInline("def handler(event, context): pass"),
@@ -380,7 +465,8 @@ describe("NamespaceDeletionPipeline", () => {
     const flat = (v: unknown): string => {
       if (typeof v === "string") return v;
       const o = v as { "Fn::Join"?: [string, unknown[]]; Ref?: string };
-      if (o["Fn::Join"]) return o["Fn::Join"][1].map(flat).join(o["Fn::Join"][0]);
+      if (o["Fn::Join"])
+        return o["Fn::Join"][1].map(flat).join(o["Fn::Join"][0]);
       return o.Ref ? `\${${o.Ref}}` : JSON.stringify(v);
     };
     type Statement = { Action: string | string[]; Resource: unknown };
@@ -411,6 +497,24 @@ describe("NamespaceDeletionPipeline", () => {
         resources: [arn("/ecs/coa-dev-vkg-*"), arn("/ecs/vkg-*")],
       },
     ]);
+  });
+
+  test("FinalizeFn can read the namespace record it checks before deleting it", () => {
+    template.hasResourceProperties("AWS::IAM::Policy", {
+      PolicyDocument: {
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Action: "dynamodb:GetItem",
+            Resource: Match.objectLike({
+              "Fn::GetAtt": Match.arrayWith([
+                Match.stringLikeRegexp("Namespaces"),
+              ]),
+            }),
+          }),
+        ]),
+      },
+      PolicyName: Match.stringLikeRegexp("FinalizeFn"),
+    });
   });
 
   test("FinalizeFn is granted TransactWriteItems and DeleteItem on the namespaces table", () => {
@@ -456,6 +560,7 @@ describe("NamespaceDeletionPipeline GraphRAG index teardown", () => {
       });
 
     new NamespaceDeletionPipeline(stack, "DeletionPipeline", {
+      ontologyEngineEndpoint: TEST_ONTOLOGY_ENDPOINT,
       prefixed: (name: string) => `coa-dev-${name}`,
       aossName: (name: string) => `coa-dev-${name}`,
       lambdaCode: lambda.Code.fromInline("def handler(event, context): pass"),
@@ -523,6 +628,7 @@ describe("NamespaceDeletionPipeline GraphRAG index teardown", () => {
       });
 
     new NamespaceDeletionPipeline(stack, "DeletionPipeline", {
+      ontologyEngineEndpoint: TEST_ONTOLOGY_ENDPOINT,
       prefixed: (name: string) => `coa-dev-${name}`,
       aossName: (name: string) => `coa-dev-${name}`,
       lambdaCode: lambda.Code.fromInline("def handler(event, context): pass"),

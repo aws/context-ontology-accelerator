@@ -10,7 +10,7 @@ from urllib.parse import quote
 import pytest
 from coa_ontology import dynamo_store
 from coa_ontology.pagination import encode_next_token
-from coa_ontology.studio import checks, graph_view
+from coa_ontology.studio import checks, graph_view, questions
 from coa_ontology.studio import draft as store
 from coa_ontology.studio import router as studio_router
 from fastapi import FastAPI
@@ -395,6 +395,27 @@ def test_accept_preview_lists_removed_terms_renames_and_breaking_metrics(http):
         "breakingMetrics",
         "breakingMetricsError",
         "structured",
+        "questions",
+    }
+
+
+def test_accept_preview_counts_the_competency_questions_by_their_check_on_this_draft(http):
+    _open(http)
+    texts = ["Who are the customers?", "Which orders?", "Which suppliers?", "Which ships?", "Which ports?"]
+    for n, text in enumerate(texts):
+        questions.put_question(NS, f"q-{n}", text, None, author="a")
+    check = dict(revision=0, query=None, row_count=0, rows=[])
+    for n, status in enumerate(["answerable", "expressible", "not_expressible"]):
+        questions.record_check(NS, f"q-{n}", proposal_id="p-1", status=status, **check, checked_text=texts[n])
+    # A check on another proposal's draft is not this draft's.
+    questions.record_check(NS, "q-3", proposal_id="p-2", status="answerable", **check, checked_text=texts[3])
+    preview = http.get(f"{BASE}/accept-preview{_q()}").json()
+    assert preview["questions"] == {
+        "total": 5,
+        "answerable": 1,
+        "expressible": 1,
+        "notExpressible": 1,
+        "unchecked": 2,
     }
 
 

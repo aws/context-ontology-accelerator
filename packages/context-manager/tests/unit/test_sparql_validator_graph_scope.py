@@ -3,9 +3,13 @@
 
 """Unit tests for SPARQLValidator named-graph scoping.
 
-These tests pin the query TEXT, not the result: both scoping forms select the
-same quads, and the difference (what the planner pushes into the index scan) is
-not observable through a mocked client.
+The validator's own queries are the LAST graph consumer on the Ontop route that
+was still priced by the whole store: unlike the T-Box fetches, they run on EVERY
+validate-and-retry attempt, and again in the second translation
+``OntopStrategy._retry_vkg`` runs. These tests pin the query TEXT, not the
+result, because both scoping forms select the same quads — the difference is only
+what the planner can push into the index scan, and that is not observable through
+a mocked client.
 
 ``test_sparql_validator_strstarts.py`` covers the same methods with no graphs
 supplied, which is the fallback these tests assert stays reachable.
@@ -40,23 +44,13 @@ def mock_graph():
     return client
 
 
-def _existence_checks(client: AsyncMock) -> list[str]:
-    """The existence-check queries sent, in order.
+def _queries(client: AsyncMock) -> list[str]:
+    """The queries the checks under test sent, in order.
 
-    The validator also reads the namespace's unmapped properties, once a minute; these
-    tests are about the existence check alone.
+    The validator also reads the namespace's unmapped properties, once a minute; these tests are about the
+    existence and domain/range checks alone.
     """
-    return [c[0][0] for c in client.query.call_args_list if "COUNT(DISTINCT ?s)" in c[0][0]]
-
-
-def _counts(*found: str):
-    """A query side effect: the existence checks find ``found`` in turn; the unmapped read finds nothing."""
-    pending = list(found)
-
-    async def query(sparql, **_kwargs):
-        return [{"found": pending.pop(0)}] if "COUNT(DISTINCT ?s)" in sparql else []
-
-    return query
+    return [c[0][0] for c in client.query.call_args_list if "SELECT DISTINCT ?s WHERE" not in c[0][0]]
 
 
 @pytest.fixture
@@ -71,7 +65,7 @@ class TestUriExistenceCheckScoping:
         result = await validator.validate(_SPARQL_WITH_URI, "test-ns", graph_iris=[_G1])
 
         assert result.valid is True
-        (query,) = _existence_checks(mock_graph)
+        query = _queries(mock_graph)[-1]
         assert f"GRAPH <{_G1}>" in query
         # The whole point: no cluster-wide match-then-filter.
         assert "GRAPH ?g" not in query
@@ -82,7 +76,7 @@ class TestUriExistenceCheckScoping:
     async def test_two_graphs_union_both(self, validator, mock_graph):
         await validator.validate(_SPARQL_WITH_URI, "test-ns", graph_iris=[_G1, _G2])
 
-        (query,) = _existence_checks(mock_graph)
+        query = _queries(mock_graph)[-1]
         assert f"GRAPH <{_G1}>" in query
         assert f"GRAPH <{_G2}>" in query
         assert "UNION" in query
@@ -93,7 +87,7 @@ class TestUriExistenceCheckScoping:
         """No graphs resolved degrades to slow, never to no validation."""
         await validator.validate(_SPARQL_WITH_URI, "test-ns", graph_iris=graphs)
 
-        (query,) = _existence_checks(mock_graph)
+        query = _queries(mock_graph)[-1]
         assert "GRAPH ?g" in query
         assert 'STRSTARTS(STR(?g), "https://ontology-workbench.local/test-ns/")' in query
 
@@ -102,7 +96,7 @@ class TestUriExistenceCheckScoping:
         many = [f"{_G1}-{i}" for i in range(_MAX_INLINED_GRAPHS + 1)]
         await validator.validate(_SPARQL_WITH_URI, "test-ns", graph_iris=many)
 
-        (query,) = _existence_checks(mock_graph)
+        query = _queries(mock_graph)[-1]
         assert "GRAPH ?g" in query
         assert "STRSTARTS" in query
 
@@ -126,74 +120,65 @@ class TestUriExistenceCheckScoping:
         namespace. Rejecting on the scoped count alone would false-reject a valid
         query, so the shortfall is re-checked against the whole prefix.
         """
-        mock_graph.query.side_effect = _counts("0", "1")
+        mock_graph.query.side_effect = [[{"found": "0"}], [{"found": "1"}]]
         validator = SPARQLValidator(graph_client=mock_graph, graph_uri_template=_TEMPLATE)
 
         result = await validator.validate(_SPARQL_WITH_URI, "test-ns", graph_iris=[_G1])
 
         assert result.valid is True, "a URI outside the marked graphs must not be a rejection"
-        first, second = _existence_checks(mock_graph)
+        first, second = _queries(mock_graph)
         assert f"GRAPH <{_G1}>" in first and "STRSTARTS" not in first  # fast path stays scoped
         assert "STRSTARTS" in second  # only the rejection path pays the second query
 
     async def test_a_genuine_miss_still_rejects_after_the_recheck(self, mock_graph):
         """The re-check confirms rather than excuses: an absent URI still fails."""
-        mock_graph.query.side_effect = _counts("0", "0")
+        mock_graph.query.side_effect = [[{"found": "0"}], [{"found": "0"}]]
         validator = SPARQLValidator(graph_client=mock_graph, graph_uri_template=_TEMPLATE)
 
         result = await validator.validate(_SPARQL_WITH_URI, "test-ns", graph_iris=[_G1])
 
         assert result.valid is False
         assert result.error == "URI not found in ontology"
-        assert len(_existence_checks(mock_graph)) == 2
+        assert len(_queries(mock_graph)) == 2
 
     async def test_a_passing_check_never_pays_the_second_query(self, validator, mock_graph):
         """The re-check is on the reject path only — the common case is one query."""
         await validator.validate(_SPARQL_WITH_URI, "test-ns", graph_iris=[_G1])
 
-        assert len(_existence_checks(mock_graph)) == 1
+        assert len(_queries(mock_graph)) == 1
 
 
 class TestDomainRangeAskScoping:
-    """Up to eight ASKs per checked property usage, ten usages, every attempt."""
+    """Two batched domain queries per attempt, and range ASKs per typed literal."""
 
-    async def test_domain_asks_are_scoped(self, validator, mock_graph):
-        # False then True: no compatible domain, but a domain IS declared, which is
-        # the path that issues BOTH ASKs — and then, because that path ends in a
-        # rejection, repeats them unscoped to confirm it.
-        mock_graph.ask.side_effect = [False, True, False, True]
+    _PAIR = ("http://example.org/ont#Order", "http://example.org/ont#hasQuantity")
+    _DOMAIN = [{"p": "http://example.org/ont#hasQuantity", "d": "http://example.org/ont#LineItem"}]
 
-        verdict = await validator._is_domain_compatible(
-            "http://example.org/ont#Order",
-            "http://example.org/ont#hasQuantity",
-            "test-ns",
-            graph_iris=[_G1],
-        )
+    async def test_domain_queries_are_scoped_and_a_mismatch_is_rerun_unscoped(self, validator, mock_graph):
+        # Scoped: a domain is declared and the class is not under it -> heading for a reject, so both queries are
+        # repeated over the whole prefix to confirm it.
+        mock_graph.query.side_effect = [self._DOMAIN, [], self._DOMAIN, []]
+        sparql = "SELECT ?q WHERE { ?o a <http://example.org/ont#Order> ; <http://example.org/ont#hasQuantity> ?q }"
+        verdict = await validator._validate_domain_range(sparql, "test-ns", graph_iris=[_G1])
 
-        assert verdict is False
-        asks = [call[0][0] for call in mock_graph.ask.call_args_list]
-        assert len(asks) == 4
-        for ask in asks[:2]:
-            assert f"GRAPH <{_G1}>" in ask
-            assert "STRSTARTS" not in ask
-        for ask in asks[2:]:
-            assert "STRSTARTS" in ask, "the confirming re-run must cover the whole prefix"
+        assert verdict.valid is False and verdict.waivable
+        queries = [call[0][0] for call in mock_graph.query.call_args_list]
+        assert len(queries) == 4
+        for query in queries[:2]:
+            assert f"GRAPH <{_G1}>" in query
+            assert "STRSTARTS" not in query
+        for query in queries[2:]:
+            assert "STRSTARTS" in query, "the confirming re-run must cover the whole prefix"
 
     async def test_a_scoped_domain_mismatch_is_confirmed_unscoped(self, validator, mock_graph):
         """A compatible domain in an unmarked graph must not read as a mismatch."""
-        # Scoped: no compatible domain, but one is declared -> heading for a reject.
-        # Unscoped: a compatible domain does exist -> compatible after all.
-        mock_graph.ask.side_effect = [False, True, True]
+        unscoped_supers = [{"c": self._PAIR[0], "sup": "http://example.org/ont#LineItem"}]
+        mock_graph.query.side_effect = [self._DOMAIN, [], self._DOMAIN, unscoped_supers]
+        sparql = "SELECT ?q WHERE { ?o a <http://example.org/ont#Order> ; <http://example.org/ont#hasQuantity> ?q }"
+        verdict = await validator._validate_domain_range(sparql, "test-ns", graph_iris=[_G1])
 
-        verdict = await validator._is_domain_compatible(
-            "http://example.org/ont#Order",
-            "http://example.org/ont#hasQuantity",
-            "test-ns",
-            graph_iris=[_G1],
-        )
-
-        assert verdict is True, "scoping must not manufacture a domain mismatch"
-        assert "STRSTARTS" in mock_graph.ask.call_args_list[2][0][0]
+        assert verdict.valid is True, "scoping must not manufacture a domain mismatch"
+        assert "STRSTARTS" in mock_graph.query.call_args_list[2][0][0]
 
     async def test_a_scoped_range_mismatch_is_confirmed_unscoped(self, validator, mock_graph):
         """Same for the range check, whose only reject is its final return."""
@@ -248,7 +233,9 @@ class TestDomainRangeAskScoping:
         result = await validator.validate(sparql, "test-ns", graph_iris=[_G1])
 
         assert result.valid is True
-        assert mock_graph.ask.called, "domain/range stage did not run"
-        for call in mock_graph.ask.call_args_list:
-            assert f"GRAPH <{_G1}>" in call[0][0]
-            assert "STRSTARTS" not in call[0][0]
+        # The existence count, then the batched declared-domain query (no domain declared, so no superclass query).
+        queries = _queries(mock_graph)
+        assert len(queries) == 2, "domain/range stage did not run"
+        for query in queries:
+            assert f"GRAPH <{_G1}>" in query
+            assert "STRSTARTS" not in query

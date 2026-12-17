@@ -22,6 +22,11 @@ from coa_serve.tier3.graph_traverser import GraphEntity
 from coa_serve.tier3.synthesizer import MAX_PROMPT_CHUNKS
 from coa_serve.tier3.vector_retriever import ChunkResult
 
+#: The graphrag-lexical-graph version pinned in pyproject.toml / requirements.txt
+#: / uv.lock. Shared by every test that guards against a silent toolkit bump, so
+#: a version change only needs editing here.
+EXPECTED_GRAPHRAG_LEXICAL_GRAPH_VERSION = "3.21.1"
+
 #: A representative Neptune Database (NDB) cluster endpoint.
 NDB_ENDPOINT = "test-cluster.us-east-1.neptune.amazonaws.com"
 #: The graph-store URI the factory should derive for :data:`NDB_ENDPOINT`.

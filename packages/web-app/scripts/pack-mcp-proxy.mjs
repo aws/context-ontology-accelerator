@@ -28,7 +28,8 @@
  * toolchain (vitest, coverage) is left out on purpose: the package lives in a
  * pnpm workspace and has no npm lockfile, so `npm install` resolves the dev
  * tree against the registry of the day, and with vitest in it npm 10 (the npm
- * that ships with Node 22, the repo's minimum supported Node) crashes while
+ * that ships with Node 22; users build the proxy on their own Node, which the
+ * proxy README allows down to Node 18) crashes while
  * resolving vite's optional peer chain back to the newest vitest major.
  * Generating the file from the source package.json means it can never drift
  * from it: a version bump or a new runtime dependency flows into the zip on the

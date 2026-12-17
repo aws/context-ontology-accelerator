@@ -34,7 +34,7 @@ def _seg(kind: str, target: str, min_score: float, *, exclude: bool = False) -> 
 
 
 def _call(segments: list[dict], groups: list[dict], logic: str = "AND", **more: object) -> dict:
-    call = {"entity": "household", "metrics": ["member_count"], "segmentLogic": logic, "segments": segments}
+    call = {"entity": "housemate", "metrics": ["member_count"], "segmentLogic": logic, "segments": segments}
     return {**call, "segmentGroups": groups, **more}
 
 
@@ -69,7 +69,7 @@ def _sql(call: dict) -> str:
     return compiled.sql
 
 
-def test_c1_q2_is_fifteen_households() -> None:
+def test_c1_q2_is_fifteen_housemates() -> None:
     sql = _sql(Q2)
     assert _rows(sql) == [(15,)]
     assert " OR " in sql and "NOT EXISTS" in sql
@@ -95,7 +95,7 @@ def test_a_group_beside_two_top_level_segments() -> None:
 
 
 def test_a_grouped_count_splits_by_a_dimension() -> None:
-    sql = _sql({**Q2, "groupBy": [{"field": "households.dma"}]})
+    sql = _sql({**Q2, "groupBy": [{"field": "housemates.dma"}]})
     assert "GROUP BY GROUPING SETS ((f.dma), ())" in sql
     # sqlite has no GROUPING SETS: run the same WHERE grouped by the dimension alone.
     local = (

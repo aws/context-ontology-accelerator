@@ -5,13 +5,10 @@
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import replace
-from unittest.mock import patch
 
 import pytest
 from coa_serve.tier3.agentic import AgenticBudgetConfig
-from coa_serve.tier3.agentic import retriever as retriever_module
 from coa_serve.tier3.agentic.controller import ReasoningController
 from coa_serve.tier3.agentic.models import (
     PlannerDecision,
@@ -23,6 +20,8 @@ from coa_serve.tier3.agentic.tools import ToolRegistry
 from coa_serve.tier3.agentic.tools.base import ToolResult
 from coa_serve.tier3.synthesizer import SynthesisResult
 from coa_serve.trace import TraceCollector
+
+from .synthesis_timeout import synthesis_timeout
 
 NS = "acme"
 
@@ -425,34 +424,36 @@ class TestStepsSurviveEarlyTermination:
         """A synthesis call that overruns the wall-clock must degrade to the loop's
         grounded working answer, not an empty string."""
 
-        class _HangingSynth:
-            async def synthesize(self, *a, **k):
-                await asyncio.sleep(60)  # never completes inside the bounded window
+        working_answer = "The retrieved document contains the answer."
+
+        class PlannerWithWorkingAnswer(ScriptedPlanner):
+            async def assess(self, **kwargs: object) -> tuple[bool, str]:
+                return True, working_answer
 
         tool = FakeTool("strategy:entity_based", input_schema={"query": "str"})
-        planner = ScriptedPlanner(
-            [[PlannerDecision(tool_name="strategy:entity_based", inputs={"query": "q"})]],
-            sufficiency=[True],
+        planner = PlannerWithWorkingAnswer(
+            [[PlannerDecision(tool_name="strategy:entity_based", inputs={"query": "q"})]]
         )
         registry = ToolRegistry()
         registry.register(tool)
-        retriever = AgenticRetriever(
-            registry=registry,
-            controller=ReasoningController(planner),
-            decomposer=FakeDecomposer([SubQuestion(text="root")]),
-            synthesizer=_HangingSynth(),
-            budget=AgenticBudgetConfig(),
-            clock_source=FakeClockSource(),
-            final_semantic_search=False,
-        )
-        # Shrink the bound so the test does not wait on the real 20s floor.
-        with patch.object(retriever_module, "_MIN_SYNTHESIS_TIMEOUT_S", 0.05):
-            trace = TraceCollector()
+        trace = TraceCollector()
+        with synthesis_timeout() as (budget, synth):
+            retriever = AgenticRetriever(
+                registry=registry,
+                controller=ReasoningController(planner),
+                decomposer=FakeDecomposer([SubQuestion(text="root")]),
+                synthesizer=synth,
+                budget=budget,
+                clock_source=FakeClockSource(),
+                final_semantic_search=False,
+            )
             result = await retriever.resolve("root", NS, trace=trace)
 
-        synth = [s for s in trace.steps if s.step == "llm_synthesize"]
-        assert len(synth) == 1 and synth[0].status == "error"
-        assert synth[0].detail["error"] == "TimeoutError"
+        synthesis_steps = [s for s in trace.steps if s.step == "llm_synthesize"]
+        assert len(synthesis_steps) == 1 and synthesis_steps[0].status == "error"
+        assert synthesis_steps[0].detail["error"] == "TimeoutError"
+        assert synthesis_steps[0].detail["fallback"] == "working_answer"
+        assert result.synthesized_answer == working_answer
         assert result.partial is True
         # Prior steps are retained even on the timeout path.
         assert "strategy:entity_based" in [d["step"] for d in result.trace_steps]

@@ -357,6 +357,12 @@ structure UpdateNamespaceOutput {
 // DeleteNamespace
 // ──────────────────────────────────────────────
 /// Delete a namespace, triggering the asynchronous cleanup of its child resources.
+///
+/// Returns ConflictError (409) if the namespace is not ARCHIVED or
+/// DELETE_FAILED, if active scans, induction jobs or imports block it, or if
+/// its status changes while the request runs (for example a concurrent
+/// UpdateNamespaceStatus). In that last case nothing is deleted; re-read it
+/// with GetNamespace before retrying.
 @idempotent
 @http(method: "DELETE", uri: "/namespaces/{namespaceId}", code: 202)
 operation DeleteNamespace {
@@ -390,6 +396,8 @@ operation DeleteNamespace {
 /// state transition rather than a create. Repeating it after it succeeded
 /// changes nothing and is rejected with ConflictError (409) because the
 /// namespace is already in that status; GetNamespace confirms the outcome.
+/// It is also rejected with ConflictError if another request changes the
+/// status while this one runs (for example a concurrent DeleteNamespace).
 @http(method: "PATCH", uri: "/namespaces/{namespaceId}/status")
 operation UpdateNamespaceStatus {
     input := {

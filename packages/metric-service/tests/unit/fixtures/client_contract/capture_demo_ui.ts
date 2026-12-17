@@ -24,7 +24,7 @@ const steps: Record<string, Step> = {
   "3_three_and": { conds: [youtube("0.8"), chatgptAd, youtubeTv("0.8")], logic: "AND", metric: "members" },
   "4_threshold_change": { conds: [youtube("0.8"), chatgptAd, youtubeTv("0.5")], logic: "AND", metric: "members" },
   "5_exclusion": { conds: [youtube("0.8"), youtubeTv("0.5", true)], logic: "AND" },
-  "6_two_and_by_dma": { conds: [youtube("0.5"), sports("0.5")], logic: "AND", groupBy: "households.dma" },
+  "6_two_and_by_dma": { conds: [youtube("0.5"), sports("0.5")], logic: "AND", groupBy: "housemates.dma" },
   "7_two_or": { conds: [sportsnet, sports("0.9")], logic: "OR" },
 };
 

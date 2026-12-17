@@ -14,7 +14,7 @@ A metric is a named business calculation that includes:
 
 - **Name**: human-readable identifier (e.g. `total_revenue`, `monthly_active_users`)
 - **Description**: what the metric measures and any business context
-- **Expression**: SQL formula in one or more SQL dialects
+- **Expression**: SQL formula in one or more SQL dialects, or one SPARQL query for a graph source (`queryBackend`)
 - **Data Source**: which database source provides the underlying data
 - **Source Table**: the primary table the metric aggregates
 
@@ -92,8 +92,14 @@ Stored raw graph queries also remain visible and are marked **SPARQL query**.
 
    Or fill the form from an existing definition with **Import or paste a
    definition**: a metric record (alone, or the one record of a metric-record
-   file), an Ossie metric, or a COA-native segment, as JSON or YAML. Nothing is
-   saved until you create the metric.
+   file), an Ossie metric, or a COA-native segment, as JSON or YAML. A
+   parameterized metric in a COA Ossie export (see
+   [Fragment Metrics in Ossie](ossie-fragment-metrics.md)) fills the form
+   whole, with its filters, parameters and presets. You then pick its data
+   source, because the export names the exporting namespace's. A plain Ossie
+   metric keeps its data source only when it is one of this namespace's. If the console
+   can't read the metric's COA entry, it asks you to use **Import** instead.
+   Nothing is saved until you create the metric.
 4. Click **Create metric**. The metric service validates the definition as it
    saves it. To check a definition without saving it, see
    [Validate Without Saving](#validate-without-saving).
@@ -258,6 +264,7 @@ metric is never blocked by a false positive.
 | Table existence | `sourceTable` is present in the source's catalog | **Hard — `400`** when absence is provable (see below) |
 | SQL safety | Expression contains data-modifying/administrative SQL, locking reads, filesystem/network functions, or delay/lock functions | **Hard — `400`** (security) |
 | SQL syntax and shape | Every dialect parses as a complete `SELECT`; the expression Tier 1 selects is also executable as Trino SQL | **Hard — `400`** |
+| SPARQL query | A `queryBackend: SPARQL` metric holds one query with no `dialect`, names a graph source, and the query is a SPARQL 1.1 read query (`SELECT` or `ASK`) the SPARQL firewall admits | **Hard — `400`** |
 | Column existence | Referenced columns exist in the table | **Soft — INFO** |
 
 ### SQL Expression Requirements
@@ -424,6 +431,42 @@ variant uses engine-specific syntax. For example, keep a portable Trino
 expression alongside a PostgreSQL expression that uses `::numeric` casts,
 rather than putting the PostgreSQL expression first and relying on fallback.
 
+## SPARQL Expressions
+
+A metric's `queryBackend` names the language of its expression: `SQL` (the
+default when absent) or `SPARQL`. `dialect` stays the SQL flavour of a SQL
+statement. A SPARQL metric holds one SPARQL 1.1 query, with no `dialect`, and
+names a graph (`RDF_SPARQL`) data source as its `dataSourceId`:
+
+```json
+{
+  "name": "order_count",
+  "description": "Number of orders in the order graph",
+  "queryBackend": "SPARQL",
+  "dataSourceId": "order-graph",
+  "expression": {
+    "dialects": [
+      {
+        "expression": "PREFIX ex: <http://example.org/shop#> SELECT (COUNT(?o) AS ?total) WHERE { ?o a ex:Order }"
+      }
+    ]
+  },
+  "aiContext": {"synonyms": ["number of orders"]}
+}
+```
+
+The query is a read query, `SELECT` or `ASK`, over the source's own data:
+updates, `SERVICE`, `FROM` and `GRAPH` clauses are refused when the metric is
+saved. `sourceTable` is optional for a SPARQL metric; when given, it is a label
+for what the query reads (for example the class `ex:Order`) and is not looked
+up in a table catalog. A SQL metric names a SQL source and its `sourceTable`, as
+before.
+
+A SPARQL metric is exported as a metric-record file (export-metric-records).
+OSI 1.0 carries SQL only: an OSI export leaves a SPARQL metric out and names it
+in `losses` (reason `sparql_metric`), and an OSI import refuses a `SPARQL`
+dialect.
+
 ## Bulk Import (OSI Format)
 
 For teams with many metrics, import in bulk using the OSI v1.0 format — the
@@ -453,8 +496,12 @@ point.
 A queued import creates each new metric only while its name is free: if another writer creates a metric of that
 name after the import planned it, the import leaves it alone, names it in the job's errors ("created or changed by
 another writer since this import planned it") and counts it nowhere. A metric the import planned to update is
-overwritten with the file's definition, even if another writer changed it in between. A chunk that is applied again after a crash
-counts its own earlier writes once; a metric of the file that another writer deleted in between is created again.
+written only while it is still as the plan read it. If another writer changed or deleted it after planning, the
+import leaves it as it is, names it in the job's errors ("changed or deleted by another writer since this import
+planned it") and counts it nowhere. A chunk that is applied again after a crash counts its own earlier writes once,
+and does not overwrite an edit made after its first apply. A metric a CREATE of the file wrote, that another writer
+deleted in between, is created again. Two limits remain: a metric name that appears more than once in one chunk is
+not checked, and an edit that lands in the few milliseconds between the check and the write is still overwritten.
 
 An OSI file may use YAML anchors and aliases, as `yaml.dump` writes them when a generator reuses one block across
 many metrics. Such a file is refused as invalid YAML only when its aliases would write out more than 5,000,000 values
@@ -513,7 +560,7 @@ metrics:
 | `unit`              | no       | Display unit shown alongside results (e.g. `USD`, `count`, `percent`).                                             |
 | `return_type`       | no       | Scalar type of the result (e.g. `decimal`, `integer`).                                                             |
 | `time_dimension`    | no       | Default time grain: one of `day`, `week`, `month`, `quarter`, `year`.                                              |
-| `ontology_concepts` | no       | Ontology classes this metric governs (`:governedMetricFor`). Validated against the published ontology by Check 6.  |
+| `ontology_concepts` | no       | Ontology classes this metric governs (`:governedMetricFor`). A name that is not an IRI is matched by text, ignoring language tags, against a class's `rdfs:label`, `skos:prefLabel` or `skos:altLabel` in the namespace; if several classes match, `rdfs:label` wins, then `skos:prefLabel`, then `skos:altLabel`, then the lowest class URI. A name that matches nothing is dropped with a warning. Validated against the published ontology by Check 6.  |
 | `label`             | no       | Display-only label for the console's metric lists and the metric page's heading. Put matching terms in `synonyms`. |
 
 \* If the document has exactly one `datasets` entry, `data_source_id` is
@@ -662,7 +709,7 @@ metrics, raw SQL metrics included. COA's own fields travel in each object's COA 
 - **Import** (`POST /namespaces/{namespaceId}/import-metrics`, `documentFormat: "ossie"`, the file in `content` or by `s3Key`) is all or nothing.
   It reads any Ossie 0.2.x version: `0.2.0`, `0.2.5`, or a pre-release such as `0.2.0.dev0` or `0.2.3rc1`. A file
   of another version (`0.1.9`, `0.3.0`, `1.0.0`) is refused with `unsupported_version` before anything is written.
-  The export writes version `0.2.0.dev0`.
+  The export writes version `0.2.0`.
   Every source the file references must be registered in the target namespace. Into another namespace, each source is
   found by the name the file lists for it, and the file's objects are written on that source. A source with no single
   match there is refused before anything is written.
@@ -678,10 +725,14 @@ metrics, raw SQL metrics included. COA's own fields travel in each object's COA 
 When a user asks a question that names a raw-SQL metric, the query engine:
 
 1. **Tier 1 (Metric Resolution)**: matches the question to the metric by
-   name or synonym: first an exact, case-insensitive match, then a fuzzy string match (similarity of at least 0.88) that
-   catches typos and plurals. Tier 1 does not use embeddings, so a question
-   that paraphrases a metric without its name or a synonym falls through to
-   Tier 2. Add the phrasings your users use as synonyms
+   name or synonym: first an exact, case-insensitive match, then a fuzzy string
+   match (similarity of at least 0.88) that tolerates a typo, plural or
+   abbreviation of a traditional metric's name or synonym, SQL or SPARQL; a
+   near miss answers with a confidence below 1.0. Governed (fragment)
+   definitions are matched exactly, with variants authored as
+   synonyms. Tier 1 does not use embeddings, so a question that paraphrases a
+   metric without its name or a synonym falls through to Tier 2. Add the
+   phrasings your users use as synonyms
 2. Declines when it cannot confirm the metric covers the whole question; a
    decline falls through to Tier 2, then Tier 3
 3. Retrieves the metric's SQL expression and executes it **verbatim** through
@@ -712,6 +763,30 @@ This is also why the **description** field is worth writing properly: it is the
 only place the *meaning* of the metric travels, and Tier 2 reads it alongside the
 SQL when extending your definition. An expression alone does not say that
 `active_customer` means operational recency rather than account status.
+
+### Graph sources: what a count, sum or members read checks
+
+On a graph source, a member count, a SUM, AVG, MIN or MAX of a member's own value, and a members read over segments that
+are all combined with AND run as one plain pattern: each member is counted or summed once however many ways it matches a
+segment. A members read checks that each member it lists is an IRI. A measure read checks that every value has the
+declared datatype and form, and a SUM or AVG refuses a member that has more than one value. A members read marks the
+answer `partial` when more members match than it returns. A read with OR, an exclusion, a grouping, a filter or a time
+range is checked more broadly. The metric service's `METRIC_GRAPH_SIMPLE_READS` environment variable (`false`, `0` or `no`) turns
+the plain pattern off.
+
+A graph read also answers these as a SQL source does on the same rows:
+
+- A grouped read whose fact has no value for the grouping dimension puts that fact in a group with no key, listed
+  after the others, as SQL's `NULLS LAST` does. That group counts toward the group limit.
+- A number parameter may state its own comparison, `{"operator": "gte", "value": 5}` (`eq`, `gt`, `gte`, `lt`,
+  `lte`, or `between` with `[low, high]`), instead of the one the segment declares. A preset cannot also set that
+  parameter (`binding_conflict`), and an operator the parameter does not take is refused `not_in_enum`.
+- A filter may compare a date field, or a field the fact reaches through its relationships. A field reached through
+  relationships must declare the measure's fact dataset.
+- A segment whose body counts something per member (`GROUP BY ?member HAVING (COUNT(DISTINCT ?x) >= ?min)`) is
+  stored and served. A member with nothing to count has a count of zero, so a threshold of `0`, or `lt 1`, includes
+  it. The threshold must be a number parameter. A SQL source has no count-threshold form: COA refuses such a body
+  on a SQL dataset when it is written, and a SQL call that names one is refused `unknown_metric`.
 
 ### When a metric change reaches queries
 
@@ -756,7 +831,16 @@ POST /namespaces/{ns}/evaluate-metrics
   (`filters`) and limited to a `timeRange`.
 - **Values are exact.** Decimals are strings (`"180.00"`), counts are integers (strings beyond 2^53 - 1), and an
   average is `{avg, sum, count}`. A grouped answer lists `groups`, with `overlap: true` when a member falls in more
-  than one group.
+  than one group. Facts or members with no value for the grouping dimension come back as one group with key `null`,
+  listed last, on SQL and graph sources alike. That group counts toward the group limit, so it can make a read
+  refuse with `row_limit`. This holds for a dimension that is not a time grain or a bucket: a read grouped by a time
+  grain (or, on graph, by buckets) refuses `incomplete_dimension` when a fact has no time value.
+- **A number parameter can state its own comparison.** In place of a value, a segment's `params` entry can be
+  `{"operator": "<op>", "value": ...}`: `eq`, `gt`, `gte`, `lt` or `lte` with one value, or `between` with
+  `[low, high]` (both inclusive, low first). The stated comparison replaces the one the segment declares, and each
+  value stays within the parameter's bounds. A stated operator on a parameter that is not a number is refused
+  `not_in_enum`, a wrong number of values `invalid_shape`, and a stated operator on a parameter the segment's preset
+  sets `binding_conflict`. A call on a SQL or a graph source serves this form.
 - **A refusal is an answer, not an error.** It is a `200` with `status: "refused"`, a `code` (for example
   `undeclared_field`, `unsupported_composition` or `revision_mismatch`), sometimes a plain-English `message`, and
   `answerExecutions` (0 when nothing ran). A malformed body is a `400`, a request without a caller identity a `403`, an
@@ -782,7 +866,7 @@ A call whose entity is a graph class is answered on the namespace's registered g
 
 - **The source must be usable.** Otherwise the call is refused `graph_source_unusable`, with a `message` that names
   the source and the fix, before the source is read: for example, the source is not `APPROVED` or not queryable
-  yet, declares no named graph or no allowed predicates, or is not on this deployment's graph cluster.
+  yet, declares no named graph, or is not on this deployment's graph cluster.
 - **A metric filtered by a segment** (a graph SUM, AVG, MIN or MAX with a segment filter) is evaluated with that
   segment ANDed with the call's segments:
   - the filter's segment must be on the call's entity, or the call is refused `incompatible_member`;
@@ -792,6 +876,9 @@ A call whose entity is a graph class is answered on the namespace's registered g
 - **Filter fields.** For each graph metric, the catalog's `metricFilterFields` lists the entity it aggregates over
   and each of its filterable fields that declares the class of its values. Filter one with
   `{"dimension": <field>, "operator": "equals"}`.
+- **Date fields.** A source policy that declares one date field as both `xsd:date` and `xsd:dateTime` is refused
+  `bad_definition`, naming the field, predicate and source. A registered source's policy is checked whole when
+  the source is registered. Otherwise only the fields the call reads are checked.
 
 ### Seeing the query without running it
 
@@ -818,6 +905,54 @@ POST /namespaces/{ns}/evaluate-metrics/compile
   `status` and the other fields without the `query`.
 - **Grants apply.** A metric outside your metric grant is refused as an unknown one. A call over a table or column
   your table grant hides, or over a graph source your grant restricts (`guard_denied`), is refused.
+
+## One Phrase, One Meaning
+
+A phrase in a question must name one thing. When a definition would let a phrase name two, validation and import
+refuse it, naming both objects, the phrase and what to change. The checks run on a governed-model
+import (`ImportMetrics`, and its `dryRun: true` validation) and the create and update routes alike, against what the namespace already holds and against the
+other documents of the same import, and they compare phrases ignoring case, spacing and `_` or `-`. A catalog stored
+earlier is never re-checked; only a write is.
+
+| Code | Refused when |
+|------|--------------|
+| `ambiguous_term` | Two metrics answer to the same name or `aiContext` synonym with different definitions. Two segments of one entity share a synonym (or one's synonym is the other's name). Two segments of one entity take values of the same class and define the same preset phrase at different levels (for example `love` as 0.95 on one and 0.8 on the other), unless each declares triggers and they share none. Two fixed conditions (segments with no value to bind) share a trigger or synonym. |
+| `duplicate_definition` | A metric repeats the measure and filters of a stored metric and the two share a name or synonym. |
+
+A preset phrase shared by segments over different value classes is the intended design (the value says which segment
+is meant), and so is a trigger shared across classes; both stay accepted. A `replace` import never collides with the
+object it replaces.
+
+Two ways to say what several segments share without a shared synonym:
+
+- **Name a fact dataset by its business noun.** Segments that filter one fact dataset (bought a genre, bought an
+  artist, bought a media type, all over one dataset of purchased tracks) all answer to the noun of that dataset.
+  Name the dataset `purchased_tracks` rather than `purchase_lines`, and "customers who bought Jazz **tracks**"
+  matches, because a noun after a value that restates the dataset's name is understood as part of the condition.
+  Giving each segment the synonym `tracks` instead is refused as `ambiguous_term`.
+- **Declare a verb on every segment it introduces.** Tier 1 binds a value to a segment that declares the phrase
+  before it. When `bought` is a trigger of the genre and media type segments only, "customers who bought AC/DC" (an
+  artist) is declined rather than moved to the artist segment by the value's class. Declare `bought` on the artist
+  segment too; a trigger shared across value classes is accepted.
+
+Every refusal of `EvaluateMetrics` and `CompileMetrics` carries a `message` that says why and, where it can, what to
+change, next to its `code`. For example, a count or members read that names no segment on an entity with no universe
+segment is refused `unsupported_composition` with: *entity 'customer' declares no universe segment, which a call that
+names only metrics needs; add a parameterless segment over every member, or name a segment in the call.*
+
+### The source and the table must exist
+
+A governed-model import (`ImportMetrics`, and its `dryRun: true` validation) runs the checks the metric create and
+update routes run. The source the
+request names must exist in the namespace, be `APPROVED` or `COMPLETED`, and be the kind the objects run on (refused
+`invalid_dataset`). Each dataset's `source.table` is then checked against the source's steward-approved catalog, as a
+metric's `sourceTable` is. The import is refused `invalid_dataset`, naming the dataset and the tables the catalog does know, when the absence is **proven**: the
+catalog was read, lists at least one table for the source, and no unambiguous approved table resolves for the name
+(the table is missing, is listed but not yet approved, or a bare name matches several). The import goes ahead when
+nothing can be proven: the namespace has no catalog provisioned, or the catalog lists no table for the source yet. A
+catalog that is configured but cannot be read answers 503, as on create (each catalog read gives up after a few seconds;
+retry). A table is never accepted without being checked. Tables a SQL measure joins, and graph
+datasets, are not checked.
 
 ## Managing Metrics
 

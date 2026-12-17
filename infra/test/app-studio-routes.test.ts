@@ -34,7 +34,7 @@ describe("Ontology designer routes", () => {
   ];
 
   it("are all found in the model", () => {
-    expect(uris).toHaveLength(21);
+    expect(uris).toHaveLength(22);
   });
 
   it.each(uris)("%s goes to the ontology-engine API function", (uri) => {
@@ -47,6 +47,7 @@ describe("Ontology designer throttling", () => {
     "/namespaces/{namespaceId}/proposals/{proposalId}/studio/messages",
     "/namespaces/{namespaceId}/proposals/{proposalId}/studio/queries",
     "/namespaces/{namespaceId}/proposals/{proposalId}/studio/questions/{questionId}/check",
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/question-suggestions",
   ])("throttles %s, which runs an agent turn or a graph query", (path) => {
     expect(EXPENSIVE_API_OPERATIONS).toContainEqual({ method: "POST", path });
   });

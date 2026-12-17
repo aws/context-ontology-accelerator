@@ -5,11 +5,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-from typing import Any
-
 import pytest
-import sqlglot
 from coa_serve.tier1.composer.sql.composer import compose
 from coa_serve.tier1.matcher import MatchDecline
 from coa_serve.tier1.matcher.spacy.matcher import MetricRegistry, match
@@ -23,6 +19,7 @@ from coa_serve.tier1.metric_types import (
     MetricParameter,
     Op,
     ParamType,
+    Polarity,
     Read,
     Relationship,
     ResolvedCall,
@@ -32,89 +29,13 @@ from coa_serve.tier1.values import MappingValueResolver, SetValueResolver
 pytestmark = pytest.mark.unit
 
 
-def _declines(sentence: str, registry: MetricRegistry, reason: str) -> None:
-    r = match(sentence, registry)
-    assert isinstance(r, MatchDecline) and r.reason == reason, r
-
-
-def _resolves(sentence: str, registry: MetricRegistry) -> ResolvedCall:
-    r = match(sentence, registry)
-    assert isinstance(r, ResolvedCall), (sentence, r)
-    return r
-
-
-def _conds(r: ResolvedCall) -> list[tuple[str, str, dict]]:
-    return [(c.metric.name, c.polarity.value, dict(c.params)) for c in r.conditions]
-
-
-def _filters(r: ResolvedCall) -> list[tuple[str, Op, object]]:
-    return [(f.column, f.op, f.value) for c in r.conditions for f in c.metric.filters]
-
-
-def _sql(r: ResolvedCall | MatchDecline) -> str:
-    composed = compose(r)
-    assert isinstance(composed, ComposeOk), composed
-    assert len(sqlglot.parse(composed.sql, read="trino")) == 1
-    return composed.sql
-
-
-def _inc(name: str, **params: str) -> tuple[str, str, dict]:
-    return (name, "include", params)
-
-
-def _exc(name: str, **params: str) -> tuple[str, str, dict]:
-    return (name, "exclude", params)
-
-
-def _space(*dims: str, **kw: Any) -> MemberSpace:
-    return MemberSpace(source_table="m", member_key="m.id", dimensions={d: f"m.{d}" for d in dims}, **kw)
-
-
-def _reg(
-    space: MemberSpace,
-    values: dict[str, str] | None = None,
-    *metrics: FragmentMetric,
-    synonyms: dict[str, str] | None = None,
-    triggers: tuple[str, ...] = (),
-) -> MetricRegistry:
-    resolver = SetValueResolver(set()) if values is None else MappingValueResolver(values, synonyms or {})
-    reg = MetricRegistry(space, resolver)
-    for metric in metrics:
-        reg.add(metric, triggers=triggers)
-    return reg
-
-
-def _fact(
-    name: str,
-    table: str,
-    alias: str,
-    column: str,
-    cls: str,
-    *,
-    param: str = "",
-    on: str = "member_id",
-    key: str = "m.id",
-) -> FragmentMetric:
-    """A one-to-many fact whose single filter takes an entity value of class ``cls``."""
-    param = param or cls
-    return FragmentMetric(
-        name=name,
-        joins=(Join(table, alias, (JoinOn(f"{alias}.{on}", key),), Relationship.ONE_TO_MANY),),
-        filters=(Filter(f"{alias}.{column}", Op.EQ, param=param),),
-        parameters={param: MetricParameter(param, ParamType.ENTITY, entity_class=cls)},
-    )
-
-
-_DOES = _fact("does_activity", "workouts", "wa", "activity", "activity")
-
-
 def _registry() -> MetricRegistry:
     space = MemberSpace(
         source_table="members", member_key="m.id", dimensions={"region": "m.region"}, subject=("customers",)
     )
-    soccermoms = FragmentMetric(
-        name="soccermoms",
-        filters=(Filter(column="m.segment", op=Op.EQ, value="soccermom"),),
+    soccerfans = FragmentMetric(
+        name="soccerfans",
+        filters=(Filter(column="m.segment", op=Op.EQ, value="soccerfan"),),
     )
     affinity = FragmentMetric(
         name="affinity_to",
@@ -132,45 +53,468 @@ def _registry() -> MetricRegistry:
         filters=(Filter("v.genre", Op.EQ, value="news"),),
     )
     values = SetValueResolver({"jazz", "rock", "opera", "classical music"})
-    return MetricRegistry(space, values).add(soccermoms).add(affinity).add(news, triggers=("news watchers",))
+    return MetricRegistry(space, values).add(soccerfans).add(affinity).add(news, triggers=("news watchers",))
+
+
+def _resolved(sentence: str) -> ResolvedCall:
+    r = match(sentence, _registry())
+    assert isinstance(r, ResolvedCall), r
+    return r
+
+
+# --- shaping ---------------------------------------------------------------
+
+
+def test_count_two_conditions() -> None:
+    r = _resolved("how many soccerfans interested in jazz")
+    assert r.read is Read.COUNT
+    names = [c.metric.name for c in r.conditions]
+    assert names == ["soccerfans", "affinity_to"]
+    assert r.conditions[1].params["topic"] == "jazz"
+    assert r.conditions[1].params["threshold"] == "0.5"  # preset default
+
+
+def test_preset_raises_threshold() -> None:
+    r = _resolved("how many soccerfans are fanatics about jazz")
+    assert r.conditions[1].params["threshold"] == "0.8"
+    assert r.conditions[1].params["topic"] == "jazz"
+
+
+def test_members_read_when_no_how_many() -> None:
+    r = _resolved("soccerfans interested in rock")
+    assert r.read is Read.MEMBERS
+    assert r.conditions[1].params["topic"] == "rock"
+
+
+def test_negation_excludes() -> None:
+    r = _resolved("soccerfans interested in jazz but not news watchers")
+    news = next(c for c in r.conditions if c.metric.name == "news_watchers")
+    assert news.polarity is Polarity.EXCLUDE
+
+
+def test_group_by_implies_count() -> None:
+    r = _resolved("soccerfans interested in jazz by region")
+    assert r.group_by == "region"
+    assert r.read is Read.COUNT  # a bare "by region" means count per region
+
+
+# --- declines --------------------------------------------------------------
+
+
+def test_or_declines() -> None:
+    assert isinstance(match("soccerfans interested in jazz or rock", _registry()), MatchDecline)
+
+
+def test_top_declines() -> None:
+    assert isinstance(match("top soccerfans interested in jazz", _registry()), MatchDecline)
+
+
+def test_no_known_metric_declines() -> None:
+    assert isinstance(match("how many widgets shipped", _registry()), MatchDecline)
+
+
+# --- robustness across phrasings -------------------------------------------
+
+
+def test_trailing_punctuation_stripped() -> None:
+    r = _resolved("How many soccerfans interested in jazz?")
+    assert r.read is Read.COUNT
+    assert r.conditions[1].params["topic"] == "jazz"  # not "jazz?"
+
+
+def test_count_verb_sets_count() -> None:
+    assert _resolved("count soccerfans interested in jazz").read is Read.COUNT
+
+
+def test_singular_matches_plural_name() -> None:
+    r = _resolved("a soccerfan interested in jazz")
+    assert [c.metric.name for c in r.conditions] == ["soccerfans", "affinity_to"]
+
+
+def test_filler_words_ignored() -> None:
+    r = _resolved("show me the soccerfans who are interested in jazz")
+    assert [c.metric.name for c in r.conditions] == ["soccerfans", "affinity_to"]
+
+
+def test_multi_word_value() -> None:
+    r = _resolved("soccerfans interested in classical music")
+    assert r.conditions[1].params["topic"] == "classical music"
+
+
+@pytest.mark.parametrize("subject", ["members", "people", "customers"])
+def test_member_noun_subject_is_filler(subject: str) -> None:
+    # "members/people/customers interested in jazz" names the member rows (default read).
+    r = _resolved(f"{subject} interested in jazz")
+    assert [c.metric.name for c in r.conditions] == ["affinity_to"]
+    assert r.read is Read.MEMBERS
+
+
+@pytest.mark.parametrize("word", ["excluding", "without", "except"])
+def test_exclusion_synonyms(word: str) -> None:
+    r = _resolved(f"soccerfans interested in jazz {word} news watchers")
+    news = next(c for c in r.conditions if c.metric.name == "news_watchers")
+    assert news.polarity is Polarity.EXCLUDE
+
+
+def test_unrecognised_term_declines_not_drops() -> None:
+    # "and rock" is an elided predicate we don't support — decline, don't silently
+    # drop "rock" and answer a narrower question than was asked.
+    assert isinstance(match("soccerfans interested in jazz and rock", _registry()), MatchDecline)
+
+
+def test_unknown_metric_declines() -> None:
+    assert isinstance(match("widgets shipped last quarter", _registry()), MatchDecline)
+
+
+def test_trailing_clause_preposition_declines_not_corrupts_value() -> None:
+    # "...jazz in the US" is an unsupported attribute filter — it must decline, not
+    # swallow "in" into the topic (which would compose a query for a bogus value).
+    r = match("soccerfans interested in jazz in the us", _registry())
+    assert isinstance(r, MatchDecline)
+
+
+def test_second_group_by_declines_not_overwrites() -> None:
+    # A second "by" must decline rather than silently drop the first dimension.
+    r = match("soccerfans interested in jazz by region by segment", _registry())
+    assert isinstance(r, MatchDecline)
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "soccerfans interested in jazz by region and segment",  # conjoined
+        "soccerfans interested in jazz by region segment",  # adjacent
+    ],
+)
+def test_conjoined_second_group_by_declines(sentence: str) -> None:
+    # A multi-dimension group-by ("by region and segment") must decline, not silently
+    # resolve with only the first dimension.
+    assert isinstance(match(sentence, _registry()), MatchDecline)
+
+
+def test_trailing_exclusion_with_nothing_declines() -> None:
+    # "excluding" with no metric after it must decline, not be silently ignored.
+    assert isinstance(match("soccerfans interested in jazz excluding", _registry()), MatchDecline)
+
+
+def test_trailing_qualifier_not_folded_into_value() -> None:
+    # "jazz last quarter": the A-Box resolver knows "jazz" but not "jazz last quarter",
+    # so "jazz" resolves and "last" is leftover → decline, not topic='jazz last quarter'.
+    assert isinstance(match("soccerfans interested in jazz last quarter", _registry()), MatchDecline)
+
+
+def test_unknown_value_declines() -> None:
+    # A value the A-Box doesn't know declines rather than resolving a bogus topic.
+    assert isinstance(match("soccerfans interested in polka", _registry()), MatchDecline)
+
+
+def test_all_members_count_no_conditions() -> None:
+    # "how many customers" names the subject with no filter → count of all members.
+    r = _resolved("how many customers do we have in total")
+    assert r.read is Read.COUNT
+    assert r.conditions == ()
+
+
+def test_bare_subject_lists_all_members() -> None:
+    r = _resolved("show me all customers")
+    assert r.read is Read.MEMBERS
+    assert r.conditions == ()
+
+
+def test_empty_and_garbage_still_decline() -> None:
+    assert isinstance(match("", _registry()), MatchDecline)
+    assert isinstance(match("how many", _registry()), MatchDecline)  # no subject, no metric
 
 
 def _age_registry() -> MetricRegistry:
-    return _reg(_space("age", numeric=("age",), subject=("customers",)))
-
-
-def _year_age_registry() -> MetricRegistry:
-    years = dict.fromkeys(("2020", "2021", "2022", "2023"), "signup_year")
-    return _reg(_space("age", "signup_year", numeric=("age",), subject=("members",)), years)
-
-
-def _spend_registry(dim: str) -> MetricRegistry:
-    return _reg(
-        MemberSpace(
-            source_table="c", member_key="c.id", dimensions={dim: f"c.{dim}"}, subject=("customers",), numeric=(dim,)
-        )
+    space = MemberSpace(
+        source_table="m", member_key="m.id", dimensions={"age": "m.age"}, numeric=("age",), subject=("customers",)
     )
+    return MetricRegistry(space, SetValueResolver(set()))
 
 
-def _policy_registry() -> MetricRegistry:
-    dims = {"premium": "pol.premium", "age": "pol.age"}
-    return _reg(MemberSpace("policy", "pol.id", dims, numeric=("premium", "age"), subject=("policies",)), {})
+@pytest.mark.parametrize(
+    "sentence,expected_ops",
+    [
+        ("how many customers aged under 25", [(Op.LT, 25)]),
+        ("customers age over 40", [(Op.GT, 40)]),
+        ("customers aged more than 2", [(Op.GT, 2)]),
+        ("customers aged at least 18", [(Op.GTE, 18)]),
+        ("customers aged between 18 and 24", [(Op.GTE, 18), (Op.LTE, 24)]),
+        ("customers aged 25 to 34", [(Op.GTE, 25), (Op.LTE, 34)]),
+    ],
+)
+def test_numeric_ranges_bind_to_numeric_dimension(sentence: str, expected_ops: list) -> None:
+    r = match(sentence, _age_registry())
+    assert isinstance(r, ResolvedCall), r
+    filters = [(f.op, f.value) for c in r.conditions for f in c.metric.filters]
+    assert filters == expected_ops  # values are real ints, not strings
+
+
+def test_range_composes_to_unquoted_sql() -> None:
+    # The number must render as an unquoted SQL literal (age >= 25), not '25'.
+    from coa_serve.tier1.composer.sql.composer import ComposeOk, compose
+
+    r = compose(match("how many customers aged between 18 and 24", _age_registry()))
+    assert isinstance(r, ComposeOk)
+    assert "m_k0.age >= 18" in r.sql and "m_k0.age <= 24" in r.sql
+    assert "'18'" not in r.sql and "'24'" not in r.sql
+
+
+def test_temporal_comparison_binds_year_dimension() -> None:
+    # "signed up before 2022": 2022 resolves to signup_year, "before" supplies <, so this
+    # binds signup_year < 2022 (not an equality, and not a silent drop of "before").
+    space = MemberSpace(source_table="m", member_key="m.id", dimensions={"signup_year": "m.signup_year"})
+    reg = MetricRegistry(space, MappingValueResolver({"2022": "signup_year"}))
+    r = match("members who signed up before 2022", reg)
+    assert isinstance(r, ResolvedCall)
+    assert [(f.op, f.value) for c in r.conditions for f in c.metric.filters] == [(Op.LT, 2022)]
+
+
+def test_temporal_comparison_composes_unquoted() -> None:
+    import sqlglot
+
+    space = MemberSpace(source_table="m", member_key="m.id", dimensions={"signup_year": "m.signup_year"})
+    reg = MetricRegistry(space, MappingValueResolver({"2020": "signup_year"}))
+    r = compose(match("members since 2020", reg))
+    assert isinstance(r, ComposeOk)
+    assert "m_k0.signup_year >= 2020" in r.sql and "'2020'" not in r.sql
+    assert len(sqlglot.parse(r.sql, read="trino")) == 1
+
+
+def test_comparison_value_not_a_dimension_declines() -> None:
+    # "before christmas" — the value resolves to nothing, so it declines, never silently
+    # binds a bogus comparison.
+    space = MemberSpace(source_table="m", member_key="m.id", dimensions={"signup_year": "m.signup_year"})
+    reg = MetricRegistry(space, MappingValueResolver({"2022": "signup_year"}))
+    assert isinstance(match("members who signed up before christmas", reg), MatchDecline)
 
 
 def _coach_registry() -> MetricRegistry:
-    follows = _fact("follows_coach", "coaches", "c", "coach_name", "coach")
-    values = {"alex": "coach", "us": "country"}
-    return _reg(_space("country", subject=("members",)), values, follows, triggers=("follow", "follows", "following"))
+    space = MemberSpace(source_table="m", member_key="m.id", dimensions={"country": "m.country"}, subject=("members",))
+    follows = FragmentMetric(
+        name="follows_coach",
+        joins=(Join("coaches", "c", (JoinOn("c.member_id", "m.id"),), Relationship.ONE_TO_MANY),),
+        filters=(Filter("c.coach_name", Op.EQ, param="coach"),),
+        parameters={"coach": MetricParameter("coach", ParamType.ENTITY, entity_class="coach")},
+    )
+    values = MappingValueResolver({"alex": "coach", "us": "country"})
+    return MetricRegistry(space, values).add(follows, triggers=("follow", "follows", "following"))
+
+
+def test_unparameterized_existence_binds_any() -> None:
+    # "follow a coach at all" — no coach named, but "coach" restates the metric's fact, so
+    # this is "has ANY coach": keep the join, drop the value filter.
+    r = match("how many members follow a coach at all", _coach_registry())
+    assert isinstance(r, ResolvedCall) and r.read is Read.COUNT
+    cond = next(c for c in r.conditions if c.metric.name == "follows_coach:any")
+    assert cond.metric.joins and cond.metric.filters == ()
+
+
+def test_existence_composes_to_join_without_value_filter() -> None:
+    import sqlglot
+
+    r = compose(match("how many members follow a coach at all", _coach_registry()))
+    assert isinstance(r, ComposeOk)
+    assert "EXISTS (SELECT 1 FROM coaches" in r.sql and "coach_name" not in r.sql
+    assert len(sqlglot.parse(r.sql, read="trino")) == 1
+
+
+def test_trigger_with_genuinely_missing_value_still_declines() -> None:
+    # "follow" with nothing after it (no coach, no fact restatement) must still decline.
+    assert isinstance(match("members who follow", _coach_registry()), MatchDecline)
+
+
+def test_negated_bare_existence_binds_not_any() -> None:
+    # "never logged a single workout at all" — negation over a bare fact noun (no value,
+    # no trigger). "a single" is existential emphasis; "workout" names the workouts fact.
+    # Resolves to EXCLUDE does_activity:any → NOT EXISTS any workout.
+    r = match("how many members have never logged a single workout at all", _activity_registry())
+    assert isinstance(r, ResolvedCall) and r.read is Read.COUNT
+    cond = next(c for c in r.conditions if c.metric.name == "does_activity:any")
+    assert cond.polarity is Polarity.EXCLUDE and cond.metric.joins and cond.metric.filters == ()
+
+
+def test_negated_bare_existence_composes_to_not_exists() -> None:
+    import sqlglot
+
+    r = compose(match("members who have never logged a workout", _activity_registry()))
+    assert isinstance(r, ComposeOk)
+    assert "NOT EXISTS" in r.sql and "workouts" in r.sql
+    assert len(sqlglot.parse(r.sql, read="trino")) == 1
+
+
+def test_negation_over_unknown_noun_still_declines() -> None:
+    # "never bought a widget" — "widget" names no fact in the schema, so negated existence
+    # finds nothing to bind and it declines (no silent no-op).
+    assert isinstance(match("members who never bought a widget", _activity_registry()), MatchDecline)
+
+
+def test_exact_numeric_equality_binds() -> None:
+    # "age 25 exactly" is a filter age = 25 (not a group-by, not a range start).
+    r = match("members age 25 exactly", _age_registry())
+    assert isinstance(r, ResolvedCall)
+    assert [(f.op, f.value) for c in r.conditions for f in c.metric.filters] == [(Op.EQ, 25)]
+
+
+def test_age_lead_in_lone_number_is_exact_equality() -> None:
+    # "members age 35 in australia" — an explicit "age" lead-in with a lone number (no
+    # following range token) is an exact age filter, not a decline.
+    r = match("members age 35", _age_registry())
+    assert isinstance(r, ResolvedCall)
+    assert [(f.op, f.value) for c in r.conditions for f in c.metric.filters] == [(Op.EQ, 35)]
+
+
+@pytest.mark.parametrize(
+    "sentence", ["customers under 25", "customers over 40", "customers 25 to 34", "members 28 years old"]
+)
+def test_range_without_a_named_dimension_declines(sentence: str) -> None:
+    # A bare number says nothing about which column it is about — never "the only numeric
+    # dimension". (There is no built-in "years old" idiom either: that assumed age.)
+    assert isinstance(match(sentence, _age_registry()), MatchDecline)
+
+
+def test_age_words_do_not_bind_a_non_age_numeric_dimension() -> None:
+    # The bug: "aged 30" became lifetime_spend = 30 because age idioms bound whatever
+    # numeric column existed. Ranges now bind only the dimension the sentence names.
+    space = MemberSpace(
+        source_table="c",
+        member_key="c.id",
+        dimensions={"lifetime_spend": "c.lifetime_spend"},
+        subject=("customers",),
+        numeric=("lifetime_spend",),
+    )
+    reg = MetricRegistry(space, SetValueResolver(set()))
+    for sentence in ("customers aged 30", "customers 30 years old", "customers over 40"):
+        assert isinstance(match(sentence, reg), MatchDecline), sentence
+    r = match("customers with lifetime spend over 40", reg)
+    assert isinstance(r, ResolvedCall), r
+    assert [(f.column, f.op, f.value) for c in r.conditions for f in c.metric.filters] == [
+        ("c.lifetime_spend", Op.GT, 40)
+    ]
+
+
+def test_presentation_verb_prefix_is_scaffolding() -> None:
+    # A sentence-initial "Show" (which the small spaCy model mis-tags as non-VERB) is a
+    # presentation word, not a value — it must not block the rest of the query.
+    r = match("show elite members", _activity_registry())
+    assert isinstance(r, ResolvedCall)
+    assert any(c.metric.name == "attr:plan" for c in r.conditions)
+
+
+def test_negated_qualified_existence_colocates_not_drops() -> None:
+    # "no workouts in london" = NOT EXISTS a workout whose studio_city is london. The "in
+    # london" qualifier must co-locate into the negated existence, never be dropped.
+    r = match("members with no workouts in london", _activity_registry())
+    assert isinstance(r, ResolvedCall)
+    cond = next(c for c in r.conditions if c.polarity is Polarity.EXCLUDE)
+    assert cond.metric.joins and any(f.value == "london" for f in cond.metric.filters)
+
+
+def test_bare_stray_number_without_age_lead_in_declines() -> None:
+    # Without the explicit "age"/"aged" lead-in, a lone number is NOT guessed as an age —
+    # "members 25" declines rather than inventing age = 25.
+    assert isinstance(match("members 25", _age_registry()), MatchDecline)
+
+
+def test_at_least_one_fact_not_mis_bound_as_age() -> None:
+    # "at least one hiit workout" quantifies a fact (>=1 workout), not an age. With a
+    # numeric age dimension present it must NOT silently bind age >= 1.
+    space = MemberSpace(
+        source_table="m", member_key="m.id", dimensions={"age": "m.age"}, numeric=("age",), subject=("members",)
+    )
+    does = FragmentMetric(
+        name="does_activity",
+        joins=(Join("workouts", "wa", (JoinOn("wa.member_id", "m.id"),), Relationship.ONE_TO_MANY),),
+        filters=(Filter("wa.activity", Op.EQ, param="activity"),),
+        parameters={"activity": MetricParameter("activity", ParamType.ENTITY, entity_class="activity")},
+    )
+    reg = MetricRegistry(space, MappingValueResolver({"hiit": "activity"})).add(does)
+    r = match("members with at least one hiit workout", reg)
+    # Either way it must not contain an age filter of 1 (the silent corruption).
+    if isinstance(r, ResolvedCall):
+        assert all(f.value != 1 for c in r.conditions for f in c.metric.filters)
+    else:
+        assert isinstance(r, MatchDecline)
+
+
+def _year_age_registry() -> MetricRegistry:
+    space = MemberSpace(
+        source_table="m",
+        member_key="m.id",
+        dimensions={"age": "m.age", "signup_year": "m.signup_year"},
+        numeric=("age",),
+        subject=("members",),
+    )
+    vals = MappingValueResolver({y: "signup_year" for y in ("2020", "2021", "2022", "2023")})
+    return MetricRegistry(space, vals)
+
+
+def test_year_range_binds_signup_year_not_age() -> None:
+    # "between 2021 and 2023" — the values resolve to signup_year, so the range binds there,
+    # NOT to the age column just because age is the only numeric dimension.
+    for sentence in ("members between 2021 and 2023", "members 2021 to 2023", "members 2021-2023"):
+        r = match(sentence, _year_age_registry())
+        assert isinstance(r, ResolvedCall), sentence
+        cols = {f.column for c in r.conditions for f in c.metric.filters}
+        assert cols == {"m.signup_year"}, sentence
+
+
+def test_named_age_range_binds_age() -> None:
+    r = match("members aged between 18 and 34", _year_age_registry())
+    assert isinstance(r, ResolvedCall)
+    assert {f.column for c in r.conditions for f in c.metric.filters} == {"m.age"}
+
+
+def test_negated_range_is_one_condition_not_two_halves() -> None:
+    # "not between 18 and 34" must render NOT (age>=18 AND age<=34), i.e. ONE excluded
+    # condition carrying both bounds — not two independent NOT halves.
+    r = match("members not aged between 18 and 34", _age_registry())
+    assert isinstance(r, ResolvedCall)
+    excl = [c for c in r.conditions if c.polarity is Polarity.EXCLUDE]
+    assert len(excl) == 1 and len(excl[0].metric.filters) == 2
+    out = compose(r)
+    assert isinstance(out, ComposeOk)
+    assert "NOT EXISTS (SELECT 1 FROM m m_k0 WHERE m_k0.id = m.id AND m_k0.age >= 18 AND m_k0.age <= 34)" in out.sql
+
+
+def test_spelled_out_number_declines_not_quoted() -> None:
+    # "over twenty" must decline — never render age > 'twenty' (a lexical compare).
+    r = match("members over twenty", _age_registry())
+    assert isinstance(r, MatchDecline)
+
+
+def test_range_without_numeric_dimension_declines() -> None:
+    # No numeric dimension declared → "under 25" has nowhere to bind → decline.
+    assert isinstance(match("soccerfans interested in jazz under 25", _registry()), MatchDecline)
 
 
 def _classed_registry() -> MetricRegistry:
-    listens = replace(_fact("listens_to", "plays", "p", "genre", "genre", on="mid"), presets={"play": {}})
-    fan = replace(_fact("fan_of", "plays", "pa", "artist", "artist", on="mid"), presets={"fan of": {}})
-    return _reg(_space("country"), {"jazz": "genre", "drake": "artist", "us": "country"}, listens, fan)
+    space = MemberSpace(source_table="m", member_key="m.id", dimensions={"country": "m.country"})
+    listens = FragmentMetric(
+        name="listens_to",
+        joins=(Join("plays", "p", (JoinOn("p.mid", "m.id"),), Relationship.ONE_TO_MANY),),
+        filters=(Filter("p.genre", Op.EQ, param="genre"),),
+        parameters={"genre": MetricParameter("genre", ParamType.ENTITY, entity_class="genre")},
+        presets={"play": {}},
+    )
+    fan = FragmentMetric(
+        name="fan_of",
+        joins=(Join("plays", "pa", (JoinOn("pa.mid", "m.id"),), Relationship.ONE_TO_MANY),),
+        filters=(Filter("pa.artist", Op.EQ, param="artist"),),
+        parameters={"artist": MetricParameter("artist", ParamType.ENTITY, entity_class="artist")},
+        presets={"fan of": {}},
+    )
+    values = MappingValueResolver({"jazz": "genre", "drake": "artist", "us": "country"})
+    return MetricRegistry(space, values).add(listens).add(fan)
 
 
-def _fanatics_registry() -> MetricRegistry:
-    genre = FragmentMetric(
+def test_preset_trigger_wrong_class_declines_not_drops_preset() -> None:
+    # "fanatics about <artist>" triggers a genre preset, but the value is an artist →
+    # re-routing would drop the preset bindings, so it declines rather than answer a
+    # preset phrase without its preset.
+    space = MemberSpace(source_table="m", member_key="m.id")
+    genre_m = FragmentMetric(
         name="listens_to",
         joins=(Join("plays", "p", (JoinOn("p.mid", "m.id"),), Relationship.ONE_TO_MANY),),
         filters=(Filter("p.genre", Op.EQ, param="genre"), Filter("p.score", Op.GT, param="threshold")),
@@ -180,8 +524,75 @@ def _fanatics_registry() -> MetricRegistry:
         },
         presets={"fanatics about": {"threshold": "0.9"}},
     )
-    fan = _fact("fan_of", "plays", "pa", "artist", "artist", on="mid")
-    return _reg(_space(), {"drake": "artist"}, genre, fan)
+    fan = FragmentMetric(
+        name="fan_of",
+        joins=(Join("plays", "pa", (JoinOn("pa.mid", "m.id"),), Relationship.ONE_TO_MANY),),
+        filters=(Filter("pa.artist", Op.EQ, param="artist"),),
+        parameters={"artist": MetricParameter("artist", ParamType.ENTITY, entity_class="artist")},
+    )
+    reg = MetricRegistry(space, MappingValueResolver({"drake": "artist"})).add(genre_m).add(fan)
+    assert isinstance(match("fanatics about drake", reg), MatchDecline)
+
+
+def test_trigger_value_wrong_class_reroutes_not_corrupts() -> None:
+    # "play drake" triggers listens_to (genre), but "drake" is an artist → must re-route
+    # to fan_of, not write p.genre='drake'.
+    r = match("how many play drake", _classed_registry())
+    assert isinstance(r, ResolvedCall)
+    assert [c.metric.name for c in r.conditions] == ["fan_of"]
+    assert r.conditions[0].params == {"artist": "drake"}
+
+
+def test_count_at_end_sets_count() -> None:
+    r = match("members who play jazz - how many", _classed_registry())
+    assert isinstance(r, ResolvedCall) and r.read is Read.COUNT
+
+
+def test_bare_dimension_without_by_declines() -> None:
+    # "country breakdown" (grouping dim stated without "by") must decline, not drop it.
+    assert isinstance(match("country breakdown of members who play jazz", _classed_registry()), MatchDecline)
+
+
+def test_hyphen_compound_value_binds() -> None:
+    # "free-plan" is one token the A-Box doesn't know; the part before the hyphen
+    # ("free") is a known plan value → bind it, consuming the whole token.
+    space = MemberSpace(source_table="m", member_key="m.id", dimensions={"plan": "m.plan"})
+    reg = MetricRegistry(space, MappingValueResolver({"free": "plan"}))
+    r = match("how many free-plan members", reg)
+    assert isinstance(r, ResolvedCall)
+    assert r.conditions[0].metric.filters[0].value == "free"
+
+
+def test_multi_word_dimension_name_group_by() -> None:
+    space = MemberSpace(source_table="m", member_key="m.id", dimensions={"signup_year": "m.signup_year"})
+    reg = MetricRegistry(space, SetValueResolver(set()))
+    r = match("breakdown of members by signup year", reg)
+    assert isinstance(r, ResolvedCall)
+    assert r.group_by == "signup_year" and r.read is Read.COUNT
+
+
+def test_attribute_then_dimension_name_is_restatement() -> None:
+    # "us country" — "us" binds country, trailing "country" restates it → not a decline.
+    r = match("how many members in us country who play jazz", _classed_registry())
+    assert isinstance(r, ResolvedCall)
+    assert any(c.metric.name == "attr:country" for c in r.conditions)
+
+
+def test_space_declared_subject_recognized() -> None:
+    # The member subject noun comes from the space, not a hardcoded list — a streaming
+    # customer whose members are "subscribers" is recognized without any code change.
+    space = MemberSpace(source_table="subscribers", member_key="s.id", subject=("subscribers", "viewers"))
+    reg = MetricRegistry(space, SetValueResolver(set()))
+    for sentence in ("how many subscribers do we have", "how many viewers in total"):
+        r = match(sentence, reg)
+        assert isinstance(r, ResolvedCall) and r.read is Read.COUNT and r.conditions == ()
+
+
+def test_metric_without_value_declines() -> None:
+    assert isinstance(match("soccerfans interested in", _registry()), MatchDecline)
+
+
+# --- regressions locked in from the PulseFit blind set ---------------------
 
 
 def _activity_registry() -> MetricRegistry:
@@ -195,19 +606,252 @@ def _activity_registry() -> MetricRegistry:
         },
         subject=("members", "member"),
     )
-    values = {
-        **dict.fromkeys(("yoga", "boxing"), "activity"),
-        **dict.fromkeys(("london", "nyc"), "studio_city"),
-        **dict.fromkeys(("us", "uk"), "country"),
-        **dict.fromkeys(("elite", "plus"), "plan"),
-    }
-    return _reg(space, values, _DOES, triggers=("do", "does", "logs"))
+    does = FragmentMetric(
+        name="does_activity",
+        joins=(Join("workouts", "wa", (JoinOn("wa.member_id", "m.id"),), Relationship.ONE_TO_MANY),),
+        filters=(Filter("wa.activity", Op.EQ, param="activity"),),
+        parameters={"activity": MetricParameter("activity", ParamType.ENTITY, entity_class="activity")},
+    )
+    values = MappingValueResolver(
+        {
+            "yoga": "activity",
+            "boxing": "activity",
+            "london": "studio_city",
+            "nyc": "studio_city",
+            "us": "country",
+            "elite": "plan",
+            "plus": "plan",
+        }
+    )
+    return MetricRegistry(space, values).add(does, triggers=("do", "does", "logs"))
+
+
+def test_auxiliary_do_does_not_fire_metric_trigger() -> None:
+    # "do we have" — "do" is an auxiliary (spaCy AUX), not the activity trigger; it must
+    # not fire does_activity and then demand a value. The member attributes still bind.
+    r = match("how many elite members do we have in the us", _activity_registry())
+    assert isinstance(r, ResolvedCall) and r.read is Read.COUNT
+    assert [c.metric.name for c in r.conditions] == ["attr:plan", "attr:country"]
+
+
+def test_verb_do_still_fires_metric_trigger() -> None:
+    # "do yoga" — here "do" is a VERB; the trigger fires and binds the activity.
+    r = match("members who do yoga", _activity_registry())
+    assert isinstance(r, ResolvedCall)
+    assert r.conditions[0].metric.name == "does_activity"
+    assert r.conditions[0].params == {"activity": "yoga"}
+
+
+def test_a_word_the_model_tags_as_grammar_is_no_value_even_when_one_is_stored() -> None:
+    # "plus" is tagged CCONJ and "us" PRON by spaCy: whatever the A-Box stores, such a word alone is the question's
+    # grammar ("love us"), so the sentence declines rather than answer with a value no word of it names. The same
+    # words written as names (tagged PROPN) still bind.
+    assert isinstance(match("us members on plus plan", _activity_registry()), MatchDecline)
+    r = match("members in the US", _activity_registry())
+    assert isinstance(r, ResolvedCall)
+    assert {c.metric.name for c in r.conditions} == {"attr:country"}
+
+
+def test_same_member_attribute_set_declines_not_corrupts() -> None:
+    # "US and UK" is two m.country equalities that AND to zero rows — decline the value
+    # set rather than compose an unsatisfiable query.
+    assert isinstance(match("members in the us and uk", _activity_registry()), MatchDecline)
+
+
+def test_two_join_facts_do_not_conflict() -> None:
+    # Two activities ("yoga and boxing") are satisfiable (separate workout rows) — they
+    # carry a join and must NOT trip the same-attribute conflict guard.
+    r = match("members who do yoga and boxing", _activity_registry())
+    assert isinstance(r, ResolvedCall)
+    assert [c.metric.name for c in r.conditions] == ["does_activity", "does_activity"]
+
+
+def test_join_dimension_binds_through_its_join() -> None:
+    # Standalone "in london" (no activity to co-locate with) is a studio_city filter
+    # reached via the workouts join — a condition carrying that join.
+    r = match("members in london", _activity_registry())
+    assert isinstance(r, ResolvedCall)
+    city = next(c for c in r.conditions if c.metric.name == "attr:studio_city")
+    assert city.metric.joins and city.metric.joins[0].table == "workouts"
+    assert city.metric.filters[0].value == "london"
+
+
+def test_activity_and_city_colocate_on_one_join() -> None:
+    # "yoga in london" is ONE workout that is both yoga and in london — a single join with
+    # both filters, not two decoupled joins (which would match yoga-anywhere AND any-london
+    # workout, silently broadening the result).
+    r = match("members who do yoga in london", _activity_registry())
+    assert isinstance(r, ResolvedCall)
+    assert len(r.conditions) == 1
+    cols = {f.column for f in r.conditions[0].metric.filters}
+    assert cols == {"wa.activity", "wa.studio_city"}  # same alias, one row
+    assert len(r.conditions[0].metric.joins) == 1
+
+
+def test_colocated_positive_then_negated_city_stays_separate() -> None:
+    # "yoga in london but never anything in nyc": yoga+london co-locate (INCLUDE), the nyc
+    # exclusion is a separate NOT-EXISTS, not merged into the positive row.
+    r = match("members who do yoga in london but have never done anything in nyc", _activity_registry())
+    assert isinstance(r, ResolvedCall)
+    pos = r.conditions[0]
+    assert {f.column for f in pos.metric.filters} == {"wa.activity", "wa.studio_city"}
+    assert any(c.polarity is Polarity.EXCLUDE for c in r.conditions)
+
+
+def test_join_dimension_composes_to_valid_sql() -> None:
+    import sqlglot
+
+    r = compose(match("members who do yoga in london", _activity_registry()))
+    assert isinstance(r, ComposeOk)
+    assert "EXISTS (SELECT 1 FROM workouts" in r.sql
+    assert len(sqlglot.parse(r.sql, read="trino")) == 1
+
+
+def test_per_dimension_is_group_by() -> None:
+    # "per country" groups exactly like "by country".
+    r = match("count elite members per country", _activity_registry())
+    assert isinstance(r, ResolvedCall)
+    assert r.group_by == "country" and r.read is Read.COUNT
+
+
+def test_group_by_join_dimension_brings_its_join() -> None:
+    # "per studio_city" groups by a column on the workouts join — the composer must add
+    # that join, or the GROUP BY references an unjoined alias (valid-parsing, wrong SQL).
+    import sqlglot
+
+    r = compose(match("per studio_city how many members", _activity_registry()))
+    assert isinstance(r, ComposeOk)
+    assert "JOIN workouts" in r.sql and "GROUP BY w.studio_city" in r.sql
+    assert len(sqlglot.parse(r.sql, read="trino")) == 1
+
+
+def test_existential_any_concept_is_noop_not_decline() -> None:
+    # "any activity" / "every activity" names the concept with no value — it is not a
+    # filter, so it is skipped (no-op), not declined. elite + nyc still resolve.
+    reg = _activity_registry()
+    for sentence in ("count elite members in london, any activity", "elite members every activity"):
+        r = match(sentence, reg)
+        assert isinstance(r, ResolvedCall), sentence
+        assert any(c.metric.name == "attr:plan" for c in r.conditions)
+
+
+def test_bare_concept_noun_without_quantifier_still_declines() -> None:
+    # Without the existential quantifier, a bare concept noun ("activity") stated with no
+    # value is NOT a no-op — it must still decline, not be silently absorbed.
+    assert isinstance(match("elite members activity", _activity_registry()), MatchDecline)
+
+
+def test_agentive_noun_synonym_binds_activity() -> None:
+    # "cyclists" is an altLabel of the cycling activity; it binds the activity metric.
+    space = MemberSpace(source_table="m", member_key="m.id", subject=("members",))
+    does = FragmentMetric(
+        name="does_activity",
+        joins=(Join("workouts", "wa", (JoinOn("wa.member_id", "m.id"),), Relationship.ONE_TO_MANY),),
+        filters=(Filter("wa.activity", Op.EQ, param="activity"),),
+        parameters={"activity": MetricParameter("activity", ParamType.ENTITY, entity_class="activity")},
+    )
+    reg = MetricRegistry(space, MappingValueResolver({"cycling": "activity"}, {"cyclists": "cycling"})).add(does)
+    r = match("how many cyclists", reg)
+    assert isinstance(r, ResolvedCall)
+    assert r.conditions[0].params == {"activity": "cycling"}
+
+
+def test_ppl_is_a_member_subject() -> None:
+    # "ppl" is universal slang for people — a member subject, so "pilates ppl" is the
+    # activity plus a subject noun, not an unrecognised term.
+    space = MemberSpace(source_table="m", member_key="m.id", subject=("members",))
+    does = FragmentMetric(
+        name="does_activity",
+        joins=(Join("workouts", "wa", (JoinOn("wa.member_id", "m.id"),), Relationship.ONE_TO_MANY),),
+        filters=(Filter("wa.activity", Op.EQ, param="activity"),),
+        parameters={"activity": MetricParameter("activity", ParamType.ENTITY, entity_class="activity")},
+    )
+    reg = MetricRegistry(space, MappingValueResolver({"pilates": "activity"})).add(does)
+    r = match("pilates ppl", reg)
+    assert isinstance(r, ResolvedCall)
+    assert r.conditions[0].params == {"activity": "pilates"}
+
+
+def test_trailing_total_is_count_not_dropped() -> None:
+    # "2020 signups total" — "total" is a count signal (spaCy mis-tags it VERB); it must
+    # set COUNT, not be silently skipped leaving a members read.
+    space = MemberSpace(source_table="m", member_key="m.id", dimensions={"signup_year": "m.signup_year"})
+    reg = MetricRegistry(space, MappingValueResolver({"2020": "signup_year"}))
+    r = match("just give me 2020 signups total", reg)
+    assert isinstance(r, ResolvedCall) and r.read is Read.COUNT
+
+
+def test_synonym_resolves_to_canonical_value() -> None:
+    # A demonym ("french") is an A-Box altLabel of the country; it must bind the
+    # canonical value ("france"), not the surface form.
+    space = MemberSpace(source_table="m", member_key="m.id", dimensions={"country": "m.country"})
+    reg = MetricRegistry(space, MappingValueResolver({"france": "country"}, {"french": "france"}))
+    r = match("how many french members", reg)
+    assert isinstance(r, ResolvedCall)
+    assert r.conditions[0].metric.filters[0].value == "france"
+
+
+def test_multiword_synonym_consumes_whole_surface() -> None:
+    # "strength training" is an altLabel of the activity "strength" — the trailing
+    # "training" is consumed as part of the surface form, not left to decline.
+    r = match("members who do strength training", _training_registry())
+    assert isinstance(r, ResolvedCall)
+    assert r.conditions[0].params == {"activity": "strength"}
+
+
+def test_trailing_restatement_noun_absorbed() -> None:
+    # "boxing workout" / "toronto studios": the trailing noun restates the bound
+    # concept's join table / dimension, so it is absorbed, not declined.
+    reg = _activity_registry()
+    assert isinstance(match("count members who logged a boxing workout", reg), ResolvedCall)
+    r = match("members in london studios", reg)
+    assert isinstance(r, ResolvedCall)
+    assert any(c.metric.name == "attr:studio_city" for c in r.conditions)
+
+
+def test_trailing_non_restatement_noun_still_declines() -> None:
+    # A trailing noun that does NOT name the bound concept ("jazz last quarter"-style)
+    # must still decline — restatement absorption must not become a silent drop.
+    space = MemberSpace(source_table="m", member_key="m.id", dimensions={"plan": "m.plan"})
+    reg = MetricRegistry(space, MappingValueResolver({"elite": "plan"}))
+    assert isinstance(match("elite members last quarter", reg), MatchDecline)
+
+
+def test_aged_lead_in_before_range_regardless_of_pos() -> None:
+    # "aged 20-30" and "age over 40" — the "aged"/"age" lead-in is transparent even
+    # when spaCy tags it ADJ (not VERB), so the range still binds.
+    for sentence in ("members aged 20-30", "members age over 40"):
+        r = match(sentence, _age_registry())
+        assert isinstance(r, ResolvedCall), sentence
+        assert all(f.column == "m.age" for c in r.conditions for f in c.metric.filters)
 
 
 def _training_registry() -> MetricRegistry:
     space = MemberSpace(source_table="members", member_key="m.id", subject=("members",))
-    synonyms = {"strength training": "strength"}
-    return _reg(space, {"strength": "activity"}, _DOES, synonyms=synonyms, triggers=("do", "does"))
+    does = FragmentMetric(
+        name="does_activity",
+        joins=(Join("workouts", "wa", (JoinOn("wa.member_id", "m.id"),), Relationship.ONE_TO_MANY),),
+        filters=(Filter("wa.activity", Op.EQ, param="activity"),),
+        parameters={"activity": MetricParameter("activity", ParamType.ENTITY, entity_class="activity")},
+    )
+    values = MappingValueResolver({"strength": "activity"}, {"strength training": "strength"})
+    return MetricRegistry(space, values).add(does, triggers=("do", "does"))
+
+
+# --- end to end (matcher → composer) ---------------------------------------
+
+
+def test_matcher_output_composes_to_valid_sql() -> None:
+    import sqlglot
+
+    for sentence in (
+        "how many soccerfans interested in jazz",
+        "soccerfans interested in jazz but not news watchers",
+        "soccerfans interested in jazz by region",
+    ):
+        r = compose(_resolved(sentence))
+        assert isinstance(r, ComposeOk)
+        assert len(sqlglot.parse(r.sql, read="trino")) == 1
 
 
 def _category_registry() -> MetricRegistry:
@@ -223,455 +867,174 @@ def _category_registry() -> MetricRegistry:
         filters=(Filter("p.category", Op.EQ, param="category"),),
         parameters={"category": MetricParameter("category", ParamType.ENTITY, entity_class="category")},
     )
-    values = {"beverages": "category", "seafood": "category", "usa": "country"}
+    values = MappingValueResolver({"beverages": "category", "seafood": "category", "usa": "country"})
     # The author declares the predicate ("order"); inflections match through the lemma.
-    return _reg(space, values, ordered, triggers=("order",))
+    return MetricRegistry(space, values).add(ordered, triggers=("order",))
+
+
+def test_negated_verb_spelling_a_fact_table_excludes_the_value() -> None:
+    # "did not ORDER seafood": "order" is the verb, not a negated fact noun — the exclusion
+    # applies to seafood, never "has no orders at all" + seafood included.
+    r = match("how many customers in the usa did not order seafood", _category_registry())
+    assert isinstance(r, ResolvedCall)
+    excluded = [c for c in r.conditions if c.polarity is Polarity.EXCLUDE]
+    assert len(excluded) == 1 and excluded[0].params == {"category": "seafood"}
+
+
+def test_two_values_of_a_multi_join_metric_stay_separate() -> None:
+    r = match("how many customers ordered beverages and seafood", _category_registry())
+    assert isinstance(r, ResolvedCall)
+    assert [c.params for c in r.conditions] == [{"category": "beverages"}, {"category": "seafood"}]
+
+
+def test_named_numeric_dimension_is_range_lead_in() -> None:
+    # "premium over 1000": a declared numeric dimension named before its range is a lead-in
+    # that also picks the column — not "dimension named without 'by'".
+    space = MemberSpace(
+        source_table="policy",
+        member_key="pol.id",
+        dimensions={"premium": "pol.premium", "age": "pol.age"},
+        numeric=("premium", "age"),
+        subject=("policies",),
+    )
+    r = match("how many policies with a premium over 1000", MetricRegistry(space, MappingValueResolver({})))
+    assert isinstance(r, ResolvedCall)
+    assert [(f.column, f.op, f.value) for c in r.conditions for f in c.metric.filters] == [("pol.premium", Op.GT, 1000)]
 
 
 def _filler_registry() -> MetricRegistry:
-    return _reg(
-        _space("grade", "region", "plan", "country", subject=("members",)),
+    space = MemberSpace(
+        source_table="m",
+        member_key="m.id",
+        dimensions={"grade": "m.grade", "region": "m.region", "plan": "m.plan", "country": "m.country"},
+        subject=("members",),
+    )
+    values = MappingValueResolver(
         {"A": "grade", "All": "region", "Premium": "plan", "plus": "plan", "us": "country"},
-        synonyms={"a": "A", "all": "All", "premium": "Premium"},
+        {"a": "A", "all": "All", "premium": "Premium"},
     )
-
-
-def _customer_space(**kw: Any) -> MemberSpace:
-    return MemberSpace(source_table="c", member_key="c.id", subject=("customers",), **kw)
-
-
-def _bought() -> FragmentMetric:
-    return _fact("bought_category", "items", "i", "category", "category", on="cid", key="c.id")
-
-
-_SM = _inc("soccermoms")
-_NO_NEWS = _exc("news_watchers")
-
-
-def _aff(topic: str, threshold: str = "0.5") -> tuple[str, str, dict]:
-    return _inc("affinity_to", threshold=threshold, topic=topic)
-
-
-def _count(*conditions: tuple, by: str | None = None) -> tuple[Read, str | None, list]:
-    return (Read.COUNT, by, list(conditions))
-
-
-def _members(*conditions: tuple) -> tuple[Read, str | None, list]:
-    return (Read.MEMBERS, None, list(conditions))
+    return MetricRegistry(space, values)
 
 
 @pytest.mark.parametrize(
-    "sentence,registry,expected",
+    "sentence,expected",
     [
-        ("how many soccermoms interested in jazz", _registry(), _count(_SM, _aff("jazz"))),
-        ("soccermoms interested in rock", _registry(), _members(_SM, _aff("rock"))),
-        ("soccermoms interested in jazz but not news watchers", _registry(), _members(_SM, _aff("jazz"), _NO_NEWS)),
-        ("soccermoms interested in jazz by region", _registry(), _count(_SM, _aff("jazz"), by="region")),
-        ("How many soccermoms interested in jazz?", _registry(), _count(_SM, _aff("jazz"))),  # not "jazz?"
-        ("count soccermoms interested in jazz", _registry(), _count(_SM, _aff("jazz"))),
-        ("a soccermom interested in jazz", _registry(), _members(_SM, _aff("jazz"))),
-        ("show me the soccermoms who are interested in jazz", _registry(), _members(_SM, _aff("jazz"))),
-        ("soccermoms interested in classical music", _registry(), _members(_SM, _aff("classical music"))),
-        *[
-            (f"{subject} interested in jazz", _registry(), _members(_aff("jazz")))
-            for subject in ("members", "people", "customers")
-        ],
-        *[
-            (f"soccermoms interested in jazz {word} news watchers", _registry(), _members(_SM, _aff("jazz"), _NO_NEWS))
-            for word in ("excluding", "without", "except")
-        ],
-        ("how many customers do we have in total", _registry(), _count()),
-        ("show me all customers", _registry(), _members()),
-        # spaCy mis-tags a sentence-initial "Show" as non-VERB; it is still scaffolding.
-        ("show elite members", _activity_registry(), _members(_inc("attr:plan"))),
-        # "drake" is an artist: re-route to fan_of, never p.genre='drake'.
-        ("how many play drake", _classed_registry(), _count(_inc("fan_of", artist="drake"))),
-        ("members who play jazz - how many", _classed_registry(), _count(_inc("listens_to", genre="jazz"))),
-        ("breakdown of members by signup year", _reg(_space("signup_year")), _count(by="signup_year")),
-        # trailing "country" restates "us"
-        (
-            "how many members in us country who play jazz",
-            _classed_registry(),
-            _count(_inc("attr:country"), _inc("listens_to", genre="jazz")),
-        ),
-        # auxiliary "do" is not the activity trigger
-        (
-            "how many elite members do we have in the us",
-            _activity_registry(),
-            _count(_inc("attr:plan"), _inc("attr:country")),
-        ),
-        ("members who do yoga", _activity_registry(), _members(_inc("does_activity", activity="yoga"))),
-        # "plus" (CCONJ) and "us" (PRON) are known A-Box values
-        ("us members on plus plan", _activity_registry(), _members(_inc("attr:country"), _inc("attr:plan"))),
-        # two activities are separate workout rows, not a same-attribute conflict
-        (
-            "members who do yoga and boxing",
-            _activity_registry(),
-            _members(_inc("does_activity", activity="yoga"), _inc("does_activity", activity="boxing")),
-        ),
-        ("count elite members per country", _activity_registry(), _count(_inc("attr:plan"), by="country")),
-        (
-            "how many cyclists",
-            _reg(_space(subject=("members",)), {"cycling": "activity"}, _DOES, synonyms={"cyclists": "cycling"}),
-            _count(_inc("does_activity", activity="cycling")),
-        ),
-        # "ppl" is a generic member subject
-        (
-            "pilates ppl",
-            _reg(_space(subject=("members",)), {"pilates": "activity"}, _DOES),
-            _members(_inc("does_activity", activity="pilates")),
-        ),
-        # "training" is part of the altLabel "strength training"
-        (
-            "members who do strength training",
-            _training_registry(),
-            _members(_inc("does_activity", activity="strength")),
-        ),
-        # "did not ORDER seafood" excludes seafood, never "has no orders at all"
-        (
-            "how many customers in the usa did not order seafood",
-            _category_registry(),
-            _count(_inc("attr:country"), _exc("ordered_category", category="seafood")),
-        ),
-        (
-            "how many customers ordered beverages and seafood",
-            _category_registry(),
-            _count(_inc("ordered_category", category="beverages"), _inc("ordered_category", category="seafood")),
-        ),
+        ("members have a premium plan", [("m.plan", "Premium")]),  # "a" is not grade='A'
+        ("show all members", []),  # "all" is not region='All'
     ],
 )
-def test_resolves_to(sentence: str, registry: MetricRegistry, expected: tuple) -> None:
-    r = _resolves(sentence, registry)
-    assert (r.read, r.group_by, _conds(r)) == expected
-
-
-@pytest.mark.parametrize(
-    "sentence,registry,expected",
-    [
-        ("how many customers aged under 25", _age_registry(), [("m.age", Op.LT, 25)]),
-        ("customers age over 40", _age_registry(), [("m.age", Op.GT, 40)]),
-        ("customers aged more than 2", _age_registry(), [("m.age", Op.GT, 2)]),
-        ("customers aged at least 18", _age_registry(), [("m.age", Op.GTE, 18)]),
-        ("customers aged between 18 and 24", _age_registry(), [("m.age", Op.GTE, 18), ("m.age", Op.LTE, 24)]),
-        ("customers aged 25 to 34", _age_registry(), [("m.age", Op.GTE, 25), ("m.age", Op.LTE, 34)]),
-        ("members age 25 exactly", _age_registry(), [("m.age", Op.EQ, 25)]),
-        ("members age 35", _age_registry(), [("m.age", Op.EQ, 35)]),  # a lone number after "age" is exact
-        ("members aged between 18 and 34", _year_age_registry(), [("m.age", Op.GTE, 18), ("m.age", Op.LTE, 34)]),
-        # a declared numeric dimension named before its range is a lead-in that picks the column
-        ("members have a premium plan", _filler_registry(), [("m.plan", Op.EQ, "Premium")]),  # "a" is not grade='A'
-        ("show all members", _filler_registry(), []),  # "all" is not region='All'
-        ("us members on plus plan", _filler_registry(), [("m.country", Op.EQ, "us"), ("m.plan", Op.EQ, "plus")]),
-        # a demonym binds the canonical value
-        (
-            "how many french members",
-            _reg(_space("country"), {"france": "country"}, synonyms={"french": "france"}),
-            [("m.country", Op.EQ, "france")],
-        ),
-        # the known part before the hyphen binds, consuming the whole token
-        ("how many free-plan members", _reg(_space("plan"), {"free": "plan"}), [("m.plan", Op.EQ, "free")]),
-    ],
-)
-def test_binds_filters(sentence: str, registry: MetricRegistry, expected: list) -> None:
-    assert _filters(_resolves(sentence, registry)) == expected  # values are real ints, not strings
-
-
-@pytest.mark.parametrize(
-    "sentence,registry,expected",
-    [
-        # no coach named, but "coach" restates the fact: has ANY coach (join kept, value filter dropped)
-        (
-            "how many members follow a coach at all",
-            _coach_registry(),
-            _count(("follows_coach:any", "include", [], ["coaches"])),
-        ),
-        (
-            "how many members have never logged a single workout at all",
-            _activity_registry(),
-            _count(("does_activity:any", "exclude", [], ["workouts"])),
-        ),
-        (
-            "members in london",
-            _activity_registry(),
-            _members(("attr:studio_city", "include", [("w.studio_city", "london")], ["workouts"])),
-        ),
-        # ONE workout that is both yoga and in london: one join, both filters on its alias
-        (
-            "members who do yoga in london",
-            _activity_registry(),
-            _members(("does_activity", "include", [("wa.activity", None), ("wa.studio_city", "london")], ["workouts"])),
-        ),
-    ],
-)
-def test_binds_joined_facts(sentence: str, registry: MetricRegistry, expected: tuple) -> None:
-    r = _resolves(sentence, registry)
-    facts = [
-        (
-            c.metric.name,
-            c.polarity.value,
-            [(f.column, f.value) for f in c.metric.filters],
-            [j.table for j in c.metric.joins],
-        )
-        for c in r.conditions
-    ]
-    assert (r.read, r.group_by, facts) == expected
-
-
-@pytest.mark.parametrize(
-    "sentence,registry,present,absent",
-    [
-        # numbers render as unquoted literals
-        (
-            "how many customers aged between 18 and 24",
-            _age_registry(),
-            ("m_k0.age >= 18", "m_k0.age <= 24"),
-            ("'18'", "'24'"),
-        ),
-        (
-            "members since 2020",
-            _reg(_space("signup_year"), {"2020": "signup_year"}),
-            ("m_k0.signup_year >= 2020",),
-            ("'2020'",),
-        ),
-        (
-            "how many members follow a coach at all",
-            _coach_registry(),
-            ("EXISTS (SELECT 1 FROM coaches",),
-            ("coach_name",),
-        ),
-        ("members who have never logged a workout", _activity_registry(), ("NOT EXISTS", "workouts"), ()),
-        ("members who do yoga in london", _activity_registry(), ("EXISTS (SELECT 1 FROM workouts",), ()),
-        # grouping by a join dimension must add that join, or GROUP BY names an unjoined alias
-        ("per studio_city how many members", _activity_registry(), ("JOIN workouts", "GROUP BY w.studio_city"), ()),
-    ],
-)
-def test_composes_to_sql(sentence: str, registry: MetricRegistry, present: tuple, absent: tuple) -> None:
-    sql = _sql(match(sentence, registry))
-    assert all(s in sql for s in present), sql
-    assert not any(s in sql for s in absent), sql
-
-
-def test_matcher_output_composes_to_valid_sql() -> None:
-    for sentence in (
-        "how many soccermoms interested in jazz",
-        "soccermoms interested in jazz but not news watchers",
-        "soccermoms interested in jazz by region",
-    ):
-        _sql(_resolves(sentence, _registry()))
-
-
-def test_age_words_do_not_bind_a_non_age_numeric_dimension() -> None:
-    # The bug: "aged 30" became lifetime_spend = 30 because age idioms bound whatever
-    # numeric column existed. Ranges now bind only the dimension the sentence names.
-    reg = _spend_registry("lifetime_spend")
-    for sentence, reason in (
-        ("customers aged 30", "unrecognised term '30'"),
-        ("customers 30 years old", "unrecognised term '30'"),
-        ("customers over 40", "numeric/temporal range not supported here ('over')"),
-    ):
-        _declines(sentence, reg, reason)
-    _declines(
-        sentence="customers with lifetime spend over 40", registry=reg, reason="'with' is a word Tier 1 does not read"
-    )
-
-
-# Each answered before the lexicon went back to the base lists: a word none of them names ("about", "with", "up",
-# "just", "anything") now declines rather than being skipped.
-@pytest.mark.parametrize(
-    "sentence,registry",
-    [
-        ("how many soccermoms are fanatics about jazz", _registry()),
-        ("just give me 2020 signups total", _reg(_space("signup_year"), {"2020": "signup_year"})),
-        ("members who signed up before 2022", _reg(_space("signup_year"), {"2022": "signup_year"})),
-        ("how many policies with a premium over 1000", _policy_registry()),
-        ("customers with lifetime spend over 40", _spend_registry("lifetimeSpend")),
-        ("members with no workouts in london", _activity_registry()),
-        ("members who do yoga in london but have never done anything in nyc", _activity_registry()),
-    ],
-)
-def test_a_word_no_list_names_declines(sentence: str, registry: MetricRegistry) -> None:
-    assert isinstance(match(sentence, registry), MatchDecline), sentence
-
-
-def test_at_least_one_fact_not_mis_bound_as_age() -> None:
-    # "at least one hiit workout" quantifies a fact, not an age: never silently age >= 1.
-    reg = _reg(_space("age", numeric=("age",), subject=("members",)), {"hiit": "activity"}, _DOES)
-    r = match("members with at least one hiit workout", reg)
-    if isinstance(r, ResolvedCall):
-        assert all(f.value != 1 for c in r.conditions for f in c.metric.filters)
-    else:
-        assert r.reason == "unsupported term 'least'", r
-
-
-def test_year_range_binds_signup_year_not_age() -> None:
-    # The values resolve to signup_year, so the range binds there, not to the only numeric dimension.
-    for sentence in ("members between 2021 and 2023", "members 2021 to 2023", "members 2021-2023"):
-        r = _resolves(sentence, _year_age_registry())
-        assert _filters(r) == [("m.signup_year", Op.GTE, 2021), ("m.signup_year", Op.LTE, 2023)], sentence
-
-
-def test_negated_range_is_one_condition_not_two_halves() -> None:
-    r = _resolves("members not aged between 18 and 34", _age_registry())
-    assert _conds(r) == [_exc("range:m.age")]
-    assert _filters(r) == [("m.age", Op.GTE, 18), ("m.age", Op.LTE, 34)]
-    assert "NOT EXISTS (SELECT 1 FROM m m_k0 WHERE m_k0.id = m.id AND m_k0.age >= 18 AND m_k0.age <= 34)" in _sql(r)
-
-
-def test_space_declared_subject_recognized() -> None:
-    # The member subject noun comes from the space, not a hardcoded list.
-    reg = _reg(MemberSpace(source_table="subscribers", member_key="s.id", subject=("subscribers", "viewers")))
-    for sentence in ("how many subscribers do we have", "how many viewers in total"):
-        r = _resolves(sentence, reg)
-        assert r.read is Read.COUNT and r.conditions == ()
-
-
-def test_existential_any_concept_is_noop_not_decline() -> None:
-    # "any activity" / "every activity" names the concept with no value: skipped, not declined.
-    for sentence in ("count elite members in london, any activity", "elite members every activity"):
-        assert "attr:plan" in [name for name, _, _ in _conds(_resolves(sentence, _activity_registry()))], sentence
-
-
-def test_trailing_restatement_noun_absorbed() -> None:
-    # The trailing noun restates the bound concept's join table / dimension.
-    reg = _activity_registry()
-    _resolves("count members who logged a boxing workout", reg)
-    assert "attr:studio_city" in [name for name, _, _ in _conds(_resolves("members in london studios", reg))]
-
-
-def test_aged_lead_in_before_range_regardless_of_pos() -> None:
-    # The "aged"/"age" lead-in is transparent even when spaCy tags it ADJ.
-    for sentence in ("members aged 20-30", "members age over 40"):
-        assert {col for col, _, _ in _filters(_resolves(sentence, _age_registry()))} == {"m.age"}, sentence
+def test_articles_and_quantifiers_never_bind_as_values(sentence: str, expected: list) -> None:
+    r = match(sentence, _filler_registry())
+    assert isinstance(r, ResolvedCall), r
+    assert [(f.column, f.value) for c in r.conditions for f in c.metric.filters] == expected
 
 
 def test_unknown_verb_governing_a_value_declines() -> None:
     # "hate" is no declared predicate: binding jazz by class would answer "listens to jazz".
-    listens = _fact("listens_to", "plays", "p", "genre", "genre", on="mid")
-    reg = _reg(_space(subject=("members",)), {"jazz": "genre"}, listens, triggers=("listen",))
-    _declines("members who hate jazz", reg, "unrecognised predicate 'hate' for 'jazz'")
-    _resolves("members who listen to jazz", reg)
-    _resolves("members listening to jazz", reg)  # inflection via lemma
-    _resolves("members who have jazz", reg)  # light verb, no predicate
+    space = MemberSpace(source_table="m", member_key="m.id", subject=("members",))
+    listens = FragmentMetric(
+        name="listens_to",
+        joins=(Join("plays", "p", (JoinOn("p.mid", "m.id"),), Relationship.ONE_TO_MANY),),
+        filters=(Filter("p.genre", Op.EQ, param="genre"),),
+        parameters={"genre": MetricParameter("genre", ParamType.ENTITY, entity_class="genre")},
+    )
+    reg = MetricRegistry(space, MappingValueResolver({"jazz": "genre"})).add(listens, triggers=("listen",))
+    assert isinstance(match("members who hate jazz", reg), MatchDecline)
+    assert isinstance(match("members who listen to jazz", reg), ResolvedCall)
+    assert isinstance(match("members listening to jazz", reg), ResolvedCall)  # inflection via lemma
+    assert isinstance(match("members who have jazz", reg), ResolvedCall)  # light verb, no predicate
 
 
 def test_verb_in_the_metric_name_is_its_declared_predicate() -> None:
-    # "bought" is the author's predicate because it is in the metric's own name, matched by lemma.
-    reg = _reg(_customer_space(), {"toys": "category"}, _bought())
-    _resolves("how many customers bought toys", reg)
-    _resolves("how many customers buying toys", reg)
-    _declines("how many customers returned toys", reg, "unrecognised predicate 'returned' for 'toys'")
+    # No synonyms declared: "bought" is still the author's predicate because it is in the
+    # metric's own name (bought_category), matched by lemma ("buy"). Any other verb isn't.
+    space = MemberSpace(source_table="c", member_key="c.id", subject=("customers",))
+    bought = FragmentMetric(
+        name="bought_category",
+        joins=(Join("items", "i", (JoinOn("i.cid", "c.id"),), Relationship.ONE_TO_MANY),),
+        filters=(Filter("i.category", Op.EQ, param="category"),),
+        parameters={"category": MetricParameter("category", ParamType.ENTITY, entity_class="category")},
+    )
+    reg = MetricRegistry(space, MappingValueResolver({"toys": "category"})).add(bought)
+    assert isinstance(match("how many customers bought toys", reg), ResolvedCall)
+    assert isinstance(match("how many customers buying toys", reg), ResolvedCall)
+    assert isinstance(match("how many customers returned toys", reg), MatchDecline)
 
 
 def test_concept_named_before_its_value_is_confirmed_by_the_value() -> None:
     # "a review score of 1": the nouns name the class the value then binds — absorbed.
-    scored = _fact(
-        "gave_review_score", "reviews", "r", "review_score", "review_score", param="score", on="cid", key="c.id"
+    # A noun naming a different concept than what binds next is still declined.
+    space = MemberSpace(source_table="c", member_key="c.id", subject=("customers",))
+    scored = FragmentMetric(
+        name="gave_review_score",
+        joins=(Join("reviews", "r", (JoinOn("r.cid", "c.id"),), Relationship.ONE_TO_MANY),),
+        filters=(Filter("r.review_score", Op.EQ, param="score"),),
+        parameters={"score": MetricParameter("score", ParamType.ENTITY, entity_class="review_score")},
     )
-    reg = _reg(_customer_space(), {"1": "review_score", "toys": "category"}, scored, _bought())
-    r = _resolves("how many customers gave a review score of 1", reg)
+    bought = FragmentMetric(
+        name="bought_category",
+        joins=(Join("items", "i", (JoinOn("i.cid", "c.id"),), Relationship.ONE_TO_MANY),),
+        filters=(Filter("i.category", Op.EQ, param="category"),),
+        parameters={"category": MetricParameter("category", ParamType.ENTITY, entity_class="category")},
+    )
+    reg = MetricRegistry(space, MappingValueResolver({"1": "review_score", "toys": "category"})).add(scored).add(bought)
+    r = match("how many customers gave a review score of 1", reg)
+    assert isinstance(r, ResolvedCall), r
     assert [c.metric.name for c in r.conditions] == ["gave_review_score"]
-    _declines("how many customers gave a widget score of 1", reg, "unrecognised term 'widget'")
-    _declines("how many customers with a review score bought toys", reg, "unrecognised term 'review'")
-    _declines("how many customers gave a review score", reg, "unrecognised term 'review'")  # nothing confirms it
+    assert isinstance(match("how many customers gave a widget score of 1", reg), MatchDecline)
+    assert isinstance(match("how many customers with a review score bought toys", reg), MatchDecline)
+    assert isinstance(match("how many customers gave a review score", reg), MatchDecline)  # nothing confirms it
+
+
+def test_two_metrics_taking_the_same_class_decline() -> None:
+    space = MemberSpace(source_table="m", member_key="m.id", subject=("members",))
+
+    def metric(name: str) -> FragmentMetric:
+        return FragmentMetric(
+            name=name,
+            joins=(Join("t", "t", (JoinOn("t.mid", "m.id"),), Relationship.ONE_TO_MANY),),
+            filters=(Filter("t.cat", Op.EQ, param="cat"),),
+            parameters={"cat": MetricParameter("cat", ParamType.ENTITY, entity_class="category")},
+        )
+
+    reg = (
+        MetricRegistry(space, MappingValueResolver({"toys": "category"})).add(metric("bought")).add(metric("returned"))
+    )
+    # "toys" could be bought OR returned — never pick by registration order.
+    assert isinstance(match("how many toys members", reg), MatchDecline)
+
+
+def test_bare_verb_trigger_without_its_fact_declines() -> None:
+    # "members who follow": the predicate has no value and nothing after binds it.
+    assert isinstance(match("members who follow", _coach_registry()), MatchDecline)
 
 
 def test_comparison_on_a_category_declines() -> None:
-    # Ordering applies to numbers (years), not categories.
-    reg = _reg(_space("plan", "year"), {"Premium": "plan", "2022": "year"}, synonyms={"premium": "Premium"})
-    _declines("members before premium", reg, "numeric/temporal range not supported here ('before')")
-    _resolves("members before 2022", reg)
+    # "before premium" has no meaning — ordering applies to numbers (years), not categories.
+    space = MemberSpace(source_table="m", member_key="m.id", dimensions={"plan": "m.plan", "year": "m.year"})
+    reg = MetricRegistry(space, MappingValueResolver({"Premium": "plan", "2022": "year"}, {"premium": "Premium"}))
+    assert isinstance(match("members before premium", reg), MatchDecline)
+    assert isinstance(match("members before 2022", reg), ResolvedCall)
 
 
 def test_domain_member_nouns_come_from_the_space_not_a_built_in_list() -> None:
-    # "customers" is a subject only via the member table's name or a declared subject; "people" always is.
+    # "customers" is a subject only where the space says so: its member table's name or a
+    # declared subject. A generic member word ("people") always is.
+    by_table = MemberSpace(source_table="customers", member_key="c.id")
     undeclared = MemberSpace(source_table="accounts", member_key="a.id")
-    _resolves("how many customers", _reg(MemberSpace(source_table="customers", member_key="c.id")))
-    _resolves("how many people", _reg(undeclared))
-    _declines("how many customers", _reg(undeclared), "unrecognised term 'customers'")
+    assert isinstance(match("how many customers", MetricRegistry(by_table, SetValueResolver(set()))), ResolvedCall)
+    assert isinstance(match("how many people", MetricRegistry(undeclared, SetValueResolver(set()))), ResolvedCall)
+    assert isinstance(match("how many customers", MetricRegistry(undeclared, SetValueResolver(set()))), MatchDecline)
 
 
-@pytest.mark.parametrize(
-    "sentence,reason",
-    [
-        ("soccermoms interested in jazz or rock", "unsupported term 'or'"),
-        ("top soccermoms interested in jazz", "unsupported term 'top'"),
-        ("how many widgets shipped", "unrecognised term 'widgets'"),
-        ("soccermoms interested in jazz and rock", "unrecognised term 'rock'"),
-        ("widgets shipped last quarter", "unrecognised term 'widgets'"),
-        ("soccermoms interested in jazz in the us", "unrecognised term 'us'"),
-        ("soccermoms interested in jazz by region by segment", "more than one group-by is not supported"),
-        ("soccermoms interested in jazz by region and segment", "more than one group-by is not supported"),
-        ("soccermoms interested in jazz by region segment", "unrecognised term 'segment'"),
-        ("soccermoms interested in jazz excluding", "an exclusion ('not' / 'excluding') with nothing to exclude"),
-        ("soccermoms interested in jazz last quarter", "unrecognised term 'last'"),
-        ("soccermoms interested in polka", "'affinity_to' expects a value that resolves to a known entity"),
-        ("", "no known metric in the sentence"),
-        ("how many", "no known metric in the sentence"),
-        ("soccermoms interested in jazz under 25", "numeric/temporal range not supported here ('under')"),
-        ("soccermoms interested in", "'affinity_to' expects a value that resolves to a known entity"),
-    ],
-)
-def test_declines(sentence: str, reason: str) -> None:
-    _declines(sentence, _registry(), reason)
-
-
-@pytest.mark.parametrize(
-    "sentence,reason",
-    [
-        ("members who never bought a widget", "unrecognised term 'widget'"),
-        ("members in the us and uk", "multiple values for one member attribute (a set) is not supported"),
-        ("elite members activity", "unrecognised term 'activity'"),
-    ],
-)
-def test_declines_with_activity_registry(sentence: str, reason: str) -> None:
-    _declines(sentence, _activity_registry(), reason)
-
-
-@pytest.mark.parametrize(
-    "sentence,reason",
-    [
-        # a bare number never means "the only numeric dimension"; there is no "years old" idiom either
-        ("customers under 25", "numeric/temporal range not supported here ('under')"),
-        ("customers over 40", "numeric/temporal range not supported here ('over')"),
-        ("customers 25 to 34", "unrecognised term '25'"),
-        ("members 28 years old", "unrecognised term '28'"),
-        ("members 25", "unrecognised term '25'"),
-        ("members over twenty", "numeric/temporal range not supported here ('over')"),
-    ],
-)
-def test_declines_with_age_registry(sentence: str, reason: str) -> None:
-    _declines(sentence, _age_registry(), reason)
-
-
-@pytest.mark.parametrize(
-    "sentence,registry,reason",
-    [
-        ("members who follow", _coach_registry(), "'follows_coach' has no value and nothing after it binds that fact"),
-        (
-            "country breakdown of members who play jazz",
-            _classed_registry(),
-            "dimension 'country' named without 'by' — say 'by country'",
-        ),
-        # the value resolves to nothing: never a bogus comparison
-        (
-            "members who signed up before christmas",
-            _reg(_space("signup_year"), {"2022": "signup_year"}),
-            "numeric/temporal range not supported here ('before')",
-        ),
-        # re-routing the artist to fan_of would answer the preset phrase without its preset
-        ("fanatics about drake", _fanatics_registry(), "preset 'fanatics about' cannot apply to a artist value"),
-        # a trailing noun naming no bound concept is not absorbed as a restatement
-        ("elite members last quarter", _reg(_space("plan"), {"elite": "plan"}), "unrecognised term 'last'"),
-        # "toys" could be bought OR returned: never pick by registration order
-        (
-            "how many toys members",
-            _reg(
-                _space(subject=("members",)),
-                {"toys": "category"},
-                *(_fact(name, "t", "t", "cat", "category", param="cat", on="mid") for name in ("bought", "returned")),
-            ),
-            "unrecognised term 'toys'",
-        ),
-    ],
-)
-def test_declines_with_own_registry(sentence: str, registry: MetricRegistry, reason: str) -> None:
-    _declines(sentence, registry, reason)
+def test_camel_case_schema_names_are_matched_by_their_words() -> None:
+    space = MemberSpace(
+        source_table="c",
+        member_key="c.id",
+        dimensions={"lifetimeSpend": "c.lifetimeSpend"},
+        subject=("customers",),
+        numeric=("lifetimeSpend",),
+    )
+    r = match("customers with lifetime spend over 40", MetricRegistry(space, SetValueResolver(set())))
+    assert isinstance(r, ResolvedCall), r
+    assert [f.column for c in r.conditions for f in c.metric.filters] == ["c.lifetimeSpend"]

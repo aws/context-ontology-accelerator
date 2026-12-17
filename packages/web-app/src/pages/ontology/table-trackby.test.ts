@@ -56,10 +56,10 @@ const VALID_KEYS = new Set([
   "createdAt",
   // other row types in the same files: the sources table (sourceId), the
   // metrics table (key, a composite identity across metric kinds), and the proposals
-  // table, which is still snake_case on the wire.
+  // table, which is still snake_case on the wire (its Status column sorts by
+  // the words it shows, with a comparator).
   "sourceId",
   "key",
-  "status",
   "proposal_id",
   "created_at",
 ]);

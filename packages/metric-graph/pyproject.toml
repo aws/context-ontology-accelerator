@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools==80.9.0", "wheel==0.45.1"]
+requires = ["setuptools==80.9.0", "wheel==0.48.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "coa-metric-graph"
-version = "0.4.0"
+version = "0.4.1"
 description = "Local, finite parameterized SPARQL metric prototype"
 requires-python = ">=3.12"
 license = "Apache-2.0"

@@ -11,12 +11,12 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from measure_support import AMOUNT, GRAPH, write_fixture
+from measure_support import AMOUNT, write_fixture
 
 from coa_metric_graph import measure_registration
 from coa_metric_graph.measure_runtime import register_measures
 
-UNTRUSTED = "https://example.test/fm/schema/untrusted"
+OTHER_GRAPH = "https://example.test/fm/other-graph"  # outside the trusted graph, so the firewall refuses
 
 
 def test_every_probe_the_catalog_needs_passes_the_firewall_and_runs(
@@ -33,7 +33,7 @@ def test_a_probe_the_firewall_refuses_never_runs_and_demotes_its_declaration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def out_of_scope(graph: str, predicate: str, declaration: str) -> str:
-        return f"SELECT (COUNT(*) AS ?witnesses) WHERE {{ GRAPH <{GRAPH}> {{ ?s <{UNTRUSTED}> ?a . }} }}"
+        return f"SELECT (COUNT(*) AS ?witnesses) WHERE {{ GRAPH <{OTHER_GRAPH}> {{ ?s <{predicate}> ?a . }} }}"
 
     ran: list[str] = []
     monkeypatch.setattr(measure_registration, "probe_query", out_of_scope)

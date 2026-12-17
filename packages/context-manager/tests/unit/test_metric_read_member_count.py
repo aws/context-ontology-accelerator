@@ -107,11 +107,17 @@ def test_grouped_member_count_answers(rows: list[dict[str, object]], expected: M
     assert decode_rows(_compiled(_count(_JAZZ, group_by="customers.region")), rows) == expected
 
 
+def test_members_without_a_dimension_value_are_a_group_of_their_own() -> None:
+    rows = [_total(4), _group("north", 2), _group("south", 1), _group(None, 1)]
+    answer = decode_rows(_compiled(_count(_JAZZ, group_by="customers.region")), rows)
+    assert answer == MetricAnswer(groups=(GroupValue("north", 2), GroupValue("south", 1), GroupValue(None, 1)))
+
+
 @pytest.mark.parametrize(
     "rows",
     [
-        # SP-GROUP: north 2 + south 1 = 3 < 4 members; the NULL-region group (eve) is not a group.
-        [_total(4), _group("north", 2), _group("south", 1), _group(None, 1)],
+        # north 2 + south 1 = 3 < 4 members: a member is in no group.
+        [_total(4), _group("north", 2), _group("south", 1)],
         # The same data with region single-valued: West 1 + East 2 = 3 > 2 members.
         [_total(2), _group("East", 2), _group("West", 1)],
     ],
@@ -125,6 +131,13 @@ def test_member_count_overflow_is_refused_before_coverage() -> None:
     one = dataclasses.replace(CATALOG, max_groups=1)
     compiled = _compiled(_count(_JAZZ, group_by="customers.region"), one)
     answer = decode_rows(compiled, [_total(2), _group("East", 2), _group("West", 1)])
+    assert isinstance(answer, ComposeRefusal) and answer.reason is RefusalReason.ROW_LIMIT
+
+
+def test_members_without_a_value_count_against_max_groups() -> None:
+    one = dataclasses.replace(CATALOG, max_groups=1)
+    compiled = _compiled(_count(_JAZZ, group_by="customers.region"), one)
+    answer = decode_rows(compiled, [_total(3), _group("East", 2), _group(None, 1)])
     assert isinstance(answer, ComposeRefusal) and answer.reason is RefusalReason.ROW_LIMIT
 
 

@@ -26,16 +26,19 @@ from coa_metric_graph.guard import (
     typed_comparison,
 )
 from coa_metric_graph.measure_compiler import (
-    INLINE_COUNT_CELLS,
-    INVALID_MEMBER_BIND,
     cell_names,
     cells,
     dimension_line,
-    iri,
+    grouped_limit,
+    is_flat,
+    is_simple,
+    nullable_dimension,
+    or_group,
     path_lines,
+    render_simple,
 )
 from coa_metric_graph.measure_filters import is_comparison, term_node
-from coa_metric_graph.measure_models import MeasureSpec
+from coa_metric_graph.measure_models import MeasureSpec, dimension_triples, filter_triples, path_triples
 from coa_metric_graph.models import AdmissionError, Source
 from coa_metric_graph.sparql_parsing import parse_query, parse_update, query_algebra
 
@@ -56,7 +59,10 @@ EXISTS_NODES = {"Filter", "BGP", "Join", "ToMultiSet", "values", "RelationalExpr
                 "Builtin_isNUMERIC"}  # fmt: skip
 IGNORED_KEYS = {"_vars", "res"}
 ANCHOR = "anchor"  # the tag of the one leading anchor subquery's atoms
-ANCHOR_NODES = {"Join", "ToMultiSet", "Distinct"}  # operators an anchor subquery adds to every read form's allowlist
+ANCHOR_NODES = {"Join", "ToMultiSet", "Distinct"}  # operators an anchor subquery adds (Union too for an OR group)
+COUNT_NODES = {"LeftJoin", "TrueFilter", "ToMultiSet"}  # operators a count threshold's OPTIONAL helper adds
+COUNT_HELPER = "count-helper"  # the tag of a count threshold's helper subquery
+GROUPED_SIDES = 3  # a grouped form's Graph blocks: the grouped side and its two totals
 
 
 def profile_refusal(message: str) -> AdmissionError:
@@ -64,13 +70,17 @@ def profile_refusal(message: str) -> AdmissionError:
     return AdmissionError("guard", "final_query_shape", message)
 
 
-def normalized(value: object) -> object:
-    """A comparable form of algebra, ignoring generated result variables."""
+def normalized(value: object, ignored: frozenset[str] = frozenset()) -> object:
+    """A comparable form of algebra, ignoring generated result variables (and the ``ignored`` keys)."""
     if isinstance(value, CompValue):
-        items = sorted((key, normalized(item)) for key, item in node_items(value).items() if key not in IGNORED_KEYS)
+        items = sorted(
+            (key, normalized(item, ignored))
+            for key, item in node_items(value).items()
+            if key not in IGNORED_KEYS and key not in ignored
+        )
         return (value.name, tuple(items))
     if isinstance(value, (list, tuple)):
-        return tuple(normalized(item) for item in value)
+        return tuple(normalized(item, ignored) for item in value)
     return value
 
 
@@ -99,10 +109,10 @@ def child(node: object, name: str) -> CompValue:
 
 
 def trusted_triples(triples: object, source: Source) -> list[tuple[object, ...]]:
-    """Return triples whose predicates are all trusted."""
+    """Return triples whose predicates are all constant IRIs (no variable or path predicate)."""
     result = [tuple(triple) for triple in cast(list[tuple[object, ...]], triples or [])]
-    if any(not isinstance(triple[1], URIRef) or str(triple[1]) not in source.predicates for triple in result):
-        raise AdmissionError("guard", "predicate_scope", "An emitted predicate is not trusted")
+    if any(not isinstance(triple[1], URIRef) for triple in result):
+        raise AdmissionError("guard", "predicate_scope", "An emitted predicate is not a constant IRI")
     return result
 
 
@@ -119,8 +129,24 @@ def conjuncts(expr: object) -> list[object]:
 
 
 def is_exists(unit: object) -> bool:
-    """Whether a filter unit is one EXISTS."""
-    return isinstance(unit, CompValue) and unit.name == "Builtin_EXISTS"
+    """Whether a filter unit is one EXISTS, or a count threshold's unit (which stands where its EXISTS would)."""
+    return isinstance(unit, CompValue) and unit.name == "Builtin_EXISTS" or is_count(unit)
+
+
+def is_count(unit: object) -> bool:
+    """A count unit: ``COALESCE(?n, 0) op k``, or two of them as ``!(... || ...)`` (between)."""
+    if not isinstance(unit, CompValue):
+        return False
+    if unit.name == "UnaryNot":
+        parts = disjuncts(node_items(unit).get("expr"))
+        return len(parts) > 1 and all(is_count_test(part) for part in parts)
+    return is_count_test(unit)
+
+
+def is_count_test(unit: object) -> bool:
+    """``COALESCE(?n, 0) op k``."""
+    left = node_items(unit).get("expr") if isinstance(unit, CompValue) and unit.name == "RelationalExpression" else None
+    return isinstance(left, CompValue) and left.name == "Builtin_COALESCE"
 
 
 def disjuncts(expr: object) -> list[object]:
@@ -136,17 +162,18 @@ def disjuncts(expr: object) -> list[object]:
 SegmentBody = tuple[str, CompValue]
 
 
-def split_filters(expr: object) -> tuple[list[SegmentBody], list[object]]:
+def split_filters(expr: object, anchored: bool = False) -> tuple[list[SegmentBody], list[object]]:
     """The EXISTS segments, tagged "or-segment" inside the one flat OR group, and the other conjuncts."""
-    return split_units(conjuncts(expr))
+    return split_units(conjuncts(expr), anchored)
 
 
-def split_units(units: list[object]) -> tuple[list[SegmentBody], list[object]]:
+def split_units(units: list[object], anchored: bool = False) -> tuple[list[SegmentBody], list[object]]:
     """``split_filters`` over the conjuncts of one or more FILTERs of the same pattern.
 
     Tags carry the structure, so two queries match only with the same grouping: "segment" / "not-segment" at the
     top AND level; inside the k-th OR, "or{k}-segment" for a segment and "or{k}-and{j}-[not-]segment" for the
-    members of its j-th AND group. An exclusion needs an included item on its own AND level.
+    members of its j-th AND group. An exclusion needs an included item on its own AND level; an anchor joined on
+    ?member (``anchored``) is one at the top level.
     """
     bodies: list[SegmentBody] = []
     others: list[object] = []
@@ -163,13 +190,15 @@ def split_units(units: list[object]) -> tuple[list[SegmentBody], list[object]]:
         else:
             others.append(unit)
     tags = [tag for tag, _ in bodies]
-    if "not-segment" in tags and not any(tag == "segment" or tag.startswith("or") for tag in tags):
+    if "not-segment" in tags and not anchored and not any(tag == "segment" or tag.startswith("or") for tag in tags):
         raise profile_refusal("An excluded segment needs an included segment beside it, inside AND")
     return bodies, others
 
 
 def is_not_exists(unit: object) -> bool:
-    """Whether a filter unit is one NOT EXISTS."""
+    """Whether a filter unit is one NOT EXISTS, or an excluded count unit ``!(unit)``."""
+    if isinstance(unit, CompValue) and unit.name == "UnaryNot" and not is_count(unit):
+        return is_count(node_items(unit).get("expr"))
     return isinstance(unit, CompValue) and unit.name == "Builtin_NOTEXISTS"
 
 
@@ -198,12 +227,12 @@ def or_bodies(parts: list[object], ors: int) -> list[SegmentBody]:
     return bodies
 
 
-SEGMENT_TAG = re.compile(r"(or\d+-(and\d+-)?)?(not-)?segment|anchor")
+SEGMENT_TAG = re.compile(r"(or\d+-(and\d+-)?)?(not-)?segment|anchor|count-helper")
 
 
-def exists_bodies(expr: object) -> list[SegmentBody]:
+def exists_bodies(expr: object, anchored: bool = False) -> list[SegmentBody]:
     """A filter under the measure path is exactly a conjunction of EXISTS segments (no NOT EXISTS, no other test)."""
-    bodies, others = split_filters(expr)
+    bodies, others = split_filters(expr, anchored)
     if others:
         raise profile_refusal("Only FILTER EXISTS segments may filter a measure pattern")
     return bodies
@@ -290,7 +319,12 @@ def own_filters(filters: list[object], bound: set[Variable]) -> None:
 
 
 def segment_atoms(body: CompValue, outer: set[Variable], source: Source) -> list[tuple[object, ...]]:
-    """Check typed inline or legacy-bound terms; exact reference atoms still bind each requested segment."""
+    """Check typed inline or legacy-bound terms; exact reference atoms still bind each requested segment.
+
+    A count unit is its comparison (an excluded one without its ``!``), bound to its helper by the shared renaming.
+    """
+    if body.name not in NESTED:
+        return [("count", normalized(body if is_count(body) else node_items(body).get("expr")))]
     # translateExists assigns the translated body as an attribute; the mapping item is the (mutated) parse tree.
     translated = getattr(body, "graph", None)
     if not isinstance(translated, CompValue):
@@ -327,6 +361,36 @@ def body_atoms(algebra: CompValue, outer: set[Variable], source: Source) -> list
     )
 
 
+def peel_counts(pattern: object) -> tuple[object, list[CompValue]]:
+    """A side's count helpers (each an OPTIONAL subquery LEFT JOINed last, in order) and the pattern under them."""
+    helpers: list[CompValue] = []
+    while isinstance(pattern, CompValue) and pattern.name == "LeftJoin" and is_subselect(node_items(pattern).get("p2")):
+        data = node_items(pattern)
+        if getattr(data.get("expr"), "name", None) != "TrueFilter":
+            raise profile_refusal("A count helper is a plain OPTIONAL")
+        helpers.insert(0, cast(CompValue, data.get("p2")))
+        pattern = data.get("p1")
+    return pattern, helpers
+
+
+def helper_atoms(helpers: list[CompValue], outer: set[Variable], source: Source) -> list[tuple[object, ...]]:
+    """Each count helper shares only ?member with the side; its WHERE passes the segment authoring rules."""
+    return [helper_atom(node, outer, source) for node in helpers]
+
+
+def helper_atom(node: CompValue, outer: set[Variable], source: Source) -> tuple[object, ...]:
+    """A count helper's atoms: its shape with its triples left out (rdflib reorders them), then those triples."""
+    if expression_variables(node) & outer != {MEMBER}:
+        raise profile_refusal("A count helper must share exactly ?member with the measure path")
+    inner: object = node
+    while isinstance(inner, CompValue) and inner.name != "Group":
+        inner = node_items(inner).get("p")
+    pattern = node_items(inner).get("p") if isinstance(inner, CompValue) else None
+    if not isinstance(pattern, CompValue):
+        raise profile_refusal("A count helper must group a segment body")
+    return (COUNT_HELPER, ("shape", normalized(node, frozenset({"triples"}))), *body_atoms(pattern, outer, source))
+
+
 def is_subselect(node: object) -> bool:
     """Whether a pattern node is a subquery (a ToMultiSet over a SELECT), not a parameter VALUES block."""
     inner = node_items(node).get("p") if isinstance(node, CompValue) and node.name == "ToMultiSet" else None
@@ -347,9 +411,9 @@ def peel_anchor(pattern: object) -> tuple[CompValue | None, object]:
 
 
 def anchor_atoms(node: CompValue, outer: set[Variable], source: Source) -> tuple[object, ...]:
-    """The anchor: SELECT DISTINCT ?member over a segment body, no LIMIT, ORDER, GROUP or nested subquery.
+    """The anchor: SELECT DISTINCT ?member over one segment body, or a UNION of them for an OR group.
 
-    The body passes the authoring rules of an EXISTS segment and shares only ?member with the measure path.
+    Each body passes the authoring rules of an EXISTS segment and shares only ?member with the measure path.
     """
     project = child(child(node, "Distinct"), "Project")
     if node_items(project).get("PV") != [MEMBER]:
@@ -357,11 +421,7 @@ def anchor_atoms(node: CompValue, outer: set[Variable], source: Source) -> tuple
     body = node_items(project).get("p")
     if not isinstance(body, CompValue):
         raise profile_refusal("The anchor must hold a segment body")
-    branches = union_branches(body)
-    if len(branches) == 1:
-        return (ANCHOR, *body_atoms(body, outer, source))
-    # an OR group's anchor: each UNION branch one segment body, compared as a multiset of tagged bodies
-    return (ANCHOR, *((ANCHOR, *body_atoms(branch, outer, source)) for branch in branches))
+    return (ANCHOR, *((ANCHOR, *body_atoms(branch, outer, source)) for branch in union_branches(body)))
 
 
 def union_branches(node: CompValue) -> list[CompValue]:
@@ -390,24 +450,56 @@ def expected_anchor(spec: MeasureSpec, source: Source) -> list[tuple[object, ...
     return [anchor_atoms(cast(CompValue, anchor), {MEMBER}, source)]
 
 
+def check_anchor_legal(spec: MeasureSpec) -> None:
+    """The spec's anchor is one the compiler may choose: it narrows the answer's members, never widens them.
+
+    An anchor is a set every answer member is in: an AND-ed, included condition (one, outside the caller's OR group),
+    or the OR group as a whole (each branch included). An excluded or count condition, a part of the OR group, or an
+    anchor beside bracketed segment groups would drop members the read must count.
+    """
+    anchor = spec.anchor
+    if not anchor:
+        if spec.anchor_text:
+            raise profile_refusal("The anchor text has no anchored condition")
+        return
+    group = or_group(spec)
+    whole_group = group > 0 and anchor == tuple(range(group))
+    one_outside = len(anchor) == 1 and anchor[0] >= group
+    if (
+        spec.segment_groups
+        or not spec.anchor_text
+        or any(index in spec.excluded or index in spec.counts for index in anchor)
+        or not (whole_group or one_outside)
+        or any(not 0 <= index < spec.segments for index in anchor)
+    ):
+        raise profile_refusal("The anchor is not a condition every member satisfies")
+
+
 def check_anchor(spec: MeasureSpec, atoms: list[tuple[object, ...]], source: Source) -> None:
     """The pattern holds exactly the anchor the spec registers (or none), up to renaming of its own helpers."""
+    check_anchor_legal(spec)
     found = [atom for atom in atoms if atom[:1] == (ANCHOR,)]
     expected = expected_anchor(spec, source)
     if len(found) != len(expected) or (expected and equivalent(expected, found, {}) is None):
         raise profile_refusal("The anchor differs from the registered anchor")
 
 
-def union_count(spec: MeasureSpec, sides: int) -> int:
-    """The UNION nodes a grouped form holds: its own one, plus each side's OR anchor's (branches - 1)."""
-    return 1 + sides * max(len(spec.anchor_branches) - 1, 0)
+def exists_count(spec: MeasureSpec) -> int:
+    """The EXISTS segments a side carries: every requested one but those the anchor joins in their place."""
+    return spec.segments - len(spec.anchor)
+
+
+def union_count(spec: MeasureSpec) -> int:
+    """The UNION nodes a grouped form holds: its own, plus an OR anchor's (branches - 1) on each side."""
+    return 1 + GROUPED_SIDES * max(len(spec.anchor) - 1, 0)
 
 
 def anchored(spec: MeasureSpec, nodes: set[str]) -> set[str]:
-    """The operator allowlist, plus what the spec's one anchor subquery needs."""
+    """The operator allowlist, plus what the spec's anchor subquery and count helpers need."""
+    nodes = nodes | (COUNT_NODES if spec.counts else set())
     if not spec.anchor_text:
         return nodes
-    return nodes | ANCHOR_NODES | ({"Union"} if spec.anchor_branches else set())
+    return nodes | ANCHOR_NODES | ({"Union"} if len(spec.anchor) > 1 else set())
 
 
 PINNED_PATTERN = (
@@ -441,14 +533,16 @@ def projection_names(spec: MeasureSpec) -> list[Variable]:
 
 def fact_variable(spec: MeasureSpec) -> Variable:
     """?f on a fact path, or ?member for a measure on the member's own dataset."""
-    return MEMBER if spec.measure.fact is None else Variable("f")
+    return Variable("f") if spec.measure.fact_path else MEMBER
 
 
 def expected_path(spec: MeasureSpec) -> set[tuple[object, ...]]:
     """The registered fact-grain path triples for the spec: the path, its fixed filters and the time triple."""
     item = spec.measure
     fact = fact_variable(spec)
-    triples: set[tuple[object, ...]] = {(MEMBER, URIRef(item.fact), fact)} if item.fact is not None else set()
+    triples: set[tuple[object, ...]] = {
+        (Variable(s), URIRef(p), Variable(o)) for s, p, o in path_triples(item.fact_path)
+    }
     if spec.member_class is not None:  # the entity's typed instances
         triples.add((MEMBER, URIRef(RDF_TYPE), URIRef(spec.member_class)))
     if item.value is not None:
@@ -456,8 +550,10 @@ def expected_path(spec: MeasureSpec) -> set[tuple[object, ...]]:
     if item.key is not None:
         triples.add((fact, URIRef(item.key), Variable("k")))
     compared = 0
-    for entry in spec.path_filters:
-        owner = MEMBER if entry.subject == "member" else Variable("f")
+    for index, entry in enumerate(spec.path_filters):
+        hops, holder = filter_triples(entry, "member" if entry.subject == "member" else "f", index)
+        triples.update((Variable(s), URIRef(p), Variable(o)) for s, p, o in hops)
+        owner = Variable(holder)
         if is_comparison(entry):
             triples.add((owner, URIRef(entry.predicate), Variable(f"q{compared}")))
             compared += 1
@@ -563,8 +659,12 @@ def pattern_atoms(
     reference: list[tuple[object, ...]] | None = None,
     registered: Registered | None = None,
     admitted: list[tuple[object, ...]] | None = None,
+    optional: set[tuple[object, ...]] | None = None,
 ) -> list[tuple[object, ...]]:
-    """Check Group/Graph/Filter?/BGP; the BGP (and time range) must be the registered ones when given."""
+    """Check Group/Graph/Filter?/BGP; the BGP (and time range) must be the registered ones when given.
+
+    ``optional``: the side's pattern is the path LEFT JOIN exactly these triples (a nullable dimension).
+    """
     graph = child(group, "Graph")
     if node_items(graph).get("term") != URIRef(source.graph):
         raise AdmissionError("guard", "graph_scope", "The query requests a different graph")
@@ -572,13 +672,15 @@ def pattern_atoms(
     expr = None
     if isinstance(pattern, CompValue) and pattern.name == "Filter":
         expr, pattern = node_items(pattern).get("expr"), node_items(pattern).get("p")
+    pattern, helpers = peel_counts(pattern)
+    pattern, dimension = peel_optional(pattern, optional, source)
     anchor, pattern = peel_anchor(pattern)
     found, tables = path_parts(pattern)
-    triples = trusted_triples(found, source)
+    triples = trusted_triples(found, source) + dimension
     if expected is not None and set(triples) != expected:
         raise profile_refusal("The measure path differs from the registered fact-grain path")
     outer = {term for triple in triples for term in triple if isinstance(term, Variable)} | expression_variables(tables)
-    bodies, others = split_filters(expr)
+    bodies, others = split_filters(expr, anchored=anchor is not None)
     ranges: list[tuple[object, ...]] = [("filter", normalized(unit)) for unit in others]
     own = (admitted or []) if registered is None else registered[0]  # notEquals' NOT EXISTS is a registered unit
     if any((mentions(atom, MEMBER) or not expression_variables(atom) <= outer) and atom not in own for atom in ranges):
@@ -589,9 +691,26 @@ def pattern_atoms(
     if segments is not None and len(bodies) != segments:
         raise profile_refusal("Each side must carry exactly the requested segments")
     segment_part: list[tuple[object, ...]] = [(tag, *segment_atoms(body, outer, source)) for tag, body in bodies]
+    segment_part += helper_atoms(helpers, outer, source)
     if reference is not None and equivalent(reference, segment_part, {}) is None:
         raise profile_refusal("The segments differ from the requested segments")
     return atoms + ([anchor_atoms(anchor, outer, source)] if anchor is not None else []) + segment_part
+
+
+def peel_optional(
+    pattern: object, optional: set[tuple[object, ...]] | None, source: Source
+) -> tuple[object, list[tuple[object, ...]]]:
+    """The pattern under its one OPTIONAL and that OPTIONAL's triples, which must be exactly ``optional``."""
+    if optional is None:
+        return pattern, []
+    data = node_items(pattern) if isinstance(pattern, CompValue) and pattern.name == "LeftJoin" else {}
+    inner, condition = data.get("p2"), data.get("expr")
+    if not isinstance(inner, CompValue) or inner.name != "BGP" or getattr(condition, "name", None) != "TrueFilter":
+        raise profile_refusal("A nullable dimension must be one OPTIONAL of its triples")
+    triples = trusted_triples(node_items(inner).get("triples"), source)
+    if set(triples) != optional or len(triples) != len(optional):
+        raise profile_refusal("The OPTIONAL holds other triples than the registered dimension")
+    return data.get("p1"), triples
 
 
 def aggregate_chain(project: CompValue, spec: MeasureSpec, source: Source) -> list[tuple[object, ...]]:
@@ -603,7 +722,12 @@ def aggregate_chain(project: CompValue, spec: MeasureSpec, source: Source) -> li
     if node_items(group).get("expr") is not None:
         raise profile_refusal("An ungrouped measure read must not group")
     atoms = pattern_atoms(
-        group, source, expected_path(spec), spec.segments, reference_segments(spec, source), registered_extras(spec)
+        group,
+        source,
+        expected_path(spec),
+        exists_count(spec),
+        reference_segments(spec, source),
+        registered_extras(spec),
     )
     check_anchor(spec, atoms, source)
     return atoms
@@ -618,7 +742,10 @@ def reference_segments(spec: MeasureSpec, source: Source) -> list[tuple[object, 
         node = cast(CompValue, node_items(node)["p"])
     pattern = node_items(node).get("p")
     expr = node_items(pattern).get("expr") if isinstance(pattern, CompValue) and pattern.name == "Filter" else None
-    return [(tag, *segment_atoms(body, {MEMBER, Variable("f")}, source)) for tag, body in exists_bodies(expr)]
+    bodies = exists_bodies(expr, anchored=bool(spec.anchor))
+    helpers = peel_counts(node_items(cast(CompValue, pattern)).get("p") if expr is not None else pattern)[1]
+    outer = {MEMBER, Variable("f")}
+    return [(tag, *segment_atoms(body, outer, source)) for tag, body in bodies] + helper_atoms(helpers, outer, source)
 
 
 def reference_member_segments(spec: MeasureSpec, source: Source) -> list[tuple[object, ...]]:
@@ -629,7 +756,7 @@ def reference_member_segments(spec: MeasureSpec, source: Source) -> list[tuple[o
     while node.name != "Project":
         node = cast(CompValue, node_items(node)["p"])
     _, group = aggregates_of(node)
-    return member_atoms(group, source)
+    return member_atoms(group, source, anchored=bool(spec.anchor))
 
 
 def unify_segments(
@@ -744,17 +871,24 @@ def totals_sides(
 TIME_VALUE = Variable("tg")
 
 
-def dimension_atom(spec: MeasureSpec) -> tuple[object, ...]:
-    """The registered dimension triple as a pattern atom: on the member, on the fact, or the fact's time value."""
+def dimension_atoms(spec: MeasureSpec) -> list[tuple[object, ...]]:
+    """The registered dimension triples as pattern atoms: its hops, then the triple to ?d (or the time value ?tg)."""
     dimension = spec.dimension
-    owner = MEMBER if dimension is None or dimension.subject == "member" else Variable("f")
-    value = TIME_VALUE if dimension is not None and dimension.buckets else Variable("d")
-    return ("triple", owner, URIRef(dimension.predicate if dimension else ""), value)
+    if dimension is None:
+        return [("triple", MEMBER, URIRef(""), Variable("d"))]
+    owner = "member" if dimension.subject == "member" else "f"
+    value = str(TIME_VALUE) if dimension.buckets else "d"
+    return [("triple", Variable(s), URIRef(p), Variable(o)) for s, p, o in dimension_triples(dimension, owner, value)]
 
 
-def is_dimension_atom(atom: tuple[object, ...]) -> bool:
-    """Whether an atom belongs to the dimension: its triple, or the bucket table and bounds (they mention ?d, ?tg)."""
-    return mentions(atom, Variable("d")) or mentions(atom, TIME_VALUE)
+def dimension_atom(spec: MeasureSpec) -> tuple[object, ...]:
+    """The registered triple that binds the dimension's value."""
+    return dimension_atoms(spec)[-1]
+
+
+def is_dimension_atom(atom: tuple[object, ...], spec: MeasureSpec) -> bool:
+    """Whether an atom belongs to the dimension: its triples, or the bucket table and bounds (they mention ?d, ?tg)."""
+    return atom in dimension_atoms(spec) or mentions(atom, Variable("d")) or mentions(atom, TIME_VALUE)
 
 
 def check_totals(spec: MeasureSpec, atoms: list[tuple[object, ...]], totals: object, source: Source) -> None:
@@ -763,11 +897,11 @@ def check_totals(spec: MeasureSpec, atoms: list[tuple[object, ...]], totals: obj
     sides = totals_sides(totals, source, admitted)  # each side's filters then match the grouped side's, renamed
     if set(sides) != {"allFacts", "anyFacts"}:
         raise profile_refusal("The registered totals are ?allFacts and ?anyFacts")
-    without = [atom for atom in atoms if not is_dimension_atom(atom)]
+    without = [atom for atom in atoms if not is_dimension_atom(atom, spec)]
     for name, expected in (("allFacts", atoms), ("anyFacts", without)):
         counted, side_atoms = sides[name]
         mapping = equivalent(expected, side_atoms, {})
-        fact = MEMBER if spec.measure.fact is None else (mapping or {}).get(Variable("f"))
+        fact = (mapping or {}).get(Variable("f")) if spec.measure.fact_path else MEMBER
         if mapping is None or fact != counted:
             raise profile_refusal(f"?{name} must count the grouped facts over the registered pattern")
 
@@ -791,17 +925,18 @@ def order_by_dimension(node: CompValue) -> None:
 def guard_grouped(algebra: CompValue, spec: MeasureSpec, source: Source) -> None:
     """UNION form: Slice(n+2)/Project/OrderBy(?d)/Union(totals, grouped subselect)."""
     tables = {"values"} if spec.dimension is not None and spec.dimension.buckets else set()
-    nodes = compiled_nodes(algebra, anchored(spec, OUTER_NODES | tables))
+    nullable = {"LeftJoin", "TrueFilter"} if nullable_dimension(spec) else set()
+    nodes = compiled_nodes(algebra, anchored(spec, OUTER_NODES | tables | nullable))
     counts = {name: sum(node.name == name for node in nodes) for name in ("Slice", "Union", "OrderBy", "Graph")}
-    if counts != {"Slice": 1, "Union": union_count(spec, 3), "OrderBy": 1, "Graph": 3}:  # 3 anchored sides
+    if counts != {"Slice": 1, "Union": union_count(spec), "OrderBy": 1, "Graph": GROUPED_SIDES}:
         raise profile_refusal("The grouped read must be exactly the registered UNION form")
     root = node_items(algebra)
     expected = [Variable(name) for name in ["d", *cell_names(spec), "allFacts", "anyFacts", "anyInvalid"]]
     if root.get("datasetClause") is not None or root.get("PV") != expected:
         raise profile_refusal("Unsupported dataset or projection")
     limit = child(algebra, "Slice")
-    if (node_items(limit).get("start"), node_items(limit).get("length")) != (0, spec.max_groups + 2):
-        raise AdmissionError("guard", "resource_limit", "A grouped read must be LIMIT max_groups + 2")
+    if (node_items(limit).get("start"), node_items(limit).get("length")) != (0, grouped_limit(spec)):
+        raise AdmissionError("guard", "resource_limit", "A grouped read must be LIMIT max_groups + 2 (+ 1 NULL group)")
     order = child(child(limit, "Project"), "OrderBy")
     order_by_dimension(order)
     union = child(order, "Union")
@@ -815,9 +950,13 @@ def guard_grouped(algebra: CompValue, spec: MeasureSpec, source: Source) -> None
         raise profile_refusal("Aggregates differ from the registered grouped cells")
     if node_items(group).get("expr") != [Variable("d")]:
         raise profile_refusal("The grouped side groups by the dimension only")
-    path = expected_path(spec) | {dimension_atom(spec)[1:]}
+    dimension = {atom[1:] for atom in dimension_atoms(spec)}
     registered = registered_extras(spec, grouped=True)
-    atoms = pattern_atoms(group, source, path, spec.segments, reference_segments(spec, source), registered)
+    optional = dimension if nullable else None
+    references = reference_segments(spec, source)
+    atoms = pattern_atoms(
+        group, source, expected_path(spec) | dimension, exists_count(spec), references, registered, optional=optional
+    )
     check_anchor(spec, atoms, source)
     check_totals(spec, atoms, node_items(union).get("p1"), source)
 
@@ -861,15 +1000,6 @@ def scope(value: object, source: Source) -> None:
             scope(item, source)
 
 
-def guard_inline_count(raw: object, spec: MeasureSpec, source: Source) -> None:
-    """Pin the whole SELECT to the registered class, condition witnesses, diagnostic binding and bound."""
-    reference_member_segments(spec, source)  # enforce the shared-member triple roles and typed filters
-    pattern = " ".join([*path_lines(spec), spec.segment_text, INVALID_MEMBER_BIND])
-    registered = f"SELECT {INLINE_COUNT_CELLS} WHERE {{ GRAPH {iri(source.graph)} {{ {pattern} }} }} LIMIT 1"
-    if raw_form(raw) != raw_form(parse_query(registered)):
-        raise profile_refusal("The inline count differs from its registered shape")
-
-
 def guard_ungrouped(algebra: CompValue, spec: MeasureSpec, source: Source) -> None:
     """G-A: one SELECT, one Slice LIMIT 1, the pinned projection; no ordering, DISTINCT or subquery but the anchor."""
     nodes = compiled_nodes(
@@ -886,12 +1016,100 @@ def guard_ungrouped(algebra: CompValue, spec: MeasureSpec, source: Source) -> No
     aggregate_chain(child(limit, "Project"), spec, source)
 
 
-def member_atoms(group: CompValue, source: Source) -> list[tuple[object, ...]]:
+FLAT_NODES = (OUTER_NODES - {"Union", "Join", "ToMultiSet", "OrderBy", "OrderCondition"}) - {
+    "Builtin_EXISTS",
+    "Builtin_NOTEXISTS",
+}
+
+
+def check_flat_legal(spec: MeasureSpec) -> None:
+    """A spec of the flat form is one the compiler may flatten (measure_compiler.is_flat), and carries no anchor."""
+    if spec.flat and (not is_flat(spec) or spec.anchor or spec.anchor_text):
+        raise profile_refusal("Only an AND-ed, included member read on the class takes the flat form")
+
+
+def guard_flat(algebra: CompValue, spec: MeasureSpec, source: Source) -> None:
+    """The flat member count: G-A's one SELECT, LIMIT 1 and pinned cells over one group with no EXISTS or subquery.
+
+    The group's triples and filters pass the shared-member authoring rules (member_atoms) and must equal the spec's
+    own flat pattern (its segments, then the class) up to renaming of the segments' helpers.
+    """
+    check_flat_legal(spec)
+    nodes = compiled_nodes(algebra, FLAT_NODES)
+    if sum(node.name == "Slice" for node in nodes) != 1 or sum(node.name == "Graph" for node in nodes) != 1:
+        raise profile_refusal("Exactly one output limit and one trusted GRAPH are required")
+    root = node_items(algebra)
+    if root.get("datasetClause") is not None or root.get("PV") != projection_names(spec):
+        raise profile_refusal("Unsupported dataset or projection")
+    limit = child(algebra, "Slice")
+    if (node_items(limit).get("start"), node_items(limit).get("length")) != (0, 1):
+        raise AdmissionError("guard", "resource_limit", "An ungrouped measure read must be LIMIT 1")
+    project = child(limit, "Project")
+    join, group = aggregates_of(project)
+    check_bindings(project, spec)
+    if normalized(node_items(join)["A"]) != pinned_aggregates(spec):
+        raise profile_refusal("Aggregates differ from the registered measure cells")
+    if node_items(group).get("expr") is not None:
+        raise profile_refusal("An ungrouped measure read must not group")
+    if equivalent(reference_member_segments(spec, source), member_atoms(group, source), {}) is None:
+        raise profile_refusal("The segments differ from the requested segments")
+
+
+def check_simple_legal(spec: MeasureSpec) -> None:
+    """A spec of the simple form is one the compiler may simplify (measure_compiler.is_simple), with no anchor."""
+    if spec.simple and (not is_simple(spec) or spec.flat or spec.anchor or spec.anchor_text):
+        raise profile_refusal("Only an AND-ed, included read on the class takes the simple form")
+
+
+def graph_nodes(value: object) -> list[CompValue]:
+    """Every GRAPH node of an algebra, subqueries included."""
+    found: list[CompValue] = []
+    if isinstance(value, CompValue):
+        if value.name == "Graph":
+            found.append(value)
+        for key, item in node_items(value).items():
+            if key != "_vars":
+                found.extend(graph_nodes(item))
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            found.extend(graph_nodes(item))
+    return found
+
+
+def guard_simple(query: str, algebra: CompValue, spec: MeasureSpec, source: Source, registered: str) -> None:
+    """The simple read is exactly the text its spec registers, and its one GRAPH holds a legal segment pattern.
+
+    ``registered`` is the spec's own rendering (count or measure read: render_simple; members read:
+    render_simple_members). The parsed algebra and the raw parse must both equal it, so any added, dropped or changed
+    triple, filter, aggregate, DISTINCT, ordering or limit refuses; the segments then pass the shared-member authoring
+    rules (member_atoms). The identity of members is not checked in this form (measure_compiler module docstring).
+    """
+    check_simple_legal(spec)
+    if normalized(algebra) != normalized(parse(registered)) or raw_form(parse_query(query)) != raw_form(
+        parse_query(registered)
+    ):
+        raise profile_refusal("The read differs from its registered simple shape")
+    graphs = graph_nodes(algebra)
+    if len(graphs) != 1:
+        raise profile_refusal("Exactly one trusted GRAPH is required")
+    graph_member_atoms(graphs[0], source)
+
+
+def guard_simple_measure(query: str, algebra: CompValue, spec: MeasureSpec, source: Source) -> None:
+    """A count or measure read of the simple form."""
+    guard_simple(query, algebra, spec, source, render_simple(spec, (), source))
+
+
+def member_atoms(group: CompValue, source: Source, anchored: bool = False) -> list[tuple[object, ...]]:
     """A shared-member segment pattern: fixed-term triples, legacy parameter VALUES and typed filters only.
 
     With OR or NOT the segments are correlated EXISTS / NOT EXISTS bodies instead: see exists_atoms.
     """
-    graph = child(group, "Graph")
+    return graph_member_atoms(child(group, "Graph"), source, anchored)
+
+
+def graph_member_atoms(graph: CompValue, source: Source, anchored: bool = False) -> list[tuple[object, ...]]:
+    """``member_atoms`` of one GRAPH node; ``anchored`` when its anchor was rendered apart (segment_text)."""
     if node_items(graph).get("term") != URIRef(source.graph):
         raise AdmissionError("guard", "graph_scope", "The query requests a different graph")
     pattern = node_items(graph).get("p")
@@ -900,9 +1118,10 @@ def member_atoms(group: CompValue, source: Source) -> list[tuple[object, ...]]:
     while isinstance(inner, CompValue) and inner.name == "Filter":
         filters.append(node_items(inner).get("expr"))
         inner = node_items(inner).get("p")
-    if any(has_nested_exists(expr) for expr in filters):
-        anchor, inner = peel_anchor(inner)
-        return exists_atoms(inner, filters, source, anchor)
+    inner, helpers = peel_counts(inner)
+    anchor, inner = peel_anchor(inner)
+    if anchor is not None or helpers or any(has_nested_exists(expr) for expr in filters):
+        return exists_atoms(inner, filters, source, anchor, anchored, helpers)
     nodes = walk_exists(pattern)
     pattern = inner
     triples, parameters = pattern_parts(pattern)
@@ -923,7 +1142,12 @@ def member_atoms(group: CompValue, source: Source) -> list[tuple[object, ...]]:
 
 
 def exists_atoms(
-    pattern: object, filters: list[object], source: Source, anchor: CompValue | None = None
+    pattern: object,
+    filters: list[object],
+    source: Source,
+    anchor: CompValue | None = None,
+    anchored: bool = False,
+    helpers: list[CompValue] | None = None,
 ) -> list[tuple[object, ...]]:
     """A member pattern whose segments are EXISTS / NOT EXISTS bodies: outer triples only, then each checked body.
 
@@ -933,7 +1157,7 @@ def exists_atoms(
     if parameters:
         raise profile_refusal("Parameter VALUES belong inside their segment")
     trusted_triples(triples, source)
-    bodies, others = split_units([unit for expr in filters for unit in conjuncts(expr)])
+    bodies, others = split_units([unit for expr in filters for unit in conjuncts(expr)], anchored or anchor is not None)
     if others:
         raise profile_refusal("Only EXISTS segments may filter a member count")
     outer = {term for triple in triples for term in triple if isinstance(term, Variable)}
@@ -941,6 +1165,7 @@ def exists_atoms(
         [("triple", *triple) for triple in triples]
         + ([anchor_atoms(anchor, outer, source)] if anchor is not None else [])
         + [(tag, *segment_atoms(body, outer, source)) for tag, body in bodies]
+        + helper_atoms(helpers or [], outer, source)
     )
 
 
@@ -967,7 +1192,7 @@ def guard_member_coverage(algebra: CompValue, spec: MeasureSpec, source: Source)
     allowed = OUTER_NODES if either or spec.excluded or spec.segment_groups else OUTER_NODES - {"Builtin_EXISTS"}
     nodes = compiled_nodes(algebra, anchored(spec, allowed) | {"values", "Builtin_isNUMERIC"})
     counts = {name: sum(node.name == name for node in nodes) for name in ("Slice", "Union", "OrderBy", "Graph")}
-    if counts != {"Slice": 1, "Union": union_count(spec, 3), "OrderBy": 1, "Graph": 3}:  # 3 anchored sides
+    if counts != {"Slice": 1, "Union": union_count(spec), "OrderBy": 1, "Graph": GROUPED_SIDES}:
         raise profile_refusal("The grouped member count must be exactly the registered UNION form")
     root = node_items(algebra)
     names = ("d", "count", "invalid", "allMembers", "allInvalid", "dimMembers")
@@ -1021,7 +1246,12 @@ def guard_as_of(algebra: CompValue, spec: MeasureSpec, source: Source) -> None:
     if node_items(group).get("expr") != [AS_OF]:
         raise profile_refusal("An as-of read groups by the snapshot date only")
     atoms = pattern_atoms(
-        group, source, expected_path(spec), spec.segments, reference_segments(spec, source), registered_extras(spec)
+        group,
+        source,
+        expected_path(spec),
+        exists_count(spec),
+        reference_segments(spec, source),
+        registered_extras(spec),
     )
     check_anchor(spec, atoms, source)
 
@@ -1081,11 +1311,14 @@ def guard_measure_query(query: str, spec: MeasureSpec, source: Source) -> None:
         raw = parse_query(query)  # parsed again: translation mutates EXISTS bodies
         pristine_segments(raw)
         check_negations(raw, spec)
-        if spec.inline_count:
-            guard_inline_count(raw, spec, source)
-            return
         if spec.as_of_predicate is not None:
             guard_as_of(algebra, spec, source)
+            return
+        if spec.simple:
+            guard_simple_measure(query, algebra, spec, source)
+            return
+        if spec.flat:
+            guard_flat(algebra, spec, source)
             return
         if spec.dimension is None:  # filtered member counts take the one-statement measure shape too
             guard_ungrouped(algebra, spec, source)

@@ -157,7 +157,7 @@ def _coa(items: list[dict]) -> dict:
 
 def test_export_validates_against_pinned_ossie_0_2_schema() -> None:
     doc, _ = ossie.export_ossie(_catalog(), "N1", name="n1")
-    assert doc["version"] == "0.2.0.dev0" and doc["name"] == "n1" and doc["datasets"]
+    assert doc["version"] == "0.2.0" and doc["name"] == "n1" and doc["datasets"]
     assert "osi_spec_version" not in doc
     ossie.validate(doc)
     graph_only = _fresh()
@@ -174,7 +174,7 @@ def test_schema_pin_tamper(tmp_path: Path) -> None:
     bad = tmp_path / "schema.json"
     bad.write_bytes(ossie.SCHEMA_PATH.read_bytes() + b" ")
     with pytest.raises(ossie.SchemaPinError) as caught:
-        ossie.validate({"version": "0.2.0.dev0"}, schema_path=bad)
+        ossie.validate({"version": "0.2.0"}, schema_path=bad)
     assert ossie.SCHEMA_SHA256 in str(caught.value)
 
 
@@ -327,10 +327,10 @@ def test_version_and_unknown_keys_refused_nothing_stored() -> None:
 @pytest.mark.parametrize(
     "text",
     [
-        "version: 0.2.0.dev0\nversion: 0.2.0.dev0\nname: x\ndatasets: []\n",
-        "version: 0.2.0.dev0\nname: &a x\nalias: *a\ndatasets: []\n",
-        "version: !!str 0.2.0.dev0\nname: x\ndatasets: []\n",
-        '{"version": "0.2.0.dev0", "name": "x", "name": "y", "datasets": []}',
+        "version: 0.2.0\nversion: 0.2.0\nname: x\ndatasets: []\n",
+        "version: 0.2.0\nname: &a x\nalias: *a\ndatasets: []\n",
+        "version: !!str 0.2.0\nname: x\ndatasets: []\n",
+        '{"version": "0.2.0", "name": "x", "name": "y", "datasets": []}',
     ],
 )
 def test_strict_loader_refuses_duplicates_anchors_aliases_tags(text: str) -> None:
@@ -338,7 +338,7 @@ def test_strict_loader_refuses_duplicates_anchors_aliases_tags(text: str) -> Non
 
 
 FOREIGN = {
-    "version": "0.2.0.dev0",
+    "version": "0.2.0",
     "name": "foreign",
     "datasets": [
         {
@@ -403,7 +403,7 @@ def test_foreign_file_imports_with_fail_closed_defaults() -> None:
 
 
 def test_default_export_version_is_0_2() -> None:
-    assert ossie.export_ossie(_catalog(), "N1", name="n1")[0]["version"] == "0.2.0.dev0"
+    assert ossie.export_ossie(_catalog(), "N1", name="n1")[0]["version"] == "0.2.0"
 
 
 _INVENTORY = {
@@ -637,3 +637,13 @@ def test_loss_report_order_is_deterministic() -> None:
 )
 def test_a_fragment_record_has_its_own_source_mapped_whatever_its_spelling(record: str, mapped: str) -> None:
     assert ossie._mapped_record(record, {"old": "new"}) == mapped
+
+
+def test_foreign_metric_outside_the_grammar_refused_nothing_stored() -> None:
+    bad = json.loads(json.dumps(FOREIGN))
+    bad["metrics"][0]["expression"]["dialects"][0]["expression"] = "SUM(amount) OVER ()"
+    target = _fresh()
+    with pytest.raises(refusals.ModelError) as caught:
+        ossie.import_ossie(json.dumps(bad), target, "N1", principal="R", data_source_id="S1")
+    assert caught.value.code == refusals.UNSUPPORTED_SYNTAX
+    assert target.record_keys("N1") == []

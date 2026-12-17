@@ -62,17 +62,21 @@ class EngineFailure(Exception):
 class GuardedQuery:
     """A final query the execution firewall accepted for one source; issued only by guarded()."""
 
-    __slots__ = ("query", "seal", "source")
+    __slots__ = ("anchored", "dfe", "query", "seal", "source")
     query: str
     source: Source
     seal: bytes
+    anchored: bool  # compiled with a segment anchor (the spec's), so the engine may keep the anchor first
+    dfe: bool  # compiled in the flat form (the spec's), so the engine may answer it on Neptune's DFE engine
 
-    def __init__(self, query: str, source: Source, token: object) -> None:
+    def __init__(self, query: str, source: Source, token: object, *, anchored: bool = False, dfe: bool = False) -> None:
         """Refuse construction outside guarded()."""
         if token is not _ISSUED:
             raise TypeError("A GuardedQuery is issued only by guarded()")
         object.__setattr__(self, "query", query)
         object.__setattr__(self, "source", source)
+        object.__setattr__(self, "anchored", anchored)
+        object.__setattr__(self, "dfe", dfe)
         object.__setattr__(self, "seal", _sealed(query, source))
 
     def __setattr__(self, name: str, value: object) -> None:
@@ -99,10 +103,14 @@ def _sealed(query: str, source: Source) -> bytes:
     return hmac.new(_SEAL_KEY, message, hashlib.sha256).digest()
 
 
-def guarded(query: str, source: Source) -> GuardedQuery:
-    """The firewall's acceptance of one final query: read-only SELECT, in scope."""
+def guarded(query: str, source: Source, *, anchored: bool = False, dfe: bool = False) -> GuardedQuery:
+    """The firewall's acceptance of one final query: read-only SELECT, in scope.
+
+    ``anchored`` is the compiler's own record that the query opens with the spec's segment anchor (never read from the
+    query text); it decides whether the engine adds its join-order hint.
+    """
     check_final_query(query, source)
-    return GuardedQuery(query, source, _ISSUED)
+    return GuardedQuery(query, source, _ISSUED, anchored=anchored, dfe=dfe)
 
 
 def recheck(query: object) -> str:
@@ -172,9 +180,11 @@ def binding_rows(columns: tuple[str, ...], bindings: list[object]) -> Iterator[l
         yield row
 
 
-def executed(query: str, source: Source, engine: RemoteEngine) -> tuple[tuple[str, ...], list[list[Cell]]]:
+def executed(
+    query: str, source: Source, engine: RemoteEngine, *, anchored: bool = False, dfe: bool = False
+) -> tuple[tuple[str, ...], list[list[Cell]]]:
     """One answer execution of a guarded query under the source's deadline, as typed refusals on failure."""
-    sent = guarded(query, source)
+    sent = guarded(query, source, anchored=anchored, dfe=dfe)
     try:
         body = engine.select(sent, source.timeout_seconds)
     except EngineTimeout:
@@ -198,9 +208,11 @@ def engine_rows(query: str, source: Source, engine: RemoteEngine) -> QueryRows:
         raise MalformedResult("The engine result does not match the result model") from None
 
 
-def engine_measure_rows(query: str, source: Source, engine: RemoteEngine) -> MeasureRows:
-    """A measure read's rows from the engine, unbound cells kept."""
-    columns, rows = executed(query, source, engine)
+def engine_measure_rows(
+    query: str, source: Source, engine: RemoteEngine, *, anchored: bool = False, dfe: bool = False
+) -> MeasureRows:
+    """A measure read's rows from the engine, unbound cells kept; ``anchored``/``dfe``: the spec's anchor/flat form."""
+    columns, rows = executed(query, source, engine, anchored=anchored, dfe=dfe)
     try:
         return MeasureRows(
             columns=columns,

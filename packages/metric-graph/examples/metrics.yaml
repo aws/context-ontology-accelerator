@@ -1,4 +1,4 @@
-version: 0.2.0.dev0
+version: 0.2.0
 name: soccer_jazz_demonstration
 description: Synthetic female demographic with independent soccer and jazz affinities.
 datasets:

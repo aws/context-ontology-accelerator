@@ -77,6 +77,17 @@ class TestFilterTypeFromAssessments:
     def test_no_action_reports_none(self):
         assert filter_type_from_assessments([{"contentPolicy": {"filters": [{"action": "NONE"}]}}]) == "NONE"
 
+    def test_grounding_block_reports_grounding(self):
+        grounding = {"contextualGroundingPolicy": {"filters": [{"type": "GROUNDING", "action": "BLOCKED"}]}}
+        assert filter_type_from_assessments([grounding]) == "GROUNDING"
+        # A block outranks a mask fired on the same call.
+        assert filter_type_from_assessments([_ANONYMIZE, grounding]) == "GROUNDING"
+
+    def test_content_block_outranks_grounding_block(self):
+        grounding = {"contextualGroundingPolicy": {"filters": [{"type": "RELEVANCE", "action": "BLOCKED"}]}}
+        assert filter_type_from_assessments([grounding, _BLOCK]) == "CONTENT"
+        assert filter_type_from_assessments([grounding, _TOPIC]) == "TOPIC"
+
     def test_empty_and_malformed_report_none(self):
         assert filter_type_from_assessments([]) == "NONE"
         assert filter_type_from_assessments(None) == "NONE"
@@ -92,6 +103,19 @@ def test_the_ontology_designer_screens_have_component_values_of_their_own():
     assert components["COMPONENT_DESIGNER_MESSAGE"] == "designer-message"
     assert components["COMPONENT_DESIGNER_TOOLS"] == "designer-tools"
     assert len(set(components.values())) == len(components)
+
+
+def test_decision_values_are_the_published_strings():
+    """The Decision dimension values are a wire contract for alarms and queries; changing one is deliberate."""
+    decisions = {name: value for name, value in vars(guardrail_metrics).items() if name.startswith("DECISION_")}
+    assert decisions == {
+        "DECISION_ALLOW": "ALLOW",
+        "DECISION_BLOCK": "BLOCK",
+        "DECISION_ANONYMIZED": "ANONYMIZED",
+        "DECISION_UNKNOWN": "UNKNOWN",
+        "DECISION_MODEL_FILTERED": "MODEL_FILTERED",
+        "DECISION_ERROR": "ERROR",
+    }
 
 
 def test_redacted_actions_skips_an_action_of_none_like_filter_type():

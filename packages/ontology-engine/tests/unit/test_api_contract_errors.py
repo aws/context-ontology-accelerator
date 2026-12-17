@@ -60,6 +60,7 @@ _DESIGNER_409_OPERATIONS = [
     "RunStudioQuery",
     "PutStudioQuestion",
     "CheckStudioQuestion",
+    "SuggestStudioQuestions",
     "AcceptProposal",
     "RepairProposalDatatypes",
     "UpdateProposal",

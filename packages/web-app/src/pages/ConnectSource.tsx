@@ -171,14 +171,6 @@ const SPARQL_ENDPOINT_RE =
   /^(https:\/\/)?[A-Za-z0-9][A-Za-z0-9.-]*(:(?<port>[0-9]{1,5}))?(\/[A-Za-z0-9._~/-]*)?$/;
 const SPARQL_REGION_RE = /^[a-z]{2}(-[a-z]+)+-[0-9]$/;
 
-/** The allowed predicate IRIs as typed, one per line; undefined when none (the service validates them). */
-function allowedPredicates(text: string): string[] | undefined {
-  const lines = text
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
-  return lines.length ? lines : undefined;
-}
 const NAMED_GRAPH_IRI_RE = /^https?:\/\/[^\s<>"{}|\\^`]+$/;
 // Neptune's SPARQL port: the only one registration accepts, and the only one the deployed network rules open.
 const DEFAULT_SPARQL_PORT = 8182;
@@ -292,7 +284,6 @@ interface Model {
   sparqlRegion: string;
   sparqlPort: string;
   sparqlNamedGraph: string;
-  sparqlAllowedPredicates: string;
   sparqlPredicatePolicy: string;
   // Step 1 — source kind (replaces the old two-step category + type)
   sourceKind: SourceKind;
@@ -654,7 +645,6 @@ export const initialModel: Model = {
   sparqlRegion: "",
   sparqlPort: String(DEFAULT_SPARQL_PORT),
   sparqlNamedGraph: "",
-  sparqlAllowedPredicates: "",
   sparqlPredicatePolicy: "",
   sourceKind: "GLUE_DATABASE",
   dbName: "",
@@ -1004,14 +994,9 @@ export function validateStep2(
       errs.sparqlNamedGraph = t(
         'Must be an absolute http(s) IRI without spaces or any of < > " { } | \\ ^ `.',
       );
-    if (
-      graphPredicatePolicy(
-        model.sparqlPredicatePolicy,
-        allowedPredicates(model.sparqlAllowedPredicates),
-      ).status === "invalid"
-    )
+    if (graphPredicatePolicy(model.sparqlPredicatePolicy).status === "invalid")
       errs.sparqlPredicatePolicy = t(
-        "Predicate policy must be a JSON object with declarations for allowed predicates.",
+        "Predicate policy must be a JSON object of predicate declarations.",
       );
   } else if (model.sourceKind === "DATABRICKS_SQL_WAREHOUSE") {
     if (!model.databricksName.trim())
@@ -1420,14 +1405,11 @@ export const ConnectSource: React.FC = () => {
     }
 
     if (model.sourceKind === "RDF_SPARQL") {
-      const policy = graphPredicatePolicy(
-        model.sparqlPredicatePolicy,
-        allowedPredicates(model.sparqlAllowedPredicates),
-      );
+      const policy = graphPredicatePolicy(model.sparqlPredicatePolicy);
       if (policy.status === "invalid")
         throw new Error(
           t(
-            "Predicate policy must be a JSON object with declarations for allowed predicates.",
+            "Predicate policy must be a JSON object of predicate declarations.",
           ),
         );
       createSource({
@@ -1447,9 +1429,6 @@ export const ConnectSource: React.FC = () => {
                 ? Number(model.sparqlPort.trim())
                 : undefined,
               dataNamedGraph: model.sparqlNamedGraph.trim() || undefined,
-              allowedPredicates: allowedPredicates(
-                model.sparqlAllowedPredicates,
-              ),
               predicatePolicy: policy.policy,
             },
           },
@@ -2376,31 +2355,11 @@ export const ConnectSource: React.FC = () => {
                 <FormField
                   label={
                     <>
-                      {t("Allowed predicates")} <i>{t("- optional")}</i>
-                    </>
-                  }
-                  description={t(
-                    "The predicate IRIs graph metrics may read from this source, one per line. Graph metrics are answered from a source only when it lists them; every query is confined to them.",
-                  )}
-                >
-                  <Textarea
-                    ariaLabel={t("Allowed predicates")}
-                    value={model.sparqlAllowedPredicates}
-                    onChange={({ detail }) =>
-                      setField("sparqlAllowedPredicates", detail.value)
-                    }
-                    placeholder="https://example.com/schema/appAffinity"
-                    rows={4}
-                  />
-                </FormField>
-                <FormField
-                  label={
-                    <>
                       {t("Predicate policy")} <i>{t("- optional")}</i>
                     </>
                   }
                   description={t(
-                    "JSON declarations about allowed predicates: functional, inverseFunctional and iriValued are booleans; datatypes is a list of datatype IRIs. Declare only constraints your source guarantees. Splits, filters and measures need these declarations; members and counts do not.",
+                    "JSON declarations about predicates: functional, inverseFunctional and iriValued are booleans; datatypes is a list of datatype IRIs. Declare only constraints your source guarantees. Splits, filters and measures need these declarations; members and counts do not.",
                   )}
                   errorText={step2Errs.sparqlPredicatePolicy}
                 >
@@ -3488,13 +3447,6 @@ export const ConnectSource: React.FC = () => {
                   {
                     label: t("Named graph"),
                     value: model.sparqlNamedGraph || t("(default graph)"),
-                  },
-                  {
-                    label: t("Allowed predicates"),
-                    value: String(
-                      allowedPredicates(model.sparqlAllowedPredicates)
-                        ?.length ?? t("none (graph metrics are not answered)"),
-                    ),
                   },
                   ...(model.sparqlPredicatePolicy.trim()
                     ? [

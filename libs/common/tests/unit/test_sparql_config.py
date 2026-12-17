@@ -167,10 +167,9 @@ _PREDICATE = "https://example.test/p"
         ({"dataNamedGraph": "https://example.test/g\n"}, "dataNamedGraph must be an absolute http(s) IRI"),
         ({"region": "us-east-1\n"}, "region must be an AWS region code"),
         ({"dataEndpoint": _HOST + "\n"}, "dataEndpoint must be a host or an https:// URL"),
-        ({"allowedPredicates": [_PREDICATE + "\n"]}, "allowedPredicates must be a nonempty list of absolute IRIs"),
+        ({"predicatePolicy": {_PREDICATE + "\n": {"functional": True}}}, "predicatePolicy keys must be absolute IRIs"),
         (
             {
-                "allowedPredicates": [_PREDICATE],
                 "predicatePolicy": {_PREDICATE: {"datatypes": ["http://www.w3.org/2001/XMLSchema#decimal\n"]}},
             },
             "datatypes must be absolute IRIs",

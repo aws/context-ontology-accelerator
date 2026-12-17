@@ -54,6 +54,7 @@ MANIFEST_GLOBS = (
     "packages/*/pyproject.toml",
     "packages/*/package.json",
     "coa-ai/*/pyproject.toml",
+    "context-edition/*/pyproject.toml",
     "external-docs/package.json",
     "tests/cdk/package.json",
     "libs/*/src/*/__init__.py",

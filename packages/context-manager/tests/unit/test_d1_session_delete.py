@@ -91,7 +91,7 @@ def serve(config, memory):  # noqa: F811  (pytest injects the imported config fi
 
 
 async def _turns(sessions: SessionManager, session_id: str) -> None:
-    await sessions.append_turn(USER, session_id, "how many households?", "15", namespace_id=NAMESPACE)
+    await sessions.append_turn(USER, session_id, "how many housemates?", "15", namespace_id=NAMESPACE)
 
 
 def _actor() -> str:

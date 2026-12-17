@@ -1,0 +1,87 @@
+{
+ "answer": {
+  "carried": [],
+  "conversions": [],
+  "imported": 3,
+  "losses": [],
+  "refused": []
+ },
+ "body": [
+  "content"
+ ],
+ "dataSourceId": null,
+ "governed": {
+  "documents": [
+   {
+    "document": {
+     "fields": [
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "order_id"
+       },
+       "name": "order_id"
+      },
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "amount"
+       },
+       "name": "amount",
+       "scale": 2
+      },
+      {
+       "datatype": "string",
+       "dimension": true,
+       "expr": {
+        "column": "status"
+       },
+       "filterable": true,
+       "name": "status"
+      }
+     ],
+     "name": "orders",
+     "primaryKey": [
+      "order_id"
+     ],
+     "source": {
+      "dataSourceId": "affinity_sql",
+      "table": "sales.orders"
+     }
+    },
+    "key": "orders",
+    "kind": "dataset"
+   },
+   {
+    "document": {
+     "dataset": "orders",
+     "measure": {
+      "agg": "COUNT",
+      "field": "orders.order_id"
+     },
+     "name": "order_count"
+    },
+    "key": "order_count",
+    "kind": "metric"
+   },
+   {
+    "document": {
+     "dataset": "orders",
+     "description": "Total order amount",
+     "measure": {
+      "agg": "SUM",
+      "field": "orders.amount"
+     },
+     "name": "revenue"
+    },
+    "key": "revenue",
+    "kind": "metric"
+   }
+  ],
+  "loss": []
+ },
+ "input": "ossie-0.2-sql-metrics.json",
+ "legacy_metrics": [],
+ "route": "/namespaces/{namespaceId}/import-ossie",
+ "status": 200
+}

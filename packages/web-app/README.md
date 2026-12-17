@@ -23,7 +23,7 @@ Adding UI copy? Call it via `t()` and add its Japanese translation to
 
 ### Prerequisites
 
-- Node.js ≥ 18
+- Node.js 24.24.0 or later (`mise install` reads it from the repo's `.mise.toml`)
 - npm (workspace root manages dependencies)
 
 ### Install

@@ -130,6 +130,44 @@ def test_idempotent_create_replay_returns_identical_response(table: Any) -> None
     assert second["headers"]["Access-Control-Allow-Origin"] == "https://app.example.com"
 
 
+def test_idempotent_create_replay_carries_current_security_headers(table: Any) -> None:
+    """The stored record keeps no default security header, so a replay follows the current policy."""
+    create = _Create()
+    body = {"principalId": "bob", "clientToken": "tok-1"}
+    idempotent_create(_event(body), create, operation="CreateGrant")
+    replayed = idempotent_create(_event(body), create, operation="CreateGrant")
+    assert replayed["headers"]["Strict-Transport-Security"] == "max-age=63072000; includeSubDomains; preload"
+    assert replayed["headers"]["X-Content-Type-Options"] == "nosniff"
+    assert replayed["headers"]["Cache-Control"] == "no-store"
+
+
+def test_idempotent_create_conflict_409_carries_security_headers(table: Any) -> None:
+    create = _Create()
+    body = {"principalId": "bob", "clientToken": "tok-1"}
+    idempotent_create(_event(body), create, operation="CreateGrant")
+    refused = idempotent_create(_event({**body, "principalId": "carol"}), create, operation="CreateGrant")
+    assert refused["statusCode"] == 409
+    assert refused["headers"]["Strict-Transport-Security"] == "max-age=63072000; includeSubDomains; preload"
+    assert refused["headers"]["Cache-Control"] == "no-store"
+
+
+def test_idempotent_create_stores_a_route_s_own_security_header_value_and_not_the_default(table: Any) -> None:
+    def create(event: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "statusCode": 201,
+            "headers": {"Content-Type": "application/json", "X-Frame-Options": "DENY", "Cache-Control": "max-age=60"},
+            "body": json.dumps({"grant": {"grantId": "g-1"}}),
+        }
+
+    body = {"principalId": "bob", "clientToken": "tok-2"}
+    idempotent_create(_event(body), create, operation="CreateGrant")
+    (item,) = _items(table)
+    assert item["headers"] == {"Content-Type": "application/json", "Cache-Control": "max-age=60"}
+    replayed = idempotent_create(_event(body), create, operation="CreateGrant")
+    assert replayed["headers"]["Cache-Control"] == "max-age=60"
+    assert replayed["headers"]["X-Frame-Options"] == "DENY"
+
+
 def test_a_replay_context_change_never_returns_an_old_response(table: Any) -> None:
     """A grant-sensitive caller can bind cached answers to its admission authority."""
     create = _Create(body={"private": "previous authority"})

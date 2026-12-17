@@ -26,6 +26,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from coa_common import metric_grant_read
+from coa_common.response import security_headers
 from coa_mcp.clients.lambda_client import LambdaClient
 from coa_mcp.tools import discovery
 
@@ -37,6 +38,7 @@ IDENTITY = {"principalId": "ana@example.com", "userId": "ana@example.com", "sub"
 RESTRICTED = {"resourceId": NS, "role": "data-analyst", "allowedMetrics": ["revenue"]}
 UNRESTRICTED = {"resourceId": NS, "role": "data-analyst"}
 
+_STUDIO = "/namespaces/{namespaceId}/proposals/{proposalId}/studio"
 CONTAINED: dict[str, tuple[str, str, dict[str, str] | None, dict[str, str], str | None]] = {
     # name: (method, resource, query, path params beyond namespaceId, body)
     "graph-search": ("GET", "/namespaces/{namespaceId}/graph/search", {"q": "revenue"}, {}, None),
@@ -95,6 +97,55 @@ CONTAINED: dict[str, tuple[str, str, dict[str, str] | None, dict[str, str], str 
         {"proposalId": "p-1"},
         None,
     ),
+    # The designer assistant's turns: their checks list the governed metrics the draft would break.
+    "studio-message": (
+        "POST",
+        "/namespaces/{namespaceId}/proposals/{proposalId}/studio/messages",
+        None,
+        {"proposalId": "p-1"},
+        json.dumps({"text": "Check the draft", "selection": []}),
+    ),
+    "studio-question-check": (
+        "POST",
+        "/namespaces/{namespaceId}/proposals/{proposalId}/studio/questions/{questionId}/check",
+        None,
+        {"proposalId": "p-1", "questionId": "q-1"},
+        None,
+    ),
+    "studio-question-suggestions": (
+        "POST",
+        "/namespaces/{namespaceId}/proposals/{proposalId}/studio/question-suggestions",
+        None,
+        {"proposalId": "p-1"},
+        None,
+    ),
+    # What the assistant's turns wrote, which may name the metrics, and the deploys the metrics held.
+    "studio-events": ("GET", f"{_STUDIO}/events", None, {"proposalId": "p-1"}, None),
+    "studio-change-sets": ("GET", f"{_STUDIO}/changesets", None, {"proposalId": "p-1"}, None),
+    "studio-change-set-apply": (
+        "POST",
+        f"{_STUDIO}/changesets/{{changeSetId}}/apply",
+        None,
+        {"proposalId": "p-1", "changeSetId": "cs-1"},
+        json.dumps({"expectedRevision": 0}),
+    ),
+    "studio-change-set-discard": (
+        "POST",
+        f"{_STUDIO}/changesets/{{changeSetId}}/discard",
+        None,
+        {"proposalId": "p-1", "changeSetId": "cs-1"},
+        None,
+    ),
+    "studio-history": ("GET", f"{_STUDIO}/history", None, {"proposalId": "p-1"}, None),
+    "studio-questions": ("GET", "/namespaces/{namespaceId}/studio/questions", None, {}, None),
+    "studio-question-put": (
+        "PUT",
+        "/namespaces/{namespaceId}/studio/questions/{questionId}",
+        None,
+        {"questionId": "q-1"},
+        json.dumps({"text": "Which orders ship today?"}),
+    ),
+    "proposals": ("GET", "/namespaces/{namespaceId}/proposals", {"status": "accepted"}, {}, None),
 }
 NOT_CONTAINED = {
     "ontologies": ("GET", "/namespaces/{namespaceId}/ontologies", None, {}, None),
@@ -131,13 +182,38 @@ FORWARDED = {  # name: (method, path and query, body) as the ECS service receive
     "proposal": ("GET", f"/ontology/proposals/p-1?{_Q}", None),
     "studio-accept-preview": ("GET", f"/ontology/proposals/p-1/studio/accept-preview?{_Q}", None),
     "studio-checks": ("GET", f"/ontology/proposals/p-1/studio/checks?{_Q}", None),
+    "studio-message": (
+        "POST",
+        f"/ontology/proposals/p-1/studio/messages?{_Q}",
+        CONTAINED["studio-message"][4].encode(),
+    ),
+    "studio-question-check": ("POST", f"/ontology/proposals/p-1/studio/questions/q-1/check?{_Q}", None),
+    "studio-question-suggestions": ("POST", f"/ontology/proposals/p-1/studio/question-suggestions?{_Q}", None),
+    "studio-events": ("GET", f"/ontology/proposals/p-1/studio/events?{_Q}", None),
+    "studio-change-sets": ("GET", f"/ontology/proposals/p-1/studio/changesets?{_Q}", None),
+    "studio-change-set-apply": (
+        "POST",
+        f"/ontology/proposals/p-1/studio/changesets/cs-1/apply?{_Q}",
+        CONTAINED["studio-change-set-apply"][4].encode(),
+    ),
+    "studio-change-set-discard": ("POST", f"/ontology/proposals/p-1/studio/changesets/cs-1/discard?{_Q}", None),
+    "studio-history": ("GET", f"/ontology/proposals/p-1/studio/history?{_Q}", None),
+    "studio-questions": ("GET", f"/ontology/studio/questions?{_Q}", None),
+    "studio-question-put": (
+        "PUT",
+        f"/ontology/studio/questions/q-1?{_Q}",
+        CONTAINED["studio-question-put"][4].encode(),
+    ),
+    "proposals": ("GET", f"/ontology/proposals/?status=accepted&{_Q}", None),
 }
 _OK = {
     "statusCode": 200,
+    # The proxy writes the security headers on every answer it forwards.
     "headers": {
         "Access-Control-Allow-Origin": "https://app.example.com",
         "Access-Control-Expose-Headers": "x-amzn-ErrorType",
         "Content-Type": "application/json",
+        **security_headers(),
     },
     "body": '{"ok": true}',
 }
@@ -251,6 +327,20 @@ def test_a_failed_or_malformed_grant_read_is_503_and_forwards_nothing(
     result, urlopen = _send(_event(name))
     assert result["statusCode"] == 503, result
     urlopen.assert_not_called()
+
+
+@pytest.mark.parametrize("name", ["studio-message", "studio-question-check"])
+def test_a_designer_turn_waits_on_the_grant_for_every_caller(name: str, grants: Any) -> None:
+    """Only the grant says whether a turn hides the governed metrics, so a designer message or question check reads
+    it for every caller, as the Checks tab does: a caller whose grant declares no allowedMetrics gets a 503 when the
+    grant cannot be read and a 403 without a caller identity, and no turn starts."""
+    grants(UNRESTRICTED, error=RuntimeError("DynamoDB unavailable"))
+    unreadable, unreadable_urlopen = _send(_event(name))
+    grants(UNRESTRICTED)
+    anonymous, anonymous_urlopen = _send(_event(name, authorizer=None))
+    assert (unreadable["statusCode"], anonymous["statusCode"]) == (503, 403)
+    unreadable_urlopen.assert_not_called()
+    anonymous_urlopen.assert_not_called()
 
 
 @pytest.mark.parametrize(

@@ -4,17 +4,17 @@
   "implicitDependencies": ["common"],
   "targets": {
     "lint": {
-      "command": "uv run ruff check packages/control-plane && uv run ruff format --check packages/control-plane && uv run mypy packages/control-plane/src --ignore-missing-imports --cache-dir packages/control-plane/.mypy_cache"
+      "command": "uv run --no-sync ruff check packages/control-plane && uv run --no-sync ruff format --check packages/control-plane && uv run --no-sync mypy packages/control-plane/src --ignore-missing-imports --cache-dir packages/control-plane/.mypy_cache"
     },
     "test": {
       "inputs": ["default", "^default", "smithyModels"],
-      "command": "COVERAGE_FILE=packages/control-plane/.coverage uv run pytest packages/control-plane -m unit --tb=short --cov=packages/control-plane --cov-report=term-missing --cov-report=xml:packages/control-plane/coverage.xml --cov-fail-under=80 --junitxml=packages/control-plane/junit.xml"
+      "command": "COVERAGE_FILE=packages/control-plane/.coverage uv run --no-sync pytest packages/control-plane -m unit --tb=short --cov=packages/control-plane --cov-report=term-missing --cov-report=xml:packages/control-plane/coverage.xml --cov-fail-under=80 --junitxml=packages/control-plane/junit.xml"
     },
     "format": {
-      "command": "uv run ruff format packages/control-plane"
+      "command": "uv run --no-sync ruff format packages/control-plane"
     },
     "format:check": {
-      "command": "uv run ruff format --check packages/control-plane"
+      "command": "uv run --no-sync ruff format --check packages/control-plane"
     }
   }
 }

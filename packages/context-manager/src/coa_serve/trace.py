@@ -62,7 +62,8 @@ class TraceCollector:
         conformance_warnings: list[dict] | None = None,
         flagged_rows: list[int] | None = None,
         flagged_row_count: int | None = None,
-    ) -> None:
+        message: str | None = None,
+    ) -> TraceStep:
         """Append a trace step and fire the on_record callback if configured.
 
         Args:
@@ -80,12 +81,18 @@ class TraceCollector:
             flagged_rows: Optional positions of every flagged result row (capped),
                 kept apart from the capped ``conformance_warnings``.
             flagged_row_count: Optional total of distinct flagged rows.
+            message: Optional plain-language summary, returned to every caller,
+                so it must never name a table, column, query or ontology term.
+
+        Returns:
+            The recorded step.
         """
         ts = TraceStep(
             step=step,
             status=status,
             duration_ms=duration_ms,
             detail=detail,
+            message=message,
             tool_used=tool_used,
             parallel_group=parallel_group,
             wall_ms=wall_ms,
@@ -96,6 +103,7 @@ class TraceCollector:
         )
         self._steps.append(ts)
         self._fire_callback(ts)
+        return ts
 
     def add_dicts(self, steps: Sequence[dict]) -> None:
         """Ingest trace steps returned as dicts by downstream modules."""
@@ -109,6 +117,7 @@ class TraceCollector:
                 status=status,
                 duration_ms=s.get("durationMs", 0),
                 detail=s.get("detail"),
+                message=s.get("message"),
                 tool_used=s.get("toolUsed"),
                 parallel_group=s.get("parallelGroup"),
                 wall_ms=s.get("wallMs"),

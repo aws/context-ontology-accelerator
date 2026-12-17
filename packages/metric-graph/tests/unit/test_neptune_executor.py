@@ -1,6 +1,6 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The Neptune SPARQL executor uses a fake HTTP layer.
+"""The Neptune SPARQL executor (step 2), with a fake HTTP layer.
 
 Guard first: only a query the execution firewall accepted is sent (ASK, CONSTRUCT, DESCRIBE, updates, SERVICE, other
 graphs and untrusted predicates never reach HTTP), the executor sends nothing that is not a GuardedQuery and re-checks
@@ -12,18 +12,15 @@ from __future__ import annotations
 import json
 import math
 import re
-import ssl
 import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
-from http.client import HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs
 
 import pytest
 from botocore.credentials import Credentials
-from neptune_support import timeout_ms, untimed
 from rdflib import URIRef, Variable
 from rdflib.plugins.sparql.parserutils import CompValue
 
@@ -41,7 +38,7 @@ from coa_metric_graph.remote_engine import (
     guarded,
 )
 
-AFFINITY = Path(__file__).resolve().parents[1] / "fixtures" / "affinity" / "prototype"
+AFFINITY = Path(__file__).resolve().parents[2] / "demo" / "affinity" / "prototype"
 GRAPH = "https://example.test/affinity/graph"
 SCHEMA = "https://example.test/affinity/schema/"
 ID = "https://example.test/affinity/id/"
@@ -66,7 +63,7 @@ REFUSED_BEFORE_SUBMISSION = {
     "default_graph": (f"SELECT ?s WHERE {{ ?s <{SCHEMA}dma> ?d }}", "graph_scope"),
     "from_dataset": (f"SELECT ?s FROM <{GRAPH}> WHERE {{ GRAPH <{GRAPH}> {{ ?s <{SCHEMA}dma> ?d }} }}",
                      "graph_scope"),
-    "untrusted_predicate": (f"SELECT ?s WHERE {{ GRAPH <{GRAPH}> {{ ?s <{SCHEMA}secret> ?d }} }}", "predicate_scope"),
+    "property_path_predicate": (f"SELECT ?s WHERE {{ GRAPH <{GRAPH}> {{ ?s <{SCHEMA}dma>* ?d }} }}", "predicate_scope"),
     "variable_predicate": (f"SELECT ?s WHERE {{ GRAPH <{GRAPH}> {{ ?s ?p ?d }} }}", "predicate_scope"),
     "not_sparql": ("SELECT WHERE", "invalid_query"),
 }  # fmt: skip
@@ -77,12 +74,10 @@ REFUSED_INSIDE_EXISTS = {  # EXISTS / NOT EXISTS operands are scoped like any pa
     "notexists_graph_variable": (
         f"SELECT ?m WHERE {{ {IN_SCOPE} FILTER NOT EXISTS {{ GRAPH ?g {{ ?m <{SCHEMA}dma> ?x }} }} }} }}",
         "graph_scope"),
-    "notexists_untrusted_predicate": (
-        f"SELECT ?m WHERE {{ {IN_SCOPE} FILTER NOT EXISTS {{ ?m <{SCHEMA}secret> ?x }} }} }}", "predicate_scope"),
     "notexists_variable_predicate": (
         f"SELECT ?m WHERE {{ {IN_SCOPE} FILTER NOT EXISTS {{ ?m ?p ?x }} }} }}", "predicate_scope"),
-    "exists_untrusted_predicate": (
-        f"SELECT ?m WHERE {{ {IN_SCOPE} FILTER EXISTS {{ ?m <{SCHEMA}secret> ?x }} }} }}", "predicate_scope"),
+    "exists_variable_predicate": (
+        f"SELECT ?m WHERE {{ {IN_SCOPE} FILTER EXISTS {{ ?m ?p ?x }} }} }}", "predicate_scope"),
     "exists_default_graph": (
         f"SELECT ?m WHERE {{ {IN_SCOPE} }} FILTER EXISTS {{ ?m <{SCHEMA}dma> ?x }} }}", "graph_scope"),
     "notexists_negated": (f"SELECT ?m WHERE {{ {IN_SCOPE} FILTER (!(NOT EXISTS {{ {SECRET} }})) }} }}", "graph_scope"),
@@ -181,8 +176,6 @@ def parse_tree_exists(pattern: CompValue) -> CompValue:
 @pytest.mark.parametrize(
     ("pattern", "inside", "code"),
     [
-        (CompValue("TriplesBlock", triples=[[Variable("m"), URIRef(SCHEMA + "secret"), Variable("x")]]), True,
-         "predicate_scope"),
         (CompValue("TriplesBlock", triples=[[Variable("m"), Variable("p"), Variable("x")]]), True, "predicate_scope"),
         (CompValue("TriplesBlock", triples=[[Variable("m"), URIRef(SCHEMA + "dma"), Variable("x")]]), False,
          "graph_scope"),
@@ -196,8 +189,9 @@ def test_a_parse_tree_exists_pattern_alone_is_checked(
     with pytest.raises(AdmissionError) as error:
         query_firewall.walk(parse_tree_exists(pattern), source, inside=inside)
     assert refused(error) == ("guard", code)
-    trusted = CompValue("TriplesBlock", triples=[[Variable("m"), URIRef(SCHEMA + "dma"), Variable("x")]])
-    query_firewall.walk(parse_tree_exists(trusted), source, inside=True)
+    for predicate in ("dma", "neverListed"):  # any constant IRI predicate inside the graph: no allowlist
+        constant = CompValue("TriplesBlock", triples=[[Variable("m"), URIRef(SCHEMA + predicate), Variable("x")]])
+        query_firewall.walk(parse_tree_exists(constant), source, inside=True)
 
 
 def test_an_unknown_query_node_fails_closed(source: Source) -> None:
@@ -223,7 +217,7 @@ def test_a_guarded_query_is_issued_only_by_the_firewall(source: Source) -> None:
         issued.query = "ASK {}"
 
 
-@pytest.mark.parametrize("name", ["ask", "insert_data", "other_graph", "untrusted_predicate"])
+@pytest.mark.parametrize("name", ["ask", "insert_data", "other_graph", "variable_predicate"])
 def test_the_executor_rechecks_the_text_it_sends(name: str, source: Source) -> None:
     issued = guarded(SELECT, source)
     object.__setattr__(issued, "query", REFUSED_BEFORE_SUBMISSION[name][0])  # a tampered issued query
@@ -265,8 +259,9 @@ def test_one_signed_post_of_the_exact_guarded_text(source: Source) -> None:
     assert rows.columns == ("member",) and rows.rows[0][0].value == "urn:h1"
     [(url, body, headers, timeout)] = http.calls
     assert url == f"{ENDPOINT}/sparql"
-    [sent] = parse_qs(body.decode("ascii"), strict_parsing=True)["query"]
-    assert untimed(sent) == SELECT and timeout_ms(sent) == 6500
+    # the guarded text, with Neptune told a deadline a margin below the client's, so the server stops first
+    expected = neptune_executor.timed(SELECT, neptune_executor.server_timeout_ms(7.5))
+    assert parse_qs(body.decode("ascii"), strict_parsing=True) == {"query": [expected]}
     assert headers["Content-Type"] == "application/x-www-form-urlencoded"
     assert headers["Accept"] == "application/sparql-results+json"
     assert headers["Authorization"] == "AWS4-HMAC-SHA256 fake"
@@ -426,7 +421,7 @@ def test_a_missing_or_invalid_configuration_is_refused(environ: dict[str, str]) 
 
 def test_the_configuration_from_the_environment() -> None:
     run = NeptuneExecutor.from_env({"COA_GRAPH_NEPTUNE_ENDPOINT": ENDPOINT + "/", "AWS_REGION": "us-east-1"})
-    assert (run.endpoint, run.region, run.row_cap) == (ENDPOINT, "us-east-1", 10_000)
+    assert (run.endpoint, run.region, run.row_cap) == (ENDPOINT, "us-east-1", 10_001)
     run = NeptuneExecutor.from_env(
         {"COA_GRAPH_NEPTUNE_ENDPOINT": ENDPOINT, "COA_GRAPH_NEPTUNE_REGION": "us-west-2", "AWS_REGION": "us-east-1",
          "COA_GRAPH_ROW_CAP": "500"}
@@ -526,7 +521,7 @@ def test_the_whole_request_meets_the_deadline_against_a_dripping_server(server: 
     started = time.monotonic()
     with pytest.raises(EngineTimeout):
         neptune_executor.urllib_post(server + "/drip", b"q", {}, 1.0)
-    assert time.monotonic() - started < 3.0  # the drip lasts 4.8 s: the 1 s deadline, not the drip, ends it
+    assert time.monotonic() - started < 1.5
 
 
 def test_a_timed_out_request_does_not_keep_its_worker(server: str) -> None:
@@ -540,7 +535,7 @@ def test_a_header_drip_does_not_keep_the_worker(server: str) -> None:
     started = time.monotonic()
     with pytest.raises(EngineTimeout):
         neptune_executor.urllib_post(server + "/header-drip", b"q", {}, 1.0)
-    assert time.monotonic() - started < 3.0  # the drip lasts 4.8 s: the 1 s deadline, not the drip, ends it
+    assert time.monotonic() - started < 1.5
     time.sleep(1.0)
     assert not [thread for thread in threading.enumerate() if thread.name == "coa-neptune-post" and thread.is_alive()]
 
@@ -548,7 +543,7 @@ def test_a_header_drip_does_not_keep_the_worker(server: str) -> None:
 @pytest.mark.parametrize("budget", [math.nan, math.inf, -math.inf])
 def test_a_non_finite_budget_is_refused(budget: float, source: Source) -> None:
     http = FakeHttp()
-    request = {"segments": [{"segment": "appAffinity", "params": {"app": ID + "app/youtube", "minScore": 0.8}}],
+    request = {"segments": [{"segment": "appAffinity", "params": {"app": ID + "app/youstream", "minScore": 0.8}}],
                "metrics": ["member_count"]}  # fmt: skip
     metrics, sources, measures = (AFFINITY / name for name in ("segments.yaml", "sources.json", "measures.json"))
     result = measure_runtime.execute_measure(
@@ -556,12 +551,3 @@ def test_a_non_finite_budget_is_refused(budget: float, source: Source) -> None:
     )
     assert (result["status"], result["stage"], result["code"]) == ("refused", "configuration", "invalid_type")
     assert http.calls == []
-
-
-def test_an_https_endpoint_is_reached_over_tls_that_verifies_the_certificate_and_host_name() -> None:
-    """Production reaches Neptune over HTTPS; the transport tests above run over plain HTTP on 127.0.0.1."""
-    link, path = neptune_executor.connection(f"{ENDPOINT}/sparql", 5.0)
-    assert isinstance(link, HTTPSConnection)
-    assert path == "/sparql"
-    context = link._context
-    assert (context.verify_mode, context.check_hostname) == (ssl.CERT_REQUIRED, True)

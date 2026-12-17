@@ -7,17 +7,17 @@
   },
   "targets": {
     "lint": {
-      "command": "uv run ruff check libs/common && uv run ruff format --check libs/common && uv run mypy libs/common/src --ignore-missing-imports --cache-dir libs/common/.mypy_cache"
+      "command": "uv run --no-sync ruff check libs/common && uv run --no-sync ruff format --check libs/common && uv run --no-sync mypy libs/common/src --ignore-missing-imports --cache-dir libs/common/.mypy_cache"
     },
     "test": {
       "inputs": ["default", "^default", "smithyModels"],
-      "command": "COVERAGE_FILE=libs/common/.coverage uv run pytest libs/common -m unit --tb=short --cov=libs/common --cov-report=term-missing --cov-report=xml:libs/common/coverage.xml --cov-fail-under=80 --junitxml=libs/common/junit.xml"
+      "command": "COVERAGE_FILE=libs/common/.coverage uv run --no-sync pytest libs/common -m unit --tb=short --cov=libs/common --cov-report=term-missing --cov-report=xml:libs/common/coverage.xml --cov-fail-under=80 --junitxml=libs/common/junit.xml"
     },
     "format": {
-      "command": "uv run ruff format libs/common"
+      "command": "uv run --no-sync ruff format libs/common"
     },
     "format:check": {
-      "command": "uv run ruff format --check libs/common"
+      "command": "uv run --no-sync ruff format --check libs/common"
     }
   }
 }

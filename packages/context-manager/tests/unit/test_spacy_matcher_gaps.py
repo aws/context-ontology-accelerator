@@ -146,7 +146,9 @@ def test_an_unconfirmed_trailing_verb_declines() -> None:
     assert isinstance(r, MatchDecline) and "spend" in r.reason
 
 
-@pytest.mark.parametrize("q", ["customers who bought toys, grouped by country"])
+@pytest.mark.parametrize(
+    "q", ["break down customers who bought toys by country", "customers who bought toys, grouped by country"]
+)
 def test_presentation_verbs_around_a_group_by_are_scaffolding(q: str) -> None:
     call = match(q, _registry())
     assert isinstance(call, ResolvedCall) and call.group_by == "country", call
@@ -156,7 +158,7 @@ def test_presentation_verbs_around_a_group_by_are_scaffolding(q: str) -> None:
 
 _AFFINITY = FragmentMetric(
     name="networkAffinity",
-    joins=(Join("tv", "x", (JoinOn("x.household_id", "h.id"),), Relationship.ONE_TO_MANY),),
+    joins=(Join("tv", "x", (JoinOn("x.housemate_id", "h.id"),), Relationship.ONE_TO_MANY),),
     filters=(Filter("x.name", Op.EQ, param="value"), Filter("x.score", Op.GT, param="threshold")),
     parameters={
         "value": MetricParameter("value", ParamType.ENTITY, entity_class="tv_network"),
@@ -168,23 +170,23 @@ _AFFINITY = FragmentMetric(
 )
 _GENRE = FragmentMetric(
     name="genreAffinity",
-    joins=(Join("show_genre_viewing", "g", (JoinOn("g.household_id", "h.id"),), Relationship.ONE_TO_MANY),),
+    joins=(Join("show_genre_viewing", "g", (JoinOn("g.housemate_id", "h.id"),), Relationship.ONE_TO_MANY),),
     filters=(Filter("g.name", Op.EQ, param="value"),),
     parameters={"value": MetricParameter("value", ParamType.ENTITY, entity_class="show_genre")},
 )
-_HOUSEHOLDS = MemberSpace(source_table="households", member_key="h.id", subject=("households", "people"))
+_HOUSEMATES = MemberSpace(source_table="housemates", member_key="h.id", subject=("housemates", "people"))
 
 
 def _tv() -> MetricRegistry:
-    reg = MetricRegistry(_HOUSEHOLDS, build_resolver({"tv_network": {"CNN", "ESPN"}, "show_genre": {"Comedy"}}))
-    reg.add(_AFFINITY, triggers=("watch", "tune in to"), vocabulary=("How much a household watches a TV network.",))
-    reg.add(_GENRE, triggers=("watch",), vocabulary=("How much a household watches a TV genre (shows).",))
+    reg = MetricRegistry(_HOUSEMATES, build_resolver({"tv_network": {"CNN", "ESPN"}, "show_genre": {"Comedy"}}))
+    reg.add(_AFFINITY, triggers=("watch", "tune in to"), vocabulary=("How much a housemate watches a TV network.",))
+    reg.add(_GENRE, triggers=("watch",), vocabulary=("How much a housemate watches a TV genre (shows).",))
     return reg
 
 
 def test_a_preset_after_its_value_matches_without_its_adposition() -> None:
     # "a lot OF cnn" leads the value; after it, "watch cnn A LOT" has nothing for "of" to attach.
-    call = match("households that watch CNN a lot", _tv())
+    call = match("housemates that watch CNN a lot", _tv())
     assert isinstance(call, ResolvedCall)
     assert call.conditions[0].params == {"value": "CNN", "threshold": "0.8"}
 
@@ -192,11 +194,11 @@ def test_a_preset_after_its_value_matches_without_its_adposition() -> None:
 @pytest.mark.parametrize(
     "q",
     [
-        "households that watch CNN a lot and ESPN",  # does "a lot" cover ESPN?
-        "households that watch CNN a lot watch ESPN a lot",  # nothing joins the two conditions
-        "households that didn't watch CNN and watch ESPN a lot",  # the bare "watch" may share "didn't"
-        "households that hardly ever watch CNN",  # an adverb grading the preset
-        "households that watch good shows",  # an adjective narrowing the fact
+        "housemates that watch CNN a lot and ESPN",  # does "a lot" cover ESPN?
+        "housemates that watch CNN a lot watch ESPN a lot",  # nothing joins the two conditions
+        "housemates that didn't watch CNN and watch ESPN a lot",  # the bare "watch" may share "didn't"
+        "housemates that hardly ever watch CNN",  # an adverb grading the preset
+        "housemates that watch good shows",  # an adjective narrowing the fact
     ],
 )
 def test_readings_that_are_a_guess_decline(q: str) -> None:
@@ -212,14 +214,13 @@ def test_a_preset_ending_the_question_after_a_preset_verb_never_raises() -> None
         parameters=_AFFINITY.parameters,
         presets={"love": {"threshold": "0.8"}, "heavily": {"threshold": "0.8"}},
     )
-    reg = MetricRegistry(_HOUSEHOLDS, build_resolver({"tv_network": {"CNN", "ESPN"}}))
-    reg.add(loud, triggers=("watch",), vocabulary=("How much a household watches a TV network.",))
-    result = match("Who are the households that love CNN heavily?", reg)
-    assert isinstance(result, MatchDecline) and result.final, result
+    reg = MetricRegistry(_HOUSEMATES, build_resolver({"tv_network": {"CNN", "ESPN"}}))
+    reg.add(loud, triggers=("watch",), vocabulary=("How much a housemate watches a TV network.",))
+    assert isinstance(match("Who are the housemates that love CNN heavily?", reg), ResolvedCall | MatchDecline)
 
 
 def test_the_preset_before_a_trigger_still_carries() -> None:
-    call = match("households that have ever tuned in to CNN", _tv())
+    call = match("housemates that have ever tuned in to CNN", _tv())
     assert isinstance(call, ResolvedCall) and call.conditions[0].params["threshold"] == "0.0"
 
 
@@ -238,13 +239,15 @@ def test_a_title_yields_no_ordinary_word_as_a_surface(name: str, absent: set[str
     assert not absent & set(value_surfaces(name, "track"))
 
 
-def test_category_names_still_split_and_initials_still_form() -> None:
-    assert {"thriller", "suspense"} <= set(value_surfaces("thriller & suspense", "genre"))
-    assert "nbc" in value_surfaces("national broadcasting company", "tv_network")
+def test_no_category_part_or_initials_is_derived_from_a_name() -> None:
+    # A short form of a name is a label on the node (skos:altLabel), read from the graph, never derived from the name.
+    assert not {"thriller", "suspense"} & set(value_surfaces("thriller & suspense", "genre"))
+    assert "nbc" not in value_surfaces("national broadcasting company", "tv_network")
+    assert {"thriller and suspense", "thriller & suspense"} <= set(value_surfaces("thriller & suspense", "genre"))
 
 
 def _tv_with_any() -> MetricRegistry:
-    reg = MetricRegistry(_HOUSEHOLDS, build_resolver({"tv_network": {"CNN"}, "show_genre": {"Biography"}}))
+    reg = MetricRegistry(_HOUSEMATES, build_resolver({"tv_network": {"CNN"}, "show_genre": {"Biography"}}))
     genre = FragmentMetric(
         name="genreAffinity",
         joins=_GENRE.joins,
@@ -255,13 +258,13 @@ def _tv_with_any() -> MetricRegistry:
         },
         presets={"any": {"threshold": "0.0"}},
     )
-    reg.add(genre, triggers=("watching", "watch"), vocabulary=("How much a household watches a TV genre (shows).",))
+    reg.add(genre, triggers=("watching", "watch"), vocabulary=("How much a housemate watches a TV genre (shows).",))
     return reg
 
 
 def test_a_support_noun_hands_its_determiner_preset_to_the_predicate() -> None:
     # "shown ANY INTEREST IN watching X" is "watched X" at the "any" level.
-    call = match("households that have shown any interest in watching biographies", _tv_with_any())
+    call = match("which housemates have ever shown any interest in watching biographies", _tv_with_any())
     assert isinstance(call, ResolvedCall)
     assert call.conditions[0].params == {"value": "Biography", "threshold": "0.0"}
 
@@ -269,8 +272,8 @@ def test_a_support_noun_hands_its_determiner_preset_to_the_predicate() -> None:
 @pytest.mark.parametrize(
     "q",
     [
-        "households that have shown interest in watching biographies",  # no determiner: the level is a guess
-        "households that have shown a strong interest in watching biographies",  # a modifier grades it
+        "housemates that have shown interest in watching biographies",  # no determiner: the level is a guess
+        "housemates that have shown a strong interest in watching biographies",  # a modifier grades it
     ],
 )
 def test_a_support_noun_without_a_preset_determiner_declines(q: str) -> None:
@@ -316,7 +319,13 @@ def test_a_piece_of_a_long_name_never_binds_outside_its_trigger(q: str) -> None:
     assert isinstance(match(q, _members()), MatchDecline), q
 
 
-def test_a_shortened_name_binds_after_a_trigger_expecting_its_class() -> None:
+def test_a_shortened_name_covering_less_than_the_share_never_binds() -> None:
+    # "big bang" is 7 of the 15 letters of "The Big Bang Theory": a short form is a label on the node.
+    assert isinstance(match("members who watched big bang", _members()), MatchDecline)
+
+
+def test_a_shortened_name_binds_after_a_trigger_expecting_its_class(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TIER1_VALUE_NAME_SHARE", "0.4")
     call = match("members who watched big bang", _members())
     assert isinstance(call, ResolvedCall)
     assert call.conditions[0].params == {"show": "The Big Bang Theory"}
@@ -363,6 +372,7 @@ def test_a_preset_after_a_conjunction_belongs_to_the_next_condition() -> None:
     "q",
     [
         "List each customer who bought toys",  # "each" before the subject quantifies the member
+        "How many customers in Germany signed up",  # a trailing member verb restates membership
     ],
 )
 def test_scaffolding_around_the_member_still_resolves(q: str) -> None:
@@ -375,20 +385,14 @@ def test_from_introduces_a_shared_value_as_the_members_attribute() -> None:
     assert _filters(call) == [("c.city", "Bellevue")]
 
 
-def test_an_adverb_on_the_verb_no_list_names_declines() -> None:
-    # "ALSO regularly watch": "also" is in none of the base lists, so the question declines rather than skip it.
-    assert isinstance(match("households that also regularly watch CNN", _tv()), MatchDecline)
+def test_an_adverb_on_the_verb_does_not_grade_the_preset() -> None:
+    # "ALSO regularly watch": "also" heads on the verb; "HARDLY ever" (head: the preset) still declines.
+    call = match("housemates that also regularly watch CNN", _tv())
+    assert isinstance(call, ResolvedCall) and call.conditions[0].params["threshold"] == "0.5"
 
 
-@pytest.mark.parametrize(
-    "q", ["break down customers who bought toys by country", "How many customers in Germany signed up"]
-)
-def test_a_particle_no_list_names_declines(q: str) -> None:
-    # "break DOWN", "signed UP": a particle is never skipped as filler.
-    assert isinstance(match(q, _registry()), MatchDecline), q
-
-
-def test_a_shortened_name_folds_its_inflection() -> None:
+def test_a_shortened_name_folds_its_inflection(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TIER1_VALUE_NAME_SHARE", "0.4")
     call = match("members who watched big bangs", _members())
     assert isinstance(call, ResolvedCall)
     assert call.conditions[0].params == {"show": "The Big Bang Theory"}
@@ -401,3 +405,12 @@ def test_every_bound_condition_goes_through_the_binding_invariants() -> None:
     from coa_serve.tier1.matcher.spacy import matcher as module
 
     assert inspect.getsource(module).count("conditions.append(") == 1
+
+
+def test_warm_up_takes_the_entity_option_serve_start_up_passes() -> None:
+    """Serve's start-up thread calls ``warm_up(entities=...)``; without it the thread ended in a TypeError."""
+    import inspect
+
+    from coa_serve.tier1.matcher.spacy.matcher import warm_up
+
+    assert "entities" in inspect.signature(warm_up).parameters

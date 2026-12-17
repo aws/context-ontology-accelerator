@@ -367,6 +367,7 @@ def get_studio_accept_preview(proposal_id: str, namespace: str = "default") -> d
     ``structured`` is the structured-query check of the terms the diff adds or changes, of the
     properties the base version maps and the draft does not, and of the classes the base version
     answers and the draft does not, with the mapped terms of the base version that the draft deletes.
+    ``questions`` counts the namespace's competency questions by the latest check of each on this draft.
     """
 
     def run() -> dict[str, Any]:
@@ -405,6 +406,7 @@ def get_studio_accept_preview(proposal_id: str, namespace: str = "default") -> d
             "breakingMetrics": governed_visibility.visible_metrics(breaking)[0],
             "breakingMetricsError": breaking_error,
             "structured": checks.structured(namespace, state, rev.draft, only=touched, base_tbox=base),
+            "questions": questions.coverage(namespace, proposal_id),
         }
         if governed_visibility.visible_metrics(breaking)[1]:
             preview["breakingMetricsHidden"] = True
@@ -605,6 +607,17 @@ def check_studio_question(
     """Ask the assistant to check a competency question against the draft (a turn, like a message)."""
     author = principal.caller(x_coa_principal)
     return _call(lambda: agent.send_question_check(namespace, proposal_id, question_id, author=author))
+
+
+@router.post("/question-suggestions", status_code=202)
+def suggest_studio_questions(
+    proposal_id: str,
+    namespace: str = "default",
+    x_coa_principal: Annotated[str | None, Header()] = None,
+) -> dict[str, Any]:
+    """Ask the assistant to suggest competency questions from the draft and the documents (a turn, like a message)."""
+    author = principal.caller(x_coa_principal)
+    return _call(lambda: agent.send_question_suggestion(namespace, proposal_id, author=author))
 
 
 class QueryRequest(BaseModel):

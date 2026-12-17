@@ -21,7 +21,7 @@ import type {
   StudioChangeSet,
   StudioChangeSetPreview,
 } from "../../../services/studio";
-import { studioMessageLines } from "./studio-messages";
+import { studioMessageLines, WITHHELD } from "./studio-messages";
 import "@pages/pages.css";
 
 export interface ChangeSetCardProps {
@@ -50,8 +50,15 @@ export interface ChangeSetCardProps {
   onDiscard: () => Promise<string | null>;
 }
 
-/** The change set's status; a pending one that no longer applies says the draft changed. */
-function statusIndicator(cs: StudioChangeSet, t: AppTranslate) {
+/**
+ * The change set's status; a pending one that no longer applies says the draft
+ * changed, and one on a read-only draft that it was not applied.
+ */
+function statusIndicator(
+  cs: StudioChangeSet,
+  readOnly: boolean,
+  t: AppTranslate,
+) {
   switch (cs.status) {
     case "applied":
       return (
@@ -66,6 +73,12 @@ function statusIndicator(cs: StudioChangeSet, t: AppTranslate) {
     case "discarded":
       return <StatusIndicator type="stopped">{t("Discarded")}</StatusIndicator>;
     default:
+      // The draft takes no change while it is read-only (its proposal left
+      // review, or an accept is running): what it left pending is not in it.
+      if (readOnly)
+        return (
+          <StatusIndicator type="stopped">{t("Not applied")}</StatusIndicator>
+        );
       return cs.stale ? (
         <StatusIndicator type="warning">
           {t("The draft changed")}
@@ -160,17 +173,15 @@ export function ChangeSetCard({
   return (
     <Container
       header={
-        <Header
-          variant="h3"
-          actions={statusIndicator(changeSet, t)}
-          description={changeSet.rationale}
-        >
+        <Header variant="h3" actions={statusIndicator(changeSet, readOnly, t)}>
           {t("Change set")}
         </Header>
       }
     >
       <SpaceBetween size="s">
-        {/* The status above says the draft changed; this says how. */}
+        {/* The status above says the draft changed, or on a read-only draft
+            that the change set was not applied; this says how it no longer
+            fits. */}
         {stale && <Alert type="warning">{stale.message}</Alert>}
         {/* An apply refused as stale says what the warning above says. */}
         {error && error !== stale?.message && (
@@ -216,6 +227,12 @@ export function ChangeSetCard({
         {changeSet.warnings.length > 0 && (
           <Box variant="small" color="text-status-warning">
             {warnings.join(" ")}
+          </Box>
+        )}
+        {/* Why, after what: the changes come first. */}
+        {(changeSet.rationaleWithheld || changeSet.rationale) && (
+          <Box color="text-body-secondary">
+            {changeSet.rationaleWithheld ? t(WITHHELD) : changeSet.rationale}
           </Box>
         )}
         {/* While the preview is shown, the graph draws the draft as the

@@ -41,7 +41,7 @@ from coa_control_plane_server.models.induction_source_type import InductionSourc
 from coa_control_plane_server.models.proposal_status import ProposalStatus
 from fastapi import APIRouter, Header, HTTPException, Query
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 from rdflib import Graph
 
 from coa_ontology import dynamo_store, governed_visibility
@@ -52,6 +52,8 @@ from coa_ontology.query_params import require_enum_value
 from coa_ontology.studio import changes as studio_changes
 from coa_ontology.studio import draft as studio_draft
 from coa_ontology.studio import queries as studio_queries
+from coa_ontology.validation.job_slots import JobSlots
+from coa_ontology.validation.schemas import MAX_VALIDATION_TIERS, ValidationTier, dedupe_preserving_order
 from coa_ontology.versions import deploy as version_deploy
 from coa_ontology.versions import principal as version_principal
 from coa_ontology.versions import publish as version_publish
@@ -1148,7 +1150,17 @@ def list_proposals(
     for item in items:
         item.pop("ontology_turtle", None)
         item.pop("r2rml_turtle", None)
+        _hide_held_metrics(item)
     return page_body("proposals", items, next_key, scope=scope)
+
+
+def _hide_held_metrics(item: dict[str, Any]) -> None:
+    """A caller who may not see the governed metrics learns that some held the auto-deploy, not which."""
+    held = item.get("auto_deploy_held")
+    if isinstance(held, dict) and held.get("metrics"):
+        shown, hidden = governed_visibility.visible_metrics(list(held["metrics"]))
+        if hidden:
+            item["auto_deploy_held"] = {**held, "metrics": shown, "metricsHidden": True}
 
 
 # GetProposal's members for the accept outcome, by the stored key each one repeats. The model names
@@ -1228,12 +1240,7 @@ def get_proposal(proposal_id: str, namespace: str = "default"):
     item["constraints_url"] = constraints_url
     if constraints_url:
         (item.get("metadata") or {}).pop("constraint_config", None)
-    held = item.get("auto_deploy_held")
-    if isinstance(held, dict) and held.get("metrics"):
-        # A caller who may not see the governed metrics learns that some held the deploy, not which.
-        shown, hidden = governed_visibility.visible_metrics(list(held["metrics"]))
-        if hidden:
-            item["auto_deploy_held"] = {**held, "metrics": shown, "metricsHidden": True}
+    _hide_held_metrics(item)
     for stored, member in _ACCEPT_OUTCOME_MEMBERS.items():
         if stored in item:
             item[member] = item[stored]
@@ -1678,6 +1685,20 @@ def _accept_fail(proposal_id: str, namespace: str, error: str, step: str = "unkn
         if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
             _log.exception("accept[%s]: failed to record accept_failed status", proposal_id)
             return
+        try:
+            row = _read_again(proposal_id, namespace)
+        except Exception:  # noqa: BLE001 — diagnostics only, like the writes around it
+            _log.exception(
+                "accept[%s]: step '%s' failed and the proposal could not be read again; nothing is recorded",
+                proposal_id,
+                step,
+            )
+            return
+        if row is None:
+            _log.warning(
+                "accept[%s]: step '%s' failed after the proposal was deleted; nothing is recorded", proposal_id, step
+            )
+            return
         # Already ``accepted``: another attempt published a version. Keep the status
         # and record this late failure for diagnosis only.
         _log.error(
@@ -1929,7 +1950,12 @@ def cancel_proposal(proposal_id: str, namespace: str = "default"):
         PROPOSAL_STATUS_ACCEPT_FAILED,
     ):
         raise HTTPException(409, f"Cannot cancel a {item.get('status')} proposal")
-    dynamo_store.update_proposal(proposal_id, namespace=namespace, status=ProposalStatus.CANCELLED.value)
+    try:
+        dynamo_store.update_proposal(proposal_id, namespace=namespace, status=ProposalStatus.CANCELLED.value)
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            raise
+        raise HTTPException(404, f"Proposal '{proposal_id}' not found") from e  # deleted since it was read
     studio_queries.drop_draft_graph_later(namespace, proposal_id)
     return {"proposal_id": proposal_id, "status": "cancelled"}
 
@@ -1946,9 +1972,15 @@ def reject_proposals(body: RejectRequest, namespace: str = "default"):
         if item.get("status") == ProposalStatus.ACCEPTED.value:
             results.append({"proposal_id": pid, "error": "already accepted"})
             continue
-        dynamo_store.update_proposal(
-            pid, namespace=namespace, status=ProposalStatus.REJECTED.value, reject_reason=body.reason
-        )
+        try:
+            dynamo_store.update_proposal(
+                pid, namespace=namespace, status=ProposalStatus.REJECTED.value, reject_reason=body.reason
+            )
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
+            results.append({"proposal_id": pid, "error": "not found"})  # deleted since it was read
+            continue
         studio_queries.drop_draft_graph_later(namespace, pid)
         results.append({"proposal_id": pid, "status": "rejected"})
     return results
@@ -2703,13 +2735,36 @@ def _apply_grounding_overrides(proposal_id: str, overrides: dict[str, str | None
 class ValidateProposalRequest(BaseModel):
     """Request body for validating a proposal across the selected tiers."""
 
-    tiers: list[str] = ["tier1_blocking", "tier2_scoring", "tier3_review"]
+    # De-duplicated, then capped: repeating a tier used to re-run its validators
+    # once per occurrence. See validation.schemas.MAX_VALIDATION_TIERS. Typed
+    # as the enum, like ValidationRequest and the Smithy ProposalValidationTier,
+    # so an unknown tier is a 422 before the request takes a slot.
+    tiers: Annotated[list[ValidationTier], Field(max_length=MAX_VALIDATION_TIERS)] = [
+        ValidationTier.tier1_blocking,
+        ValidationTier.tier2_scoring,
+        ValidationTier.tier3_review,
+    ]
     shacl_shapes_turtle: str | None = None
     competency_questions: list[str] | None = None
+
+    @field_validator("tiers", mode="before")
+    @classmethod
+    def _dedupe_tiers(cls, value: list[ValidationTier]) -> list[ValidationTier]:
+        """De-duplicate before ``max_length`` applies, so repeats are served, not rejected."""
+        return dedupe_preserving_order(value, limit=MAX_VALIDATION_TIERS)
 
 
 _MAX_VALIDATION_JOBS = 200
 _validation_jobs: dict[str, dict] = {}
+
+# Each proposal-validation request used to start its own daemon thread with no
+# upper bound. Cap the in-flight jobs per process and shed extra requests with
+# a 429 instead of queueing them invisibly.
+MAX_CONCURRENT_PROPOSAL_VALIDATIONS = 4
+_proposal_validation_slots = JobSlots(MAX_CONCURRENT_PROPOSAL_VALIDATIONS)
+
+# Sent as ``Retry-After`` on the 429. A typical job finishes well inside this.
+PROPOSAL_VALIDATION_RETRY_AFTER_SECONDS = 30
 
 # Statuses past which a job never changes (mirrors dynamo_store).
 _TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
@@ -2776,7 +2831,6 @@ def _run_proposal_validation(
     namespace: str,
     r2rml_turtle: str | None = None,
 ):
-    from coa_ontology.validation.schemas import ValidationTier
     from coa_ontology.validation.validators import OntologyValidator
     from coa_ontology.validation.validators.tier1 import (
         ConnectivityValidator,
@@ -2823,7 +2877,7 @@ def _run_proposal_validation(
 
         all_findings = []
         metrics_out: dict = {}
-        tiers = [ValidationTier(t) for t in body.tiers]
+        tiers = dedupe_preserving_order([ValidationTier(t) for t in body.tiers])
 
         for tier in tiers:
             for v in validators_by_tier.get(tier) or []:
@@ -2845,7 +2899,7 @@ def _run_proposal_validation(
             "passed": passed,
             "findings": [f.model_dump() for f in all_findings],
             "metrics": metrics_out if metrics_out else None,
-            "tiers_run": body.tiers,
+            "tiers_run": [t.value for t in tiers],
             "created_at": job["created_at"],
         }
         job["status"] = "completed"
@@ -2855,6 +2909,21 @@ def _run_proposal_validation(
         job["error"] = f"Validation failed: {type(e).__name__}"
         job["status"] = "failed"
         _persist_async_job("VALIDATE", job, namespace)
+
+
+def _run_proposal_validation_guarded(slots: JobSlots, job_id: str, *args: Any, **kwargs: Any) -> None:
+    """Run one proposal validation and always return its concurrency slot, even if it raises.
+
+    Args:
+        slots: The pool the request took the job's slot from; released exactly once here.
+        job_id: The job to run; it holds the slot.
+        *args: The remaining positional arguments for ``_run_proposal_validation``.
+        **kwargs: Keyword arguments for ``_run_proposal_validation``.
+    """
+    try:
+        _run_proposal_validation(job_id, *args, **kwargs)
+    finally:
+        slots.release(job_id)
 
 
 @router.post("/{proposal_id}/validate")
@@ -2868,6 +2937,12 @@ def validate_proposal(
     Returns a validation job that can be polled for results. This lets
     the UI show reasoner findings, structural metrics, and OoPS! pitfalls
     before the user decides to accept or reject.
+
+    Raises:
+        HTTPException: 404 when the proposal is unknown, 409 when it has no
+            Turtle, and 429 with ``Retry-After`` when
+            ``MAX_CONCURRENT_PROPOSAL_VALIDATIONS`` validations are already
+            running in this process.
     """
     item = dynamo_store.get_proposal_by_id(proposal_id, namespace=namespace)
     if not item:
@@ -2902,26 +2977,46 @@ def validate_proposal(
     if body is None:
         body = ValidateProposalRequest()
 
+    # Take a slot before creating the job, without blocking, so a shed request
+    # leaves no job row and no thread behind.
+    slots = _proposal_validation_slots
     job_id = str(uuid.uuid4())
+    if not slots.try_acquire(job_id):
+        # The oldest job's age tells a busy pool from one held by a job that is
+        # not finishing; the reasoner and OoPS! calls have their own timeouts.
+        _log.warning(
+            "proposal_validation_rejected reason=concurrency_limit limit=%d oldest_job_age_s=%.0f",
+            MAX_CONCURRENT_PROPOSAL_VALIDATIONS,
+            slots.oldest_age_seconds(),
+        )
+        raise HTTPException(
+            429,
+            f"At most {MAX_CONCURRENT_PROPOSAL_VALIDATIONS} proposal validations run at once; retry shortly",
+            headers={"Retry-After": str(PROPOSAL_VALIDATION_RETRY_AFTER_SECONDS)},
+        )
+    try:
+        _evict_terminal_jobs(_validation_jobs, _MAX_VALIDATION_JOBS)
 
-    _evict_terminal_jobs(_validation_jobs, _MAX_VALIDATION_JOBS)
+        _validation_jobs[job_id] = {
+            "job_id": job_id,
+            "proposal_id": proposal_id,
+            "status": "pending",
+            "created_at": datetime.now(UTC).isoformat(),
+            "report": None,
+            "error": None,
+        }
+        _persist_async_job("VALIDATE", _validation_jobs[job_id], namespace)
 
-    _validation_jobs[job_id] = {
-        "job_id": job_id,
-        "proposal_id": proposal_id,
-        "status": "pending",
-        "created_at": datetime.now(UTC).isoformat(),
-        "report": None,
-        "error": None,
-    }
-    _persist_async_job("VALIDATE", _validation_jobs[job_id], namespace)
-
-    Thread(
-        target=_run_proposal_validation,
-        args=(job_id, turtle, body, proposal_id, namespace),
-        kwargs={"r2rml_turtle": r2rml_turtle or None},
-        daemon=True,
-    ).start()
+        Thread(
+            target=_run_proposal_validation_guarded,
+            args=(slots, job_id, turtle, body, proposal_id, namespace),
+            kwargs={"r2rml_turtle": r2rml_turtle or None},
+            daemon=True,
+        ).start()
+    except BaseException:
+        # The worker never started, so it cannot release the slot itself.
+        slots.release(job_id)
+        raise
     return _validation_jobs[job_id]
 
 

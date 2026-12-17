@@ -239,6 +239,45 @@ def test_a_sum_metric_on_the_segment_still_compiles_as_its_measure() -> None:
     assert [(m.name, m.agg) for m in spec.measures] == [("fans_sum", "sum")]
 
 
+@pytest.mark.parametrize("agg", ["SUM", "COUNT"])
+def test_a_metric_over_a_dataset_outside_the_fragment_is_not_one_of_its_measures(agg: str) -> None:
+    catalog = _catalog()
+    segment_id = _filtered_metric(catalog, "SUM")
+    catalog.create_dataset(
+        "N1",
+        {
+            "name": "orders",
+            "source": {"dataSourceId": "S1", "table": "orders"},
+            "primaryKey": ["order_id"],
+            "fields": [{"name": n, "datatype": "string"} for n in ("order_id", "affinity_id")]
+            + [{"name": "amount", "datatype": "decimal"}],
+        },
+    )
+    catalog.create_relationship(
+        "N1",
+        {
+            "name": "orders_to_affinities",
+            "from": "orders",
+            "to": "affinities",
+            "cardinality": "MANY_TO_ONE",
+            "fromColumns": ["affinity_id"],
+            "toColumns": ["affinity_id"],
+        },
+    )
+    catalog.create_metric(
+        "N1",
+        {
+            "name": "fan_revenue",
+            "dataset": "orders",
+            "measure": {"agg": agg, "field": "orders.amount"},
+            "filters": [{"segment": segment_id, "values": {"topic": "urn:coa:topic:jazz"}}],
+        },
+        "P",
+    )
+    _, spec = compile_fragment(catalog, "N1", segment_id, class_names={TOPIC_IRI: "topic"})
+    assert [m.name for m in spec.measures] == ["fans_sum"]
+
+
 @pytest.mark.parametrize(
     ("declaration", "base", "scope", "declared"),
     [

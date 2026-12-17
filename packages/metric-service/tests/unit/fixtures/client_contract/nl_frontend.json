@@ -5,7 +5,7 @@
   "a3-003": {
    "prompt": "People who use Netflix constantly, love watching game shows, and watch tons of nature shows",
    "body": {
-    "entity": "household",
+    "entity": "housemate",
     "read": "count",
     "segments": [
      {
@@ -34,9 +34,9 @@
    }
   },
   "a3-005": {
-   "prompt": "Build an audience of TV households that live on Hulu, are loyal CBS viewers, and are passionate about business and finance",
+   "prompt": "Build a segment of TV housemates that live on Hulu, are loyal CBS viewers, and are passionate about business and finance",
    "body": {
-    "entity": "household",
+    "entity": "housemate",
     "read": "count",
     "segments": [
      {
@@ -65,9 +65,9 @@
    }
   },
   "a3-007": {
-   "prompt": "Households that read a lot about personal finance, have been shown any USAA ads, and live on Max",
+   "prompt": "Housemates that read a lot about personal finance, have been shown any USAA ads, and live on Max",
    "body": {
-    "entity": "household",
+    "entity": "housemate",
     "read": "count",
     "segments": [
      {
@@ -98,7 +98,7 @@
   "a3-009": {
    "prompt": "People who are really into tech online, use Vudu constantly, and have watched romance at least once",
    "body": {
-    "entity": "household",
+    "entity": "housemate",
     "read": "count",
     "segments": [
      {
@@ -127,9 +127,9 @@
    }
   },
   "aa-002": {
-   "prompt": "Households that regularly tune in to Discovery Channel and read a lot about home and garden",
+   "prompt": "Housemates that regularly tune in to Discovery Channel and read a lot about home and garden",
    "body": {
-    "entity": "household",
+    "entity": "housemate",
     "read": "count",
     "segments": [
      {
@@ -151,9 +151,9 @@
    }
   },
   "aa-004": {
-   "prompt": "TV households that use Plex constantly and live on Netflix",
+   "prompt": "TV housemates that use Plex constantly and live on Netflix",
    "body": {
-    "entity": "household",
+    "entity": "housemate",
     "read": "count",
     "segments": [
      {
@@ -175,9 +175,9 @@
    }
   },
   "hand-1": {
-   "prompt": "households that love comedy",
+   "prompt": "housemates that love comedy",
    "body": {
-    "entity": "household",
+    "entity": "housemate",
     "read": "count",
     "segments": [
      {
@@ -192,9 +192,9 @@
    }
   },
   "hand-2": {
-   "prompt": "households that love comedy or love game shows",
+   "prompt": "housemates that love comedy or love game shows",
    "body": {
-    "entity": "household",
+    "entity": "housemate",
     "read": "count",
     "segments": [
      {
@@ -216,9 +216,9 @@
    }
   },
   "aa-001-ex": {
-   "prompt": "households that love youtube and do not use youtube tv",
+   "prompt": "housemates that love youtube and do not use youtube tv",
    "body": {
-    "entity": "household",
+    "entity": "housemate",
     "read": "count",
     "segments": [
      {
@@ -240,9 +240,9 @@
    }
   },
   "hand-3": {
-   "prompt": "households that love youtube or love drama",
+   "prompt": "housemates that love youtube or love drama",
    "body": {
-    "entity": "household",
+    "entity": "housemate",
     "read": "count",
     "segments": [
      {
@@ -264,9 +264,9 @@
    }
   },
   "hand-4": {
-   "prompt": "households that love drama or love comedy",
+   "prompt": "housemates that love drama or love comedy",
    "body": {
-    "entity": "household",
+    "entity": "housemate",
     "read": "count",
     "segments": [
      {

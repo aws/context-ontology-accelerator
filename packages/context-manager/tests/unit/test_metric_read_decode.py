@@ -10,6 +10,7 @@ values. Expected numbers come from a reference set of worked cases.
 
 from __future__ import annotations
 
+import dataclasses
 from decimal import Decimal
 
 import pytest
@@ -233,9 +234,17 @@ def test_exactly_max_groups_is_served() -> None:
     assert answer.groups == (GroupValue("East", D("30")), GroupValue("West", D("170")))
 
 
-@pytest.mark.parametrize("agg", [MeasureAgg.SUM, MeasureAgg.MIN, MeasureAgg.COUNT])
-def test_a_fact_without_a_dimension_value_is_incomplete_dimension(agg: MeasureAgg) -> None:
-    # C5 has no region, so O9 lands in the NULL-key group, which is never a group.
+def test_the_null_key_group_counts_against_max_groups() -> None:
+    cells = {"sum_value": D("1"), "value_count": 1, "row_count": 1, "fact_count": 1}
+    keyed = [_group("East", cells), _group("West", cells)]
+    rows = [_total(cells | {"row_count": 3, "fact_count": 3}), *keyed, _group(None, cells)]
+    assert _refusal(_read(MeasureAgg.SUM, grouped=True, max_groups=2), rows) is RefusalReason.ROW_LIMIT
+    answer = _answer(_read(MeasureAgg.SUM, grouped=True, max_groups=3), rows)
+    assert [g.key for g in answer.groups] == ["East", "West", None]
+
+
+def test_a_fact_without_a_dimension_value_is_a_group_of_its_own() -> None:
+    # C5 has no region, so O9 lands in the NULL-key group: shown as its own group, as SQL GROUP BY does.
     cells = {"sum_value": D("1"), "value_count": 1, "min_value": D("1"), "row_count": 1}
     rows = [
         _total(cells | {"row_count": 5, "fact_count": 5}),
@@ -243,7 +252,14 @@ def test_a_fact_without_a_dimension_value_is_incomplete_dimension(agg: MeasureAg
         _group("West", cells | {"row_count": 2, "fact_count": 2}),
         _group(None, cells | {"fact_count": 1}),
     ]
-    assert _refusal(_read(agg, grouped=True), rows) is RefusalReason.INCOMPLETE_DIMENSION
+    answer = _answer(_read(MeasureAgg.SUM, grouped=True), rows)
+    assert answer.groups == (GroupValue("East", D("1")), GroupValue("West", D("1")), GroupValue(None, D("1")))
+    assert _answer(_read(MeasureAgg.COUNT, grouped=True), rows).groups == (
+        GroupValue("East", 2),
+        GroupValue("West", 2),
+        GroupValue(None, 1),
+    )
+    assert _answer(_read(MeasureAgg.MIN, grouped=True), rows).groups[-1] == GroupValue(None, D("1"))
 
 
 def test_grouped_avg_values() -> None:
@@ -264,3 +280,11 @@ def test_groups_without_the_total_row_are_malformed(agg: MeasureAgg) -> None:
     cells = {"sum_value": D("1"), "value_count": 1, "min_value": D("1"), "row_count": 2, "fact_count": 2}
     rows = [_group("East", cells), _group("West", cells)]
     assert _refusal(_read(agg, grouped=True), rows) is RefusalReason.MALFORMED_RESULT
+
+
+def test_a_fact_without_a_time_value_refuses_incomplete_dimension_as_on_graph() -> None:
+    # Grouped by a time grain with no timeRange, an untimed order has no month: graph refuses it, so SQL does too.
+    cells = {"sum_value": D("1"), "value_count": 1, "row_count": 1, "fact_count": 1}
+    rows = [_total(cells | {"row_count": 2, "fact_count": 2}), _group("2026-01-01", cells), _group(None, cells)]
+    monthly = dataclasses.replace(_read(MeasureAgg.SUM, grouped=True), grain="MONTH")
+    assert _refusal(monthly, rows) is RefusalReason.INCOMPLETE_DIMENSION

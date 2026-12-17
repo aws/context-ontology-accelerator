@@ -14,6 +14,7 @@ from coa_metric_graph.measure_filters import (
     NUMERIC,
     ROW_FILTER_DATATYPES,
     filterable_fields,
+    hop,
     is_comparison,
     metric_filters,
     ordered,
@@ -26,6 +27,8 @@ from coa_metric_graph.measure_models import (
     VALUE_AGGREGATES,
     Aggregate,
     Dimension,
+    Filterable,
+    Hop,
     Join,
     Measure,
     MeasureCatalog,
@@ -34,6 +37,7 @@ from coa_metric_graph.measure_models import (
     PathFilter,
     PendingDecision,
     SegmentLogic,
+    TimeField,
     TimeWindow,
     known_logic,
     located,
@@ -50,7 +54,7 @@ from coa_metric_graph.measure_time import (
     time_window,
 )
 from coa_metric_graph.models import AdmissionError, Catalog, Condition, Metric, PredicatePolicy, Source
-from coa_metric_graph.shared_options import filter_options
+from coa_metric_graph.shared_options import filter_options, request_validation
 from coa_metric_graph.shared_options import segment_options as options
 from coa_metric_graph.values import bind, valid_iri
 
@@ -74,7 +78,7 @@ def scale(raw: dict[str, object], name: str) -> int | None:
 
 
 MEASURE_MEMBERS = {
-    *("aggregate", "fact", "value", "key", "valueScale", "scale", "filters", "segmentFilters"),
+    *("aggregate", "dataset", "fact", "value", "key", "valueScale", "scale", "filters", "segmentFilters"),
     *("timeDimension", "timezone", "timeSemantics", "defaultTimeGrain", "allowedDimensions", "grain", "fieldOn"),
     "allowedFilters",
 }
@@ -111,6 +115,55 @@ def located_iri(at: str, raw: dict[str, object], field: str) -> str | None:
         return valid_iri(raw[field])
 
 
+MAX_HOPS = 8
+
+
+def located_text(at: str, raw: dict[str, object], field: str) -> str | None:
+    """An optional text member of a measure."""
+    if field not in raw:
+        return None
+    with located(f"{at}/{field}", "measure.text"):
+        return text(raw[field], "definition")
+
+
+def field_dataset(name: str, declared: str | None = None) -> str | None:
+    """A field's fact dataset: the declared one, else a dotted name's prefix ("orders.amount"); None when unscoped."""
+    return declared or (name.partition(".")[0] if "." in name else None)
+
+
+def on_fact(item: Measure, dataset: str | None, subject: str) -> bool:
+    """Whether a declared field can be read for the measure: on the member, unscoped, or from its own fact dataset."""
+    return subject == "member" or item.dataset is None or dataset is None or dataset == item.dataset
+
+
+def located_path(at: str, raw: dict[str, object]) -> tuple[Hop, ...]:
+    """The fact path: one predicate (?member <fact> ?f), or the hops away from the member, each maybe inverse."""
+    if "fact" not in raw:
+        return ()
+    with located(f"{at}/fact", "measure.fact"):
+        value = raw["fact"]
+        if isinstance(value, str):
+            return (Hop(predicate=valid_iri(value)),)
+        if not sequence(value, "definition"):
+            raise AdmissionError("definition", "bad_definition", f"A fact path has 1 to {MAX_HOPS} hops")
+    return located_hops(f"{at}/fact", value, "measure.fact")
+
+
+def located_hops(at: str, value: object, rule: str) -> tuple[Hop, ...]:
+    """At most MAX_HOPS hops, each refused at its own index."""
+    with located(at, rule):
+        hops = sequence(value, "definition")
+        if len(hops) > MAX_HOPS:
+            raise AdmissionError("definition", "bad_definition", f"A path has at most {MAX_HOPS} hops")
+    return tuple(located_hop(f"{at}/{index}", item, rule) for index, item in enumerate(hops))
+
+
+def located_hop(at: str, value: object, rule: str) -> Hop:
+    """One located hop."""
+    with located(at, rule):
+        return hop(value)
+
+
 def located_scale(at: str, raw: dict[str, object], field: str) -> int | None:
     """An optional scale member of a measure."""
     with located(f"{at}/{field}", "measure.scale"):
@@ -126,7 +179,8 @@ def measure(name: str, value: object) -> Measure:
         aggregate=aggregate,
         value_scale=located_scale(at, raw, "valueScale"),
         scale=located_scale(at, raw, "scale"),
-        fact=located_iri(at, raw, "fact"),
+        fact_path=located_path(at, raw),
+        dataset=located_text(at, raw, "dataset"),
         value=located_iri(at, raw, "value"),
         key=located_iri(at, raw, "key"),
     ).model_copy(
@@ -245,11 +299,14 @@ def dimension_entry(name: str, value: object) -> Dimension:
     at = pointer("dimensions", name)
     with located(at, "dimension"):
         raw = mapping(value, "definition")
-        keys(raw, {"predicate"}, {"predicate", "subject", "through"}, "definition")
+        keys(raw, {"predicate"}, {"predicate", "subject", "through", "path", "dataset"}, "definition")
         predicate = valid_iri(raw["predicate"])
         through = valid_iri(raw["through"]) if "through" in raw else None
+        path = located_hops(f"{at}/path", raw.get("path", []), "dimension.path")
+        dataset = text(raw["dataset"], "definition") if "dataset" in raw else None
     with located(f"{at}/subject", "dimension.subject"):
-        return Dimension(name=name, predicate=predicate, subject=subject(raw, "member"), through=through)
+        side = subject(raw, "member")
+    return Dimension(name=name, predicate=predicate, subject=side, through=through, path=path, dataset=dataset)
 
 
 RESERVED_SEGMENT_MEMBERS: frozenset[str] = frozenset()  # polarity is served
@@ -456,9 +513,11 @@ def check_reach(catalog: MeasureCatalog, item: Measure, dimension: Dimension | N
     declared = catalog.relationships
     if declared is None:
         return dimension
-    if item.fact is not None and item.fact not in declared:
+    if any(step.predicate not in declared for step in item.fact_path):
         raise unreachable("The metric's base dataset has no declared relationship to the entity")
-    if dimension is not None and dimension.through is not None and dimension.through not in declared:
+    hops = [dimension.through] if dimension is not None and dimension.through is not None else []
+    hops += [step.predicate for step in (dimension.path if dimension is not None else ())]
+    if dimension is not None and any(predicate not in declared for predicate in hops):
         return dimension.model_copy(update={"reachable": False})
     return dimension
 
@@ -476,6 +535,9 @@ def selected_dimension(
         raise AdmissionError("query_semantics", "undeclared_dimension", "The grouping field is not a dimension")
     if item.allowed_dimensions and name not in item.allowed_dimensions:
         raise AdmissionError("query_semantics", "undeclared_dimension", "The metric does not allow this dimension")
+    origin = field_dataset(name, found[0].dataset if found else None)
+    if not on_fact(item, origin, found[0].subject if found else "fact"):
+        raise unreachable("The grouping field is on another fact dataset than the metric's")
     if name in times:
         return time_dimension(times[name], item, grain)
     if grain is not None:
@@ -485,7 +547,7 @@ def selected_dimension(
 
 def member_base(item: Measure, dimension: Dimension | None, filters: list[object]) -> None:
     """A measure on the member's own dataset has no fact: no fact-side dimension, filter or time."""
-    if item.fact is not None or item.aggregate == "MEMBER_COUNT":
+    if item.fact_path or item.aggregate == "MEMBER_COUNT":
         return
     facts = (dimension is not None and dimension.subject == "fact") or bool(filters) or item.time_dimension is not None
     if facts or any(entry.subject == "fact" for entry in item.filters):
@@ -518,7 +580,12 @@ def check_digits(source: Source | None, entries: list[dict[str, object]], filter
     limit = source.significant_digits if source is not None else None
     if limit is None:
         return
-    values = [value for entry in entries for value in cast(dict[str, object], entry.get("params", {})).values()]
+    params = [
+        request_validation.stated_operator(raw)[1]
+        for entry in entries
+        for raw in cast(dict[str, object], entry.get("params", {})).values()
+    ]
+    values = [item for value in params for item in (value if isinstance(value, list) else [value])]
     filtered = [value for item in filters for value in cast(filter_options.Filter, item).values]
     numbers = [item for item in values + filtered if is_number(item)]
     if any(significant_digits(item) > limit for item in numbers):
@@ -561,9 +628,14 @@ def resolve_request(
     if source is not None and dimension is not None:  # the dimension's fan-out before filters and time, as on SQL
         dimension_is_multi_valued(source, chosen, dimension)
     listed = set(chosen.allowed_filters)  # the metric's list only narrows the filterable fields
-    admitted = tuple(item for item in measures.filterable if not listed or item.name in listed)
+    admitted = tuple(
+        item
+        for item in measures.filterable
+        if (not listed or item.name in listed) and on_fact(chosen, field_dataset(item.name, item.dataset), item.subject)
+    )
     filters = read_query_filters(raw.get("filters"), admitted)  # the one shared validator
     path = ordered(chosen.filters + query_filters(admitted, filters))
+    check_filter_paths(measures, source, path)
     member_base(chosen, dimension, filters)
     as_of = as_of_predicate(measures, chosen, dimension is not None)
     timed = time_window(measures, chosen, window)
@@ -594,9 +666,7 @@ def resolve_request(
 
 
 def declaration(source: Source, predicate: str) -> PredicatePolicy:
-    """The trusted declaration for a predicate; an undeclared trusted predicate has no cardinality."""
-    if predicate not in source.predicates:
-        raise AdmissionError("composition", "predicate_scope", "A measure predicate is not trusted")
+    """The source's declaration for a predicate; an undeclared predicate has no cardinality."""
     found = [item for item in source.predicate_policy if item.predicate == predicate]
     return found[0] if found else PredicatePolicy(predicate=predicate)
 
@@ -640,12 +710,56 @@ def dimension_is_multi_valued(source: Source, item: Measure, dimension: Dimensio
         if item.aggregate != "MEMBER_COUNT" and not declaration(source, dimension.through).functional:
             raise fan_out("The dimension is reached through a one-to-many hop")
         raise AdmissionError("composition", "unsupported_feature", "Dimensions through a join are not rendered")
+    if dimension.path and item.aggregate == "MEMBER_COUNT":
+        raise AdmissionError("composition", "unsupported_feature", "Member counts group by the member's own fields")
+    if not all(one_value(source, step) for step in dimension.path):
+        raise fan_out("The dimension is reached through a hop that can reach two nodes")
     policy = declaration(source, dimension.predicate)
     if policy.functional:
         return False
     if policy.multi_valued and item.aggregate == "MEMBER_COUNT":
         return True
     raise fan_out("The grouping dimension is not declared single-valued")
+
+
+DATE_TYPES = frozenset({XSD + "date", XSD + "dateTime"})
+
+
+def read_predicates(read: MeasureRead) -> frozenset[str]:
+    """The predicates a resolved read uses: its filters, time value, snapshot date and dimension."""
+    used = {entry.predicate for entry in read.filters}
+    used |= {read.time_window.predicate} if read.time_window is not None else set()
+    used |= {read.as_of_predicate} if read.as_of_predicate is not None else set()
+    return frozenset(used | ({read.dimension.predicate} if read.dimension is not None else set()))
+
+
+def check_date_declarations(catalog: MeasureCatalog, source: Source, used: frozenset[str] | None = None) -> None:
+    """A date field's source policy names one type: a stored dateTime never equals a date, so it would never match.
+
+    With ``used`` (a read's predicates, when no registration checked the whole policy) only those fields are checked.
+    A metric's own row-filter predicate is a field too, named by its predicate. Segment bodies are not covered.
+    """
+    fixed = {entry.predicate for item in catalog.measures for entry in item.filters}
+    entries: tuple[Filterable | TimeField | Dimension, ...] = (
+        *catalog.filterable,
+        *catalog.fields,
+        *catalog.time_fields,
+        *catalog.dimensions,
+    )
+    fields = [(item.name, getattr(item, "dataset", None), item.predicate) for item in entries]
+    named = {predicate for _, _, predicate in fields}
+    fields += [(predicate, None, predicate) for predicate in sorted(fixed - named)]
+    for name, dataset, predicate in fields:
+        if used is not None and predicate not in used:
+            continue
+        if set(declaration(source, predicate).datatypes) >= DATE_TYPES:
+            where = f" of dataset {dataset!r}" if dataset else ""
+            message = (
+                f"Field {name!r}{where} (predicate {predicate}): source {source.id!r} declares both "
+                "xsd:date and xsd:dateTime for it. Declare one type; use xsd:dateTime if values carry a time."
+            )
+            with located(pointer("predicate_policy", predicate), "source-policy.date-types"):
+                raise AdmissionError("definition", "bad_definition", message)
 
 
 def declared_filters(source: Source, filters: tuple[PathFilter, ...]) -> tuple[PathFilter, ...]:
@@ -668,7 +782,7 @@ def declared_filter(declared: tuple[str, ...], entry: PathFilter) -> PathFilter:
 
 
 def check_path_declarations(source: Source, read: MeasureRead) -> None:
-    """Filter predicates must be trusted; the time value must be declared functional (one instant per fact)."""
+    """A compared filter field and the time value must be declared functional (one instant per fact)."""
     for entry in read.filters:
         if not declaration(source, entry.predicate).functional and is_comparison(entry):
             raise fan_out("A compared filter field must be declared functional")
@@ -677,11 +791,36 @@ def check_path_declarations(source: Source, read: MeasureRead) -> None:
         raise fan_out("The time predicate is not declared functional")
 
 
+def check_filter_paths(catalog: MeasureCatalog, source: Source | None, filters: tuple[PathFilter, ...]) -> None:
+    """A reached field's hops are declared relationships, each reaching one node, so a filter never fans out.
+
+    The relationship check runs when the catalog declares relationships; the one-node check when a source is given.
+    """
+    hops = [step for entry in filters for step in entry.path]
+    if catalog.relationships is not None and any(step.predicate not in catalog.relationships for step in hops):
+        raise unreachable("The filter's field has no declared relationship path")
+    if source is not None and not all(one_value(source, step) for step in hops):
+        raise fan_out("The filter's field is reached through a hop that can reach two nodes")
+
+
+def one_value(source: Source, step: Hop) -> bool:
+    """Whether a hop reaches at most one node from each node: functional forward, inverse-functional inverse."""
+    policy = declaration(source, step.predicate)
+    return policy.inverse_functional if step.inverse else policy.functional
+
+
+def one_member(source: Source, step: Hop) -> bool:
+    """Whether each node a hop reaches has one node before it: inverse-functional forward, functional inverse."""
+    policy = declaration(source, step.predicate)
+    return policy.functional if step.inverse else policy.inverse_functional
+
+
 def measure_spec(source: Source, item: Measure, dimension: Dimension | None, segments: int = 0) -> MeasureSpec:
     """Static fan-out and declaration checks: fail closed on any undeclared cardinality."""
-    if item.fact is not None and not declaration(source, item.fact).inverse_functional:
-        raise fan_out("The fact predicate is not declared inverse-functional")
-    if item.fact is not None and source.fact_identity is not None and item.fact not in source.fact_identity:
+    if not all(one_member(source, step) for step in item.fact_path):
+        raise fan_out("A fact path hop could reach a fact from two members under its declared cardinality")
+    identity = source.fact_identity
+    if identity is not None and any(step.predicate not in identity for step in item.fact_path):
         raise PendingDecision("composition", "QD-1", "The source records no one IRI per fact for the measure's facts")
     if item.field_on == "member":
         raise fan_out("The measured field is on the member: summing it over the facts fans out")

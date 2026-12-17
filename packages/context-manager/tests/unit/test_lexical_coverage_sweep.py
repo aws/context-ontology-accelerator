@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from .lexical_helpers import (
+    EXPECTED_GRAPHRAG_LEXICAL_GRAPH_VERSION,
     make_baseline_retriever,
     make_strategy_spec,
     make_synthesizer,
@@ -233,15 +234,15 @@ class TestResolveBoundaryDegradation:
 
 @pytest.mark.unit
 class TestVersionPinInvariant:
-    """``graphrag-lexical-graph`` stays pinned
-    to ``==3.21.0`` (in sync with kg-build's requirements.txt, the root
-    ``uv.lock``, and context-manager's own pin). No prior unit test asserted the
-    pin; a silent bump would break reader/builder version parity."""
+    """``graphrag-lexical-graph`` stays pinned to the version below (in sync
+    with kg-build's requirements.txt, the root ``uv.lock``, and
+    context-manager's own pin). No prior unit test asserted the pin; a silent
+    bump would break reader/builder version parity."""
 
     def test_graphrag_lexical_graph_pinned_to_expected_version(self):
         from importlib.metadata import version
 
-        assert version("graphrag-lexical-graph") == "3.21.0"
+        assert version("graphrag-lexical-graph") == EXPECTED_GRAPHRAG_LEXICAL_GRAPH_VERSION
 
 
 @pytest.mark.unit

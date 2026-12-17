@@ -64,7 +64,7 @@ class OntologyResponse(BaseModel):
     # is removed once teardown completes. None for normal (fully-materialized)
     # ontologies.
     status: str | None = None
-    # Set when an async delete's teardown failed (graph/embedding hard gate),
+    # Set when an async delete's teardown failed (graph/embedding/proposal hard gate),
     # leaving the row in ``status="deleting"``. Lets the UI/ops distinguish a
     # stuck delete (needs a re-issued DELETE) from one still in progress.
     # Cleared when a fresh delete attempt starts. None otherwise.

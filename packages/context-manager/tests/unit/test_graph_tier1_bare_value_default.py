@@ -43,7 +43,7 @@ def _above(item: dict, kind: str, target: str) -> bool:
 
 
 def _count(*conditions: tuple[str, str, bool]) -> int:
-    """Households meeting every (kind, target, included) at the default > 0.5, from data.json."""
+    """Housemates meeting every (kind, target, included) at the default > 0.5, from data.json."""
     return sum(1 for item in DATA.values() if all(_above(item, k, t) == keep for k, t, keep in conditions))
 
 
@@ -59,7 +59,7 @@ def _reason(question: str) -> str:
     return result.reason
 
 
-COUNT = {"entity": "household", "metrics": ["member_count"]}
+COUNT = {"entity": "housemate", "metrics": ["member_count"]}
 PROTOTYPE = DATA_PATH.parent / "prototype"
 
 
@@ -77,27 +77,27 @@ class TestAValueWithNoComparisonTakesTheDefault:
         ("question", "segments", "expected"),
         [
             (
-                "How many households have Streamflix and sports?",
+                "How many housemates have Streamflix and sports?",
                 [_at_default("app", "streamflix"), _at_default("genre", "sports")],
                 _count(("app", "streamflix", True), ("genre", "sports", True)),
             ),
             (
-                "How many households are fans of Streamflix?",
+                "How many housemates are fans of Streamflix?",
                 [_at_default("app", "streamflix")],
                 _count(("app", "streamflix", True)),
             ),
             (
-                "How many households are Streamflix fans and sports fans?",
+                "How many housemates are Streamflix fans and sports fans?",
                 [_at_default("app", "streamflix"), _at_default("genre", "sports")],
                 _count(("app", "streamflix", True), ("genre", "sports", True)),
             ),
             (  # from the phrasing set: a decline before, a count now (DECIDED in the allow-rule test)
-                "How many households have YouTube?",
+                "How many housemates have YouTube?",
                 [_at_default("app", "youtube")],
                 _count(("app", "youtube", True)),
             ),
             (
-                "How many households have Streamflix but not sports?",
+                "How many housemates have Streamflix but not sports?",
                 [_at_default("app", "streamflix"), _at_default("genre", "sports", polarity="exclude")],
                 _count(("app", "streamflix", True), ("genre", "sports", False)),
             ),
@@ -113,7 +113,7 @@ class TestAValueWithNoComparisonTakesTheDefault:
         assert _count(("app", "streamflix", True), ("genre", "sports", True)) == 8
 
     def test_a_written_threshold_still_wins(self):
-        assert _call("How many households have Streamflix above 0.8?")["segments"] == [
+        assert _call("How many housemates have Streamflix above 0.8?")["segments"] == [
             {"segment": "appAffinity", "params": {"app": f"{ID}app/streamflix", "minScore": 0.8}}
         ]
 
@@ -122,10 +122,10 @@ class TestTodaysDeclinesStay:
     @pytest.mark.parametrize(
         ("question", "reason"),
         [
-            ("How many households have Streamflix or sports?", "no threshold for 'streamflix'"),
-            ("How many households are fans of Streamflix or sports?", "no threshold for 'streamflix'"),
-            ("How many households have YouTube above 0.8 or sports?", "no threshold for 'sports'"),
-            ("How many households have any Streamflix affinity?", "unrecognised term 'any'"),
+            ("How many housemates have Streamflix or sports?", "no threshold for 'streamflix'"),
+            ("How many housemates are fans of Streamflix or sports?", "no threshold for 'streamflix'"),
+            ("How many housemates have YouTube above 0.8 or sports?", "no threshold for 'sports'"),
+            ("How many housemates have any Streamflix affinity?", "unrecognised term 'any'"),
             # from the phrasing set; it stays declined
             ("What is the min YouTube app affinity score?", "no threshold for 'youtube'"),
         ],

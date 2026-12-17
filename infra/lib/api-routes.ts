@@ -156,6 +156,7 @@ export function apiSsmPathHandlers(
     "/namespaces/{namespaceId}/proposals/{proposalId}/studio/checks": `/${prefix}/ontology-engine/api-fn-arn`,
     "/namespaces/{namespaceId}/proposals/{proposalId}/studio/queries": `/${prefix}/ontology-engine/api-fn-arn`,
     "/namespaces/{namespaceId}/proposals/{proposalId}/studio/questions/{questionId}/check": `/${prefix}/ontology-engine/api-fn-arn`,
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/question-suggestions": `/${prefix}/ontology-engine/api-fn-arn`,
     "/namespaces/{namespaceId}/studio/questions": `/${prefix}/ontology-engine/api-fn-arn`,
     "/namespaces/{namespaceId}/studio/questions/{questionId}": `/${prefix}/ontology-engine/api-fn-arn`,
     // Ontology versions and their deployments

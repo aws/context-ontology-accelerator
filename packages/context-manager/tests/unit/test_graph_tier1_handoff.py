@@ -12,10 +12,8 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock
 
-import httpx
 import pytest
 from coa_common.constants import StructuredBackend
-from coa_serve import structured_request
 from coa_serve.clients.base import ConverseResult
 from coa_serve.clients.sources_registry import SourceComposition
 from coa_serve.clients.sparql_clients import SparqlClientCache
@@ -50,10 +48,11 @@ from .graph_tier1_fakes import (
     graph_source,
     registry,
 )
+from .metric_route_stub import route_client
 
 pytestmark = pytest.mark.unit
 
-TIKTOK = "How many households have a TikTok app affinity above 0.8?"
+TIKTOK = "How many housemates have a TikTok app affinity above 0.8?"
 APP_PATTERN = f"?member <{SCHEMA}appAffinity> ?a ."
 HEADER = "## Governed graph segments (first-party, authoritative)"
 FRAGMENT = DeclinedMetricContext(
@@ -83,7 +82,7 @@ class TestPromptBlock:
     def test_a_graph_decline_renders_its_segments_sparql_as_authoritative_context(self):
         block = _graph_decline().prompt_block
         assert block.startswith("GOVERNED GRAPH SEGMENT DEFINITIONS (authored, authoritative).")
-        assert "Segment appAffinity (selects household members):" in block
+        assert "Segment appAffinity (selects housemate members):" in block
         assert APP_PATTERN in block and "FILTER (?score > ?minScore)" in block
         assert "minScore, number, compared with >, from 0 to 1, default 0.5" in block
         assert "tiktok" not in block.lower()  # the decline reason quotes the question: it is not prompt text
@@ -138,7 +137,7 @@ class TestSparqlStrategy:
 def _wired_translator(llm: AsyncMock) -> NativeNLtoSPARQL:
     translator = NativeNLtoSPARQL(AsyncMock(), llm)
     builder = MagicMock()
-    builder.build = AsyncMock(return_value=TBoxContext(classes=[{"uri": SCHEMA + "Household"}], properties=[]))
+    builder.build = AsyncMock(return_value=TBoxContext(classes=[{"uri": SCHEMA + "Housemate"}], properties=[]))
     builder.format_for_prompt = MagicMock(return_value="schema")
     translator._tbox_builder = builder
     translator._validator = MagicMock(validate=AsyncMock(return_value=ValidationResult(valid=True)))
@@ -178,7 +177,7 @@ class TestTranslatorPrompt:
 
 async def test_a_typed_graph_decline_reaches_the_sparql_strategys_translator_through_the_orchestrator():
     route = Route()
-    client = structured_request.EvaluateMetricsClient(API, transport=httpx.MockTransport(route))
+    client = route_client(route, API)
     graph = GraphTier1(
         client, GraphCatalogReader(client), GraphLabelReader(registry(), client_cache=client_cache(FakeEndpoint()))
     )

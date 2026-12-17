@@ -542,7 +542,7 @@ def build_metrics_tools(client: CoaApiClient, namespace_id: str) -> list[AgentTo
             unit: E.g. ``USD``.
             return_type: E.g. ``decimal``.
             ai_context: ``{"synonyms": [...], "instructions": "...", "examples": [...]}``.
-            ontology_concepts: Ontology class labels or URIs it relates to.
+            ontology_concepts: Ontology class labels, synonyms (skos:altLabel, skos:prefLabel) or URIs it relates to.
 
         Returns:
             ``{valid, warnings: [{field, message, severity}]}``; ``valid`` is
@@ -598,7 +598,7 @@ def build_metrics_tools(client: CoaApiClient, namespace_id: str) -> list[AgentTo
             unit: E.g. ``USD``.
             return_type: E.g. ``decimal``.
             ai_context: ``{"synonyms": [...], "instructions": "...", "examples": [...]}``.
-            ontology_concepts: Ontology class labels or URIs it relates to.
+            ontology_concepts: Ontology class labels, synonyms (skos:altLabel, skos:prefLabel) or URIs it relates to.
 
         Returns:
             ``{metric, warnings?}``.

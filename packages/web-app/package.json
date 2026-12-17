@@ -1,6 +1,6 @@
 {
   "name": "coa-web-app",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
   "type": "module",
   "scripts": {
@@ -36,7 +36,7 @@
     "react-dom": "^18.3.0",
     "react-intersection-observer": "10.0.3",
     "react-markdown": "^10.1.0",
-    "react-router-dom": "^7.18.4",
+    "react-router-dom": "^7.18.7",
     "remark-gfm": "^4.0.1",
     "yaml": "2.9.0"
   },
@@ -50,7 +50,7 @@
     "@types/d3-force": "3.0.10",
     "@types/marked": "^6.0.0",
     "@types/n3": "1.26.5",
-    "@types/node": "^22.19.21",
+    "@types/node": "^24.19.4",
     "@types/react": "^18.3.0",
     "@types/react-dom": "^18.3.0",
     "@vitejs/plugin-react": "^4.3.0",
@@ -62,13 +62,18 @@
     "prettier": "3.8.3",
     "typescript": "^5.6.0",
     "typescript-eslint": "^8.59.3",
-    "vite": "^6.4.3",
+    "vite": "^6.4.6",
     "vitest": "^4.1.12"
   },
   "nx": {
     "targets": {
       "test": {
-        "inputs": ["default", "^default", "smithyModels"]
+        "inputs": [
+          "default",
+          "^default",
+          "smithyModels",
+          "{workspaceRoot}/tests/unit/fixtures/**/*"
+        ]
       }
     }
   }

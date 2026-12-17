@@ -4,7 +4,7 @@
 import React from "react";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type {
   OntologyVersion,
   OntologyVersionDetail,
@@ -101,6 +101,10 @@ describe("ChangesTable", () => {
     expect(
       within(legacy).getByRole("button", { name: "Copy IRI" }),
     ).toBeInTheDocument();
+    // A short IRI shows whole, with no tooltip to repeat it.
+    expect(
+      within(legacy).getByText("https://e/o#Legacy").closest("[title]"),
+    ).toBeNull();
     // The header names the version they are compared with, and links it.
     const heading = screen.getByRole("heading", { name: /^Changes/ });
     expect(heading).toHaveTextContent("Changes from v1 (6)");
@@ -108,6 +112,69 @@ describe("ChangesTable", () => {
       "href",
       "/namespaces/ns%201/ontology/versions/1",
     );
+  });
+
+  it("shows a long IRI by its end, with the whole IRI to copy and as the tooltip", async () => {
+    const long =
+      "https://coa.example.com/ns/1234/ontology/unstructured/class/Premium-customer";
+    render(
+      table(
+        V2,
+        loaded({
+          classes: { added: [long], removed: [], changed: [] },
+          objectProperties: { added: [], removed: [], changed: [] },
+          datatypeProperties: { added: [], removed: [], changed: [] },
+        }),
+      ),
+    );
+    const [row] = within(changesTable()).getAllByRole("row").slice(1);
+    const shown = within(row).getByText("…/class/Premium-customer");
+    expect(shown.closest("[title]")).toHaveAttribute("title", long);
+    expect(within(row).queryByText(long)).toBeNull();
+    // The whole IRI opens from it too, for a keyboard or a touch screen.
+    fireEvent.click(shown);
+    expect(await screen.findByText(long)).toBeInTheDocument();
+    // Copy IRI copies the whole IRI, not what the cell shows.
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const own = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    try {
+      fireEvent.click(within(row).getByRole("button", { name: "Copy IRI" }));
+      expect(writeText).toHaveBeenCalledWith(long);
+    } finally {
+      if (own) Object.defineProperty(navigator, "clipboard", own);
+      else delete (navigator as { clipboard?: unknown }).clipboard;
+    }
+  });
+
+  it("tells two attributes of one name apart by the class in their IRIs", () => {
+    const NS = "https://coa.example.com/ns/1234/ontology/unstructured";
+    render(
+      table(
+        V2,
+        loaded({
+          classes: { added: [], removed: [], changed: [] },
+          objectProperties: { added: [], removed: [], changed: [] },
+          datatypeProperties: {
+            added: [
+              `${NS}/Company/DatatypeProperty/name`,
+              `${NS}/Person/DatatypeProperty/name`,
+            ],
+            removed: [],
+            changed: [],
+          },
+        }),
+      ),
+    );
+    expect(
+      within(changesTable()).getByText("…/Company/DatatypeProperty/name"),
+    ).toBeInTheDocument();
+    expect(
+      within(changesTable()).getByText("…/Person/DatatypeProperty/name"),
+    ).toBeInTheDocument();
   });
 
   it("finds rows by what they show: name, IRI, change or kind", () => {

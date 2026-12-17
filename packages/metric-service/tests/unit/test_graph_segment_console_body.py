@@ -79,7 +79,7 @@ def test_the_created_graph_metric_is_answered_on_the_graph_route(tmp_path: Path)
     (folder / "manifest.json").write_text(json.dumps({"namespaces": {"N1": files}}))
     assert _send("POST", "/namespaces/{namespaceId}/import-metrics?documentFormat=governed-documents", BODY)[0] == 200
     request = {
-        "entity": "household",
+        "entity": "housemate",
         "segments": [{"segment": "streamflixFan", "params": {"minScore": 0.5}}],
         "read": "members",
         "maxMembers": 40,

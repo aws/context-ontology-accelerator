@@ -15,7 +15,7 @@ from rdflib import URIRef
 
 from coa_metric_graph.admission import load_catalog, load_sources
 from coa_metric_graph.compiler import selected_source
-from coa_metric_graph.measure_catalog import load_measure_catalog
+from coa_metric_graph.measure_catalog import check_date_declarations, load_measure_catalog
 from coa_metric_graph.measure_models import MeasureCatalog
 from coa_metric_graph.measure_operation import real_measure_operation
 from coa_metric_graph.models import AdmissionError, Frozen, PredicatePolicy, Source
@@ -42,19 +42,20 @@ class Registration(Frozen):
 def probed_declarations(source: Source, measures: MeasureCatalog) -> list[tuple[str, Declaration]]:
     """Every declared cardinality the catalog's measures, dimensions and time fields rely on."""
     policy = {item.predicate: item for item in source.predicate_policy}
+
+    def relied(predicate: str, kind: Declaration) -> bool:
+        declared = policy.get(predicate, PredicatePolicy(predicate=predicate))
+        return declared.functional if kind == "functional" else declared.inverse_functional
+
     used: list[tuple[str, Declaration]] = []
-    for item in measures.measures:
-        if item.fact and policy.get(item.fact, PredicatePolicy(predicate=item.fact)).inverse_functional:
-            used.append((item.fact, "inverseFunctional"))
-        if item.value and policy.get(item.value, PredicatePolicy(predicate=item.value)).functional:
-            used.append((item.value, "functional"))
-    predicates = [item.predicate for item in measures.dimensions] + [item.predicate for item in measures.time_fields]
-    used += [
-        (predicate, "functional")
-        for predicate in predicates
-        if policy.get(predicate, PredicatePolicy(predicate=predicate)).functional
-    ]
-    return sorted(set(used))
+    for item in measures.measures:  # a fact hop has one node before it; a dimension hop one node after it
+        used += [(step.predicate, "functional" if step.inverse else "inverseFunctional") for step in item.fact_path]
+        used += [(item.value, "functional")] if item.value else []
+    for dimension in measures.dimensions:
+        used += [(step.predicate, "inverseFunctional" if step.inverse else "functional") for step in dimension.path]
+    used += [(item.predicate, "functional") for item in measures.dimensions]
+    used += [(item.predicate, "functional") for item in measures.time_fields]
+    return sorted({(predicate, kind) for predicate, kind in used if relied(predicate, kind)})
 
 
 def probe_query(graph: str, predicate: str, declaration: Declaration) -> str:
@@ -80,8 +81,10 @@ def register_measures(metrics_path: str | Path, sources_path: str | Path, measur
     """Run the cardinality probes against the trusted source as it is now."""
     catalog = load_catalog(metrics_path)
     source = selected_source(catalog, load_sources(sources_path))
+    measures = load_measure_catalog(measures_path)
+    check_date_declarations(measures, source)
     warnings = []
-    for predicate, declaration in probed_declarations(source, load_measure_catalog(measures_path)):
+    for predicate, declaration in probed_declarations(source, measures):
         witnesses = probe_witnesses(source, probe_query(source.graph, predicate, declaration))
         if witnesses:
             warnings.append(ProbeWarning(predicate=predicate, declaration=declaration, witnesses=witnesses))

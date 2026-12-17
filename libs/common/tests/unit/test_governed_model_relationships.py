@@ -41,11 +41,11 @@ ORDERS_TO_CUSTOMERS = {
     "cardinality": "MANY_TO_ONE",
 }
 GRAPH_REL = {
-    "name": "member_in_household",
+    "name": "member_in_housemate",
     "from": "members",
-    "to": "households",
+    "to": "housemates",
     "cardinality": "MANY_TO_ONE",
-    "graph": {"predicate": "https://example.test/household", "direction": "SUBJECT_TO_OBJECT"},
+    "graph": {"predicate": "https://example.test/housemate", "direction": "SUBJECT_TO_OBJECT"},
 }
 
 
@@ -58,7 +58,7 @@ def _catalog() -> Catalog:
     catalog.create_dataset("N1", _table("customers", "S1", "customer_id", "region"))
     catalog.create_dataset("N1", _table("ledger", "S9", "entry_id", "customer_id"))
     catalog.create_dataset("N1", _graph("members", "https://example.test/Member"))
-    catalog.create_dataset("N1", _graph("households", "https://example.test/Household"))
+    catalog.create_dataset("N1", _graph("housemates", "https://example.test/Housemate"))
     return catalog
 
 
@@ -128,9 +128,9 @@ def test_cross_source_relationship_refused_same_source_admitted() -> None:
 def test_relationship_language_subobjects() -> None:
     catalog = _catalog()
     graph = catalog.create_relationship("N1", GRAPH_REL)
-    assert catalog.get_relationship("N1", "member_in_household") == graph
+    assert catalog.get_relationship("N1", "member_in_housemate") == graph
     assert graph.graph is not None
-    assert graph.graph.predicate == "https://example.test/household"
+    assert graph.graph.predicate == "https://example.test/housemate"
     assert graph.from_columns == ()
     assert encode_relationship(graph) == GRAPH_REL
     columns = catalog.create_relationship("N1", ORDERS_TO_CUSTOMERS)

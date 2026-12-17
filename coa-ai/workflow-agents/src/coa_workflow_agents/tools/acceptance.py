@@ -547,11 +547,14 @@ def build_acceptance_tools(client: CoaApiClient, namespace_id: str) -> list[Agen
     ) -> dict[str, Any]:
         """Run consistency/quality checks on a proposal BEFORE accepting it.
 
-        Runs SHACL constraint checking, HermiT reasoning, OoPS! pitfall
-        detection and an LLM review over the proposal's Turtle, or over its
-        draft's current revision when it is open in the Ontology designer (all three
-        tiers unless ``tiers`` narrows them). It starts a job that takes time
-        and is not a free read, but it does not change the proposal.
+        Runs HermiT reasoning, subclass cycle, connectivity, datatype token
+        and SHACL checks, structural metrics and review checks (OoPS! pitfall
+        detection when the deployment configures it, missing labels and
+        comments, ambiguous matches) over
+        the proposal's Turtle, or over its draft's current revision when it is
+        open in the Ontology designer (all three tiers unless ``tiers``
+        narrows them). No LLM reviews it. It starts a job that takes time and
+        is not a free read, but it does not change the proposal.
 
         Args:
             proposal_id: The proposal to validate.
@@ -559,16 +562,21 @@ def build_acceptance_tools(client: CoaApiClient, namespace_id: str) -> list[Agen
             shacl_shapes_turtle: SHACL shapes to check the ontology against —
                 the ``shapes_turtle`` from ``compile_constraints``. Without it
                 the SHACL tier runs with no shapes.
-            tiers: Which tiers to run: ``tier1_blocking`` (findings block
-                acceptance: SHACL, reasoning), ``tier2_scoring`` (quality
-                score) and/or ``tier3_review`` (LLM review). Omit for all
-                three; ``["tier1_blocking"]`` is the quick pre-accept check.
+            tiers: Which tiers to run: ``tier1_blocking`` (the core checks:
+                reasoning, subclass cycles, connectivity, datatype tokens and
+                SHACL; despite the name, their findings do not
+                block acceptance), ``tier2_scoring`` (quality
+                score) and/or ``tier3_review`` (the review checks above).
+                Omit for all three; ``["tier1_blocking"]`` is the quick
+                pre-accept check.
             competency_questions: Questions the ontology should be able to
-                answer (each 1-4096 characters), for the tier-3 LLM review.
+                answer (each 1-4096 characters). Tier 3 only lists each one
+                back as not yet evaluated (``CQ_NOT_EVALUATED``); nothing
+                checks them.
 
         Returns:
             The terminal validation job (``status == "completed"``), whose
-            ``report`` carries ``passed`` (no blocking findings),
+            ``report`` carries ``passed`` (no error findings),
             ``findings`` (each with ``tier``, ``severity``, ``code``,
             ``message`` and ``details``), ``tiersRun`` and ``createdAt``. A
             ``report.passed`` of ``false`` is still returned normally — read

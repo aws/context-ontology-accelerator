@@ -4,12 +4,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import time
+from typing import Any
 from unittest.mock import patch
 
 import pytest
-from coa_ontology import dynamo_store
+from botocore.exceptions import ClientError
+from coa_ontology import dynamo_store, governed_visibility
 from coa_ontology.studio import chat_store as chat
+from coa_ontology.studio import draft as store
 
 from .studio_fakes import NS
 
@@ -19,6 +23,8 @@ P = "p-1"
 
 @pytest.fixture(autouse=True)
 def _aws(versions_aws):
+    # The proposal's row: a chat row is created only beside it (``_create_row``).
+    versions_aws.table.put_item(Item={"PK": dynamo_store._proposal_pk(NS, P), "SK": "META"})
     return versions_aws
 
 
@@ -106,6 +112,363 @@ def test_finish_turn_ends_it_stores_memory_and_frees_the_lease():
     assert chat.turn_lock_holder(NS, P) is None
 
 
+def test_finish_keeps_the_waiting_messages_in_an_item_of_their_own_with_the_memory() -> None:
+    """The chat row is one DynamoDB item; the older messages a turn could not fold yet go to another, in the same
+    transaction as the memory, and leave it when none wait."""
+    waiting = [{"role": "user", "text": "Which metrics break?", "metricsHidden": False}]
+    log, _ = _start()
+    log.finish(chat.COMPLETED, memory={"summary": "", "recent": [], "unfolded": waiting})
+    assert "unfolded" not in chat.get_chat(NS, P)["memory"]
+    assert chat.load_memory(NS, P) == {"summary": "", "recent": [], "unfolded": waiting}
+    log, memory = _start("again")
+    assert memory["unfolded"] == waiting  # a turn begins from both items
+    log.finish(chat.COMPLETED, memory={"summary": "s", "recent": []})
+    assert chat.load_memory(NS, P) == {"summary": "s", "recent": []}
+    assert dynamo_store._get_table().get_item(Key=chat._unfolded_key(NS, P)).get("Item") is None
+
+
+def test_finish_keeps_waiting_messages_whole_that_would_not_fit_in_the_chat_row() -> None:
+    """300 turns of long author ids fill much of the chat row's 400 KB: waiting messages, each within its length,
+    would not fit beside them, and go whole to their own item."""
+    log, _ = _start()
+    row = chat.get_chat(NS, P)
+    entry = {"status": chat.COMPLETED, "author": "a" * 650, "started_at": "2026-12-01T00:00:00+00:00"}
+    turns = {f"t-{n:03}": {**entry, "first_seq": n, "last_seq": n, "ended_at": entry["started_at"]} for n in range(299)}
+    dynamo_store._get_table().update_item(
+        Key=chat._chat_key(NS, P),
+        UpdateExpression="SET turns = :t",
+        ExpressionAttributeValues={":t": {**turns, log.turn_id: row["turns"][log.turn_id]}},
+    )
+    waiting = [
+        {"role": r, "text": "😀" * (4000 if r == "user" else 8000), "metricsHidden": False}
+        for _ in range(5)
+        for r in ("user", "assistant")
+    ]
+    # The premise: their text and the author ids alone are past the item's 409,600 bytes.
+    assert sum(len(m["text"].encode()) for m in waiting) + 300 * len(entry["author"]) > 409_600
+    log.finish(chat.COMPLETED, memory={"summary": "", "recent": [], "unfolded": waiting})
+    assert chat.load_memory(NS, P)["unfolded"] == waiting
+    assert chat.get_chat(NS, P)["turns"][log.turn_id]["status"] == chat.COMPLETED
+
+
+def test_finish_of_a_lost_turn_changes_neither_the_memory_nor_the_waiting_messages() -> None:
+    waiting = [{"role": "user", "text": "Which metrics break?", "metricsHidden": False}]
+    log, _ = _start()
+    log.finish(chat.COMPLETED, memory={"summary": "", "recent": [], "unfolded": waiting})
+    log, _ = _start("again")
+    _stale_lease(log.turn_id)
+    chat.sweep_stalled(NS, P)
+    with pytest.raises(chat.TurnLost):
+        log.finish(chat.COMPLETED, memory={"summary": "s", "recent": []})
+    assert chat.load_memory(NS, P) == {"summary": "", "recent": [], "unfolded": waiting}
+
+
+_WAITING = [{"role": "user", "text": "Which metrics break?", "metricsHidden": False}]
+
+
+def _cancelled(*reasons: str) -> ClientError:
+    return ClientError(
+        {
+            "Error": {"Code": "TransactionCanceledException", "Message": "cancelled"},
+            "CancellationReasons": [{"Code": r} for r in reasons],
+        },
+        "TransactWriteItems",
+    )
+
+
+def test_start_turn_that_cannot_read_the_memory_leaves_no_turn_running() -> None:
+    """The memory is read before the turn is committed, so a failed read frees the lease and starts nothing."""
+    throttled = ClientError({"Error": {"Code": "ThrottlingException", "Message": "slow down"}}, "GetItem")
+    with patch.object(chat, "load_memory", side_effect=throttled), pytest.raises(ClientError):
+        _start()
+    row = chat.get_chat(NS, P) or {}
+    assert chat.turn_lock_holder(NS, P) is None and "active_turn" not in row and not row.get("turns")
+
+
+def test_finish_tries_a_throttled_transaction_again() -> None:
+    """botocore does not retry a transaction DynamoDB cancelled for throttling."""
+    log, _ = _start()
+    client = dynamo_store._get_table().meta.client
+    real, calls = client.transact_write_items, []
+
+    def throttled_once(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise _cancelled("ThrottlingError", "None")
+        return real(**kwargs)
+
+    with patch.object(client, "transact_write_items", side_effect=throttled_once), patch.object(dynamo_store, "_sleep"):
+        log.finish(chat.COMPLETED, memory={"summary": "", "recent": [], "unfolded": _WAITING})
+    assert len(calls) == 2 and chat.load_memory(NS, P)["unfolded"] == _WAITING
+
+
+def test_finish_writes_only_the_chat_row_when_no_message_waits_or_waited() -> None:
+    log, _ = _start()
+    client = dynamo_store._get_table().meta.client
+    with patch.object(client, "transact_write_items", side_effect=AssertionError("no transaction")):
+        log.finish(chat.COMPLETED, memory={"summary": "s", "recent": []})
+    assert chat.load_memory(NS, P) == {"summary": "s", "recent": []}
+
+
+@pytest.mark.parametrize("write", ["sweep", "start"])
+def test_sweep_stalled_and_start_turn_try_again_while_a_turn_s_last_transaction_holds_the_row(write: str) -> None:
+    log, _ = _start()
+    _stale_lease(log.turn_id)
+    table = dynamo_store._get_table()
+    real, calls = table.update_item, []
+
+    def conflict_once(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise ClientError({"Error": {"Code": "TransactionConflictException", "Message": "busy"}}, "UpdateItem")
+        return real(**kwargs)
+
+    with patch.object(table, "update_item", side_effect=conflict_once), patch.object(dynamo_store, "_sleep"):
+        if write == "sweep":
+            assert chat.sweep_stalled(NS, P)
+        else:
+            chat.sweep_stalled(NS, P)
+            calls.clear()
+            _start("again")
+    assert len(calls) >= 2
+
+
+def test_delete_proposal_leaves_no_waiting_messages_of_a_turn_that_ends_meanwhile() -> None:
+    """The deletion lists the partition's rows, then deletes them: a turn that ends in between may not leave its
+    waiting messages behind under a proposal that is gone."""
+    log, _ = _start()
+    table = dynamo_store._get_table()
+    real = table.query
+
+    def query_then_finish(**kwargs: Any) -> Any:
+        page = real(**kwargs)
+        with contextlib.suppress(chat.TurnLost):
+            log.finish(chat.COMPLETED, memory={"summary": "", "recent": [], "unfolded": _WAITING})
+        return page
+
+    with patch.object(table, "query", side_effect=query_then_finish):
+        dynamo_store.delete_proposal(NS, P)
+    assert table.get_item(Key=chat._unfolded_key(NS, P)).get("Item") is None
+
+
+def _conflict(operation: str) -> ClientError:
+    return ClientError({"Error": {"Code": "TransactionConflictException", "Message": "busy"}}, operation)
+
+
+def test_delete_proposal_deletes_the_waiting_messages_a_listing_misses() -> None:
+    """A turn that ended just before the deletion wrote its waiting messages, which a listing need not show yet: the
+    deletion deletes them by key, and lists the rest with a strongly consistent read."""
+    log, _ = _start()
+    log.finish(chat.COMPLETED, memory={"summary": "", "recent": [], "unfolded": _WAITING})
+    table = dynamo_store._get_table()
+    real, queries = table.query, []
+
+    def without_the_waiting_messages(**kwargs: Any) -> Any:
+        queries.append(kwargs)
+        page = real(**kwargs)
+        return {**page, "Items": [i for i in page["Items"] if i["SK"] != chat.UNFOLDED_SK]}
+
+    with patch.object(table, "query", side_effect=without_the_waiting_messages):
+        assert dynamo_store.delete_proposal(NS, P)
+    assert table.get_item(Key=chat._unfolded_key(NS, P)).get("Item") is None
+    assert queries and all(q.get("ConsistentRead") is True for q in queries)
+    assert (
+        table.query(
+            KeyConditionExpression="PK = :pk", ExpressionAttributeValues={":pk": dynamo_store._proposal_pk(NS, P)}
+        )["Items"]
+        == []
+    )
+
+
+def test_delete_proposal_tries_the_chat_rows_again_while_a_turn_s_last_transaction_holds_them() -> None:
+    log, _ = _start()
+    log.finish(chat.COMPLETED, memory={"summary": "", "recent": [], "unfolded": _WAITING})
+    table = dynamo_store._get_table()
+    real, calls = table.delete_item, []
+
+    def conflict_once(**kwargs: Any) -> Any:
+        calls.append(kwargs["Key"]["SK"])
+        if calls.count(kwargs["Key"]["SK"]) == 1 and kwargs["Key"]["SK"] in (chat.CHAT_SK, chat.UNFOLDED_SK):
+            raise _conflict("DeleteItem")
+        return real(**kwargs)
+
+    with patch.object(table, "delete_item", side_effect=conflict_once), patch.object(dynamo_store, "_sleep"):
+        assert dynamo_store.delete_proposal(NS, P)
+    assert calls.count(chat.CHAT_SK) == 2 and calls.count(chat.UNFOLDED_SK) == 2
+    assert chat.get_chat(NS, P) is None and table.get_item(Key=chat._unfolded_key(NS, P)).get("Item") is None
+
+
+def test_delete_proposal_that_cannot_delete_the_chat_row_raises_and_keeps_the_proposal() -> None:
+    """A deletion that could not remove the conversation is not done: it raises before the proposal's row goes, so
+    the proposal stays listed and deleting it again finishes the job."""
+    _start()
+    table = dynamo_store._get_table()
+    real = table.delete_item
+
+    def always_held(**kwargs: Any) -> Any:
+        if kwargs["Key"]["SK"] == chat.CHAT_SK:
+            raise _conflict("DeleteItem")
+        return real(**kwargs)
+
+    with (
+        patch.object(table, "delete_item", side_effect=always_held),
+        patch.object(dynamo_store, "_sleep"),
+        pytest.raises(ClientError),
+    ):
+        dynamo_store.delete_proposal(NS, P)
+    assert table.get_item(Key={"PK": dynamo_store._proposal_pk(NS, P), "SK": "META"}).get("Item") is not None
+    assert dynamo_store.delete_proposal(NS, P)
+    assert chat.get_chat(NS, P) is None
+
+
+def _partition() -> list[str]:
+    """The sort keys left in the proposal's partition."""
+    items = dynamo_store._get_table().query(
+        KeyConditionExpression="PK = :pk",
+        ExpressionAttributeValues={":pk": dynamo_store._proposal_pk(NS, P)},
+        ConsistentRead=True,
+    )["Items"]
+    return sorted(i["SK"] for i in items)
+
+
+def test_delete_proposal_that_cannot_delete_the_waiting_messages_keeps_the_marker_that_refuses_a_new_chat() -> None:
+    """The chat row went but the waiting messages did not: the proposal's row and its marker stay, so the first
+    message of a new chat is refused rather than read them, and deleting the proposal again empties its partition."""
+    log, _ = _start()
+    log.finish(chat.COMPLETED, memory={"summary": "", "recent": [], "unfolded": _WAITING})
+    table = dynamo_store._get_table()
+    real = table.delete_item
+
+    def always_held(**kwargs: Any) -> Any:
+        if kwargs["Key"]["SK"] == chat.UNFOLDED_SK:
+            raise _conflict("DeleteItem")
+        return real(**kwargs)
+
+    with (
+        patch.object(table, "delete_item", side_effect=always_held),
+        patch.object(dynamo_store, "_sleep"),
+        pytest.raises(ClientError),
+    ):
+        dynamo_store.delete_proposal(NS, P)
+    assert _partition() == sorted(["META", dynamo_store.PROPOSAL_DELETING_SK, chat.UNFOLDED_SK])
+    with pytest.raises(store.ProposalNotFound):
+        _start("again")
+    assert chat.turn_lock_holder(NS, P) is None
+    assert dynamo_store.delete_proposal(NS, P)
+    assert _partition() == []
+
+
+def test_delete_proposal_deletes_the_proposal_row_and_the_marker_whatever_its_first_read_saw() -> None:
+    """A read can miss a proposal row just written: the deletion reads it strongly consistently, and deletes it with
+    the marker whatever that read saw."""
+    table = dynamo_store._get_table()
+    real, reads = table.get_item, []
+
+    def missed(**kwargs: Any) -> Any:
+        reads.append(kwargs)
+        return {} if len(reads) == 1 else real(**kwargs)
+
+    with patch.object(table, "get_item", side_effect=missed):
+        dynamo_store.delete_proposal(NS, P)
+    assert reads[0].get("ConsistentRead") is True
+    assert _partition() == []
+
+
+@pytest.mark.parametrize(
+    ("reasons", "sends"),
+    [
+        (("TransactionConflict", "None"), dynamo_store.CONFLICT_ATTEMPTS),
+        (("ThrottlingError", "None"), dynamo_store.CONFLICT_ATTEMPTS),
+        (("TransactionConflict", "ConditionalCheckFailed"), 1),
+        ((), 1),
+    ],
+    ids=["held", "throttled", "a failed condition too", "no reason"],
+)
+def test_delete_proposal_whose_last_transaction_fails_keeps_the_proposal_row_and_its_marker(
+    reasons: tuple[str, ...], sends: int
+) -> None:
+    """The proposal's row and the marker go together, in one transaction after the rest, sent again while another
+    holds an item or DynamoDB throttles it: when it fails, both stay, so the proposal is still listed and deleting it
+    again finishes the job."""
+    log, _ = _start()
+    log.finish(chat.COMPLETED, memory={"summary": "", "recent": [], "unfolded": _WAITING})
+    client = dynamo_store._get_table().meta.client
+    with (
+        patch.object(client, "transact_write_items", side_effect=_cancelled(*reasons)) as refused,
+        patch.object(dynamo_store, "_sleep"),
+        pytest.raises(ClientError),
+    ):
+        dynamo_store.delete_proposal(NS, P)
+    assert refused.call_count == sends
+    assert _partition() == sorted(["META", dynamo_store.PROPOSAL_DELETING_SK])
+    assert dynamo_store.delete_proposal(NS, P)
+    assert _partition() == []
+
+
+def test_delete_proposal_tries_its_last_transaction_again_while_another_holds_the_proposal_row() -> None:
+    client = dynamo_store._get_table().meta.client
+    real, calls = client.transact_write_items, []
+
+    def held_once(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise _cancelled("TransactionConflict", "None")
+        return real(**kwargs)
+
+    with patch.object(client, "transact_write_items", side_effect=held_once), patch.object(dynamo_store, "_sleep"):
+        assert dynamo_store.delete_proposal(NS, P)
+    assert len(calls) == 2 and _partition() == []
+
+
+def test_start_turn_creates_no_chat_row_for_a_proposal_being_deleted() -> None:
+    """A message checked before the deletion began reaches start_turn while it runs: the chat row is not created
+    again, so none is left once the proposal is gone."""
+    log, _ = _start()
+    log.finish(chat.COMPLETED)
+    table = dynamo_store._get_table()
+    real, started = table.query, []
+
+    def query_then_start(**kwargs: Any) -> Any:
+        page = real(**kwargs)
+        with pytest.raises(store.ProposalNotFound):
+            _start("again")
+        started.append(True)
+        return page
+
+    with patch.object(table, "query", side_effect=query_then_start):
+        assert dynamo_store.delete_proposal(NS, P)
+    assert started and chat.get_chat(NS, P) is None
+    assert (
+        table.query(
+            KeyConditionExpression="PK = :pk", ExpressionAttributeValues={":pk": dynamo_store._proposal_pk(NS, P)}
+        )["Items"]
+        == []
+    )
+    assert chat.turn_lock_holder(NS, P) is None
+
+
+def test_start_turn_creates_no_chat_row_for_a_deleted_proposal() -> None:
+    log, _ = _start()
+    log.finish(chat.COMPLETED)
+    assert dynamo_store.delete_proposal(NS, P)
+    with pytest.raises(store.ProposalNotFound):
+        _start("again")
+    assert chat.get_chat(NS, P) is None and chat.turn_lock_holder(NS, P) is None
+
+
+@pytest.mark.parametrize("reasons", [(), ("None", "None")], ids=["no reasons", "no failed item"])
+def test_finish_sends_a_transaction_cancelled_for_no_known_cause_once(reasons: tuple[str, ...]) -> None:
+    log, _ = _start()
+    client = dynamo_store._get_table().meta.client
+    with (
+        patch.object(client, "transact_write_items", side_effect=_cancelled(*reasons)) as transact,
+        patch.object(dynamo_store, "_sleep"),
+        pytest.raises(ClientError),
+    ):
+        log.finish(chat.COMPLETED, memory={"summary": "", "recent": [], "unfolded": _WAITING})
+    assert transact.call_count == 1
+
+
 def test_finish_writes_the_message_code_the_web_shows_the_line_by():
     """A turn's end line read in English in the Japanese UI: the web needs a code to localize it."""
     log, _ = _start()
@@ -156,6 +519,50 @@ def test_list_events_never_shows_an_event_the_row_has_not_committed():
         log.append("thinking", text="written to S3 only")
     assert len(chat.read_events(NS, P, log.turn_id)) == 2
     assert [e["seq"] for e in chat.list_events(NS, P, after=0, limit=10)["events"]] == [1]
+
+
+_WRITTEN = [
+    ("thinking", {"text": "Margin would break"}),
+    ("tool_call", {"tool": "find_terms", "input": 'query="margin"'}),
+    ("tool_result", {"tool": "find_terms", "status": "success", "summary": "1 term for 'margin'"}),
+    ("query", {"language": "sparql", "target": "draft", "query": "ASK { ?m a :Margin }", "rowCount": 1}),
+    ("change_set", {"changeSetId": "cs-1", "opSummaries": ["Added class Supplier"], "opSummaryMessages": []}),
+    ("answer", {"text": "Margin would break."}),
+]
+
+
+@pytest.mark.parametrize("marked", [False, None], ids=["a turn that showed them", "an unmarked turn"])
+def test_a_request_that_hides_the_governed_metrics_gets_no_text_of_a_turn_that_did_not(marked):
+    """Its author and model may have named them: the turn's message, steps, query and answer come without their
+    text, its change set's lines (the draft's terms) and its end as they are. A turn that hid them comes whole."""
+    log, _ = chat.start_turn(NS, P, author="alice", text="Why does Margin break?", selection=[], metrics_hidden=False)
+    if marked is None:  # as an earlier release left a turn
+        dynamo_store._get_table().update_item(
+            Key=chat._chat_key(NS, P),
+            UpdateExpression="REMOVE #turns.#t.metrics_hidden",
+            ExpressionAttributeNames={"#turns": "turns", "#t": log.turn_id},
+        )
+    for type_, fields in _WRITTEN:
+        log.append(type_, **fields)
+    log.finish(chat.COMPLETED)
+    hidden, _ = chat.start_turn(NS, P, author="bob", text="Add Supplier", selection=[], metrics_hidden=True)
+    hidden.append("answer", text="Added.")
+    everything = chat.list_events(NS, P, after=0, limit=100)
+    with governed_visibility.marked(governed_visibility.HIDDEN):
+        listed = chat.list_events(NS, P, after=0, limit=100)
+    assert {**listed, "events": None} == {**everything, "events": None}
+    assert listed["events"][8:] == everything["events"][8:] == hidden.events
+    assert [{k: v for k, v in e.items() if k not in ("seq", "turnId", "at")} for e in listed["events"][:8]] == [
+        {"type": "user_message", "text": "", "author": "alice", "selection": [], "withheld": True},
+        {"type": "thinking", "text": "", "withheld": True},
+        {"type": "tool_call", "tool": "find_terms", "input": "", "withheld": True},
+        {"type": "tool_result", "tool": "find_terms", "status": "success", "summary": "", "withheld": True},
+        {"type": "query", "language": "sparql", "target": "draft", "query": "", "rowCount": 1, "withheld": True},
+        {"type": "change_set", "changeSetId": "cs-1", "opSummaries": ["Added class Supplier"], "opSummaryMessages": []},
+        {"type": "answer", "text": "", "withheld": True},
+        {"type": "turn_ended", "status": chat.COMPLETED, "message": None},
+    ]
+    assert "argin" in str(everything["events"][:8])  # a request that shows them reads the turn as it was written
 
 
 def test_a_turn_whose_lease_went_stale_is_swept_as_failed():
@@ -275,7 +682,7 @@ def test_a_retried_lease_or_start_that_had_landed_counts_as_taken(versions_aws):
     with patch.object(chat.dynamo_store, "_get_table", return_value=_LandedThenFailed(versions_aws.table, "put_item")):
         assert chat.acquire_turn_lock(NS, P, "t-1")
     chat.release_turn_lock(NS, P, "t-1")
-    chat._ensure_row(NS, P)
+    chat._create_row(NS, P)
     flaky = _LandedThenFailed(versions_aws.table, "update_item")
     with patch.object(chat.dynamo_store, "_get_table", return_value=flaky):
         log, _ = _start()

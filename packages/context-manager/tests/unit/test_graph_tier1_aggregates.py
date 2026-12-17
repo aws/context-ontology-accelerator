@@ -6,7 +6,7 @@
 The contract with metric-service is tests/unit/fixtures/t1a-catalog-and-calls.json: the GetEvaluateCatalog body it
 serves for the graph aggregate metrics, and per question the call the real serve client must POST (metric-service's own
 test
-proves each call's value). The route runs end to end through the real EvaluateMetricsClient and catalog reader over
+proves each call's value). The route runs end to end through the real metric client and catalog reader over
 a mock transport. A catalog whose metrics declare no filterFields behaves exactly as before.
 """
 
@@ -27,18 +27,18 @@ CONTRACT = json.loads(
     (Path(__file__).resolve().parents[4] / "tests" / "unit" / "fixtures" / "t1a-catalog-and-calls.json").read_text()
 )
 QUESTIONS = CONTRACT["questions"]
-MEMBER_QUESTIONS = (  # each asks for households, not a value
-    "What are the top YouTube households?",
-    "Who are the top YouTube households?",
-    "What are the top YouTube TV households?",
+MEMBER_QUESTIONS = (  # each asks for housemates, not a value
+    "What are the top YouTube housemates?",
+    "Who are the top YouTube housemates?",
+    "What are the top YouTube TV housemates?",
     "Who has the highest YouTube app affinity?",
     "Who has the highest YouTube app affinity score?",
-    "Who are the average YouTube households?",
-    "What are average YouTube households?",
+    "Who are the average YouTube housemates?",
+    "What are average YouTube housemates?",
 )
 TIER2_QUESTIONS = (
-    "How many households are in the Metro West DMA?",
-    "How many households are in the Hill Country DMA?",
+    "How many housemates are in the Metro West DMA?",
+    "How many housemates are in the Hill Country DMA?",
 )
 
 
@@ -71,7 +71,7 @@ async def test_the_answer_shows_the_served_value_and_a_flat_table(item: dict) ->
 
 async def test_minimum_picks_min_and_does_not_collide_with_min_score() -> None:
     h = _harness(CONTRACT["catalog"])
-    await h.resolve("What is the minimum CityCars brand affinity score of any household?")
+    await h.resolve("What is the minimum CityCars brand affinity score of any housemate?")
     (posted,) = h.route.posted()
     assert posted["metrics"] == ["brand_affinity_score_min"]
 
@@ -104,8 +104,8 @@ async def test_a_dma_question_still_declines_with_nothing_recognised(question: s
 
 
 @pytest.mark.parametrize("question", MEMBER_QUESTIONS)
-async def test_a_question_asking_for_households_gets_no_score(question: str) -> None:
-    """'who', or no measure named ('top YouTube households'), is not an aggregate question; nothing is posted."""
+async def test_a_question_asking_for_housemates_gets_no_score(question: str) -> None:
+    """'who', or no measure named ('top YouTube housemates'), is not an aggregate question; nothing is posted."""
     h = _harness(CONTRACT["catalog"])
     outcome = await h.resolve(question)
     assert h.route.posted() == []

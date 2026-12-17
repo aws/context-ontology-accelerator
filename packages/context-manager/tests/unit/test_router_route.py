@@ -12,6 +12,7 @@ metric matcher is faked where a test drives a specific plan, and the real
 from __future__ import annotations
 
 import pytest
+import structlog
 from coa_common.guardrail_screener import ScreeningResult
 from coa_serve.clients.sources_registry import SourceComposition
 from coa_serve.preflight.checks import Tier1Preflight, Tier2Preflight, Tier3Preflight
@@ -529,6 +530,22 @@ async def test_matcher_part_metric_is_filtered_by_allowed_metrics():
     assert denied == ()
 
 
+async def test_matcher_a_denied_metric_is_no_match_like_an_unknown_one():
+    # A metric outside the grant answers as one that does not exist: no fast path for it, so the
+    # caller cannot tell it from an unknown name by how (or how fast) the question is answered.
+    matcher = MetricResolverMatcher(_finance_resolver())
+    denied = await matcher.match("total_revenue", "finance", options={}, profile={"allowedMetrics": ["total_cost"]})
+    unknown = await matcher.match(
+        "gaphunt_zz_metric", "finance", options={}, profile={"allowedMetrics": ["total_cost"]}
+    )
+    assert denied.confident is False and denied.metrics == ()
+    assert (denied.confident, denied.metrics, denied.grounding) == (
+        unknown.confident,
+        unknown.metrics,
+        unknown.grounding,
+    )
+
+
 async def test_matcher_never_raises_when_the_resolver_fails():
     class _Boom:
         async def match(self, *_a, **_k):
@@ -542,3 +559,13 @@ async def test_matcher_never_raises_when_the_resolver_fails():
     assert result.confident is False
     assert result.grounding == ()
     assert await matcher.match_part("x", "finance", profile=None) == ()
+
+
+@pytest.mark.asyncio
+async def test_matcher_logs_a_grant_denial_server_side_only():
+    matcher = MetricResolverMatcher(_finance_resolver())
+    with structlog.testing.capture_logs() as logs:
+        denied = await matcher.match("total_revenue", "finance", options={}, profile={"allowedMetrics": ["total_cost"]})
+        await matcher.match("gaphunt_zz_metric", "finance", options={}, profile={"allowedMetrics": ["total_cost"]})
+    assert [e["namespace"] for e in logs if e["event"] == "metric_fast_path_denied_by_grant"] == ["finance"]
+    assert "total_revenue" not in repr(denied)

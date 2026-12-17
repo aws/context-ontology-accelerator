@@ -36,7 +36,6 @@ from __future__ import annotations
 
 import base64
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -57,16 +56,6 @@ if not _SCRIPT.exists():
 
 _TEXT = _SCRIPT.read_text(encoding="utf-8")
 _NS = "11111111-1111-4111-8111-111111111111"
-
-
-@pytest.fixture
-def _jq() -> None:
-    """jq, for the tests that run the script's jq: required under CI, else a skip."""
-    if shutil.which("jq") is not None:
-        return
-    if os.environ.get("CI"):
-        pytest.fail("jq is not installed; the CI unit-test jobs install it before tests/unit (ci/merge-request.yml)")
-    pytest.skip("jq is not installed")
 
 
 needs_jq = pytest.mark.usefixtures("_jq")
@@ -209,6 +198,8 @@ def test_with_timeout_passes_output_and_status_through_and_kills_a_hang(tmp_path
     tools = ["bash", "python3", "sleep"] + (["timeout"] if has_timeout else [])
     for tool in tools:
         found = shutil.which(tool)
+        if tool == "timeout" and not found:
+            pytest.skip("no timeout(1) on this machine (macOS has none); the python fallback case covers it")
         assert found, tool
         (bindir / tool).symlink_to(found)
     script = f"""PATH="{bindir}"

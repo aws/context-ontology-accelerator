@@ -47,7 +47,7 @@ const EMPTY_NATIVE = JSON.stringify({
   schema: "urn:coa:schema:governed-model:1",
 });
 const OSSIE = JSON.stringify({
-  version: "0.2.0.dev0",
+  version: "0.2.0",
   name: NS_ID,
   datasets: [{ name: "orders", source: "sales.orders" }],
 });
@@ -203,7 +203,7 @@ describe("useExportOssie", () => {
   it("the Ossie export's losses that are in neither file are returned, the others are not", async () => {
     const losses = [
       {
-        object: "dataset:households",
+        object: "dataset:housemates",
         path: "dataset",
         reason: "graph_source",
         message: "m",
@@ -335,7 +335,7 @@ describe("useExportOssie", () => {
     "a metric carried in $location is not reported as absent, while actual omissions remain",
     async ({ members }) => {
       const content = JSON.stringify({
-        version: "0.2.0.dev0",
+        version: "0.2.0",
         name: NS_ID,
         datasets: [{ name: "orders", source: "sales.orders" }],
         ...members,
@@ -406,7 +406,7 @@ describe("useExportOssie", () => {
           path.endsWith("/export-metrics?documentFormat=ossie")
             ? {
                 content: JSON.stringify({
-                  version: "0.2.0.dev0",
+                  version: "0.2.0",
                   name: NS_ID,
                   custom_extensions: [{ vendor_name, data }],
                 }),

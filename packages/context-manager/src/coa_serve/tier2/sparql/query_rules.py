@@ -1,7 +1,56 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Validate scope and aggregation before rdflib inserts implicit SAMPLEs. Suggest native query rewrites."""
+"""Rules a generated SPARQL query must follow, checked on the rdflib algebra (never on the query text).
+
+Two kinds, and only two, are rejected; anything else is prompt guidance:
+
+* **Defects** — a construct that cannot mean what it says under SPARQL 1.1, so rejecting it never rejects a correct
+  query. On the last attempt a defect discards the query.
+
+  - R1 *scope*: an expression (``BIND``, ``FILTER``, the condition of an ``OPTIONAL``, ``ORDER BY``) reads a variable
+    that is not in scope of the pattern it applies to. Groups are evaluated bottom-up (§18.6), so such a variable is
+    unbound in every solution: ``{ BIND(?aff AS ?genre) }`` in a UNION branch binds nothing and turns the join that
+    follows into a cross product. A ``FILTER`` directly inside an ``OPTIONAL`` also sees the left side
+    (LeftJoin, §18.2.2.6), and an ``EXISTS`` body sees the enclosing solution (substitution, §18.6).
+  - R3 *MINUS*: a ``MINUS`` that shares no variable with its left side removes nothing (§8.3.1, §18.5).
+  - R4 *aggregation*: with ``GROUP BY`` or any aggregate, a ``SELECT`` expression reads a plain variable that is
+    neither a group key nor a ``SELECT`` alias, or ``HAVING`` reads a plain variable that is neither a group key nor
+    a ``SELECT`` alias (§11.4; aliases are R4b's). An ungrouped variable is silently ``SAMPLE``d (§18.2.4.1), so it
+    yields an arbitrary value from each group; rdflib does the same in the algebra, so this is read from the parse
+    tree, per (sub)``SELECT``. ``ORDER BY`` is R1's: the algebra keeps it as written.
+    A bare-expression key (``GROUP BY (FLOOR(?s))``) counts its variables as keys: lenient (``SELECT ?s`` is then
+    missed), never a false positive.
+
+* **Canonical forms** — a legal construct with an accepted spelling for every intent, named in the feedback. On the
+  last attempt it is waived (logged), because the query may still be right.
+
+  - R2 *declared predicates*: a triple whose predicate is a variable joins the two ends over every property between
+    them, so it silently mixes properties the schema keeps apart (and hides the property from the no-inference
+    check). Accepted when the predicate is what the question asks for — projected by an explicit SELECT, grouped,
+    read by an expression or bound by ``VALUES`` — and otherwise the feedback names the declared property between
+    the two typed ends. It applies inside ``EXISTS`` / ``NOT EXISTS`` too, where a wildcard widens the negation.
+    Not covered: ``SELECT *`` inside a subquery (only the top level is read from the parse tree); the prompt asks for
+    named projections.
+  - R4b *grouped aliases*: in a grouped query, ``HAVING`` or a later ``SELECT`` expression reads a ``SELECT`` alias
+    (``HAVING (?n > 1)``, ``(COUNT(DISTINCT ?h) AS ?n) (?n * 2 AS ?d)``, ``(STR(?g) AS ?k) (UCASE(?k) AS ?u)``). Per
+    the spec and rdflib it is unbound there (§18.2.4.1-4: aggregate, HAVING, VALUES, Extend), so the filter drops
+    every group or the expression yields nothing; engine-dependent (some compute the alias), so rewritten rather than
+    refused: the accepted spelling repeats the expression. A query without grouping may read an earlier alias.
+  - R5 *counting*: a plain ``COUNT(?x)`` over a node — a variable that is a subject, the object of ``rdf:type`` or
+    the object of a T-Box object property — counts join rows, which multiply on every 1-to-many join. Entities are
+    counted with ``COUNT(DISTINCT ?x)``, rows with ``COUNT(*)``. A count of a literal-valued variable is left alone.
+    Waived where no solution can repeat the counted variable: it determines every other variable of the counted
+    pattern through declared single-valued steps (functional, inverse-functional), see ``_one_row_each``.
+  - *wrapped equality*: a ``FILTER`` equating a string function (``LCASE`` / ``UCASE`` / ``STR``) of a triple's object
+    with a string literal reads and converts every value where the literal in the triple pattern is one index lookup
+    (``_wrapped_equalities``). The name lookup tells the query how a name is stored, so the literal belongs in the
+    pattern. Slow, not wrong: waived on the last attempt.
+
+Only the defects apply to SPARQL in general (the Ontop path checks those); the canonical forms are the native path's.
+
+A query that does not parse yields no finding (the validator reports it).
+"""
 
 from __future__ import annotations
 
@@ -34,6 +83,7 @@ class Finding:
     @property
     def defect(self) -> bool:
         """A defect: the query provably does not mean what it says (canonical-form findings are not)."""
+        # "grouped_alias", "count", "variable_predicate", "wrapped_equality" are canonical forms, not defects
         return self.rule in ("scope", "minus", "aggregation")
 
 
@@ -44,12 +94,15 @@ def check(
     *,
     canonical: bool = True,
     single_valued: Iterable[tuple[str, bool]] = (),
+    waived_counts: list[str] | None = None,
 ) -> list[Finding]:
     """The rules ``sparql`` breaks; only the defects when ``canonical`` is False.
 
     ``join_paths`` are the T-Box object properties (uri, domain, range_class); ``hierarchy`` the declared
     parent -> children edges, so a path declared on a superclass is suggested for an end typed with a subclass;
     ``single_valued`` the declared functional (p, False) and inverse-functional (p, True) properties.
+    The variables of the plain counts the single-valued waiver let pass are appended to ``waived_counts``, so a
+    count that relies on declarations the data is not checked against is visible to the caller.
     """
     try:
         algebra = parse(sparql).algebra
@@ -64,12 +117,15 @@ def check(
             return list(dict.fromkeys(f for f in findings if f.defect))
         paths = list(join_paths)
         findings += _variable_predicates(algebra, paths, hierarchy or {}, _select_star(tree))
-        findings += _counts(algebra, paths, frozenset(single_valued))
+        findings += _counts(algebra, paths, frozenset(single_valued), waived_counts)
         findings += _wrapped_equalities(algebra)
         return list(dict.fromkeys(findings))
     except Exception as e:  # a rule that fails on an unforeseen query shape never fails the request
         logger.warning("sparql_query_rules_failed", error=type(e).__name__)
         return []
+
+
+# ── traversal ─────────────────────────────────────────────────────────────────
 
 
 def _nodes(root: object, into_exists: bool = False) -> Iterator[CompValue]:
@@ -121,6 +177,9 @@ def _exists_in(expr: object) -> Iterator[CompValue]:
     return (e for e in _iter(expr, _outside_exists) if isinstance(e, CompValue) and e.name in _EXISTS)
 
 
+# ── R1 / R3 ───────────────────────────────────────────────────────────────────
+
+
 def _is_internal(v: Variable) -> bool:
     return str(v).startswith("__")  # rdflib's aggregate temporaries (__agg_1__)
 
@@ -136,7 +195,7 @@ def _scope(node: object) -> set[Variable]:
         return _scope(node.p1) | _scope(node.p2)
     if name == "Minus":
         return _scope(node.p1)
-    if name in ("Filter", "OrderBy", "Distinct", "Reduced", "Slice", "Group", "ToMultiSet") or name.endswith("Query"):
+    if name in ("Filter", "OrderBy", "Distinct", "Reduced", "Slice", "Group", "ToMultiSet"):
         return _scope(node.p)
     if name == "Extend":
         return _scope(node.p) | {node.var}
@@ -149,6 +208,8 @@ def _scope(node: object) -> set[Variable]:
         return set(node.PV)
     if name == "values":
         return {v for row in node.res for v in row}
+    if name.endswith("Query"):
+        return _scope(node.p)
     return set()
 
 
@@ -167,7 +228,7 @@ def _check_expr(where: str, expr: object, visible: set[Variable], findings: list
     """Report variables ``expr`` reads outside ``visible``; walk its EXISTS bodies with ``visible`` inherited."""
     missing = _reads(expr) - visible
     if missing:
-        names = _names(missing)
+        names = ", ".join(f"?{v}" for v in sorted(missing))
         if grouped:
             message = (
                 f"{where} reads {names}, which is not a group key. After GROUP BY a variable outside the keys and "
@@ -214,6 +275,9 @@ def _walk(root: object, inherited: frozenset[Variable], findings: list[Finding])
             )
 
 
+# ── R2 ────────────────────────────────────────────────────────────────────────
+
+
 def _select_star(tree: object) -> bool:
     """Whether the top-level query is ``SELECT *`` (the algebra lists every variable then, so it projects nothing)."""
     return getattr(tree, "name", "") == "SelectQuery" and "projection" not in tree
@@ -231,7 +295,7 @@ def _variable_predicates(
     for s, p, o in triples:
         if p == RDF.type and isinstance(s, Variable) and isinstance(o, URIRef):
             types.setdefault(s, set()).add(str(o))
-    # A fixed declared property types its ends too: ?h ind:hasGenreInterest ?aff makes ?aff a GenreInterest.
+    # A fixed declared property types its ends too: ?h ind:hasGenreAffinity ?aff makes ?aff a GenreAffinity.
     by_uri = {str(path["uri"]): path for path in join_paths if path.get("uri")}
     for s, p, o in triples:
         path = by_uri.get(str(p)) if isinstance(p, URIRef) else None
@@ -272,7 +336,11 @@ def _variable_predicates(
 
 
 def _answer_variables(algebra: CompValue, select_star: bool) -> set[Variable]:
-    """Collect explicit answer variables, excluding synthetic projections in ASK, CONSTRUCT and SELECT *."""
+    """Variables the question asks for: explicitly projected, grouped, read by an expression, or bound by VALUES.
+
+    ASK and CONSTRUCT get a synthetic top-level projection of every variable, and so does ``SELECT *``: those project
+    nothing. A CONSTRUCT's template variables are what it asks for.
+    """
     synthetic = algebra.name in ("AskQuery", "ConstructQuery") or select_star
     top = None
     if synthetic:
@@ -306,6 +374,8 @@ def _triples(algebra: CompValue) -> list[tuple[Any, Any, Any]]:
     """Every triple pattern of the query, EXISTS bodies and subqueries included."""
     return [t for n in _nodes(algebra, into_exists=True) if n.name == "BGP" for t in n.triples]
 
+
+# ── R4 ────────────────────────────────────────────────────────────────────────
 
 _SELECTS = ("SelectQuery", "SubSelect")
 _TREE_CONTAINERS = (list, tuple, ParseResults)
@@ -447,6 +517,9 @@ def _names(variables: Iterable[Variable]) -> str:
     return ", ".join(f"?{v}" for v in sorted(variables))
 
 
+# ── R5 ────────────────────────────────────────────────────────────────────────
+
+
 def plain_counts(algebra: CompValue) -> list[Variable]:
     """The variables counted with a plain ``COUNT(?x)`` (no DISTINCT) in any (sub)query, HAVING and ORDER BY too."""
     out = [
@@ -457,6 +530,16 @@ def plain_counts(algebra: CompValue) -> list[Variable]:
         if a.name == "Aggregate_Count" and not a.distinct and isinstance(a.vars, Variable)
     ]
     return list(dict.fromkeys(out))
+
+
+def typed_plain_counts(sparql: str) -> list[Variable]:
+    """Plain ``COUNT(?x)`` over a variable typed with ``rdf:type``; empty if the query does not parse."""
+    try:
+        algebra = parse(sparql).algebra
+    except Exception:
+        return []
+    typed = {s for s, p, _ in _triples(algebra) if p == RDF.type and isinstance(s, Variable)}
+    return [v for v in plain_counts(algebra) if v in typed]
 
 
 def _node_variables(triples: list[tuple[Any, Any, Any]], object_properties: set[str]) -> set[Variable]:
@@ -521,9 +604,15 @@ def _required_triples(node: object) -> list[tuple[Any, Any, Any]]:
 
 
 def _one_row_each(v: Variable, algebra: CompValue, single_valued: frozenset[tuple[str, bool]]) -> bool:
-    """Check whether the counted variable and constants determine every triple through single-valued properties.
+    """Whether every solution counted by a plain ``COUNT(?v)`` binds a different ``?v``: then it needs no DISTINCT.
 
-    An RDF graph contains each fully bound triple once, so DISTINCT is redundant only when joins cannot repeat it.
+    Holds when ?v determines every other variable of the grouped pattern through declared single-valued steps of
+    its required triples (a functional property from subject to object, an inverse-functional one from object to
+    subject, from ``?v`` or a constant), and every triple, OPTIONAL ones too, then has all its terms determined: an
+    RDF graph is a set, so a fully bound triple matches at most once and no solution repeats ``?v``. Only basic
+    graph patterns, joins, filters, OPTIONALs and VALUES with distinct, fully bound rows are read (see
+    ``_ONE_ROW_NODES``); a blank node in a pattern is an existential variable no step determines, so it keeps the
+    DISTINCT, as does a property path.
     """
     if not single_valued:
         return False
@@ -569,7 +658,10 @@ def _one_row_each(v: Variable, algebra: CompValue, single_valued: frozenset[tupl
 
 
 def _counts(
-    algebra: CompValue, join_paths: list[Mapping[str, Any]], single_valued: frozenset[tuple[str, bool]] = frozenset()
+    algebra: CompValue,
+    join_paths: list[Mapping[str, Any]],
+    single_valued: frozenset[tuple[str, bool]] = frozenset(),
+    waived: list[str] | None = None,
 ) -> list[Finding]:
     object_properties = {str(path["uri"]) for path in join_paths if path.get("uri")}
     nodes = _node_variables(_triples(algebra), object_properties)
@@ -579,6 +671,8 @@ def _counts(
         if v not in nodes:
             continue  # a literal value: whether its repeats count is the question's call
         if _one_row_each(v, algebra, single_valued):
+            if waived is not None:
+                waived.append(str(v))
             continue  # every solution binds a different ?v: COUNT(?v) is already the distinct count
         rows = (
             "COUNT(*) counts rows"
@@ -595,6 +689,8 @@ def _counts(
     return findings
 
 
+# ── wrapped equality ──────────────────────────────────────────────────────────
+
 _STRING_WRAPPERS = ("Builtin_LCASE", "Builtin_UCASE", "Builtin_STR")
 
 
@@ -607,7 +703,15 @@ def _unwrapped(term: object) -> tuple[object, bool]:
 
 
 def _wrapped_equalities(algebra: CompValue) -> list[Finding]:
-    """Suggest indexed triples for string equalities in FILTER conjuncts."""
+    """A FILTER condition equating a string function of a triple's object with a string literal.
+
+    ``?c ind:title ?t . FILTER(LCASE(STR(?t)) = LCASE("Game of Thrones"))`` asks the store to read and convert every
+    title, where ``?c ind:title "Game of Thrones"`` is one index lookup. The name lookup handles case and spelling
+    (the query is told how a name is stored), so the literal belongs in the triple pattern. Only a FILTER's own
+    conditions (``&&`` conjuncts) are read: an expression in BIND, SELECT or an aggregate computes a value, it does
+    not select rows. Canonical, not a defect: the query means what it says, it is only slow, so the finding is
+    waived on the last attempt.
+    """
     objects = {o for n in _nodes(algebra, into_exists=True) if n.name == "BGP" for _, _, o in n.triples}
     found: dict[str, list[str]] = {}
     for node in _nodes(algebra, into_exists=True):

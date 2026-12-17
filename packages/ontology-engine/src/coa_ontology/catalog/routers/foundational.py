@@ -231,7 +231,12 @@ def _run_foundational_load(job_id: str, entry: FoundationalOntology, namespace: 
     )
     from coa_ontology.catalog.routers.ontologies import _stores
 
-    dynamo_store.update_ingest_job(job_id, IngestJobState.RUNNING, namespace=namespace)
+    # Not once the job was recorded failed for not starting in time (dynamo_store.sweep_stale_ingest_job).
+    if not dynamo_store.start_ingest_job(job_id, namespace=namespace):
+        _log.warning(
+            "Foundational load job %s in %s was recorded failed before it started; nothing is loaded", job_id, namespace
+        )
+        return
     try:
         # ── 1. Fetch the bytes (SSRF-validated; populates file_path on disk) ──
         fetched = fetch_ontology_from_source(

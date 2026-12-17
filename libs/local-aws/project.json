@@ -1,0 +1,27 @@
+{
+  "name": "local-aws",
+  "namedInputs": {
+    "default": [
+      "python"
+    ]
+  },
+  "targets": {
+    "lint": {
+      "command": "uv run --no-sync ruff check libs/local-aws && uv run --no-sync ruff format --check libs/local-aws && uv run --no-sync mypy libs/local-aws/src --ignore-missing-imports --cache-dir libs/local-aws/.mypy_cache"
+    },
+    "test": {
+      "inputs": ["default", "^default"],
+      "command": "COVERAGE_FILE=libs/local-aws/.coverage uv run --no-sync pytest libs/local-aws -m unit --tb=short --cov=libs/local-aws --cov-report=term-missing --cov-report=xml:libs/local-aws/coverage.xml --cov-fail-under=80 --junitxml=libs/local-aws/junit.xml"
+    },
+    "integ": {
+      "inputs": ["default", "^default"],
+      "command": "COA_AWS_TARGET=local uv run --no-sync pytest libs/local-aws -m integ --tb=short -p no:cacheprovider --junitxml=libs/local-aws/junit-integ/junit.xml"
+    },
+    "format": {
+      "command": "uv run --no-sync ruff format libs/local-aws"
+    },
+    "format:check": {
+      "command": "uv run --no-sync ruff format --check libs/local-aws"
+    }
+  }
+}

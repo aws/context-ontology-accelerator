@@ -3,7 +3,7 @@
 
 """Build the synthetic affinity demo.
 
-40 households with app, brand, genre and network affinity scores in
+40 housemates with app, brand, genre and network affinity scores in
 [0, 1] and a DMA; the four parameterized segments (strict >); prototype inputs, the governed-model catalog, and
 EXPECTED.json computed in plain Python from data.json (no SPARQL). Deterministic: seed 20261020.
 
@@ -36,8 +36,8 @@ DMAS = ["Metro East", "Metro West", "Lakeside", "Hill Country"]
 MAX_SEGMENTS = 8
 
 
-def households() -> dict[str, dict]:
-    """Each household: a DMA and, per kind, scores for a random subset of targets (two decimals; some exactly 0.80)."""
+def housemates() -> dict[str, dict]:
+    """Each housemate: a DMA and, per kind, scores for a random subset of targets (two decimals; some exactly 0.80)."""
     rng = random.Random(20261020)
     out = {}
     for number in range(1, 41):
@@ -84,7 +84,7 @@ def body(name: str) -> str:
 def trig(data: dict[str, dict]) -> str:
     """The synthetic graph as TriG: every node typed, as a registered graph source would be.
 
-    Households are Household, affinity records Affinity, and each target both the entityClass its segment's value
+    Housemates are Housemate, affinity records Affinity, and each target both the entityClass its segment's value
     parameter names in the governed catalog (App, Brand, Genre, Network) and Target, their common superclass and the
     range of target: nothing infers the superclass, so it is asserted.
     """
@@ -93,7 +93,7 @@ def trig(data: dict[str, dict]) -> str:
         classes = f"<{SCHEMA}{kind.capitalize()}> , <{SCHEMA}Target>"
         lines.extend(f"  <{ID}{kind}/{target}> <{RDF_TYPE}> {classes} ." for target in targets)
     for hh, item in data.items():
-        lines.append(f'  <{ID}hh/{hh}> <{RDF_TYPE}> <{SCHEMA}Household> ; <{SCHEMA}dma> "{item["dma"]}" .')
+        lines.append(f'  <{ID}hh/{hh}> <{RDF_TYPE}> <{SCHEMA}Housemate> ; <{SCHEMA}dma> "{item["dma"]}" .')
         for kind, scores in item["scores"].items():
             predicate = KINDS[kind][0]
             for target, score in scores.items():
@@ -145,7 +145,7 @@ CALLS = {
         "segments": [condition("app", "youtube", "0.5"), condition("genre", "sports", "0.5")],
         "segmentLogic": "AND",
         "metrics": ["member_count"],
-        "groupBy": [{"field": "households.dma"}],
+        "groupBy": [{"field": "housemates.dma"}],
     },
     "5_nine_refused": {"segments": [condition("app", "youtube", "0.1")] * 9, "metrics": ["member_count"]},
     "6_strict_count": {
@@ -160,12 +160,12 @@ CALLS = {
         ],
         "segmentLogic": "OR",
         "metrics": ["member_count"],
-    },  # >=: households at exactly 0.80 join
+    },  # >=: housemates at exactly 0.80 join
 }
 
 
 def qualifies(item: dict, cond: dict) -> bool:
-    """Whether a household meets one condition (absence is no edge, never a stored 0)."""
+    """Whether a housemate meets one condition (absence is no edge, never a stored 0)."""
     kind, op = SEGMENTS[cond["segment"]]
     target = cond["params"][KINDS[kind][1]].rsplit("/", 1)[1]
     score, minimum = item["scores"][kind].get(target), Decimal(str(cond["params"]["minScore"]))
@@ -230,9 +230,9 @@ def prototype_inputs(directory: Path) -> None:
         "metrics": [metric(name) for name in SEGMENTS],
     }
     catalog = {
-        "version": "0.2.0.dev0",
+        "version": "0.2.0",
         "name": "affinity_demo",
-        "datasets": [{"name": "households", "source": members}],
+        "datasets": [{"name": "housemates", "source": members}],
         "custom_extensions": [{"vendor_name": "COA", "data": json.dumps(extension)}],
     }
     directory.mkdir(exist_ok=True)
@@ -260,9 +260,9 @@ def prototype_inputs(directory: Path) -> None:
     (directory / "sources.json").write_text(json.dumps(sources, indent=1) + "\n")
     measures = {
         "measures": {},
-        "dimensions": {"households.dma": {"predicate": SCHEMA + "dma"}},
+        "dimensions": {"housemates.dma": {"predicate": SCHEMA + "dma"}},
         "maxSegments": MAX_SEGMENTS,
-        "memberClass": SCHEMA + "Household",  # every count and members read selects households only
+        "memberClass": SCHEMA + "Housemate",  # every count and members read selects housemates only
     }
     (directory / "measures.json").write_text(json.dumps(measures, indent=1) + "\n")
 
@@ -272,24 +272,24 @@ def governed_catalog() -> dict:
     documents = [
         {
             "kind": "dataset",
-            "key": "households",
+            "key": "housemates",
             "document": {
-                "name": "households",
-                "source": {"dataSourceId": "affinity_graph", "graphClass": SCHEMA + "Household"},
-                "primaryKey": ["household"],
+                "name": "housemates",
+                "source": {"dataSourceId": "affinity_graph", "graphClass": SCHEMA + "Housemate"},
+                "primaryKey": ["housemate"],
                 "fields": [
-                    {"name": "household", "datatype": "iri"},
+                    {"name": "housemate", "datatype": "iri"},
                     {"name": "dma", "datatype": "string", "expr": {"predicate": SCHEMA + "dma"}, "dimension": True},
                 ],
             },
         },
         {
             "kind": "entity",
-            "key": "household",
+            "key": "housemate",
             "document": {
-                "name": "household",
-                "identity": {"kind": "RDF_IRI", "class": SCHEMA + "Household", "memberVariable": "member"},
-                "dimensions": ["households.dma"],
+                "name": "housemate",
+                "identity": {"kind": "RDF_IRI", "class": SCHEMA + "Housemate", "memberVariable": "member"},
+                "dimensions": ["housemates.dma"],
             },
         },
     ]
@@ -301,7 +301,7 @@ def governed_catalog() -> dict:
                 "key": name,
                 "document": {
                     "name": name,
-                    "scope": {"entityId": "household"},
+                    "scope": {"entityId": "housemate"},
                     "parameters": [
                         {"name": parameter, "type": "entity", "entityClass": SCHEMA + kind.capitalize()},
                         {
@@ -337,7 +337,7 @@ def governed_catalog() -> dict:
 
 def main(out: Path = HERE) -> None:
     """The segment name for an affinity kind."""
-    data = households()
+    data = housemates()
     (out / "data.json").write_text(json.dumps(data, indent=1) + "\n")
     text = trig(data)
     prototype_inputs(out / "prototype")

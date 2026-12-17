@@ -26,7 +26,7 @@ from coa_metrics.api import evaluate_metrics
 from coa_serve.tier2.cedar_authorizer import NullCedarAuthorizer
 from coa_serve.tier2.sql_firewall import SQLFirewall
 
-from .test_evaluate_metrics_graph import SOCCER_MOMS_INTO_JAZZ, _demo, declare_member
+from .test_evaluate_metrics_graph import SOCCER_FANS_INTO_JAZZ, _demo, declare_member
 from .test_evaluate_metrics_handler import CALL, CELLS, PG_ITEM, ROUTE, _Executor, _governed, _Sources
 from .test_governed_store import neptune  # noqa: F401  (the local SPARQL engine fixture)
 
@@ -124,9 +124,9 @@ def test_an_unknown_segment_logic_is_not_in_enum() -> None:
 
 def test_the_graph_route_gets_the_same_logic_and_limit(tmp_path: Path) -> None:
     declare_member()
-    body, runtime = _graph(tmp_path, {**SOCCER_MOMS_INTO_JAZZ, "segmentLogic": "OR"})
+    body, runtime = _graph(tmp_path, {**SOCCER_FANS_INTO_JAZZ, "segmentLogic": "OR"})
     assert body["status"] == "ok" and runtime.requests[0].get("segmentLogic") == "OR"
-    body, runtime = _graph(tmp_path, {**SOCCER_MOMS_INTO_JAZZ, "segments": _segments(9)})
+    body, runtime = _graph(tmp_path, {**SOCCER_FANS_INTO_JAZZ, "segments": _segments(9)})
     assert (body["code"], body["answerExecutions"], runtime.requests) == ("unsupported_composition", 0, [])
 
 
@@ -153,7 +153,7 @@ def test_a_members_read_is_declared_and_its_members_reach_the_wire(tmp_path: Pat
     declare_member()
     runtime = _MembersRuntime()
     environ = {"COA_DEMO_GRAPH_CATALOG": str(_demo(tmp_path)), "COA_LOCAL_DEMO": "1"}
-    call = {"entity": "member", "segments": SOCCER_MOMS_INTO_JAZZ["segments"], "read": "members", "maxMembers": 40}
+    call = {"entity": "member", "segments": SOCCER_FANS_INTO_JAZZ["segments"], "read": "members", "maxMembers": 40}
     with (
         patch.dict("os.environ", environ, clear=False),
         patch.object(evaluate_metrics, "_sources_registry", return_value=_Sources({"G1": GRAPH_ITEM})),

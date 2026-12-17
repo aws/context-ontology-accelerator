@@ -9,8 +9,13 @@
  * on cleanup that can exceed API Gateway's 29s integration timeout.
  *
  * Pipeline:
- *   DeleteSources -> DeleteMetrics -> DeleteOntology -> DeletePlatform -> Finalize
+ *   RecordExecution -> DeleteSources -> DeleteMetrics -> DeleteOntology -> DeletePlatform -> Finalize
  *   (any step's Catch -> MarkFailed -> Fail)
+ *
+ * RecordExecution copies the execution's ARN to $.execution.arn. The delete
+ * API records the ARN of the execution it started on the namespace, and
+ * DeleteSources, DeletePlatform, Finalize and MarkFailed act only for that
+ * execution.
  *
  * DeleteSources/DeleteMetrics/DeletePlatform are safe to retry: source/metric
  * deletes are idempotent against a 404, and the platform teardown in
@@ -91,7 +96,7 @@ export interface NamespaceDeletionPipelineProps {
   readonly vkgClusterArn?: string;
   readonly cloudMapNamespaceId?: string;
   readonly ontologyBucketName?: string;
-  readonly ontologyEngineEndpoint?: string;
+  readonly ontologyEngineEndpoint: string;
   readonly resourcePrefix: string;
 }
 
@@ -131,12 +136,20 @@ export class NamespaceDeletionPipeline extends Construct {
       timeout: cdk.Duration.minutes(10),
       environment: {
         SOURCES_API_FN_NAME: props.sourcesApiFnName,
+        NAMESPACES_TABLE: props.namespacesTable.tableName,
         SOURCES_TABLE: props.sourcesTableName,
         ...(props.opensearchEndpoint && {
           OSS_ENDPOINT: props.opensearchEndpoint,
         }),
       },
     });
+    // DeleteSources acts only on a namespace whose record says DELETING.
+    deleteSourcesFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["dynamodb:GetItem"],
+        resources: [props.namespacesTable.tableArn],
+      }),
+    );
     deleteSourcesFn.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ["lambda:InvokeFunction"],
@@ -242,9 +255,7 @@ export class NamespaceDeletionPipeline extends Construct {
         ...(props.ontologyBucketName && {
           ONTOLOGY_BUCKET: props.ontologyBucketName,
         }),
-        ...(props.ontologyEngineEndpoint && {
-          ONTOLOGY_ENGINE_ENDPOINT: props.ontologyEngineEndpoint,
-        }),
+        ONTOLOGY_ENGINE_ENDPOINT: props.ontologyEngineEndpoint,
       },
     });
     if (props.ontologyBucketName) {
@@ -394,6 +405,13 @@ export class NamespaceDeletionPipeline extends Construct {
         resources: [props.namespacesTable.tableArn],
       }),
     );
+    // Finalize deletes only a namespace this execution is deleting.
+    finalizeFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["dynamodb:GetItem"],
+        resources: [props.namespacesTable.tableArn],
+      }),
+    );
 
     // ── MarkFailed (error path: status -> DELETE_FAILED) ─────────────
     const markFailedFn = new lambda.Function(this, "MarkFailedFn", {
@@ -408,6 +426,11 @@ export class NamespaceDeletionPipeline extends Construct {
     props.namespacesTable.grantWriteData(markFailedFn);
 
     // ── Step Functions definition ─────────────────────────────────────
+    const recordExecution = new sfn.Pass(this, "RecordExecution", {
+      parameters: { arn: sfn.JsonPath.executionId },
+      resultPath: "$.execution",
+    });
+
     const deleteSources = new tasks.LambdaInvoke(this, "DeleteSources", {
       lambdaFunction: deleteSourcesFn,
       resultPath: "$.sourcesResult",
@@ -436,6 +459,10 @@ export class NamespaceDeletionPipeline extends Construct {
       lambdaFunction: deleteOntologyFn,
       resultPath: "$.ontologyResult",
       payloadResponseOnly: true,
+    });
+    deleteOntology.addRetry({
+      errors: ["OntologyTeardownNotConfigured"],
+      maxAttempts: 0,
     });
     deleteOntology.addRetry({
       errors: ["States.ALL"],
@@ -487,7 +514,8 @@ export class NamespaceDeletionPipeline extends Construct {
     deletePlatform.addCatch(markFailed, { resultPath: "$.error" });
     finalize.addCatch(markFailed, { resultPath: "$.error" });
 
-    const definition = deleteSources
+    const definition = recordExecution
+      .next(deleteSources)
       .next(deleteMetrics)
       .next(deleteOntology)
       .next(deletePlatform)

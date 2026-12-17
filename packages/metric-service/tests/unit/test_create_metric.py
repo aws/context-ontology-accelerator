@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from coa_common.constants import EVENT_SOURCE_PREFIX, GRAPH_BASE_URI
+from coa_common.metadata_store.reader import VALIDATION_READ_CONFIG
 from coa_control_plane_server.models.create_metric_request_content import (
     CreateMetricRequestContent,
 )
@@ -693,7 +694,7 @@ class TestSourceTableEnforcement:
         response = handler(_make_event(body=_valid_body()), None)
 
         assert response["statusCode"] == 201
-        mock_build_lookup.assert_called_once_with("test-ns")
+        mock_build_lookup.assert_called_once_with("test-ns", boto_config=VALIDATION_READ_CONFIG)
         mock_table_exists.assert_called_once_with(
             "test-ns",
             "ds-abc123",

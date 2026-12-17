@@ -93,7 +93,12 @@ Limits:
   read from documents the namespace has already ingested as sources.
 - **Rules without logic.** A rule the import can't turn into a check arrives
   with its description only. It checks nothing until you edit it and add its
-  logic; Publish leaves it out and names it.
+  logic; Publish leaves it out and names it. If drafting the logic fails (for
+  example, the rule model can't be invoked in your Region; see
+  `bedrockRuleModelId` in
+  [Deploying: Bedrock model availability](deploying.md#bedrock-model-availability)),
+  the import still completes, and its result warns how many rules arrived
+  without a definition. Open each one and generate or write its logic.
 - **One record at a time.** Rules are checked against the values of a single
   record. A rule that follows a relationship to another record (for example,
   "the claim's policy must be active") does not run. Put the value it needs on
@@ -155,6 +160,16 @@ Once published, rules run automatically whenever the namespace answers a query, 
 | **Blocking** | Rows carrying a violation are **withheld** from the response. |
 
 Blocking is **off by default** and opt-in — set it as a service default (`SHACL_BLOCKING`) or per request (`shaclBlocking`). A request may turn blocking on, but may not turn it off below the service default.
+
+### Which rules the trace names
+
+The rule-check step of a query's trace names each rule it applied (`rulesApplied`, with the total in `rulesAppliedCount`, in the step's detail; each violation group and warning also carries the rule's name as `rule`), by the name shown on the Rules page, and whether the rule passed, was violated, or could not be checked on this result. A violation is listed under its rule's name rather than as "cross-field rule". The same applies to answers from databases and from documents, and to the rule-check steps of a Deep Reasoning answer.
+
+- **Passed** — the rule ran on this result and nothing broke it.
+- **Violated** — the rule flagged at least one row or instance.
+- **Not checked** — a column the rule reads was not part of a database result, so it could not run. A rule made of several checks counts as checked when any of them could run.
+
+Only the rule's name is shown, never a value from the data. Up to 50 rules are listed, with the total beside them. Rules published before this was recorded appear by count only until you publish again from the Rules page.
 
 ### When validation can't run
 

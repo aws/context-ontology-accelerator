@@ -123,7 +123,7 @@ import { Inspector } from "./Inspector";
 import { QueryConsole, type ConsoleQuery } from "./QueryConsole";
 import { QuestionsPanel } from "./QuestionsPanel";
 import { StudioGraph, type GraphAction } from "./StudioGraph";
-import { StudioHelpPanel } from "./StudioHelpPanel";
+import { StudioHelpPanel, type HelpTopic } from "./StudioHelpPanel";
 import {
   acceptFlashType,
   acceptStepLines,
@@ -282,7 +282,7 @@ function AcceptFlashContent({
 function helpDrawer(
   t: AppTranslate,
   focusRequest: number,
-  focusTarget: React.MutableRefObject<boolean>,
+  focusTarget: React.MutableRefObject<HelpTopic | null>,
 ): DrawerDefinition {
   return {
     id: HELP_DRAWER_ID,
@@ -471,6 +471,8 @@ export function StudioPage({
   const [proposal, setProposal] = useState<Proposal | null>(null);
   const [draft, setDraft] = useState<StudioDraft | null>(null);
   const [graph, setGraph] = useState<StudioGraphData | null>(null);
+  // The graph's focus view starts on the engine's choice: no class was asked for.
+  const [defaultFocus, setDefaultFocus] = useState(false);
   const [notOpen, setNotOpen] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
@@ -494,11 +496,14 @@ export function StudioPage({
   const [panelSize, onPanelResize] = useStoredPanelSize();
   const [workspaceMin, setWorkspaceMin] = useState<number | null>(null);
   const workspaceRef = useRef<HTMLDivElement>(null);
-  // What another tab hands to the chat or the query console when it opens it.
+  // What another tab hands to the chat or the query console when it opens
+  // it: a message, a query, or the change set the chat brings into view.
   const [chatPrefill, setChatPrefill] = useState<string | null>(null);
   const [queryPrefill, setQueryPrefill] = useState<ConsoleQuery | null>(null);
+  const [shownChangeSet, setShownChangeSet] = useState<string | null>(null);
   const takeChatPrefill = useCallback(() => setChatPrefill(null), []);
   const takeQueryPrefill = useCallback(() => setQueryPrefill(null), []);
+  const takeShownChangeSet = useCallback(() => setShownChangeSet(null), []);
   const [failures, setFailures] = useState<StudioRebaseFailure[] | null>(null);
   const [skips, setSkips] = useState<string[]>([]);
   const [rebaseOffer, setRebaseOffer] = useState<Versions | null>(null);
@@ -543,8 +548,8 @@ export function StudioPage({
   }, []);
 
   // ── Help ──
-  // Whether the Info link asked the help to take focus, until it did.
-  const helpFocus = useRef(false);
+  // Where an Info link asked the help to move focus, until it did.
+  const helpFocus = useRef<HelpTopic | null>(null);
   const helpRequests = useRef(0);
   const { registerDrawer, unregisterDrawer, openDrawer } = useToolsPanel();
   useEffect(() => {
@@ -553,8 +558,8 @@ export function StudioPage({
   }, [registerDrawer, unregisterDrawer, t]);
   // Registered again with a new request, so that help already open takes
   // focus too.
-  function openHelp() {
-    helpFocus.current = true;
+  function openHelp(topic: HelpTopic) {
+    helpFocus.current = topic;
     helpRequests.current += 1;
     registerDrawer(helpDrawer(t, helpRequests.current, helpFocus));
     openDrawer(HELP_DRAWER_ID);
@@ -729,6 +734,9 @@ export function StudioPage({
         const termRead =
           inspect !== null && d.revision !== shownAt ? readTerm(inspect) : null;
         let g: StudioGraphData;
+        // The focus this graph was read with: an older load can change the
+        // shared one meanwhile.
+        let readWith = at;
         try {
           g = await fetchGraph(at);
         } catch (e) {
@@ -739,6 +747,7 @@ export function StudioPage({
           )
             throw e;
           focus.current = null;
+          readWith = null;
           g = await fetchGraph(null);
         }
         const showTerm = await termRead;
@@ -746,6 +755,7 @@ export function StudioPage({
         setProposal(p);
         setDraft(d);
         setGraph(g);
+        setDefaultFocus(readWith === null);
         setNotOpen(false);
         setLoadError(null);
         showTerm?.();
@@ -1409,10 +1419,22 @@ export function StudioPage({
   }
 
   const proposalLabel = proposal?.metadata?.label;
-  const title =
+  const shortId = proposalId.slice(0, 8);
+  // One pattern, editable or not: what the page is, then which proposal.
+  const heading = (readOnlyView: boolean) =>
     typeof proposalLabel === "string"
-      ? proposalLabel
-      : t("Proposal {id}", { id: proposalId.slice(0, 8) });
+      ? t(
+          readOnlyView
+            ? "Ontology designer (read-only): {label} ({id})"
+            : "Ontology designer: {label} ({id})",
+          { label: proposalLabel, id: shortId },
+        )
+      : t(
+          readOnlyView
+            ? "Ontology designer (read-only): Proposal {id}"
+            : "Ontology designer: Proposal {id}",
+          { id: shortId },
+        );
   const notices: FlashbarProps.MessageDefinition[] = acceptFlow
     ? [
         {
@@ -1437,7 +1459,7 @@ export function StudioPage({
     return (
       <SpaceBetween size="m">
         {flashbar}
-        <Container header={<Header variant="h1">{title}</Header>}>
+        <Container header={<Header variant="h1">{heading(false)}</Header>}>
           <SpaceBetween size="m">
             <Box>
               {t("This proposal is not open in the Ontology designer.")}
@@ -1696,7 +1718,7 @@ export function StudioPage({
           <Link
             variant="info"
             ariaLabel={t("Info about the Ontology designer")}
-            onFollow={openHelp}
+            onFollow={() => openHelp("designer")}
           >
             {t("Info")}
           </Link>
@@ -1741,7 +1763,7 @@ export function StudioPage({
           </SpaceBetween>
         }
       >
-        {readOnly ? t("Ontology designer (read-only)") : title}
+        {heading(readOnly)}
       </Header>
       {flashbar}
       {publishedVersion !== null ? (
@@ -1851,6 +1873,7 @@ export function StudioPage({
                 preview={preview?.graph ?? null}
                 onHidePreview={hidePreview}
                 frameKey={frameKey}
+                defaultFocus={defaultFocus}
               />
             </Container>
           }
@@ -1906,6 +1929,8 @@ export function StudioPage({
                       prefill={chatPrefill}
                       onPrefillTaken={takeChatPrefill}
                       onOpenQuery={openQuery}
+                      shownChangeSet={shownChangeSet}
+                      onChangeSetShown={takeShownChangeSet}
                       active={tab === "chat" && panelVisible}
                     />
                   ),
@@ -1956,10 +1981,12 @@ export function StudioPage({
                               )
                             : undefined
                       }
+                      activeVersion={activeVersion}
                       prefill={queryPrefill}
                       onPrefillTaken={takeQueryPrefill}
                       onOpenTerm={openTerm}
                       onAsk={ask}
+                      onTargetsHelp={() => openHelp("queryTargets")}
                     />
                   ),
                 },
@@ -1983,6 +2010,19 @@ export function StudioPage({
                           query,
                         })
                       }
+                      // The draft holds no data rows: the database does.
+                      onRunOnDatabase={(query) =>
+                        openQuery({
+                          language: "sparql",
+                          target: "vkg",
+                          query,
+                          run: true,
+                        })
+                      }
+                      onViewChangeSet={(changeSetId) => {
+                        setShownChangeSet(changeSetId);
+                        showTab("chat");
+                      }}
                       active={tab === "questions" && panelVisible}
                     />
                   ),
@@ -1998,6 +2038,7 @@ export function StudioPage({
                       error={historyError}
                       onRefresh={() => void loadHistory()}
                       onLoadOlder={() => void loadOlderHistory()}
+                      readOnly={readOnly}
                     />
                   ),
                 },

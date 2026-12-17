@@ -1,0 +1,27 @@
+{
+  "operationId": "ListNamespaceGrants",
+  "pathTemplate": "/namespaces/{namespaceId}/grants",
+  "method": "GET",
+  "path": "/namespaces/224f8966-246c-4d6f-beba-d601478660ee/grants",
+  "query": {},
+  "status": 200,
+  "contentType": "application/json",
+  "body": {
+    "grants": [
+      {
+        "grantId": "TmFtZXNwYWNlOjoyMjRmODk2Ni0yNDZjLTRkNmYtYmViYS1kNjAxNDc4NjYwZWUjVXNlcjo6Y29hLWRlbW9AZXhhbXBsZS5jb218Uk9MRSNuYW1lc3BhY2Utb3duZXI",
+        "namespaceId": "224f8966-246c-4d6f-beba-d601478660ee",
+        "principalType": "User",
+        "principalId": "coa-demo@example.com",
+        "role": "namespace-owner",
+        "grantedBy": "coa-demo@example.com",
+        "grantedAt": "2026-10-21T10:14:01.931735+00:00"
+      }
+    ]
+  },
+  "provenance": {
+    "source": "coa-dev, read-only GET as the demo user",
+    "deployedHead": "c493211f1",
+    "recordedAt": "20261025T051609Z"
+  }
+}

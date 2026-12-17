@@ -1,7 +1,7 @@
-version: 0.2.0.dev0
+version: 0.2.0
 name: tv_demo
 datasets:
-- name: households
+- name: housemates
   source: SELECT DISTINCT ?member WHERE { GRAPH <https://example.test/tv/graph> {
     ?member ?predicate ?object . FILTER (?predicate IN (<https://example.test/tv/schema/watched>))
     } }

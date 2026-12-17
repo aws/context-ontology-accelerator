@@ -116,7 +116,7 @@
         "fields": [
           {
             "datatype": "iri",
-            "name": "household"
+            "name": "housemate"
           },
           {
             "datatype": "string",
@@ -127,16 +127,16 @@
             "name": "dma"
           }
         ],
-        "name": "households",
+        "name": "housemates",
         "primaryKey": [
-          "household"
+          "housemate"
         ],
         "source": {
           "dataSourceId": "affinity_graph",
-          "graphClass": "https://example.test/affinity/schema/Household"
+          "graphClass": "https://example.test/affinity/schema/Housemate"
         }
       },
-      "key": "households",
+      "key": "housemates",
       "kind": "dataset"
     },
     {
@@ -185,7 +185,7 @@
           "predicate": "https://example.test/affinity/schema/appAffinity"
         },
         "name": "app_affinity_of",
-        "to": "households"
+        "to": "housemates"
       },
       "key": "app_affinity_of",
       "kind": "relationship"
@@ -199,7 +199,7 @@
           "predicate": "https://example.test/affinity/schema/brandAffinity"
         },
         "name": "brand_affinity_of",
-        "to": "households"
+        "to": "housemates"
       },
       "key": "brand_affinity_of",
       "kind": "relationship"
@@ -213,7 +213,7 @@
           "predicate": "https://example.test/affinity/schema/genreAffinity"
         },
         "name": "genre_affinity_of",
-        "to": "households"
+        "to": "housemates"
       },
       "key": "genre_affinity_of",
       "kind": "relationship"
@@ -227,7 +227,7 @@
           "predicate": "https://example.test/affinity/schema/networkAffinity"
         },
         "name": "network_affinity_of",
-        "to": "households"
+        "to": "housemates"
       },
       "key": "network_affinity_of",
       "kind": "relationship"
@@ -235,10 +235,10 @@
     {
       "document": {
         "dimensions": [
-          "households.dma"
+          "housemates.dma"
         ],
         "identity": {
-          "class": "https://example.test/affinity/schema/Household",
+          "class": "https://example.test/affinity/schema/Housemate",
           "kind": "RDF_IRI",
           "memberVariable": "member"
         },
@@ -246,9 +246,9 @@
           "numeric": [],
           "subject": []
         },
-        "name": "household"
+        "name": "housemate"
       },
-      "key": "household",
+      "key": "housemate",
       "kind": "entity"
     },
     {
@@ -316,7 +316,7 @@
         ],
         "presets": {},
         "scope": {
-          "entityId": "household"
+          "entityId": "housemate"
         }
       },
       "key": "appAffinity",
@@ -388,7 +388,7 @@
         ],
         "presets": {},
         "scope": {
-          "entityId": "household"
+          "entityId": "housemate"
         }
       },
       "key": "appAffinityAtLeast",
@@ -459,7 +459,7 @@
         ],
         "presets": {},
         "scope": {
-          "entityId": "household"
+          "entityId": "housemate"
         }
       },
       "key": "brandAffinity",
@@ -530,7 +530,7 @@
         ],
         "presets": {},
         "scope": {
-          "entityId": "household"
+          "entityId": "housemate"
         }
       },
       "key": "genreAffinity",
@@ -601,7 +601,7 @@
         ],
         "presets": {},
         "scope": {
-          "entityId": "household"
+          "entityId": "housemate"
         }
       },
       "key": "networkAffinity",
@@ -613,7 +613,7 @@
           "app_affinity_records.target"
         ],
         "dataset": "app_affinity_records",
-        "description": "The average app affinity score of one app, over every household's record for it (T1A).",
+        "description": "The average app affinity score of one app, over every housemate's record for it (T1A).",
         "measure": {
           "agg": "AVG",
           "field": "app_affinity_records.score"
@@ -630,7 +630,7 @@
           "app_affinity_records.target"
         ],
         "dataset": "app_affinity_records",
-        "description": "The highest app affinity score of one app, over every household's record for it (T1A).",
+        "description": "The highest app affinity score of one app, over every housemate's record for it (T1A).",
         "measure": {
           "agg": "MAX",
           "field": "app_affinity_records.score"
@@ -646,7 +646,7 @@
           "app_affinity_records.target"
         ],
         "dataset": "app_affinity_records",
-        "description": "The lowest app affinity score of one app, over every household's record for it (T1A).",
+        "description": "The lowest app affinity score of one app, over every housemate's record for it (T1A).",
         "measure": {
           "agg": "MIN",
           "field": "app_affinity_records.score"
@@ -662,7 +662,7 @@
           "brand_affinity_records.target"
         ],
         "dataset": "brand_affinity_records",
-        "description": "The average brand affinity score of one brand, over every household's record for it (T1A).",
+        "description": "The average brand affinity score of one brand, over every housemate's record for it (T1A).",
         "measure": {
           "agg": "AVG",
           "field": "brand_affinity_records.score"
@@ -679,7 +679,7 @@
           "brand_affinity_records.target"
         ],
         "dataset": "brand_affinity_records",
-        "description": "The highest brand affinity score of one brand, over every household's record for it (T1A).",
+        "description": "The highest brand affinity score of one brand, over every housemate's record for it (T1A).",
         "measure": {
           "agg": "MAX",
           "field": "brand_affinity_records.score"
@@ -695,7 +695,7 @@
           "brand_affinity_records.target"
         ],
         "dataset": "brand_affinity_records",
-        "description": "The lowest brand affinity score of one brand, over every household's record for it (T1A).",
+        "description": "The lowest brand affinity score of one brand, over every housemate's record for it (T1A).",
         "measure": {
           "agg": "MIN",
           "field": "brand_affinity_records.score"
@@ -711,7 +711,7 @@
           "genre_affinity_records.target"
         ],
         "dataset": "genre_affinity_records",
-        "description": "The average genre affinity score of one genre, over every household's record for it (T1A).",
+        "description": "The average genre affinity score of one genre, over every housemate's record for it (T1A).",
         "measure": {
           "agg": "AVG",
           "field": "genre_affinity_records.score"
@@ -728,7 +728,7 @@
           "genre_affinity_records.target"
         ],
         "dataset": "genre_affinity_records",
-        "description": "The highest genre affinity score of one genre, over every household's record for it (T1A).",
+        "description": "The highest genre affinity score of one genre, over every housemate's record for it (T1A).",
         "measure": {
           "agg": "MAX",
           "field": "genre_affinity_records.score"
@@ -744,7 +744,7 @@
           "genre_affinity_records.target"
         ],
         "dataset": "genre_affinity_records",
-        "description": "The lowest genre affinity score of one genre, over every household's record for it (T1A).",
+        "description": "The lowest genre affinity score of one genre, over every housemate's record for it (T1A).",
         "measure": {
           "agg": "MIN",
           "field": "genre_affinity_records.score"
@@ -760,7 +760,7 @@
           "network_affinity_records.target"
         ],
         "dataset": "network_affinity_records",
-        "description": "The average network affinity score of one network, over every household's record for it (T1A).",
+        "description": "The average network affinity score of one network, over every housemate's record for it (T1A).",
         "measure": {
           "agg": "AVG",
           "field": "network_affinity_records.score"
@@ -777,7 +777,7 @@
           "network_affinity_records.target"
         ],
         "dataset": "network_affinity_records",
-        "description": "The highest network affinity score of one network, over every household's record for it (T1A).",
+        "description": "The highest network affinity score of one network, over every housemate's record for it (T1A).",
         "measure": {
           "agg": "MAX",
           "field": "network_affinity_records.score"
@@ -793,7 +793,7 @@
           "network_affinity_records.target"
         ],
         "dataset": "network_affinity_records",
-        "description": "The lowest network affinity score of one network, over every household's record for it (T1A).",
+        "description": "The lowest network affinity score of one network, over every housemate's record for it (T1A).",
         "measure": {
           "agg": "MIN",
           "field": "network_affinity_records.score"

@@ -73,7 +73,7 @@ from structlog.typing import FilteringBoundLogger
 
 from coa_common.aws_config import sync_boto_config
 from coa_common.config import resolve_region
-from coa_common.response import UNKNOWN_CALLER, cors_headers, get_caller_identity
+from coa_common.response import UNKNOWN_CALLER, cors_headers, get_caller_identity, security_headers
 
 logger = structlog.get_logger(__name__)
 
@@ -106,8 +106,10 @@ _MSG_NO_IDENTITY = "caller identity unavailable; clientToken requests cannot be 
 _MSG_COMPLETED_NOT_REPLAYABLE = (
     "a request with this clientToken already completed successfully; its response is too large to replay"
 )
-# Headers worth replaying. CORS headers are regenerated for the current request.
+# Headers worth replaying. CORS headers are regenerated for the current request, and so is a security header at its
+# default value, so a replay follows the current policy (security_headers()); a route's own value is kept.
 _REPLAYED_HEADER_EXCLUDE_PREFIX = "access-control-"
+_DEFAULT_SECURITY_HEADERS = {name.lower(): value for name, value in security_headers().items()}
 # Bounded retries when the record vanishes between the conditional put and the read.
 _MAX_CLAIM_ATTEMPTS = 3
 # Bounded retries of the COMPLETED write after a successful create; the delay
@@ -139,7 +141,7 @@ class IdempotencyStoreError(Exception):
 
 
 def _default_headers() -> dict[str, str]:
-    return {"Content-Type": "application/json", **cors_headers()}
+    return {"Content-Type": "application/json", **cors_headers(), **security_headers()}
 
 
 class IdempotencyStore:
@@ -231,6 +233,7 @@ class IdempotencyStore:
             k: str(v)
             for k, v in (response.get("headers") or {}).items()
             if not k.lower().startswith(_REPLAYED_HEADER_EXCLUDE_PREFIX)
+            and _DEFAULT_SECURITY_HEADERS.get(k.lower()) != str(v)
         }
         values: dict[str, Any] = {
             ":completed": STATUS_COMPLETED,
@@ -369,8 +372,8 @@ def idempotent_create(
             record key so tokens never collide across operations.
         error_field: Body key the calling handler uses for error text
             (``"message"`` for most handlers, ``"error"`` for sources).
-        headers: Factory for the base response headers (Content-Type + CORS)
-            used on errors and replays. Defaults to the shared
+        headers: Factory for the base response headers (Content-Type, CORS and the security headers of
+            :func:`coa_common.response.security_headers`) used on errors and replays. Defaults to the shared
             :func:`coa_common.response.api_response` headers.
         store: Injected store (tests); otherwise built from ``IDEMPOTENCY_TABLE``.
         replay_context: Current authority included in the fingerprint. A changed restriction cannot replay an older

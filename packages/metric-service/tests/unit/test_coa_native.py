@@ -59,7 +59,7 @@ def test_a_mixed_namespace_s_coa_native_document_holds_exactly_its_graph_objects
         (lambda d: d.update(format="ossie"), "unsupported_version"),
         (lambda d: d.update(schema="urn:other:1"), "unsupported_version"),
         (lambda d: d.update(formatVersion=2), "unsupported_version"),
-        (lambda d: d.update(version="0.2.0.dev0"), "undeclared_field"),
+        (lambda d: d.update(version="0.2.0"), "undeclared_field"),
         (lambda d: d.update(bogus=1), "undeclared_field"),
     ],
     ids=["format", "schema", "formatVersion", "an-ossie-version", "unknown-key"],
@@ -143,7 +143,7 @@ def test_every_unreadable_record_is_reported_in_one_export_or_both() -> None:
     ]
     graph_bad = {
         "name": "bad",
-        "scope": {"dataset": "households"},
+        "scope": {"dataset": "housemates"},
         "body": {"sparql": "?member ?p ?o"},
         "parameters": 3,
     }
@@ -173,17 +173,17 @@ def test_other_vendors_items_on_graph_objects_round_trip() -> None:
     """An ACME item on a graph dataset or field is carried, never dropped."""
     catalog = _mixed()
     acme = [{"vendor_name": "ACME", "data": '{"tier": 1}'}]
-    catalog.carry(NS, "dataset:households", acme)
-    catalog.carry(NS, "field:households.dma", acme)
+    catalog.carry(NS, "dataset:housemates", acme)
+    catalog.carry(NS, "field:housemates.dma", acme)
     catalog.carry(NS, "dataset:orders", acme)  # relational: Ossie's to re-emit, not this document's
     doc = coa_native.export_coa_native(catalog, NS, name="tv")
     assert doc["carried"] == [
-        {"path": "dataset:households", "items": acme},
-        {"path": "field:households.dma", "items": acme},
+        {"path": "dataset:housemates", "items": acme},
+        {"path": "field:housemates.dma", "items": acme},
     ]
     target = _sources(Catalog())
     coa_native.import_coa_native(coa_native.dump(doc), target, NS, principal="R")
-    assert target.carried(NS, "dataset:households") == acme and target.carried(NS, "field:households.dma") == acme
+    assert target.carried(NS, "dataset:housemates") == acme and target.carried(NS, "field:housemates.dma") == acme
     assert coa_native.dump(coa_native.export_coa_native(target, NS, name="tv")) == coa_native.dump(doc)
 
 

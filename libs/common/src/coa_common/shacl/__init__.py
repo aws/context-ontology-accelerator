@@ -53,6 +53,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "SkipReason": ("runtime_validator", "SkipReason"),
     "ValidationOutcome": ("runtime_validator", "ValidationOutcome"),
     "group_violations": ("runtime_validator", "group_violations"),
+    "rules_applied": ("runtime_validator", "rules_applied"),
     "check_pattern": ("safety", "check_pattern"),
     "screen_shapes_graph": ("safety", "screen_shapes_graph"),
     "warm_sparql_parser": ("safety", "warm_sparql_parser"),
@@ -100,6 +101,7 @@ if TYPE_CHECKING:  # import the names statically for type checkers and IDEs only
         SkipReason,
         ValidationOutcome,
         group_violations,
+        rules_applied,
     )
     from coa_common.shacl.safety import check_pattern, screen_shapes_graph, warm_sparql_parser  # noqa: F401
     from coa_common.shacl.shape_source import ParsedShapes, S3ConstraintsTtlSource, ShapeSource  # noqa: F401

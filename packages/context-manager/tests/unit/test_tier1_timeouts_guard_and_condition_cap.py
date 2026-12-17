@@ -18,19 +18,52 @@ from coa_serve.tier1.metric_types import (
     ComposeOk,
     ComposeRefusal,
     Condition,
+    Filter,
+    FragmentMetric,
+    Join,
+    JoinOn,
+    MemberSpace,
+    MetricDefinition,
+    MetricParameter,
+    Op,
+    ParamType,
     Polarity,
     Read,
     RefusalReason,
+    Relationship,
     ResolvedCall,
 )
+from coa_serve.tier1.values import MappingValueResolver
 
-from .test_composer import _affinity_to, _call, _soccermoms
-from .test_fragment_serve import _DEFS as _FRAGMENT_DEFS
-from .test_fragment_serve import _VALUES
+from .test_composer import _affinity_to, _call, _soccerfans
 from .test_metric_read_sql import CATALOG, JAZZ
 from .test_tier1_exact_decimal_literals import _filterable_amount as _filterable_trino
 
 pytestmark = pytest.mark.unit
+
+# One fragment metric over a member space, and the values its question names.
+_FRAGMENT_DEFS = [
+    MetricDefinition(
+        metric_id="m1",
+        name="listens_to",
+        namespace="sales",
+        data_source_id="ds-1",
+        source_table="members",
+        fragment=FragmentMetric(
+            name="listens_to",
+            joins=(Join("plays", "p", (JoinOn("p.mid", "m.id"),), Relationship.ONE_TO_MANY),),
+            filters=(Filter("p.genre", Op.EQ, param="genre"),),
+            parameters={"genre": MetricParameter("genre", ParamType.ENTITY, entity_class="genre")},
+        ),
+        member_space=MemberSpace(
+            source_table="members",
+            member_key="m.id",
+            dimensions={"country": "m.country", "plan": "m.plan"},
+            subject=("members",),
+        ),
+    )
+]
+_VALUES = MappingValueResolver({"jazz": "genre", "us": "country"})
 
 _REQUEST = {
     "entity": "customer",
@@ -154,7 +187,7 @@ def test_the_guard_keeps_an_and_ed_exclusion_beside_a_positive_segment() -> None
 # --- the condition cap and COA_ALLOW_EXCLUSION hold on every path, NL included -------
 
 _NL_JAZZ = Condition(_affinity_to(), {"topic": "jazz"})
-_NL_MOMS = Condition(_soccermoms(), {})
+_NL_MOMS = Condition(_soccerfans(), {})
 
 
 def _excluded(c: Condition) -> Condition:
@@ -174,7 +207,7 @@ def test_compose_refuses_an_exclusion_when_the_flag_is_off(monkeypatch: pytest.M
 
 def test_compose_keeps_the_nl_paths_zero_and_lone_negation_shapes() -> None:
     assert isinstance(compose(_call(read=Read.COUNT)), ComposeOk)  # "how many members": every member
-    assert isinstance(compose(_call(_excluded(_NL_MOMS), read=Read.COUNT)), ComposeOk)  # "not soccer moms"
+    assert isinstance(compose(_call(_excluded(_NL_MOMS), read=Read.COUNT)), ComposeOk)  # "not soccer fans"
     assert isinstance(compose(_call(*[_NL_JAZZ] * 8, read=Read.COUNT)), ComposeOk)
 
 

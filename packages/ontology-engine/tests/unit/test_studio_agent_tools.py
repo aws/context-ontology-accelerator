@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -13,6 +15,7 @@ import httpx
 import pytest
 from botocore.exceptions import ClientError
 from coa_common.guardrail_metrics import COMPONENT_DESIGNER_MESSAGE, COMPONENT_DESIGNER_TOOLS
+from coa_ontology import governed_visibility
 from coa_ontology.studio import agent_tools, changes, changesets, checks, ops, queries, questions
 from coa_ontology.studio import draft as store
 
@@ -80,6 +83,21 @@ def test_overview_counts_top_classes_history_and_pending_change_sets(tools):
     assert overview["recentChanges"][0]["summary"] == ["Added class Supplier"]
     assert [c["summary"] for c in overview["pendingChangeSets"]] == [["Renamed Order to PO"]]
     assert tools.last_summary == "7 classes, 1 pending change set"
+
+
+def test_the_overview_of_a_turn_that_hides_the_governed_metrics_says_which_changes_there_are_not_what_they_say(tools):
+    """A change's summary lines and a pending change set's rationale may come from a turn that showed the metrics."""
+    changes.apply_change_set(NS, P, [{"op": "add_class", "label": "Supplier"}], 0, author="bob")
+    rename = [{"op": "set_label", "iri": ORDER, "label": "PO"}]
+    cs = changesets.propose(NS, P, rename, "Shorter", turn_id="t", author="a")
+    with governed_visibility.marked(governed_visibility.HIDDEN):
+        overview = _data(tools.get_overview())
+    assert overview["recentChanges"] == [
+        {"revision": 1, "kind": "apply", "source": "user"},
+        {"revision": 0, "kind": "open", "source": "user"},
+    ]
+    assert overview["pendingChangeSets"] == [{"changeSetId": cs["changeSetId"]}]
+    assert overview["pendingChangeSetCount"] == 1 and tools.last_summary == "7 classes, 1 pending change set"
 
 
 def test_find_and_get_term_read_the_current_revision(tools):
@@ -249,7 +267,9 @@ def test_run_checks_reports_the_findings_and_the_data_sections(d3_tools):
     assert set(reply["data"]) == {"tables", "metrics"}
     assert reply["structured"]["unmappedClasses"]["count"] == len(reply["structured"]["unmappedClasses"]["terms"])
     assert not reply["data"]["tables"]["truncated"] and not reply["data"]["metrics"]["truncated"]
-    assert d3_tools.last_summary == "0 errors, 0 warnings"
+    # Item and Shipment have no relationship, parent or attribute; VIP customer, Item and Shipment have no table
+    # mapping; Customer and Order have a label that differs from their table name.
+    assert d3_tools.last_summary == "0 errors, 0 warnings, 4 info"
 
 
 def test_run_checks_names_at_most_50_terms_of_each_structured_finding(d3_tools):
@@ -260,6 +280,17 @@ def test_run_checks_names_at_most_50_terms_of_each_structured_finding(d3_tools):
         reply = _data(d3_tools.run_checks())
     group = reply["structured"]["unmappedClasses"]
     assert group["count"] == 80 and len(group["terms"]) == agent_tools.MAX_TOOL_FINDINGS
+
+
+def test_run_checks_names_at_most_50_rules_of_each_kind(d3_tools):
+    many = {"count": 80, "rules": [{"ruleId": f"r-{n}", "name": f"R{n}", "terms": []} for n in range(80)]}
+    result = {"revision": 0, "instant": {"findings": [], "counts": {"error": 0, "warning": 0}, "truncated": False}}
+    rules = {"active": 80, "removed": many, "renamed": {"count": 0, "rules": []}, "error": None}
+    with patch.object(checks, "checks", return_value={**result, "structured": {}, "data": {}, "rules": rules}):
+        reply = _data(d3_tools.run_checks())
+    group = reply["rules"]["removed"]
+    assert group["count"] == 80 and len(group["rules"]) == agent_tools.MAX_TOOL_FINDINGS
+    assert d3_tools.last_summary == "0 errors, 1 warning, 0 info"
 
 
 def test_run_checks_names_at_most_50_missing_tables_columns_and_breaking_metrics(d3_tools):
@@ -284,6 +315,135 @@ def test_run_checks_names_at_most_50_missing_tables_columns_and_breaking_metrics
     assert data["tables"]["missing"] == [f'"table_{n}"' for n in range(cap)]
     assert len(data["tables"]["missingColumns"]) == len(data["metrics"]["breaking"]) == cap
     assert data["tables"]["truncated"] and data["metrics"]["truncated"]
+    # Counted before the lists are cut: the missing tables, the missing columns and the 80 metrics, a line each.
+    assert d3_tools.last_summary == "3 errors, 0 warnings, 0 info"
+
+
+_NO_TERMS = {"count": 0, "terms": []}
+_CLEAR = {
+    "unmappedClasses": _NO_TERMS,
+    "unmappedProperties": _NO_TERMS,
+    "labelDiffers": _NO_TERMS,
+    "multiTableClasses": _NO_TERMS,
+    "removedMappedClasses": _NO_TERMS,
+    "removedMappedProperties": _NO_TERMS,
+    "mapsNoTable": False,
+    "error": None,
+}
+
+
+def test_run_checks_counts_the_problems_of_every_section_in_its_summary(d3_tools):
+    """The summary counted the structural findings alone, while the Checks tab also lists what structured queries
+    cannot answer and what the comparison with the data found: it counts their lines as the tab does."""
+    result = {
+        "revision": 0,
+        "instant": {"findings": [], "counts": {"error": 0, "warning": 2, "info": 0}, "truncated": False},
+        "structured": {
+            **_CLEAR,
+            "unmappedClasses": {"count": 2, "terms": []},
+            "unmappedProperties": {"count": 1, "terms": []},
+            "labelDiffers": {"count": 1, "terms": []},
+        },
+        "data": {
+            "tables": {"checked": True, "missing": ['"orders"'], "missingColumns": [], "error": None},
+            "metrics": {"breaking": [{"metricId": "m-1", "name": "Revenue"}], "error": None},
+        },
+    }
+    with patch.object(checks, "checks", return_value=result):
+        d3_tools.run_checks()
+    # The missing table and the breaking metric; the two structural warnings and the unmapped property.
+    assert d3_tools.last_summary == "2 errors, 3 warnings, 2 info"
+
+
+def test_run_checks_counts_a_section_that_could_not_be_checked_as_a_warning(d3_tools):
+    result = {
+        "revision": 0,
+        "instant": {"findings": [], "counts": {"error": 0, "warning": 0, "info": 0}, "truncated": False},
+        "structured": {**_CLEAR, "error": checks.BASE_MAPPING_ERROR, "errorCode": "BASE_MAPPING_UNREADABLE"},
+        "data": {
+            "tables": {"error": checks.TABLES_ERROR, "errorCode": "TABLES_UNREADABLE"},
+            "metrics": {"error": checks.METRICS_ERROR, "errorCode": "METRICS_UNCHECKED"},
+        },
+    }
+    with patch.object(checks, "checks", return_value=result):
+        d3_tools.run_checks()
+    assert d3_tools.last_summary == "0 errors, 3 warnings, 0 info"
+
+
+def test_run_checks_counts_one_line_for_each_structured_group_and_one_for_metrics_the_caller_may_not_see(d3_tools):
+    """The rest of the structured-query severities, a line per group whatever its count, the hidden metrics as one
+    line, and one failed section beside a checked one."""
+    result = {
+        "revision": 0,
+        "instant": {"findings": [], "counts": {"error": 0, "warning": 0, "info": 0}, "truncated": False},
+        "structured": {
+            **_CLEAR,
+            "mapsNoTable": True,
+            "multiTableClasses": {"count": 2, "terms": []},
+            "removedMappedClasses": {"count": 1, "terms": []},
+            "removedMappedProperties": {"count": 3, "terms": []},
+            "unmappedProperties": {"count": 4, "terms": []},
+        },
+        "data": {
+            "tables": {"error": checks.TABLES_ERROR, "errorCode": "TABLES_UNREADABLE"},
+            "metrics": {"breaking": [], "hidden": True, "error": None},
+        },
+    }
+    with patch.object(checks, "checks", return_value=result):
+        d3_tools.run_checks()
+    # The hidden metrics; no table, four groups and the source catalog that could not be read.
+    assert d3_tools.last_summary == "1 error, 6 warnings, 0 info"
+
+
+# The checks results the web app's Checks tab test renders too, each with the line both write for it.
+_SUMMARY_CASES = json.loads(
+    (Path(__file__).resolve().parents[4] / "tests" / "unit" / "fixtures" / "studio-checks-summary.json").read_text()
+)["cases"]
+
+
+@pytest.mark.parametrize("case", _SUMMARY_CASES, ids=[c["name"] for c in _SUMMARY_CASES])
+def test_run_checks_summary_is_the_line_the_checks_tab_writes(case: dict, d3_tools):
+    with patch.object(checks, "checks", return_value=copy.deepcopy(case["checks"])):
+        d3_tools.run_checks()
+    assert d3_tools.last_summary == case["summary"]
+
+
+def test_run_checks_for_a_caller_who_may_not_see_the_governed_metrics_counts_them_as_one_error(d3_tools):
+    """Three metrics would break; such a caller learns that some would, not which or how many."""
+    breaking = [{"metricId": f"m-{n}", "name": f"Metric {n}", "missingClassIri": CUSTOMER} for n in range(3)]
+    with (
+        governed_visibility.marked(governed_visibility.HIDDEN),
+        patch.object(checks.version_deploy, "find_breaking_metrics", return_value=breaking),
+    ):
+        reply = _data(d3_tools.run_checks())
+    assert reply["data"]["metrics"] == {
+        "breaking": [],
+        "hidden": True,
+        "error": None,
+        "truncated": False,
+        "note": agent_tools.HIDDEN_METRICS_NOTE,
+    }
+    assert d3_tools.last_summary == "1 error, 0 warnings, 4 info"
+
+
+@pytest.mark.parametrize("count", [0, 1, 3, agent_tools.MAX_TOOL_FINDINGS + 1])
+def test_run_checks_writes_one_step_line_for_any_number_of_breaking_metrics_whoever_asks(count: int, d3_tools):
+    """The step line goes into the proposal's shared chat: the metrics that would break are one line whatever their
+    number, so a caller who may see them leaves there the line a caller who may not see them gets."""
+    breaking = [{"metricId": f"m-{n}", "name": f"Metric {n}", "missingClassIri": CUSTOMER} for n in range(count)]
+    lines, sections = [], []
+    for mark in (None, governed_visibility.HIDDEN):
+        with (
+            governed_visibility.marked(mark),
+            patch.object(checks.version_deploy, "find_breaking_metrics", return_value=breaking),
+        ):
+            sections.append(_data(d3_tools.run_checks())["data"]["metrics"])
+        lines.append(d3_tools.last_summary)
+    line = "1 error, 0 warnings, 4 info" if count else "0 errors, 0 warnings, 4 info"
+    assert lines == [line, line]
+    # The list such a caller gets is emptied before it is cut, so whether it was cut does not tell either.
+    hidden = sections[1]
+    assert hidden["breaking"] == [] and hidden["truncated"] is False and hidden.get("hidden", False) is (count > 0)
 
 
 def test_run_query_returns_the_first_rows_and_announces_the_query(d3_tools, neptune, ran):
@@ -359,6 +519,20 @@ def test_an_expressible_verdict_whose_query_returns_rows_is_stored_as_answerable
     assert _data(d3_tools.check_question("q-1", "expressible", "ASK { ?s ?p ?o }", ""))["stored"] == "answerable"
 
 
+def test_check_question_keeps_that_the_query_matched_more_rows_than_it_returns(d3_tools, neptune):
+    """1,001 rows came back from a LIMIT 1001: the check is stored at the 1,000-row cap and says it was cut."""
+    questions.put_question(NS, "q-1", "Which classes are there?", None, author="alice")
+    neptune.answer = _select_rows(queries.MAX_ROWS + 1)
+    _data(d3_tools.check_question("q-1", "answerable", QUESTION_QUERY, ""))
+    last = questions.get_question(NS, "q-1")["lastCheck"]
+    assert last["rowCount"] == queries.MAX_ROWS and last["truncated"] is True
+
+    # A query that returned every row it matched keeps no truncated.
+    neptune.answer = _select_rows(queries.MAX_ROWS)
+    _data(d3_tools.check_question("q-1", "answerable", QUESTION_QUERY, ""))
+    assert "truncated" not in questions.get_question(NS, "q-1")["lastCheck"]
+
+
 def test_a_false_ask_is_no_answer(d3_tools, neptune):
     questions.put_question(NS, "q-1", "Is there any order?", None, author="alice")
     neptune.answer = httpx.Response(200, json={"boolean": False})
@@ -388,6 +562,130 @@ def test_a_question_check_turn_records_a_verdict_on_its_own_question_only(propos
     assert "q-1" in reply["error"] and tools.last_summary.startswith("error: ")
     assert questions.get_question(NS, "q-2")["lastCheck"] is None
     assert _data(tools.check_question("q-1", "not_expressible", None, ""))["stored"] == "not_expressible"
+
+
+def _suggesting(shown: list[list[dict]]) -> agent_tools.TurnTools:
+    return agent_tools.TurnTools(
+        NS, P, turn_id="t-1", author="a", on_change_set=lambda cs: None, on_suggestions=shown.append
+    )
+
+
+def test_suggested_questions_are_shown_and_none_is_saved():
+    shown: list[list[dict]] = []
+    tools = _suggesting(shown)
+    reply = _data(
+        tools.suggest_questions(
+            [
+                {"text": "  Which customers placed an order?  ", "expectation": "Customer names"},
+                {"text": "What is the total of each order?", "expectation": ""},
+                {"text": "Which items does each order hold?"},
+            ]
+        )
+    )
+    assert shown == [
+        [
+            {"text": "Which customers placed an order?", "expectation": "Customer names"},
+            {"text": "What is the total of each order?"},
+            {"text": "Which items does each order hold?"},
+        ]
+    ]
+    assert reply["suggested"] == 3 and "leftOut" not in reply and tools.last_summary == "suggested 3 questions"
+    assert tools.suggested == shown[0]
+    assert questions.list_questions(NS, limit=50)["questions"] == []
+
+
+def test_a_suggestion_the_namespace_has_or_that_repeats_another_is_left_out():
+    questions.put_question(NS, "q-1", "Which customers placed an order?", None, author="bob")
+    shown: list[list[dict]] = []
+    reply = _data(
+        _suggesting(shown).suggest_questions(
+            [
+                {"text": "which  customers placed an ORDER"},
+                {"text": "What is the total of each order?"},
+                {"text": "What is the total of each order ?"},
+            ]
+        )
+    )
+    assert shown == [[{"text": "What is the total of each order?"}]]
+    assert reply["suggested"] == 1
+    assert reply["leftOut"] == {"repeats": ["which  customers placed an ORDER", "What is the total of each order ?"]}
+
+
+def test_suggestions_are_cut_to_the_room_the_namespace_has_left():
+    with patch.object(questions, "MAX_QUESTIONS", 2):
+        questions.put_question(NS, "q-1", "Which customers placed an order?", None, author="bob")
+        shown: list[list[dict]] = []
+        reply = _data(_suggesting(shown).suggest_questions([{"text": "Q one?"}, {"text": "Q two?"}]))
+        assert shown == [[{"text": "Q one?"}]]
+        assert reply["leftOut"] == {"noRoom": 1}
+        questions.put_question(NS, "q-2", "Q one?", None, author="bob")
+        tools = _suggesting(shown)
+        full = _data(tools.suggest_questions([{"text": "Q three?"}]))
+    assert "the most it can" in full["error"] and len(shown) == 1
+    assert tools.full and tools.suggested == []
+
+
+def test_a_suggestion_that_differs_from_a_held_question_only_in_character_width_is_a_repeat():
+    """Japanese input methods write full-width digits, Latin letters and question marks."""
+    questions.put_question(NS, "q-1", "２０２４年のＡＢＣ売上は？", None, author="bob")
+    shown: list[list[dict]] = []
+    asked = [{"text": "2024年のabc売上は?"}, {"text": "地域ごとの売上は？"}]
+    reply = _data(_suggesting(shown).suggest_questions(asked))
+    assert reply["leftOut"] == {"repeats": ["2024年のabc売上は?"]}
+    assert shown == [[{"text": "地域ごとの売上は？"}]]
+
+
+def test_questions_whose_event_could_not_be_written_can_be_suggested_again():
+    """A failed write of the chat event left nothing shown, yet the retry was refused as suggested already."""
+    events: list[list[dict]] = []
+
+    def write(suggested: list[dict]) -> None:
+        if not events:
+            events.append([])
+            raise ClientError({"Error": {"Code": "SlowDown", "Message": "slow down"}}, "PutObject")
+        events.append(suggested)
+
+    tools = agent_tools.TurnTools(NS, P, turn_id="t-1", author="a", on_change_set=lambda cs: None, on_suggestions=write)
+    asked = [{"text": "Which customers placed an order?"}]
+    assert _data(tools.suggest_questions(asked)) == {"error": agent_tools.TOOL_FAILED}
+    assert tools.suggested == []
+    assert _data(tools.suggest_questions(asked))["suggested"] == 1
+    assert events[-1] == asked and tools.suggested == asked
+
+
+@pytest.mark.parametrize(
+    "suggested, error",
+    [
+        ([], "suggest_questions takes 1 to 5 questions."),
+        ([{"text": f"Q{i}?"} for i in range(6)], "suggest_questions takes 1 to 5 questions."),
+        ("Which orders?", "suggest_questions takes 1 to 5 questions."),
+        (["Which orders?"], 'Question 1 is not of the form {"text": ..., "expectation"?: ...}.'),
+        ([{"text": "Q?"}, {"text": "   "}], "Question 2: A question is 1-1000 characters"),
+        ([{"text": "x" * 1001}], "Question 1: A question is 1-1000 characters"),
+        ([{"text": "Q?", "expectation": "x" * 501}], "Question 1: An expectation is at most 500 characters"),
+        ([{"text": "Q?", "expectation": 3}], "Question 1: its expectation is not text."),
+    ],
+)
+def test_suggestions_outside_a_question_s_limits_show_nothing(suggested, error):
+    shown: list[list[dict]] = []
+    tools = _suggesting(shown)
+    assert _data(tools.suggest_questions(suggested))["error"] == error
+    assert shown == [] and tools.suggested == []
+
+
+def test_questions_are_suggested_once_a_turn():
+    shown: list[list[dict]] = []
+    tools = _suggesting(shown)
+    tools.suggest_questions([{"text": "Which customers placed an order?"}])
+    again = _data(tools.suggest_questions([{"text": "What is the total of each order?"}]))
+    assert "already" in again["error"] and len(shown) == 1
+
+
+def test_every_suggestion_the_namespace_has_already_shows_nothing():
+    questions.put_question(NS, "q-1", "Which customers placed an order?", None, author="bob")
+    shown: list[list[dict]] = []
+    reply = _data(_suggesting(shown).suggest_questions([{"text": "Which customers placed an order"}]))
+    assert reply["error"] == "Each of these questions is one the namespace has already." and shown == []
 
 
 def test_an_unexpected_failure_is_a_fixed_tool_error_and_is_logged(tools, caplog):
@@ -421,6 +719,47 @@ def test_not_expressible_needs_no_query(d3_tools, neptune, ran):
     assert reply["stored"] == "not_expressible" and ran == [] and neptune.posts == []
     last = questions.get_question(NS, "q-1")["lastCheck"]
     assert last["status"] == "not_expressible" and last["query"] is None and last["revision"] == 0
+
+
+SUPPLIER = [{"op": "add_class", "label": "Supplier"}]
+
+
+def test_a_not_expressible_verdict_keeps_the_change_set_its_turn_proposed_before_it(d3_tools, neptune):
+    questions.put_question(NS, "q-1", "Which suppliers ship late?", None, author="alice")
+    first = _data(d3_tools.propose_changes(SUPPLIER, "Contracts name suppliers"))["changeSetId"]
+    second = _data(d3_tools.propose_changes([*SUPPLIER, {"op": "add_class", "label": "Shipment"}], "And shipments"))
+    d3_tools.check_question("q-1", "not_expressible", None, "No Supplier class.")
+    assert questions.get_question(NS, "q-1")["lastCheck"]["changeSetId"] == second["changeSetId"] != first
+
+
+def test_a_change_set_proposed_after_a_not_expressible_verdict_is_the_one_it_suggests(d3_tools, neptune):
+    questions.put_question(NS, "q-1", "Which suppliers ship late?", None, author="alice")
+    d3_tools.check_question("q-1", "not_expressible", None, "No Supplier class.")
+    assert "changeSetId" not in questions.get_question(NS, "q-1")["lastCheck"]
+    for label in ("Supplier", "Vendor"):
+        proposed = _data(d3_tools.propose_changes([{"op": "add_class", "label": label}], "Contracts name them"))
+        assert questions.get_question(NS, "q-1")["lastCheck"]["changeSetId"] == proposed["changeSetId"]
+
+
+def test_a_verdict_that_is_not_not_expressible_suggests_no_change_set(d3_tools, neptune):
+    questions.put_question(NS, "q-1", "Which classes are there?", None, author="alice")
+    d3_tools.check_question("q-1", "not_expressible", None, "No class yet.")
+    neptune.answer = _select_rows(2)
+    d3_tools.check_question("q-1", "answerable", QUESTION_QUERY, "Two classes.")
+    d3_tools.propose_changes(SUPPLIER, "Contracts name suppliers")
+    last = questions.get_question(NS, "q-1")["lastCheck"]
+    assert last["status"] == "answerable" and "changeSetId" not in last
+
+
+def test_a_change_set_whose_link_fails_is_still_proposed(d3_tools, neptune, proposed, caplog):
+    questions.put_question(NS, "q-1", "Which suppliers ship late?", None, author="alice")
+    d3_tools.check_question("q-1", "not_expressible", None, "No Supplier class.")
+    error = ClientError({"Error": {"Code": "ProvisionedThroughputExceededException", "Message": "slow"}}, "UpdateItem")
+    with patch.object(agent_tools.questions, "link_change_set", side_effect=error):
+        reply = _data(d3_tools.propose_changes(SUPPLIER, "Contracts name suppliers"))
+    assert reply["status"] == "pending" and [cs["changeSetId"] for cs in proposed] == [reply["changeSetId"]]
+    assert "changeSetId" not in questions.get_question(NS, "q-1")["lastCheck"]
+    assert any("was not linked to question q-1" in r.getMessage() for r in caplog.records)
 
 
 def test_the_overview_lists_the_lexical_labels(d3_tools):
@@ -667,7 +1006,6 @@ def test_a_screen_that_fails_open_counts_an_error_decision(bedrock, failure):
         {"Name": "Component", "Value": COMPONENT_DESIGNER_TOOLS},
         {"Name": "Decision", "Value": agent_tools.DECISION_ERROR},
     ]
-    assert agent_tools.DECISION_ERROR == "ERROR"
     assert "GuardrailBlocked" not in {m["MetricName"] for m in failed.kwargs["MetricData"]}
     assert {c.args for c in bedrock.metrics_client.call_args_list} == {("eu-west-1",)}  # the screen's region
 

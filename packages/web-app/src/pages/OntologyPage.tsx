@@ -31,12 +31,15 @@ import Box from "@cloudscape-design/components/box";
 import Link from "@cloudscape-design/components/link";
 import Popover from "@cloudscape-design/components/popover";
 import { formatTimestamp } from "@utils/helpers";
+import { formatCloudscapeTimestamp } from "@utils/timestamps";
 import { LIST_ALL_MAX_PAGES } from "@utils/pagination";
 import {
   PROPOSAL_AWAITING_REVIEW_STATUSES,
   proposalBlocksNewInduction,
   proposalScopeSortKey,
   proposalSourceTypeLabel,
+  proposalStatusIndicator,
+  proposalStatusLabel,
 } from "./ontology/induce/helpers";
 import {
   listFoundationalOntologies,
@@ -1196,40 +1199,20 @@ const PROPOSAL_STATUS_MESSAGES: Record<string, AppMessage> = {
   cancelled: "cancelled",
 };
 
-/** StatusIndicator type + label for a proposal's status, as shown in the
- * Proposals list. ``inducing`` is the trigger-time in-progress stub; ``failed`` is
- * a worker-failed induction; ``embeddings_sync`` is the accept-phase embedding backfill. */
-export function proposalStatusDisplay(status: string): {
-  type: "success" | "error" | "in-progress" | "pending";
-  label: string;
-} {
-  if (status === "accepted") return { type: "success", label: "accepted" };
-  // ``accept_failed``: an accept whose pipeline step exhausted its retries.
-  // Surfaced as an error (not pending) so it's visibly distinct from a fresh
-  // proposal; ``accept_error`` on the proposal carries the failing step. The
-  // proposal remains re-acceptable.
-  if (status === "accept_failed")
-    return { type: "error", label: "accept failed" };
-  if (status === "rejected" || status === "failed")
-    return { type: "error", label: status };
-  if (
-    status === "inducing" ||
-    status === "accepting" ||
-    status === "embeddings_sync"
-  ) {
-    const label =
-      status === "inducing"
-        ? "Inducing…"
-        : status === "embeddings_sync"
-          ? "Syncing embeddings…"
-          : status;
-    return { type: "in-progress", label };
-  }
-  return { type: "pending", label: status };
+/** The word for a proposal's status in a sentence (proposalStatusText); the
+ * Proposals list and the proposal page show proposalStatusIndicator instead.
+ * ``inducing`` is the trigger-time stub, ``embeddings_sync`` the accept-phase
+ * embedding backfill, and ``accept_failed`` an accept whose pipeline step
+ * exhausted its retries. */
+export function proposalStatusDisplay(status: string): { label: string } {
+  if (status === "accept_failed") return { label: "accept failed" };
+  if (status === "inducing") return { label: "Inducing…" };
+  if (status === "embeddings_sync") return { label: "Syncing embeddings…" };
+  return { label: status };
 }
 
-/** A proposal's status as the Proposals list words it, in the reader's
- * language; a status this console does not know is shown as it is. */
+/** A proposal's status as a sentence words it, in the reader's language; a
+ * status this console does not know is shown as it is. */
 export function proposalStatusText(status: string, t: AppTranslate): string {
   const { label } = proposalStatusDisplay(status);
   return Object.prototype.hasOwnProperty.call(PROPOSAL_STATUS_MESSAGES, label)
@@ -1727,7 +1710,10 @@ function OntologiesTab({
               const deleteFailed = isDeleting && !!e.deleteError;
               // Mirror the backend guard: a non-induced ontology can't be deleted
               // while induced ontologies are grounded against it (the API returns 409).
+              // A failed delete is offered again: the API finishes one that already
+              // dropped the graph, and refuses one that had not.
               const blockedByInduced =
+                !isDeleting &&
                 ontologyTypeGroup(e.ontologyType) !== "induced" &&
                 inducedOntologies.length > 0;
               const deleteButton = (
@@ -2003,15 +1989,12 @@ function ProposalsTab({
         {
           id: "status",
           header: t("Status"),
-          sortingField: "status",
-          cell: (e) => {
-            const { type } = proposalStatusDisplay(e.status);
-            return (
-              <StatusIndicator type={type}>
-                {proposalStatusText(e.status, t)}
-              </StatusIndicator>
-            );
-          },
+          // As the proposal page words it, and in the order of those words.
+          sortingComparator: (a, b) =>
+            proposalStatusLabel(a.status, t).localeCompare(
+              proposalStatusLabel(b.status, t),
+            ),
+          cell: (e) => proposalStatusIndicator(e.status, t),
         },
         {
           id: "type",
@@ -2054,7 +2037,7 @@ function ProposalsTab({
           id: "created",
           header: t("Created"),
           sortingField: "created_at",
-          cell: (e) => formatTimestamp(e.created_at, locale),
+          cell: (e) => formatCloudscapeTimestamp(e.created_at, locale),
         },
       ]}
       empty={<Box textAlign="center">{t("No proposals yet.")}</Box>}

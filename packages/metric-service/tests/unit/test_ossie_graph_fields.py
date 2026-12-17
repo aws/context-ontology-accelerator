@@ -25,9 +25,9 @@ from .governed_fixtures import _mixed_catalog as _mixed
 
 pytestmark = pytest.mark.unit
 
-GRAPH_DATASETS = {"events", "households", "shows", "viewers"}
+GRAPH_DATASETS = {"events", "housemates", "shows", "viewers"}
 
-GRAPH_NAMES = (*GRAPH_DATASETS, "household", "watched_genre", "avg_minutes", "total_minutes", "events_to_shows")
+GRAPH_NAMES = (*GRAPH_DATASETS, "housemate", "watched_genre", "avg_minutes", "total_minutes", "events_to_shows")
 
 
 def test_the_ossie_document_holds_no_graph_object_anywhere() -> None:
@@ -48,7 +48,7 @@ def test_each_graph_object_is_a_graph_source_loss_naming_the_coa_native_format()
         if d.name in GRAPH_DATASETS
         for f in d.fields
     }
-    expected = {(f"dataset:{n}", "dataset") for n in GRAPH_DATASETS} | {("entity:household", "entity")} | fields
+    expected = {(f"dataset:{n}", "dataset") for n in GRAPH_DATASETS} | {("entity:housemate", "entity")} | fields
     expected |= {
         ("metric:avg_minutes", "metric"),
         ("metric:total_minutes", "metric"),
@@ -56,7 +56,7 @@ def test_each_graph_object_is_a_graph_source_loss_naming_the_coa_native_format()
     }
     expected |= {
         (f"relationship:{r}", "relationship")
-        for r in ("events_to_households", "events_to_shows", "viewers_to_households")
+        for r in ("events_to_housemates", "events_to_shows", "viewers_to_housemates")
     }
     assert graph == expected
     assert all("coa-native" in e["message"] for e in report["losses"] if e["reason"] == "graph_source")

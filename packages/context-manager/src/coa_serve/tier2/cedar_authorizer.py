@@ -133,6 +133,10 @@ class CedarAuthorizer(Protocol):
         """Return whether the principal holds ``viewOntology`` on ``namespace``."""
         ...
 
+    def can_read_metrics(self, *, namespace: str, profile: dict[str, Any]) -> bool:
+        """Return whether the principal holds ``readMetric`` on the namespace's metrics (the EvaluateMetrics route)."""
+        ...
+
 
 class NullCedarAuthorizer:
     """Opt-out authorizer — allow-all at the Cedar-policy layer.
@@ -167,6 +171,15 @@ class NullCedarAuthorizer:
         logger.debug("cedar_view_ontology_noop_withheld", namespace=namespace)
         return False
 
+    def can_read_metrics(self, *, namespace: str, profile: dict[str, Any]) -> bool:
+        """Deny: ``readMetric`` is the only check in front of a direct metric-Lambda call, so no policy layer is no go.
+
+        ``authorize`` allows under the opt-out because the firewall's structural checks still bite; a direct call has
+        no such second layer (API Gateway's authorizer is not in the path), so it never opens with Cedar disabled.
+        """
+        logger.warning("cedar_read_metrics_denied_cedar_disabled", namespace=namespace)
+        return False
+
 
 # Profile keys carrying the principal's resolved auth context. These mirror what
 # the control-plane authorizer resolves/forwards (see authorization/handler.py
@@ -182,7 +195,9 @@ _QUERY_ACTION = "query"
 # A schema-blind role (data-analyst) is denied both while keeping viewNamespace.
 _VIEW_SOURCE_ACTION = "viewSource"
 _VIEW_ONTOLOGY_ACTION = "viewOntology"
+_READ_METRIC_ACTION = "readMetric"
 _NAMESPACE_RESOURCE = "Namespace"
+_METRIC_RESOURCE = "Metric"
 
 
 @lru_cache(maxsize=1)
@@ -482,6 +497,23 @@ class RealCedarAuthorizer:
             allow_no_roles_bypass=False,
         ).allowed
 
+    def can_read_metrics(self, *, namespace: str, profile: dict[str, Any]) -> bool:
+        """Whether the principal holds ``readMetric`` on the namespace's ``Metric`` resource.
+
+        The right the control-plane authorizer requires of ``POST .../evaluate-metrics`` (and its compile and catalog
+        reads). The direct metric-Lambda transport has no authorizer in front of it, so serve asks the same question
+        here. It never fails open: a caller with no resolved roles is denied even when ``SCL_CEDAR_FAIL_OPEN_NO_ROLES``
+        opts the query gate in, because the route would deny that caller.
+        """
+        return self._evaluate_action(
+            action=_READ_METRIC_ACTION,
+            namespace=namespace,
+            profile=profile,
+            deny_reason="not permitted to read metrics in this namespace",
+            allow_no_roles_bypass=False,
+            resource_type=_METRIC_RESOURCE,
+        ).allowed
+
     def _evaluate_action(
         self,
         *,
@@ -490,6 +522,7 @@ class RealCedarAuthorizer:
         profile: dict[str, Any],
         deny_reason: str,
         allow_no_roles_bypass: bool = True,
+        resource_type: str = _NAMESPACE_RESOURCE,
     ) -> CedarDecision:
         """Evaluate ``action`` on ``namespace`` for the principal in ``profile``."""
         profile = profile or {}
@@ -539,7 +572,7 @@ class RealCedarAuthorizer:
                 policies=policies,
                 user_id=user_id,
                 action=action,
-                resource_type=_NAMESPACE_RESOURCE,
+                resource_type=resource_type,
                 resource_id=namespace,
                 global_roles=global_roles,
                 resource_roles=resource_roles,

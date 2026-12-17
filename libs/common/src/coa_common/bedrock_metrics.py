@@ -33,44 +33,71 @@ METRICS_NAMESPACE = "COA/Ontology"
 
 _STAGE_RERANK = "rerank"
 
-# ponytail: hardcoded prices mirror enrichment_metrics.py; confirm vs AWS pricing page
-# USD cost per single token, keyed by Bedrock model id (input/output priced separately).
+# USD cost per single token, keyed by the Bedrock model id WITHOUT its
+# inference-profile prefix (input/output priced separately). Claude and Cohere
+# rates were read from the AWS Price List API (AmazonBedrockFoundationModels,
+# on-demand) on 2026-11-05; each was the same in us-east-1, us-west-2,
+# ap-northeast-1 and eu-west-1. Prices drift — re-read them from the Price List
+# when AWS changes Bedrock pricing. infra/lib/utils/bedrock-prices.ts keeps the
+# dashboard's copy, and infra/test/utils/bedrock-prices.test.ts fails when the
+# two disagree.
+#
+# "input"/"output" are the "Standard" usage type, billed for geographic
+# profiles (us./eu./apac./jp./...) and bare in-region ids. "global_input"/
+# "global_output" are "Standard, Global", billed for global. profiles (about 10%
+# lower, https://docs.aws.amazon.com/bedrock/latest/userguide/cross-region-inference.html).
+# A model with no global rate is priced at its listed rate under global. too.
 _PRICING: dict[str, dict[str, float]] = {
-    "us.anthropic.claude-haiku-4-5-20251001-v1:0": {
-        "input": 1.00 / 1_000_000,
-        "output": 5.00 / 1_000_000,
+    # Claude Haiku 4.5, effective 2026-09-01: *_InputTokenCount /
+    # *_OutputTokenCount ("Regional") and *_InputTokenCount_Global /
+    # *_OutputTokenCount_Global.
+    "anthropic.claude-haiku-4-5-20251001-v1:0": {
+        "input": 1.10 / 1_000_000,
+        "output": 5.50 / 1_000_000,
+        "global_input": 1.00 / 1_000_000,
+        "global_output": 5.00 / 1_000_000,
     },
-    "us.anthropic.claude-haiku-5-5": {
-        # Standard on-demand rate, US (us-east), confirmed against the AWS
-        # Bedrock pricing page on 2026-11-05. Prices drift — re-check periodically.
+    # Claude Haiku 5.5 (the serve query router's default): Standard on-demand
+    # rate, US, confirmed against the AWS Bedrock pricing page on 2026-11-05.
+    # No global rate is recorded, so global. ids are priced at this rate too.
+    "anthropic.claude-haiku-5-5": {
         "input": 0.10 / 1_000_000,
         "output": 0.50 / 1_000_000,
     },
-    "us.anthropic.claude-sonnet-4-6": {
-        "input": 3.00 / 1_000_000,
-        "output": 15.00 / 1_000_000,
+    # Claude Sonnet 4.6, effective 2026-09-01: *_InputTokenCount /
+    # *_OutputTokenCount ("Regional CRIS") and *_InputTokenCount_Global /
+    # *_OutputTokenCount_Global.
+    "anthropic.claude-sonnet-4-6": {
+        "input": 3.30 / 1_000_000,
+        "output": 16.50 / 1_000_000,
+        "global_input": 3.00 / 1_000_000,
+        "global_output": 15.00 / 1_000_000,
     },
-    "us.anthropic.claude-sonnet-5": {
-        # Promotional pricing through 2026-08-31; standard is $3/$15 per 1M tokens.
-        "input": 2.00 / 1_000_000,
-        "output": 10.00 / 1_000_000,
+    # Claude Sonnet 5, effective 2026-09-01: *_input_tokens_standard /
+    # *_output_tokens_standard and *_input_tokens_global_standard /
+    # *_output_tokens_global_standard.
+    "anthropic.claude-sonnet-5": {
+        "input": 2.20 / 1_000_000,
+        "output": 11.00 / 1_000_000,
+        "global_input": 2.00 / 1_000_000,
+        "global_output": 10.00 / 1_000_000,
     },
     # Embedding models bill on INPUT tokens only (no generated output).
-    # ponytail: embed input-only pricing; confirm vs AWS pricing page
-    "us.cohere.embed-v4:0": {
-        "input": 0.10 / 1_000_000,
+    # Cohere Embed v4, effective 2026-07-01: *_InputTokenCount.
+    "cohere.embed-v4:0": {
+        "input": 0.12 / 1_000_000,
         "output": 0.0,
     },
+    # Titan Text Embeddings V2 (AmazonBedrock, us-east-1), effective 2026-10-01:
+    # USE1-TitanEmbeddingV2-Text-input-tokens.
     "amazon.titan-embed-text-v2:0": {
         "input": 0.02 / 1_000_000,
         "output": 0.0,
     },
-    # Amazon Nova text models. Rates read from the AWS Price List API
-    # (AmazonBedrock / us-east-1, on-demand "*-input-tokens" / "*-output-tokens"
-    # usage types, price-list version 20260723233555) on 2026-07-29. Keyed by the
-    # BARE model id; the cross-region inference-profile form ("us.amazon.nova-*")
-    # resolves through the per-variant family entries below. Prices drift — re-check
-    # against the pricing API periodically.
+    # Amazon Nova text models (AmazonBedrock, us-east-1), effective 2026-10-01:
+    # on-demand "*-input-tokens" / "*-output-tokens" usage types, e.g.
+    # USE1-NovaLite-input-tokens. First read on 2026-07-29 and unchanged on
+    # 2026-11-05.
     "amazon.nova-lite-v1:0": {
         "input": 0.06 / 1_000_000,
         "output": 0.24 / 1_000_000,
@@ -90,9 +117,9 @@ _PRICING: dict[str, dict[str, float]] = {
 # the same dict objects as _PRICING so the rates are never duplicated. Cohere embed is the
 # embed default because it is the primary embedding model in this stack.
 _PRICING_FAMILY: dict[str, dict[str, float]] = {
-    "sonnet": _PRICING["us.anthropic.claude-sonnet-5"],
-    "haiku": _PRICING["us.anthropic.claude-haiku-4-5-20251001-v1:0"],
-    "embed": _PRICING["us.cohere.embed-v4:0"],
+    "sonnet": _PRICING["anthropic.claude-sonnet-5"],
+    "haiku": _PRICING["anthropic.claude-haiku-4-5-20251001-v1:0"],
+    "embed": _PRICING["cohere.embed-v4:0"],
     # Nova families are per-variant (rates differ ~40x across the line, so a single
     # "nova" key would badly misprice). Premier is listed before Pro so the more
     # specific id wins regardless of substring subtleties. Deliberately no bare
@@ -104,26 +131,43 @@ _PRICING_FAMILY: dict[str, dict[str, float]] = {
 }
 
 
+# Inference-profile prefixes Bedrock publishes (mirrors KNOWN_GEO_PREFIXES in
+# infra/lib/utils/model-region.ts). Stripped before the _PRICING lookup.
+# An ARN is reduced to its resource id (the part after the last "/") first, so
+# an inference-profile ARN is priced like the profile id it names.
+_PROFILE_PREFIXES = frozenset({"us", "eu", "apac", "jp", "au", "ca", "us-gov", "global"})
+
+
 def cost_for(model_id: str, input_tokens: int, output_tokens: int) -> float:
     """Return the USD cost for a single Bedrock call.
 
-    Exact model ids are priced from :data:`_PRICING`. An unknown id falls back to
-    a family-prefix match (sonnet/haiku/embed) so a model-version bump prices
-    reasonably instead of silently zeroing out. Only a genuinely unrecognised id
-    costs 0.0 (a warning is logged) — the caller should still accumulate the
-    token counts so they are not silently lost.
+    The inference-profile prefix is stripped and the base model id is priced
+    from :data:`_PRICING`, at the global rate when the prefix is ``global.``.
+    An unknown id falls back to a family-prefix match (sonnet/haiku/embed) so a
+    model-version bump prices reasonably instead of silently zeroing out. Only
+    a genuinely unrecognised id costs 0.0 (a warning is logged) — the caller
+    should still accumulate the token counts so they are not silently lost.
     """
-    pricing = _PRICING.get(model_id)
+    # Lower-case and drop an ARN's path so the lookup sees the plain model or profile id.
+    resource_id = model_id.rsplit("/", 1)[-1].lower()
+    prefix, _, base_model_id = resource_id.partition(".")
+    if prefix not in _PROFILE_PREFIXES:
+        base_model_id = resource_id
+    pricing = _PRICING.get(base_model_id)
     if pricing is None:
-        model_id_lower = model_id.lower()
         for family, family_pricing in _PRICING_FAMILY.items():
-            if family in model_id_lower:
+            if family in resource_id:
                 pricing = family_pricing
                 break
     if pricing is None:
         logger.warning("bedrock_metrics_unknown_model_id", model_id=model_id)
         return 0.0
-    return (input_tokens * pricing["input"]) + (output_tokens * pricing["output"])
+    if prefix == "global":
+        input_rate = pricing.get("global_input", pricing["input"])
+        output_rate = pricing.get("global_output", pricing["output"])
+    else:
+        input_rate, output_rate = pricing["input"], pricing["output"]
+    return (input_tokens * input_rate) + (output_tokens * output_rate)
 
 
 class CostTracker:

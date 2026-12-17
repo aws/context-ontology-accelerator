@@ -25,7 +25,7 @@ const RECORD = {
 };
 
 const OSSIE = {
-  version: "0.2.0.dev0",
+  version: "0.2.0",
   name: "GOLDEN",
   datasets: [
     {
@@ -96,8 +96,8 @@ describe("reading a pasted definition", () => {
     });
     const entity = {
       kind: "entity",
-      key: "household",
-      document: { name: "household" },
+      key: "housemate",
+      document: { name: "housemate" },
     };
     const file = {
       format: "coa-native-governed-model",
@@ -124,14 +124,144 @@ describe("reading a pasted definition", () => {
     });
   });
 
-  it.each(["0.2.0", "0.2.5", "0.2.3rc1"])(
-    "reads an Ossie %s file's metric as it reads a 0.2.0.dev0 file's",
+  it.each(["0.2.0.dev0", "0.2.5", "0.2.3rc1"])(
+    "reads an Ossie %s file's metric as it reads a 0.2.0 file's",
     (version) => {
       expect(readDefinition(JSON.stringify({ ...OSSIE, version }))).toEqual(
         readDefinition(JSON.stringify(OSSIE)),
       );
     },
   );
+
+  describe("a parameterized metric in COA's own Ossie export", () => {
+    const fragmentRecord = {
+      name: "big_spenders",
+      description: "Customers whose total spending exceeds the chosen amount.",
+      dataSourceId: "shop_sales",
+      sourceTable: "customers",
+      aiContext: { synonyms: ["spent", "big spenders"] },
+      fragment: {
+        memberKey: "c.customer_id",
+        subject: ["customer", "customers"],
+        dimensions: { city: "c.city" },
+        filters: [{ column: "t.total_amount", op: "gt", param: "min_total" }],
+        parameters: [{ name: "min_total", type: "number", default: "100" }],
+        presets: { vip: { min_total: "500" } },
+      },
+    };
+    const exported = (record: unknown, name = "big_spenders") => ({
+      ...OSSIE,
+      datasets: [
+        { ...OSSIE.datasets[0], name: "customers", source: "shop.customers" },
+      ],
+      metrics: [
+        {
+          name,
+          description: fragmentRecord.description,
+          expression: {
+            dialects: [
+              {
+                dialect: "ANSI_SQL",
+                expression: "COUNT(DISTINCT customers.customer_id)",
+              },
+            ],
+          },
+          custom_extensions: [
+            {
+              vendor_name: "COA",
+              data: JSON.stringify({ fragmentMetric: JSON.stringify(record) }),
+            },
+          ],
+        },
+      ],
+    });
+
+    const { dataSourceId: _exportingSource, ...portable } = fragmentRecord;
+    const carrying = (entry: unknown) => {
+      const file = exported(fragmentRecord);
+      file.metrics[0].custom_extensions = [
+        { vendor_name: "COA", data: JSON.stringify({ fragmentMetric: entry }) },
+      ];
+      return file;
+    };
+
+    it("fills the form with the whole parameterized metric, not an unfiltered count", () => {
+      expect(readDefinition(JSON.stringify(exported(fragmentRecord)))).toEqual({
+        kind: "record",
+        record: portable,
+      });
+    });
+
+    it("leaves the data source for the user to pick: the export's is the exporting namespace's", () => {
+      const read = readDefinition(JSON.stringify(exported(fragmentRecord)));
+      expect(read.kind === "record" && "dataSourceId" in read.record).toBe(
+        false,
+      );
+    });
+
+    it("reads an entry that is already an object as one that is a JSON string", () => {
+      expect(readDefinition(JSON.stringify(carrying(fragmentRecord)))).toEqual({
+        kind: "record",
+        record: portable,
+      });
+    });
+
+    it("fills the form from one Ossie metric copied out of the export", () => {
+      const metric = exported(fragmentRecord).metrics[0];
+      expect(readDefinition(JSON.stringify(metric))).toEqual({
+        kind: "record",
+        record: portable,
+      });
+    });
+
+    it("refuses a carried record with a field the form does not know, and never falls back to the count", () => {
+      const read = readDefinition(
+        JSON.stringify(
+          carrying(JSON.stringify({ ...fragmentRecord, id: "m-1" })),
+        ),
+      );
+      expect(read.kind).toBe("error");
+      expect(JSON.stringify(read)).not.toContain("COUNT(DISTINCT");
+    });
+
+    it("keeps the name the file gives the metric", () => {
+      const read = readDefinition(
+        JSON.stringify(exported(fragmentRecord, "big_spenders_copy")),
+      );
+      expect(read).toMatchObject({
+        kind: "record",
+        record: { name: "big_spenders_copy" },
+      });
+    });
+
+    it.each([
+      ["is not JSON", "{not json"],
+      ["has no fragment", JSON.stringify({ name: "big_spenders" })],
+      [
+        "has a fragment that is not an object",
+        JSON.stringify({ name: "x", fragment: "x" }),
+      ],
+      ["is null", null],
+      ["is a number", 7],
+    ])(
+      "refuses a fragmentMetric entry that %s, rather than filling a count",
+      (_why, entry) => {
+        const file = exported(fragmentRecord);
+        file.metrics[0].custom_extensions = [
+          {
+            vendor_name: "COA",
+            data: JSON.stringify({ fragmentMetric: entry }),
+          },
+        ];
+        expect(readDefinition(JSON.stringify(file))).toMatchObject({
+          kind: "error",
+          message:
+            "The Ossie metric {name} carries a parameterized metric the console cannot read. Use Import instead.",
+          values: { name: "big_spenders" },
+        });
+      },
+    );
+  });
 
   it("reads an Ossie 0.2.0 file in YAML as its JSON", () => {
     const yaml = `version: 0.2.0
@@ -271,7 +401,7 @@ documents:
     document:
       name: s1
       scope:
-        entityId: household
+        entityId: housemate
       body:
         sparql:
           languageVersion: "1.1"

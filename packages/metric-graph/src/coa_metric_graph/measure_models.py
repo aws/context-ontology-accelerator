@@ -47,6 +47,7 @@ class PathFilter(Frozen):
     terms: tuple[FixedTerm, ...] = ()  # IN and NOT_IN: every value, in canonical order (term is the first)
     stored: str | None = None  # the field's declared datatype ("iri" or an XSD IRI) a compared value must have
     declared: tuple[str, ...] = ()  # the source policy's datatypes for the predicate; they win over stored
+    path: tuple[Hop, ...] = ()  # hops from the subject to the node that holds the predicate (a reached dataset's field)
 
 
 class SegmentFilter(Frozen):
@@ -65,6 +66,8 @@ class Filterable(Frozen):
     subject: Subject
     datatype: str
     allowed_values: tuple[str, ...] = ()  # the typed terms a filter value must be one of; empty: any
+    path: tuple[Hop, ...] = ()  # hops from the fact to the node that holds the predicate (a reached dataset's field)
+    dataset: str | None = None  # a reached field's fact dataset, where its path starts
 
 
 class TimeField(Frozen):
@@ -80,12 +83,47 @@ class TimeField(Frozen):
     bucket_years: tuple[int, int] | None = None  # the local years [from, to) a grouping without a range covers
 
 
+class Hop(Frozen):
+    """One step of a fact path away from the member: ?from <predicate> ?to, or ?to <predicate> ?from when inverse."""
+
+    predicate: str
+    inverse: bool = False
+
+
+def hop_triples(hops: tuple[Hop, ...], nodes: list[str]) -> list[tuple[str, str, str]]:
+    """Each hop as a (subject, predicate, object) triple between consecutive nodes, reversed when inverse."""
+    return [
+        (later, hop.predicate, earlier) if hop.inverse else (earlier, hop.predicate, later)
+        for hop, earlier, later in zip(hops, nodes[:-1], nodes[1:], strict=True)
+    ]
+
+
+def path_triples(path: tuple[Hop, ...], prefix: str = "") -> list[tuple[str, str, str]]:
+    """The fact path as (subject, predicate, object) variable names from ?member to ?f, through ?f1, ?f2, ..."""
+    if not path:
+        return []
+    return hop_triples(path, ["member", *(f"{prefix}f{index}" for index in range(1, len(path))), f"{prefix}f"])
+
+
+def filter_triples(
+    entry: PathFilter, owner: str, index: int, prefix: str = ""
+) -> tuple[list[tuple[str, str, str]], str]:
+    """A filter's hops as (subject, predicate, object) names from its owner, and the node that holds its predicate."""
+    nodes = [owner, *(f"{prefix}ph{index}_{step}" for step in range(1, len(entry.path) + 1))]
+    hops = [
+        (later, hop.predicate, earlier) if hop.inverse else (earlier, hop.predicate, later)
+        for hop, earlier, later in zip(entry.path, nodes[:-1], nodes[1:], strict=True)
+    ]
+    return hops, nodes[-1]
+
+
 class Measure(Frozen):
-    """A governed measure on a fact path: ?member <fact> ?f, then ?f <value> ?v or ?f <key> ?k."""
+    """A governed measure on a fact path from ?member to ?f (no hop: the member's own dataset), then ?f <value> ?v."""
 
     name: str
     aggregate: Aggregate
-    fact: str | None = None
+    fact_path: tuple[Hop, ...] = ()
+    dataset: str | None = None  # the fact dataset: a fact-side field of another dataset is not on this path
     value: str | None = None
     key: str | None = None
     value_scale: int | None = None
@@ -104,16 +142,24 @@ class Measure(Frozen):
 
 
 class Dimension(Frozen):
-    """A declared single-triple dimension: ?member <predicate> ?d, or ?f <predicate> ?d on the fact."""
+    """A declared dimension: ?member <predicate> ?d, or ?f <predicate> ?d on the fact, at the end of its ``path``."""
 
     name: str
     predicate: str
     subject: Subject = "member"
     through: str | None = None  # one intermediate hop from the subject; checked, never rendered
+    path: tuple[Hop, ...] = ()  # rendered hops from the subject to the node that holds the predicate
+    dataset: str | None = None  # a fact-side dimension's fact dataset, where its path starts
     reachable: bool = True  # False: the hop is not a declared relationship
     grain: str | None = None
     buckets: tuple[tuple[str, str, str], ...] = ()  # (key, lower bound, upper bound) as rendered terms
     stored_utc: bool = False  # a localValues time field stored in UTC: compared as UTC instants
+
+
+def dimension_triples(dimension: Dimension, owner: str, value: str, prefix: str = "") -> list[tuple[str, str, str]]:
+    """The dimension as variable-name triples: its hops from the owner, then its predicate to the value."""
+    nodes = [owner, *(f"{prefix}dh{index}" for index in range(1, len(dimension.path) + 1))]
+    return [*hop_triples(dimension.path, nodes), (nodes[-1], dimension.predicate, value)]
 
 
 class Join(Frozen):
@@ -180,16 +226,17 @@ class MeasureSpec(Frozen):
     segments: int = 0
     multi_valued_dimension: bool = False
     segment_text: str = ""  # the requested segments as rendered; the guard binds query content to it
-    inline_count: bool = False  # the registered count joins its positive segments directly on the member
-    anchor_index: int | None = None  # the condition rendered as the leading anchor subquery, if any
-    anchor_branches: tuple[int, ...] = ()  # or an OR group's conditions, anchored as one UNION subquery
+    anchor: tuple[int, ...] = ()  # the conditions rendered as the leading anchor subquery: one, or an OR group's UNION
     anchor_text: str = ""  # that anchor as rendered (no side prefix); the guard binds the query's anchor to it
+    flat: bool = False  # the flat form (measure_compiler.is_flat): segments inline, the class last, no EXISTS
+    simple: bool = False  # the simple form (measure_compiler.is_simple): the flat pattern, answer cells only, no hints
     path_filters: tuple[PathFilter, ...] = ()
     time_window: TimeWindow | None = None
     as_of_predicate: str | None = None  # an as-of metric's snapshot date: one as-of point per read
     segment_logic: SegmentLogic = "AND"
     segment_group: int = 0
     excluded: tuple[int, ...] = ()
+    counts: tuple[int, ...] = ()  # the count-threshold conditions: an OPTIONAL helper and a FILTER unit each
     segment_groups: tuple[tuple[SegmentLogic, tuple[int, ...]], ...] = ()
     member_class: str | None = None
     significant_digits: int | None = None  # the source's declared precision: exact values beyond it refuse

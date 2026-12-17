@@ -12,7 +12,7 @@ import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import { Construct } from "constructs";
 import { SCLStack } from "../../constructs/scl-stack";
-import { resolveContext } from "../../context";
+import { resolveContext, resolveQueryIntegration } from "../../context";
 import { fromRoot, Paths } from "../../paths";
 import { bundlePython } from "../../utils/python-bundling";
 
@@ -34,6 +34,7 @@ export class DataLayerStack extends SCLStack {
     super(scope, id, props);
 
     const { ssmPrefix } = resolveContext(this.node);
+    const { timeoutSeconds } = resolveQueryIntegration(this.node);
 
     const runtimeArn = ssm.StringParameter.valueForStringParameter(
       this,
@@ -66,12 +67,13 @@ export class DataLayerStack extends SCLStack {
       runtime: lambda.Runtime.PYTHON_3_12,
       handler: "coa_data_layer.handler.handler",
       code: lambdaCode,
-      timeout: cdk.Duration.seconds(30),
+      timeout: cdk.Duration.seconds(timeoutSeconds + 1),
       memorySize: 256,
       vpc: props.vpc,
       vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
       securityGroups: [props.lambdaSecurityGroup],
       environment: {
+        QUERY_INTEGRATION_TIMEOUT_S: String(timeoutSeconds),
         AGENTCORE_RUNTIME_ARN: runtimeArn,
         ONTOLOGY_PROXY_LAMBDA_ARN: ontologyProxyLambdaArn,
         ALLOWED_ORIGIN: props.allowedOrigin ?? "*",

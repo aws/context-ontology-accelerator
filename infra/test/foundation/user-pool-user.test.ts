@@ -35,10 +35,10 @@ describe("UserPoolUser construct", () => {
     template.resourceCountIs("AWS::SecretsManager::Secret", 0);
   });
 
-  test("creates a Lambda function with prefixed name and Node.js 22 runtime", () => {
+  test("creates a Lambda function with prefixed name and Node.js 24 runtime", () => {
     template.hasResourceProperties("AWS::Lambda::Function", {
       FunctionName: "coa-dev-admin-user-cr",
-      Runtime: "nodejs22.x",
+      Runtime: "nodejs24.x",
       Timeout: 60,
     });
   });

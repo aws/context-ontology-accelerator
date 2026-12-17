@@ -79,7 +79,6 @@ def fixture(tmp_path: Path, variant: str = "FM") -> tuple[Path, Path, Path]:
         variant,
         policy=policy,
         measures=filter_catalog(),
-        extra_predicates=(CHANNEL, KIND, ACCOUNT),
         extra_segments=(ACCOUNT_TYPE_IS,),
     )
 

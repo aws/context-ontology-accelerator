@@ -82,13 +82,32 @@ def _withheld_segment(segment: dict[str, Any], vis: SchemaVisibility) -> dict[st
     return out
 
 
+def _dataset_visible(dataset: dict[str, Any], vis: SchemaVisibility) -> bool:
+    """A table names source schema, a graph class ontology schema."""
+    source = dataset.get("source")
+    graph = isinstance(source, dict) and "graphClass" in source
+    return vis.ontology if graph else vis.source
+
+
+def _withheld_entity(entity: dict[str, Any], vis: SchemaVisibility) -> dict[str, Any]:
+    """An entity's identity names its key table and columns (SQL) or its class (graph)."""
+    identity = entity.get("identity")
+    if not isinstance(identity, dict):
+        return entity
+    if vis.ontology if identity.get("kind") == "RDF_IRI" else vis.source:
+        return entity
+    return {k: v for k, v in entity.items() if k != "identity"}
+
+
 def withhold_catalog_schema(
     view: dict[str, Any], vis: SchemaVisibility, graph_metric_ids: frozenset[str] = frozenset()
 ) -> dict[str, Any]:
     """The Evaluate catalog with the schema the caller may not read withheld (returns a new dict).
 
-    Without ``viewSource``: SQL and fragment measures, segment SQL bodies, datasets (a metric's, a segment scope's).
-    Without ``viewOntology``: SPARQL statements, segment SPARQL bodies and ontology concepts. A withheld body leaves
+    Without ``viewSource``: SQL and fragment measures, segment SQL bodies, datasets (a metric's, a segment scope's),
+    the table datasets listed and a SQL entity's identity. Without ``viewOntology``: SPARQL statements, segment SPARQL
+    bodies, ontology concepts, the graph datasets and graph relationships listed and a graph entity's identity. A
+    relationship is listed only while both its datasets are. A withheld body leaves
     ``bodyKind`` (``sql`` or ``sparql``). An aggregate keeps its function (``agg``) and loses its ``field``, which
     names a table and column (or, for a metric in ``graph_metric_ids``, a graph field): without ``viewSource`` for a
     SQL metric, without ``viewOntology`` for a graph one. Ids, names, parameters, presets, the entities and
@@ -97,6 +116,20 @@ def withhold_catalog_schema(
     if vis.full:
         return view
     out = dict(view)
+    datasets = [d for d in view.get("datasets", []) if isinstance(d, dict) and _dataset_visible(d, vis)]
+    kept = {d.get("name") for d in datasets}
+    if "datasets" in view:
+        out["datasets"] = datasets
+    if "relationships" in view:
+        out["relationships"] = [
+            r
+            for r in view["relationships"]
+            if isinstance(r, dict)
+            and r.get("from") in kept
+            and r.get("to") in kept
+            and (vis.ontology or "graph" not in r)
+        ]
+    out["entities"] = [_withheld_entity(e, vis) if isinstance(e, dict) else e for e in view.get("entities", [])]
     out["segments"] = [_withheld_segment(s, vis) if isinstance(s, dict) else s for s in view.get("segments", [])]
     out["metrics"] = [
         _withheld_governed_metric(m, vis, m.get("metricId") in graph_metric_ids) if isinstance(m, dict) else m

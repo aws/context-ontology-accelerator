@@ -1,0 +1,16 @@
+# Verbs that say when or whether a fact holds, read only with a verb complement ("KEEP streaming", "STOPPED
+# doing", "WANT to do"): the fact they scope is not a plain fact, so a question holding one declines finally.
+# A verb of this list that is a registered metric's own trigger, or that opens a request ("I want to know"),
+# is never declined. List base forms; a word matches by its text or lemma.
+keep
+continue
+begin
+start
+stop
+quit
+cease
+resume
+want
+wish
+hope
+intend

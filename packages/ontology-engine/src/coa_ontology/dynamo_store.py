@@ -26,6 +26,7 @@ import math
 import os
 import random
 import time
+import uuid
 from collections.abc import Callable, Collection
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -33,9 +34,11 @@ from typing import Any
 from urllib.parse import quote
 
 import boto3
+from boto3.dynamodb.conditions import Attr
 from botocore.exceptions import BotoCoreError, ClientError
 from coa_common.constants import RESOURCE_PREFIX
 from coa_common.s3 import regional_s3_client
+from coa_control_plane_server.models.ingest_job_state import IngestJobState
 from coa_control_plane_server.models.proposal_status import ProposalStatus
 
 TABLE_NAME = os.getenv("DYNAMODB_TABLE", "ontology-engine")
@@ -246,9 +249,16 @@ _sleep = time.sleep  # tests patch this to skip the wait
 _JITTER = random.SystemRandom()
 
 
+# Why DynamoDB cancelled a transaction that is worth sending again: another transaction held one of its items, or
+# it was throttled, which botocore does not retry for a transaction. The other items of such a one say "None".
+RETRIED_CANCELLATIONS = frozenset({"TransactionConflict", "ThrottlingError", "ProvisionedThroughputExceeded"})
+
+
 def _retry_conflicts(write: Callable[..., Any], **kwargs: Any) -> Any:
     """``write(**kwargs)``, one plain put, update or delete, tried again while a transaction holds its item.
 
+    ``write`` may be a transaction too: it is tried again when it was cancelled for :data:`RETRIED_CANCELLATIONS`
+    only. A cancellation that names another reason, or none, propagates at once.
     Up to ``CONFLICT_ATTEMPTS`` attempts in all. Any other error, or a conflict that persists, propagates.
     """
     attempt = 1
@@ -256,7 +266,11 @@ def _retry_conflicts(write: Callable[..., Any], **kwargs: Any) -> Any:
         try:
             return write(**kwargs)
         except ClientError as e:
-            conflict = e.response.get("Error", {}).get("Code") == "TransactionConflictException"
+            code = e.response.get("Error", {}).get("Code")
+            reasons = {str(r.get("Code")) for r in e.response.get("CancellationReasons") or []} - {"None"}
+            conflict = code == "TransactionConflictException" or (
+                code == "TransactionCanceledException" and bool(reasons) and reasons <= RETRIED_CANCELLATIONS
+            )
             if not conflict or attempt >= CONFLICT_ATTEMPTS:
                 raise
         _sleep(_JITTER.uniform(0, CONFLICT_BACKOFF_SECONDS * 2 ** (attempt - 1)))
@@ -503,9 +517,13 @@ def put_ingest_job(
     """Write the initial async ontology-ingest job record.
 
     Like ``put_job`` but on a separate ``#INGESTJOB#`` partition, written through
-    the shared ``DynamoDBDAO``.
+    the shared ``DynamoDBDAO``. Only a new job's: a job already recorded, failed
+    by an upload that took its stub over (:func:`unstarted_ingest_job_fence`),
+    raises ``ConditionalCheckFailedException`` instead of being written again. The
+    write carries its own token, so the same write sent again goes through.
     """
     now = datetime.now(UTC).isoformat()
+    token = uuid.uuid4().hex
     _get_dao().put(
         {
             "PK": _ingest_job_pk(namespace, job_id),
@@ -518,9 +536,62 @@ def put_ingest_job(
             "result": None,
             "created_at": now,
             "updated_at": now,
+            "write_token": token,
         },
+        condition=Attr("PK").not_exists() | Attr("write_token").eq(token),
         auto_timestamp=False,
     )
+
+
+def start_ingest_job(job_id: str, namespace: str = DEFAULT_NAMESPACE) -> bool:
+    """Record an ingest job running as its worker starts; False when it is no longer pending.
+
+    It is not once it was recorded failed for never starting (:func:`sweep_stale_ingest_job`,
+    :func:`unstarted_ingest_job_fence`): the worker then writes nothing at all. The write carries its own token, so
+    the same write sent again after its answer was lost still reads as started.
+    """
+    token = uuid.uuid4().hex
+    return (
+        _conditional_write(
+            _get_table().update_item,
+            Key={"PK": _ingest_job_pk(namespace, job_id), "SK": "STATUS"},
+            UpdateExpression="SET #s = :running, updated_at = :now, started_by = :token",
+            ConditionExpression="#s = :pending OR started_by = :token",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={
+                ":running": IngestJobState.RUNNING.value,
+                ":pending": IngestJobState.PENDING.value,
+                ":now": datetime.now(UTC).isoformat(),
+                ":token": token,
+            },
+        )
+        is not None
+    )
+
+
+def unstarted_ingest_job_fence(namespace: str, job_id: str, ontology_id: str) -> dict[str, Any]:
+    """Put arguments, for a transaction, that record job ``job_id`` failed unless it started or ended.
+
+    Written also when the job was never recorded, so its request records it no more (:func:`put_ingest_job`).
+    """
+    now = datetime.now(UTC).isoformat()
+    return {
+        "Item": {
+            "PK": _ingest_job_pk(namespace, job_id),
+            "SK": "STATUS",
+            "job_id": job_id,
+            "namespace": namespace,
+            "ontology_id": ontology_id,
+            "status": IngestJobState.FAILED.value,
+            "error": _UNSTARTED_INGEST_ERROR,
+            "result": None,
+            "created_at": now,
+            "updated_at": now,
+        },
+        "ConditionExpression": "attribute_not_exists(PK) OR #s = :pending",
+        "ExpressionAttributeNames": {"#s": "status"},
+        "ExpressionAttributeValues": {":pending": IngestJobState.PENDING.value},
+    }
 
 
 def update_ingest_job(job_id: str, status: str, namespace: str = DEFAULT_NAMESPACE, **extra) -> None:
@@ -542,9 +613,91 @@ def update_ingest_job(job_id: str, status: str, namespace: str = DEFAULT_NAMESPA
     )
 
 
-def get_ingest_job(job_id: str, namespace: str = DEFAULT_NAMESPACE) -> dict | None:
-    """Fetch an async ontology-ingest job's STATUS item."""
-    return _get_dao().get({"PK": _ingest_job_pk(namespace, job_id), "SK": "STATUS"})
+def get_ingest_job(job_id: str, namespace: str = DEFAULT_NAMESPACE, *, consistent: bool = False) -> dict | None:
+    """Fetch an async ontology-ingest job's STATUS item (strongly consistent with ``consistent``)."""
+    key = {"PK": _ingest_job_pk(namespace, job_id), "SK": "STATUS"}
+    if consistent:
+        return _get_table().get_item(Key=key, ConsistentRead=True).get("Item")
+    return _get_dao().get(key)
+
+
+# An ingest job's worker records it running as it starts (start_ingest_job), within seconds of the request that recorded
+# it pending; a job pending this long has not started, and is recorded failed so that it never does.
+INGEST_START_SECONDS = 600
+_UNSTARTED_INGEST_ERROR = "Ingest did not start; start it again."
+# A running ingest's worker writes its job as it moves on (embeddings, done); one silent this long stopped with its
+# task, and is recorded failed with its stub, as an ingest that failed is, so the ontology is deleted before it is
+# uploaded again.
+INGEST_RUN_SECONDS = 6 * 3600
+_STOPPED_INGEST_ERROR = "Ingest did not finish; delete the ontology, then upload it again."
+_RUNNING_INGEST_STATUSES = (IngestJobState.RUNNING.value, IngestJobState.EMBEDDINGS_SYNC.value)
+
+
+def sweep_stale_ingest_job(job: dict[str, Any], namespace: str) -> dict[str, Any]:
+    """Record ``job`` failed if it never started or stopped, as its age since it was last written says; returns it.
+
+    Never started: pending ``INGEST_START_SECONDS``; stopped: running ``INGEST_RUN_SECONDS``. The write is
+    conditional on the job as read, so a worker that moved on meanwhile wins, and the job as stored then is returned;
+    a worker that starts later finds it failed and writes nothing (:func:`start_ingest_job`). The stub of a job that
+    never started goes (:func:`take_back_ingest_stub`); that of one that stopped is marked failed
+    (:func:`fail_ingest_stub`), since it may have written to the graph. Best-effort: on a failed write or read the job
+    is returned as it was read.
+    """
+    status, written = job.get("status"), job.get("updated_at") or job.get("created_at")
+    if status == IngestJobState.PENDING.value:
+        limit, error = INGEST_START_SECONDS, _UNSTARTED_INGEST_ERROR
+    elif status in _RUNNING_INGEST_STATUSES:
+        limit, error = INGEST_RUN_SECONDS, _STOPPED_INGEST_ERROR
+    else:
+        return job
+    try:
+        age = (datetime.now(UTC) - datetime.fromisoformat(str(written))).total_seconds()
+    except (ValueError, TypeError):  # missing, unreadable, or without a UTC offset
+        return job
+    if age < limit:
+        return job
+    now = datetime.now(UTC).isoformat()
+    try:
+        failed = _conditional_write(
+            _get_table().update_item,
+            Key={"PK": _ingest_job_pk(namespace, str(job.get("job_id"))), "SK": "STATUS"},
+            UpdateExpression="SET #s = :failed, #e = :error, updated_at = :now",
+            ConditionExpression="#s = :seen AND updated_at = :written",
+            ExpressionAttributeNames={"#s": "status", "#e": "error"},
+            ExpressionAttributeValues={
+                ":failed": IngestJobState.FAILED.value,
+                ":error": error,
+                ":now": now,
+                ":seen": status,
+                ":written": written,
+            },
+        )
+        if failed is None:  # it moved on meanwhile, or this write landed before and was sent again
+            stored = get_ingest_job(str(job.get("job_id")), namespace, consistent=True) or job
+            if stored.get("status") == IngestJobState.FAILED.value and stored.get("error") == error:
+                _end_stale_stub(job, namespace, error)
+            return stored
+    except Exception:  # noqa: BLE001 (a read's sweep must not fail the read)
+        _log.warning("Could not record ingest job %s in %s failed", job.get("job_id"), namespace, exc_info=True)
+        return job
+    _log.warning("Ingest job %s in %s %s; recorded failed", job.get("job_id"), namespace, error)
+    _end_stale_stub(job, namespace, error)
+    return {**job, "status": IngestJobState.FAILED.value, "error": error, "updated_at": now}
+
+
+def _end_stale_stub(job: dict[str, Any], namespace: str, error: str) -> None:
+    """End the stub row of a job :func:`sweep_stale_ingest_job` recorded failed, if it is still that job's.
+
+    Taken back when the job never started, marked failed when it stopped. Best-effort.
+    """
+    ontology_id, job_id = str(job.get("ontology_id")), str(job.get("job_id"))
+    try:
+        if error == _UNSTARTED_INGEST_ERROR:
+            take_back_ingest_stub(namespace, ontology_id, job_id)
+        else:
+            fail_ingest_stub(namespace, ontology_id, job_id, error)
+    except Exception:  # noqa: BLE001 (a read's sweep must not fail the read)
+        _log.warning("Could not end the stub row of ingest job %s in %s", job_id, namespace, exc_info=True)
 
 
 def list_ingest_jobs(namespace: str, status: str | None = None, limit: int = 1000) -> list[dict]:
@@ -1430,6 +1583,8 @@ def update_proposal(
     write also needs the proposal to have no designer draft (``attribute_not_exists(studio)``). The
     Turtle edits and the accept of a proposal without a draft use it, so an open of the designer
     that lands after their read makes them fail instead of writing past the draft.
+
+    The write never makes the row: on a proposal that is gone it raises ``ConditionalCheckFailedException`` too.
     """
     if expected_status is not None and expected_status_not is not None:
         raise ValueError("expected_status and expected_status_not are mutually exclusive")
@@ -1477,9 +1632,15 @@ def update_proposal(
     if expected_no_studio:
         names["#st"] = "studio"
         kwargs["ConditionExpression"] += " AND attribute_not_exists(#st)"
+    # A designer's first message checks this row in a transaction (``studio.chat_store``), and the proposal's
+    # deletion deletes it in one (:func:`delete_proposal`); either refuses this write meanwhile, and it is sent
+    # again with its condition. The row must still be there, so a write sent again after the deletion, or arriving
+    # after it, leaves no row with only these fields.
+    condition = kwargs.get("ConditionExpression")
+    kwargs["ConditionExpression"] = f"attribute_exists(PK) AND ({condition})" if condition else "attribute_exists(PK)"
     if names:
         kwargs["ExpressionAttributeNames"] = names
-    _get_table().update_item(**kwargs)
+    _retry_conflicts(_get_table().update_item, **kwargs)
 
 
 # ── Namespace registry (PK=NAMESPACE#{ns}) ──────────────────────────────
@@ -1564,13 +1725,15 @@ def put_ontology_registry(namespace: str, ontology_id: str, data: dict) -> dict:
     # status would survive the merge and the row would look perpetually in-flight.
     if "status" not in data and item.get("status") in ("ingesting", "deleting"):
         item.pop("status", None)
-    _get_table().put_item(Item=item)
+    # An upload's stub transaction may hold the row (versions.registry): the write is sent again then.
+    _retry_conflicts(_get_table().put_item, Item=item)
     return item
 
 
-def get_ontology_registry(namespace: str, ontology_id: str) -> dict | None:
-    """Fetch a single ontology's registry row from a namespace."""
-    resp = _get_table().get_item(Key={"PK": _namespace_pk(namespace), "SK": _ontology_sk(ontology_id)})
+def get_ontology_registry(namespace: str, ontology_id: str, *, consistent: bool = False) -> dict | None:
+    """Fetch a single ontology's registry row from a namespace, strongly consistently with ``consistent``."""
+    read = {"ConsistentRead": True} if consistent else {}
+    resp = _get_table().get_item(Key={"PK": _namespace_pk(namespace), "SK": _ontology_sk(ontology_id)}, **read)
     return resp.get("Item")
 
 
@@ -1694,8 +1857,11 @@ def ontology_registry_pk(namespace: str) -> str:
     return _namespace_pk(namespace)
 
 
-def update_ontology_registry(namespace: str, ontology_id: str, **fields) -> dict | None:
-    """Patch a subset of attributes on an ontology registry row."""
+def update_ontology_registry(namespace: str, ontology_id: str, *, must_exist: bool = False, **fields) -> dict | None:
+    """Patch a subset of attributes on an ontology registry row.
+
+    With ``must_exist``, a row that is not there is not made: None is returned instead.
+    """
     if not fields:
         return get_ontology_registry(namespace, ontology_id)
     fields["updated_at"] = datetime.now(UTC).isoformat()
@@ -1719,9 +1885,105 @@ def update_ontology_registry(namespace: str, ontology_id: str, **fields) -> dict
     }
     if names:
         kwargs["ExpressionAttributeNames"] = names
+    if must_exist:
+        kwargs["ConditionExpression"] = "attribute_exists(PK)"
+        resp = _conditional_write(_get_table().update_item, **kwargs)
+    else:
+        resp = _retry_conflicts(_get_table().update_item, **kwargs)
+    return None if resp is None else resp.get("Attributes")
 
-    resp = _get_table().update_item(**kwargs)
-    return resp.get("Attributes")
+
+def restore_ontology_registry(
+    namespace: str, ontology_id: str, before: dict, keys: Collection[str], *, written_at: str
+) -> bool:
+    """Put the registry fields ``keys`` and ``updated_at`` back as ``before`` held them, after an edit that failed.
+
+    A field ``before`` did not hold is removed, not written as a NULL. The row must still hold the edit being undone
+    (``written_at``, the ``updated_at`` that edit wrote), so an edit made since is kept. False, with nothing written,
+    when the row is gone or another write changed it since.
+    """
+    names: dict[str, str] = {}
+    values: dict[str, Any] = {}
+    set_parts: list[str] = []
+    remove_parts: list[str] = []
+    for i, k in enumerate(dict.fromkeys([*keys, "updated_at"])):
+        names[f"#f{i}"] = k
+        if k in before:
+            values[f":f{i}"] = before[k]
+            set_parts.append(f"#f{i} = :f{i}")
+        else:
+            remove_parts.append(f"#f{i}")
+    updated_at = next(p for p, k in names.items() if k == "updated_at")
+    values[":written_at"] = written_at
+    clauses = [("SET", set_parts), ("REMOVE", remove_parts)]
+    return (
+        _conditional_write(
+            _get_table().update_item,
+            Key={"PK": _namespace_pk(namespace), "SK": _ontology_sk(ontology_id)},
+            UpdateExpression=" ".join(f"{verb} {', '.join(parts)}" for verb, parts in clauses if parts),
+            ConditionExpression=f"attribute_exists(PK) AND {updated_at} = :written_at",
+            ExpressionAttributeNames=names,
+            ExpressionAttributeValues=values,
+        )
+        is not None
+    )
+
+
+def _conditional_write(write: Callable[..., Any], **kwargs: Any) -> dict[str, Any] | None:
+    """``_retry_conflicts(write, **kwargs)``'s response; None when its condition failed."""
+    try:
+        return _retry_conflicts(write, **kwargs)
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return None
+        raise
+
+
+# An upload's stub registry row, while its ingest runs: ``status`` ``catalog.ingest.ONTOLOGY_STATUS_INGESTING`` and
+# ``ingest_job_id`` the job of the one upload it belongs to, which wrote it or took it over
+# (``versions.registry.put_ingest_stub``, ``take_over_ingest_stub``); writes on the stub are conditional on that job.
+_OWN_INGEST_STUB = "#s = :ingesting AND ingest_job_id = :job"
+
+
+def take_back_ingest_stub(namespace: str, ontology_id: str, job_id: str) -> bool:
+    """Delete the stub row of an upload whose job never started, if it is still that upload's; False if it is not.
+
+    A delete, or another upload that took the stub over, may have replaced it meanwhile; only the row ``job_id``
+    wrote, still ingesting, goes.
+    """
+    return (
+        _conditional_write(
+            _get_table().delete_item,
+            Key={"PK": _namespace_pk(namespace), "SK": _ontology_sk(ontology_id)},
+            ConditionExpression=_OWN_INGEST_STUB,
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={":ingesting": "ingesting", ":job": job_id},
+        )
+        is not None
+    )
+
+
+def fail_ingest_stub(namespace: str, ontology_id: str, job_id: str, error: str) -> bool:
+    """Mark an upload's stub row failed, if it is still job ``job_id``'s and still ingesting; else False."""
+    values = {
+        ":ingesting": "ingesting",
+        ":failed": "failed",
+        ":parse_error": "parse_error",
+        ":error": error[:1000],
+        ":now": datetime.now(UTC).isoformat(),
+        ":job": job_id,
+    }
+    return (
+        _conditional_write(
+            _get_table().update_item,
+            Key={"PK": _namespace_pk(namespace), "SK": _ontology_sk(ontology_id)},
+            UpdateExpression="SET #s = :failed, parse_status = :parse_error, ingest_error = :error, updated_at = :now",
+            ConditionExpression=_OWN_INGEST_STUB,
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues=values,
+        )
+        is not None
+    )
 
 
 def set_ontology_delete_error(
@@ -1757,7 +2019,8 @@ def set_ontology_delete_error(
         values.update({":deleting": "deleting", ":empty": ""})
         condition += " AND #st = :deleting AND (attribute_not_exists(#de) OR #de = :empty)"
     try:
-        _get_table().update_item(
+        _retry_conflicts(
+            _get_table().update_item,
             Key={"PK": _namespace_pk(namespace), "SK": _ontology_sk(ontology_id)},
             UpdateExpression="SET #de = :de, #ua = :ua",
             ConditionExpression=condition,
@@ -1846,7 +2109,7 @@ def extend_ontology_registry(
     if names:
         kwargs["ExpressionAttributeNames"] = names
 
-    resp = _get_table().update_item(**kwargs)
+    resp = _retry_conflicts(_get_table().update_item, **kwargs)
     return resp.get("Attributes")
 
 
@@ -1855,7 +2118,7 @@ def delete_ontology_registry(namespace: str, ontology_id: str) -> bool:
     existing = get_ontology_registry(namespace, ontology_id)
     if not existing:
         return False
-    _get_table().delete_item(Key={"PK": _namespace_pk(namespace), "SK": _ontology_sk(ontology_id)})
+    _retry_conflicts(_get_table().delete_item, Key={"PK": _namespace_pk(namespace), "SK": _ontology_sk(ontology_id)})
     return True
 
 
@@ -1880,18 +2143,35 @@ def _best_effort_delete_s3_prefix(prefix: str, context: str) -> None:
         _log.warning("S3 teardown for %s failed: %s", context, e)
 
 
+# Beside a proposal's META while :func:`delete_proposal` runs: the designer creates no chat row then
+# (``studio.chat_store``).
+PROPOSAL_DELETING_SK = "DELETING"
+# The Ontology designer's conversation in a proposal's partition (``studio.chat_store``), deleted by key.
+_CHAT_SKS = ("STUDIOCHAT", "STUDIOCHAT#UNFOLDED")
+
+
 def delete_proposal(namespace: str, proposal_id: str, *, keep: Collection[str] = ()) -> bool:
     """Delete a proposal's DynamoDB rows and its S3 artifacts.
 
-    Returns True if the META row existed.
+    Returns True if the META row was there when the deletion began (a strongly consistent read). META is
+    deleted whatever that read saw, so a caller needs the result for nothing but reporting.
     Removes every item of the proposal's partition (``{ns}#PROPOSAL#{id}``): the
     META item and the Ontology designer rows beside it (``STUDIOCHAT``,
-    ``STUDIOCS#...``), META last. Best-effort, it also removes every S3 object
-    under ``proposals/{ns}/{id}/`` (ontology + r2rml turtle for both
+    ``STUDIOCHAT#UNFOLDED``, ``STUDIOCS#...``), META and the deletion marker last. Best-effort, it also removes
+    every S3 object under ``proposals/{ns}/{id}/`` (ontology + r2rml turtle for both
     ``original`` and ``latest`` versions, matches / constraints JSON, and the
     designer draft and chat). S3 cleanup failures are logged but do not fail the
     delete — an orphaned S3 object is harmless, whereas a lingering DynamoDB
     row would keep the proposal visible in the catalog.
+
+    A designer turn may write the conversation meanwhile. The proposal is first marked
+    (``PROPOSAL_DELETING_SK``), and the designer creates a chat row only while it is unmarked; the
+    conversation's two rows are then deleted by key, so a turn that ends after that fails its condition on
+    the chat row and writes neither of them, and one that ended before is gone with them. The rest is listed with a
+    strongly consistent read. META and the marker go last, together, in one transaction. A write that a
+    transaction holds its item against is tried again (:func:`_retry_conflicts`); one that still fails
+    raises before META goes, and the marker goes only with META, so the proposal stays listed and deleting
+    it again finishes the job.
 
     ``keep`` names sort keys of the partition to leave in place. Ontology
     deletion keeps a designer ``STUDIOGRAPH`` row whose draft graphs could
@@ -1899,22 +2179,31 @@ def delete_proposal(namespace: str, proposal_id: str, *, keep: Collection[str] =
     """
     table = _get_table()
     pk = _proposal_pk(namespace, proposal_id)
-    existing = table.get_item(Key={"PK": pk, "SK": "META"}).get("Item")
+    meta = {"PK": pk, "SK": "META"}
+    existed = "Item" in table.get_item(Key=meta, ConsistentRead=True, ProjectionExpression="PK")
+    marker = {"PK": pk, "SK": PROPOSAL_DELETING_SK}
+    _retry_conflicts(table.put_item, Item={**marker, "at": int(time.time())})
 
     _best_effort_delete_s3_prefix(
         f"{_S3_PROPOSALS_PREFIX}/{namespace}/{proposal_id}/", f"proposal {proposal_id} in {namespace}"
     )
 
+    for sk in _CHAT_SKS:
+        if sk not in keep:
+            _retry_conflicts(table.delete_item, Key={"PK": pk, "SK": sk})
     query: dict[str, Any] = {
         "KeyConditionExpression": "PK = :pk",
         "ExpressionAttributeValues": {":pk": pk},
         "ProjectionExpression": "PK, SK",
+        "ConsistentRead": True,
     }
     others: list[dict[str, str]] = []
     while True:
         page = table.query(**query)
         others.extend(
-            {"PK": i["PK"], "SK": i["SK"]} for i in page.get("Items", []) if i["SK"] != "META" and i["SK"] not in keep
+            {"PK": i["PK"], "SK": i["SK"]}
+            for i in page.get("Items", [])
+            if i["SK"] not in ("META", PROPOSAL_DELETING_SK, *_CHAT_SKS) and i["SK"] not in keep
         )
         if "LastEvaluatedKey" not in page:
             break
@@ -1923,10 +2212,11 @@ def delete_proposal(namespace: str, proposal_id: str, *, keep: Collection[str] =
         for key in others:
             batch.delete_item(Key=key)
 
-    if not existing:
-        return False
-    table.delete_item(Key={"PK": pk, "SK": "META"})
-    return True
+    _retry_conflicts(
+        table.meta.client.transact_write_items,
+        TransactItems=[{"Delete": {"TableName": table.name, "Key": key}} for key in (meta, marker)],
+    )
+    return existed
 
 
 def delete_all_namespace_items(namespace: str) -> int:

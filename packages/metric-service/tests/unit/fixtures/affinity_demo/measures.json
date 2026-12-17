@@ -1,10 +1,10 @@
 {
  "measures": {},
  "dimensions": {
-  "households.dma": {
+  "housemates.dma": {
    "predicate": "https://example.test/affinity/schema/dma"
   }
  },
  "maxSegments": 8,
- "memberClass": "https://example.test/affinity/schema/Household"
+ "memberClass": "https://example.test/affinity/schema/Housemate"
 }

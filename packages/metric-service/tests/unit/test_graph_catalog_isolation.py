@@ -59,9 +59,9 @@ def _bundled(folder: Path) -> Path:
         f"SELECT DISTINCT ?member WHERE {{ GRAPH <{GRAPH}> {{ ?member ?predicate ?object . "
         f"FILTER (?predicate IN ({listed})) }} }}"
     )
-    extension = {**graph_source.PROFILE, "source": {"id": "G1", "graph": GRAPH, "allowedPredicates": ALLOWED}}
+    extension = {**graph_source.PROFILE, "source": {"id": "G1", "graph": GRAPH}}
     envelope = {
-        "version": "0.2.0.dev0",
+        "version": "0.2.0",
         "name": NS,
         "datasets": [{"name": "members", "source": members}],
         "custom_extensions": [{"vendor_name": "COA", "data": json.dumps({**extension, "metrics": []})}],
@@ -77,30 +77,25 @@ def _with_legacy_constant(catalog: Catalog) -> Catalog:
     return catalog
 
 
-def _with_disallowed_predicate(catalog: Catalog) -> Catalog:
-    catalog.create_segment(NS, _segment("vip", f'?member <{S}tier> ?t .\nFILTER (?t = "gold")'))
-    return catalog
-
-
 def _names(text: str) -> list[str]:
     return [m.name for m in catalog_from_yaml(text).metrics]
 
 
-@pytest.mark.parametrize("add", [_with_legacy_constant, _with_disallowed_predicate])
+@pytest.mark.parametrize("add", [_with_legacy_constant])
 def test_an_unadmittable_stored_segment_leaves_the_other_segments_answerable(tmp_path: Path, add: AddSegment) -> None:
     catalog = add(_catalog())
     text = graph_source.stored_catalog_text(catalog, NS, _bundled(tmp_path), named={"west"})
     assert _names(text) == ["west"]
 
 
-@pytest.mark.parametrize("add", [_with_legacy_constant, _with_disallowed_predicate])
+@pytest.mark.parametrize("add", [_with_legacy_constant])
 def test_unscoped_stored_files_omit_segments_the_engine_refuses(tmp_path: Path, add: AddSegment) -> None:
     files = (_bundled(tmp_path), tmp_path / "sources.json", tmp_path / "measures.json")
     with graph_source.stored_files(add(_catalog()), NS, files) as (stored, _, _):
         assert _names(stored.read_text()) == ["west"]
 
 
-@pytest.mark.parametrize(("add", "name"), [(_with_legacy_constant, "rich"), (_with_disallowed_predicate, "vip")])
+@pytest.mark.parametrize(("add", "name"), [(_with_legacy_constant, "rich")])
 def test_a_call_naming_the_unadmittable_segment_still_gets_the_engine_refusal(
     tmp_path: Path, add: AddSegment, name: str
 ) -> None:

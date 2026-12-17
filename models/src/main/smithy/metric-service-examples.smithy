@@ -338,10 +338,10 @@ apply EvaluateMetrics @examples([
         output: { status: "ok", value: "180.00", answerExecutions: 1 }
     }
     {
-        title: "Demo only (the local graph seam, not a deployed API): viewing minutes of sports-watching households, by DMA"
+        title: "Demo only (the local graph seam, not a deployed API): viewing minutes of sports-watching housemates, by DMA"
         input: {
             namespaceId: "7c6f0e5a-0000-4000-8000-000000000001"
-            entity: "household"
+            entity: "housemate"
             segments: [
                 {
                     segment: "watched_genre"
@@ -351,7 +351,7 @@ apply EvaluateMetrics @examples([
             metrics: ["total_minutes"]
             groupBy: [
                 {
-                    field: "households.dma"
+                    field: "housemates.dma"
                 }
             ]
         }
@@ -374,7 +374,7 @@ apply EvaluateMetrics @examples([
             answerExecutions: 1
             columns: [
                 {
-                    name: "households.dma"
+                    name: "housemates.dma"
                     role: "dimension"
                     datatype: "string"
                 }
@@ -479,8 +479,8 @@ apply GetEvaluateCatalog @examples([
             entities: [
                 {
                     entityId: "01HZY8K3M4N5P6Q7R8S9T0V1W5"
-                    name: "household"
-                    dimensions: ["households.dma"]
+                    name: "housemate"
+                    dimensions: ["housemates.dma"]
                 }
             ]
             segments: [

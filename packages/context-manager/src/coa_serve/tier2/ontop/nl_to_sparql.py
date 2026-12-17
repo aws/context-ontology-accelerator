@@ -33,7 +33,7 @@ from ...clients.base import GraphClient, LLMClient
 from ..sparql import query_rules
 from ..unmapped_terms import UnmappedTerms, UnmappedTermsReader, declined, sparql_prompt_block
 from .sparql_validator import SPARQLValidator, ValidationResult
-from .tbox_context import TBoxContext, TBoxContextBuilder
+from .tbox_context import TBoxContext, TBoxContextBuilder, matched_variants_detail
 from .types import VectorHit
 
 logger = structlog.get_logger(__name__)
@@ -432,7 +432,38 @@ def _without_properties(tbox: TBoxContext, excluded: frozenset[str]) -> TBoxCont
         properties=[p for p in tbox.properties if p.get("uri") not in excluded],
         object_properties=[p for p in tbox.object_properties if p.get("uri") not in excluded],
         hierarchy=readable_hierarchy(tbox.hierarchy, excluded),
+        keys={
+            cls: kept
+            for cls, keys in tbox.keys.items()
+            if (kept := tuple(k for k in keys if all(prop not in excluded for prop, _ in k)))
+        },
     )
+
+
+# Confidence taken off a query run with query-writing findings waived on the last attempt (see _translate_inner).
+_RULE_WAIVED_PENALTY = 0.1
+
+
+def _correction(hint: str | None, errors: list[str], sparql: str) -> str:
+    """The retry part of the prompt; empty on a first attempt.
+
+    Why this translation is a retry at all (a data-source constraint) stands on every attempt; the errors of the
+    latest attempt replace the earlier ones and are shown with that attempt's query.
+    """
+    text = ""
+    if hint:
+        text += (
+            f"\n\n⚠️ CORRECTION REQUIRED — constraint from the data source (applies to every query you write):\n- {hint}"
+        )
+    if errors or hint:
+        previous = f"\n\nYour previous query:\n```sparql\n{sparql}\n```" if sparql else ""
+        listed = "".join(f"\n- {fb}" for fb in errors)
+        text += (
+            (f"\n\n⚠️ CORRECTION REQUIRED — your previous SPARQL had errors:{listed}" if errors else "")
+            + previous
+            + "\n\nPlease generate a corrected SPARQL query that avoids these issues."
+        )
+    return text
 
 
 def readable_hierarchy(hierarchy: dict[str, tuple[str, ...]], excluded: frozenset[str]) -> dict[str, tuple[str, ...]]:
@@ -501,7 +532,9 @@ class NLtoSPARQL:
         self._llm = llm_client
         self._guardrail_id = guardrail_id
         self._guardrail_id_provider = guardrail_id_provider
-        self._validator = SPARQLValidator(graph_client, graph_uri_template, backend=backend)
+        self._validator = SPARQLValidator(
+            graph_client, graph_uri_template, entity_counts=not self._native_rules, backend=backend
+        )
         self._timeout_s = _resolve_translation_timeout_s() if timeout_s is None else timeout_s
         self._few_shot_loader = few_shot_loader
         self._unmapped_terms = unmapped_terms
@@ -537,6 +570,8 @@ class NLtoSPARQL:
     ) -> TranslationResult:
         """Translate a natural language query to SPARQL.
 
+        The correction prompt shows ``vkg_error_hint`` together with ``previous_sparql``.
+
         Args:
             query: Natural language query.
             namespace: Ontology namespace.
@@ -553,8 +588,10 @@ class NLtoSPARQL:
                 from the T-Box before the LLM sees it.
             profile: Server-resolved caller profile used to restrict metric context.
             allowed_metrics: Legacy metric allowlist used when no profile is supplied.
-            previous_sparql: Prior native query to revise using the supplied feedback.
-            tbox_hook: Optional native context enrichment, applied after denied properties are removed.
+            previous_sparql: The generated query ``vkg_error_hint`` is about — the model's own
+                text, never the firewalled query sent to a source.
+            tbox_hook: Adds to a T-Box this call assembled (not a reused one) before the model
+                sees it, e.g. the values a source stores; on failure the T-Box is used as built.
 
         Returns:
             TranslationResult with SPARQL, confidence, and validation status.
@@ -645,23 +682,20 @@ class NLtoSPARQL:
                 return self._error_result(trace_steps, start)
             assert isinstance(tbox, TBoxContext)
 
-            trace_steps[-1]["detail"] = f"{len(tbox.classes)} classes, {len(tbox.properties)} properties"
+            detail = f"{len(tbox.classes)} classes, {len(tbox.properties)} properties"
+            variants = matched_variants_detail(tbox.classes)
+            trace_steps[-1]["detail"] = f"{detail}; {variants}" if variants else detail
 
         tbox = _without_properties(tbox, exclude_properties)
-        if self._native_rules and tbox_hook is not None and tbox.classes:
-            tbox = await tbox_hook(tbox)
+        if tbox_hook is not None and tbox_context is None:
+            try:
+                tbox = await tbox_hook(tbox)
+            except Exception as e:  # an addition to the context never fails the translation
+                logger.warning("tbox_hook_failed", error=type(e).__name__)
 
         # No classes matched — cannot generate meaningful SPARQL
         if not tbox.classes:
-            return TranslationResult(
-                sparql=None,
-                confidence=0.0,
-                valid=False,
-                error=TranslationError.NO_CONTEXT,
-                trace_steps=trace_steps,
-                duration_ms=self._elapsed_ms(start),
-                tbox_context=tbox,
-            )
+            return self._error_result(trace_steps, start, tbox=tbox, error=TranslationError.NO_CONTEXT)
 
         # load namespace-scoped few-shot examples (best-effort; falls back
         # to the generic examples in the system prompt when none are published).
@@ -681,27 +715,19 @@ class NLtoSPARQL:
         # Steps 2-3: LLM call + validation with retry loop.
         # On validation failure, feed the specific error back and retry (max 2).
         max_validation_retries = 2
+        # The errors of the latest attempt only, shown with that attempt's query: errors from an earlier attempt next
+        # to a later query would point at text the model no longer sees.
         validation_feedback: list[str] = []
-        if vkg_error_hint:
-            validation_feedback.append(vkg_error_hint)
-        sparql = previous_sparql if self._native_rules else ""
+        sparql = previous_sparql if vkg_error_hint else ""
+        waived = False  # canonical-form findings left on the last attempt, run anyway at a lower confidence
+        counts_waived = 0  # plain counts the single-valued waiver let pass in the last attempt
         confidence = 0.0
         validation: ValidationResult | None = None
-        rules_waived = False
 
         for attempt in range(max_validation_retries + 1):
             # Step 2: LLM call
             user_prompt = self._build_user_prompt(tbox, namespace, few_shot_block, governed_metric, unmapped)
-            if self._native_rules and vkg_error_hint and vkg_error_hint not in validation_feedback:
-                user_prompt += "\n\nData-source constraint:\n" + vkg_error_hint
-            if validation_feedback:
-                user_prompt += (
-                    "\n\n⚠️ CORRECTION REQUIRED — your previous SPARQL had errors:\n"
-                    + "\n".join(f"- {fb}" for fb in validation_feedback)
-                    + "\n\nPlease generate a corrected SPARQL query that avoids these issues."
-                )
-                if self._native_rules and sparql:
-                    user_prompt += "\n\nYour previous query:\n```sparql\n" + sparql + "\n```"
+            user_prompt += _correction(vkg_error_hint, validation_feedback, sparql)
 
             # `guard_content` carries the user's untrusted query. It is the
             # ONLY channel for that text — the prompt itself intentionally
@@ -732,28 +758,13 @@ class NLtoSPARQL:
             if not llm_response or not llm_response.text.strip():
                 trace_steps[-1]["status"] = "error"
                 trace_steps[-1]["detail"] = "empty_response"
-                return TranslationResult(
-                    sparql=None,
-                    confidence=0.0,
-                    valid=False,
-                    error=TranslationError.LLM_EMPTY,
-                    trace_steps=trace_steps,
-                    duration_ms=self._elapsed_ms(start),
-                    tbox_context=tbox,
-                )
+                return self._error_result(trace_steps, start, tbox=tbox, error=TranslationError.LLM_EMPTY)
 
             if llm_response.guardrail_blocked:
                 trace_steps[-1]["status"] = "blocked"
                 trace_steps[-1]["detail"] = "guardrail"
-                return TranslationResult(
-                    sparql=None,
-                    confidence=0.0,
-                    valid=False,
-                    error=TranslationError.LLM_EMPTY,
-                    trace_steps=trace_steps,
-                    duration_ms=self._elapsed_ms(start),
-                    tbox_context=tbox,
-                    guardrail_blocked=True,
+                return self._error_result(
+                    trace_steps, start, tbox=tbox, error=TranslationError.LLM_EMPTY, guardrail_blocked=True
                 )
 
             if unmapped and declined(llm_response.text):
@@ -779,38 +790,25 @@ class NLtoSPARQL:
                 sparql_length=len(sparql),
                 attempt=attempt + 1,
             )
+            # Full generated statement, DEBUG only (LOG_LEVEL=DEBUG): the INFO preview
+            # above is capped at 500 characters because the text can carry values
+            # from the user's question.
+            logger.debug("nl_to_sparql_full_output", sparql=sparql, attempt=attempt + 1)
 
-            # Step 3: Validate SPARQL, reusing the graphs the T-Box build resolved —
-            # the validator's checks are the only ones re-paid on every retry attempt.
-            findings = self._rule_findings(sparql, tbox)
-            if findings and attempt == max_validation_retries and not any(f.defect for f in findings):
-                logger.info("sparql_rule_waived", namespace=namespace, rules=[f.rule for f in findings])
-                findings = []
-                rules_waived = True
-            validation, ok = await self._traced_step(
-                PipelineStep.VALIDATION,
-                # getattr, not attribute access: the reuse branch above accepts a
-                # caller-supplied context (``_retry_vkg`` types it ``Any``), so a
-                # stand-in without the field must degrade to the prefix filter.
-                self._rule_result(findings)
-                if findings
-                else self._validator.validate(sparql, namespace, graph_iris=getattr(tbox, "graph_iris", None)),
-                trace_steps,
-                start,
-            )
-            if not ok:
+            # Step 3: Validate SPARQL
+            final = attempt == max_validation_retries
+            checked = await self._validate_attempt(sparql, tbox, namespace, final, attempt, trace_steps, start)
+            if checked is None:
                 return self._error_result(trace_steps, start, sparql=sparql, tbox=tbox)
-
-            assert isinstance(validation, ValidationResult)
-
+            validation, findings, waived_now, counts_waived = checked
+            waived = waived or waived_now
             if validation.valid:
-                break
+                break  # Success — exit retry loop
+            if findings:
+                logger.info("sparql_rule_findings", attempt=attempt + 1, findings=findings, namespace=namespace)
 
             if attempt < max_validation_retries:
-                if self._native_rules:
-                    validation_feedback = [validation.error or "validation failed"]
-                else:
-                    validation_feedback.append(validation.error or "validation failed")
+                validation_feedback = findings or [validation.error or "validation failed"]
                 trace_steps[-1]["status"] = "retry"
                 trace_steps[-1]["detail"] = f"attempt {attempt + 1} failed: {validation.error}"
                 logger.info(
@@ -823,22 +821,23 @@ class NLtoSPARQL:
                 trace_steps[-1]["detail"] = validation.error or "failed"
 
         if validation and not validation.valid:
-            return TranslationResult(
-                sparql=sparql,
-                confidence=0.0,
-                valid=False,
-                error=TranslationError.VALIDATION_FAILED,
-                trace_steps=trace_steps,
-                duration_ms=self._elapsed_ms(start),
-                tbox_context=tbox,
+            return self._error_result(
+                trace_steps, start, sparql=sparql, tbox=tbox, error=TranslationError.VALIDATION_FAILED
             )
 
-        trace_steps[-1]["detail"] = "passed"
+        trace_steps[-1]["detail"] = "passed" + (
+            f"; {counts_waived} single-valued count waived" if counts_waived else ""
+        )
+        # refine the LLM self-reported confidence with deterministic
+        # signals available here (validation outcome, vector-hit strength, query
+        # complexity). This calibrated score is the value the orchestrator/
+        # NL-to-SQL fallback reads to decide "below threshold → fall back to the
+        # LLM-SQL path"; see _calibrate_confidence.
         calibrated = self._calibrate_confidence(
             confidence, validation_passed=True, vector_hits=vector_hits, sparql=sparql
         )
-        if rules_waived:
-            calibrated = max(0.0, calibrated - 0.1)
+        if waived:
+            calibrated = max(0.0, calibrated - _RULE_WAIVED_PENALTY)
         return TranslationResult(
             sparql=sparql,
             confidence=calibrated,
@@ -847,23 +846,6 @@ class NLtoSPARQL:
             duration_ms=self._elapsed_ms(start),
             tbox_context=tbox,
         )
-
-    # True only on the native RDF_SPARQL translator (tier2/sparql/nl_to_sparql.py).
-    _native_rules = False
-
-    def _rule_findings(self, sparql: str, tbox: TBoxContext) -> list[query_rules.Finding]:
-        if not self._native_rules:
-            return []
-        return query_rules.check(
-            sparql,
-            getattr(tbox, "object_properties", None) or [],
-            getattr(tbox, "hierarchy", None) or {},
-            single_valued=getattr(tbox, "single_valued", None) or frozenset(),
-        )
-
-    @staticmethod
-    async def _rule_result(findings: list[query_rules.Finding]) -> ValidationResult:
-        return ValidationResult(valid=False, error=" ".join(f.message for f in findings))
 
     async def _traced_step(
         self,
@@ -910,19 +892,100 @@ class NLtoSPARQL:
         start: float,
         sparql: str | None = None,
         tbox: TBoxContext | None = None,
+        error: TranslationError = TranslationError.STEP_FAILED,
+        **extra: Any,
     ) -> TranslationResult:
         return TranslationResult(
             sparql=sparql,
             confidence=0.0,
             valid=False,
-            error=TranslationError.STEP_FAILED,
+            error=error,
             trace_steps=trace_steps,
             duration_ms=self._elapsed_ms(start),
             tbox_context=tbox,
+            **extra,
         )
+
+    async def _validate_attempt(
+        self,
+        sparql: str,
+        tbox: TBoxContext,
+        namespace: str,
+        final: bool,
+        attempt: int,
+        trace_steps: list[dict[str, Any]],
+        start: float,
+    ) -> tuple[ValidationResult, list[str], bool, int] | None:
+        """One attempt's checks: (result, rule feedback, whether a finding was waived, counts waived); None on failure.
+
+        The last is how many plain counts the single-valued waiver let pass (traced).
+
+        The query-writing rules run first: they are pure and cheap, and a query they reject need not pay the
+        validator's ontology round-trips (reusing the graphs the T-Box build resolved). On the last attempt, findings
+        that may not make the query wrong (canonical forms, a schema mismatch on native SPARQL) are waived.
+        """
+        waived = False
+        counts_waived: list[str] = []
+        found = self._rule_findings(sparql, tbox, counts_waived)
+        findings = [f.message for f in found]
+        if found and final and not any(f.defect for f in found):
+            # Only canonical-form findings left on the last attempt: the query may still be right, so it runs.
+            logger.info("sparql_rule_waived", attempt=attempt + 1, findings=findings, namespace=namespace)
+            findings, waived = [], True
+        validation, ok = await self._traced_step(
+            PipelineStep.VALIDATION,
+            # getattr, not attribute access: a caller-supplied context (``_retry_vkg`` types it ``Any``) without the
+            # field must degrade to the prefix filter.
+            self._rule_result(findings)
+            if findings
+            else self._validator.validate(sparql, namespace, graph_iris=getattr(tbox, "graph_iris", None)),
+            trace_steps,
+            start,
+        )
+        if not ok:
+            return None
+        assert isinstance(validation, ValidationResult)
+        if counts_waived:
+            # a plain COUNT passed because declared single-valued properties make each solution distinct: that rests
+            # on declarations the data is not checked against, so it is visible in the trace
+            trace_steps[-1]["detail"] = f"{len(counts_waived)} single-valued count waived"
+            logger.info("sparql_count_waived", variables=counts_waived, namespace=namespace)
+        if not validation.valid and validation.waivable and final and self._native_rules:
+            # A schema mismatch the data may not share (rdfs:domain is an inference rule): run it, at a penalty.
+            logger.info("sparql_rule_waived", attempt=attempt + 1, findings=[validation.error], namespace=namespace)
+            validation, waived = ValidationResult(valid=True), True
+        return validation, findings, waived, len(counts_waived)
 
     def _elapsed_ms(self, start: float) -> int:
         return int((time.perf_counter() - start) * 1000)
+
+    # Native-SPARQL policy, off on the Ontop path (which stays fail-closed). When on:
+    # - the canonical-form rules apply too, and are waived on the last attempt (at a confidence penalty);
+    # - a domain/range mismatch is waived on the last attempt (the data in a graph need not follow rdfs:domain);
+    # - counts are the rules' R5 (any entity, waivable), not the validator's narrower fail-closed count check.
+    _native_rules = False
+
+    def _rule_findings(
+        self, sparql: str, tbox: TBoxContext, waived_counts: list[str] | None = None
+    ) -> list[query_rules.Finding]:
+        """The query-writing rules the query breaks.
+
+        The defects (scope, MINUS, aggregation) hold for any SPARQL and are never waived; the canonical forms apply
+        only under ``_native_rules``.
+        """
+        return query_rules.check(
+            sparql,
+            getattr(tbox, "object_properties", None) or [],
+            getattr(tbox, "hierarchy", None) or {},
+            canonical=self._native_rules,
+            single_valued=getattr(tbox, "single_valued", None) or frozenset(),
+            waived_counts=waived_counts,
+        )
+
+    @staticmethod
+    async def _rule_result(findings: list[str]) -> ValidationResult:
+        """The validation outcome for a query that breaks a query-writing rule (see ``tier2/sparql/query_rules``)."""
+        return ValidationResult(valid=False, error=" ".join(findings))
 
     def _build_user_prompt(
         self,

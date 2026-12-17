@@ -33,8 +33,8 @@ pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("neptune")]
 
 NS = "N1"
 EVERY_OBJECT = {
-    "dataset:households",
-    "entity:household",
+    "dataset:housemates",
+    "entity:housemate",
     "segment:appAffinity",
     "segment:brandAffinity",
     "segment:genreAffinity",

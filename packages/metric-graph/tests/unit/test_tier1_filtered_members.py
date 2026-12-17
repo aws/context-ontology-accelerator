@@ -102,9 +102,11 @@ def test_a_fact_filter_stays_refused(tmp_path: Path) -> None:
     assert members(tmp_path, [], where("amount", "GT", 40)) == ("refused", "request_shape", "unsupported_composition")
 
 
-def test_more_members_than_the_bound_refuse(tmp_path: Path) -> None:
-    result = execute_measure(*paths(tmp_path), {**request([], where("region", "EQ", "West")), "maxMembers": 1})
-    assert outcome(result) == ("refused", "execution", "row_limit")
+def test_more_members_than_the_bound_are_refused_row_limit(tmp_path: Path) -> None:
+    complete = execute_measure(*paths(tmp_path), request([], where("region", "EQ", "West")))
+    first = execute_measure(*paths(tmp_path), {**request([], where("region", "EQ", "West")), "maxMembers": 1})
+    assert len(complete["members"]) > 1  # type: ignore[arg-type]
+    assert (first["status"], first["code"]) == ("refused", "row_limit") and "members" not in first
 
 
 TAMPERS = {

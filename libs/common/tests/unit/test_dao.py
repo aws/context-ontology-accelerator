@@ -413,6 +413,17 @@ class TestDynamoDBDAOQueryAll:
 
         assert table.query.call_args.kwargs["ExclusiveStartKey"] == {"PK": "a"}
 
+    def test_expired_read_never_returns_a_partial_grant_page(self, mock_table):
+        from coa_common.read_deadline import read_deadline
+
+        table, _ = mock_table
+        table.query.return_value = {"Items": [{"PK": "a"}], "LastEvaluatedKey": {"PK": "a"}}
+        budgets = iter([1.0, 0.0])
+        dao = DynamoDBDAO("test-table", region="us-east-1")
+        with read_deadline(lambda: next(budgets)), pytest.raises(TimeoutError):
+            dao.query_all(QueryParams(key_condition="PK = :pk", expression_values={":pk": "x"}))
+        table.query.assert_called_once()
+
     def test_raises_rather_than_returning_a_partial_set(self, mock_table):
         """Hitting the page bound must fail loudly — silent truncation is the bug."""
         table, _ = mock_table

@@ -41,9 +41,9 @@ GRAPH_METRIC = {
     "key": "01JWDYOUTUBEDMACOUNT000000",
     "document": {
         "name": "youtube_fans_dma_count",
-        "description": "Markets with a household that loves YouTube",
-        "dataset": "households",
-        "measure": {"agg": "COUNT_DISTINCT", "field": "households.dma"},
+        "description": "Markets with a housemate that loves YouTube",
+        "dataset": "housemates",
+        "measure": {"agg": "COUNT_DISTINCT", "field": "housemates.dma"},
         "filters": [
             {
                 "segment": "appAffinity",
