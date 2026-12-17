@@ -40,7 +40,7 @@ from ...request_caps import token_cap
 from ...trace import client_error_detail
 from ..knowledge_retriever import Tier3Result, _has_document_provenance, _supporting_content_from_chunk
 from ..synthesizer import _NO_LANGUAGE_TAGS, fit_chunks_to_budget, synth_max_context_chars
-from .budget import BudgetClock
+from .budget import DEADLINE_MARGIN_S, BudgetClock, within_deadline
 from .context import AccumulatedContext
 from .controller import PendingSql, _apply_shacl_hook, insufficiency_reason, take_pending_sql
 from .models import StopReason, SubQuestion
@@ -55,6 +55,7 @@ from .tools.structured_tool import NL_TO_SPARQL_TOOL, NL_TO_SQL_TOOL
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, no runtime/graphrag import
     from ...clients.base import LLMClient
+    from ...deadline import Deadline
     from ...trace import TraceCollector
     from ..graph_traverser import GraphEntity
     from ..synthesizer import SynthesisResult, Synthesizer
@@ -317,12 +318,14 @@ class AgenticRetriever:
         has_structured_source: bool = True,
         has_unstructured_source: bool = True,
         exclude_tools: frozenset[str] = frozenset(),
+        withheld_metrics: frozenset[str] = frozenset(),
         profile: dict | None = None,
         options: dict | None = None,
         model_id: str | None = None,
         schema_visible: bool = False,
         shacl_hook: ShaclHook | None = None,
         exhaustive: bool = False,
+        deadline: Deadline | None = None,
         **_: Any,
     ) -> Tier3Result:
         """Run one agentic reasoning session and synthesize a best-effort answer.
@@ -355,6 +358,9 @@ class AgenticRetriever:
                 when False the chunk/topic vector tools are withheld from the planner.
             exclude_tools: Additional tool names to withhold from the planner for
                 this request (per-request ablation via ``options.excludeTools``).
+            withheld_metrics: Ids of governed metrics Tier 1 declined because the
+                question qualifies them (e.g. "last quarter"). ``metric_lookup`` neither
+                lists nor runs them, since it runs a metric over its whole period.
             profile: Optional authenticated caller profile threaded to the tools
                 out-of-band (e.g. for structured-query authorization).
             options: Optional per-request options bag threaded to the tools
@@ -370,6 +376,8 @@ class AgenticRetriever:
                 ``None`` disables agentic validation.
             exhaustive: The router's enumeration flag. Diversifies the final
                 synthesis window to one chunk per distinct document.
+            deadline: The request's deadline. The session's time budget is cut to what it leaves (see
+                :func:`.budget.within_deadline`), so the session stops before the request times out.
 
         Returns:
             A :class:`Tier3Result` with ``synthesized_answer``,
@@ -389,7 +397,19 @@ class AgenticRetriever:
         validate_namespace(namespace)
 
         opts = options or {}
-        clock = BudgetClock(self._budget, clock=self._clock_source)
+        effective = within_deadline(self._budget, deadline)
+        if deadline is not None and effective.time_budget_s < self._budget.time_budget_s:
+            # Tier 1 and Tier 2 spent part of the request: without this the session ending on its time budget looks
+            # like one that used its whole configured budget.
+            logger.info(
+                "agentic_budget_cut_to_deadline",
+                namespace=namespace,
+                configured_s=self._budget.time_budget_s,
+                effective_s=round(effective.time_budget_s, 1),
+                request_remaining_s=round(deadline.remaining_s(), 1),
+                request_spent=deadline.remaining_s() <= DEADLINE_MARGIN_S,
+            )
+        clock = BudgetClock(effective, clock=self._clock_source)
         clock.started()
         ctx = AccumulatedContext()
         trace.record("agentic_session_start", "success", 0, detail=query[:80])
@@ -516,6 +536,8 @@ class AgenticRetriever:
         # request options by the writer, so a direct Tier-2 answer keeps its shape.
         if opts.get("sqlComputeMetric") is True:
             tool_context["compute_metric"] = True
+        if withheld_metrics:
+            tool_context["withheld_metrics"] = withheld_metrics
         if requested_gated:
             trace.record(
                 "tools_gated",
@@ -584,7 +606,16 @@ class AgenticRetriever:
         # concurrently with decomposition above). A non-empty catalogue is listed in the
         # tool's description so the planner can name from it; an empty one withholds the
         # tool from the planner — the first-pass fetch still runs and still grant-checks it.
-        metric_catalogue = await catalogue_task if catalogue_task is not None else []
+        fetched_catalogue = await catalogue_task if catalogue_task is not None else []
+        metric_catalogue = [m for m in fetched_catalogue if m.get("metric_id") not in withheld_metrics]
+        if withheld_metrics:
+            # Recorded as tools_gated, a step the trace UI already labels.
+            trace.record(
+                "tools_gated",
+                "success",
+                clock.elapsed_ms(),
+                detail=f"metric_lookup withholding {sorted(withheld_metrics)} (Tier 1 qualifier decline)",
+            )
         if metric_catalogue:
             overrides[METRIC_LOOKUP_TOOL] = metric_tool.for_request(metric_catalogue)
         else:
@@ -844,14 +875,18 @@ class AgenticRetriever:
         # metric answers the whole question on its own, so the SQL writer must not also
         # compute it: its number could differ from the metric's approved figure, which is
         # the deep-reasoning / standard-mode mismatch this is meant to remove. The metric
-        # fetch still runs and still enforces the grant, so a caller the matched metric's
-        # grant does not permit is denied here, exactly as Tier 1 denies them, rather than
-        # answered by nl_to_sql. A caller filtering through options.dimensions asked for a
+        # match reads only the metrics the caller's grant permits, as Tier 1's does, so a
+        # metric the grant hides is no match and the SQL writer answers from the tables
+        # the caller may read. A caller filtering through options.dimensions asked for a
         # slice the metric run as defined does not give; leave that to the SQL writer.
         metric_tool = tools.get(METRIC_LOOKUP_TOOL) if metric_allowed else None
         if metric_tool is not None and (tool_context.get("options") or {}).get("dimensions"):
             metric_tool = None
-        metric_name = await metric_tool.match_question(query, namespace) if metric_tool is not None else ""
+        metric_name = (
+            await metric_tool.match_question(query, namespace, tool_context.get("profile"))
+            if metric_tool is not None
+            else ""
+        )
 
         async def _sql() -> None:
             # A matched governed metric already answers the whole question (Tier 1's rule);

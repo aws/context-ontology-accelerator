@@ -449,6 +449,7 @@ apply GetStudioAcceptPreview @examples([
                 }
                 mapsNoTable: false
             }
+            questions: { total: 3, answerable: 0, expressible: 2, notExpressible: 0, unchecked: 1 }
         }
     }
 ])
@@ -935,5 +936,13 @@ apply CheckStudioQuestion @examples([
         title: "Ask the assistant to check a question"
         input: { namespaceId: "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d", proposalId: "0f1e2d3c-4b5a-4968-8776-655443322110", questionId: "6f1c2d3e-q1" }
         output: { turnId: "20261021T091000000000Z-5a6b7c8d", seq: 41 }
+    }
+])
+
+apply SuggestStudioQuestions @examples([
+    {
+        title: "Ask the assistant to suggest questions"
+        input: { namespaceId: "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d", proposalId: "0f1e2d3c-4b5a-4968-8776-655443322110" }
+        output: { turnId: "20261021T092000000000Z-6b7c8d9e", seq: 58 }
     }
 ])

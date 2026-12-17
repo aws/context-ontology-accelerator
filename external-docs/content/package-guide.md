@@ -82,16 +82,16 @@ Nx orchestrates builds, tests, and linting across all packages. Add `packages/my
   "implicitDependencies": ["common"],
   "targets": {
     "lint": {
-      "command": "uv run ruff check packages/my-new-package && uv run ruff format --check packages/my-new-package && uv run mypy packages/my-new-package/src --ignore-missing-imports --cache-dir packages/my-new-package/.mypy_cache"
+      "command": "uv run --no-sync ruff check packages/my-new-package && uv run --no-sync ruff format --check packages/my-new-package && uv run --no-sync mypy packages/my-new-package/src --ignore-missing-imports --cache-dir packages/my-new-package/.mypy_cache"
     },
     "test": {
-      "command": "COVERAGE_FILE=packages/my-new-package/.coverage uv run pytest packages/my-new-package/tests/unit -v --tb=short --cov=packages/my-new-package/src --cov-report=term-missing --cov-report=xml:packages/my-new-package/coverage.xml --cov-fail-under=80 --junitxml=packages/my-new-package/junit.xml"
+      "command": "COVERAGE_FILE=packages/my-new-package/.coverage uv run --no-sync pytest packages/my-new-package/tests/unit -v --tb=short --cov=packages/my-new-package/src --cov-report=term-missing --cov-report=xml:packages/my-new-package/coverage.xml --cov-fail-under=80 --junitxml=packages/my-new-package/junit.xml"
     },
     "format": {
-      "command": "uv run ruff format packages/my-new-package"
+      "command": "uv run --no-sync ruff format packages/my-new-package"
     },
     "format:check": {
-      "command": "uv run ruff format --check packages/my-new-package"
+      "command": "uv run --no-sync ruff format --check packages/my-new-package"
     }
   }
 }
@@ -100,7 +100,9 @@ Nx orchestrates builds, tests, and linting across all packages. Add `packages/my
 **Important fields:**
 - `name`: Must match the directory name under `packages/`
 - `implicitDependencies`: List packages this one depends on (usually includes `"common"`)
-- `targets`: Defines commands that Nx can run (`lint`, `test`, `format`)
+- `targets`: Defines commands that Nx can run (`lint`, `test`, `format`). Each `uv run` passes `--no-sync`: Nx targets
+  never re-sync the workspace (a re-sync needs the network), and `tests/unit/test_nx_targets_do_not_sync.py` fails on a
+  plain `uv run`.
 
 ### 4. Register in the workspace
 
@@ -119,11 +121,11 @@ members = [
 ### 5. Install and verify
 
 ```bash
-# Sync all workspace packages (including the new one)
-uv sync
+# Sync all workspace packages (including the new one); the Nx targets below do not sync
+uv sync --all-packages
 
 # Verify the package is recognized
-uv run python -c "import coa_my_new_package; print('OK')"
+uv run --no-sync python -c "import coa_my_new_package; print('OK')"
 
 # Run lint and tests
 pnpm nx run my-new-package:lint
@@ -255,6 +257,9 @@ make test
 # Run integration tests (requires deployed dev stack)
 make test-integ
 
+# Run the integration tests that need no AWS account (see libs/local-aws/README.md)
+make test-local-integ
+
 # Build all packages
 make build
 ```
@@ -280,6 +285,7 @@ make build
 | ---------------- | ---------------------------------- |
 | `libs/common`    | Shared config, logging, exceptions, S3 utilities, DynamoDB helpers (`DDBAccess`), and ingestion pipeline constants |
 | `libs/ts-shared` | Shared TypeScript types and enums (mirrors `libs/common` for cross-language type safety) |
+| `libs/local-aws` | Dev-only pytest plugin that runs integration tests with no AWS account (moto on loopback, hermetic env, egress guard); see its README |
 
 ## Web App
 

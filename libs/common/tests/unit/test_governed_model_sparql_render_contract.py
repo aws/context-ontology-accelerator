@@ -113,7 +113,7 @@ def _term(rng: random.Random, kind: str) -> dict[str, Any]:
     if kind == "param":
         return {"param": rng.choice(["app", "floor", "genre"])}
     if kind == "iri":
-        return {"iri": rng.choice(["https://example.test/id/app/youtube", "https://ex.test/a#b", "urn:x:y"])}
+        return {"iri": rng.choice(["https://example.test/id/app/youstream", "https://ex.test/a#b", "urn:x:y"])}
     term: dict[str, Any] = {"literal": rng.choice(LITERALS)}
     draw = rng.random()
     if draw < 0.3:

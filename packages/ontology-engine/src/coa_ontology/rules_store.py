@@ -44,6 +44,7 @@ from typing import Any
 
 import structlog
 from coa_common.constants import ONTOLOGY_ARTIFACT_SHACL, ONTOLOGY_ARTIFACT_SHACL_RULES
+from coa_common.shacl.rule_identity import annotate_rule_shapes, clean_rule_name
 from coa_common.shacl.safety import UnsafeShapesError, blank_node_safe_merge, check_pattern, screen_shapes_turtle
 
 # The property-shape constraints serve evaluates on query results (one shared set, so
@@ -409,6 +410,11 @@ def get_rule(namespace: str, rule_id: str) -> Rule:
     raise RuleNotFoundError(rule_id)
 
 
+def _same_name(a: str, b: str) -> bool:
+    """Whether two rule names read the same in the trace, which shows the cleaned name."""
+    return clean_rule_name(a) == clean_rule_name(b)
+
+
 def create_rule(
     namespace: str,
     *,
@@ -457,7 +463,7 @@ def create_rule(
     def _apply(rules: list[Rule]) -> None:
         # Re-check the name conflict against FRESH state on every CAS retry, so a
         # concurrently-created same-name rule is detected rather than clobbered.
-        if any(c.name == name for c in rules):
+        if any(_same_name(c.name, name) for c in rules):
             raise RuleConflictError(f"a Rule named {name!r} already exists")
         rules.append(rule)
 
@@ -491,7 +497,7 @@ def update_rule(namespace: str, rule_id: str, *, expected_updated_at: str | None
             raise RuleStaleError()
 
         if (new_name := fields.get("name")) is not None:
-            if any(c.name == new_name and c.rule_id != rule_id for c in rules):
+            if any(_same_name(c.name, new_name) and c.rule_id != rule_id for c in rules):
                 raise RuleConflictError(f"a Rule named {new_name!r} already exists")
             target.name = new_name
         spec_field = fields.get("spec")
@@ -1631,17 +1637,38 @@ def compile_and_publish(namespace: str, *, confirm_empty: bool = False) -> tuple
     return n_constraints, n_rules, warnings
 
 
+def _marked(ttl: str, rule: Rule) -> str:
+    """``ttl`` with every shape marked as ``rule``'s, so a violation can be reported by the rule's name."""
+    if not ttl.strip():
+        return ""
+    g = Graph().parse(data=ttl, format="turtle")
+    annotate_rule_shapes(g, rule.rule_id, rule.name)
+    return g.serialize(format="turtle")
+
+
 def _compile_artifacts(rules: list[Rule], uri_prefix: str) -> tuple[str, str]:
-    """The (constraints, rules) artifact Turtle for ``rules``."""
+    """The (constraints, rules) artifact Turtle for ``rules``, each rule's shapes marked with its id and name."""
     from coa_ontology.validation.shapes.config import compile_rules_to_shacl, compile_to_shacl
 
-    config, custom_shapes, custom_rules = to_constraint_config(rules)
+    constraint_parts: list[str] = []
+    rule_parts: list[str] = []
+    for rule in rules:
+        config, custom_shapes, custom_rules = to_constraint_config([rule])
+        try:
+            constraint_parts.append(
+                _marked(_merged_turtle([compile_to_shacl(config, uri_prefix), *custom_shapes]), rule)
+            )
+            rule_parts.append(
+                _marked(_merged_turtle([compile_rules_to_shacl(config, uri_prefix), *custom_rules]), rule)
+            )
+        except Exception as e:  # noqa: BLE001 — ValueError from the compilers, a bare Exception from the serializer
+            raise RuleValidationError(
+                f"rule {clean_rule_name(rule.name)!r} could not be compiled: {str(e) or type(e).__name__}"
+            ) from e
     try:
-        constraints_ttl = _merged_turtle([compile_to_shacl(config, uri_prefix), *custom_shapes])
-        rules_ttl = _merged_turtle([compile_rules_to_shacl(config, uri_prefix), *custom_rules])
-    except Exception as e:  # noqa: BLE001 — ValueError from the compilers, a bare Exception from the serializer
+        return _merged_turtle(constraint_parts), _merged_turtle(rule_parts)
+    except Exception as e:  # noqa: BLE001 — a bare Exception from the serializer
         raise RuleValidationError(f"the rules could not be compiled: {str(e) or type(e).__name__}") from e
-    return constraints_ttl, rules_ttl
 
 
 def _artifacts_load(rules: list[Rule], uri_prefix: str) -> bool:

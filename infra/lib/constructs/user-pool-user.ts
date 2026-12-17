@@ -40,7 +40,7 @@ export class UserPoolUser extends SCLConstruct {
       functionName: this.prefixed("admin-user-cr"),
       entry: path.join(__dirname, "../lambdas/admin-user-handler.ts"),
       handler: "handler",
-      runtime: lambda.Runtime.NODEJS_22_X,
+      runtime: lambda.Runtime.NODEJS_24_X,
       timeout: cdk.Duration.minutes(1),
     });
 

@@ -107,7 +107,7 @@ structure OntologyRecord {
     /// Absent for normal, fully-materialized ontologies.
     status: String
 
-    /// Set when an async delete's teardown failed (graph/embedding hard gate),
+    /// Set when an async delete's teardown failed (graph/embedding/proposal hard gate),
     /// leaving the row in status "deleting". Lets a client distinguish a stuck
     /// delete (re-issue DELETE to retry) from one still in progress. Cleared
     /// when a fresh delete starts; absent otherwise.
@@ -252,11 +252,17 @@ operation GetOntology {
 ///
 /// Returns 409 (ConflictError) while a deployment or another ontology's delete holds the
 /// namespace's deploy lock, and while a version publish runs that snapshots this ontology or
-/// would land while this delete stops serving it. Re-issued while this ontology's own delete
+/// would land while this delete stops serving it. While an upload of this ontology runs, or may
+/// still start, its delete returns 409 too. Re-issued while this ontology's own delete
 /// still runs, it returns 202 without starting a second one; if that delete failed but has not
 /// released the lock yet, it returns 409 until it has. An ontology that exists only in the graph
 /// (no registry entry) has no row to record its delete on, so a re-issue while that delete still
-/// runs returns 409 until its graph is dropped, then 404.
+/// runs returns 409, and once it has finished 404. A re-issue after a delete stopped before it
+/// finished runs it again, even when the ontology's graph and registry entry are already gone.
+/// While induced ontologies exist in the namespace, a non-induced ontology's delete is refused
+/// with 409, except a re-issue that finishes a delete that passed that check and began its
+/// teardown. A registered ontology's teardown begins with its graph drop, so a re-issue after a
+/// failed drop is refused again.
 @idempotent
 @http(method: "DELETE", uri: "/namespaces/{namespaceId}/ontologies", code: 202)
 operation DeleteOntology {
@@ -466,6 +472,15 @@ structure IngestJob {
 /// Ingest an ontology file from S3 (async — returns 202, poll ingest-status).
 ///
 /// Each call starts a new ingest job; send a `clientToken` to make a retry safe.
+/// While an ontology delete runs in the namespace the request is refused with a
+/// 409 and starts nothing; send it again once the delete has finished (a delete
+/// that stopped unexpectedly holds the namespace for up to 30 minutes, and an
+/// upload of the ontology it was deleting until that delete is run again; when
+/// that delete left the ontology unlisted, the upload runs it again itself and is
+/// refused until it has finished). It is
+/// refused with a 409 too while another upload of the same ontology runs, or may
+/// still start; retry once it has finished (one that stopped is reported failed
+/// after 6 hours, and the ontology is then deleted before it is uploaded again).
 @http(method: "POST", uri: "/namespaces/{namespaceId}/ontologies/{ontologyId}/ingest-from-s3", code: 202)
 operation IngestOntologyFromS3 {
     input := {
@@ -508,7 +523,10 @@ operation IngestOntologyFromS3 {
     }
 }
 
-/// Poll ingest job status.
+/// Poll ingest job status. A job still pending 10 minutes after it was recorded never started:
+/// it is reported failed ("Ingest did not start; start it again."). A running one whose worker
+/// has written nothing for 6 hours stopped: it is reported failed ("Ingest did not finish;
+/// delete the ontology, then upload it again."), and so is its ontology's entry.
 @readonly
 @http(method: "GET", uri: "/namespaces/{namespaceId}/ontologies/{ontologyId}/ingest-status/{jobId}", code: 200)
 operation GetIngestStatus {

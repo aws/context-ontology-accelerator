@@ -5,7 +5,8 @@ import React from "react";
 import { render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { LocaleProvider } from "../../../i18n/LocaleProvider";
-import { StudioHelpPanel } from "./StudioHelpPanel";
+import { StudioHelpPanel, type HelpTopic } from "./StudioHelpPanel";
+import { STRUCTURED_QUERIES } from "./studio-messages";
 
 function heading(): HTMLElement {
   return screen.getByRole("heading", {
@@ -22,7 +23,7 @@ describe("StudioHelpPanel", () => {
 
   it("explains Accept and the terms every help defines, then each part of the page", () => {
     render(
-      <StudioHelpPanel focusRequest={0} focusTarget={{ current: false }} />,
+      <StudioHelpPanel focusRequest={0} focusTarget={{ current: null }} />,
     );
     expect(
       screen.getByText(
@@ -51,7 +52,9 @@ describe("StudioHelpPanel", () => {
       "Undo, Redo and History",
       "Chat",
       "Checks",
+      "Structured queries",
       "Query",
+      "Query targets",
       "Questions",
       "When a newer version is published",
       "Full screen",
@@ -62,12 +65,28 @@ describe("StudioHelpPanel", () => {
         /^The Inspector edits the class selected in the graph: its label and description, its parents and subclasses, its attributes and relationships, and its grounding\. Open an attribute or a relationship from its class to edit its label, description, domain, and datatype or range\. .* The Inspector shows mappings but does not edit them\.$/,
       ),
     ).toBeTruthy();
-    // The Query tab's three targets, and the SQL a database query used.
-    expect(
-      screen.getByText(
-        /^The Query tab runs read-only queries: SPARQL on the draft, Cypher on the documents' lexical graph, or SPARQL on the source databases through the VKG\. .* it also shows the SQL query used\.$/,
-      ),
-    ).toBeTruthy();
+    // The one definition of structured queries, which the Checks, the Accept
+    // dialog and the Inspector show behind an info icon.
+    expect(screen.getByText(STRUCTURED_QUERIES)).toBeTruthy();
+    // The Query tab's three targets, as its list names them: what each
+    // reads, and the SQL a database query used.
+    const targets = Object.fromEntries(
+      [...document.querySelectorAll("dt")]
+        .filter((dt) =>
+          ["This draft", "Documents", "Database"].includes(
+            dt.textContent ?? "",
+          ),
+        )
+        .map((dt) => [dt.textContent, dt.nextElementSibling?.textContent]),
+    );
+    expect(targets).toEqual({
+      "This draft":
+        "SPARQL on the draft's classes, attributes and relationships. The draft holds no data rows, so a query on it shows what the draft can express, not what the data holds.",
+      Documents:
+        "Cypher on the entities and facts extracted from the documents, in the namespace's lexical graph.",
+      Database:
+        "SPARQL on the live rows of the source databases, through the VKG, with your own table grants. The VKG maps the active version, not this draft. If your role can view the namespace's sources, the result also shows the SQL query used.",
+    });
     expect(
       screen.getByText(
         /Update to the latest version merges the proposal onto the newest version again and replays your changes on it\. Changes that no longer apply are listed, and you can update without them\.$/,
@@ -77,16 +96,17 @@ describe("StudioHelpPanel", () => {
 
   it("says what each result of a question's check means", () => {
     render(
-      <StudioHelpPanel focusRequest={0} focusTarget={{ current: false }} />,
+      <StudioHelpPanel focusRequest={0} focusTarget={{ current: null }} />,
     );
     const results = Object.fromEntries(
       [...document.querySelectorAll("dt")]
         .filter((dt) =>
           [
             "Not checked",
-            "Answerable",
-            "Expressible, no data",
-            "Not expressible",
+            "Not checked on this draft",
+            "Can answer",
+            "Can express, no data",
+            "Can't express yet",
           ].includes(dt.textContent ?? ""),
         )
         .map((dt) => [dt.textContent, dt.nextElementSibling?.textContent]),
@@ -94,21 +114,32 @@ describe("StudioHelpPanel", () => {
     expect(results).toEqual({
       "Not checked":
         "No check has run since the question was written or its text changed.",
-      Answerable: "The assistant's query on this draft returns rows.",
-      "Expressible, no data":
-        "The draft can express the question, but the query returns no rows yet.",
-      "Not expressible":
-        "The draft has no terms to express the question. The assistant also suggests the change set that would add them.",
+      "Not checked on this draft":
+        "The last check ran on another proposal's draft; its result shows in parentheses. Choose Check to test the question against this draft.",
+      "Can answer": "The assistant's query on this draft returns rows.",
+      "Can express, no data":
+        "The draft can express the question, but its query returns no rows: a draft holds no data rows. Run on database runs the query on the database's rows.",
+      "Can't express yet":
+        "The draft has no terms to express the question. The assistant also suggests the change set that would add them, which View suggested change opens in the Chat tab.",
     });
   });
 
+  it("moves focus to the query targets when the Query field's Info link asks for it", () => {
+    const target: { current: HelpTopic | null } = { current: "queryTargets" };
+    render(<StudioHelpPanel focusRequest={1} focusTarget={target} />);
+    expect(
+      screen.getByRole("heading", { name: "Query targets", level: 3 }),
+    ).toBe(document.activeElement);
+    expect(target.current).toBeNull();
+  });
+
   it("moves focus to its heading once when the Info link asks for it", () => {
-    const target = { current: true };
+    const target: { current: HelpTopic | null } = { current: "designer" };
     const view = render(
       <StudioHelpPanel focusRequest={1} focusTarget={target} />,
     );
     expect(heading()).toBe(document.activeElement);
-    expect(target.current).toBe(false);
+    expect(target.current).toBeNull();
 
     // Drawn again for another reason: focus stays where the user moved it.
     heading().blur();
@@ -118,7 +149,7 @@ describe("StudioHelpPanel", () => {
 
   it("leaves focus alone when nothing asked for it", () => {
     render(
-      <StudioHelpPanel focusRequest={0} focusTarget={{ current: false }} />,
+      <StudioHelpPanel focusRequest={0} focusTarget={{ current: null }} />,
     );
     expect(heading()).not.toBe(document.activeElement);
   });
@@ -127,7 +158,7 @@ describe("StudioHelpPanel", () => {
     window.localStorage.setItem("scl.locale", "ja");
     render(
       <LocaleProvider>
-        <StudioHelpPanel focusRequest={0} focusTarget={{ current: false }} />
+        <StudioHelpPanel focusRequest={0} focusTarget={{ current: null }} />
       </LocaleProvider>,
     );
     expect(

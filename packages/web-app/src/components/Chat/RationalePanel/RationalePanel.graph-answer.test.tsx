@@ -11,7 +11,7 @@ import { RationalePanel } from "./RationalePanel";
 import type { ChatMessage } from "@app-types";
 
 const CALL = {
-  entity: "household",
+  entity: "housemate",
   metrics: ["member_count"],
   segments: [
     {
@@ -27,7 +27,7 @@ const CALL = {
 const message: ChatMessage = {
   id: "msg-t1-graph",
   role: "assistant",
-  content: "9 households",
+  content: "9 housemates",
   timestamp: new Date("2026-10-23T01:00:00Z"),
   response: {
     requestId: "req-t1-graph",
@@ -37,7 +37,7 @@ const message: ChatMessage = {
         score: 1.0,
         rationale: "Deterministic: COA EvaluateMetrics",
       },
-      synthesizedAnswer: "9 households",
+      synthesizedAnswer: "9 housemates",
       trace: [
         {
           step: "routing.select",
@@ -91,7 +91,7 @@ describe("RationalePanel, a Tier 1 graph answer", () => {
   it.each([
     [
       "names the matched graph metric, each parameter and the entity",
-      "Matched appAffinity (app = youtube, minScore = 0.8) on household, counting members.",
+      "Matched appAffinity (app = youtube, minScore = 0.8) on housemate, counting members.",
     ],
     [
       "says EvaluateMetrics answered, how many executions, and as whom",

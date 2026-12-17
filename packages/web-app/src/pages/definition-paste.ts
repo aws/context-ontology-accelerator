@@ -6,7 +6,8 @@
  *  A metric record (the CreateMetric body, alone or as the one record of a metric-record file) fills the SQL form
  *  field for field, so saving it unchanged sends the same record. A COA-native segment (an entry, or the one
  *  segment of a COA-native file) fills the graph form. An Ossie metric (alone, or the one metric of an Ossie
- *  file) fills the SQL Aggregation fields from its measure; its Ossie-only fields are not kept. */
+ *  file) fills the SQL Aggregation fields from its measure; its Ossie-only fields are not kept. A parameterized
+ *  metric in COA's own Ossie export fills the form as the record it carries. */
 
 import {
   Parser,
@@ -139,9 +140,33 @@ function coaExtension(value: unknown): Record<string, unknown> {
   }
 }
 
+/** The parameterized metric COA's own Ossie export carries for ``name``, read back as its record. Its Ossie measure
+ *  is only the member count a plain Ossie reader sees, so filling the form from it would drop every filter. The
+ *  export is portable: its data source is the exporting namespace's, so the user picks one here (a plain Ossie
+ *  measure's source is kept only when it is one of this namespace's). */
+function fragmentRecord(name: string, entry: unknown): PastedDefinition {
+  let parsed: unknown;
+  try {
+    parsed = typeof entry === "string" ? JSON.parse(entry) : entry;
+  } catch {
+    parsed = undefined;
+  }
+  if (!isRecord(parsed) || !isRecord(parsed.fragment))
+    return fail(
+      "The Ossie metric {name} carries a parameterized metric the console cannot read. Use Import instead.",
+      { name },
+    );
+  const portable: Record<string, unknown> = { ...parsed, name };
+  delete portable.dataSourceId;
+  return record(portable);
+}
+
 function ossie(metric: unknown, datasets: unknown): PastedDefinition {
   if (!isRecord(metric) || typeof metric.name !== "string")
     return fail("An Ossie metric needs a name.");
+  const own = coaExtension(metric.custom_extensions);
+  if ("fragmentMetric" in own)
+    return fragmentRecord(metric.name, own.fragmentMetric);
   const dialects = isRecord(metric.expression)
     ? metric.expression.dialects
     : undefined;

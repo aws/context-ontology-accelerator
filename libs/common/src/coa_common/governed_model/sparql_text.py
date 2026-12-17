@@ -11,6 +11,8 @@ IRIs and literals (a datatype or language tag) as subjects and objects, plus
 parameter is that parameter. Normal SPARQL pastes in: ``PREFIX`` declarations and prefixed
 names, ``a``, ``;`` and ``,`` lists, ``&&`` between comparisons, a ``SELECT ?member WHERE { }``
 wrapper or outer braces, and ``#`` comments; each becomes the tree of its expanded text.
+One nested form is a count threshold, ``SELECT ?member WHERE { triples } GROUP BY ?member
+HAVING (COUNT(DISTINCT ?f) op ?param)`` (braced or not): the triples plus a ``count`` node.
 Everything else (OPTIONAL, UNION, nested groups, property paths, blank nodes, BIND, VALUES, IN,
 ``||``, functions, variable predicates, solution modifiers) is ``unsupported_syntax``, named with
 its line and column and ``ACCEPTED_EXAMPLE``. A language-tagged literal is stored with the
@@ -188,10 +190,27 @@ class _Parser:
         if not self.at("word", "WHERE") and not self.at("punct", "{"):
             self.unsupported(f"a SELECT of anything but ?{self.member}")
 
-    def body(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    def body(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, str] | None]:
         self.prologue()
-        if self.at("word", "SELECT"):
+        nested = self.i if self.at("punct", "{") and self.peek(1)[1].upper() == "SELECT" else None
+        self.i += nested is not None
+        selected = self.at("word", "SELECT")
+        if selected:
             self.select()
+        pattern, filters = self.selection()
+        count = self.having(filters) if selected and self.at("word", "GROUP") else None
+        if nested is not None:
+            if count is None:
+                self.i = nested + 1
+                self.unsupported("a nested SELECT")
+            self.take("punct", "}", "'}' to close the nested SELECT")
+        if self.peek() != _END:
+            self.expected("the end of the body")
+        if not pattern:
+            raise ModelError(UNSUPPORTED_SYNTAX, "a SPARQL body needs at least one triple pattern")
+        return pattern, filters, count
+
+    def selection(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         if self.at("word", "WHERE"):
             self.i += 1
             if not self.at("punct", "{"):
@@ -202,11 +221,37 @@ class _Parser:
         pattern, filters = self.group(braced)
         if braced:
             self.take("punct", "}", "'}' to close the group")
-        if self.peek() != _END:
-            self.expected("the end of the body")
-        if not pattern:
-            raise ModelError(UNSUPPORTED_SYNTAX, "a SPARQL body needs at least one triple pattern")
         return pattern, filters
+
+    def having(self, filters: list[dict[str, Any]]) -> dict[str, str]:
+        """``GROUP BY ?member HAVING (COUNT(DISTINCT ?f) op ?param)``: the one count threshold a body may state."""
+        start = self.i
+        self.i += 1
+        self.take("word", "BY", "BY after GROUP")
+        if self.peek() != ("var", f"?{self.member}"):
+            self.i = start
+            self.unsupported(f"a GROUP BY of anything but ?{self.member}")
+        self.i += 1
+        if not self.at("word", "HAVING"):
+            self.expected(f"HAVING (COUNT(DISTINCT ?variable) op ?parameter) after GROUP BY ?{self.member}")
+        self.i += 1
+        self.take("punct", "(", "'(' after HAVING")
+        if (self.peek()[1].upper(), self.peek(1)[1], self.peek(2)[1].upper()) != ("COUNT", "(", "DISTINCT"):
+            self.unsupported("a HAVING test other than COUNT(DISTINCT ?variable) op ?parameter")
+        self.i += 3
+        counted = self.take("var", what="the counted ?variable")[1:]
+        self.take("punct", ")", "')' after the counted variable")
+        if not self.at("op") or self.peek()[1] not in _OPS:
+            self.expected("a comparison operator (=, !=, <, <=, >, >=)")
+        op = _OPS[self.take("op")]
+        if not self.at("var") or self.peek()[1][1:] not in self.parameters:
+            self.unsupported("a count threshold that is not a declared parameter")
+        param = self.take("var")[1:]
+        self.take("punct", ")", "')' to close HAVING")
+        if filters:
+            self.i = start
+            self.unsupported("a FILTER inside a counted pattern")
+        return {"var": counted, "op": op, "param": param}
 
     # -- the group: triple patterns and filters --------------------------------------------------------------------
 
@@ -351,10 +396,12 @@ class _Parser:
 
 def parse_sparql(text: str, member_variable: str, parameters: Collection[str]) -> dict[str, Any]:
     """Parse authoring text to the stored ``body.sparql`` tree (it is then decoded and checked as usual)."""
-    pattern, filters = _Parser(text, member_variable, parameters).body()
+    pattern, filters, count = _Parser(text, member_variable, parameters).body()
     tree: dict[str, Any] = {"languageVersion": "1.1", "memberVariable": member_variable, "pattern": pattern}
     if filters:
         tree["filters"] = filters
+    if count is not None:
+        tree["count"] = count
     return tree
 
 
@@ -375,4 +422,8 @@ def render_sparql(body: SparqlBody) -> str:
     """Render a stored SPARQL tree as authoring text; parsing it yields the identical tree."""
     lines = [f"{_render_term(t.s)} <{t.p}> {_render_term(t.o)} ." for t in body.pattern]
     lines += [f"FILTER (?{f.var} {_RENDER_OPS[f.op]} {_render_term(f.value)})" for f in body.filters]
-    return "\n".join(lines)
+    if body.count is None:
+        return "\n".join(lines)
+    member, count = body.member_variable, body.count
+    test = f"COUNT(DISTINCT ?{count.var}) {_RENDER_OPS[count.op]} ?{count.param}"
+    return f"SELECT ?{member} WHERE {{\n" + "\n".join(lines) + f"\n}} GROUP BY ?{member} HAVING ({test})"

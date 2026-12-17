@@ -1,0 +1,508 @@
+{
+ "answer": {
+  "carried": [],
+  "conversions": [],
+  "imported": 6,
+  "losses": [],
+  "refused": []
+ },
+ "body": [
+  "content"
+ ],
+ "dataSourceId": null,
+ "governed": {
+  "documents": [
+   {
+    "document": {
+     "fields": [
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "housemate_id"
+       },
+       "name": "housemate_id"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "target"
+       },
+       "name": "target"
+      },
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "score"
+       },
+       "name": "score"
+      }
+     ],
+     "name": "app_scores",
+     "primaryKey": [
+      "housemate_id",
+      "target"
+     ],
+     "source": {
+      "dataSourceId": "affinity_sql",
+      "table": "app_scores"
+     }
+    },
+    "key": "app_scores",
+    "kind": "dataset"
+   },
+   {
+    "document": {
+     "fields": [
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "housemate_id"
+       },
+       "name": "housemate_id"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "target"
+       },
+       "name": "target"
+      },
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "score"
+       },
+       "name": "score"
+      }
+     ],
+     "name": "brand_scores",
+     "primaryKey": [
+      "housemate_id",
+      "target"
+     ],
+     "source": {
+      "dataSourceId": "affinity_sql",
+      "table": "brand_scores"
+     }
+    },
+    "key": "brand_scores",
+    "kind": "dataset"
+   },
+   {
+    "document": {
+     "fields": [
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "housemate_id"
+       },
+       "name": "housemate_id"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "target"
+       },
+       "name": "target"
+      },
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "score"
+       },
+       "name": "score"
+      }
+     ],
+     "name": "genre_scores",
+     "primaryKey": [
+      "housemate_id",
+      "target"
+     ],
+     "source": {
+      "dataSourceId": "affinity_sql",
+      "table": "genre_scores"
+     }
+    },
+    "key": "genre_scores",
+    "kind": "dataset"
+   },
+   {
+    "document": {
+     "fields": [
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "housemate_id"
+       },
+       "name": "housemate_id"
+      },
+      {
+       "datatype": "string",
+       "dimension": true,
+       "expr": {
+        "column": "dma"
+       },
+       "name": "dma"
+      }
+     ],
+     "name": "housemates",
+     "primaryKey": [
+      "housemate_id"
+     ],
+     "source": {
+      "dataSourceId": "affinity_sql",
+      "table": "housemates"
+     }
+    },
+    "key": "housemates",
+    "kind": "dataset"
+   },
+   {
+    "document": {
+     "fields": [
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "housemate_id"
+       },
+       "name": "housemate_id"
+      },
+      {
+       "datatype": "string",
+       "expr": {
+        "column": "target"
+       },
+       "name": "target"
+      },
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "score"
+       },
+       "name": "score"
+      }
+     ],
+     "name": "network_scores",
+     "primaryKey": [
+      "housemate_id",
+      "target"
+     ],
+     "source": {
+      "dataSourceId": "affinity_sql",
+      "table": "network_scores"
+     }
+    },
+    "key": "network_scores",
+    "kind": "dataset"
+   },
+   {
+    "document": {
+     "dimensions": [
+      "housemates.dma"
+     ],
+     "identity": {
+      "dataset": "housemates",
+      "key": [
+       "housemate_id"
+      ],
+      "kind": "SQL_KEY"
+     },
+     "matching": {
+      "numeric": [],
+      "subject": []
+     },
+     "name": "housemate"
+    },
+    "key": "housemate",
+    "kind": "entity"
+   },
+   {
+    "document": {
+     "cardinality": "MANY_TO_ONE",
+     "from": "app_scores",
+     "fromColumns": [
+      "housemate_id"
+     ],
+     "name": "app_scores_to_housemates",
+     "to": "housemates",
+     "toColumns": [
+      "housemate_id"
+     ]
+    },
+    "key": "app_scores_to_housemates",
+    "kind": "relationship"
+   },
+   {
+    "document": {
+     "cardinality": "MANY_TO_ONE",
+     "from": "brand_scores",
+     "fromColumns": [
+      "housemate_id"
+     ],
+     "name": "brand_scores_to_housemates",
+     "to": "housemates",
+     "toColumns": [
+      "housemate_id"
+     ]
+    },
+    "key": "brand_scores_to_housemates",
+    "kind": "relationship"
+   },
+   {
+    "document": {
+     "cardinality": "MANY_TO_ONE",
+     "from": "genre_scores",
+     "fromColumns": [
+      "housemate_id"
+     ],
+     "name": "genre_scores_to_housemates",
+     "to": "housemates",
+     "toColumns": [
+      "housemate_id"
+     ]
+    },
+    "key": "genre_scores_to_housemates",
+    "kind": "relationship"
+   },
+   {
+    "document": {
+     "cardinality": "MANY_TO_ONE",
+     "from": "network_scores",
+     "fromColumns": [
+      "housemate_id"
+     ],
+     "name": "network_scores_to_housemates",
+     "to": "housemates",
+     "toColumns": [
+      "housemate_id"
+     ]
+    },
+    "key": "network_scores_to_housemates",
+    "kind": "relationship"
+   },
+   {
+    "document": {
+     "absence": "no_row_or_edge",
+     "body": {
+      "sql": {
+       "predicate": {
+        "all": [
+         {
+          "field": "target",
+          "op": "EQ",
+          "value": {
+           "param": "app"
+          }
+         },
+         {
+          "field": "score",
+          "op": "GT",
+          "value": {
+           "param": "minScore"
+          }
+         }
+        ]
+       }
+      }
+     },
+     "name": "appAffinity",
+     "parameters": [
+      {
+       "allowedValues": [
+        "https://example.test/affinity/id/app/shortclips",
+        "https://example.test/affinity/id/app/streamflix",
+        "https://example.test/affinity/id/app/youstream",
+        "https://example.test/affinity/id/app/youstream_tv"
+       ],
+       "name": "app",
+       "operator": "=",
+       "type": "enum"
+      },
+      {
+       "default": "0.5",
+       "maximum": "1",
+       "minimum": "0",
+       "name": "minScore",
+       "operator": ">",
+       "type": "number"
+      }
+     ],
+     "presets": {},
+     "scope": {
+      "dataset": "app_scores"
+     }
+    },
+    "key": "appAffinity",
+    "kind": "segment"
+   },
+   {
+    "document": {
+     "absence": "no_row_or_edge",
+     "body": {
+      "sql": {
+       "predicate": {
+        "all": [
+         {
+          "field": "target",
+          "op": "EQ",
+          "value": {
+           "param": "brand"
+          }
+         },
+         {
+          "field": "score",
+          "op": "GT",
+          "value": {
+           "param": "minScore"
+          }
+         }
+        ]
+       }
+      }
+     },
+     "name": "brandAffinity",
+     "parameters": [
+      {
+       "allowedValues": [
+        "https://example.test/affinity/id/brand/chatgpt_ad",
+        "https://example.test/affinity/id/brand/citycars",
+        "https://example.test/affinity/id/brand/runfast_shoes"
+       ],
+       "name": "brand",
+       "operator": "=",
+       "type": "enum"
+      },
+      {
+       "default": "0.5",
+       "maximum": "1",
+       "minimum": "0",
+       "name": "minScore",
+       "operator": ">",
+       "type": "number"
+      }
+     ],
+     "presets": {},
+     "scope": {
+      "dataset": "brand_scores"
+     }
+    },
+    "key": "brandAffinity",
+    "kind": "segment"
+   },
+   {
+    "document": {
+     "absence": "no_row_or_edge",
+     "body": {
+      "sql": {
+       "predicate": {
+        "all": [
+         {
+          "field": "target",
+          "op": "EQ",
+          "value": {
+           "param": "genre"
+          }
+         },
+         {
+          "field": "score",
+          "op": "GT",
+          "value": {
+           "param": "minScore"
+          }
+         }
+        ]
+       }
+      }
+     },
+     "name": "genreAffinity",
+     "parameters": [
+      {
+       "allowedValues": [
+        "https://example.test/affinity/id/genre/comedy",
+        "https://example.test/affinity/id/genre/drama",
+        "https://example.test/affinity/id/genre/news",
+        "https://example.test/affinity/id/genre/sports"
+       ],
+       "name": "genre",
+       "operator": "=",
+       "type": "enum"
+      },
+      {
+       "default": "0.5",
+       "maximum": "1",
+       "minimum": "0",
+       "name": "minScore",
+       "operator": ">",
+       "type": "number"
+      }
+     ],
+     "presets": {},
+     "scope": {
+      "dataset": "genre_scores"
+     }
+    },
+    "key": "genreAffinity",
+    "kind": "segment"
+   },
+   {
+    "document": {
+     "absence": "no_row_or_edge",
+     "body": {
+      "sql": {
+       "predicate": {
+        "all": [
+         {
+          "field": "target",
+          "op": "EQ",
+          "value": {
+           "param": "network"
+          }
+         },
+         {
+          "field": "score",
+          "op": "GT",
+          "value": {
+           "param": "minScore"
+          }
+         }
+        ]
+       }
+      }
+     },
+     "name": "networkAffinity",
+     "parameters": [
+      {
+       "allowedValues": [
+        "https://example.test/affinity/id/network/dramahouse",
+        "https://example.test/affinity/id/network/newsone",
+        "https://example.test/affinity/id/network/sportsnet"
+       ],
+       "name": "network",
+       "operator": "=",
+       "type": "enum"
+      },
+      {
+       "default": "0.5",
+       "maximum": "1",
+       "minimum": "0",
+       "name": "minScore",
+       "operator": ">",
+       "type": "number"
+      }
+     ],
+     "presets": {},
+     "scope": {
+      "dataset": "network_scores"
+     }
+    },
+    "key": "networkAffinity",
+    "kind": "segment"
+   }
+  ],
+  "loss": []
+ },
+ "input": "ossie-0.2-affinity-sql-demo.json",
+ "legacy_metrics": [],
+ "route": "/namespaces/{namespaceId}/import-ossie",
+ "status": 200
+}

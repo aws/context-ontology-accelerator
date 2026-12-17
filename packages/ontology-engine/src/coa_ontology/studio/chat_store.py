@@ -2,14 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Ontology designer chat turns: the turn lease, the chat row and the event files.
 
-A turn is one message of the steward and the agent's work on it. Its state lives in three places:
+A turn is one message of the steward and the agent's work on it. Its state lives in four places:
 
 - ``STUDIOTURN#{proposalId}`` under ``NAMESPACE#{ns}``: the lease of the one running turn, heartbeated
   by its worker and stale after ``STALE_SECONDS``. Kept under the namespace so ``count_active_jobs``
   finds the live turns with one query, and the namespace purge removes it.
 - ``STUDIOCHAT`` under ``{ns}#PROPOSAL#{id}``: ``last_seq``, ``active_turn``, the ``turns`` (a map by turn
-  id: ``first_seq``, ``last_seq``, ``status``, ``author``, ``started_at``, ``ended_at``, ``swept``) and the
+  id: ``first_seq``, ``last_seq``, ``status``, ``author``, ``started_at``, ``ended_at``, ``swept`` and
+  ``metrics_hidden``, whether the governed metrics were hidden from the request that began it) and the
   conversation ``memory``.
+- ``STUDIOCHAT#UNFOLDED`` beside it: the memory's older ``messages`` that no turn could fold into its summary
+  yet (``studio.agent.update_memory``), apart so that they never make the chat row outgrow its DynamoDB item.
+  A turn's end writes it with the memory, in one transaction; there is none while no message waits.
 - ``proposals/{ns}/{id}/studio/chat/{turnId}.jsonl``: the turn's events, one JSON object per line.
 
 ``seq`` counts events across every turn of the proposal. An event is written to the turn's file first
@@ -32,10 +36,11 @@ from typing import Any
 
 from botocore.exceptions import ClientError
 
-from coa_ontology import dynamo_store
+from coa_ontology import dynamo_store, governed_visibility
 from coa_ontology.studio import draft as store
 
 CHAT_SK = "STUDIOCHAT"
+UNFOLDED_SK = "STUDIOCHAT#UNFOLDED"
 TURN_SK_PREFIX = "STUDIOTURN#"
 RUNNING, COMPLETED, LIMITED, FAILED = "running", "completed", "limited", "failed"
 # A worker heartbeats its lease every BEAT_SECONDS; one silent for STALE_SECONDS is dead.
@@ -91,8 +96,18 @@ def _chat_key(namespace: str, proposal_id: str) -> dict[str, str]:
     return {"PK": dynamo_store._proposal_pk(namespace, proposal_id), "SK": CHAT_SK}
 
 
+def _unfolded_key(namespace: str, proposal_id: str) -> dict[str, str]:
+    store._checked(namespace, proposal_id)
+    return {"PK": dynamo_store._proposal_pk(namespace, proposal_id), "SK": UNFOLDED_SK}
+
+
 def _conditional_failed(e: ClientError) -> bool:
-    return e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
+    """A write its condition refused, alone or in a transaction."""
+    code = e.response.get("Error", {}).get("Code")
+    reasons = [r.get("Code") for r in e.response.get("CancellationReasons") or []]
+    return code == "ConditionalCheckFailedException" or (
+        code == "TransactionCanceledException" and "ConditionalCheckFailed" in reasons
+    )
 
 
 # ── Lease ───────────────────────────────────────────────────────────────────
@@ -188,9 +203,26 @@ def get_chat(namespace: str, proposal_id: str) -> dict[str, Any] | None:
 
 
 def memory_of(row: dict[str, Any] | None) -> dict[str, Any]:
-    """The conversation memory of a chat row: ``{summary, recent}``."""
+    """The conversation memory of a chat row: ``{summary, recent}``.
+
+    With ``summaryMetricsHidden`` when the row marks the summary so (``studio.agent.update_memory``).
+    """
     memory = (row or {}).get("memory") or {}
-    return {"summary": str(memory.get("summary") or ""), "recent": list(memory.get("recent") or [])}
+    out: dict[str, Any] = {"summary": str(memory.get("summary") or ""), "recent": list(memory.get("recent") or [])}
+    if memory.get("summaryMetricsHidden") is True:
+        out["summaryMetricsHidden"] = True
+    return out
+
+
+def load_memory(namespace: str, proposal_id: str, row: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The proposal's conversation memory: :func:`memory_of` its chat row (``row``, else read).
+
+    With ``unfolded``, the waiting older messages of their own item, when some wait.
+    """
+    memory = memory_of(row if row is not None else get_chat(namespace, proposal_id))
+    item = dynamo_store._get_table().get_item(Key=_unfolded_key(namespace, proposal_id), ConsistentRead=True)
+    unfolded = store._plain((item.get("Item") or {}).get("messages") or [])
+    return {**memory, "unfolded": unfolded} if unfolded else memory
 
 
 def events_key(namespace: str, proposal_id: str, turn_id: str) -> str:
@@ -220,12 +252,24 @@ class EventLog:
     was swept raises :class:`TurnLost` at its next append.
     """
 
-    def __init__(self, namespace: str, proposal_id: str, turn_id: str, events: list[dict[str, Any]]) -> None:
-        """Continue the turn ``turn_id`` whose events so far are ``events``."""
+    def __init__(
+        self,
+        namespace: str,
+        proposal_id: str,
+        turn_id: str,
+        events: list[dict[str, Any]],
+        *,
+        unfolded_stored: bool = False,
+    ) -> None:
+        """Continue the turn ``turn_id`` whose events so far are ``events``.
+
+        ``unfolded_stored`` says that the waiting messages' item held some when the turn began.
+        """
         self.namespace = namespace
         self.proposal_id = proposal_id
         self.turn_id = turn_id
         self.events = list(events)
+        self.unfolded_stored = unfolded_stored
         self._lock = threading.Lock()
 
     def _landed(self, event: dict[str, Any], *, ended: bool) -> bool:
@@ -238,17 +282,38 @@ class EventLog:
             return "active_turn" not in row and turn.get("status") == event["status"]
         return row.get("active_turn") == self.turn_id
 
-    def _commit(self, event: dict[str, Any], sets: list[str], values: dict[str, Any], removes: str = "") -> None:
+    def _commit(
+        self,
+        event: dict[str, Any],
+        sets: list[str],
+        values: dict[str, Any],
+        removes: str = "",
+        *,
+        unfolded: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """Write ``event``, then commit it on the chat row; with ``unfolded``, the waiting messages' item too."""
         prev = self.events[-1]["seq"]
         _write_events(self.namespace, self.proposal_id, self.turn_id, [*self.events, event])
+        update = {
+            "Key": _chat_key(self.namespace, self.proposal_id),
+            "UpdateExpression": "SET " + ", ".join(["last_seq = :s", "#turns.#t.last_seq = :s", *sets]) + removes,
+            "ConditionExpression": "active_turn = :t AND last_seq = :prev",
+            "ExpressionAttributeNames": {"#turns": "turns", "#t": self.turn_id, **({"#st": "status"} if sets else {})},
+            "ExpressionAttributeValues": {":s": event["seq"], ":t": self.turn_id, ":prev": prev, **values},
+        }
         try:
-            dynamo_store._get_table().update_item(
-                Key=_chat_key(self.namespace, self.proposal_id),
-                UpdateExpression="SET " + ", ".join(["last_seq = :s", "#turns.#t.last_seq = :s", *sets]) + removes,
-                ConditionExpression="active_turn = :t AND last_seq = :prev",
-                ExpressionAttributeNames={"#turns": "turns", "#t": self.turn_id, **({"#st": "status"} if sets else {})},
-                ExpressionAttributeValues={":s": event["seq"], ":t": self.turn_id, ":prev": prev, **values},
-            )
+            table = dynamo_store._get_table()
+            # The row alone unless messages wait now or waited when the turn began, whose item then goes.
+            if unfolded is None or not (unfolded or self.unfolded_stored):
+                table.update_item(**update)
+            else:
+                key = _unfolded_key(self.namespace, self.proposal_id)
+                waiting = (
+                    {"Put": {"TableName": table.name, "Item": {**key, "messages": unfolded}}}
+                    if unfolded
+                    else {"Delete": {"TableName": table.name, "Key": key}}
+                )
+                _transact([{"Update": {"TableName": table.name, **update}}, waiting])
         except ClientError as e:
             if not _conditional_failed(e):
                 raise
@@ -273,9 +338,10 @@ class EventLog:
     ) -> None:
         """End the turn: its ``turn_ended`` event, its status and the new memory in one row update.
 
-        ``message`` says in English why a turn did not complete, and ``message_code`` names that sentence,
-        so the web can show it in the user's language. Then the lease is released, so the next message
-        can start.
+        The memory's ``unfolded`` messages go to their own item instead, in the same transaction, which
+        removes that item when none wait. ``message`` says in English why a turn did not complete, and
+        ``message_code`` names that sentence, so the web can show it in the user's language. Then the lease
+        is released, so the next message can start.
         """
         with self._lock:
             fields: dict[str, Any] = {"status": status, "message": message}
@@ -284,31 +350,79 @@ class EventLog:
             event = _event(self.events[-1]["seq"] + 1, self.turn_id, "turn_ended", fields)
             sets = ["#turns.#t.#st = :status", "#turns.#t.ended_at = :ended"]
             values: dict[str, Any] = {":status": status, ":ended": event["at"]}
+            unfolded: list[dict[str, Any]] | None = None
             if memory is not None:
+                unfolded = list(memory.get("unfolded") or [])
                 sets.append("memory = :memory")
-                values[":memory"] = memory
-            self._commit(event, sets, values, " REMOVE active_turn")
+                values[":memory"] = {k: v for k, v in memory.items() if k != "unfolded"}
+            self._commit(event, sets, values, " REMOVE active_turn", unfolded=unfolded)
         release_turn_lock(self.namespace, self.proposal_id, self.turn_id)
 
 
-def _ensure_row(namespace: str, proposal_id: str) -> None:
+def _transact(items: list[dict[str, Any]]) -> None:
+    """Write ``items`` in one transaction, sent again while it was cancelled only for a conflict or throttling.
+
+    See ``dynamo_store._retry_conflicts``.
+    """
+    dynamo_store._retry_conflicts(dynamo_store._get_table().meta.client.transact_write_items, TransactItems=items)
+
+
+def _create_row(namespace: str, proposal_id: str) -> None:
+    """Create the chat row of a proposal's first message, unless the proposal is gone or being deleted.
+
+    One transaction checks that the proposal's row is there and that no deletion has begun
+    (``dynamo_store.delete_proposal``), so a deletion never sees the chat row come back; otherwise it raises
+    ``ProposalNotFound``. A row another request created meanwhile is left as it is.
+    """
+    table = dynamo_store._get_table()
+    pk = dynamo_store._proposal_pk(namespace, proposal_id)
+    items = [
+        {
+            "ConditionCheck": {
+                "TableName": table.name,
+                "Key": {"PK": pk, "SK": "META"},
+                "ConditionExpression": "attribute_exists(PK)",
+            }
+        },
+        {
+            "ConditionCheck": {
+                "TableName": table.name,
+                "Key": {"PK": pk, "SK": dynamo_store.PROPOSAL_DELETING_SK},
+                "ConditionExpression": "attribute_not_exists(PK)",
+            }
+        },
+        {
+            "Put": {
+                "TableName": table.name,
+                "Item": {**_chat_key(namespace, proposal_id), "last_seq": 0, "turns": {}, "memory": memory_of(None)},
+                "ConditionExpression": "attribute_not_exists(PK)",
+            }
+        },
+    ]
     try:
-        dynamo_store._get_table().put_item(
-            Item={**_chat_key(namespace, proposal_id), "last_seq": 0, "turns": {}, "memory": memory_of(None)},
-            ConditionExpression="attribute_not_exists(PK)",
-        )
+        _transact(items)
     except ClientError as e:
         if not _conditional_failed(e):
             raise
+        reasons = [r.get("Code") for r in e.response.get("CancellationReasons") or []]
+        if "ConditionalCheckFailed" in reasons[:2]:
+            raise store.ProposalNotFound(f"Proposal '{proposal_id}' not found") from e
 
 
 def start_turn(
-    namespace: str, proposal_id: str, *, author: str, text: str, selection: list[dict[str, Any]]
+    namespace: str,
+    proposal_id: str,
+    *,
+    author: str,
+    text: str,
+    selection: list[dict[str, Any]],
+    metrics_hidden: bool = False,
 ) -> tuple[EventLog, dict[str, Any]]:
     """Begin a turn with the steward's message; return its log and the memory it starts from.
 
     Takes the turn lease first (:class:`TurnInProgress` while a live turn holds it), after sweeping
-    a dead one. The lease is released again when anything here fails.
+    a dead one. The lease is released again when anything here fails. ``metrics_hidden`` is recorded on
+    the turn, for :func:`list_events`.
     """
     sweep_stalled(namespace, proposal_id)
     turn_id = new_id()
@@ -316,12 +430,15 @@ def start_turn(
         holder = turn_lock_holder(namespace, proposal_id)
         raise TurnInProgress("The assistant is still working on the previous message", turnId=holder)
     try:
-        _ensure_row(namespace, proposal_id)
-        row = get_chat(namespace, proposal_id) or {}
+        row = get_chat(namespace, proposal_id)
+        if row is None:
+            _create_row(namespace, proposal_id)
+            row = get_chat(namespace, proposal_id) or {}
         if row.get("active_turn"):
             raise TurnInProgress("The assistant is still working on the previous message", turnId=row["active_turn"])
         if len(row.get("turns") or {}) >= MAX_TURNS:
             raise ConversationFull(f"This conversation has {MAX_TURNS} messages, the most it can hold")
+        memory = load_memory(namespace, proposal_id, row)  # before the turn is committed: a failed read starts none
         prev = int(row.get("last_seq") or 0)
         event = _event(prev + 1, turn_id, "user_message", {"text": text, "author": author, "selection": selection})
         _write_events(namespace, proposal_id, turn_id, [event])
@@ -332,9 +449,11 @@ def start_turn(
             "author": author,
             "started_at": event["at"],
             "ended_at": None,
+            "metrics_hidden": metrics_hidden,
         }
         try:
-            dynamo_store._get_table().update_item(
+            dynamo_store._retry_conflicts(
+                dynamo_store._get_table().update_item,
                 Key=_chat_key(namespace, proposal_id),
                 UpdateExpression="SET active_turn = :t, last_seq = :s, #turns.#t = :entry",
                 ConditionExpression="attribute_not_exists(active_turn) AND last_seq = :prev",
@@ -351,7 +470,8 @@ def start_turn(
     except BaseException:
         release_turn_lock(namespace, proposal_id, turn_id)
         raise
-    return EventLog(namespace, proposal_id, turn_id, [event]), memory_of(row)
+    log = EventLog(namespace, proposal_id, turn_id, [event], unfolded_stored=bool(memory.get("unfolded")))
+    return log, memory
 
 
 def sweep_stalled(namespace: str, proposal_id: str) -> bool:
@@ -363,7 +483,8 @@ def sweep_stalled(namespace: str, proposal_id: str) -> bool:
             return False
         prev = int(row["last_seq"])
         try:
-            dynamo_store._get_table().update_item(
+            dynamo_store._retry_conflicts(
+                dynamo_store._get_table().update_item,
                 Key=_chat_key(namespace, proposal_id),
                 UpdateExpression=(
                     "SET last_seq = :s, #turns.#t.last_seq = :s, #turns.#t.#st = :failed, "
@@ -411,10 +532,35 @@ def _dead_turn_event(turn_id: str, turn: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# The text of each kind of event that the steward or the model wrote, which can name the governed metrics.
+_WRITTEN = {
+    "user_message": "text",
+    "thinking": "text",
+    "tool_call": "input",
+    "tool_result": "summary",
+    "query": "query",
+    "answer": "text",
+    "question_suggestions": "questions",
+}
+
+
+def _readable(event: dict[str, Any], turn: dict[str, Any]) -> dict[str, Any]:
+    """``event`` as this request may read it: without the text :data:`_WRITTEN` names when it is withheld.
+
+    A request that hides the governed metrics gets an empty text (no suggested questions) and ``withheld`` in an
+    event of a turn that did not hide them (``governed_visibility.withheld``).
+    """
+    field = _WRITTEN.get(event["type"])
+    if field is None or not governed_visibility.withheld(turn.get("metrics_hidden")):
+        return event
+    return {**event, field: [] if isinstance(event.get(field), list) else "", "withheld": True}
+
+
 def list_events(namespace: str, proposal_id: str, *, after: int, limit: int) -> dict[str, Any]:
     """The committed events with a seq above ``after``, oldest first, at most ``limit``; sweeps a dead turn.
 
-    Only the files of turns with such events are read. ``turn`` is the newest turn, or None.
+    Only the files of turns with such events are read. ``turn`` is the newest turn, or None. What a turn's
+    steward and model wrote is withheld as :func:`_readable` says.
     """
     sweep_stalled(namespace, proposal_id)
     row = get_chat(namespace, proposal_id)
@@ -432,7 +578,9 @@ def list_events(namespace: str, proposal_id: str, *, after: int, limit: int) -> 
             break
         swept = bool(turn.get("swept"))
         top = last - 1 if swept else last
-        events.extend(e for e in read_events(namespace, proposal_id, turn_id) if after < int(e["seq"]) <= top)
+        events.extend(
+            _readable(e, turn) for e in read_events(namespace, proposal_id, turn_id) if after < int(e["seq"]) <= top
+        )
         if swept:
             events.append(_dead_turn_event(turn_id, turn))
     if len(events) > limit:

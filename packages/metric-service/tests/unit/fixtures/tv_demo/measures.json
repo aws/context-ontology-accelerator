@@ -10,7 +10,7 @@
    "timeSemantics": "EVENT",
    "defaultTimeGrain": "MONTH",
    "allowedDimensions": [
-    "households.dma",
+    "housemates.dma",
     "events.started_at"
    ]
   },
@@ -24,7 +24,7 @@
    "timeSemantics": "EVENT",
    "defaultTimeGrain": "MONTH",
    "allowedDimensions": [
-    "households.dma",
+    "housemates.dma",
     "events.started_at"
    ]
   },
@@ -38,7 +38,7 @@
   }
  },
  "dimensions": {
-  "households.dma": {
+  "housemates.dma": {
    "predicate": "https://example.test/tv/schema/dma"
   },
   "viewers.age_band": {
@@ -62,5 +62,5 @@
    ]
   }
  },
- "memberClass": "https://example.test/tv/schema/Household"
+ "memberClass": "https://example.test/tv/schema/Housemate"
 }

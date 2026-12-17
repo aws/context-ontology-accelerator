@@ -149,7 +149,7 @@ async def test_a_fragment_metric_is_served_from_its_governed_envelope(namespace:
     assert resolver.is_fragment(f"{NS}:listens_to")
 
 
-async def test_a_failed_refresh_withholds_expired_matches_fragments_and_catalog_summaries(monkeypatch) -> None:
+async def test_a_failed_refresh_keeps_serving_matches_fragments_and_catalog_summaries(monkeypatch) -> None:
     from coa_serve.tier1.metric_resolver import LOOKUP_TTL_S
 
     data = _store(_envelope("listens_to", _fragment_measure()))
@@ -166,11 +166,11 @@ async def test_a_failed_refresh_withholds_expired_matches_fragments_and_catalog_
 
     monkeypatch.setattr(resolver._neptune, "query", failed)
     now += LOOKUP_TTL_S + 1
-    assert not (await resolver.match(query, NS)).found
-    assert not resolver.exact_name_synonym_match(query, NS).found
-    assert not resolver.fuzzy_match(query, NS).found
-    assert resolver.fragment_definitions(NS) == []
-    assert resolver.list_all(NS) == []
+    # An unreachable store never empties what was already loaded: the last good read keeps answering.
+    assert (await resolver.match(query, NS)).found
+    assert resolver.exact_name_synonym_match(query, NS).found
+    assert not resolver.fuzzy_match(query, NS).found  # a governed fragment is matched exactly, never by a near miss
+    assert resolver.fragment_definitions(NS) and resolver.list_all(NS)
     monkeypatch.setattr(resolver._neptune, "query", saved)
     now += LOOKUP_TTL_S + 1
     assert (await resolver.match(query, NS)).found
@@ -195,7 +195,7 @@ async def test_vector_lookup_reads_current_raw_and_fragment_definitions_in_the_o
     assert set(await resolver.current_definitions(names, NS)) == {"listens_to"}
 
 
-async def test_a_metric_store_fragment_spec_is_no_longer_read() -> None:
+async def test_a_metric_store_fragment_spec_stored_by_an_earlier_release_is_still_served() -> None:
     subject = URIRef("urn:x:legacy")
     ds = Dataset()
     g = ds.graph(URIRef(GOVERNED_GRAPH))
@@ -204,8 +204,8 @@ async def test_a_metric_store_fragment_spec_is_no_longer_read() -> None:
     g.add((subject, URIRef("http://www.w3.org/2000/01/rdf-schema#label"), Literal("listens_to")))
     g.add((subject, URIRef(f"{VOCAB}fragmentSpec"), Literal(json.dumps(FRAGMENT_SPEC))))
     resolver = await _loaded(ds)
-    assert resolver.fragment_definitions(NS) == []
-    assert not resolver.is_fragment(f"{NS}:listens_to")
+    assert [d.name for d in resolver.fragment_definitions(NS)] == ["listens_to"]
+    assert resolver.is_fragment(f"{NS}:listens_to")
 
 
 async def test_only_fragment_metric_envelopes_are_served_from_the_envelope_graph() -> None:

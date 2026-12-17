@@ -25,7 +25,7 @@ pytestmark = pytest.mark.unit
         (_shape.ident, "orders_total\n"),
         (_shape.qualified, "sales.orders\n"),
         (_shape.table, "catalog.sales.orders\n"),
-        (_shape.iri, "https://example.test/schema/Household\n"),
+        (_shape.iri, "https://example.test/schema/Housemate\n"),
     ],
 )
 def test_a_trailing_newline_is_refused(check, value) -> None:
@@ -36,12 +36,12 @@ def test_a_trailing_newline_is_refused(check, value) -> None:
 
 def test_the_same_names_without_it_are_kept() -> None:
     assert _shape.ident("orders_total", "metric.name") == "orders_total"
-    assert _shape.iri("https://example.test/schema/Household", "x") == "https://example.test/schema/Household"
+    assert _shape.iri("https://example.test/schema/Housemate", "x") == "https://example.test/schema/Housemate"
 
 
 def test_an_iri_test_reads_the_whole_value() -> None:
-    assert _shape.is_iri("https://example.test/schema/Household")
-    assert not _shape.is_iri("https://example.test/schema/Household\n")
+    assert _shape.is_iri("https://example.test/schema/Housemate")
+    assert not _shape.is_iri("https://example.test/schema/Housemate\n")
 
 
 def test_an_exact_number_with_a_trailing_newline_is_refused() -> None:

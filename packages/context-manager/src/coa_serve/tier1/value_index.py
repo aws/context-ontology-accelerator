@@ -1,10 +1,21 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exact label → class lookup for the fragment path, built from ``SELECT DISTINCT`` per value column.
+"""Value resolution for the fragment path: which class a word in the question belongs to.
 
-Built with the caller's own authorization profile and cached per profile, so a principal only binds
-values it could read (no cross-principal existence oracle). A miss declines, never guesses.
+The matcher binds a bare value by its class ("jazz" → genre, "us" → country), so it needs
+an exact label → class lookup. For SQL-backed sources the values live in table columns, not
+the graph, so :class:`SqlValueIndex` builds that lookup from the data itself: one
+``SELECT DISTINCT`` per value-bearing column (member dimensions + the columns entity
+parameters filter on), cached per namespace with a TTL. Lookup stays exact — a paraphrase
+or unseen value misses and the matcher declines, never guesses.
+
+A graph-backed A-Box lookup (ADR Part B) can plug in later as another
+:class:`ValueResolverProvider`.
+
+Visibility: the index is built WITH the caller's own authorization profile (same firewall
+and grants as the answer query) and cached per namespace + profile, so a principal only
+ever binds values it could read — no cross-principal "does this value exist" oracle.
 """
 
 from __future__ import annotations
@@ -14,6 +25,7 @@ import collections
 import hashlib
 import json
 import re
+import threading
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
@@ -22,7 +34,6 @@ from typing import TYPE_CHECKING, Protocol
 
 import structlog
 
-from coa_serve.exceptions import raised_at
 from coa_serve.tier1 import lexicon
 from coa_serve.tier1.lexicon import DEFAULT_LANGUAGE
 from coa_serve.tier1.metric_types import MemberSpace, MetricDefinition
@@ -33,14 +44,15 @@ from coa_serve.tier1.values import (
     identifier_words,
     normalize_label,
 )
+from coa_serve.timeouts import env_fraction
 
 if TYPE_CHECKING:
     from spacy.tokens import Doc
 
 logger = structlog.get_logger(__name__)
 
-# (sql, namespace, data_source_id, caller profile) -> rows, or None when the read failed or was denied.
-# Run through the firewall as the caller.
+# (sql, namespace, data_source_id, caller profile) -> rows, or None when the read failed or was
+# denied. Supplied by serve: firewall + executor, authorized as the caller.
 RunSql = Callable[[str, str, str, dict], Awaitable[list[dict] | None]]
 
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -61,7 +73,11 @@ class ValueResolverProvider(Protocol):
     async def resolver_for(
         self, namespace: str, definitions: list[MetricDefinition], profile: dict, language: str = DEFAULT_LANGUAGE
     ) -> ValueResolver | None:
-        """Return the namespace's resolver, or None; ``language`` must be the one the matcher folds with."""
+        """Return the resolver to use for this namespace, or None to skip the fragment path.
+
+        ``language`` is the namespace's: stored names are parsed and folded with its model,
+        the same one the matcher folds the question with, or the two sides would disagree.
+        """
         ...
 
 
@@ -96,7 +112,9 @@ class ValueColumn:
 def value_columns(definitions: list[MetricDefinition]) -> list[ValueColumn]:
     """The columns to index: categorical member dimensions + entity-parameter filter columns.
 
-    Numeric dimensions are skipped: they bind through ranges, and a stray "25" must not bind as equality.
+    Numeric dimensions (age) are skipped — they bind through ranges, and indexing every
+    number would make a stray "25" bind as an equality. A column is only indexed when its
+    table is known (the member table, a dimension join, or the metric's own join).
     """
     frags = [d for d in definitions if d.fragment is not None and d.member_space is not None]
     if not frags:
@@ -136,7 +154,8 @@ def _entity_filter_columns(definition: MetricDefinition, space: MemberSpace) -> 
     return out
 
 
-# Distinct values per column; also main.py's executor row cap, so a capped column is reported truncated.
+# Distinct values read per column. Also the row cap main.py hands the executor, so a
+# column at the cap is reported truncated rather than silently cut by a lower engine cap.
 MAX_VALUES = 5000
 
 _INT_TYPES = frozenset({"tinyint", "smallint", "integer", "int", "bigint"})
@@ -163,9 +182,11 @@ def _typed(value: object, engine_type: str) -> object:
 
 
 def typed_rows(rows: list[dict], column_types: dict[str, str]) -> list[dict]:
-    """Retype Athena's all-string values by the reported column type, never by how the string looks.
+    """Restore native value types from the engine's column types.
 
-    A ``'1'`` bound against a ``bigint`` column fails with TYPE_MISMATCH.
+    Athena returns every value as a string. Bound back as ``'1'`` against a ``bigint``
+    column, the engine rejects the filter (TYPE_MISMATCH), so values are typed by the
+    column type the engine reported — never guessed from what the string looks like.
     """
     if not column_types:
         return rows
@@ -178,69 +199,118 @@ _SYMBOL_WORDS = (("&", " and "), ("+", " plus "))
 _IRI = re.compile(r"[a-z][a-z0-9+.-]*://\S+")
 
 
-_CATEGORY_POS = frozenset({"NOUN", "PROPN", "ADJ"})  # what heads a category a name may coordinate
-
-
 @dataclass(frozen=True)
 class _NameParse:
-    parts: tuple[str, ...] = ()  # the categories the name coordinates
+    """What the model's parse of one stored name contributes to its surfaces."""
+
     nouns: frozenset[str] = frozenset()  # its common nouns: the words with inflections
 
 
+_PARSED_NAMES: collections.OrderedDict[tuple[str, str], _NameParse] = collections.OrderedDict()
+_PARSED_NAMES_MAX = 50_000  # names across every catalog view: a rebuilt view reparses only names it has not seen
+_PARSED_NAMES_LOCK = threading.Lock()
+
+
 def _parse_names(names: list[str], language: str) -> dict[str, _NameParse]:
-    nlp = lexicon.nlp(language)
-    unused = [p for p in ("ner",) if p in nlp.pipe_names]
-    return {doc.text: _name_parse(doc) for doc in nlp.pipe(names, disable=unused)}
+    """Parse every stored name in one batch (``nlp.pipe``; named-entity recognition is unused).
+
+    A parse depends only on the name and the language, so it is kept (bounded, least recently used first out):
+    each entity's view, and each rebuild of the catalog, parses the same thousands of names otherwise.
+    """
+    with _PARSED_NAMES_LOCK:
+        known = {n: hit for n in names if (hit := _PARSED_NAMES.get((language, n))) is not None}
+        for n in known:
+            _PARSED_NAMES.move_to_end((language, n))
+    missing = [n for n in dict.fromkeys(names) if n not in known]
+    if missing:
+        nlp = lexicon.nlp(language)
+        # Only the part-of-speech tags are read: the entity recogniser, the dependency parser, the lemmatizer and the
+        # sentence segmenter add nothing to them (the same nouns, in about half the time).
+        unused = [p for p in ("ner", "parser", "lemmatizer", "senter") if p in nlp.pipe_names]
+        parsed = {doc.text: _name_parse(doc) for doc in nlp.pipe(missing, disable=unused)}
+        with _PARSED_NAMES_LOCK:
+            for n, hit in parsed.items():
+                _PARSED_NAMES[(language, n)] = hit
+            while len(_PARSED_NAMES) > _PARSED_NAMES_MAX:
+                _PARSED_NAMES.popitem(last=False)
+        known |= parsed
+    return known
 
 
 def _name_parse(doc: Doc) -> _NameParse:
-    """Coordinated categories ("thriller & suspense") and common nouns of one parsed name.
-
-    Only the root's conjuncts split, so a modifier's coordination ("home & garden television") never does.
-    """
-    nouns = frozenset(t.lower_ for t in doc if t.pos_ == "NOUN")
-    root = next((t for t in doc if t.dep_ == "ROOT"), None)
-    if root is None or not root.conjuncts:
-        return _NameParse(nouns=nouns)
-    heads = (root, *root.conjuncts)
-    if any(h.pos_ not in _CATEGORY_POS for h in heads):
-        # A function word heading a conjunct ("us and them") marks a title; splitting would bind "us".
-        return _NameParse(nouns=nouns)
-    parts = []
-    for h in heads:
-        # A head's own words: no nested conjuncts, coordinator or punctuation ("&" is CCONJ or SYM).
-        nested = {t.i for o in heads if h.is_ancestor(o) for t in o.subtree}
-        words = [t for t in h.subtree if t.i not in nested and not t.is_punct and t.pos_ not in ("CCONJ", "SYM")]
-        parts.append("".join(t.text_with_ws for t in words).strip())
-    return _NameParse(parts=tuple(p for p in parts if p), nouns=nouns)
-
-
-def _coordinated_parts(name: str, language: str) -> tuple[str, ...]:
-    return _parse_names([name], language)[name].parts
+    """The common nouns of one parsed name (its POS tags, so no word list is involved)."""
+    return _NameParse(nouns=frozenset(t.lower_ for t in doc if t.pos_ == "NOUN"))
 
 
 def spoken_name(literal: str) -> str:
     """The name a question uses for a stored value: an IRI's last ``#`` or ``/`` segment, else the value.
 
-    ".../app/youtube_tv" is asked about as "youtube tv": the question names the thing, never its address.
+    "https://example.test/affinity/id/app/youtube_tv" is asked about as "youtube tv": the
+    question names the thing, never its address. Graph Tier 1 reads values the same way
+    (``graph.labels.local_name``).
     """
     if not _IRI.fullmatch(literal):
         return literal
-    return re.split(r"[#/]", literal.rstrip("/#"))[-1] or literal
+    tail = re.split(r"[#/]", literal.rstrip("/#"))[-1]
+    return tail if tail and not tail.isdigit() else literal  # a digits-only tail is an identifier, not a name
+
+
+NAME_SHARE_ENV = "TIER1_VALUE_NAME_SHARE"
+DEFAULT_NAME_SHARE = 0.8
+MIN_SHARED_NAME_LETTERS = 4  # a shorter name is read only whole: a share of three letters is no evidence
+
+
+def name_share() -> float:
+    """The share of a value's name (in letters) that a surface must cover to name it (``TIER1_VALUE_NAME_SHARE``)."""
+    return env_fraction(NAME_SHARE_ENV, DEFAULT_NAME_SHARE)
+
+
+def name_letters(text: str) -> int:
+    """The letters and digits of ``text`` as a name is compared: case, punctuation and "&" / "and" folded."""
+    folded = re.sub(r"\s*&\s*", " and ", normalize_label(text))
+    return sum(c.isalnum() for c in folded)
+
+
+def _covers_name(surface: str, whole: str, share: float) -> bool:
+    """Whether ``surface`` covers at least ``share`` of the letters of the value's whole name ``whole``."""
+    total = name_letters(whole)
+    return total >= MIN_SHARED_NAME_LETTERS and name_letters(surface) >= share * total
 
 
 def _is_stop_word(word: str) -> bool:
-    """Whether ``word`` is a model stop word; not via ``vocab[word]``, which adds unseen words for good."""
+    """Whether the active language's model lists ``word`` as a stop word (its own vocabulary data).
+
+    Read from the language's stop-word set, not ``vocab[word]``: indexing the vocab adds every
+    unseen word to it for good, which grows the long-lived serve process on each index build.
+    """
     return word in lexicon.nlp(lexicon.active().language).Defaults.stop_words
 
 
 def value_surfaces(literal: str, cls: str, parse: _NameParse | None = None) -> list[str]:
-    """The ways a stored value is written in a question, derived from the value itself.
+    """The ways a stored value is written in a question: its whole name, in the forms a question spells it.
 
-    Case/separators, symbols spelled out, a parenthetical alternate, class-restating words dropped,
-    coordinated categories, initials ("fs1"; under 3 characters they would bind ordinary words),
-    common-noun base forms, and an IRI's local name (the IRI itself is what binds).
-    ``build_resolver`` drops a surface two values claim, so it never binds.
+    A question may spell the full name differently from how it is stored. Each form below keeps every word of
+    the name; no form is a short name, an abbreviation or a part of it, which belong in the graph as a label on
+    the node (``skos:altLabel``), where the value read picks them up:
+
+    - case and separators ("credit_card" -> "credit card");
+    - symbols spelled out ("paramount+" -> "paramount plus", "home & garden" -> "home and garden");
+    - a trailing parenthetical qualifier dropped ("metro plus (it)" -> "metro plus"); the parenthetical itself
+      ("it", "edm") is never a surface;
+    - a leading or trailing word that only restates the value's class ("northern international broadcasting
+      network" in class tv_network -> "northern international broadcasting");
+    - base forms of the name's common nouns, so inflections meet ("mysteries" -> "mystery");
+      proper nouns and acronyms ("pbs") are kept as written;
+    - an IRI by its local name (``spoken_name``), with every form above applied to that
+      name; the IRI itself stays a surface and is what binds.
+
+    A derived form covers at least ``name_share()`` of the whole name's letters, and a name under
+    ``MIN_SHARED_NAME_LETTERS`` letters has none. No derived surface is a closed-class word of the language ("it",
+    "us", "as"): such a word is read as itself.
+
+    ``parse`` is the model's parse of the spoken name (``build_resolver`` parses every name in
+    one batch); parsed here when not given. ``build_resolver`` drops any surface two stored values
+    claim, so a derived form that is not unique never binds: the question declines instead.
     """
     name = spoken_name(literal)
     if parse is None:
@@ -249,44 +319,53 @@ def value_surfaces(literal: str, cls: str, parse: _NameParse | None = None) -> l
     for symbol, word in _SYMBOL_WORDS:
         if symbol in name:
             out.append(normalize_label(re.sub(r"\s+", " ", name.replace(symbol, word))))
+    share = name_share()
+    derived: list[str] = []
     m = _PARENTHETICAL.match(name)
     if m:
-        out += [normalize_label(m.group("inner")), normalize_label(m.group("outer"))]
-    out += parse.parts
+        derived.append(normalize_label(m.group("outer")))
     class_words = set(identifier_words(cls))
-    for base in list(out):
+    for base in [*out, *derived]:
         words = lexicon.tokens(base)
-        if len(words) > 1 and words[-1] in class_words:
-            out.append(" ".join(words[:-1]))
-        if len(words) > 1 and words[0] in class_words:
-            out.append(" ".join(words[1:]))
-    # Every word counts ("world's" -> w): dropping one turns "blood on the world's hands" into "both".
-    words = [w for w in lexicon.tokens(normalize_label(m.group("outer") if m else name)) if any(c.isalnum() for c in w)]
-    if len(words) > 1:
-        initials = "".join(w if w.isdigit() else next(c for c in w if c.isalnum()) for w in words)
-        if len(initials) >= 3 and not _is_stop_word(initials):
-            # A code that is an ordinary word of the language ("and", "both") would bind it.
-            out.append(initials)
+        if len(words) > 2 and words[-1] in class_words:
+            derived.append(" ".join(words[:-1]))
+        if len(words) > 2 and words[0] in class_words:
+            derived.append(" ".join(words[1:]))
+    # A shortened form names the value only where it covers most of the whole name (``TIER1_VALUE_NAME_SHARE``).
+    out += [d for d in derived if _covers_name(d, name, share)]
     out += [" ".join(lexicon.base_form(w) if w in parse.nouns else w for w in lexicon.tokens(s)) for s in out]
-    return list(dict.fromkeys(s for s in out if s))
+    # No derived surface is a closed-class word of the question ("it", "us", "as"): only the value's own name may be.
+    own = {literal, normalize_label(literal), name, normalize_label(name)}
+    return list(dict.fromkeys(s for s in out if s and (s in own or not lexicon.names_function_words(s))))
 
 
 def _inner_runs(name: str) -> list[str]:
-    """Inner runs of 2+ words ("amazon prime video" -> "prime video"), not edged by a stop word.
+    """A name without its first or its last word, when two or more words remain ("amazon prime video" -> "prime video").
 
-    NOT general surfaces ("new york" must not bind via "...of new york city"): only class-expecting triggers read them.
+    How people shorten a long name: never to a single word, and never to less than all its words but one. A word
+    of the language that is only grammar ("the", "of") at either end is no word of the name ("the big bang theory"
+    is "big bang theory", also "big bang"). These are NOT general surfaces: "new york" is no run of "the real
+    housewives of new york city", and "members in new york" must never bind it. ``build_resolver`` keeps them per
+    class, unique in that class, and only a trigger that expects the class reads them ("watched big bang").
+    Names longer than ``_RUN_MAX_WORDS`` words get none.
     """
-    if len(lexicon.tokens(name)) > _RUN_MAX_WORDS:
-        return []
     words = lexicon.tokens(name)
-    runs = []
-    for n in range(2, len(words)):
-        for k in range(len(words) - n + 1):
-            run = words[k : k + n]
-            edges = (run[0], run[-1])
-            if not any(_is_stop_word(w) or not any(c.isalnum() for c in w) for w in edges):
-                runs.append(" ".join(run))
-    return runs
+    if len(words) > _RUN_MAX_WORDS:
+        return []
+
+    def grammar(word: str) -> bool:
+        return _is_stop_word(word) or not any(c.isalnum() for c in word)
+
+    start, end = 0, len(words)
+    while start < end and grammar(words[start]):
+        start += 1
+    while end > start and grammar(words[end - 1]):
+        end -= 1
+    core = words[start:end]
+    candidates = [core] if len(core) < len(words) else []
+    if len(core) >= 3:
+        candidates += [core[1:], core[:-1]]
+    return [" ".join(run) for run in candidates if len(run) >= 2 and not any(grammar(w) for w in (run[0], run[-1]))]
 
 
 _RUN_MAX_WORDS = 6
@@ -298,8 +377,16 @@ def build_resolver(
 ) -> MappingValueResolver:
     """Case-insensitive label → class lookup that binds the value exactly as stored.
 
-    The SQL filter needs the stored form ("Beverages") or it returns no rows; a surface two stored
-    values claim is dropped. ``language`` must be the questions'. CPU-bound: call off the event loop.
+    The question is matched lower-case ("beverages"), but the SQL filter must use the
+    stored value ("Beverages") or it silently returns no rows. So each stored value is
+    registered canonical, with its lower-case and separator-folded forms as surfaces.
+    A surface claimed by two different stored values (another class, or a case-only
+    duplicate like "USA"/"usa") is ambiguous and dropped — decline rather than guess.
+
+    ``language`` (default: the active one) is the language the names are parsed and folded
+    in; it must be the language the questions are read in.
+
+    CPU-bound (one batched parse of every name, then one pass): call it off the event loop.
     """
     if language is None:
         return _build_resolver(values_by_class)
@@ -308,15 +395,18 @@ def build_resolver(
 
 
 def _build_resolver(values_by_class: dict[str, set[object]]) -> MappingValueResolver:
+    """``build_resolver`` in the active language."""
     entries = [(value, cls, str(value).strip().lower()) for cls, values in values_by_class.items() for value in values]
     parses = _parse_names(list(dict.fromkeys(spoken_name(lit) for _, _, lit in entries)), lexicon.active().language)
-    # A value's own name outranks a form derived from another ("science" vs "science & technology").
+    # A value's own name outranks a form derived from any other value: "science" stays the
+    # topic Science even though the genre "science & technology" derives it too.
     own_names: dict[str, set[tuple[object, str]]] = collections.defaultdict(set)
     for value, cls, literal in entries:
         name = spoken_name(literal)
         for surface in {literal, normalize_label(literal), name, normalize_label(name)}:
             own_names[surface].add((value, cls))
-    # The stored value keeps its type (`= 3`, not `= '3'`, which the engine rejects); only surfaces are strings.
+    # The stored value keeps its type (an integer category binds as `= 3`, not `= '3'`, which
+    # the engine would reject); only the matching surface is a lower-cased string.
     claims: dict[str, set[tuple[object, str]]] = collections.defaultdict(set)
     for value, cls, literal in entries:
         for surface in value_surfaces(literal, cls, parses[spoken_name(literal)]):
@@ -325,7 +415,9 @@ def _build_resolver(values_by_class: dict[str, set[object]]) -> MappingValueReso
                 continue
             claims[surface].add((value, cls))
     canonical: dict[str, tuple[object, str]] = {}  # surface -> (stored value, class)
-    # Cross-class ambiguity ("history") is kept per class for a class-expecting trigger; same-class is dropped.
+    # A surface claimed by values of DIFFERENT classes ("history": a network and a genre) is
+    # ambiguous on its own but not in context — a trigger that expects one class settles it.
+    # Kept per class for that; a same-class duplicate has no context to settle it and is dropped.
     by_class: dict[str, dict[str, object]] = {}
     for surface, claimants in claims.items():
         if len(claimants) == 1:
@@ -336,12 +428,16 @@ def _build_resolver(values_by_class: dict[str, set[object]]) -> MappingValueReso
             by_class[surface] = {c: v for v, c in claimants}
     known = {value: cls for value, cls in canonical.values()}
     synonyms = {surface: value for surface, (value, _cls) in canonical.items() if surface != value}
-    # Inner runs unique in their class and not already a surface; read only through ``resolve_short_as``.
+    # Shortened names (inner runs), per class, only where unique in the class and not already a
+    # surface of anything: read only through ``resolve_short_as`` by a trigger expecting the class.
     taken = set(claims)
+    share = name_share()
     runs: dict[str, dict[str, set[object]]] = collections.defaultdict(lambda: collections.defaultdict(set))
     for value, cls, literal in entries:
         m = _PARENTHETICAL.match(literal)
         for run in _inner_runs(normalize_label(m.group("outer") if m else literal)):
+            if not _covers_name(run, spoken_name(literal), share):
+                continue
             for key in {run, fold_base_forms(run)}:  # folded too: "big bangs" reads as "big bang"
                 if key not in taken:
                     runs[key][cls].add(value)
@@ -387,7 +483,10 @@ class SqlValueIndex:
     ) -> None:
         """Create the index; ``run_sql`` executes an authorized read and returns rows.
 
-        A build with a failed column is kept only ``partial_ttl_s``, so a transient error can't hide values.
+        ``max_entries`` bounds the cache (LRU): one entry per namespace x authorization
+        context x member space, each holding up to columns x ``max_values`` labels. A build
+        where any column failed is kept only ``partial_ttl_s`` so a transient error doesn't
+        hide those values for the full TTL.
         """
         self._run_sql = run_sql
         self._ttl_s = ttl_s
@@ -483,7 +582,9 @@ class SqlValueIndex:
         language: str,
     ) -> tuple[MappingValueResolver, bool]:
         """Build the resolver; also report whether every column was read."""
-        # Columns are read concurrently (a cold index costs ~one round-trip), bounded so they can't flood the engine.
+        # The per-column lookups are independent, so run them concurrently: a cold index
+        # costs ~one source round-trip instead of one per column. Bounded so a metric with
+        # many value columns can't flood the engine.
         sem = asyncio.Semaphore(self._max_concurrency)
 
         async def fetch(vc: ValueColumn) -> tuple[ValueColumn, list[dict] | None]:
@@ -497,13 +598,8 @@ class SqlValueIndex:
                 try:
                     return vc, await self._run_sql(sql, namespace, data_source_id, profile)
                 except Exception as e:  # one bad column must not empty the whole index
-                    logger.warning(  # no message: an engine's error can quote the column's values
-                        "value_index_column_failed",
-                        namespace=namespace,
-                        table=vc.table,
-                        column=vc.column,
-                        error=type(e).__name__,
-                        raised_at=raised_at(e),
+                    logger.warning(
+                        "value_index_column_failed", namespace=namespace, table=vc.table, error=type(e).__name__
                     )
                     return vc, None
 
@@ -537,10 +633,11 @@ class SqlValueIndex:
         return replace(resolver, capped=frozenset(capped), incomplete_classes=incomplete), not unread
 
 
-# The SQL firewall's inputs. The cache keys on these only, so an invented field can't force rebuilds or grow it.
+# The profile fields that decide what a caller may read (the SQL firewall's inputs). The
+# cache keys on these only: an unrelated or caller-invented profile field must not force a
+# rebuild (one SELECT DISTINCT per column) or grow the cache.
 _AUTH_FIELDS = (
     "allowedMetrics",  # the index holds only the permitted metrics' values
-    "_coa_metric_names",  # current names resolved from ids; a rename changes the authority of the index
     "userId",
     "email",
     "namespace",

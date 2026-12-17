@@ -18,14 +18,14 @@ from coa_serve.tier1.graph.catalog import parse_catalog
 pytestmark = pytest.mark.unit
 
 S = "https://example.test/affinity/schema/"
-# An evaluate catalog containing the household entity and the appAffinity segment.
+# An evaluate catalog containing the housemate entity and the appAffinity segment.
 CATALOG = {
-    "entities": [{"entityId": "household", "name": "household", "dimensions": ["households.dma"]}],
+    "entities": [{"entityId": "housemate", "name": "housemate", "dimensions": ["housemates.dma"]}],
     "segments": [
         {
             "segmentId": "appAffinity",
             "name": "appAffinity",
-            "scope": {"entityId": "household"},
+            "scope": {"entityId": "housemate"},
             "parameters": [
                 {"name": "app", "type": "entity", "entityClass": f"{S}App"},
                 {
@@ -59,7 +59,7 @@ CATALOG = {
 
 def test_a_described_segment_loads_to_the_same_graph_segment() -> None:
     described = copy.deepcopy(CATALOG)
-    described["segments"][0]["description"] = "Households with an app affinity above the threshold."
+    described["segments"][0]["description"] = "Housemates with an app affinity above the threshold."
     (plain,) = parse_catalog(CATALOG).segments
     (loaded,) = parse_catalog(described).segments
     assert loaded == plain

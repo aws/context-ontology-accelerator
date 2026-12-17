@@ -832,7 +832,7 @@ class TestSessionFactory:
         factory = MagicMock(side_effect=[RuntimeError("no dedicated role"), session])
         e = BedrockEmbedder(model_id="amazon.titan-embed-text-v2:0", region="us-west-2", session_factory=factory)
         with pytest.raises(RuntimeError, match="no dedicated role"):
-            e.embed_query("how many households")
+            e.embed_query("how many housemates")
         ambient.assert_not_called()
         assert e.client is session.client.return_value
         assert factory.call_count == 2

@@ -3,8 +3,8 @@
 # Pin to digest to prevent supply-chain attacks via tag mutation. The pin is for
 # supply-chain integrity only, NOT patch currency — see the dnf upgrade below.
 # amazonlinux:2023-minimal (not Debian python:3.12-slim, whose OS findings are
-# mostly unfixed upstream), digest resolved from the tag on 2026-10-13.
-FROM --platform=linux/amd64 public.ecr.aws/amazonlinux/amazonlinux:2023-minimal@sha256:fe18d1ee02440b6480eb4a045be052e9aeaf9bf5029368f09d3425ddab2bfa0a
+# mostly unfixed upstream), digest resolved from the tag on 2026-12-10.
+FROM --platform=linux/amd64 public.ecr.aws/amazonlinux/amazonlinux:2023-minimal@sha256:8593714071eb75a20fc307c831d4330a4270ebb3b6a9eb0f0f3d0b4ed4f51166
 
 WORKDIR /app
 
@@ -67,6 +67,12 @@ RUN PELLET_DIR="$(python -c 'import owlready2, os; print(os.path.join(os.path.di
 # future change removes the pellet dir), instead of degrading to REASONER_ERROR
 # at runtime.
 RUN python -c "import owlready2; print('owlready2', owlready2.VERSION, 'OK')"
+# requirements.txt only sets a floor for owlready2, so a rebuild can pull a newer
+# release than uv.lock tests. Tier 1 sets the 300 s HermiT limit through
+# owlready2.reasoning._subprocess_kargs, a private dict owlready2 passes to its JVM
+# subprocess. Fail the build if a release renames it or stops passing it, instead of
+# failing every tier-1 run or silently losing the limit.
+RUN python -c "import inspect, owlready2.reasoning as r; assert isinstance(r._subprocess_kargs, dict) and '**_subprocess_kargs' in inspect.getsource(r), 'owlready2 no longer passes reasoning._subprocess_kargs to its HermiT subprocess'; print('owlready2 reasoning hook OK')"
 
 # Copy application source
 COPY --chown=appuser:appuser packages/ontology-engine/src/ ./src/

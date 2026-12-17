@@ -30,6 +30,7 @@ from urllib.error import HTTPError, URLError
 
 import boto3
 import structlog
+from botocore.exceptions import ClientError
 from coa_common.constants import SOURCE_ACTIVE_STATUSES, validate_namespace_id
 from coa_common.dao import DynamoDBDAO, QueryParams
 from coa_common.response import api_response
@@ -108,35 +109,20 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             },
         )
 
-    # ── Precondition: no active source scans, induction jobs, or import jobs ─
-    blockers = _check_active_operations(namespace_id)
-    if blockers:
-        blocker_detail = "; ".join(blockers)
-        return api_response(
-            409,
-            {
-                "message": f"Cannot delete namespace: {blocker_detail}. Wait for these jobs to finish.",
-                "blockers": blockers,
-            },
-        )
+    precondition_error = _deletion_precondition_error(namespace_id)
+    if precondition_error:
+        return precondition_error
 
     # ── Start deletion pipeline, then mark DELETING ───────────────────
     # Order matters: start_execution FIRST, then update status. If the
     # Lambda crashes between these two operations, it's better to have a
-    # running execution with status still ARCHIVED (re-entry will see
-    # ExecutionAlreadyExists and return 202) than a DELETING status with
-    # no execution running (permanently stuck, no recovery path).
-    sfn_arn = os.environ["DELETION_STATE_MACHINE_ARN"]
+    # running execution with status still ARCHIVED than a DELETING status
+    # with no execution running (permanently stuck).
     sfn_client = _get_sfn_client()
-
-    # Use namespaceId as the execution name for idempotency on the happy
-    # path. On retry from DELETE_FAILED, a prior execution with this name
-    # already exists (Step Functions keeps execution history), so append a
-    # uuid suffix to avoid ExecutionAlreadyExists.
-    execution_name = f"delete-{namespace_id}"
-    if current_status == NamespaceStatus.DELETE_FAILED:
-        execution_name = f"delete-{namespace_id}-retry-{uuid.uuid4().hex[:8]}"
-
+    # Every request starts its own execution, and the DELETING write records
+    # which one owns the deletion, so a request that loses its write can only
+    # stop its own execution.
+    execution_name = f"delete-{namespace_id}-{uuid.uuid4().hex[:8]}"
     sfn_input = json.dumps(
         {
             "namespaceId": namespace_id,
@@ -147,33 +133,84 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     )
 
     try:
-        sfn_client.start_execution(stateMachineArn=sfn_arn, name=execution_name, input=sfn_input)
-    except sfn_client.exceptions.ExecutionAlreadyExists:
-        logger.info("namespace_deletion_already_in_progress", namespace_id=namespace_id)
-        # Ensure status is DELETING (covers crash-between-start-and-update recovery).
-        dao.update(
-            key={"PK": f"NS#{namespace_id}", "SK": "METADATA"},
-            update_fields={"status": NamespaceStatus.DELETING},
+        resp = sfn_client.start_execution(
+            stateMachineArn=os.environ["DELETION_STATE_MACHINE_ARN"], name=execution_name, input=sfn_input
         )
-        return api_response(202, {"namespaceId": namespace_id, "status": NamespaceStatus.DELETING})
     except Exception:
         logger.exception("namespace_deletion_start_failed", namespace_id=namespace_id)
         return api_response(500, {"message": "Failed to initiate namespace deletion"})
+    execution_arn = resp["executionArn"]
 
-    # Execution started successfully — now mark the namespace as DELETING.
-    dao.update(
-        key={"PK": f"NS#{namespace_id}", "SK": "METADATA"},
-        update_fields={"status": NamespaceStatus.DELETING},
-    )
+    key = {"PK": f"NS#{namespace_id}", "SK": "METADATA"}
+    if not _mark_deleting(dao, key, current_status, execution_arn):
+        return _lost_status_race(dao, sfn_client, namespace_id, execution_arn)
 
     logger.info("namespace_deletion_started", namespace_id=namespace_id, execution_name=execution_name)
     return api_response(202, {"namespaceId": namespace_id, "status": NamespaceStatus.DELETING})
 
 
+def _mark_deleting(dao: DynamoDBDAO, key: dict[str, str], read_status: str, execution_arn: str) -> bool:
+    """Write DELETING and its owning execution if the status is still the one read; False if it is not."""
+    try:
+        dao.update(
+            key=key,
+            update_fields={"status": NamespaceStatus.DELETING, "deletionExecutionArn": execution_arn},
+            condition="#s = :read",
+            condition_names={"#s": "status"},
+            condition_values={":read": read_status},
+        )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+            raise
+        return False
+    return True
+
+
+def _lost_status_race(dao: DynamoDBDAO, sfn_client: Any, namespace_id: str, execution_arn: str) -> dict[str, Any]:
+    """Stop this request's execution and answer from the status that won."""
+    _stop_deletion(sfn_client, execution_arn, namespace_id)
+    observed = dao.get({"PK": f"NS#{namespace_id}", "SK": "METADATA"}, consistent_read=True)
+    if not observed:
+        return api_response(404, {"message": "Namespace not found"})
+    if observed.get("status") == NamespaceStatus.DELETING:
+        # A concurrent DELETE won with its own execution.
+        return api_response(202, {"namespaceId": namespace_id, "status": NamespaceStatus.DELETING})
+    logger.warning("namespace_deletion_lost_status_race", namespace_id=namespace_id, execution_arn=execution_arn)
+    return api_response(409, {"message": "Namespace status changed during deletion; it was not deleted"})
+
+
+def _stop_deletion(sfn_client: Any, execution_arn: str, namespace_id: str) -> None:
+    """Best effort: an execution left running only retries DeleteSources, which refuses a deletion it does not own."""
+    try:
+        sfn_client.stop_execution(executionArn=execution_arn, cause="Namespace status changed before deletion")
+    except Exception:  # noqa: BLE001 — the answer stands whether or not the stop lands
+        logger.exception("namespace_deletion_stop_failed", namespace_id=namespace_id, execution_arn=execution_arn)
+
+
 # ── Precondition checks ────────────────────────────────────────────────────
 
 
-def _check_active_operations(namespace_id: str) -> list[str]:
+def _deletion_precondition_error(namespace_id: str) -> dict[str, Any] | None:
+    """Return an error before any destructive work starts."""
+    endpoint = os.environ.get("ONTOLOGY_ENGINE_ENDPOINT", "").strip().rstrip("/")
+    if not endpoint:
+        return api_response(503, {"message": "Ontology teardown is not configured. Restore the endpoint and retry."})
+
+    # ── Precondition: no active source scans, induction jobs, or import jobs ─
+    blockers = _check_active_operations(namespace_id, endpoint)
+    if blockers:
+        blocker_detail = "; ".join(blockers)
+        return api_response(
+            409,
+            {
+                "message": f"Cannot delete namespace: {blocker_detail}. Wait for these jobs to finish.",
+                "blockers": blockers,
+            },
+        )
+    return None
+
+
+def _check_active_operations(namespace_id: str, endpoint: str) -> list[str]:
     """Check for in-progress operations that should block deletion.
 
     Blocks only on operations actively running against this namespace, which
@@ -181,7 +218,7 @@ def _check_active_operations(namespace_id: str) -> list[str]:
     """
     blockers: list[str] = []
     blockers.extend(_check_active_sources(namespace_id))
-    blockers.extend(_check_active_induction_jobs(namespace_id))
+    blockers.extend(_check_active_induction_jobs(namespace_id, endpoint))
     blockers.extend(_check_active_import_jobs(namespace_id))
     return blockers
 
@@ -224,7 +261,7 @@ def _check_active_sources(namespace_id: str) -> list[str]:
     return []
 
 
-def _check_active_induction_jobs(namespace_id: str) -> list[str]:
+def _check_active_induction_jobs(namespace_id: str, endpoint: str) -> list[str]:
     """Count in-flight ontology work still writing to the namespace.
 
     Covers induction jobs, ingest jobs, and proposal accepts that are not yet
@@ -242,11 +279,6 @@ def _check_active_induction_jobs(namespace_id: str) -> list[str]:
     archived namespace accepts no new induction work, and the race-tolerant
     deletion pipeline lands a genuine race in DELETE_FAILED, which is retryable.
     """
-    endpoint = os.environ.get("ONTOLOGY_ENGINE_ENDPOINT", "").rstrip("/")
-    if not endpoint:
-        logger.warning("ontology_engine_endpoint_not_configured_skipping_check", namespace_id=namespace_id)
-        return []
-
     qs = urllib_parse.urlencode({"namespace": namespace_id})
     url = f"{endpoint}/induce/active-jobs?{qs}"
 

@@ -77,10 +77,14 @@ class ServiceConfig:
     # Tier-1 curated metric SQL budget. Explicitly threaded to the executor so
     # this request path never inherits the protocol's 10-second method default.
     tier1_metric_timeout_s: int = 35
-    # Fragment-path matcher mode, the one Tier 1 LLM switch (TIER1_MATCHER_MODE): "spacy" (off, the
-    # default: no model call) or "cascade" (on: spaCy first, the LLM matcher only when every deterministic
-    # stage declined). "llm" (the model alone) is internal and not a deployment choice.
-    tier1_matcher_mode: Literal["spacy", "llm", "cascade"] = "spacy"
+    # Fragment-path matcher mode: "spacy" (deterministic), "llm" (a model proposes the intent; a
+    # deterministic grounder validates it), or "cascade" (spacy first, llm only when it declines).
+    # All produce the same ResolvedCall.
+    tier1_matcher_mode: Literal["spacy", "llm", "cascade"] = "cascade"
+    # Whether the matcher's model call carries the input guardrail. Off by default: the model only proposes an
+    # intent that a deterministic grounder checks against the catalog (it never writes a query), and the
+    # guardrail blocked ordinary questions that the rule-based matcher answers.
+    tier1_matcher_guardrail: bool = False
     # Model the LLM matcher calls (Bedrock model / inference-profile id); a deployment passes its
     # own (TIER1_MATCHER_MODEL_ID). Sonnet 5: the most correct answers on the cohort benchmark.
     tier1_matcher_model_id: str = "us.anthropic.claude-sonnet-5"
@@ -160,6 +164,12 @@ class ServiceConfig:
     routed_sql_mode: str = "writer_first"
     # ROUTED_SQL_AGENT_BELOW: writer confidence under which its answer counts as weak.
     routed_sql_agent_below: float = 0.6
+    # TIER2_CONFIDENCE_FLOOR: Tier-2 confidence below which a result is not used
+    # (the request goes on to a later tier or mode) and, in the strategy chain run for
+    # it, an empty result is set aside and a result with rows is deferred. 0.0-0.3:
+    # it can only be lowered, so operators can keep more Tier-2 answers but never
+    # discard ones kept today.
+    tier2_confidence_floor: float = 0.3
     # SPECULATIVE_DEEP_REASONING: a top-level document answer that may escalate starts
     # deep reasoning alongside it, cancelled when the standard answer is kept.
     speculative_deep_reasoning: bool = True
@@ -451,12 +461,12 @@ def graph_tier1_enabled() -> bool:
 
 
 def _tier1_matcher_mode() -> Literal["spacy", "llm", "cascade"]:
-    """TIER1_MATCHER_MODE; an unknown value falls back to the default ``spacy`` rather than disabling Tier 1."""
-    mode = os.environ.get("TIER1_MATCHER_MODE", "spacy")
+    """TIER1_MATCHER_MODE; an unknown value falls back to the default ``cascade`` rather than disabling Tier 1."""
+    mode = os.environ.get("TIER1_MATCHER_MODE", "cascade")
     if mode in ("spacy", "llm", "cascade"):
         return mode  # type: ignore[return-value]  # narrowed by the membership test
-    logger.warning("invalid_tier1_matcher_mode", value=mode, fallback="spacy")
-    return "spacy"
+    logger.warning("invalid_tier1_matcher_mode", value=mode, fallback="cascade")
+    return "cascade"
 
 
 def load_config() -> ServiceConfig:
@@ -503,6 +513,7 @@ def load_config() -> ServiceConfig:
         environment=environment,
     )
 
+    tier1_matcher_guardrail = os.environ.get("TIER1_MATCHER_GUARDRAIL", "off").strip().lower() in ("on", "true", "1")
     tier1_matcher_mode = _tier1_matcher_mode()
 
     tier3_strategy = os.environ.get("TIER3_STRATEGY", "lexical-baseline")
@@ -534,6 +545,8 @@ def load_config() -> ServiceConfig:
     router_enabled = _parse_bool("ROUTER_ENABLED", True, legacy_alias=False)
     routed_sql_mode = _parse_choice("ROUTED_SQL_MODE", "writer_first", ("writer_first", "agent"))
     routed_sql_agent_below = _parse_float_in_range("ROUTED_SQL_AGENT_BELOW", 0.6, 0.0, 1.0, legacy_alias=False)
+    tier2_confidence_floor = _parse_float_in_range("TIER2_CONFIDENCE_FLOOR", 0.3, 0.0, 0.3, legacy_alias=False)
+    logger.info("tier2_confidence_floor_configured", value=tier2_confidence_floor)
     speculative_deep_reasoning = _parse_bool("SPECULATIVE_DEEP_REASONING", True, legacy_alias=False)
     exhaustive_single_tier = _parse_bool("EXHAUSTIVE_SINGLE_TIER", True, legacy_alias=False)
     routed_exhaustive_deep = _parse_bool("ROUTED_EXHAUSTIVE_DEEP", False, legacy_alias=False)
@@ -628,7 +641,10 @@ def load_config() -> ServiceConfig:
         session_metadata_table=os.environ.get("SESSION_METADATA_TABLE", ""),
         tier1_metric_timeout_s=tier1_metric_timeout_s,
         tier1_matcher_mode=tier1_matcher_mode,
-        tier1_matcher_model_id=os.environ.get("TIER1_MATCHER_MODEL_ID", "us.anthropic.claude-sonnet-5"),
+        tier1_matcher_guardrail=tier1_matcher_guardrail,
+        # Unset, the matcher follows the query model, which the deployment sets to a profile its region can invoke.
+        tier1_matcher_model_id=os.environ.get("TIER1_MATCHER_MODEL_ID", "").strip()
+        or os.environ.get("BEDROCK_MODEL_ID", "us.anthropic.claude-sonnet-5"),
         doc_signal_min_score=doc_signal_min_score,
         doc_signal_standout_margin=doc_signal_standout_margin,
         tier3_strategy=tier3_strategy,
@@ -646,6 +662,7 @@ def load_config() -> ServiceConfig:
         router_enabled=router_enabled,
         routed_sql_mode=routed_sql_mode,
         routed_sql_agent_below=routed_sql_agent_below,
+        tier2_confidence_floor=tier2_confidence_floor,
         speculative_deep_reasoning=speculative_deep_reasoning,
         exhaustive_single_tier=exhaustive_single_tier,
         routed_exhaustive_deep=routed_exhaustive_deep,

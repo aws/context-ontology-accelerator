@@ -16,17 +16,22 @@ cancelled. Either way the turn ends ``limited``. Tools run one at a time, so the
 A question-check turn must store a verdict, and a not_expressible one needs a change set too. When its run
 ends normally without them, the same agent gets one follow-up within the same budgets:
 :data:`CHECK_FOLLOW_UP` without a verdict, :data:`PROPOSE_FOLLOW_UP` after a not_expressible one with no
-change set. An answer still without a verdict says so.
+change set. An answer still without a verdict says so. A question-suggestion turn must show the steward some
+questions (``suggest_questions``, a ``question_suggestions`` event); without them it gets
+:data:`SUGGEST_FOLLOW_UP`, and an answer still without them says so.
 
 Memory: the chat row keeps the last ``RECENT_MESSAGES`` messages and a summary of the ones
-before. Each turn gets them as prior messages and, in its system prompt, as data. They are updated when
-the turn ends, in the same row update as its ``turn_ended`` event.
+before. Each turn gets them as prior messages and, in its system prompt, as data; a turn that hides the
+governed metrics gets only what was written with them hidden, and older messages it may not fold wait for a
+turn that shows them (:func:`update_memory`). They are updated when the turn ends, in the same row update as
+its ``turn_ended`` event.
 
 Content filter: before the model reads anything, ``Deps.screen_message`` screens what people wrote that
 goes with the message: the steward's text and the selected terms' IRIs and labels, or a check turn's
-question with its id. A blocked one ends the turn ``limited`` with no model call and is not remembered.
-``Deps.screen_result`` screens the context's list of recent change sets, whose summary lines name terms by
-their labels, and each tool result that holds what other people wrote (``agent_tools``).
+question with its id; a suggestion turn's message is the app's own. A blocked one ends the turn ``limited``
+with no model call and is not remembered. ``Deps.screen_result`` screens the context's list of recent change
+sets, whose summary lines name terms by their labels, a suggestion turn's list of the namespace's newest
+questions, and each tool result that holds what other people wrote (``agent_tools``).
 """
 
 from __future__ import annotations
@@ -50,6 +55,7 @@ from strands.models import BedrockModel
 from strands.tools.executors import SequentialToolExecutor
 from strands.types.exceptions import MaxTokensReachedException
 
+from coa_ontology import governed_visibility
 from coa_ontology.catalog.namespace_language import namespace_language
 from coa_ontology.studio import agent_tools, changesets, chat_store, questions
 from coa_ontology.studio import draft as store
@@ -72,8 +78,17 @@ MAX_TOKENS = 16000
 MAX_TEXT = 4000
 MAX_SELECTION = 20
 RECENT_MESSAGES = 10  # even: user and assistant messages are kept in pairs
+# The older messages a turn that hides the governed metrics may not fold into the summary wait for a turn that may
+# (``update_memory``): whole exchanges, at most MAX_UNFOLDED messages, counted whatever their length so that what such
+# a turn reads does not depend on what it may not. They have a DynamoDB item of their own (``chat_store``), where this
+# many of the longest messages fit its 400 KB.
+MAX_UNFOLDED = RECENT_MESSAGES
 RECENT_CHANGE_SETS = 10
 MAX_STORED_ANSWER = 8000
+# What the model of a turn that hides the governed metrics reads in place of an earlier message or answer that may
+# name them (``update_memory``).
+WITHHELD_MESSAGE = "An earlier message, not available under the current user's metric permissions."
+WITHHELD_ANSWER = "An earlier answer, not available under the current user's metric permissions."
 MAX_SUMMARY = 4000
 MAX_EVENT_TEXT = 4000
 MAX_ANSWER = 20000
@@ -116,6 +131,11 @@ NO_CHANGE_SET_EN = "(No change set was proposed in this reply.)"
 # The line added when a question-check turn ends without storing a verdict, though it may say it did.
 NO_VERDICT_KO = "(이 질문의 확인 결과는 기록되지 않았습니다. Check를 다시 눌러 주세요.)"
 NO_VERDICT_EN = "(The verdict on this question was not recorded. Press Check again.)"
+# The line added when a question-suggestion turn ends without showing any question, though it may say it did.
+NO_SUGGESTIONS_KO = "(이번 답변에서는 질문이 제안되지 않았습니다. Suggest questions를 다시 눌러 주세요.)"
+NO_SUGGESTIONS_EN = "(No questions were suggested in this reply. Choose Suggest questions again.)"
+# How many of the namespace's newest questions a suggestion turn's context lists, so it suggests others.
+MAX_CONTEXT_QUESTIONS = 20
 _HANGUL = re.compile(r"[\u1100-\u11ff\u3130-\u318f\uac00-\ud7a3]")
 
 SYSTEM_PROMPT = """You are the Ontology designer assistant. A domain expert is reviewing the draft ontology of one \
@@ -139,16 +159,17 @@ class and that class's parents, and a datatype other than its column's.
 suggest_iri first and pass that IRI as the add op's "iri".
 - Answer briefly. Say what you found or proposed and why; do not repeat \
 the ops, the user sees them.
-- In everything you write (answers, the text before a tool call, change set rationales and check_question \
-explanations), name each term by its label as the tools give it, never by its IRI or the end of its IRI: the \
-designer shows labels (write customer name, not customers_name). Where a tool names a class by its label with its \
-IRI in parentheses, two classes share that label: name it the same way.
+- In everything you write (answers, the text before a tool call, change set rationales, check_question \
+explanations and suggested questions), name each term by its label as the tools give it, never by its IRI or \
+the end of its IRI: the designer shows labels (write customer name, not customers_name). Where a tool names a \
+class by its label with its IRI in parentheses, two classes share that label: name it the same way.
 - Say that you proposed a change set only when propose_changes succeeded during this message. Otherwise say \
 what you found, and ask or explain, without implying that a change set exists.
 - run_checks lists the draft's structural problems (dangling domains and ranges, subclass cycles, missing or \
 duplicate labels), what structured queries cannot answer (terms without a table mapping, mapped terms whose \
-label is not their table or column name, mapped terms the draft deletes), and how it compares with the data: \
-missing source tables and metrics that would break.
+label is not their table or column name, mapped terms the draft deletes), how it compares with the data: \
+missing source tables and metrics that would break, and the Active rules of Governance > Rules that name terms the \
+draft removed or renamed, or check a datatype other than the attribute's range.
 - run_query runs a read-only query and shows the first 20 rows. SPARQL (target "draft") reads the draft's \
 classes and properties; do not write FROM, FROM NAMED, GRAPH or SERVICE, the server chooses the graphs. \
 openCypher (target "lexical") reads the documents' lexical graph; every node pattern needs one of the \
@@ -162,6 +183,12 @@ when classes or relationships it needs are missing. A check always ends with one
 whatever the verdict: "not_expressible" is the only verdict that needs no query, but it too is recorded only \
 by that call. The server runs the query again, and its rows decide between "answerable" and "expressible". For a \
 question that is not expressible, also propose the change set that would make it expressible.
+- A message that asks you to suggest competency questions comes with suggest_questions, which no other message \
+has. Read the draft first: get_overview, then get_term on its main classes for their attributes, relationships and \
+table mappings, and, when get_overview lists lexicalLabels, run_query on "lexical" for what the documents hold. \
+Then call suggest_questions once with 3 to 5 questions that a user of this data would ask and the draft can \
+express, each with what a good answer looks like, none of them one the context lists as asked already. The user \
+adds the ones they want; none is saved until they do.
 - You have a limited number of tool calls for each message. When a tool says the budget is reached, answer at \
 once with what you have.
 
@@ -215,8 +242,9 @@ class Deps:
     """What a turn calls outside: the model, the summarizer of older messages and the content filter.
 
     ``screen_message`` gets what people wrote that goes with the message, ``screen_result`` the context's
-    change set list and each tool result that holds what other people wrote, as JSON; each tells whether its
-    text may reach the model. Tests pass fakes; by default every text passes.
+    change set list, a suggestion turn's list of the namespace's newest questions and each tool result that holds
+    what other people wrote, as JSON; each tells whether its text may reach the model. Tests pass fakes; by default
+    every text passes.
     """
 
     model: Callable[[], Model]
@@ -266,7 +294,9 @@ def default_deps() -> Deps:
 class Turn:
     """A turn that began: its event log, the message, the resolved selection and the memory it starts from.
 
-    ``language`` is the namespace's language, which the answers are written in.
+    ``language`` is the namespace's language, which the answers are written in. ``metrics_hidden`` says that the
+    governed metrics were hidden from the request that began it (``governed_visibility``): the turn runs on a thread
+    of its own, outside that request, and keeps them hidden there.
     """
 
     log: chat_store.EventLog
@@ -276,6 +306,9 @@ class Turn:
     author: str
     question: dict[str, Any] | None = None
     language: str = DEFAULT_LANGUAGE
+    metrics_hidden: bool = False
+    # A question-suggestion turn: how many questions the namespace holds, and the texts of the newest.
+    existing_questions: dict[str, Any] | None = None
 
 
 def _selection_view(namespace: str, proposal_id: str, state: store.StudioState, iris: list[str]) -> list[dict]:
@@ -308,8 +341,19 @@ def begin_turn(namespace: str, proposal_id: str, text: str, selection: list[str]
     resolved = _selection_view(namespace, proposal_id, state, selection)
     # Before the turn starts: a namespace whose language cannot be read fails the request (404 or 503).
     language = namespace_language(namespace) or DEFAULT_LANGUAGE
-    log, memory = chat_store.start_turn(namespace, proposal_id, author=author, text=clean, selection=resolved)
-    return Turn(log=log, text=clean, selection=resolved, memory=memory, author=author, language=language)
+    hidden = governed_visibility.hidden()
+    log, memory = chat_store.start_turn(
+        namespace, proposal_id, author=author, text=clean, selection=resolved, metrics_hidden=hidden
+    )
+    return Turn(
+        log=log,
+        text=clean,
+        selection=resolved,
+        memory=memory,
+        author=author,
+        language=language,
+        metrics_hidden=hidden,
+    )
 
 
 # Fixed: people write the questions, so a question's text reaches the model only as data.
@@ -334,6 +378,30 @@ def begin_question_check(namespace: str, proposal_id: str, question_id: str, *, 
     return turn
 
 
+# Fixed: what the steward asks for is always the same, so the message holds nothing people wrote.
+SUGGEST_MESSAGE = "Suggest competency questions for this namespace's ontology, from the draft and the documents."
+# Sent once when a suggestion turn's run ended without showing questions: the model sometimes only lists them.
+SUGGEST_FOLLOW_UP = (
+    "You have not suggested the questions yet: call suggest_questions now with 3 to 5 questions, then answer the user."
+)
+
+
+def begin_question_suggestion(namespace: str, proposal_id: str, *, author: str) -> Turn:
+    """Begin a turn that suggests competency questions; the namespace's newest questions go with it as data.
+
+    The turn hides the governed metrics whoever asks: what it suggests becomes a question of the namespace,
+    which every caller reads, once someone adds it. Raises ``TooManyQuestions`` when the namespace holds
+    ``questions.MAX_QUESTIONS`` already: none could be added.
+    """
+    held = questions.list_questions(namespace, limit=questions.MAX_QUESTIONS)["questions"]
+    if len(held) >= questions.MAX_QUESTIONS:
+        raise questions.TooManyQuestions(f"A namespace holds at most {questions.MAX_QUESTIONS} questions")
+    with governed_visibility.marked(governed_visibility.HIDDEN):
+        turn = begin_turn(namespace, proposal_id, SUGGEST_MESSAGE, [], author=author)
+    turn.existing_questions = {"count": len(held), "newest": [q["text"] for q in held[-MAX_CONTEXT_QUESTIONS:]]}
+    return turn
+
+
 def send_message(namespace: str, proposal_id: str, text: str, selection: list[str], *, author: str) -> dict:
     """Begin a turn and run it on a daemon thread; return ``{turnId, seq}`` at once (202)."""
     return _launch(namespace, proposal_id, begin_turn(namespace, proposal_id, text, selection, author=author))
@@ -342,6 +410,11 @@ def send_message(namespace: str, proposal_id: str, text: str, selection: list[st
 def send_question_check(namespace: str, proposal_id: str, question_id: str, *, author: str) -> dict:
     """Begin a question check and run it like a message; return ``{turnId, seq}`` at once (202)."""
     return _launch(namespace, proposal_id, begin_question_check(namespace, proposal_id, question_id, author=author))
+
+
+def send_question_suggestion(namespace: str, proposal_id: str, *, author: str) -> dict:
+    """Begin a question suggestion and run it like a message; return ``{turnId, seq}`` at once (202)."""
+    return _launch(namespace, proposal_id, begin_question_suggestion(namespace, proposal_id, author=author))
 
 
 def _launch(namespace: str, proposal_id: str, turn: Turn) -> dict:
@@ -449,8 +522,11 @@ def _hooks(run: _Run, log: chat_store.EventLog, tools: agent_tools.TurnTools) ->
     return TurnHooks(), emit
 
 
-def _strands_tools(tools: agent_tools.TurnTools) -> list[Any]:
-    """The eight tools as the model sees them; each docstring is its description."""
+def _strands_tools(tools: agent_tools.TurnTools, *, suggesting: bool = False) -> list[Any]:
+    """The eight tools as the model sees them, and ``suggest_questions`` in a suggestion turn only.
+
+    Each docstring is its description.
+    """
 
     @tool
     def get_overview() -> str:
@@ -512,8 +588,9 @@ def _strands_tools(tools: agent_tools.TurnTools) -> list[Any]:
     def run_checks() -> str:
         """Check the draft.
 
-        It gives the structural findings (errors first) and the comparison with the data: missing source
-        tables and metrics that would break.
+        It gives the structural findings (errors first), the comparison with the data: missing source
+        tables and metrics that would break, and the Active rules that name terms the draft removed or renamed,
+        or check a datatype other than the attribute's range.
         """
         return tools.run_checks()
 
@@ -542,7 +619,18 @@ def _strands_tools(tools: agent_tools.TurnTools) -> list[Any]:
         """
         return tools.check_question(question_id, status, query, explanation)
 
-    return [
+    @tool
+    def suggest_questions(questions: list[dict[str, Any]]) -> str:
+        """Show the user competency questions they may add to the namespace; none is saved until they add it.
+
+        Call it once, with 3 to 5 questions that a user of this data would ask and the draft can express.
+
+        Args:
+            questions: The questions, each {"text": the question, "expectation"?: what a good answer looks like}.
+        """
+        return tools.suggest_questions(questions)
+
+    offered = [
         get_overview,
         find_terms,
         get_term,
@@ -552,14 +640,24 @@ def _strands_tools(tools: agent_tools.TurnTools) -> list[Any]:
         run_query,
         check_question,
     ]
+    return [*offered, suggest_questions] if suggesting else offered
 
 
-def _prior_messages(memory: dict[str, Any]) -> list[Any]:
-    """The remembered messages as model messages: alternating, starting with the user, ending with the assistant."""
+def _prior_messages(memory: dict[str, Any], *, metrics_hidden: bool = False) -> list[Any]:
+    """The remembered messages as model messages: alternating, starting with the user, ending with the assistant.
+
+    The older messages that wait to be folded into the summary (``unfolded``, :func:`update_memory`) come first. A
+    turn that hides the governed metrics (``metrics_hidden``) gets a message as it is only when a turn that hid them
+    wrote it (``metricsHidden`` is true). Any other may name them, an unmarked one included, and reads as
+    :data:`WITHHELD_MESSAGE` or :data:`WITHHELD_ANSWER`; a steward's message too, as the memory is the proposal's
+    and the message may be another editor's.
+    """
     out: list[dict[str, Any]] = []
-    for message in memory.get("recent") or []:
+    for message in [*(memory.get("unfolded") or []), *(memory.get("recent") or [])]:
         role = "assistant" if message.get("role") == "assistant" else "user"
         text = str(message.get("text") or "") or "…"
+        if metrics_hidden and message.get("metricsHidden") is not True:
+            text = WITHHELD_ANSWER if role == "assistant" else WITHHELD_MESSAGE
         if out and out[-1]["role"] == role:
             out[-1]["content"][0]["text"] += f"\n\n{text}"
         else:
@@ -581,8 +679,8 @@ def language_directive(language: str) -> str:
     name = "English" if primary_language(language) == DEFAULT_LANGUAGE else describe_language(language)
     return (
         f"\n\nOutput language: Write every reply in {name}, the language of this namespace: answers, the text "
-        "you write before a tool call, change set rationales and check_question explanations. Labels, "
-        f"documents, tool results and earlier messages may be in other languages; still write in {name}. "
+        "you write before a tool call, change set rationales, check_question explanations and suggested questions. "
+        f"Labels, documents, tool results and earlier messages may be in other languages; still write in {name}. "
         "Keep IRIs, labels and query text as they are."
     )
 
@@ -599,8 +697,10 @@ def _user_prompt(namespace: str, proposal_id: str, turn: Turn, screen: Callable[
     recent = changesets.recent_change_sets(namespace, proposal_id)[-RECENT_CHANGE_SETS:]
     listed = [{"changeSetId": c["changeSetId"], "status": c["status"], "summary": c["summary"]} for c in recent]
     # The summary lines name the terms the ops touch by the labels they had, which other people may have
-    # written. The list goes through the content filter as one text; a block leaves the ids and statuses.
-    if listed and not screen(json.dumps(listed, ensure_ascii=False, default=str)):
+    # written. The list goes through the content filter as one text; a block leaves the ids and statuses. A turn
+    # that hides the governed metrics gets the ids and statuses only: a change set may come from a turn that
+    # showed them, which the filter cannot tell.
+    if listed and (turn.metrics_hidden or not screen(json.dumps(listed, ensure_ascii=False, default=str))):
         listed = [{"changeSetId": c["changeSetId"], "status": c["status"]} for c in recent]
     context: dict[str, Any] = {
         # Kinds in the console's words, as the tools give them; the stored turn keeps its kinds.
@@ -609,6 +709,13 @@ def _user_prompt(namespace: str, proposal_id: str, turn: Turn, screen: Callable[
     }
     if turn.question is not None:
         context["question"] = turn.question
+    if turn.existing_questions is not None:
+        # People wrote the questions: the newest go through the content filter as one text, and a block leaves
+        # only how many there are.
+        existing = dict(turn.existing_questions)
+        if existing["newest"] and not screen(json.dumps(existing["newest"], ensure_ascii=False)):
+            existing.pop("newest")
+        context["existingQuestions"] = existing
     return f"{turn.text}\n\nContext:\n{agent_tools.wrap(context)}"
 
 
@@ -617,26 +724,85 @@ def update_memory(
     user_text: str,
     answer: str,
     summarize: Callable[[str, list[dict[str, str]]], str],
+    *,
+    metrics_hidden: bool = False,
 ) -> dict[str, Any]:
     """The memory after one exchange: the last ``RECENT_MESSAGES`` messages, older ones folded into the summary.
 
     The stored answer is cut to ``MAX_STORED_ANSWER``. It names no change set: the model copied such a
     note into later answers, and each turn's context lists the recent change sets anyway. When the
-    summary fails, the old one stays and the older messages are dropped.
+    summary fails, the old one stays and the older messages wait in ``unfolded`` for the next turn.
+
+    Each message records whether its turn hid the governed metrics (``metricsHidden``), so was written
+    without them, and ``summaryMetricsHidden`` whether the summary was folded from such messages into such
+    a summary only. A turn that hides them reads nothing else (:func:`_prior_messages`,
+    :func:`_readable_summary`), and neither does its summarizer: when the summary was folded that way
+    too, it folds the oldest waiting exchanges written that way, up to the first that was not, and the
+    rest wait in ``unfolded`` for a turn that shows the metrics, which tries to fold them all (:func:`_sift`).
+    At most ``MAX_UNFOLDED`` wait, by count alone: past that the oldest exchanges are dropped. A summary
+    a turn that shows the metrics folded from what other turns wrote is unreadable to turns that hide
+    them from then on.
     """
     recent = [
         *memory.get("recent", []),
-        {"role": "user", "text": user_text},
-        {"role": "assistant", "text": answer[:MAX_STORED_ANSWER]},
+        {"role": "user", "text": user_text, "metricsHidden": metrics_hidden},
+        {"role": "assistant", "text": answer[:MAX_STORED_ANSWER], "metricsHidden": metrics_hidden},
     ]
     summary = str(memory.get("summary") or "")
+    summary_hidden = not summary or memory.get("summaryMetricsHidden") is True
+    unfolded = list(memory.get("unfolded") or [])
     if len(recent) > RECENT_MESSAGES:
-        overflow, recent = recent[:-RECENT_MESSAGES], recent[-RECENT_MESSAGES:]
+        unfolded += recent[:-RECENT_MESSAGES]
+        recent = recent[-RECENT_MESSAGES:]
+    if metrics_hidden:
+        fold, unfolded = _sift(unfolded, foldable=summary_hidden)
+        folded_hidden = True  # what it folds, as the summary, was written with the metrics hidden
+    else:
+        fold, unfolded = unfolded, []
+        folded_hidden = summary_hidden and all(m.get("metricsHidden") is True for m in fold)
+    if fold:
         try:
-            summary = summarize(summary, overflow)[:MAX_SUMMARY]
+            messages = [{k: m[k] for k in ("role", "text") if k in m} for m in fold]
+            summary, summary_hidden = summarize(summary, messages)[:MAX_SUMMARY], folded_hidden
         except Exception:
-            _log.warning("studio: the conversation summary failed; the older messages are dropped", exc_info=True)
-    return {"summary": summary, "recent": recent}
+            _log.warning("studio: the conversation summary failed; the older messages wait", exc_info=True)
+            _, unfolded = _sift([*fold, *unfolded], foldable=False)
+    updated = {"summary": summary, "recent": recent, "summaryMetricsHidden": summary_hidden}
+    return {**updated, "unfolded": unfolded} if unfolded else updated
+
+
+def _sift(unfolded: list[dict[str, Any]], *, foldable: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """What a turn that hides the governed metrics folds of the waiting messages, and what it keeps waiting.
+
+    When the summary may take them (``foldable``), it folds the oldest exchanges written with the metrics hidden,
+    up to the first that was not. Of the rest it drops the oldest exchanges past ``MAX_UNFOLDED``, logging how many,
+    and folds those left that now come first and were written so. Counts only, whatever the texts' lengths.
+    """
+    fold: list[dict[str, Any]] = []
+    rest, dropped = list(unfolded), 0
+    while True:
+        if foldable:
+            readable = 0
+            while readable < len(rest) and all(m.get("metricsHidden") is True for m in rest[readable : readable + 2]):
+                readable += 2
+            fold, rest = [*fold, *rest[:readable]], rest[readable:]
+        if len(rest) <= MAX_UNFOLDED:
+            break
+        rest, dropped = rest[2:], dropped + 2
+    if dropped:
+        _log.info("studio: %d older messages no turn could fold yet are dropped", dropped)
+    return fold, rest
+
+
+def _readable_summary(memory: dict[str, Any], *, metrics_hidden: bool) -> str:
+    """The summary of the earlier conversation, as the turn may read it.
+
+    A turn that hides the governed metrics gets it only when it is marked folded from what such turns may read
+    (:func:`update_memory`).
+    """
+    if metrics_hidden and memory.get("summaryMetricsHidden") is not True:
+        return ""
+    return str(memory.get("summary") or "")
 
 
 def checked_answer(answer: str, proposed: bool) -> str:
@@ -661,6 +827,17 @@ def verdict_answer(answer: str, recorded: bool) -> str:
     return f"{answer}\n\n{NO_VERDICT_KO if _HANGUL.search(answer) else NO_VERDICT_EN}"
 
 
+def suggestion_answer(answer: str, suggested: bool) -> str:
+    """A question-suggestion turn's ``answer``, with a plain line added when it ``suggested`` no question.
+
+    The model sometimes lists questions in its answer without calling suggest_questions; the line tells the
+    user that there is nothing to add.
+    """
+    if suggested:
+        return answer
+    return f"{answer}\n\n{NO_SUGGESTIONS_KO if _HANGUL.search(answer) else NO_SUGGESTIONS_EN}"
+
+
 def _beat(namespace: str, proposal_id: str, turn_id: str, stop: threading.Event, run: _Run) -> None:
     while not stop.wait(chat_store.BEAT_SECONDS):
         try:
@@ -673,11 +850,13 @@ def _beat(namespace: str, proposal_id: str, turn_id: str, stop: threading.Event,
 
 
 def _check_follow_up(turn: Turn, tools: agent_tools.TurnTools, run: _Run) -> str | None:
-    """The one follow-up a question-check turn's run still needs, if any.
+    """The one follow-up a question-check or question-suggestion turn's run still needs, if any.
 
     A stored verdict comes first; a not_expressible one also needs the change set that would make the
-    question expressible.
+    question expressible. A suggestion turn needs the questions it shows the steward.
     """
+    if turn.existing_questions is not None:
+        return None if tools.suggested or tools.full else SUGGEST_FOLLOW_UP
     if turn.question is None:
         return None
     if not tools.checked:
@@ -704,6 +883,9 @@ def _converse(namespace: str, proposal_id: str, turn: Turn, deps: Deps, run: _Ru
     def on_query(q: dict[str, Any]) -> None:
         emit_box[0]("query", **q)
 
+    def on_suggestions(suggested: list[dict[str, str]]) -> None:
+        emit_box[0]("question_suggestions", questions=suggested)
+
     run.tools = tools = agent_tools.TurnTools(
         namespace,
         proposal_id,
@@ -711,6 +893,7 @@ def _converse(namespace: str, proposal_id: str, turn: Turn, deps: Deps, run: _Ru
         author=turn.author,
         on_change_set=on_change_set,
         on_query=on_query,
+        on_suggestions=on_suggestions,
         question=turn.question,
         screen=deps.screen_result,
     )
@@ -718,9 +901,9 @@ def _converse(namespace: str, proposal_id: str, turn: Turn, deps: Deps, run: _Ru
     emit_box.append(emit)
     run.agent = Agent(
         model=deps.model(),
-        tools=_strands_tools(tools),
-        system_prompt=system_prompt(turn.memory.get("summary") or "", turn.language),
-        messages=_prior_messages(turn.memory),
+        tools=_strands_tools(tools, suggesting=turn.existing_questions is not None),
+        system_prompt=system_prompt(_readable_summary(turn.memory, metrics_hidden=turn.metrics_hidden), turn.language),
+        messages=_prior_messages(turn.memory, metrics_hidden=turn.metrics_hidden),
         hooks=[hooks],
         tool_executor=SequentialToolExecutor(),
         callback_handler=None,
@@ -759,11 +942,13 @@ def _screened_input(turn: Turn) -> str:
 
     In a check turn, the question's id (the client that wrote the question chose it), text and expectation,
     never the app's own CHECK_MESSAGE, whose instruction-like wording the prompt-attack filter could block.
-    Otherwise the steward's text and each selected term's IRI and label: uploads, induction and other
-    stewards write draft IRIs too.
+    A suggestion turn's message is the app's own SUGGEST_MESSAGE, so nothing. Otherwise the steward's text and
+    each selected term's IRI and label: uploads, induction and other stewards write draft IRIs too.
     """
     if turn.question is not None:
         parts = [turn.question.get(key) for key in ("questionId", "text", "expectation")]
+    elif turn.existing_questions is not None:
+        parts = []
     else:
         parts = [turn.text, *(term.get(key) for term in turn.selection for key in ("iri", "label"))]
     return "\n".join(str(part) for part in parts if part)
@@ -783,7 +968,8 @@ def run_turn(namespace: str, proposal_id: str, turn: Turn, deps: Deps) -> str:
     ).start()
     status = chat_store.FAILED
     try:
-        if not deps.screen_message(_screened_input(turn)):
+        screened = _screened_input(turn)
+        if screened and not deps.screen_message(screened):
             # No model call, and no memory: the blocked text reaches neither this turn's model nor a later one's.
             status = chat_store.LIMITED
             if turn.question is None:
@@ -791,12 +977,15 @@ def run_turn(namespace: str, proposal_id: str, turn: Turn, deps: Deps) -> str:
             else:
                 log.finish(status, message=BLOCKED_QUESTION_MESSAGE, message_code=QUESTION_BLOCKED)
             return status
-        status, answer = _converse(namespace, proposal_id, turn, deps, run)
+        with governed_visibility.marked(governed_visibility.HIDDEN if turn.metrics_hidden else None):
+            status, answer = _converse(namespace, proposal_id, turn, deps, run)
         answer = checked_answer(answer, bool(run.proposed))
         if turn.question is not None:
             answer = verdict_answer(answer, run.tools.checked)
+        if turn.existing_questions is not None:
+            answer = suggestion_answer(answer, bool(run.tools.suggested) or run.tools.full)
         log.append("answer", text=answer[:MAX_ANSWER])
-        memory = update_memory(turn.memory, turn.text, answer, deps.summarize)
+        memory = update_memory(turn.memory, turn.text, answer, deps.summarize, metrics_hidden=turn.metrics_hidden)
         limited = status == chat_store.LIMITED
         log.finish(
             status,

@@ -30,3 +30,9 @@
 .coa-version-lifecycle-step {
   padding-inline-start: 12px;
 }
+
+/* A whole IRI in the Changes table's popover: it breaks anywhere, having no
+   spaces to break at. */
+.coa-version-iri {
+  word-break: break-all;
+}

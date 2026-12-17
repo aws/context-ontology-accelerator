@@ -91,7 +91,7 @@ def test_an_unknown_polarity_refuses_not_in_enum(tmp_path: Path) -> None:
 
 
 def test_a_grouped_member_count_with_an_exclusion_is_answered(tmp_path: Path) -> None:
-    """The by-DMA NOT question's shape: buyers C1, C2, C3 but not soccer fans (C1) by region: C2 East, C3 West."""
+    """C1 Q1's shape: buyers C1, C2, C3 but not soccer fans (C1) by region: C2 East, C3 West."""
     request = {"segments": [BUYERS, NOT_SOCCER], "metrics": ["member_count"], "groupBy": [{"field": "region"}]}
     result = execute_measure(*write_fixture(tmp_path), request)
     assert (result["status"], result["groups"]) == ("ok", [{"key": "East", "value": 1}, {"key": "West", "value": 1}])

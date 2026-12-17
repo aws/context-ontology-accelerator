@@ -132,6 +132,65 @@ def _evaluated_summary(
     return f"{len(rows or [])} rows."
 
 
+def _named(text: object) -> str:
+    """A stored name shown in the answer: a Markdown code span, so data never renders as a link, image or markup."""
+    return "`" + str(text).replace("`", "'").replace("\n", " ") + "`"
+
+
+def _source_match_not_found(finding: dict) -> str:
+    """What is true of a name the exact lookup did not find when the search was not complete.
+
+    Only a search without the catalog may say other spellings were not searched; with the catalog searched, the
+    search was incomplete because other entities hold the name, more than could be read.
+    """
+    name = _named(finding.get("name"))
+    held = "other entities hold that name, more than could be read"
+    if finding.get("catalogSearched") is False:
+        text = f"{name} is not stored exactly as written; other spellings of it were not searched"
+        return text + (f", and {held}." if finding.get("otherHoldersCutShort") else ".")
+    if finding.get("otherHoldersCutShort"):
+        return f"No label equal to {name} was found on the property the query tests, nor a close spelling; {held}."
+    return f"No label equal to {name} was found on the property the query tests; the search was not complete."
+
+
+def _names_answer(findings: list[dict], unchecked: int = 0) -> tuple[str, bool] | None:
+    """(the answer when the query found nothing because of its names, whether that is certainly the reason).
+
+    ``None`` when every name is stored and matched (the empty answer is then a real 0). Certain when no name the
+    query tests is both stored and matched, and every name it tests was checked (``unchecked`` counts those that
+    were not: a name left unchecked may be the one that exists): then nothing it asks about exists as written.
+
+    A name whose search was not complete (status "source_match_not_found") is never said to be absent, and the
+    answer is then never certain; what is said depends on why the search was not complete (see
+    :func:`_source_match_not_found`).
+    """
+    inexact = [f for f in findings if f.get("status") == "source_match_not_found"]
+    missing = [f for f in findings if not f.get("found") and f not in inexact]
+    unmatched = [f for f in findings if f.get("found") and not f.get("matched")]
+    if not (missing or unmatched or inexact):
+        return None
+    parts = [_source_match_not_found(f) for f in inexact]
+    for f in missing:
+        closest = ", ".join(_named(s) for s in f.get("stored") or [])
+        parts.append(
+            f"No stored name matches {_named(f.get('name'))}" + (f" (closest: {closest})" if closest else "") + "."
+        )
+    for f in unmatched:
+        stored = ", ".join(_named(s) for s in f.get("stored") or [])
+        parts.append(
+            f"{_named(f.get('name'))} is stored"
+            + (f" as {stored}" if stored else " in another form")
+            + ", which the query's test does not match."
+        )
+    certain = len(missing) + len(unmatched) == len(findings) and unchecked == 0
+    tail = (
+        "So the query found nothing: this is not a count of 0 for something that exists."
+        if certain
+        else "This may be why the query found nothing."
+    )
+    return " ".join(parts) + " " + tail, certain
+
+
 def _first_non_empty_string(*values: object) -> str | None:
     """Return the first non-blank string from ``values``."""
     for value in values:
@@ -450,6 +509,8 @@ class ResponseAssembler:
         model_id: str | None = None,
         ontology_version: str | None = None,
         include_sql: bool = False,
+        query_language: str = "sql",
+        include_sparql: bool = False,
     ) -> QueryResult:
         """Build a Tier-1 QueryResult from a pre-defined metric resolution.
 
@@ -471,6 +532,8 @@ class ResponseAssembler:
             model_id: Optional per-call model id override.
             ontology_version: Version of the ontology the query ran against,
                 when the caller can name one.
+            query_language: ``"sparql"`` when ``sql_used`` is a SPARQL metric's query (see ``include_sparql``).
+            include_sparql: Opt-in AND viewOntology: whether a SPARQL metric's query is shown.
             include_sql: When False (default), the executed metric SQL is withheld
                 from ``query_used`` — it exposes internal source schema (table +
                 column names). Gated on caller opt-in AND the ``viewSource`` right.
@@ -499,6 +562,19 @@ class ResponseAssembler:
         metadata["columns"] = columns
         if matched_by:
             metadata["matchedBy"] = matched_by
+        if query_language == "sparql":
+            # A SPARQL metric's query is a schema artifact of the graph: shown only with ``include_sparql``.
+            metadata["queryLanguage"] = query_language
+            return QueryResult(
+                tier=1,
+                confidence=ConfidenceScore(score=score, rationale=rationale),
+                result_rows=rows,
+                partial=partial,
+                sparql_generated=sql_used if include_sparql else None,
+                trace=trace.steps,
+                ontology_version=ontology_version,
+                metadata=metadata,
+            ).with_raw_artifacts(query_used=None, sparql=sql_used)
         return QueryResult(
             tier=1,
             confidence=ConfidenceScore(score=score, rationale=rationale),
@@ -577,6 +653,9 @@ class ResponseAssembler:
         include_sql: bool = False,
         include_sparql: bool = False,
         withheld_count: int = 0,
+        name_findings: list[dict] | None = None,
+        empty_answer: bool = False,
+        names_unchecked: int = 0,
     ) -> QueryResult:
         """Build a Tier-2 QueryResult from a VKG (NL-to-SPARQL) resolution.
 
@@ -607,6 +686,14 @@ class ResponseAssembler:
             withheld_count: Rows removed after execution by strict-mode SHACL
                 blocking; when >0 a zero ``row_count`` is a policy suppression,
                 not an executed-empty result (no empty-result penalty).
+            name_findings: What each name the query compares with a label stands for in the data
+                (``stored_labels.NameFinding``), carried in ``metadata["names"]``. The property and
+                entity IRIs are schema terms: shown only with ``include_sparql``.
+            empty_answer: The query found nothing (no rows, or only zero aggregates; the strategy reads
+                it off the query). With a name not stored, or stored in a form the query's test does not
+                match, the answer says so rather than a bare 0.
+            names_unchecked: How many of the names the query tests have no finding (see ``NameChecks``): with any,
+                the answer does not state the names as the certain reason for the empty result.
 
         Returns:
             A QueryResult tagged as Tier 2 with calibrated confidence.
@@ -623,9 +710,25 @@ class ResponseAssembler:
         if row_count is None and rows is not None:
             row_count = len(rows)
 
+        findings = list(name_findings or [])
+        if findings:
+            metadata["names"] = [
+                f if include_sparql else {k: v for k, v in f.items() if k not in ("property", "iris")} for f in findings
+            ]
+        explained = _names_answer(findings, names_unchecked) if empty_answer else None
+        calibrated = self._calibrate_tier2(confidence, row_count, truncated, withheld_count)
+        if explained and explained[1] and row_count != 0:
+            # A zero count that only exists because the name is not stored: penalised as an empty result
+            # would be (zero rows already are, in _calibrate_tier2).
+            calibrated = ConfidenceScore(
+                score=calibrated.score * _TIER2_EMPTY_RESULT_PENALTY,
+                rationale=f"{calibrated.rationale}; the name asked about is not in the data",
+            )
+
         return QueryResult(
             tier=2,
-            confidence=self._calibrate_tier2(confidence, row_count, truncated, withheld_count),
+            confidence=calibrated,
+            synthesized_answer=explained[0] if explained else None,
             result_rows=rows,
             query_used=sql_used if include_sql else None,
             sparql_generated=sparql if include_sparql else None,
@@ -801,6 +904,9 @@ class ResponseAssembler:
             metadata["queryLanguage"] = language
         if not ok:
             metadata["refusal"] = answer.get("code")
+            if answer.get("message"):
+                # The route's own message to this caller, capped as the trace caps it.
+                metadata["refusalMessage"] = str(answer["message"])[:500]
         rationale = f"Deterministic: {ENGINE_LABEL}" if ok else f"Refused by {ENGINE_LABEL}: {answer.get('code')}"
         return QueryResult(
             tier=1,

@@ -10,6 +10,8 @@ from decimal import Decimal
 from unittest.mock import patch
 
 import pytest
+from botocore.exceptions import ClientError
+from coa_ontology import dynamo_store
 from coa_ontology.versions import registry
 
 from .test_studio_chat_store import _LandedThenFailed
@@ -458,6 +460,37 @@ class TestFencing:
         with pytest.raises(registry.DeployLockLostError):
             registry.checkpoint_deployment(NS, "d-1", progress={"stage": "late"})
         assert _raw(versions_aws, "DEPLOYLOCK")["heartbeat_ts"] == stale_ts
+
+    @pytest.mark.parametrize("write", ["checkpoint", "finish"])
+    def test_a_deployment_write_cancelled_only_for_a_conflict_on_the_lock_is_sent_again(self, versions_aws, write):
+        """An upload's transaction checks the lock item (``_upload_checks``), and DynamoDB cancels a deployment's
+        transaction on that item meanwhile, though none of its conditions failed: it is sent again."""
+        registry.acquire_deploy_lock(NS, "d-1")
+        _new_deployment("d-1")
+        client = versions_aws.table.meta.client
+        real, cancelled = client.transact_write_items, []
+
+        def conflict_once(**kwargs):
+            if not cancelled:
+                cancelled.append(True)
+                reasons = [{"Code": "None"}, {"Code": "TransactionConflict"}]
+                error = {"Code": "TransactionCanceledException", "Message": "Transaction cancelled"}
+                raise ClientError({"Error": error, "CancellationReasons": reasons}, "TransactWriteItems")
+            return real(**kwargs)
+
+        with (
+            patch.object(client, "transact_write_items", side_effect=conflict_once),
+            patch.object(dynamo_store, "_sleep"),
+        ):
+            if write == "checkpoint":
+                registry.checkpoint_deployment(NS, "d-1", progress={"stage": "graph"})
+            else:
+                registry.finish_deployment(NS, "d-1", status=registry.DEPLOYED, partial=False, progress={}, error="")
+        row = registry.get_deployment(NS, "d-1")
+        assert cancelled == [True]
+        assert (row["progress"], row["status"]) == (
+            ({"stage": "graph"}, registry.DEPLOYING) if write == "checkpoint" else ({}, registry.DEPLOYED)
+        )
 
     def test_checkpoint_cannot_write_status(self, versions_aws):
         registry.acquire_deploy_lock(NS, "d-1")

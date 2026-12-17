@@ -3,9 +3,11 @@
 
 """Unit tests for DELETE /ontologies/ (delete all ontologies in namespace)."""
 
-from unittest.mock import ANY, MagicMock, patch
+from typing import Any
+from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
+from botocore.exceptions import ClientError
 from fastapi.testclient import TestClient
 
 pytestmark = pytest.mark.unit
@@ -157,6 +159,13 @@ class TestDeleteSingleOntology:
     proposals that fed the ontology, then removes the registry row last."""
 
     @pytest.fixture(autouse=True)
+    def _finish(self):
+        """The row path's last write, the registry row with the delete's mark, which a hard gate must stop short of."""
+        with patch("coa_ontology.versions.registry.finish_registered_delete") as finish:
+            self.finish = finish
+            yield finish
+
+    @pytest.fixture(autouse=True)
     def _no_induced_present(self):
         """Default: no induced ontologies in the namespace, so the "induced
         ontologies present" delete-guard passes. Guard-specific tests override
@@ -167,13 +176,14 @@ class TestDeleteSingleOntology:
             yield m
 
     @patch("coa_ontology.catalog.routers.ontologies.Thread", _InlineThread)
+    @patch("coa_ontology.versions.registry.finish_registered_delete")
     @patch("coa_ontology.dynamo_store.delete_proposal")
     @patch("coa_ontology.dynamo_store.list_proposals")
     @patch("coa_ontology.dynamo_store.update_ontology_registry")
     @patch("coa_ontology.dynamo_store.delete_ontology_registry")
     @patch("coa_ontology.dynamo_store.get_ontology_registry")
     def test_deletes_ontology_and_source_proposals(
-        self, mock_get_reg, mock_del_reg, mock_upd_reg, mock_list_props, mock_del_prop, client
+        self, mock_get_reg, mock_del_reg, mock_upd_reg, mock_list_props, mock_del_prop, mock_finish, client
     ):
         test_client, mock_graph, mock_vector = client
         oid = "http://ex.org/ont#"
@@ -189,15 +199,17 @@ class TestDeleteSingleOntology:
         assert resp.status_code == 202
         # Row flipped to "deleting" (stays listed as "Delete in progress"),
         # clearing any stale delete_error from a prior attempt.
-        mock_upd_reg.assert_called_once_with("test-ns", oid, status="deleting", delete_error="", delete_lock_id=ANY)
+        mock_upd_reg.assert_called_once_with(
+            "test-ns", oid, must_exist=True, status="deleting", delete_error="", delete_lock_id=ANY
+        )
         # Graph + embeddings torn down.
         mock_graph.delete_ontology.assert_called_once_with(oid)
         mock_vector.delete_embeddings_for_ontology.assert_called_once_with(oid, namespace="test-ns")
         # Union of registry list + scan → p-A, p-B, p-C all deleted.
         deleted = {c.args[1] for c in mock_del_prop.call_args_list}
         assert deleted == {"p-A", "p-B", "p-C"}
-        # Registry row removed LAST (after graph/embeddings/proposals).
-        mock_del_reg.assert_called_once_with("test-ns", oid)
+        # Registry row removed LAST (after graph/embeddings/proposals), with the delete's mark.
+        mock_finish.assert_called_once_with("test-ns", oid, ANY)
 
     @patch("coa_ontology.catalog.routers.ontologies.Thread", _InlineThread)
     @patch("coa_ontology.dynamo_store.delete_proposal")
@@ -326,7 +338,9 @@ class TestDeleteSingleOntology:
         resp = test_client.delete("/ontologies/", params={"namespace": "test-ns", "ontology_id": oid})
 
         assert resp.status_code == 202
-        mock_upd_reg.assert_called_once_with("test-ns", oid, status="deleting", delete_error="", delete_lock_id=ANY)
+        mock_upd_reg.assert_called_once_with(
+            "test-ns", oid, must_exist=True, status="deleting", delete_error="", delete_lock_id=ANY
+        )
 
     @patch("coa_ontology.catalog.routers.ontologies.Thread", _InlineThread)
     @patch("coa_ontology.dynamo_store.delete_proposal")
@@ -350,7 +364,9 @@ class TestDeleteSingleOntology:
         resp = test_client.delete("/ontologies/", params={"namespace": "test-ns", "ontology_id": oid})
 
         assert resp.status_code == 202
-        mock_upd_reg.assert_called_once_with("test-ns", oid, status="deleting", delete_error="", delete_lock_id=ANY)
+        mock_upd_reg.assert_called_once_with(
+            "test-ns", oid, must_exist=True, status="deleting", delete_error="", delete_lock_id=ANY
+        )
 
     @patch("coa_ontology.catalog.routers.ontologies.Thread", _InlineThread)
     @patch("coa_ontology.dynamo_store.delete_proposal")
@@ -382,25 +398,147 @@ class TestDeleteSingleOntology:
     @patch("coa_ontology.dynamo_store.update_ontology_registry")
     @patch("coa_ontology.dynamo_store.delete_ontology_registry")
     @patch("coa_ontology.dynamo_store.get_ontology_registry")
-    def test_proposal_delete_failure_does_not_break_response(
-        self, mock_get_reg, mock_del_reg, mock_upd_reg, mock_list_props, mock_del_prop, client
+    @patch("coa_ontology.dynamo_store.set_ontology_delete_error")
+    def test_proposal_delete_failure_keeps_registry_row(
+        self, mock_set_err, mock_get_reg, mock_del_reg, mock_upd_reg, mock_list_props, mock_del_prop, client
     ):
+        """A proposal's rows hold its designer conversation, and only this delete reaches them: the others are
+        deleted, and a proposal delete that failed leaves the registry row in 'deleting', stamped, for a re-issued
+        DELETE to finish."""
         test_client, mock_graph, mock_vector = client
         oid = "http://ex.org/ont#"
-        mock_get_reg.return_value = {"ontology_id": oid, "source_proposals": ["p-A"]}
-        mock_del_reg.return_value = True
+        mock_get_reg.return_value = {"ontology_id": oid, "source_proposals": ["p-A", "p-B"]}
         mock_list_props.return_value = []
         mock_graph.get_ontology_by_uri.return_value = {"uri": oid}
-        mock_del_prop.side_effect = RuntimeError("DDB throttled")
+        mock_del_prop.side_effect = [RuntimeError("DDB throttled"), None]
 
         resp = test_client.delete("/ontologies/", params={"namespace": "test-ns", "ontology_id": oid})
 
-        # Proposal-delete failure is logged + skipped — the response still
-        # succeeds and the registry row is still removed last (a leftover
-        # proposal row is a minor inconsistency, not orphaned graph data).
+        assert resp.status_code == 202  # still 202 — teardown is async
+        assert [c.args[1] for c in mock_del_prop.call_args_list] == ["p-A", "p-B"]
+        mock_set_err.assert_called_once()
+        assert mock_set_err.call_args.args[2] == "Proposal delete failed: RuntimeError"
+        mock_del_reg.assert_not_called()
+        self.finish.assert_not_called()
+
+    @patch("coa_ontology.catalog.routers.ontologies.Thread", _InlineThread)
+    @patch("coa_ontology.dynamo_store.delete_proposal")
+    @patch("coa_ontology.dynamo_store.list_proposals")
+    @patch("coa_ontology.dynamo_store.update_ontology_registry")
+    @patch("coa_ontology.dynamo_store.delete_ontology_registry")
+    @patch("coa_ontology.dynamo_store.get_ontology_registry")
+    def test_proposal_delete_failure_of_a_graph_only_ontology_keeps_its_graph(
+        self, mock_get_reg, mock_del_reg, mock_upd_reg, mock_list_props, mock_del_prop, client
+    ):
+        """A graph-only ontology has no registry row to keep, and a re-issued DELETE finds it by its graph: the
+        graph goes last, after the proposals, each of which is tried, and one that failed leaves the graph."""
+        test_client, mock_graph, mock_vector = client
+        oid = "http://ex.org/graph-only#"
+        mock_get_reg.return_value = None
+        mock_list_props.return_value = [{"proposal_id": "p-A"}, {"proposal_id": "p-B"}]
+        mock_graph.get_ontology_by_uri.return_value = {"uri": oid}
+        mock_del_prop.side_effect = [RuntimeError("DDB throttled"), None]
+
+        resp = test_client.delete("/ontologies/", params={"namespace": "test-ns", "ontology_id": oid})
+
         assert resp.status_code == 202
-        mock_del_prop.assert_called_once()
-        mock_del_reg.assert_called_once_with("test-ns", oid)
+        assert [c.args[1] for c in mock_del_prop.call_args_list] == ["p-A", "p-B"]
+        mock_vector.delete_embeddings_for_ontology.assert_called_once_with(oid, namespace="test-ns")
+        mock_graph.delete_ontology.assert_not_called()
+        mock_upd_reg.assert_not_called()
+        mock_del_reg.assert_not_called()
+        self.finish.assert_not_called()
+
+    @patch("coa_ontology.catalog.routers.ontologies.Thread", _InlineThread)
+    @patch("coa_ontology.dynamo_store.delete_proposal")
+    @patch("coa_ontology.dynamo_store.list_proposals")
+    @patch("coa_ontology.dynamo_store.update_ontology_registry")
+    @patch("coa_ontology.dynamo_store.delete_ontology_registry")
+    @patch("coa_ontology.dynamo_store.get_ontology_registry")
+    def test_reads_the_registry_row_again_under_the_lock_strongly_consistently(
+        self,
+        mock_get_reg: Any,
+        mock_del_reg: Any,
+        mock_upd_reg: Any,
+        mock_list_props: Any,
+        mock_del_prop: Any,
+        client: Any,
+    ) -> None:
+        """Whether the ontology has a registry row decides how it is torn down, and a first deployment can write
+        the row just before it releases the lock."""
+        test_client, mock_graph, _ = client
+        oid = "http://ex.org/ont#"
+        mock_get_reg.return_value = {"ontology_id": oid, "source_proposals": []}
+        mock_list_props.return_value = []
+        mock_graph.get_ontology_by_uri.return_value = {"uri": oid}
+
+        resp = test_client.delete("/ontologies/", params={"namespace": "test-ns", "ontology_id": oid})
+
+        assert resp.status_code == 202
+        assert mock_get_reg.call_args_list[1] == call("test-ns", oid, consistent=True)
+
+    @patch("coa_ontology.catalog.routers.ontologies.Thread", _InlineThread)
+    @patch("coa_ontology.dynamo_store.list_proposals")
+    @patch("coa_ontology.dynamo_store.get_ontology_registry")
+    def test_a_graph_only_ontology_whose_proposals_cannot_be_listed_is_not_deleted(
+        self, mock_get_reg: Any, mock_list_props: Any, client: Any
+    ) -> None:
+        """A graph-only ontology has no registry row listing its source proposals to fall back on: when the scans
+        that find its proposals fail, the DELETE is refused and the graph stays for the next one."""
+        test_client, mock_graph, _ = client
+        oid = "http://ex.org/graph-only#"
+        mock_get_reg.return_value = None
+        mock_graph.get_ontology_by_uri.return_value = {"uri": oid}
+        mock_list_props.side_effect = RuntimeError("scan failed")
+
+        resp = test_client.delete("/ontologies/", params={"namespace": "test-ns", "ontology_id": oid})
+
+        assert resp.status_code == 500
+        mock_graph.delete_ontology.assert_not_called()
+
+    @patch("coa_ontology.catalog.routers.ontologies.Thread", _InlineThread)
+    def test_a_second_delete_of_a_graph_only_ontology_finishes_the_proposal_the_first_could_not_delete(
+        self, versions_aws: Any, client: Any
+    ) -> None:
+        """The first DELETE deletes p-B but not p-A, whose waiting messages stay held; the second, which finds the
+        ontology by the graph the first kept, deletes the rest of p-A and then the graph."""
+        from coa_ontology import dynamo_store
+
+        test_client, mock_graph, mock_vector = client
+        ns, oid = "test-ns", "http://ex.org/graph-only#"
+        table = versions_aws.table
+        for pid in ("p-A", "p-B"):
+            pk = dynamo_store._proposal_pk(ns, pid)
+            meta = {"proposal_id": pid, "namespace": ns, "ontology_id": oid, "status": "accepted"}
+            table.put_item(Item={"PK": pk, "SK": "META", **meta})
+            table.put_item(Item={"PK": pk, "SK": "STUDIOCHAT", "last_seq": 0})
+            table.put_item(Item={"PK": pk, "SK": "STUDIOCHAT#UNFOLDED", "messages": []})
+        mock_graph.get_ontology_by_uri.return_value = {"uri": oid}
+        mock_vector.list_searchable_entity_uris.return_value = []
+        held_key = {"PK": dynamo_store._proposal_pk(ns, "p-A"), "SK": "STUDIOCHAT#UNFOLDED"}
+        real = table.delete_item
+
+        def held(**kwargs: Any) -> Any:
+            if kwargs["Key"] == held_key:
+                raise ClientError({"Error": {"Code": "TransactionConflictException", "Message": "busy"}}, "DeleteItem")
+            return real(**kwargs)
+
+        def partition(pid: str) -> list[str]:
+            pk = dynamo_store._proposal_pk(ns, pid)
+            query = {"KeyConditionExpression": "PK = :pk", "ExpressionAttributeValues": {":pk": pk}}
+            return sorted(i["SK"] for i in table.query(**query, ConsistentRead=True)["Items"])
+
+        with patch.object(table, "delete_item", side_effect=held), patch.object(dynamo_store, "_sleep"):
+            first = test_client.delete("/ontologies/", params={"namespace": ns, "ontology_id": oid})
+        assert first.status_code == 202
+        mock_graph.delete_ontology.assert_not_called()
+        assert partition("p-A") == ["DELETING", "META", "STUDIOCHAT#UNFOLDED"]
+        assert partition("p-B") == []
+
+        second = test_client.delete("/ontologies/", params={"namespace": ns, "ontology_id": oid})
+        assert second.status_code == 202
+        assert partition("p-A") == []
+        mock_graph.delete_ontology.assert_called_once_with(oid)
 
     @patch("coa_ontology.catalog.routers.ontologies.Thread", _InlineThread)
     @patch("coa_ontology.dynamo_store.delete_proposal")
@@ -427,12 +565,15 @@ class TestDeleteSingleOntology:
         assert resp.status_code == 202  # still 202 — teardown is async
         # Flipped to "deleting" up front, then stamped with delete_error so a
         # stuck row is distinguishable from one still in progress.
-        mock_upd_reg.assert_called_once_with("test-ns", oid, status="deleting", delete_error="", delete_lock_id=ANY)
+        mock_upd_reg.assert_called_once_with(
+            "test-ns", oid, must_exist=True, status="deleting", delete_error="", delete_lock_id=ANY
+        )
         mock_set_err.assert_called_once()
         # Returned by ListOntologies as deleteError: the type, never the backend's message.
         assert mock_set_err.call_args.args[2] == "Graph delete failed: RuntimeError"
         # Hard gate: registry row NOT removed, embeddings + proposals not touched.
         mock_del_reg.assert_not_called()
+        self.finish.assert_not_called()
         mock_vector.delete_embeddings_for_ontology.assert_not_called()
         mock_del_prop.assert_not_called()
 
@@ -464,6 +605,7 @@ class TestDeleteSingleOntology:
         assert "AOSS 503" not in mock_set_err.call_args.args[2]
         # Hard gate: registry row NOT removed, proposals not touched.
         mock_del_reg.assert_not_called()
+        self.finish.assert_not_called()
         mock_del_prop.assert_not_called()
 
     @patch("coa_ontology.catalog.routers.ontologies.Thread", _InlineThread)

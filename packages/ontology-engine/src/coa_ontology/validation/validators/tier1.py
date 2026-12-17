@@ -1,7 +1,7 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tier 1 — Automated, block on failure.
+"""Tier 1 — Automated core checks. They report what they find; none of it blocks accepting a proposal.
 
 Checks:
   - Reasoner consistency (owlready2 + HermiT)
@@ -12,6 +12,10 @@ Checks:
   - Malformed/mis-cased/aliased XSD datatype tokens (surfaced, not auto-fixed)
 """
 
+import contextlib
+import os
+import subprocess
+
 from rdflib import OWL, RDF, RDFS, XSD, Graph, Literal, URIRef
 
 from coa_ontology.datatype_canonicalizer import (
@@ -20,6 +24,11 @@ from coa_ontology.datatype_canonicalizer import (
 )
 from coa_ontology.validation.schemas import Severity, ValidationFinding, ValidationTier
 from coa_ontology.validation.validators import OntologyValidator
+
+# HermiT runs as a Java subprocess, and a validation job holds its concurrency
+# slot until the reasoner returns. Without a limit, one ontology the reasoner
+# cannot finish would keep that slot until the task restarts.
+REASONER_TIMEOUT_SECONDS = 300
 
 # HermiT enforces the OWL 2 datatype map (https://www.w3.org/TR/owl2-syntax/#Datatype_Maps)
 # and throws UnsupportedDatatypeException — aborting the WHOLE reasoning run — on ANY
@@ -125,7 +134,6 @@ class ConsistencyValidator(OntologyValidator):
         """
         findings: list[ValidationFinding] = []
         try:
-            import os
             import tempfile
 
             import owlready2
@@ -161,37 +169,71 @@ class ConsistencyValidator(OntologyValidator):
                 f.write(local_g.serialize(format="xml", encoding="utf-8"))
                 tmp_path = f.name
 
+            # A world per run. In owlready2.default_world every ontology this
+            # task had ever validated, from any namespace, stayed loaded, so
+            # each HermiT run reasoned over all of them: memory and reasoning
+            # time grew with every validation, and one inconsistent ontology
+            # made every later run on the task a REASONER_ERROR.
             try:
-                onto = owlready2.get_ontology(f"file://{tmp_path}").load()
-                with onto:
-                    owlready2.sync_reasoner_hermit(infer_property_values=False)
+                world = owlready2.World()
+                try:
+                    onto = world.get_ontology(f"file://{tmp_path}").load()
+                    # sync_reasoner_hermit takes no timeout, but owlready2 passes
+                    # this dict as keyword arguments to its subprocess call for
+                    # the JVM. subprocess kills the JVM when the timeout expires.
+                    # test_tier1_reasoner_timeout pins this against the installed
+                    # owlready2, so a release that drops the dict fails the tests.
+                    owlready2.reasoning._subprocess_kargs["timeout"] = REASONER_TIMEOUT_SECONDS
+                    with onto:
+                        owlready2.sync_reasoner_hermit(world, infer_property_values=False)
 
-                unsatisfiable = list(onto.inconsistent_classes())
-                if unsatisfiable:
-                    for cls in unsatisfiable:
-                        findings.append(
-                            ValidationFinding(
-                                validator="consistency",
-                                tier=ValidationTier.tier1_blocking,
-                                severity=Severity.error,
-                                code="UNSATISFIABLE_CLASS",
-                                message="Class is unsatisfiable (contradictory axioms)",
-                                subject=str(cls.iri),
-                            )
-                        )
-                else:
+                    # Read the IRIs while the world is open; close() drops its entities.
+                    unsatisfiable = [str(cls.iri) for cls in onto.inconsistent_classes()]
+                finally:
+                    world.close()
+            finally:
+                os.unlink(tmp_path)
+
+            if unsatisfiable:
+                for iri in unsatisfiable:
                     findings.append(
                         ValidationFinding(
                             validator="consistency",
                             tier=ValidationTier.tier1_blocking,
-                            severity=Severity.info,
-                            code="CONSISTENT",
-                            message="HermiT reasoner: ontology is logically consistent, no unsatisfiable classes",
+                            severity=Severity.error,
+                            code="UNSATISFIABLE_CLASS",
+                            message="Class is unsatisfiable (contradictory axioms)",
+                            subject=iri,
                         )
                     )
-            finally:
-                os.unlink(tmp_path)
+            else:
+                findings.append(
+                    ValidationFinding(
+                        validator="consistency",
+                        tier=ValidationTier.tier1_blocking,
+                        severity=Severity.info,
+                        code="CONSISTENT",
+                        message="HermiT reasoner: ontology is logically consistent, no unsatisfiable classes",
+                    )
+                )
 
+        except subprocess.TimeoutExpired as e:
+            # owlready2 deletes its N-Triples copy of the input only after a
+            # successful run; the copy is the ``file://`` argument of the command.
+            for arg in e.cmd if isinstance(e.cmd, list) else []:
+                if isinstance(arg, str) and arg.startswith("file://"):
+                    with contextlib.suppress(OSError):
+                        os.unlink(arg[len("file://") :])
+            findings.append(
+                ValidationFinding(
+                    validator="consistency",
+                    tier=ValidationTier.tier1_blocking,
+                    severity=Severity.error,
+                    code="REASONER_ERROR",
+                    message=f"Reasoner did not finish within {REASONER_TIMEOUT_SECONDS} seconds and was stopped",
+                    details={"timeout_seconds": REASONER_TIMEOUT_SECONDS},
+                )
+            )
         except Exception as e:
             findings.append(
                 ValidationFinding(

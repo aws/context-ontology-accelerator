@@ -87,6 +87,7 @@ mcp = FastMCP(
     name="coa",
     host=config.mcp_host,
     stateless_http=True,
+    transport_security=config.transport_security(),
 )
 
 _lambda_client: LambdaClient | None = None
@@ -1905,9 +1906,10 @@ async def evaluate_metrics(
     """Answer a structured SQL or Graph metric call under the caller's current grants.
 
     Read count or members, or name metrics. Segment filters, grouping, time ranges and revision guards are
-    interpreted exactly as on REST. A direct MCP evaluation has up to 110 seconds, bounded by the Lambda's
-    remaining time. REST uses the configured integration timeout (29 seconds by default). timeoutMs can
-    shorten either budget. When the engine cannot answer a definition, it returns a typed refusal.
+    interpreted exactly as on REST. A direct MCP evaluation has the metric function's budget (140 seconds by
+    default), bounded by the Lambda's remaining time. REST uses the configured integration timeout (29 seconds
+    by default). timeoutMs can shorten either budget. When the engine cannot answer a definition, it returns a
+    typed refusal.
     """
     call = {
         "entity": entity,

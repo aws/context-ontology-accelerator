@@ -21,6 +21,7 @@ from coa_metric_graph.admission import keys, mapping, sequence, text
 from coa_metric_graph.measure_models import (
     Filterable,
     FixedTerm,
+    Hop,
     PathFilter,
     SegmentFilter,
     Subject,
@@ -42,9 +43,11 @@ SHARED_OPS = {"equals": ("EQ", "IN"), "notEquals": ("NE", "NOT_IN"), "gt": ("GT"
 GOVERNED = {"iri": "iri", XSD_STRING: "string", XSD_STRING.replace("string", "integer"): "integer",
             XSD_STRING.replace("string", "decimal"): "decimal", XSD_STRING.replace("string", "double"): "double",
             XSD_STRING.replace("string", "float"): "double",
-            XSD_BOOLEAN: "boolean"}  # graph datatypes as governed ones  # fmt: skip
+            XSD_BOOLEAN: "boolean",
+            XSD_STRING.replace("string", "date"): "date"}  # graph datatypes as governed ones  # fmt: skip
 NUMERIC = frozenset({XSD_STRING.replace("string", name) for name in ("decimal", "integer", "double", "float")})
-FIELD_DATATYPES = frozenset({"iri", XSD_STRING, XSD_BOOLEAN}) | NUMERIC
+XSD_DATE = XSD_STRING.replace("string", "date")
+FIELD_DATATYPES = frozenset({"iri", XSD_STRING, XSD_BOOLEAN, XSD_DATE}) | NUMERIC
 UNORDERED = frozenset({"iri", XSD_BOOLEAN})  # compared for equality or inequality only
 ROW_FILTER_DATATYPES = NUMERIC | {
     XSD_STRING,
@@ -100,6 +103,15 @@ def of_datatype(literal: str, datatype: str) -> bool:
         return True
     found = form.fullmatch(literal)
     return found is not None and (datatype == XSD_BOOLEAN or (_real_date(found) and _real_time(found)))
+
+
+def hop(value: object) -> Hop:
+    """One fact-path hop: {predicate, inverse?}."""
+    raw = mapping(value, "definition")
+    keys(raw, {"predicate"}, {"predicate", "inverse"}, "definition")
+    if not isinstance(raw.get("inverse", False), bool):
+        raise AdmissionError("definition", "bad_definition", "A hop's inverse is a boolean")
+    return Hop(predicate=valid_iri(raw["predicate"]), inverse=bool(raw.get("inverse", False)))
 
 
 def subject(raw: dict[str, object], default: Subject) -> Subject:
@@ -174,17 +186,21 @@ def filterable(name: str, value: object, section: str = "filterable") -> Filtera
         keys(
             raw,
             {"predicate", "subject", "datatype"},
-            {"predicate", "subject", "datatype", "allowedValues"},
+            {"predicate", "subject", "datatype", "allowedValues", "path", "dataset"},
             "definition",
         )
         predicate, side = valid_iri(raw["predicate"]), subject(raw, "fact")
+        path = tuple(hop(item) for item in sequence(raw.get("path", []), "definition"))
+        dataset = text(raw["dataset"], "definition") if "dataset" in raw else None
+        if path and (side != "fact" or dataset is None):
+            raise AdmissionError("definition", "bad_definition", "A reached field is read from its fact dataset")
     with located(f"{at}/datatype", f"{section}.datatype"):
         datatype = text(raw["datatype"], "definition")
         if datatype not in FIELD_DATATYPES:
             raise AdmissionError(
-                "definition", "bad_definition", "Graph filters compare IRIs, strings, numbers and booleans only"
+                "definition", "bad_definition", "Graph filters compare IRIs, strings, numbers, booleans and dates only"
             )
-    field = Filterable(name=name, predicate=predicate, subject=side, datatype=datatype)
+    field = Filterable(name=name, predicate=predicate, subject=side, datatype=datatype, path=path, dataset=dataset)
     with located(f"{at}/allowedValues", f"{section}.allowed-values"):
         listed = sequence(raw.get("allowedValues", []), "definition")
         try:
@@ -247,7 +263,10 @@ def typed_term(field: Filterable, value: object) -> FixedTerm:
         if not isinstance(value, bool):
             raise AdmissionError("query_semantics", "invalid_type", "The filter value does not fit the boolean field")
         return FixedTerm(literal="true" if value else "false", datatype=XSD_BOOLEAN)
-    return FixedTerm(literal=unicode_string(value, stage="query_semantics"), datatype=field.datatype)
+    literal = unicode_string(value, stage="query_semantics")
+    if not of_datatype(literal, field.datatype):
+        raise AdmissionError("query_semantics", "invalid_type", f"The filter value is not a {GOVERNED[field.datatype]}")
+    return FixedTerm(literal=literal, datatype=field.datatype)
 
 
 def filter_op(field: Filterable, op: str) -> str:
@@ -280,6 +299,7 @@ def query_filters(fields: tuple[Filterable, ...], filters: list[object]) -> tupl
                 op=op,
                 stored=field.datatype,
                 terms=listed,
+                path=field.path,
             )  # fmt: skip
         )
     return tuple(found)
@@ -308,7 +328,12 @@ def term_text(term: FixedTerm) -> str:
 
 def ordered(filters: tuple[PathFilter, ...]) -> tuple[PathFilter, ...]:
     """A canonical order, so the compiled text does not depend on request order."""
-    return tuple(sorted(set(filters), key=lambda item: (item.subject, item.predicate, item.op, compared_text(item))))
+    return tuple(
+        sorted(
+            set(filters),
+            key=lambda item: (item.subject, repr(item.path), item.predicate, item.op, compared_text(item)),
+        )
+    )
 
 
 def compared_text(entry: PathFilter) -> str:

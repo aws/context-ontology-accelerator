@@ -454,7 +454,7 @@ const HIGHLIGHT_COLORS: Record<
 };
 
 const LEGEND_ITEMS: Array<{ kind: string; label: AppMessage }> = [
-  { kind: "class", label: "Novel class" },
+  { kind: "class", label: "Not grounded" },
   { kind: "grounded", label: "Grounded class" },
   { kind: "object-property", label: "Relationship" },
   { kind: "datatype-property", label: "Attribute" },
@@ -1534,13 +1534,18 @@ function OntologyGraphFlowInner({
     [liveNodes, attributeOverlay],
   );
 
-  // Only callers that classify grounding (the proposal view) draw grounded
-  // nodes, so list the legend entry only when one is drawn.
+  // Only callers that classify grounding (the proposal view, the designer)
+  // draw grounded nodes, so list the legend entry only when one is drawn.
+  // Without one, a class may be grounded or not: the legend says only that
+  // it is a class.
   const legendItems = useMemo(
     () =>
       displayNodes.some((n) => n.data?.kind === "grounded")
         ? LEGEND_ITEMS
-        : LEGEND_ITEMS.filter((item) => item.kind !== "grounded"),
+        : LEGEND_ITEMS.filter((item) => item.kind !== "grounded").map(
+            (item): (typeof LEGEND_ITEMS)[number] =>
+              item.kind === "class" ? { ...item, label: "Class" } : item,
+          ),
     [displayNodes],
   );
 

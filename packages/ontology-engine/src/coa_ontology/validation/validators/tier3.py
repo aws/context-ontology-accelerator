@@ -9,7 +9,12 @@ Checks:
   - Competency question evaluation (stub — future LLM integration)
 """
 
+import codecs
+import json
+import logging
+import math
 import os
+import time
 
 import httpx
 from defusedxml.ElementTree import fromstring as safe_fromstring
@@ -18,6 +23,102 @@ from rdflib.namespace import SKOS
 
 from coa_ontology.validation.schemas import Severity, ValidationFinding, ValidationTier
 from coa_ontology.validation.validators import OntologyValidator
+
+_log = logging.getLogger(__name__)
+
+# The OoPS! call holds its validation job's thread for up to this long. Operators
+# can tune it with OOPS_TIMEOUT_SECONDS; values outside the bounds fall back to
+# the default so a typo can neither disable the timeout nor make it unbounded.
+DEFAULT_OOPS_TIMEOUT_SECONDS = 120.0
+_MIN_OOPS_TIMEOUT_SECONDS = 1.0
+_MAX_OOPS_TIMEOUT_SECONDS = 300.0
+
+# The response comes from a third party, so it is streamed and abandoned past
+# this size instead of being read in full into the ontology-engine task.
+MAX_OOPS_RESPONSE_BYTES = 2 * 1024 * 1024
+
+
+class _ResponseTooLarge(Exception):
+    """The OoPS! response exceeded ``MAX_OOPS_RESPONSE_BYTES`` and was abandoned."""
+
+
+def _oops_timeout_seconds() -> float:
+    """Read ``OOPS_TIMEOUT_SECONDS`` at call time, falling back to the default.
+
+    Returns:
+        The configured timeout when it is a finite number of seconds within
+        bounds, otherwise ``DEFAULT_OOPS_TIMEOUT_SECONDS``. A rejected value is
+        logged, never raised: a timeout typo must not stop validation.
+    """
+    raw = os.getenv("OOPS_TIMEOUT_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_OOPS_TIMEOUT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not (math.isfinite(value) and _MIN_OOPS_TIMEOUT_SECONDS <= value <= _MAX_OOPS_TIMEOUT_SECONDS):
+        _log.warning(
+            "oops_timeout_rejected value=%r allowed=%g..%g using=%g",
+            raw,
+            _MIN_OOPS_TIMEOUT_SECONDS,
+            _MAX_OOPS_TIMEOUT_SECONDS,
+            DEFAULT_OOPS_TIMEOUT_SECONDS,
+        )
+        return DEFAULT_OOPS_TIMEOUT_SECONDS
+    return value
+
+
+def _read_capped(response: httpx.Response, limit: int, deadline: float) -> str:
+    """Stream a response body, abandoning it past ``limit`` bytes or ``deadline``.
+
+    The client timeout applies per network operation, so a server that sends a
+    small chunk just inside every read timeout could otherwise hold the job's
+    thread for as long as the byte cap lasts. ``deadline`` is set before the
+    request is sent, so connecting and waiting for the headers spend the same
+    budget as the body.
+
+    The cap counts the bytes as received (``iter_raw``), not as decompressed.
+    The request asks for ``identity``, and the caller refuses a response that
+    declares another ``Content-Encoding`` before reading it.
+
+    The deadline is checked when the headers have arrived and after each body
+    chunk. Before the headers only the per-operation timeouts apply, and httpx
+    restarts the read timeout on every socket read, so a server that sends its
+    headers slowly is not bounded here. shortcut: the endpoint is set by the
+    operator; enforce a wall clock (an async client under a timeout) if it ever
+    points at a service the operator does not run.
+
+    Args:
+        response: An open streaming response.
+        limit: Maximum number of body bytes to buffer.
+        deadline: ``time.monotonic()`` value after which reading stops.
+
+    Returns:
+        The decoded body.
+
+    Raises:
+        _ResponseTooLarge: As soon as the body passes ``limit``. The enclosing
+            ``with`` block closes the connection, so the rest is never read.
+        httpx.ReadTimeout: When the body is still arriving after ``deadline``.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    if time.monotonic() > deadline:
+        raise httpx.ReadTimeout("OoPS! response headers arrived after the time budget")
+    for chunk in response.iter_raw():
+        total += len(chunk)
+        if total > limit:
+            raise _ResponseTooLarge(limit)
+        if time.monotonic() > deadline:
+            raise httpx.ReadTimeout("OoPS! response body exceeded its time budget")
+        chunks.append(chunk)
+    # Decode as resp.text and resp.json() did: response.encoding falls back to UTF-8
+    # for a charset Python does not know, and a UTF-8 byte order mark is dropped.
+    encoding = response.encoding or "utf-8"
+    if codecs.lookup(encoding).name == "utf-8":
+        encoding = "utf-8-sig"
+    return b"".join(chunks).decode(encoding, errors="replace")
 
 
 class OoPSValidator(OntologyValidator):
@@ -35,7 +136,9 @@ class OoPSValidator(OntologyValidator):
 
         Strips ``owl:imports`` and posts the RDF/XML serialization to the OoPS!
         REST endpoint named by ``OOPS_ENDPOINT``, parsing either the XML or JSON
-        response shape. With no endpoint configured, makes no request.
+        response shape. With no endpoint configured, makes no request. The call
+        uses the ``OOPS_TIMEOUT_SECONDS`` timeout (default 120 s), and the response
+        is streamed under ``MAX_OOPS_RESPONSE_BYTES``.
 
         Args:
             graph: The ontology graph to scan.
@@ -43,8 +146,8 @@ class OoPSValidator(OntologyValidator):
 
         Returns:
             A finding per detected pitfall (warning for IMPORTANT/CRITICAL, else
-            info), or a single info finding when no endpoint is configured, or the
-            service is unavailable or errors.
+            info), or a single info finding when no endpoint is configured, the
+            response is too large, or the service is unavailable or errors.
         """
         endpoint = os.getenv("OOPS_ENDPOINT", "").strip()
         if not endpoint:
@@ -80,16 +183,27 @@ class OoPSValidator(OntologyValidator):
                 "<OutputFormat></OutputFormat>\n"
                 "</OOPSRequest>"
             )
-            with httpx.Client(timeout=120) as client:
-                resp = client.post(
+            timeout_seconds = _oops_timeout_seconds()
+            # One budget for the whole call, started before the request is sent.
+            deadline = time.monotonic() + timeout_seconds
+            with (
+                httpx.Client(timeout=timeout_seconds) as client,
+                client.stream(
+                    "POST",
                     endpoint,
                     content=xml_payload,
-                    headers={"Content-Type": "application/xml"},
-                )
+                    headers={"Content-Type": "application/xml", "Accept-Encoding": "identity"},
+                ) as resp,
+            ):
                 resp.raise_for_status()
+                encoding = resp.headers.get("content-encoding", "").strip().lower()
+                if encoding not in ("", "identity"):
+                    # The cap counts bytes as received, so a compressed body is
+                    # refused here rather than expanded or misparsed.
+                    raise ValueError(f"the response is {encoding}-encoded, but identity was requested")
+                text = _read_capped(resp, MAX_OOPS_RESPONSE_BYTES, deadline).strip()
 
             # OoPS may return XML despite requesting JSON
-            text = resp.text.strip()
             if text.startswith("<"):
                 root = safe_fromstring(text)
                 for pf_group in root.findall(".//pitfalls"):
@@ -117,7 +231,9 @@ class OoPSValidator(OntologyValidator):
                             )
                         )
             else:
-                data = resp.json()
+                # json.loads over the capped body rather than resp.json(), so the
+                # size cap applies to the JSON shape too.
+                data = json.loads(text)
                 pitfalls = data.get("pitfalls", {})
                 for code, instances in pitfalls.items():
                     for pf in instances:
@@ -143,6 +259,21 @@ class OoPSValidator(OntologyValidator):
                             )
                         )
 
+        except _ResponseTooLarge:
+            _log.warning("oops_response_too_large limit_bytes=%d", MAX_OOPS_RESPONSE_BYTES)
+            return [
+                ValidationFinding(
+                    validator="oops",
+                    tier=ValidationTier.tier3_review,
+                    severity=Severity.info,
+                    code="OOPS_RESPONSE_TOO_LARGE",
+                    message=(
+                        f"OoPS! response exceeded {MAX_OOPS_RESPONSE_BYTES} bytes and was discarded "
+                        "— skipping pitfall scan"
+                    ),
+                    details={"limit_bytes": MAX_OOPS_RESPONSE_BYTES},
+                )
+            ]
         except httpx.HTTPError:
             findings.append(
                 ValidationFinding(

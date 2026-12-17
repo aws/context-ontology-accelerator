@@ -13,7 +13,10 @@ import {
   buildRuntimeConfig,
   evaluatePanelEnabled,
 } from "../../lib/stacks/foundation/web-stack";
-import { DEFAULT_RESOURCE_PREFIX } from "../../lib/constants";
+import {
+  API_SECURITY_HEADERS,
+  DEFAULT_RESOURCE_PREFIX,
+} from "../../lib/constants";
 import { IdpType, IdpAuthenticationStackProps } from "../../lib/types";
 
 const BASE_PROPS = {
@@ -131,6 +134,70 @@ describe("WebStack (Cognito ExplicitAuthFlows parity)", () => {
     expect(literals).toContain(
       '"ExplicitAuthFlows":["ALLOW_USER_SRP_AUTH","ALLOW_REFRESH_TOKEN_AUTH","ALLOW_USER_PASSWORD_AUTH"]',
     );
+  });
+
+  test("customDomain without a hosted zone serves the domain and creates no DNS records", () => {
+    const app = new cdk.App({
+      context: { resource_prefix: DEFAULT_RESOURCE_PREFIX, env: "prod" },
+    });
+    const template = Template.fromStack(
+      new WebStack(app, "TestWebExternalDns", {
+        ...BASE_PROPS,
+        customDomain: {
+          uiDomainName: "app.example.com",
+          uiCertificateArn:
+            "arn:aws:acm:us-east-1:123456789012:certificate/ui-cert",
+          apiDomainName: "api.example.com",
+          apiCertificateArn:
+            "arn:aws:acm:us-east-1:123456789012:certificate/api-cert",
+        },
+      }),
+    );
+    template.resourceCountIs("AWS::Route53::RecordSet", 0);
+    template.hasOutput("UiDomainDnsTarget", {
+      Value: {
+        "Fn::GetAtt": [Match.anyValue(), "DomainName"],
+      },
+    });
+    template.hasResourceProperties("AWS::CloudFront::Distribution", {
+      DistributionConfig: Match.objectLike({
+        Aliases: ["app.example.com"],
+        ViewerCertificate: Match.objectLike({
+          AcmCertificateArn:
+            "arn:aws:acm:us-east-1:123456789012:certificate/ui-cert",
+        }),
+      }),
+    });
+  });
+  test("customDomain with a hosted zone creates the A and AAAA aliases in it", () => {
+    const app = new cdk.App({
+      context: { resource_prefix: DEFAULT_RESOURCE_PREFIX, env: "prod" },
+    });
+    const template = Template.fromStack(
+      new WebStack(app, "TestWebZoneDns", {
+        ...BASE_PROPS,
+        customDomain: {
+          uiDomainName: "app.example.com",
+          uiCertificateArn:
+            "arn:aws:acm:us-east-1:123456789012:certificate/ui-cert",
+          apiDomainName: "api.example.com",
+          apiCertificateArn:
+            "arn:aws:acm:us-east-1:123456789012:certificate/api-cert",
+          hostedZoneId: "Z123456ABCDEFG",
+        },
+      }),
+    );
+    template.resourceCountIs("AWS::Route53::RecordSet", 2);
+    expect(Object.keys(template.findOutputs("UiDomainDnsTarget"))).toHaveLength(
+      0,
+    );
+    for (const type of ["A", "AAAA"]) {
+      template.hasResourceProperties("AWS::Route53::RecordSet", {
+        HostedZoneId: "Z123456ABCDEFG",
+        Name: "app.example.com.",
+        Type: type,
+      });
+    }
   });
 
   // The same full-replacement problem, for SupportedIdentityProviders: a
@@ -276,6 +343,30 @@ describe("WebStack CloudFront WAF WebACL", () => {
       },
     );
     expect(readers).toHaveLength(1);
+  });
+});
+
+describe("WebStack API gateway-response patch", () => {
+  test("carries every security header of the API's 4XX and 5XX, which putGatewayResponse would otherwise drop", () => {
+    const app = new cdk.App({
+      context: { resource_prefix: DEFAULT_RESOURCE_PREFIX, env: "dev" },
+    });
+    const template = Template.fromStack(
+      new WebStack(app, "TestWebApiPatch", {
+        ...BASE_PROPS,
+        apiRestApiId: "abc123",
+        apiStageName: "prod",
+      }),
+    );
+    const patches = Object.entries(template.findResources("Custom::AWS"))
+      .filter(([id]) => /UpdateApiCors[45]XX/.test(id))
+      .map(([, resource]) => JSON.stringify(resource.Properties));
+    expect(patches).toHaveLength(2);
+    for (const patch of patches)
+      for (const [name, value] of Object.entries(API_SECURITY_HEADERS))
+        expect(patch).toContain(
+          `gatewayresponse.header.${name}\\":\\"'${value}'`,
+        );
   });
 });
 
@@ -640,5 +731,120 @@ describe("WebStack and the MCP runtime ARN parameter", () => {
 
   test("reads no /mcp/runtime-arn parameter when the MCP stack is off", () => {
     expect(mcpParameterDefaults(synth("TestWebMcpOff", false))).toEqual([]);
+  });
+});
+
+describe("buildRuntimeConfig agentcoreBaseUrl (#1769)", () => {
+  const base = {
+    region: "us-east-1",
+    stage: "dev",
+    authority: "a",
+    clientId: "c",
+  };
+  test("omits agentcoreBaseUrl unless set", () => {
+    expect(buildRuntimeConfig(base)).not.toHaveProperty("agentcoreBaseUrl");
+    expect(
+      buildRuntimeConfig({ ...base, agentcoreBaseUrl: "/agentcore" }),
+    ).toHaveProperty("agentcoreBaseUrl", "/agentcore");
+  });
+});
+
+// Public mode is what every existing deployment runs. These pin the parts the
+// private-mode change moved (addPublicUI / patchCallbacksAndCors) so a change
+// to the public output fails here, not only in a manual diff against main.
+describe("WebStack public mode shape (#1769 regression guard)", () => {
+  const SERVE_ARN =
+    "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/cm-abc";
+  let template: Template;
+  let json: string;
+  let runtimeConfig: string;
+  beforeAll(() => {
+    const app = new cdk.App();
+    new WebStack(app, "TestWebPublicShape", {
+      ...BASE_PROPS,
+      env: { account: "123456789012", region: "us-east-1" },
+      apiEndpoint: "https://abc123.execute-api.us-east-1.amazonaws.com/prod/",
+      apiRestApiId: "abc123",
+      apiStageName: "prod",
+      serveRuntimeArn: SERVE_ARN,
+    });
+    const dir = app.synth().directory;
+    template = Template.fromJSON(
+      JSON.parse(
+        fs.readFileSync(
+          path.join(dir, "TestWebPublicShape.template.json"),
+          "utf8",
+        ),
+      ),
+    );
+    json = JSON.stringify(template.toJSON());
+    runtimeConfig = fs
+      .readdirSync(dir)
+      .map((d) => path.join(dir, d, "runtime-config.json"))
+      .filter((f) => fs.existsSync(f))
+      .map((f) => fs.readFileSync(f, "utf8"))
+      .join("");
+  });
+
+  it("serves the app from CloudFront and S3, with no load balancer", () => {
+    template.resourceCountIs("AWS::CloudFront::Distribution", 1);
+    template.resourceCountIs("AWS::ElasticLoadBalancingV2::LoadBalancer", 0);
+    template.resourceCountIs("AWS::ElasticLoadBalancingV2::ListenerRule", 0);
+    template.resourceCountIs("AWS::WAFv2::WebACL", 0);
+  });
+
+  it("patches the API's CORS origin and redeploys the stage", () => {
+    for (const id of ["UpdateApiCors4XX", "UpdateApiCors5XX", "RedeployApi"]) {
+      expect(json).toContain(id);
+    }
+  });
+
+  it("points the Cognito callbacks at the CloudFront domain", () => {
+    expect(json).toContain("UpdateCognitoCallbacks");
+    expect(json).toMatch(/authenticate\//);
+    expect(json).toMatch(/DomainName/);
+  });
+
+  it("allows the API and the public AgentCore host in the CSP", () => {
+    // The policy holds tokens, so it renders as an Fn::Join; read its text.
+    const policies = JSON.stringify(
+      template.findResources("AWS::CloudFront::ResponseHeadersPolicy"),
+    );
+    expect(policies).toContain("connect-src 'self' https://");
+    expect(policies).toContain(
+      "https://bedrock-agentcore.us-east-1.amazonaws.com",
+    );
+    expect(policies).toContain("execute-api");
+  });
+
+  it("writes runtime-config with the API URL and no agentcoreBaseUrl", () => {
+    expect(runtimeConfig).toContain(
+      '"apiEndpoint":"https://abc123.execute-api.us-east-1.amazonaws.com/prod/"',
+    );
+    expect(runtimeConfig).toContain(`"serveRuntimeArn":"${SERVE_ARN}"`);
+    expect(runtimeConfig).not.toContain("agentcoreBaseUrl");
+  });
+});
+
+describe("WebStack deploymentMode (#1769)", () => {
+  it("builds the public web app when deploymentMode is unset or public", () => {
+    for (const deploymentMode of [undefined, "public" as const]) {
+      const app = new cdk.App();
+      const template = Template.fromStack(
+        new WebStack(app, "TestWebPublic", { ...BASE_PROPS, deploymentMode }),
+      );
+      template.resourceCountIs("AWS::CloudFront::Distribution", 1);
+    }
+  });
+
+  it("refuses private mode without the private front door inputs", () => {
+    const app = new cdk.App();
+    expect(
+      () =>
+        new WebStack(app, "TestWebPrivate", {
+          ...BASE_PROPS,
+          deploymentMode: "private",
+        }),
+    ).toThrow(/deployment_mode=private requires privateFrontDoor/);
   });
 });

@@ -230,6 +230,8 @@ export interface StudioHistoryEntry {
   source: "user" | "agent";
   /** The assistant's reason, for an applied change set. */
   rationale: string | null;
+  /** The caller's grant may not read the reason, which may name governed metrics: `rationale` is null. */
+  rationaleWithheld?: boolean;
   changeSetId: string | null;
   /** Who wrote it; for an assistant change set, who applied it. */
   author: string | null;
@@ -302,6 +304,18 @@ export interface StudioAcceptPreview {
    * changes. Optional: older engines do not send it.
    */
   structured?: StudioStructuredCheck;
+  /**
+   * The namespace's competency questions by the latest check of each on this
+   * draft; `unchecked` also counts those last checked on another draft.
+   * Optional: older engines do not send it.
+   */
+  questions?: {
+    total: number;
+    answerable: number;
+    expressible: number;
+    notExpressible: number;
+    unchecked: number;
+  };
 }
 
 function studioPath(namespace: string, proposalId: string): string {
@@ -488,6 +502,18 @@ interface StudioEventBase {
   seq: number;
   turnId: string;
   at: string | null;
+  /**
+   * The caller's grant may not read what the turn's sender and the assistant
+   * wrote, which may name governed metrics: `text`, `input`, `summary` or
+   * `query` is empty, or the `questions` list.
+   */
+  withheld?: boolean;
+}
+
+/** A competency question the assistant suggested; saved only when the user adds it. */
+export interface StudioSuggestedQuestion {
+  text: string;
+  expectation?: string | null;
 }
 
 /** One step of the chat, by `type`. `text` of an answer is Markdown. */
@@ -521,6 +547,10 @@ export type StudioChatEvent =
       target: StudioQueryTarget;
       query: string;
       rowCount: number;
+    })
+  | (StudioEventBase & {
+      type: "question_suggestions";
+      questions: StudioSuggestedQuestion[];
     })
   | (StudioEventBase & {
       type: "turn_ended";
@@ -562,6 +592,8 @@ export interface StudioChangeSet {
   createdRevision: number;
   createdBy: string | null;
   rationale: string;
+  /** The caller's grant may not read the reason, which may name governed metrics: `rationale` is empty. */
+  rationaleWithheld?: boolean;
   ops: StudioOp[];
   /** One line per op, in English. */
   summary: string[];
@@ -857,6 +889,55 @@ export interface StudioStructuredCheck {
   errorCode?: string | null;
 }
 
+/** A term a rule names that the draft no longer has under that IRI. */
+export interface StudioRuleTerm {
+  iri: string;
+  /** Its label in the version the draft was built on (`removed`). */
+  label?: string;
+  /** Where the draft renamed or merged it (`renamed`). */
+  newIri?: string;
+}
+
+/** An Active rule of Governance > Rules that the draft no longer matches; its group decides which fields are set. */
+export interface StudioRuleFinding {
+  ruleId: string;
+  name: string;
+  /** `removed`, `renamed`: the terms it names. */
+  terms?: StudioRuleTerm[];
+  /** `datatypes`: the attributes whose values it checks against a datatype other than their range. */
+  attributes?: StudioRuleAttribute[];
+}
+
+/** An attribute a rule checks against a datatype other than the attribute's range in the draft. */
+export interface StudioRuleAttribute {
+  iri: string;
+  label: string;
+  datatype: string;
+  range: string;
+}
+
+export interface StudioRuleGroup {
+  /** Every rule, counted. */
+  count: number;
+  /** At most 100, sorted by name. */
+  rules: StudioRuleFinding[];
+}
+
+/**
+ * The Active rules compared with the draft: the ones that name terms it
+ * removed, or renamed or merged, and the ones that check an attribute's
+ * values against a datatype other than its range. Only `error` and
+ * `errorCode` are set when the rules could not be checked.
+ */
+export interface StudioRulesCheck {
+  active?: number;
+  removed?: StudioRuleGroup;
+  renamed?: StudioRuleGroup;
+  datatypes?: StudioRuleGroup;
+  error: string | null;
+  errorCode?: string | null;
+}
+
 export interface StudioChecks {
   revision: number;
   instant: {
@@ -868,6 +949,8 @@ export interface StudioChecks {
   /** Optional: older engines do not send it. */
   structured?: StudioStructuredCheck;
   data: StudioDataChecks;
+  /** Optional: older engines do not send it. */
+  rules?: StudioRulesCheck;
 }
 
 export function getStudioChecks(
@@ -957,9 +1040,18 @@ export interface StudioQuestion {
     status: StudioQuestionStatus;
     query: string | null;
     rowCount: number;
+    /** The query matched more rows than a query returns, so `rowCount` is that cap; absent otherwise. */
+    truncated?: boolean;
     sample: (StudioQueryCell | null)[][];
     explanation: string | null;
+    /** For `not_expressible`: the change set of the checked proposal that the check's turn proposed; absent otherwise. */
+    changeSetId?: string;
     checkedAt: string;
+    /**
+     * The caller's grant may not read the assistant's query and explanation,
+     * which may name governed metrics: both are null, and `sample` is empty.
+     */
+    withheld?: boolean;
   } | null;
   createdAt: string | null;
   updatedAt: string | null;
@@ -1024,6 +1116,22 @@ export function checkStudioQuestion(
 ): Promise<{ turnId: string; seq: number }> {
   return apiClient.post<{ turnId: string; seq: number }>(
     `${studioPath(namespace, proposalId)}/questions/${encodeURIComponent(questionId)}/check`,
+    {},
+  );
+}
+
+/**
+ * Ask the assistant to suggest competency questions from the draft and the
+ * documents (202): a turn, like a message. The questions come as a
+ * `question_suggestions` event; none is saved until the user adds it.
+ */
+export function suggestStudioQuestions(
+  apiClient: ApiClient,
+  namespace: string,
+  proposalId: string,
+): Promise<{ turnId: string; seq: number }> {
+  return apiClient.post<{ turnId: string; seq: number }>(
+    `${studioPath(namespace, proposalId)}/question-suggestions`,
     {},
   );
 }

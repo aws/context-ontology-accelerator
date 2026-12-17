@@ -4,9 +4,9 @@
 """Whether a Neptune endpoint belongs to COA's own catalog cluster.
 
 That cluster holds every namespace's ontology in its own named graph, and Neptune's default graph is their union, so
-no graph source may point at any of its endpoints. Serve checks a source's host against the deployment's platform
-endpoint by name, and a custom or instance endpoint by the cluster its claim names; graph-verify reads the cluster's
-endpoints from Neptune.
+no graph source may point at any of its endpoints. Serve and metric-service check a source's host against the
+deployment's platform endpoint by name, and a custom or instance endpoint by the cluster its claim names; graph-verify
+reads the cluster's endpoints from Neptune.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from __future__ import annotations
 from typing import Any, TypeGuard
 from urllib.parse import urlsplit
 
-# The deployment's own catalog cluster (serve-stack.ts).
+# The deployment's own catalog cluster (serve-stack.ts, metric-service-stack.ts).
 PLATFORM_ENDPOINT_ENV = "NEPTUNE_ENDPOINT"
 
 # A registered Neptune cluster serves one namespace. Graph-verify writes one claim row per cluster in the sources

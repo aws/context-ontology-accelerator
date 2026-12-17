@@ -26,8 +26,8 @@ def _catalog(store: EnvelopeStore | None = None) -> Catalog:
     catalog.register_source(NS, Source("S1", "sql", "POSTGRESQL"))
     for name, key, fields in (
         ("unrelated", "other_id", [("other_id", "string")]),
-        ("households", "household_id", [("household_id", "string"), ("region", "string")]),
-        ("app_scores", "household_id", [("household_id", "string"), ("score", "decimal")]),
+        ("housemates", "housemate_id", [("housemate_id", "string"), ("region", "string")]),
+        ("app_scores", "housemate_id", [("housemate_id", "string"), ("score", "decimal")]),
     ):
         catalog.create_dataset(
             NS,
@@ -45,18 +45,18 @@ def _catalog(store: EnvelopeStore | None = None) -> Catalog:
     )
     catalog.create_entity(
         NS,
-        {"name": "household", "identity": {"kind": "SQL_KEY", "dataset": "households", "key": ["household_id"]}},
-        entity_id="E_HOUSEHOLD",
+        {"name": "housemate", "identity": {"kind": "SQL_KEY", "dataset": "housemates", "key": ["housemate_id"]}},
+        entity_id="E_HOUSEMATE",
     )
     catalog.create_relationship(
         NS,
         {
-            "name": "scores_to_households",
+            "name": "scores_to_housemates",
             "from": "app_scores",
-            "to": "households",
+            "to": "housemates",
             "cardinality": "MANY_TO_ONE",
-            "fromColumns": ["household_id"],
-            "toColumns": ["household_id"],
+            "fromColumns": ["housemate_id"],
+            "toColumns": ["housemate_id"],
         },
     )
     catalog.create_segment(
@@ -83,32 +83,32 @@ def test_dataset_scope_names_its_related_member_entity_without_rewriting_scope()
     catalog = _catalog()
     view = catalog_view(catalog, NS)
     segment = _named(view, "segments", "appAffinity")
-    assert segment["entity"] == "household"
+    assert segment["entity"] == "housemate"
     assert segment["scope"] == {"dataset": "app_scores"}
     assert catalog.get_segment(NS, "APP").scope.entity_id is None
-    assert _named(view, "metrics", "affinity")["entities"] == ["household"]
+    assert _named(view, "metrics", "affinity")["entities"] == ["housemate"]
 
 
 def test_explicit_scope_names_the_entity_instead_of_its_minted_id() -> None:
     catalog = _catalog()
     catalog.create_segment(
         NS,
-        {"name": "allHouseholds", "scope": {"entityId": "E_HOUSEHOLD"}, "body": {"sqlText": "household_id <> ''"}},
+        {"name": "allHousemates", "scope": {"entityId": "E_HOUSEMATE"}, "body": {"sqlText": "housemate_id <> ''"}},
         segment_id="ALL",
     )
-    segment = _named(catalog_view(catalog, NS), "segments", "allHouseholds")
-    assert segment["entity"] == "household"
-    assert segment["scope"] == {"entityId": "E_HOUSEHOLD"}
+    segment = _named(catalog_view(catalog, NS), "segments", "allHousemates")
+    assert segment["entity"] == "housemate"
+    assert segment["scope"] == {"entityId": "E_HOUSEMATE"}
 
 
 def test_member_binding_survives_source_schema_withholding() -> None:
     view = withhold_catalog_schema(catalog_view(_catalog(), NS), SchemaVisibility(source=False, ontology=False))
     segment = _named(view, "segments", "appAffinity")
-    assert segment["entity"] == "household"
+    assert segment["entity"] == "housemate"
     assert segment["scope"] == {}
     assert "body" not in segment
     metric = _named(view, "metrics", "affinity")
-    assert metric["entities"] == ["household"]
+    assert metric["entities"] == ["housemate"]
     assert "dataset" not in metric
 
 
@@ -164,13 +164,13 @@ def test_multiple_member_bindings_are_reported_without_choosing_one() -> None:
             "from": "app_scores",
             "to": "users",
             "cardinality": "MANY_TO_ONE",
-            "fromColumns": ["household_id"],
+            "fromColumns": ["housemate_id"],
             "toColumns": ["id"],
         },
     )
     view = catalog_view(catalog, NS)
     assert "entity" not in _named(view, "segments", "appAffinity")
-    assert sorted(_named(view, "metrics", "affinity")["entities"]) == ["household", "user"]
+    assert sorted(_named(view, "metrics", "affinity")["entities"]) == ["housemate", "user"]
 
 
 def test_ambiguous_metric_join_is_not_advertised_as_compatible() -> None:
@@ -180,10 +180,10 @@ def test_ambiguous_metric_join_is_not_advertised_as_compatible() -> None:
         {
             "name": "another_scores_join",
             "from": "app_scores",
-            "to": "households",
+            "to": "housemates",
             "cardinality": "MANY_TO_ONE",
-            "fromColumns": ["household_id"],
-            "toColumns": ["household_id"],
+            "fromColumns": ["housemate_id"],
+            "toColumns": ["housemate_id"],
         },
     )
     assert _named(catalog_view(catalog, NS), "metrics", "affinity")["entities"] == []
@@ -193,8 +193,8 @@ def test_binding_uses_stored_declarations_without_a_source_registry_lookup() -> 
     store = EnvelopeStore()
     _catalog(store)
     view = catalog_view(Catalog(store=store, require_segment_semantics=False), NS)
-    assert _named(view, "segments", "appAffinity")["entity"] == "household"
-    assert _named(view, "metrics", "affinity")["entities"] == ["household"]
+    assert _named(view, "segments", "appAffinity")["entity"] == "housemate"
+    assert _named(view, "metrics", "affinity")["entities"] == ["housemate"]
 
 
 def test_hidden_metrics_contribute_no_binding_or_ambiguity_information() -> None:
@@ -212,5 +212,5 @@ def test_hidden_metrics_contribute_no_binding_or_ambiguity_information() -> None
     visible = readable_catalog.readable(catalog.store, NS, grant, require_segment_semantics=False)
     view = catalog_view(visible, NS, grant)
     assert [m["name"] for m in view["metrics"]] == ["affinity"]
-    assert _named(view, "metrics", "affinity")["entities"] == ["household"]
+    assert _named(view, "metrics", "affinity")["entities"] == ["housemate"]
     assert "privateCount" not in str(view)

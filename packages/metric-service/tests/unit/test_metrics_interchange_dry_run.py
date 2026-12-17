@@ -217,7 +217,7 @@ def test_every_metric_target_reaches_one_authorization_seam_before_catalog(
             "documentFormat": "ossie",
             "content": json.dumps(
                 {
-                    "version": "0.2.0.dev0",
+                    "version": "0.2.0",
                     "name": NAMESPACE,
                     "metrics": [{"name": "revenue"}],
                 }

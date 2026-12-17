@@ -12,8 +12,13 @@ import {
   INTENTIONALLY_STUBBED,
 } from "../../lib/stacks/services/api-stack";
 import { apiSsmPathHandlers, DATA_LAYER_PATHS } from "../../lib/api-routes";
-import { DEFAULT_RESOURCE_PREFIX, DEFAULT_ENV } from "../../lib/constants";
-import { Paths } from "../../lib/paths";
+import { existsSync, readFileSync } from "node:fs";
+import {
+  API_SECURITY_HEADERS,
+  DEFAULT_RESOURCE_PREFIX,
+  DEFAULT_ENV,
+} from "../../lib/constants";
+import { Paths, fromRoot } from "../../lib/paths";
 import { readOpenApiSpec } from "../../lib/utils/api-utils";
 
 // Avoid running pip install / hashing the monorepo root during synth.
@@ -242,11 +247,187 @@ describe("ApiStack WAF WebACL", () => {
 
   it("keeps the synthesized template well under the 1 MB CloudFormation limit", () => {
     // The merged OpenAPI body is inlined into the template, so every modeled
-    // operation, error response and constraint grows it. Fail at 900 KB to leave
-    // headroom before a deploy is rejected outright.
+    // operation, error response and constraint grows it. Fail at 900 KiB
+    // (921,600 bytes) to leave headroom before CloudFormation's 1,000,000-byte
+    // limit rejects a deploy outright; a deploy adds about 13 KB of metadata this
+    // test leaves out. The template is about 640 KB since the Lambda proxy
+    // methods' response headers were dropped (it was about 927 KB, past this
+    // bound), so the bound leaves room for dozens of routes.
     const size = Buffer.byteLength(JSON.stringify(mkApi().toJSON()));
     expect(size).toBeLessThan(900 * 1024);
   });
+
+  /** The parts of an inlined operation the next test reads. */
+  interface InlinedOperation {
+    responses?: Record<string, { headers?: Record<string, unknown> }>;
+    "x-amazon-apigateway-integration"?: {
+      type?: string;
+      responses?: Record<
+        string,
+        { statusCode: string; responseParameters?: Record<string, string> }
+      >;
+    };
+  }
+
+  it("declares every header a mock integration maps, and none on a Lambda proxy method", () => {
+    // A proxy method's response goes out as its Lambda wrote it, so the headers
+    // it declares are dropped to keep the template small. A mock (the CORS
+    // preflights, GET /health) maps static values onto declared method response
+    // headers, and API Gateway refuses a mapping to one that is not declared.
+    const paths: Record<
+      string,
+      Record<string, InlinedOperation>
+    > = Object.values(mkApi().findResources("AWS::ApiGateway::RestApi"))[0]
+      .Properties.Body.paths;
+    let proxies = 0;
+    const mocked: string[] = [];
+    for (const [path, methods] of Object.entries(paths)) {
+      for (const [method, operation] of Object.entries(methods)) {
+        const integration = operation["x-amazon-apigateway-integration"];
+        expect(integration).toBeDefined();
+        if (integration?.type === "aws_proxy") {
+          proxies += 1;
+          for (const response of Object.values(operation.responses ?? {}))
+            expect(response.headers).toBeUndefined();
+          continue;
+        }
+        expect(integration?.type).toBe("mock");
+        mocked.push(`${method.toUpperCase()} ${path}`);
+        for (const mapped of Object.values(integration?.responses ?? {})) {
+          const declared = Object.keys(
+            operation.responses?.[mapped.statusCode]?.headers ?? {},
+          );
+          const headers = Object.keys(mapped.responseParameters ?? {}).map(
+            (key) => key.replace("method.response.header.", ""),
+          );
+          expect(headers.length).toBeGreaterThan(0);
+          expect(declared).toEqual(expect.arrayContaining(headers));
+        }
+      }
+    }
+    expect(proxies).toBeGreaterThan(100);
+    expect(mocked).toContain("GET /health");
+    expect(mocked).toContain("OPTIONS /namespaces");
+  });
+
+  it("puts the security headers, under their own names, on every answer API Gateway gives itself", () => {
+    const template = mkApi();
+    const security = Object.entries(API_SECURITY_HEADERS);
+    expect(security.length).toBe(5);
+    // The DEFAULT_4XX and DEFAULT_5XX the stack puts: addGatewayResponse adds the prefix once.
+    for (const responseType of ["DEFAULT_4XX", "DEFAULT_5XX"])
+      template.hasResourceProperties("AWS::ApiGateway::GatewayResponse", {
+        ResponseType: responseType,
+        ResponseParameters: Match.objectEquals({
+          "gatewayresponse.header.Access-Control-Allow-Origin":
+            Match.anyValue(),
+          "gatewayresponse.header.Access-Control-Expose-Headers":
+            "'x-amzn-ErrorType'",
+          ...Object.fromEntries(
+            security.map(([name, value]) => [
+              `gatewayresponse.header.${name}`,
+              `'${value}'`,
+            ]),
+          ),
+        }),
+      });
+    expect(JSON.stringify(template.toJSON())).not.toContain(
+      "gatewayresponse.header.gatewayresponse.header.",
+    );
+    // The definition's own, which take precedence whenever a changed
+    // definition is put, and GET /health, a mock.
+    const body: {
+      "x-amazon-apigateway-gateway-responses": Record<
+        string,
+        { responseParameters: Record<string, string> }
+      >;
+      paths: Record<
+        string,
+        Record<
+          string,
+          {
+            "x-amazon-apigateway-integration": {
+              responses: Record<
+                string,
+                { responseParameters: Record<string, string> }
+              >;
+            };
+          }
+        >
+      >;
+    } = Object.values(template.findResources("AWS::ApiGateway::RestApi"))[0]
+      .Properties.Body;
+    const mapped = [
+      ...["DEFAULT_4XX", "DEFAULT_5XX"].map((type) => ({
+        prefix: "gatewayresponse.header.",
+        parameters:
+          body["x-amazon-apigateway-gateway-responses"][type]
+            .responseParameters,
+      })),
+      {
+        prefix: "method.response.header.",
+        parameters:
+          body.paths["/health"].get["x-amazon-apigateway-integration"].responses
+            .default.responseParameters,
+      },
+    ];
+    for (const { prefix, parameters } of mapped) {
+      expect(parameters[`${prefix}Access-Control-Allow-Origin`]).toBeDefined();
+      for (const [name, value] of security)
+        expect(parameters[`${prefix}${name}`]).toBe(`'${value}'`);
+    }
+    // The 501 stub, a Lambda, writes them itself, with the CORS origin a
+    // browser needs to read its answer.
+    const stub = Object.values(
+      template.findResources("AWS::Lambda::Function", {
+        Properties: {
+          FunctionName: Match.stringLikeRegexp("api-not-implemented"),
+        },
+      }),
+    )[0];
+    for (const [name, value] of security)
+      expect(stub.Properties.Code.ZipFile).toContain(`"${name}":"${value}"`);
+    expect(stub.Properties.Code.ZipFile).toContain(
+      `"Access-Control-Allow-Origin":"*"`,
+    );
+  });
+
+  it("gives API Gateway's answers the security headers the Lambdas write", () => {
+    // The Lambdas write theirs with coa_common.response.security_headers().
+    const lambdas = readFileSync(
+      fromRoot("libs/common/src/coa_common/response.py"),
+      "utf8",
+    );
+    for (const [name, value] of Object.entries(API_SECURITY_HEADERS))
+      expect(lambdas).toContain(`"${name}": "${value}"`);
+  });
+
+  // The public mirror ships no terraform/ and no ci/: skip only when both are
+  // absent, so a source checkout that loses api.tf still fails.
+  const terraformApi = fromRoot("terraform/api/api.tf");
+  const itWithTerraform =
+    existsSync(terraformApi) || existsSync(fromRoot("ci")) ? it : it.skip;
+
+  itWithTerraform(
+    "keeps the Terraform API root's gateway responses through a definition change",
+    () => {
+      // Replacing them would be create-before-destroy, as the deployment that
+      // depends on them is, and deleting the deposed one would reset the new
+      // one to API Gateway's defaults. The definition's own carry the same values.
+      const api = readFileSync(terraformApi, "utf8");
+      /** One resource block of api.tf, up to the brace that closes it at the start of a line. */
+      const block = (type: string, name: string) =>
+        new RegExp(`resource "${type}" "${name}" \\{[\\s\\S]*?\\n\\}`).exec(
+          api,
+        )?.[0] ?? "";
+      const responses = block("aws_api_gateway_gateway_response", "default");
+      expect(responses).toContain("ignore_changes");
+      expect(responses).not.toContain("replace_triggered_by");
+      expect(block("aws_api_gateway_deployment", "this")).toContain(
+        "create_before_destroy = true",
+      );
+    },
+  );
 
   it("inlines the spec without modelled examples or operation and schema descriptions", () => {
     // Examples and the operation and schema descriptions are left out to keep
@@ -1186,5 +1367,61 @@ describe("ApiStack access log format", () => {
         }),
       });
     }
+  });
+});
+describe("ApiStack custom domain DNS", () => {
+  const mkApi = (hostedZoneId?: string) => {
+    const app = new cdk.App({ context: TEST_CONTEXT });
+    const depStack = new cdk.Stack(app, "DepStack", {
+      env: { account: "123456789012", region: "us-west-2" },
+    });
+    const vpc = new ec2.Vpc(depStack, "Vpc");
+    const mkTable = (id: string) => mkTestTable(depStack, id);
+    return Template.fromStack(
+      new ApiStack(app, "TestApiDomain", {
+        env: { account: "123456789012", region: "us-west-2" },
+        allowedOrigin: "https://app.example.com",
+        vpc,
+        ...mkTestSgs(depStack, vpc),
+        rolesTable: mkTable("Roles"),
+        resourceRoleMappingsTable: mkTable("RRM"),
+        cacheInvalidationTable: mkTable("Cache"),
+        customDomain: {
+          uiDomainName: "app.example.com",
+          uiCertificateArn:
+            "arn:aws:acm:us-east-1:123456789012:certificate/ui-cert",
+          apiDomainName: "api.example.com",
+          apiCertificateArn:
+            "arn:aws:acm:us-west-2:123456789012:certificate/api-cert",
+          ...(hostedZoneId ? { hostedZoneId } : {}),
+        },
+      }),
+    );
+  };
+  it("creates the API custom domain and no DNS record without a hosted zone", () => {
+    const template = mkApi();
+    template.hasResourceProperties("AWS::ApiGateway::DomainName", {
+      DomainName: "api.example.com",
+      RegionalCertificateArn:
+        "arn:aws:acm:us-west-2:123456789012:certificate/api-cert",
+    });
+    template.resourceCountIs("AWS::Route53::RecordSet", 0);
+    template.hasOutput("ApiDomainDnsTarget", {
+      Value: {
+        "Fn::GetAtt": [Match.anyValue(), "RegionalDomainName"],
+      },
+    });
+  });
+  it("creates the A alias in the hosted zone when one is given", () => {
+    const template = mkApi("Z123456ABCDEFG");
+    template.resourceCountIs("AWS::Route53::RecordSet", 1);
+    expect(
+      Object.keys(template.findOutputs("ApiDomainDnsTarget")),
+    ).toHaveLength(0);
+    template.hasResourceProperties("AWS::Route53::RecordSet", {
+      HostedZoneId: "Z123456ABCDEFG",
+      Name: "api.example.com.",
+      Type: "A",
+    });
   });
 });

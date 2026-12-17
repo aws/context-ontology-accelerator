@@ -59,11 +59,19 @@ class Comparison(Frozen):
     right: Term
 
 
+class Count(Frozen):
+    """A count threshold: each test compares the member's distinct ``counted`` values over the triples (0 if none)."""
+
+    counted: Term
+    tests: tuple[Comparison, ...]  # each test's left is ``counted``, standing for its count
+
+
 class Body(Frozen):
-    """A flat connected body represented without executable text."""
+    """A flat connected body represented without executable text; with ``count``, a count threshold over it."""
 
     triples: tuple[Triple, ...]
     filters: tuple[Comparison, ...]
+    count: Count | None = None
 
 
 class Parameter(Frozen):
@@ -104,7 +112,6 @@ class Catalog(Frozen):
     payload: dict[str, object]
     source_id: str
     graph: str
-    predicates: tuple[str, ...]
     metrics: tuple[Metric, ...]
     admitted_yaml: str = Field(default="", exclude=True, repr=False)
 
@@ -126,7 +133,6 @@ class Source(Frozen):
     id: str
     dataset_path: str
     graph: str
-    predicates: tuple[str, ...]
     max_rows: int
     timeout_seconds: float
     predicate_policy: tuple[PredicatePolicy, ...] = ()
@@ -141,6 +147,9 @@ class Condition(Frozen):
 
     metric: Metric
     values: tuple[tuple[str, Scalar], ...]
+    # (parameter, operator, bounds): a number the caller compares its own way (eq, gt, gte, lt, lte, or between with
+    # a low and a high); its first bound is also its value above.
+    stated: tuple[tuple[str, str, tuple[Scalar, ...]], ...] = ()
 
 
 class Compiled(Frozen):

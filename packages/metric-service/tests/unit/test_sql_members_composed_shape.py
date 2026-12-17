@@ -29,11 +29,11 @@ CONDITIONS = [("app", "youtube", "0.5", False), ("app", "youtube", "0.8", True)]
 @pytest.mark.parametrize(
     "statement",
     [
-        "SELECT DISTINCT m.household_id FROM payroll m",
-        "SELECT DISTINCT m.household_id, m.name FROM households m",
-        "SELECT m.household_id FROM households m",
-        "SELECT DISTINCT m.household_id FROM households m WHERE m.household_id IN (SELECT staff_id FROM payroll)",
-        "SELECT DISTINCT m.household_id FROM households m; DELETE FROM households",
+        "SELECT DISTINCT m.housemate_id FROM payroll m",
+        "SELECT DISTINCT m.housemate_id, m.name FROM housemates m",
+        "SELECT m.housemate_id FROM housemates m",
+        "SELECT DISTINCT m.housemate_id FROM housemates m WHERE m.housemate_id IN (SELECT staff_id FROM payroll)",
+        "SELECT DISTINCT m.housemate_id FROM housemates m; DELETE FROM housemates",
     ],
     ids=["other-table", "two-columns", "not-distinct", "other-subquery", "two-statements"],
 )
@@ -67,11 +67,11 @@ def test_a_legitimate_segments_only_read_still_runs(conditions: list[Any], logic
 @pytest.mark.parametrize(
     ("table", "statement"),
     [
-        ("households", "SELECT DISTINCT m.id FROM households m"),
-        ("sales.households", "SELECT DISTINCT m.id FROM sales.households m"),
+        ("housemates", "SELECT DISTINCT m.id FROM housemates m"),
+        ("sales.housemates", "SELECT DISTINCT m.id FROM sales.housemates m"),
         (
-            "awsdatacatalog.sales.households",
-            "SELECT DISTINCT m.id FROM awsdatacatalog.sales.households m WHERE EXISTS "
+            "awsdatacatalog.sales.housemates",
+            "SELECT DISTINCT m.id FROM awsdatacatalog.sales.housemates m WHERE EXISTS "
             "(SELECT 1 FROM awsdatacatalog.sales.scores t WHERE t.id = m.id)",
         ),
     ],
@@ -79,9 +79,9 @@ def test_a_legitimate_segments_only_read_still_runs(conditions: list[Any], logic
 )
 def test_a_catalog_table_is_matched_by_its_whole_qualified_name(table: str, statement: str) -> None:
     projected = SimpleNamespace(
-        datasets={"h": SimpleNamespace(table=table), "s": SimpleNamespace(table=table.replace("households", "scores"))}
+        datasets={"h": SimpleNamespace(table=table), "s": SimpleNamespace(table=table.replace("housemates", "scores"))}
     )
     assert sql_members._composed_shape_error(statement, projected) is None
-    other_catalog = statement.replace("awsdatacatalog.", "othercatalog.").replace("FROM households", "FROM payroll")
+    other_catalog = statement.replace("awsdatacatalog.", "othercatalog.").replace("FROM housemates", "FROM payroll")
     if other_catalog != statement:
         assert sql_members._composed_shape_error(other_catalog, projected) is not None

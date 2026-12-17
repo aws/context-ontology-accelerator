@@ -20,12 +20,12 @@ import { EvaluatePanel } from "./EvaluatePanel";
  */
 const APP_CLASS = "https://example.test/affinity/schema/App";
 const CATALOG: EvaluateCatalog = {
-  entities: [{ entityId: "household", name: "household", dimensions: [] }],
+  entities: [{ entityId: "housemate", name: "housemate", dimensions: [] }],
   segments: [
     {
       segmentId: "appAffinity",
       name: "appAffinity",
-      scope: { entityId: "household" },
+      scope: { entityId: "housemate" },
       parameters: [
         { name: "app", type: "entity", entityClass: APP_CLASS },
         {

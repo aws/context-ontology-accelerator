@@ -36,9 +36,9 @@ def test_multi_valued_without_overlap_reports_none(tmp_path: Path) -> None:
     assert (result["status"], result["overlap"]) == ("ok", False)
 
 
-def test_a_member_without_any_value_still_refuses(tmp_path: Path) -> None:
+def test_a_member_without_any_value_is_the_null_group(tmp_path: Path) -> None:
     result = grouped(tmp_path, "member_count", "MISSING_REGION")
-    assert (result["status"], result["code"]) == ("refused", "incomplete_dimension")
+    assert (result["status"], result["groups"][-1]) == ("ok", {"key": None, "value": 1}), result
 
 
 @pytest.mark.parametrize("metric", ["sum_amount", "avg_amount"])

@@ -42,7 +42,7 @@ READS = {"sum": {"metrics": ["sum_amount"]}, "count": {"metrics": ["member_count
 
 def run(tmp_path: Path, read: str, *filters: tuple[str, str, list[object]]) -> object:
     vip = {"vip": VIP_FIELD} if any(dimension == "vip" for dimension, _, _ in filters) else {}
-    files = typed_paths(tmp_path, extra=DATA, predicates=(CREDIT, VIP), policy=POLICY, filterable={**FILTERABLE, **vip})
+    files = typed_paths(tmp_path, extra=DATA, policy=POLICY, filterable={**FILTERABLE, **vip})
     sent = [{"dimension": dimension, "operator": op, "values": values} for dimension, op, values in filters]
     request = {"segments": [{"segment": "buyers"}], **READS[read], "filters": sent}
     result = execute_measure(*files, request)
@@ -125,7 +125,7 @@ BOOLEAN_TAMPERS = {
 @pytest.mark.parametrize("metric", ["sum_amount", "member_count"])
 @pytest.mark.parametrize("name", sorted(BOOLEAN_TAMPERS))
 def test_the_guard_checks_a_boolean_filter(tmp_path: Path, name: str, metric: str, op: str) -> None:
-    files = typed_paths(tmp_path, extra=DATA, predicates=(CREDIT, VIP), policy=POLICY,
+    files = typed_paths(tmp_path, extra=DATA, policy=POLICY,
                         filterable={**FILTERABLE, "vip": VIP_FIELD})  # fmt: skip
     request = {"segments": [{"segment": "buyers"}], "metrics": [metric],
                "filters": [{"dimension": "vip", "operator": op, "values": [True]}]}  # fmt: skip

@@ -121,7 +121,9 @@ class _Crowded:
 
 
 def _reader(ds: Dataset) -> UnmappedTermsReader:
-    return UnmappedTermsReader(neptune_over(ds), graph_uri_template=TEMPLATE)
+    # The in-memory graph has no latency, but a loaded CI runner can take longer than production's 3 s budget to
+    # evaluate the read; the budget itself is tested with an explicit timeout_s.
+    return UnmappedTermsReader(neptune_over(ds), graph_uri_template=TEMPLATE, timeout_s=60.0)
 
 
 def _graph(ds: Dataset):

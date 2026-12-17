@@ -4,7 +4,7 @@
 """A refused document field says which rule it broke, in plain English.
 
 ``_shape.text`` and its identifier, qualified-name and IRI forms used to say "must be a valid non-empty string" for
-every failure, so a class typed as ``Household`` read as if it were empty. The rule text lives here, beside the rule
+every failure, so a class typed as ``Housemate`` read as if it were empty. The rule text lives here, beside the rule
 (shared validation); the console only labels the field.
 """
 
@@ -49,8 +49,8 @@ def test_a_qualified_name_names_its_rule() -> None:
 
 
 def test_a_class_that_is_not_an_iri_names_the_iri_rule() -> None:
-    assert _refusal(lambda v: _shape.iri(v, "dataset.source.graphClass"), "Household") == (
-        "dataset.source.graphClass must be a full IRI such as https://example.test/schema/Household (got 'Household')"
+    assert _refusal(lambda v: _shape.iri(v, "dataset.source.graphClass"), "Housemate") == (
+        "dataset.source.graphClass must be a full IRI such as https://example.test/schema/Housemate (got 'Housemate')"
     )
 
 

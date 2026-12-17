@@ -249,13 +249,12 @@ class TestDeleteAllOntologies:
         assert req.get_method() == "DELETE" and req.full_url == "http://ontology.internal/ontologies/?namespace=ns-123"
         assert "x-coa-principal" not in {name.lower() for name, _ in req.header_items()}
 
-    def test_unconfigured_endpoint_is_still_a_noop(self, monkeypatch):
-        """No endpoint configured is a deployment shape, not a teardown failure."""
+    def test_unconfigured_endpoint_refuses_teardown(self, monkeypatch):
         from coa_control_plane.namespace import cleanup
 
         monkeypatch.delenv("ONTOLOGY_ENGINE_ENDPOINT", raising=False)
-
-        cleanup.delete_all_ontologies("ns-123")  # must not raise
+        with pytest.raises(cleanup.OntologyTeardownNotConfigured, match="ONTOLOGY_ENGINE_ENDPOINT"):
+            cleanup.delete_all_ontologies("ns-123")
 
 
 @pytest.mark.unit
@@ -348,6 +347,9 @@ class TestDeleteSourcesStepDropsGraphragIndexes:
 
         monkeypatch.setattr(delete_sources, "_invoke_sources_api", _fake_invoke)
         monkeypatch.setattr(delete_sources, "_delete_namespace_rows", lambda ns: order.append("delete_rows"))
+        monkeypatch.setattr(
+            delete_sources, "_get_ns_dao", lambda: MagicMock(get=lambda *a, **k: {"status": "DELETING"})
+        )
         monkeypatch.setattr(
             delete_sources,
             "delete_graphrag_indexes",

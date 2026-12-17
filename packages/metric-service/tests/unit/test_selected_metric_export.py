@@ -29,8 +29,8 @@ ROUTE = "/namespaces/{namespaceId}/export-metrics"
 @pytest.fixture(autouse=True)
 def _mixed_namespace(neptune: object) -> None:  # noqa: F811
     catalog = _workspace(NS)
-    households = {"agg": "COUNT", "field": "households.household"}
-    catalog.create_metric(NS, {"name": "households_total", "dataset": "households", "measure": households}, "P")
+    housemates = {"agg": "COUNT", "field": "housemates.housemate"}
+    catalog.create_metric(NS, {"name": "housemates_total", "dataset": "housemates", "measure": housemates}, "P")
     _fragment_envelope()
     _main_subject()
     _main_subject("other_orders")

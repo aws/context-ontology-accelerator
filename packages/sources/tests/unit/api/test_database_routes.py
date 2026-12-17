@@ -6840,22 +6840,23 @@ class TestCreateSparqlSource:
         assert "athenaDataCatalogName" not in item
         assert "queryEngine" not in item
 
-    def test_create_sparql_source_stores_its_predicate_allowlist_and_policy(self):
-        """The allowlist the graph route enforces is part of the registration."""
-        allowed = ["https://example.test/s/appAffinity", "https://example.test/s/dma"]
+    def test_create_sparql_source_stores_its_predicate_policy_with_no_allowlist(self):
+        """The predicate policy is part of the registration; graph sources declare no predicate allowlist."""
         policy = {"https://example.test/s/dma": {"functional": True}}
-        _, _, mock_dao, _, _, _ = self._create(_make_sparql_db_req(allowedPredicates=allowed, predicatePolicy=policy))
+        status, _, mock_dao, _, _, _ = self._create(_make_sparql_db_req(predicatePolicy=policy))
         stored = json.loads(_source_put(mock_dao)["configuration"])
-        assert (stored["allowedPredicates"], stored["predicatePolicy"]) == (allowed, policy)
+        assert status == 202 and stored["predicatePolicy"] == policy and "allowedPredicates" not in stored
 
-    def test_create_sparql_source_refuses_a_policy_outside_the_allowlist(self):
+    def test_create_sparql_source_ignores_an_allowlist_a_client_still_sends(self):
+        """An older client's allowedPredicates is accepted and not stored; its policy need not lie inside it."""
         req = _make_sparql_db_req(
             allowedPredicates=["https://example.test/s/a"],
             predicatePolicy={"https://example.test/s/b": {"functional": True}},
         )
-        status, body, mock_dao, _, _, _ = self._create(req)
-        assert status == 400 and "https://example.test/s/b" in body["error"]
-        assert _source_puts(mock_dao) == []
+        status, _, mock_dao, _, _, _ = self._create(req)
+        stored = json.loads(_source_put(mock_dao)["configuration"])
+        assert status == 202 and "allowedPredicates" not in stored
+        assert stored["predicatePolicy"] == {"https://example.test/s/b": {"functional": True}}
 
     def test_create_sparql_source_stores_the_normalised_configuration(self):
         _, _, mock_dao, _, _, _ = self._create(_make_sparql_db_req(dataNamedGraph="https://example.test/ns/acme/data"))

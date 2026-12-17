@@ -20,24 +20,30 @@ from pydantic import ValidationError
 from coa_metric_graph.admission import load_catalog, load_sources, validate_request_numbers
 from coa_metric_graph.compiler import compile_request, selected_source
 from coa_metric_graph.measure_catalog import (
+    check_date_declarations,
     check_path_declarations,
     declared_filters,
     load_measure_catalog,
     measure_spec,
+    read_predicates,
     resolve_request,
 )
 from coa_metric_graph.measure_cohort import compile_cohort, is_legacy
 from coa_metric_graph.measure_compiler import (
     cell_names,
+    constant_objects,
     filter_cell,
+    nullable_dimension,
+    read_conditions,
     register_measure_segments,
     render_as_of,
     render_grouped,
     render_member_coverage,
+    render_simple,
     render_ungrouped,
 )
 from coa_metric_graph.measure_guard import guard_measure_query
-from coa_metric_graph.measure_members import compile_members, is_members_read, run_members
+from coa_metric_graph.measure_members import compile_members, is_members_read, members_answer, run_members
 from coa_metric_graph.measure_models import (
     DUPLICATE_SENSITIVE,
     MEASURE_PROFILE_VERSION,
@@ -148,7 +154,10 @@ def answer_measure_rows(
 ) -> MeasureRows:
     """A measure read's rows: on the remote engine when one is given, else the local operation in a child."""
     if engine is not None:
-        return engine_measure_rows(compiled.query, compiled.source, engine)
+        spec = compiled.spec  # the flat form is joined in written order too: its segments lead, the class is last
+        selective = all(constant_objects(compiled.conditions[index]) for index in spec.anchor)  # starts at a constant
+        anchored = (bool(spec.anchor) and selective) or spec.flat
+        return engine_measure_rows(compiled.query, compiled.source, engine, anchored=anchored, dfe=spec.flat)
     return deadline_measure_rows(compiled, operation)
 
 
@@ -270,10 +279,41 @@ def measure_value(row: dict[str, MeasureCell], spec: MeasureSpec) -> object:
 ZERO = MeasureCell(kind="literal", value="0")
 
 
+def decode_simple(compiled: MeasureCompiled, rows: MeasureRows) -> object:
+    """The simple form's one row of cells (none, or all unbound, when nothing qualifies).
+
+    No identity cell is read. A value outside the declared type (``?bad``) refuses before the value is used; a SUM or
+    AVG whose distinct (member, value) rows outnumber its members has a member with two values.
+    """
+    spec = compiled.spec
+    aggregate = spec.measure.aggregate
+    named = dict(zip(rows.columns, rows.rows[0], strict=True)) if rows.rows else {}
+
+    def tally(name: str) -> int:
+        cell = named.get(name)
+        return 0 if cell is None or unbound(cell) else count(cell)
+
+    if aggregate == "MEMBER_COUNT":
+        return count(named["count"]) if named else 0
+    if tally("bad") > 0:
+        raise refuse("invalid_measure_value", "A qualifying value is not of its declared type")
+    if aggregate in {"MIN", "MAX"}:
+        return rendered(number(named.get(aggregate.lower())), spec.measure.value_scale)
+    values = tally("n")
+    if values != tally("members"):
+        raise refuse("fan_out_detected", "A member has two values")
+    if values == 0:
+        return {"avg": None, "sum": None, "count": 0} if aggregate == "AVG" else None
+    total = number(named["sum"]) or Decimal(0)
+    return average(spec, total, values) if aggregate == "AVG" else rendered(total, spec.measure.value_scale)
+
+
 def decode_ungrouped(compiled: MeasureCompiled, rows: MeasureRows) -> object:
     """One row (or zero rows from an engine that returns none for empty input, read as facts 0)."""
     if len(rows.rows) > 1:
         raise MalformedResult("Unexpected rows for an ungrouped measure read")
+    if compiled.spec.simple:
+        return decode_simple(compiled, rows)
     if not rows.rows:
         row = {name: ZERO for name in rows.columns if name not in {"sum", "min", "max"}}
         row.update({name: MeasureCell(kind="unbound") for name in ("sum", "min", "max") if name in rows.columns})
@@ -307,15 +347,21 @@ def unbound(cell: MeasureCell | None) -> bool:
 
 
 def fold_union(
-    columns: tuple[str, ...], rows: MeasureRows
+    columns: tuple[str, ...], rows: MeasureRows, nullable: bool = False
 ) -> tuple[dict[str, MeasureCell], list[dict[str, MeasureCell]]]:
     """Split the UNION result into exactly one totals row and the group rows.
 
-    An all-unbound row (RDFLib's empty grouped solution) is ignored; anything else is a contract violation.
+    ``nullable``: a row with an unbound key that binds group cells and no total is the NULL group (a fact without
+    the dimension's value). An all-unbound row (RDFLib's empty grouped solution) is ignored; anything else is a
+    contract violation.
     """
     named = [dict(zip(columns, row, strict=True)) for row in rows.rows]
     totals = [row for row in named if unbound(row.get("d")) and any(not unbound(row.get(n)) for n in TOTAL_NAMES)]
-    groups = [row for row in named if not unbound(row.get("d"))]
+    groups = [
+        row
+        for row in named
+        if not unbound(row.get("d")) or nullable and row not in totals and not all(map(unbound, row.values()))
+    ]
     stray = [row for row in named if row not in totals and row not in groups and not all(map(unbound, row.values()))]
     if len(totals) != 1 or stray:
         raise MalformedResult("A grouped read must return exactly one totals row and group rows")
@@ -348,35 +394,41 @@ def check_columns(compiled: MeasureCompiled, rows: MeasureRows) -> None:
         raise MalformedResult("A result row does not match the projection's arity")
 
 
-def group_key(cell: MeasureCell) -> str:
-    """A group key is the dimension value's IRI or lexical form."""
-    return str(cell.value)
+def group_key(cell: MeasureCell) -> str | None:
+    """A group key is the dimension value's IRI or lexical form; None for the NULL group."""
+    return None if unbound(cell) else str(cell.value)
 
 
 def decode_grouped(compiled: MeasureCompiled, rows: MeasureRows) -> list[dict[str, object]]:
     """Overflow first; then per-group cells, the cross-group check (SUM/AVG) and missing values last."""
     spec = compiled.spec
-    totals, groups = fold_union(rows.columns, rows)
-    if len(groups) > spec.max_groups:
+    totals, groups = fold_union(rows.columns, rows, nullable_dimension(spec))
+    keyed = [group for group in groups if not unbound(group.get("d"))]
+    if len(groups) > spec.max_groups:  # the NULL group is a group, as SQL's LIMIT counts it
         raise refuse("row_limit", "The grouped read has more groups than max_groups")
     identity_check([totals], TOTAL_IDENTITY_CELLS)
     check_rows(groups, spec)
-    group_facts, all_facts = sum(count(g["facts"]) for g in groups), count(totals["allFacts"])
+    group_facts, all_facts = sum(count(g["facts"]) for g in keyed), count(totals["allFacts"])
     if group_facts < all_facts:
         raise MalformedResult("The groups hold fewer facts than ?allFacts")
     if spec.measure.aggregate in DUPLICATE_SENSITIVE and group_facts > all_facts:
         raise refuse("fan_out_detected", "A fact belongs to more than one group")
-    if count(totals["anyFacts"]) > count(totals["allFacts"]):
+    missing = count(totals["anyFacts"]) - all_facts
+    if missing and not nullable_dimension(spec):
         raise refuse("incomplete_dimension", "A qualifying fact has no value for the grouping dimension")
-    return [{"key": group_key(group["d"]), "value": measure_value(group, spec)} for group in groups]
+    if missing != sum(count(g["facts"]) for g in groups if g not in keyed):
+        raise MalformedResult("The NULL group does not hold the facts without a dimension value")
+    ordered = [*keyed, *(group for group in groups if group not in keyed)]  # NULL last, as SQL's NULLS LAST
+    return [{"key": group_key(group["d"]), "value": measure_value(group, spec)} for group in ordered]
 
 
 def decode_member_coverage(compiled: MeasureCompiled, rows: MeasureRows) -> tuple[list[dict[str, object]], bool]:
     """Overflow first, then identity, then coverage; returns the groups and whether members overlap.
 
-    Every qualifying member must have a value (?dimMembers = ?allMembers). Single-valued: the group counts must also
-    equal ?dimMembers, so a member counted twice cannot hide one with no value. Multi-valued: a member counts
-    in each of its groups, reported as overlap.
+    Members without a value are the NULL group, listed last and counted against max_groups. Single-valued: the group
+    counts must equal ?dimMembers (else incomplete_dimension), so a member counted twice cannot hide one with no value.
+    Multi-valued: a member counts in each of its groups, reported as overlap. More covered members than members is
+    malformed.
     """
     totals, groups = fold_union(rows.columns, rows)
     if len(groups) > compiled.spec.max_groups:
@@ -388,11 +440,15 @@ def decode_member_coverage(compiled: MeasureCompiled, rows: MeasureRows) -> tupl
         count(totals["allMembers"]),
         count(totals["dimMembers"]),
     )
-    if covered != members or (not compiled.spec.multi_valued_dimension and counted != covered):
+    if not compiled.spec.multi_valued_dimension and counted != covered:
         raise refuse("incomplete_dimension", "The dimension does not cover every qualifying member exactly once")
-    if counted < covered:
+    if counted < covered or covered > members:
         raise MalformedResult("The groups hold fewer members than have a dimension value")
-    answer = [{"key": group_key(group["d"]), "value": count(group["count"])} for group in groups]
+    answer: list[dict[str, object]] = [{"key": group_key(g["d"]), "value": count(g["count"])} for g in groups]
+    if members > covered:  # the members without a value are the NULL group, as SQL groups them
+        answer.append({"key": None, "value": members - covered})
+    if len(answer) > compiled.spec.max_groups:  # the NULL group is a group, as SQL's LIMIT counts it
+        raise refuse("row_limit", "The grouped read has more groups than max_groups")
     return answer, counted > covered
 
 
@@ -414,10 +470,12 @@ def compile_measure(
     *,
     registration: Registration | None = None,
     anchor: bool = False,
+    remote: bool | None = None,
 ) -> MeasureCompiled | Compiled:
     """Validate files and request, apply static checks, render the registered shape, then guard it.
 
     ``anchor`` adds the anchor subquery (measure_compiler.anchor_choice): only for a read the remote engine answers.
+    ``remote`` is whether the remote engine answers (grouped segments become member sets); it defaults to ``anchor``.
 
     Ungrouped metrics: [member_count] is the members/count profile's count read, compiled unchanged.
     """
@@ -428,6 +486,8 @@ def compile_measure(
     request = graph_call(request)
     validate_request_numbers(request)
     read = resolve_request(catalog, measures, request, source)
+    if registration is None:  # a registered source was checked whole, at registration
+        check_date_declarations(measures, source, read_predicates(read))
     measure, dimension, conditions = read.measure, read.dimension, read.conditions
     members = measure.aggregate == "MEMBER_COUNT"
     filtered = members and bool(read.filters)  # the one-statement measure shape, filters on the member
@@ -467,9 +527,11 @@ def compile_measure(
         "time_window": read.time_window,
         "as_of_predicate": read.as_of_predicate,
     }
+    conditions = read_conditions(conditions, bool(read.segment_groups), anchor if remote is None else remote)
     spec = register_measure_segments(spec.model_copy(update=update), conditions, anchor)
     render = render_ungrouped if dimension is None else render_member_coverage if members else render_grouped
     render = render_as_of if read.as_of_predicate is not None else render
+    render = render_simple if spec.simple else render
     query = render(spec, conditions, source)
     guard_measure_query(query, spec, source)
     return MeasureCompiled(spec=spec, conditions=conditions, source_id=source.id, query=query, source=source)
@@ -513,7 +575,7 @@ def _distinct_members(rows: Iterable[Sequence[MeasureCell]], *, grouped: bool) -
 
 
 def _member_columns(compiled: Compiled | MeasureCompiled) -> tuple[str, ...]:
-    if isinstance(compiled, MeasureCompiled):
+    if isinstance(compiled, MeasureCompiled) and not compiled.spec.simple:
         return ("member", "invalid", *(("badFilters",) if filter_cell(compiled.spec) else ()))
     return ("member",)
 
@@ -523,14 +585,27 @@ def filtered_members(
 ) -> dict[str, object]:
     """One execution; every member must be an IRI with well-formed filter values, and fit both bounds."""
     rows = answer_measure_rows(compiled, operation, engine)
+    if compiled.spec.simple:
+        return simple_members(compiled, bound, rows)
     if rows.columns != _member_columns(compiled):
         raise MalformedResult("Unexpected members read columns")
     empty = len(rows.rows) == 1 and all(cell.kind == "unbound" for cell in rows.rows[0])  # RDFLib's empty group
     members = _distinct_members(() if empty else rows.rows, grouped=True)
-    if len(members) > min(bound, compiled.source.max_rows):
-        raise AdmissionError("execution", "row_limit", "Complete member output exceeds maxMembers")
-    found = [{"kind": "RDF_IRI", "value": member} for member in sorted(members)]
-    return {"status": "ok", "read": "members", "members": found, "query": compiled.query}
+    return members_answer(members, bound, compiled)
+
+
+def simple_members(compiled: MeasureCompiled, bound: int, rows: MeasureRows) -> dict[str, object]:
+    """The simple members read: distinct member cells only; one that is not an IRI refuses when it is returned."""
+    if rows.columns != ("member",) or any(len(row) != 1 for row in rows.rows):
+        raise MalformedResult("Unexpected members read columns")
+    members: set[str] = set()
+    for (cell,) in rows.rows:
+        if cell.kind != "iri" or cell.value is None:
+            raise refuse("invalid_member", "A qualifying member is not an RDF IRI")
+        members.add(cell.value)
+    if len(members) != len(rows.rows):
+        raise MalformedResult("A member appears twice in a distinct members read")
+    return members_answer(members, bound, compiled)
 
 
 def request_deadline(budget_seconds: float | None, clock: Callable[[], float] = time.monotonic) -> float | None:
@@ -594,7 +669,13 @@ def execute_measure(
             return {**read, "profile": MEASURE_PROFILE_VERSION}
         compiled = within(
             compile_measure(
-                metrics_path, sources_path, measures_path, request, registration=registration, anchor=anchor
+                metrics_path,
+                sources_path,
+                measures_path,
+                request,
+                registration=registration,
+                anchor=anchor,
+                remote=engine is not None,
             ),
             deadline,
             clock,

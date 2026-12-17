@@ -1,0 +1,6 @@
+# Idioms where a negating word negates nothing ("use Netflix, IF NOTHING ELSE", "NONE THE LESS"): the model-path
+# unmarked-negation check skips their words. Model-path only.
+if nothing else
+none the less
+none the wiser
+second to none

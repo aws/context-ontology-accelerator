@@ -4,11 +4,9 @@
 """The dev-only local API serves what the console's graph metric create needs.
 
 Create metric lists the namespace's sources (the generated Smithy client, which sends its SDK headers), and the
-graph form validates, then imports, through ImportMetrics, first with dryRun and then without it. The local API
-routes the
-two unified governed-document calls to the deployed handlers (metric_api_handler) and lists the sources its registry
-holds, in
-the ListSources shape. It stays dev-only and bound to loopback.
+graph form validates, then imports, through ImportMetrics (dry run, then write). The local API routes the
+import-metrics call (and its dry run) to the deployed handler (metric_api_handler) and lists the sources its
+registry holds, in the ListSources shape. It stays dev-only and bound to loopback.
 """
 
 from __future__ import annotations
@@ -69,17 +67,13 @@ def test_the_smithy_client_s_preflight_is_allowed(tv_and_affinity: str) -> None:
 
 
 def test_the_console_body_validates_then_imports_through_the_deployed_handlers(tv_and_affinity: str) -> None:  # noqa: F811
-    base = f"{tv_and_affinity}/namespaces/{AFFINITY_NS}/import-metrics"
-    documents = [d for d in CONSOLE_BODY["documents"] if d["kind"] == "segment"]  # the demo has the household entity
-    body = {**CONSOLE_BODY, "documentFormat": "governed-documents", "documents": documents}
-    assert _request(base, "POST", {**body, "dryRun": True})[::2] == (
-        200,
-        {"documentFormat": "governed-documents", "result": {"validation": {"valid": True}}},
-    )
-    assert _request(base, "POST", body)[::2] == (
-        200,
-        {"documentFormat": "governed-documents", "result": {"governedDocuments": {"imported": 1, "refused": []}}},
-    )
+    url = f"{tv_and_affinity}/namespaces/{AFFINITY_NS}/import-metrics"
+    documents = [d for d in CONSOLE_BODY["documents"] if d["kind"] == "segment"]  # the demo has the housemate entity
+    body = {**CONSOLE_BODY, "documents": documents, "documentFormat": "governed-documents"}
+    status, _, dry = _request(url, "POST", {**body, "dryRun": True})
+    assert (status, dry["result"]["validation"]) == (200, {"valid": True})
+    status, _, written = _request(url, "POST", body)
+    assert (status, written["result"]) == (200, {"governedDocuments": {"imported": 1, "refused": []}})
     status, _, catalog = _request(f"{tv_and_affinity}/namespaces/{AFFINITY_NS}/evaluate-metrics/catalog")
     assert status == 200 and "streamflixFan" in {s["name"] for s in catalog["segments"]}
 
@@ -88,18 +82,15 @@ def test_a_refused_body_is_answered_with_the_shared_code(tv_and_affinity: str) -
     bad: dict[str, Any] = copy.deepcopy({**CONSOLE_BODY, "documents": [d for d in CONSOLE_BODY["documents"]
                                                                        if d["kind"] == "segment"]})  # fmt: skip
     bad["documents"][0]["document"]["body"]["sparql"]["text"] = "SELECT ?member WHERE { ?member ?p ?o }"
-    status, _, output = _request(
-        f"{tv_and_affinity}/namespaces/{AFFINITY_NS}/import-metrics",
-        "POST",
-        {**bad, "documentFormat": "governed-documents", "dryRun": True},
-    )
-    answer = output.get("result", {}).get("validation", {})
-    assert status == 200 and answer["valid"] is False and answer["code"] and answer["message"], answer
+    bad["documentFormat"] = "governed-documents"
+    bad["dryRun"] = True
+    status, _, answer = _request(f"{tv_and_affinity}/namespaces/{AFFINITY_NS}/import-metrics", "POST", bad)
+    validation = answer["result"]["validation"]
+    assert status == 200 and validation["valid"] is False and validation["code"] and validation["message"], answer
 
 
 def test_the_local_api_binds_127_0_0_1_by_default_and_its_socket_is_loopback(tmp_path: Path) -> None:
     """The local API keeps its listener dev-only: the default bind is 127.0.0.1 and the built socket is that address."""
-
     assert inspect.signature(local_api.build_server).parameters["host"].default == "127.0.0.1"
     httpd = local_api.build_server(port=0, origin=ORIGIN, namespace=NAMESPACE)
     try:

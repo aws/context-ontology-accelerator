@@ -53,7 +53,7 @@ def _namespace() -> Catalog:
         {
             "name": "viewed_by",
             "from": "views",
-            "to": "household_members",
+            "to": "housemate_members",
             "cardinality": "MANY_TO_ONE",
             "graph": {"predicate": S + "viewed", "direction": "OBJECT_TO_SUBJECT"},
         },
@@ -94,7 +94,7 @@ def test_the_ossie_file_holds_the_sql_metric_alone() -> None:
 def test_the_coa_native_file_holds_the_graph_objects_alone() -> None:
     doc = coa_native.export_coa_native(_namespace(), NS, name=NS)
     keys = {(d["kind"], d["key"]) for d in doc["documents"]}
-    assert {("segment", "streamflixFan"), ("dataset", "views"), ("dataset", "household_members")} <= keys
+    assert {("segment", "streamflixFan"), ("dataset", "views"), ("dataset", "housemate_members")} <= keys
     assert any(kind == "metric" for kind, _ in keys)
     assert ("dataset", "orders") not in keys and "revenue" not in json.dumps(doc)
 

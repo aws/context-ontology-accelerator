@@ -1929,6 +1929,22 @@ describe("SourcesStack", () => {
       });
     });
 
+    it("tells the worker the queue's receive limit, so its last delivery records a failure", () => {
+      const [, queue] = Object.entries(
+        template.findResources("AWS::SQS::Queue"),
+      ).find(([, q]) =>
+        /sources-bulk-review-queue$/.test(q.Properties.QueueName),
+      )!;
+      const [, fn] = Object.entries(
+        template.findResources("AWS::Lambda::Function"),
+      ).find(([, f]) =>
+        /sources-bulk-review-worker$/.test(f.Properties.FunctionName),
+      )!;
+      expect(
+        fn.Properties.Environment.Variables.BULK_REVIEW_MAX_RECEIVE_COUNT,
+      ).toBe(String(queue.Properties.RedrivePolicy.maxReceiveCount));
+    });
+
     it("creates a worker Lambda with 5-minute timeout, ARM64, in VPC", () => {
       template.hasResourceProperties("AWS::Lambda::Function", {
         FunctionName: Match.stringLikeRegexp(".*sources-bulk-review-worker$"),

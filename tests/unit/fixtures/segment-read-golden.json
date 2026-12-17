@@ -1,0 +1,1448 @@
+{
+ "_comment": "Every committed segment document as libs/common at 22cbc937 reads it (exported with git archive and read back by test_governed_model_segment_read_golden.read_back). The head must read each one identically.",
+ "segments": {
+  "packages/context-manager/tests/fixtures/graph_tier1/affinity_catalog.json#0:appAffinity": {
+   "encoded": {
+    "absence": "no_row_or_edge",
+    "body": {
+     "sparql": {
+      "filters": [
+       {
+        "op": "GT",
+        "value": {
+         "param": "minScore"
+        },
+        "var": "score"
+       }
+      ],
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "pattern": [
+       {
+        "o": {
+         "var": "a"
+        },
+        "p": "https://example.test/affinity/schema/appAffinity",
+        "s": {
+         "var": "member"
+        }
+       },
+       {
+        "o": {
+         "param": "app"
+        },
+        "p": "https://example.test/affinity/schema/target",
+        "s": {
+         "var": "a"
+        }
+       },
+       {
+        "o": {
+         "var": "score"
+        },
+        "p": "https://example.test/affinity/schema/score",
+        "s": {
+         "var": "a"
+        }
+       }
+      ]
+     }
+    },
+    "name": "appAffinity",
+    "parameters": [
+     {
+      "entityClass": "https://example.test/affinity/schema/App",
+      "name": "app",
+      "type": "entity"
+     },
+     {
+      "default": "0.5",
+      "maximum": "1",
+      "minimum": "0",
+      "name": "minScore",
+      "operator": ">",
+      "type": "number"
+     }
+    ],
+    "presets": {},
+    "scope": {
+     "entityId": "housemate"
+    }
+   },
+   "rendered": "?member <https://example.test/affinity/schema/appAffinity> ?a .\n?a <https://example.test/affinity/schema/target> ?app .\n?a <https://example.test/affinity/schema/score> ?score .\nFILTER (?score > ?minScore)"
+  },
+  "packages/context-manager/tests/fixtures/graph_tier1/affinity_catalog.json#1:brandAffinity": {
+   "encoded": {
+    "absence": "no_row_or_edge",
+    "body": {
+     "sparql": {
+      "filters": [
+       {
+        "op": "GT",
+        "value": {
+         "param": "minScore"
+        },
+        "var": "score"
+       }
+      ],
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "pattern": [
+       {
+        "o": {
+         "var": "a"
+        },
+        "p": "https://example.test/affinity/schema/brandAffinity",
+        "s": {
+         "var": "member"
+        }
+       },
+       {
+        "o": {
+         "param": "brand"
+        },
+        "p": "https://example.test/affinity/schema/target",
+        "s": {
+         "var": "a"
+        }
+       },
+       {
+        "o": {
+         "var": "score"
+        },
+        "p": "https://example.test/affinity/schema/score",
+        "s": {
+         "var": "a"
+        }
+       }
+      ]
+     }
+    },
+    "name": "brandAffinity",
+    "parameters": [
+     {
+      "entityClass": "https://example.test/affinity/schema/Brand",
+      "name": "brand",
+      "type": "entity"
+     },
+     {
+      "default": "0.5",
+      "maximum": "1",
+      "minimum": "0",
+      "name": "minScore",
+      "operator": ">",
+      "type": "number"
+     }
+    ],
+    "presets": {},
+    "scope": {
+     "entityId": "housemate"
+    }
+   },
+   "rendered": "?member <https://example.test/affinity/schema/brandAffinity> ?a .\n?a <https://example.test/affinity/schema/target> ?brand .\n?a <https://example.test/affinity/schema/score> ?score .\nFILTER (?score > ?minScore)"
+  },
+  "packages/context-manager/tests/fixtures/graph_tier1/affinity_catalog.json#2:genreAffinity": {
+   "encoded": {
+    "absence": "no_row_or_edge",
+    "body": {
+     "sparql": {
+      "filters": [
+       {
+        "op": "GT",
+        "value": {
+         "param": "minScore"
+        },
+        "var": "score"
+       }
+      ],
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "pattern": [
+       {
+        "o": {
+         "var": "a"
+        },
+        "p": "https://example.test/affinity/schema/genreAffinity",
+        "s": {
+         "var": "member"
+        }
+       },
+       {
+        "o": {
+         "param": "genre"
+        },
+        "p": "https://example.test/affinity/schema/target",
+        "s": {
+         "var": "a"
+        }
+       },
+       {
+        "o": {
+         "var": "score"
+        },
+        "p": "https://example.test/affinity/schema/score",
+        "s": {
+         "var": "a"
+        }
+       }
+      ]
+     }
+    },
+    "name": "genreAffinity",
+    "parameters": [
+     {
+      "entityClass": "https://example.test/affinity/schema/Genre",
+      "name": "genre",
+      "type": "entity"
+     },
+     {
+      "default": "0.5",
+      "maximum": "1",
+      "minimum": "0",
+      "name": "minScore",
+      "operator": ">",
+      "type": "number"
+     }
+    ],
+    "presets": {},
+    "scope": {
+     "entityId": "housemate"
+    }
+   },
+   "rendered": "?member <https://example.test/affinity/schema/genreAffinity> ?a .\n?a <https://example.test/affinity/schema/target> ?genre .\n?a <https://example.test/affinity/schema/score> ?score .\nFILTER (?score > ?minScore)"
+  },
+  "packages/context-manager/tests/fixtures/graph_tier1/affinity_catalog.json#3:networkAffinity": {
+   "encoded": {
+    "absence": "no_row_or_edge",
+    "body": {
+     "sparql": {
+      "filters": [
+       {
+        "op": "GT",
+        "value": {
+         "param": "minScore"
+        },
+        "var": "score"
+       }
+      ],
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "pattern": [
+       {
+        "o": {
+         "var": "a"
+        },
+        "p": "https://example.test/affinity/schema/networkAffinity",
+        "s": {
+         "var": "member"
+        }
+       },
+       {
+        "o": {
+         "param": "network"
+        },
+        "p": "https://example.test/affinity/schema/target",
+        "s": {
+         "var": "a"
+        }
+       },
+       {
+        "o": {
+         "var": "score"
+        },
+        "p": "https://example.test/affinity/schema/score",
+        "s": {
+         "var": "a"
+        }
+       }
+      ]
+     }
+    },
+    "name": "networkAffinity",
+    "parameters": [
+     {
+      "entityClass": "https://example.test/affinity/schema/Network",
+      "name": "network",
+      "type": "entity"
+     },
+     {
+      "default": "0.5",
+      "maximum": "1",
+      "minimum": "0",
+      "name": "minScore",
+      "operator": ">",
+      "type": "number"
+     }
+    ],
+    "presets": {},
+    "scope": {
+     "entityId": "housemate"
+    }
+   },
+   "rendered": "?member <https://example.test/affinity/schema/networkAffinity> ?a .\n?a <https://example.test/affinity/schema/target> ?network .\n?a <https://example.test/affinity/schema/score> ?score .\nFILTER (?score > ?minScore)"
+  },
+  "packages/context-manager/tests/fixtures/graph_tier1/affinity_catalog.json#4:appAffinityAtLeast": {
+   "encoded": {
+    "absence": "no_row_or_edge",
+    "body": {
+     "sparql": {
+      "filters": [
+       {
+        "op": "GTE",
+        "value": {
+         "param": "minScore"
+        },
+        "var": "score"
+       }
+      ],
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "pattern": [
+       {
+        "o": {
+         "var": "a"
+        },
+        "p": "https://example.test/affinity/schema/appAffinity",
+        "s": {
+         "var": "member"
+        }
+       },
+       {
+        "o": {
+         "param": "app"
+        },
+        "p": "https://example.test/affinity/schema/target",
+        "s": {
+         "var": "a"
+        }
+       },
+       {
+        "o": {
+         "var": "score"
+        },
+        "p": "https://example.test/affinity/schema/score",
+        "s": {
+         "var": "a"
+        }
+       }
+      ]
+     }
+    },
+    "name": "appAffinityAtLeast",
+    "parameters": [
+     {
+      "entityClass": "https://example.test/affinity/schema/App",
+      "name": "app",
+      "type": "entity"
+     },
+     {
+      "default": "0.5",
+      "maximum": "1",
+      "minimum": "0",
+      "name": "minScore",
+      "operator": ">=",
+      "operatorOverride": true,
+      "type": "number"
+     }
+    ],
+    "presets": {},
+    "scope": {
+     "entityId": "housemate"
+    }
+   },
+   "rendered": "?member <https://example.test/affinity/schema/appAffinity> ?a .\n?a <https://example.test/affinity/schema/target> ?app .\n?a <https://example.test/affinity/schema/score> ?score .\nFILTER (?score >= ?minScore)"
+  },
+  "packages/metric-graph/demo/affinity/demo_catalog.json#0:appAffinity": {
+   "encoded": {
+    "absence": "no_row_or_edge",
+    "body": {
+     "sparql": {
+      "filters": [
+       {
+        "op": "GT",
+        "value": {
+         "param": "minScore"
+        },
+        "var": "score"
+       }
+      ],
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "pattern": [
+       {
+        "o": {
+         "var": "a"
+        },
+        "p": "https://example.test/affinity/schema/appAffinity",
+        "s": {
+         "var": "member"
+        }
+       },
+       {
+        "o": {
+         "param": "app"
+        },
+        "p": "https://example.test/affinity/schema/target",
+        "s": {
+         "var": "a"
+        }
+       },
+       {
+        "o": {
+         "var": "score"
+        },
+        "p": "https://example.test/affinity/schema/score",
+        "s": {
+         "var": "a"
+        }
+       }
+      ]
+     }
+    },
+    "name": "appAffinity",
+    "parameters": [
+     {
+      "entityClass": "https://example.test/affinity/schema/App",
+      "name": "app",
+      "type": "entity"
+     },
+     {
+      "default": "0.5",
+      "maximum": "1",
+      "minimum": "0",
+      "name": "minScore",
+      "operator": ">",
+      "type": "number"
+     }
+    ],
+    "presets": {},
+    "scope": {
+     "entityId": "housemate"
+    }
+   },
+   "rendered": "?member <https://example.test/affinity/schema/appAffinity> ?a .\n?a <https://example.test/affinity/schema/target> ?app .\n?a <https://example.test/affinity/schema/score> ?score .\nFILTER (?score > ?minScore)"
+  },
+  "packages/metric-graph/demo/affinity/demo_catalog.json#1:brandAffinity": {
+   "encoded": {
+    "absence": "no_row_or_edge",
+    "body": {
+     "sparql": {
+      "filters": [
+       {
+        "op": "GT",
+        "value": {
+         "param": "minScore"
+        },
+        "var": "score"
+       }
+      ],
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "pattern": [
+       {
+        "o": {
+         "var": "a"
+        },
+        "p": "https://example.test/affinity/schema/brandAffinity",
+        "s": {
+         "var": "member"
+        }
+       },
+       {
+        "o": {
+         "param": "brand"
+        },
+        "p": "https://example.test/affinity/schema/target",
+        "s": {
+         "var": "a"
+        }
+       },
+       {
+        "o": {
+         "var": "score"
+        },
+        "p": "https://example.test/affinity/schema/score",
+        "s": {
+         "var": "a"
+        }
+       }
+      ]
+     }
+    },
+    "name": "brandAffinity",
+    "parameters": [
+     {
+      "entityClass": "https://example.test/affinity/schema/Brand",
+      "name": "brand",
+      "type": "entity"
+     },
+     {
+      "default": "0.5",
+      "maximum": "1",
+      "minimum": "0",
+      "name": "minScore",
+      "operator": ">",
+      "type": "number"
+     }
+    ],
+    "presets": {},
+    "scope": {
+     "entityId": "housemate"
+    }
+   },
+   "rendered": "?member <https://example.test/affinity/schema/brandAffinity> ?a .\n?a <https://example.test/affinity/schema/target> ?brand .\n?a <https://example.test/affinity/schema/score> ?score .\nFILTER (?score > ?minScore)"
+  },
+  "packages/metric-graph/demo/affinity/demo_catalog.json#2:genreAffinity": {
+   "encoded": {
+    "absence": "no_row_or_edge",
+    "body": {
+     "sparql": {
+      "filters": [
+       {
+        "op": "GT",
+        "value": {
+         "param": "minScore"
+        },
+        "var": "score"
+       }
+      ],
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "pattern": [
+       {
+        "o": {
+         "var": "a"
+        },
+        "p": "https://example.test/affinity/schema/genreAffinity",
+        "s": {
+         "var": "member"
+        }
+       },
+       {
+        "o": {
+         "param": "genre"
+        },
+        "p": "https://example.test/affinity/schema/target",
+        "s": {
+         "var": "a"
+        }
+       },
+       {
+        "o": {
+         "var": "score"
+        },
+        "p": "https://example.test/affinity/schema/score",
+        "s": {
+         "var": "a"
+        }
+       }
+      ]
+     }
+    },
+    "name": "genreAffinity",
+    "parameters": [
+     {
+      "entityClass": "https://example.test/affinity/schema/Genre",
+      "name": "genre",
+      "type": "entity"
+     },
+     {
+      "default": "0.5",
+      "maximum": "1",
+      "minimum": "0",
+      "name": "minScore",
+      "operator": ">",
+      "type": "number"
+     }
+    ],
+    "presets": {},
+    "scope": {
+     "entityId": "housemate"
+    }
+   },
+   "rendered": "?member <https://example.test/affinity/schema/genreAffinity> ?a .\n?a <https://example.test/affinity/schema/target> ?genre .\n?a <https://example.test/affinity/schema/score> ?score .\nFILTER (?score > ?minScore)"
+  },
+  "packages/metric-graph/demo/affinity/demo_catalog.json#3:networkAffinity": {
+   "encoded": {
+    "absence": "no_row_or_edge",
+    "body": {
+     "sparql": {
+      "filters": [
+       {
+        "op": "GT",
+        "value": {
+         "param": "minScore"
+        },
+        "var": "score"
+       }
+      ],
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "pattern": [
+       {
+        "o": {
+         "var": "a"
+        },
+        "p": "https://example.test/affinity/schema/networkAffinity",
+        "s": {
+         "var": "member"
+        }
+       },
+       {
+        "o": {
+         "param": "network"
+        },
+        "p": "https://example.test/affinity/schema/target",
+        "s": {
+         "var": "a"
+        }
+       },
+       {
+        "o": {
+         "var": "score"
+        },
+        "p": "https://example.test/affinity/schema/score",
+        "s": {
+         "var": "a"
+        }
+       }
+      ]
+     }
+    },
+    "name": "networkAffinity",
+    "parameters": [
+     {
+      "entityClass": "https://example.test/affinity/schema/Network",
+      "name": "network",
+      "type": "entity"
+     },
+     {
+      "default": "0.5",
+      "maximum": "1",
+      "minimum": "0",
+      "name": "minScore",
+      "operator": ">",
+      "type": "number"
+     }
+    ],
+    "presets": {},
+    "scope": {
+     "entityId": "housemate"
+    }
+   },
+   "rendered": "?member <https://example.test/affinity/schema/networkAffinity> ?a .\n?a <https://example.test/affinity/schema/target> ?network .\n?a <https://example.test/affinity/schema/score> ?score .\nFILTER (?score > ?minScore)"
+  },
+  "packages/metric-graph/demo/affinity/demo_catalog.json#4:appAffinityAtLeast": {
+   "encoded": {
+    "absence": "no_row_or_edge",
+    "body": {
+     "sparql": {
+      "filters": [
+       {
+        "op": "GTE",
+        "value": {
+         "param": "minScore"
+        },
+        "var": "score"
+       }
+      ],
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "pattern": [
+       {
+        "o": {
+         "var": "a"
+        },
+        "p": "https://example.test/affinity/schema/appAffinity",
+        "s": {
+         "var": "member"
+        }
+       },
+       {
+        "o": {
+         "param": "app"
+        },
+        "p": "https://example.test/affinity/schema/target",
+        "s": {
+         "var": "a"
+        }
+       },
+       {
+        "o": {
+         "var": "score"
+        },
+        "p": "https://example.test/affinity/schema/score",
+        "s": {
+         "var": "a"
+        }
+       }
+      ]
+     }
+    },
+    "name": "appAffinityAtLeast",
+    "parameters": [
+     {
+      "entityClass": "https://example.test/affinity/schema/App",
+      "name": "app",
+      "type": "entity"
+     },
+     {
+      "default": "0.5",
+      "maximum": "1",
+      "minimum": "0",
+      "name": "minScore",
+      "operator": ">=",
+      "operatorOverride": true,
+      "type": "number"
+     }
+    ],
+    "presets": {},
+    "scope": {
+     "entityId": "housemate"
+    }
+   },
+   "rendered": "?member <https://example.test/affinity/schema/appAffinity> ?a .\n?a <https://example.test/affinity/schema/target> ?app .\n?a <https://example.test/affinity/schema/score> ?score .\nFILTER (?score >= ?minScore)"
+  },
+  "packages/metric-service/tests/unit/fixtures/affinity_demo/demo_catalog.json#0:appAffinity": {
+   "encoded": {
+    "absence": "no_row_or_edge",
+    "body": {
+     "sparql": {
+      "filters": [
+       {
+        "op": "GT",
+        "value": {
+         "param": "minScore"
+        },
+        "var": "score"
+       }
+      ],
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "pattern": [
+       {
+        "o": {
+         "var": "a"
+        },
+        "p": "https://example.test/affinity/schema/appAffinity",
+        "s": {
+         "var": "member"
+        }
+       },
+       {
+        "o": {
+         "param": "app"
+        },
+        "p": "https://example.test/affinity/schema/target",
+        "s": {
+         "var": "a"
+        }
+       },
+       {
+        "o": {
+         "var": "score"
+        },
+        "p": "https://example.test/affinity/schema/score",
+        "s": {
+         "var": "a"
+        }
+       }
+      ]
+     }
+    },
+    "name": "appAffinity",
+    "parameters": [
+     {
+      "allowedValues": [
+       "https://example.test/affinity/id/app/shortclips",
+       "https://example.test/affinity/id/app/streamflix",
+       "https://example.test/affinity/id/app/youtube",
+       "https://example.test/affinity/id/app/youtube_tv"
+      ],
+      "entityClass": "https://example.test/affinity/schema/App",
+      "name": "app",
+      "type": "entity"
+     },
+     {
+      "default": "0.5",
+      "maximum": "1",
+      "minimum": "0",
+      "name": "minScore",
+      "operator": ">",
+      "type": "number"
+     }
+    ],
+    "presets": {},
+    "scope": {
+     "entityId": "housemate"
+    }
+   },
+   "rendered": "?member <https://example.test/affinity/schema/appAffinity> ?a .\n?a <https://example.test/affinity/schema/target> ?app .\n?a <https://example.test/affinity/schema/score> ?score .\nFILTER (?score > ?minScore)"
+  },
+  "packages/metric-service/tests/unit/fixtures/affinity_demo/demo_catalog.json#1:brandAffinity": {
+   "encoded": {
+    "absence": "no_row_or_edge",
+    "body": {
+     "sparql": {
+      "filters": [
+       {
+        "op": "GT",
+        "value": {
+         "param": "minScore"
+        },
+        "var": "score"
+       }
+      ],
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "pattern": [
+       {
+        "o": {
+         "var": "a"
+        },
+        "p": "https://example.test/affinity/schema/brandAffinity",
+        "s": {
+         "var": "member"
+        }
+       },
+       {
+        "o": {
+         "param": "brand"
+        },
+        "p": "https://example.test/affinity/schema/target",
+        "s": {
+         "var": "a"
+        }
+       },
+       {
+        "o": {
+         "var": "score"
+        },
+        "p": "https://example.test/affinity/schema/score",
+        "s": {
+         "var": "a"
+        }
+       }
+      ]
+     }
+    },
+    "name": "brandAffinity",
+    "parameters": [
+     {
+      "allowedValues": [
+       "https://example.test/affinity/id/brand/chatgpt_ad",
+       "https://example.test/affinity/id/brand/citycars",
+       "https://example.test/affinity/id/brand/runfast_shoes"
+      ],
+      "entityClass": "https://example.test/affinity/schema/Brand",
+      "name": "brand",
+      "type": "entity"
+     },
+     {
+      "default": "0.5",
+      "maximum": "1",
+      "minimum": "0",
+      "name": "minScore",
+      "operator": ">",
+      "type": "number"
+     }
+    ],
+    "presets": {},
+    "scope": {
+     "entityId": "housemate"
+    }
+   },
+   "rendered": "?member <https://example.test/affinity/schema/brandAffinity> ?a .\n?a <https://example.test/affinity/schema/target> ?brand .\n?a <https://example.test/affinity/schema/score> ?score .\nFILTER (?score > ?minScore)"
+  },
+  "packages/metric-service/tests/unit/fixtures/affinity_demo/demo_catalog.json#2:genreAffinity": {
+   "encoded": {
+    "absence": "no_row_or_edge",
+    "body": {
+     "sparql": {
+      "filters": [
+       {
+        "op": "GT",
+        "value": {
+         "param": "minScore"
+        },
+        "var": "score"
+       }
+      ],
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "pattern": [
+       {
+        "o": {
+         "var": "a"
+        },
+        "p": "https://example.test/affinity/schema/genreAffinity",
+        "s": {
+         "var": "member"
+        }
+       },
+       {
+        "o": {
+         "param": "genre"
+        },
+        "p": "https://example.test/affinity/schema/target",
+        "s": {
+         "var": "a"
+        }
+       },
+       {
+        "o": {
+         "var": "score"
+        },
+        "p": "https://example.test/affinity/schema/score",
+        "s": {
+         "var": "a"
+        }
+       }
+      ]
+     }
+    },
+    "name": "genreAffinity",
+    "parameters": [
+     {
+      "allowedValues": [
+       "https://example.test/affinity/id/genre/comedy",
+       "https://example.test/affinity/id/genre/drama",
+       "https://example.test/affinity/id/genre/news",
+       "https://example.test/affinity/id/genre/sports"
+      ],
+      "entityClass": "https://example.test/affinity/schema/Genre",
+      "name": "genre",
+      "type": "entity"
+     },
+     {
+      "default": "0.5",
+      "maximum": "1",
+      "minimum": "0",
+      "name": "minScore",
+      "operator": ">",
+      "type": "number"
+     }
+    ],
+    "presets": {},
+    "scope": {
+     "entityId": "housemate"
+    }
+   },
+   "rendered": "?member <https://example.test/affinity/schema/genreAffinity> ?a .\n?a <https://example.test/affinity/schema/target> ?genre .\n?a <https://example.test/affinity/schema/score> ?score .\nFILTER (?score > ?minScore)"
+  },
+  "packages/metric-service/tests/unit/fixtures/affinity_demo/demo_catalog.json#3:networkAffinity": {
+   "encoded": {
+    "absence": "no_row_or_edge",
+    "body": {
+     "sparql": {
+      "filters": [
+       {
+        "op": "GT",
+        "value": {
+         "param": "minScore"
+        },
+        "var": "score"
+       }
+      ],
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "pattern": [
+       {
+        "o": {
+         "var": "a"
+        },
+        "p": "https://example.test/affinity/schema/networkAffinity",
+        "s": {
+         "var": "member"
+        }
+       },
+       {
+        "o": {
+         "param": "network"
+        },
+        "p": "https://example.test/affinity/schema/target",
+        "s": {
+         "var": "a"
+        }
+       },
+       {
+        "o": {
+         "var": "score"
+        },
+        "p": "https://example.test/affinity/schema/score",
+        "s": {
+         "var": "a"
+        }
+       }
+      ]
+     }
+    },
+    "name": "networkAffinity",
+    "parameters": [
+     {
+      "allowedValues": [
+       "https://example.test/affinity/id/network/dramahouse",
+       "https://example.test/affinity/id/network/newsone",
+       "https://example.test/affinity/id/network/sportsnet"
+      ],
+      "entityClass": "https://example.test/affinity/schema/Network",
+      "name": "network",
+      "type": "entity"
+     },
+     {
+      "default": "0.5",
+      "maximum": "1",
+      "minimum": "0",
+      "name": "minScore",
+      "operator": ">",
+      "type": "number"
+     }
+    ],
+    "presets": {},
+    "scope": {
+     "entityId": "housemate"
+    }
+   },
+   "rendered": "?member <https://example.test/affinity/schema/networkAffinity> ?a .\n?a <https://example.test/affinity/schema/target> ?network .\n?a <https://example.test/affinity/schema/score> ?score .\nFILTER (?score > ?minScore)"
+  },
+  "packages/metric-service/tests/unit/fixtures/client_contract/panel_catalog.json#0:appAffinity": {
+   "encoded": {
+    "absence": "no_row_or_edge",
+    "body": {
+     "sparql": {
+      "filters": [
+       {
+        "op": "GT",
+        "value": {
+         "param": "minScore"
+        },
+        "var": "score"
+       }
+      ],
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "pattern": [
+       {
+        "o": {
+         "var": "a"
+        },
+        "p": "https://example.test/affinity/schema/appAffinity",
+        "s": {
+         "var": "member"
+        }
+       },
+       {
+        "o": {
+         "param": "app"
+        },
+        "p": "https://example.test/affinity/schema/target",
+        "s": {
+         "var": "a"
+        }
+       },
+       {
+        "o": {
+         "var": "score"
+        },
+        "p": "https://example.test/affinity/schema/score",
+        "s": {
+         "var": "a"
+        }
+       }
+      ]
+     }
+    },
+    "name": "appAffinity",
+    "parameters": [
+     {
+      "entityClass": "https://example.test/affinity/schema/App",
+      "name": "app",
+      "type": "entity"
+     },
+     {
+      "default": "0.5",
+      "maximum": "1",
+      "minimum": "0",
+      "name": "minScore",
+      "operator": ">",
+      "type": "number"
+     }
+    ],
+    "presets": {},
+    "scope": {
+     "entityId": "housemate"
+    }
+   },
+   "rendered": "?member <https://example.test/affinity/schema/appAffinity> ?a .\n?a <https://example.test/affinity/schema/target> ?app .\n?a <https://example.test/affinity/schema/score> ?score .\nFILTER (?score > ?minScore)"
+  },
+  "packages/metric-service/tests/unit/fixtures/client_contract/panel_catalog.json#1:brandAffinity": {
+   "encoded": {
+    "absence": "no_row_or_edge",
+    "body": {
+     "sparql": {
+      "filters": [
+       {
+        "op": "GT",
+        "value": {
+         "param": "minScore"
+        },
+        "var": "score"
+       }
+      ],
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "pattern": [
+       {
+        "o": {
+         "var": "a"
+        },
+        "p": "https://example.test/affinity/schema/brandAffinity",
+        "s": {
+         "var": "member"
+        }
+       },
+       {
+        "o": {
+         "param": "brand"
+        },
+        "p": "https://example.test/affinity/schema/target",
+        "s": {
+         "var": "a"
+        }
+       },
+       {
+        "o": {
+         "var": "score"
+        },
+        "p": "https://example.test/affinity/schema/score",
+        "s": {
+         "var": "a"
+        }
+       }
+      ]
+     }
+    },
+    "name": "brandAffinity",
+    "parameters": [
+     {
+      "entityClass": "https://example.test/affinity/schema/Brand",
+      "name": "brand",
+      "type": "entity"
+     },
+     {
+      "default": "0.5",
+      "maximum": "1",
+      "minimum": "0",
+      "name": "minScore",
+      "operator": ">",
+      "type": "number"
+     }
+    ],
+    "presets": {},
+    "scope": {
+     "entityId": "housemate"
+    }
+   },
+   "rendered": "?member <https://example.test/affinity/schema/brandAffinity> ?a .\n?a <https://example.test/affinity/schema/target> ?brand .\n?a <https://example.test/affinity/schema/score> ?score .\nFILTER (?score > ?minScore)"
+  },
+  "packages/metric-service/tests/unit/fixtures/client_contract/panel_catalog.json#2:genreAffinity": {
+   "encoded": {
+    "absence": "no_row_or_edge",
+    "body": {
+     "sparql": {
+      "filters": [
+       {
+        "op": "GT",
+        "value": {
+         "param": "minScore"
+        },
+        "var": "score"
+       }
+      ],
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "pattern": [
+       {
+        "o": {
+         "var": "a"
+        },
+        "p": "https://example.test/affinity/schema/genreAffinity",
+        "s": {
+         "var": "member"
+        }
+       },
+       {
+        "o": {
+         "param": "genre"
+        },
+        "p": "https://example.test/affinity/schema/target",
+        "s": {
+         "var": "a"
+        }
+       },
+       {
+        "o": {
+         "var": "score"
+        },
+        "p": "https://example.test/affinity/schema/score",
+        "s": {
+         "var": "a"
+        }
+       }
+      ]
+     }
+    },
+    "name": "genreAffinity",
+    "parameters": [
+     {
+      "entityClass": "https://example.test/affinity/schema/Genre",
+      "name": "genre",
+      "type": "entity"
+     },
+     {
+      "default": "0.5",
+      "maximum": "1",
+      "minimum": "0",
+      "name": "minScore",
+      "operator": ">",
+      "type": "number"
+     }
+    ],
+    "presets": {},
+    "scope": {
+     "entityId": "housemate"
+    }
+   },
+   "rendered": "?member <https://example.test/affinity/schema/genreAffinity> ?a .\n?a <https://example.test/affinity/schema/target> ?genre .\n?a <https://example.test/affinity/schema/score> ?score .\nFILTER (?score > ?minScore)"
+  },
+  "packages/metric-service/tests/unit/fixtures/client_contract/panel_catalog.json#3:networkAffinity": {
+   "encoded": {
+    "absence": "no_row_or_edge",
+    "body": {
+     "sparql": {
+      "filters": [
+       {
+        "op": "GT",
+        "value": {
+         "param": "minScore"
+        },
+        "var": "score"
+       }
+      ],
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "pattern": [
+       {
+        "o": {
+         "var": "a"
+        },
+        "p": "https://example.test/affinity/schema/networkAffinity",
+        "s": {
+         "var": "member"
+        }
+       },
+       {
+        "o": {
+         "param": "network"
+        },
+        "p": "https://example.test/affinity/schema/target",
+        "s": {
+         "var": "a"
+        }
+       },
+       {
+        "o": {
+         "var": "score"
+        },
+        "p": "https://example.test/affinity/schema/score",
+        "s": {
+         "var": "a"
+        }
+       }
+      ]
+     }
+    },
+    "name": "networkAffinity",
+    "parameters": [
+     {
+      "entityClass": "https://example.test/affinity/schema/Network",
+      "name": "network",
+      "type": "entity"
+     },
+     {
+      "default": "0.5",
+      "maximum": "1",
+      "minimum": "0",
+      "name": "minScore",
+      "operator": ">",
+      "type": "number"
+     }
+    ],
+    "presets": {},
+    "scope": {
+     "entityId": "housemate"
+    }
+   },
+   "rendered": "?member <https://example.test/affinity/schema/networkAffinity> ?a .\n?a <https://example.test/affinity/schema/target> ?network .\n?a <https://example.test/affinity/schema/score> ?score .\nFILTER (?score > ?minScore)"
+  },
+  "packages/metric-service/tests/unit/fixtures/tv_demo/demo_catalog.json#0:watched_genre": {
+   "encoded": {
+    "absence": "no_row_or_edge",
+    "body": {
+     "sparql": {
+      "filters": [
+       {
+        "op": "GTE",
+        "value": {
+         "param": "minMinutes"
+        },
+        "var": "minutes"
+       }
+      ],
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "pattern": [
+       {
+        "o": {
+         "var": "event"
+        },
+        "p": "https://example.test/tv/schema/watched",
+        "s": {
+         "var": "member"
+        }
+       },
+       {
+        "o": {
+         "var": "show"
+        },
+        "p": "https://example.test/tv/schema/content",
+        "s": {
+         "var": "event"
+        }
+       },
+       {
+        "o": {
+         "param": "genre"
+        },
+        "p": "https://example.test/tv/schema/genre",
+        "s": {
+         "var": "show"
+        }
+       },
+       {
+        "o": {
+         "var": "minutes"
+        },
+        "p": "https://example.test/tv/schema/minutes",
+        "s": {
+         "var": "event"
+        }
+       }
+      ]
+     }
+    },
+    "name": "watched_genre",
+    "parameters": [
+     {
+      "allowedValues": [
+       "https://example.test/tv/id/genre/cooking",
+       "https://example.test/tv/id/genre/drama",
+       "https://example.test/tv/id/genre/sports"
+      ],
+      "entityClass": "https://example.test/tv/schema/Genre",
+      "name": "genre",
+      "type": "entity"
+     },
+     {
+      "default": "30",
+      "maximum": "600",
+      "minimum": "0",
+      "name": "minMinutes",
+      "operator": ">=",
+      "operatorOverride": true,
+      "type": "number"
+     }
+    ],
+    "presets": {
+     "heavy viewers": {
+      "minMinutes": "120"
+     }
+    },
+    "scope": {
+     "entityId": "housemate"
+    }
+   },
+   "rendered": "?member <https://example.test/tv/schema/watched> ?event .\n?event <https://example.test/tv/schema/content> ?show .\n?show <https://example.test/tv/schema/genre> ?genre .\n?event <https://example.test/tv/schema/minutes> ?minutes .\nFILTER (?minutes >= ?minMinutes)"
+  },
+  "tests/unit/fixtures/evaluate-graph-metric-call.json#0:appAffinity": {
+   "message": "schema_validation: segment is missing ['body']",
+   "refused": "schema_validation"
+  },
+  "tests/unit/fixtures/graph-segment-create-body.json#0:streamflixFan": {
+   "encoded": {
+    "absence": "no_row_or_edge",
+    "body": {
+     "sparql": {
+      "filters": [
+       {
+        "op": "GT",
+        "value": {
+         "param": "minScore"
+        },
+        "var": "score"
+       }
+      ],
+      "languageVersion": "1.1",
+      "memberVariable": "member",
+      "pattern": [
+       {
+        "o": {
+         "var": "a"
+        },
+        "p": "https://example.test/affinity/schema/appAffinity",
+        "s": {
+         "var": "member"
+        }
+       },
+       {
+        "o": {
+         "iri": "https://example.test/affinity/id/app/streamflix"
+        },
+        "p": "https://example.test/affinity/schema/target",
+        "s": {
+         "var": "a"
+        }
+       },
+       {
+        "o": {
+         "var": "score"
+        },
+        "p": "https://example.test/affinity/schema/score",
+        "s": {
+         "var": "a"
+        }
+       }
+      ]
+     }
+    },
+    "description": "Housemates with a streamflix app affinity.",
+    "name": "streamflixFan",
+    "parameters": [
+     {
+      "default": "0.5",
+      "maximum": "1",
+      "minimum": "0",
+      "name": "minScore",
+      "operator": ">",
+      "type": "number"
+     }
+    ],
+    "presets": {},
+    "scope": {
+     "entityId": "housemate"
+    }
+   },
+   "rendered": "?member <https://example.test/affinity/schema/appAffinity> ?a .\n?a <https://example.test/affinity/schema/target> <https://example.test/affinity/id/app/streamflix> .\n?a <https://example.test/affinity/schema/score> ?score .\nFILTER (?score > ?minScore)"
+  }
+ }
+}

@@ -12,14 +12,17 @@ from __future__ import annotations
 import io
 import json
 import re
+import time
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError
 
 import boto3
 import pytest
-from coa_common import idempotency
+from coa_common import idempotency, metric_grant_read
 from moto import mock_aws
 
 pytestmark = pytest.mark.unit
@@ -29,6 +32,18 @@ pytestmark = pytest.mark.unit
 def _set_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ONTOLOGY_ENGINE_ENDPOINT", "http://ontology-engine.ns:8001")
     monkeypatch.setenv("ALLOWED_ORIGIN", "https://app.example.com")
+
+
+_GRANT = {"resourceId": "11111111-1111-4111-8111-111111111111", "role": "ontology-steward"}
+
+
+@pytest.fixture(autouse=True)
+def grant(monkeypatch: pytest.MonkeyPatch) -> dict:
+    """The caller's grant, which the proxy reads on a message before it forwards it; it declares no allowedMetrics."""
+    item = dict(_GRANT)
+    monkeypatch.setenv("RRM_TABLE_NAME", "rrm-test")
+    monkeypatch.setattr(metric_grant_read, "_dao", lambda table: SimpleNamespace(query_all=lambda params: [item]))
+    return item
 
 
 @pytest.fixture
@@ -76,7 +91,8 @@ def _induce_event(body: dict, *, method: str = "POST") -> dict:
         "pathParameters": {"namespaceId": "11111111-1111-4111-8111-111111111111"},
         "queryStringParameters": None,
         "headers": {"Content-Type": "application/json"},
-        "requestContext": {"authorizer": {"principalId": "steward@example.com"}},
+        # A caller as API Gateway passes it: a message reads the caller's grant before it is forwarded.
+        "requestContext": {"authorizer": {"principalId": "steward@example.com", "userId": "steward@example.com"}},
         "body": json.dumps(body),
     }
 
@@ -172,6 +188,190 @@ def test_wrapped_post_retry_forwards_once_and_replays(mod, idem_table: None, res
     assert (second["statusCode"], second["body"]) == (first["statusCode"], first["body"])
     urlopen.assert_called_once()
     assert "clientToken" not in json.loads(urlopen.call_args.args[0].data)
+
+
+def test_a_retried_message_of_a_caller_who_may_not_see_the_governed_metrics_is_forwarded_once_and_marked(
+    mod, idem_table: None, grant: dict
+) -> None:
+    grant["allowedMetrics"] = ["revenue"]
+    resource = "/namespaces/{namespaceId}/proposals/{proposalId}/studio/messages"
+    body = {"clientToken": "retry-1", "text": "Check the draft", "selection": []}
+    with patch("urllib.request.urlopen", return_value=_ok(b'{"turnId": "t-1", "seq": 1}')) as urlopen:
+        first = mod.handler(_event_for(resource, body), None)
+        second = mod.handler(_event_for(resource, body), None)
+
+    assert (second["statusCode"], second["body"]) == (first["statusCode"], first["body"])
+    urlopen.assert_called_once()
+    assert urlopen.call_args.args[0].get_header("X-coa-governed-metrics") == "hidden"
+
+
+def test_a_message_token_retried_after_the_caller_s_metric_visibility_changed_is_409(
+    mod, idem_table: None, grant: dict
+) -> None:
+    """A message's turn reads the governed metrics as its caller then could, so a retry after that changed, either
+    way, is not answered with that turn."""
+    resource = "/namespaces/{namespaceId}/proposals/{proposalId}/studio/messages"
+    body = {"text": "Check the draft", "selection": []}
+    with patch("urllib.request.urlopen", return_value=_ok(b'{"turnId": "t-1", "seq": 1}')) as urlopen:
+        shown = mod.handler(_event_for(resource, {**body, "clientToken": "retry-1"}), None)
+        grant["allowedMetrics"] = ["revenue"]
+        narrowed = mod.handler(_event_for(resource, {**body, "clientToken": "retry-1"}), None)
+        hidden = mod.handler(_event_for(resource, {**body, "clientToken": "retry-2"}), None)
+        del grant["allowedMetrics"]
+        widened = mod.handler(_event_for(resource, {**body, "clientToken": "retry-2"}), None)
+
+    assert (shown["statusCode"], hidden["statusCode"]) == (202, 202)
+    assert (narrowed["statusCode"], widened["statusCode"]) == (409, 409)
+    assert urlopen.call_count == 2
+
+
+_MESSAGES = "/namespaces/{namespaceId}/proposals/{proposalId}/studio/messages"
+
+
+# What the proxy at commit 9adc6fa7a, the release before this one, fingerprinted for each request below (the body
+# without its clientToken, and the path parameters) and the fingerprint it stored; it marked no caller's token.
+# Fixed here rather than computed, so that a change to how fingerprints are computed cannot make the old records
+# match by changing on both sides.
+_EARLIER_RECORDS = {
+    "SendStudioMessage": (
+        {"text": "Check the draft", "selection": []},
+        {"namespaceId": "11111111-1111-4111-8111-111111111111", "proposalId": "p-1"},
+        "80f74b6e49fdd3c85dd0044cd03bbdf40a76dfb2650432436b65f20dc7b396fd",
+    ),
+    "StartInduction": (
+        {"dataSourceIds": ["ds-1"]},
+        {"namespaceId": "11111111-1111-4111-8111-111111111111"},
+        "dc64f09badc8c9c4923484ccb4fab415f710c59c9fc483f7f7761a761d8b9142",
+    ),
+}
+
+
+def _record_as_before(resource: str, operation: str, body: dict) -> None:
+    """Store the completed record the proxy of the earlier release left for this token, as that proxy stored it."""
+    event = _event_for(resource, body)
+    fingerprinted_body, fingerprinted_path, fingerprint = _EARLIER_RECORDS[operation]
+    assert {name: value for name, value in body.items() if name != "clientToken"} == fingerprinted_body
+    assert event["pathParameters"] == fingerprinted_path
+    key = idempotency.record_key(
+        operation=operation,
+        principal=idempotency.get_caller_identity(event),
+        scope=event["pathParameters"]["namespaceId"],
+        token=body["clientToken"],
+    )
+    now = int(time.time())
+    boto3.resource("dynamodb", region_name="us-east-1").Table("test-idempotency").put_item(
+        Item={
+            "PK": key,
+            "operation": operation,
+            "status": idempotency.STATUS_COMPLETED,
+            "fingerprint": fingerprint,
+            "created_at": now,
+            "ttl": now + idempotency.RECORD_TTL_SECONDS,
+            "status_code": 202,
+            "headers": {},
+            "body": json.dumps({"turnId": "t-0", "seq": 1}),
+        }
+    )
+
+
+def test_a_message_token_recorded_before_is_replayed_to_a_caller_who_sees_the_governed_metrics(
+    mod, idem_table: None
+) -> None:
+    """The message turns of earlier releases always ran with the governed metrics visible, so their records match a
+    caller who sees them."""
+    body = {"clientToken": "retry-1", "text": "Check the draft", "selection": []}
+    _record_as_before(_MESSAGES, "SendStudioMessage", body)
+    with patch("urllib.request.urlopen") as urlopen:
+        retried = mod.handler(_event_for(_MESSAGES, body), None)
+
+    assert (retried["statusCode"], json.loads(retried["body"])) == (202, {"turnId": "t-0", "seq": 1})
+    urlopen.assert_not_called()
+
+
+def test_a_message_token_recorded_before_is_409_for_a_caller_whose_grant_hides_the_governed_metrics(
+    mod, idem_table: None, grant: dict
+) -> None:
+    body = {"clientToken": "retry-1", "text": "Check the draft", "selection": []}
+    _record_as_before(_MESSAGES, "SendStudioMessage", body)
+    grant["allowedMetrics"] = ["revenue"]
+    with patch("urllib.request.urlopen") as urlopen:
+        retried = mod.handler(_event_for(_MESSAGES, body), None)
+
+    assert retried["statusCode"] == 409
+    urlopen.assert_not_called()
+
+
+def test_a_message_whose_metric_visibility_was_not_decided_counts_as_hidden(
+    mod, idem_table: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a grant read as not hiding the governed metrics shows them: the message goes as a hidden caller's, and a
+    retry matches neither a record of an earlier release nor one of a caller who sees them."""
+    body = {"clientToken": "retry-1", "text": "Check the draft", "selection": []}
+    _record_as_before(_MESSAGES, "SendStudioMessage", body)
+    with patch("urllib.request.urlopen", return_value=_ok(b'{"turnId": "t-1", "seq": 1}')) as urlopen:
+        shown = mod.handler(_event_for(_MESSAGES, {**body, "clientToken": "retry-2"}), None)
+        monkeypatch.setattr(mod, "_governed_visibility", lambda event: (None, None))
+        before = mod.handler(_event_for(_MESSAGES, body), None)
+        after_shown = mod.handler(_event_for(_MESSAGES, {**body, "clientToken": "retry-2"}), None)
+        undecided = mod.handler(_event_for(_MESSAGES, {**body, "clientToken": "retry-3"}), None)
+
+    assert (shown["statusCode"], undecided["statusCode"]) == (202, 202)
+    assert (before["statusCode"], after_shown["statusCode"]) == (409, 409)
+    assert urlopen.call_count == 2
+    assert urlopen.call_args.args[0].get_header("X-coa-governed-metrics") == "hidden"
+
+
+def test_a_message_token_recorded_with_the_hidden_metrics_is_replayed_only_while_they_stay_hidden(
+    mod: Any, idem_table: None, grant: dict
+) -> None:
+    """The record a message of a caller whose grant hides the governed metrics leaves (its fingerprint carries that
+    visibility): the same caller's retry is replayed, and a retry once the grant shows the metrics is refused."""
+    resource = "/namespaces/{namespaceId}/proposals/{proposalId}/studio/messages"
+    body = {"clientToken": "retry-1", "text": "Check the draft", "selection": []}
+    event = _event_for(resource, body)
+    now = int(time.time())
+    boto3.resource("dynamodb", region_name="us-east-1").Table("test-idempotency").put_item(
+        Item={
+            "PK": idempotency.record_key(
+                operation="SendStudioMessage",
+                principal=idempotency.get_caller_identity(event),
+                scope=event["pathParameters"]["namespaceId"],
+                token="retry-1",
+            ),
+            "operation": "SendStudioMessage",
+            "status": idempotency.STATUS_COMPLETED,
+            # The body without its clientToken and the path above, with {"governedMetrics": "hidden"} as the
+            # replay context.
+            "fingerprint": "f1a4b38da763b6b18aaa5e16ebcb2f21e8e26e6378c83686578a8b175b80ccd4",
+            "created_at": now,
+            "ttl": now + idempotency.RECORD_TTL_SECONDS,
+            "status_code": 202,
+            "headers": {},
+            "body": json.dumps({"turnId": "t-0", "seq": 1}),
+        }
+    )
+    grant["allowedMetrics"] = ["revenue"]
+    with patch("urllib.request.urlopen") as urlopen:
+        hidden = mod.handler(_event_for(resource, body), None)
+        del grant["allowedMetrics"]
+        shown = mod.handler(_event_for(resource, body), None)
+
+    assert (hidden["statusCode"], json.loads(hidden["body"])) == (202, {"turnId": "t-0", "seq": 1})
+    assert shown["statusCode"] == 409
+    urlopen.assert_not_called()
+
+
+def test_a_token_of_another_post_recorded_before_is_still_replayed(mod, idem_table: None) -> None:
+    """Only a message marks the token of a caller whose grant hides the governed metrics; the other posts match as
+    before."""
+    resource = "/namespaces/{namespaceId}/induce"
+    body = {"clientToken": "retry-1", "dataSourceIds": ["ds-1"]}
+    _record_as_before(resource, "StartInduction", body)
+    with patch("urllib.request.urlopen") as urlopen:
+        retried = mod.handler(_event_for(resource, body), None)
+
+    assert (retried["statusCode"], json.loads(retried["body"])) == (202, {"turnId": "t-0", "seq": 1})
+    urlopen.assert_not_called()
 
 
 def test_token_reused_for_another_proposal_is_409(mod, idem_table: None) -> None:

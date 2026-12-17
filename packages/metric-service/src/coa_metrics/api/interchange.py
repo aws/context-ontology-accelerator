@@ -519,8 +519,14 @@ def _resolved(resolver: Resolver, namespace: str, text: str) -> str:
         raise _Refused(400, {"code": "invalid_shape", "message": "the document is unreadable"}) from exc
 
 
-def _registered_items(namespace: str, wanted: set[str], *, single: bool = False) -> dict[str, dict[str, Any]]:
-    """The registry rows of the sources the document names; 404 for an unknown namespace or source."""
+def _registered_items(
+    namespace: str, wanted: set[str], *, single: bool = False, approved: bool = True
+) -> dict[str, dict[str, Any]]:
+    """The registry rows of the sources the document names; 404 for an unknown namespace or source.
+
+    ``approved=False`` leaves the approval check to the caller (the governed-documents import runs it after the
+    import's own shape checks, as ``governed_tables.write_refusal``).
+    """
     try:
         exists, items = evaluate_metrics.run_sync(_registered(namespace, wanted))
     except Exception as exc:
@@ -536,6 +542,8 @@ def _registered_items(namespace: str, wanted: set[str], *, single: bool = False)
             else f"sources {missing} are not registered in namespace {namespace!r}"
         )
         raise _Refused(404, {"message": message})
+    if not approved:
+        return items
     unapproved = [
         refusal
         for source_id, item in sorted(items.items())

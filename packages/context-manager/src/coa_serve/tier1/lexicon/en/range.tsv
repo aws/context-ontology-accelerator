@@ -3,6 +3,8 @@
 #   between: <phrase> N <and> M   ("between 18 and 34"; the separator is the 'between_and' row)
 #   span:    N <phrase> M         ("18 to 34")
 #   exact:   N <phrase> | <phrase> N  ("25 exactly", "exactly 25")
+#   postfix: N [noun] <phrase>      ("3 or more", "3 people or fewer")
+#   prefix:  <phrase> N             ("fewer than 3", "up to 3"); read only by the model-path check, which fails closed
 bound	over	gt
 bound	above	gt
 bound	under	lt
@@ -15,3 +17,41 @@ between	between
 between_and	and
 span	to
 exact	exactly
+postfix	or more	gte
+postfix	or over	gte
+postfix	or above	gte
+postfix	and above	gte
+postfix	and up	gte
+postfix	and over	gte
+postfix	or fewer	lte
+postfix	or less	lte
+postfix	or under	lte
+postfix	or below	lte
+postfix	and below	lte
+postfix	and under	lte
+prefix	fewer than	lt
+prefix	up to	lte
+prefix	no more than	lte
+prefix	no fewer than	gte
+prefix	no less than	gte
+prefix	a minimum of	gte
+prefix	a maximum of	lte
+prefix	older than	gt
+prefix	younger than	lt
+prefix	greater than	gt
+prefix	larger than	gt
+prefix	smaller than	lt
+prefix	higher than	gt
+prefix	lower than	lt
+postfix	at least	gte
+postfix	at most	lte
+postfix	or older	gte
+postfix	and older	gte
+postfix	or younger	lte
+postfix	and younger	lte
+postfix	or greater	gte
+postfix	or larger	gte
+postfix	or smaller	lte
+postfix	or higher	gte
+postfix	or lower	lte
+postfix	plus	gte

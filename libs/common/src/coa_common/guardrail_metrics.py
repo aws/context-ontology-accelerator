@@ -7,7 +7,7 @@ One helper for every site that decides a guardrail outcome.
 Emits three metrics under ``COA/Guardrails``:
 
 * ``GuardrailInvocations`` (Count) — every decision, whatever the outcome. Carries the
-  ``Decision`` dimension, so ALLOW/ANONYMIZED/BLOCK/UNKNOWN/MODEL_FILTERED are separable.
+  ``Decision`` dimension, so ALLOW/ANONYMIZED/BLOCK/UNKNOWN/MODEL_FILTERED/ERROR are separable.
 * ``GuardrailBlocked`` (Count) — 1 only when the guardrail intervened with a **confirmed**
   block. Never incremented for an unconfirmed suppression: see ``GuardrailUnknown``.
 * ``GuardrailUnknown`` (Count) — 1 when the guardrail intervened but the outcome could not
@@ -80,12 +80,16 @@ DECISION_UNKNOWN = "UNKNOWN"
 # Bedrock Guardrail policy action at all — kept distinct so a native model refusal
 # is never read as a guardrail block, nor (as before) as an ALLOW.
 DECISION_MODEL_FILTERED = "MODEL_FILTERED"
+# A screen that failed open (the Ontology designer's tool screens): the text went on unscreened.
+DECISION_ERROR = "ERROR"
 
-# Guardrail policy key → (items key, reported filter_type). Mirrors
-# ``guardrail_screener.GUARDRAIL_POLICY_PATHS``, deliberately re-declared rather
-# than imported: the screener imports this module, so importing it back would
-# be circular. Word filters are grouped under CONTENT — like content filters
-# they reject the text outright, unlike PII which may merely anonymize.
+# Guardrail policy key → (items key, reported filter_type). Must equal
+# ``coa_serve.clients.bedrock._GUARDRAIL_POLICY_PATHS``; a superset of
+# ``guardrail_screener.GUARDRAIL_POLICY_PATHS``, which lacks the grounding path.
+# Re-declared rather than imported: the screener imports this module, so
+# importing it back would be circular. Word filters are grouped under CONTENT:
+# like content filters they reject the text outright, unlike PII which may
+# merely anonymize.
 _POLICY_FILTER_TYPES: list[tuple[str, str, str]] = [
     ("topicPolicy", "topics", "TOPIC"),
     ("contentPolicy", "filters", "CONTENT"),
@@ -93,10 +97,11 @@ _POLICY_FILTER_TYPES: list[tuple[str, str, str]] = [
     ("wordPolicy", "managedWordLists", "CONTENT"),
     ("sensitiveInformationPolicy", "piiEntities", "PII"),
     ("sensitiveInformationPolicy", "regexes", "PII"),
+    ("contextualGroundingPolicy", "filters", "GROUNDING"),
 ]
 
 # Reported when several policies fire at once — most-severe wins.
-_FILTER_TYPE_PRIORITY = ("CONTENT", "TOPIC", "PII")
+_FILTER_TYPE_PRIORITY = ("CONTENT", "TOPIC", "GROUNDING", "PII")
 
 
 @lru_cache(maxsize=4)
@@ -115,7 +120,7 @@ def _cloudwatch_client(region: str | None) -> Any:
 
 
 def filter_type_from_assessments(assessments: list[dict[str, Any]] | None) -> str:
-    """Summarise which guardrail policy family fired as CONTENT/PII/TOPIC/NONE.
+    """Summarise which guardrail policy family fired as CONTENT/TOPIC/GROUNDING/PII/NONE.
 
     Considers any item whose action is set and not ``"NONE"`` (so a PII
     ANONYMIZE still reports ``PII``, not ``NONE``). When several families fire,
@@ -208,7 +213,7 @@ def emit_guardrail_decision(
             An unconfirmed suppression passes ``blocked=False`` with
             ``decision=DECISION_UNKNOWN`` so the two stay separable.
         latency_ms: Wall-clock of the guarded call, in milliseconds.
-        filter_type: CONTENT/PII/TOPIC/NONE, from :func:`filter_type_from_assessments`.
+        filter_type: CONTENT/TOPIC/GROUNDING/PII/NONE, from :func:`filter_type_from_assessments`.
         transport: ``"put"`` for ECS (PutMetricData), ``"emf"`` for Lambda-style stdout.
         region: Region override for the CloudWatch client (``"put"`` only).
         cloudwatch_client: Injected client for tests (``"put"`` only).

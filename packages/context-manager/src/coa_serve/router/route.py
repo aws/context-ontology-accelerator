@@ -125,10 +125,10 @@ class MetricResolverMatcher:
     ``match`` applies Tier 1's confident-single rule (``found``, one match, no
     residual — with the ``options.dimensions`` exemption, since a request that
     carries dimensions has expressed its qualifier through the supported channel,
-    exactly as ``Orchestrator._unhandled_qualifier`` reads it). The matched metric
-    is NOT filtered by ``allowedMetrics``: the fast path runs Tier 1, which fires
-    the caller's deny itself. The grounding IS filtered, so no name the caller
-    cannot access reaches the classifier prompt.
+    exactly as ``Orchestrator._unhandled_qualifier`` reads it). A metric outside the
+    caller's ``allowedMetrics`` is no match, as an unknown name is: a fast path for it
+    would tell the caller it exists. The grounding is filtered too, so no name the
+    caller cannot access reaches the classifier prompt.
     """
 
     def __init__(self, resolver: MetricResolver) -> None:
@@ -149,6 +149,10 @@ class MetricResolverMatcher:
             )
             return unmatched
         if not match.found:
+            return unmatched
+        if not metric_name_allowed(match.metric_id, match.metric_name, profile):
+            # Server-side only: the response must not tell the caller a metric outside its grant exists.
+            logger.info("metric_fast_path_denied_by_grant", namespace=namespace, metric_id=match.metric_id)
             return unmatched
         has_dimensions = bool(options.get("dimensions"))
         confident = match.match_count == 1 and (not match.residual or has_dimensions)

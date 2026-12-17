@@ -10,6 +10,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import createWrapper from "@cloudscape-design/components/test-utils/dom";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { ApiError, type ApiClient } from "@components/ApiClientProvider";
 import type {
@@ -60,9 +61,24 @@ function renderConsole(
     onPrefillTaken: vi.fn(),
     onOpenTerm: vi.fn(),
     onAsk: vi.fn(),
+    onTargetsHelp: vi.fn(),
     ...overrides,
   };
   return { props, ...render(<QueryConsole {...props} />) };
+}
+
+/** Each option of the target list: its whole text, which reads label, language tag and description. */
+function targetOptions(): string[][] {
+  const select = createWrapper().findSelect()!;
+  select.openDropdown();
+  return select
+    .findDropdown()
+    .findOptions()
+    .map((o) => [
+      o.findLabel().getElement().textContent ?? "",
+      o.findLabelTag()?.getElement().textContent ?? "",
+      o.findDescription()?.getElement().textContent ?? "",
+    ]);
 }
 
 function editor(): HTMLTextAreaElement {
@@ -111,7 +127,7 @@ describe("QueryConsole", () => {
       "Test what the draft, the documents and the database can answer before you accept. Queries are read-only, return at most 1,000 rows and must finish within 20 seconds.";
     renderConsole();
     expect(screen.getByText(LINE)).toBeTruthy();
-    pickTarget("Database via VKG (SPARQL)");
+    pickTarget("Database");
     expect(screen.getByText(LINE)).toBeTruthy();
     // The database target adds what is particular to it.
     expect(
@@ -119,6 +135,119 @@ describe("QueryConsole", () => {
         "Runs on the database with your own grants; the VKG maps the active version, not the draft.",
       ),
     ).toBeTruthy();
+  });
+
+  it("says what each target reads, in its query language, and which version the database reads through", () => {
+    const { unmount } = renderConsole();
+    // The field shows the chosen target whole, what it reads too.
+    expect(
+      screen.getByRole("button", { name: /What the query reads/ }).textContent,
+    ).toContain("Classes, attributes and relationships, no data rows.");
+    expect(targetOptions()).toEqual([
+      [
+        "This draft",
+        "SPARQL",
+        "Classes, attributes and relationships, no data rows.",
+      ],
+      [
+        "Documents",
+        "Cypher",
+        "Entities and facts extracted from the documents.",
+      ],
+      [
+        "Database",
+        "SPARQL",
+        "Live rows through the active version, not this draft.",
+      ],
+    ]);
+    unmount();
+    renderConsole({ activeVersion: 6 });
+    expect(targetOptions()[2]).toEqual([
+      "Database",
+      "SPARQL",
+      "Live rows through active v6, not this draft.",
+    ]);
+  });
+
+  it("opens the help on query targets from the field's Info link", () => {
+    const { props } = renderConsole();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Info about query targets" }),
+    );
+    expect(props.onTargetsHelp).toHaveBeenCalledTimes(1);
+  });
+
+  it("says where to start when the query is hard to write, without the assistant on a read-only draft", () => {
+    const { unmount } = renderConsole();
+    expect(
+      screen.getByText(
+        "Not sure how to write the query? Insert a sample or ask the assistant.",
+      ),
+    ).toBeTruthy();
+    unmount();
+    renderConsole({ editable: false, readOnly: true });
+    expect(
+      screen.getByText("Not sure how to write the query? Insert a sample."),
+    ).toBeTruthy();
+  });
+
+  it.each([
+    ["This draft", "Help me with this SPARQL query on the draft:", "sparql"],
+    ["Documents", "Help me with this Cypher query on the documents:", "cypher"],
+    ["Database", "Help me with this SPARQL query on the database:", "sparql"],
+  ])(
+    "asks the assistant about a query on %s in a sentence that names it",
+    (target, sentence, language) => {
+      const { props } = renderConsole();
+      if (target !== "This draft") pickTarget(target);
+      fireEvent.click(
+        screen.getByRole("button", { name: "Ask the assistant" }),
+      );
+      const text = (props.onAsk as ReturnType<typeof vi.fn>).mock
+        .calls[0][0] as string;
+      expect(text.split("\n").slice(0, 2)).toEqual([
+        sentence,
+        `\`\`\`${language}`,
+      ]);
+    },
+  );
+
+  it("runs a query opened to run at once on the database, once", async () => {
+    const vkg: VkgQueryResult = {
+      columns: ["c"],
+      rows: [["Gold"]],
+      rowCount: 1,
+      truncated: false,
+      executedSql: null,
+    };
+    studio.runSparqlQuery.mockResolvedValue(vkg);
+    const query = "SELECT ?c WHERE { ?c a <http://e/o#Customer> }";
+    const { props, rerender } = renderConsole();
+    rerender(
+      <QueryConsole
+        {...props}
+        prefill={{ language: "sparql", target: "vkg", query, run: true }}
+      />,
+    );
+    expect(await screen.findByText("Gold")).toBeTruthy();
+    expect(studio.runSparqlQuery).toHaveBeenCalledTimes(1);
+    expect(studio.runSparqlQuery).toHaveBeenCalledWith(api, NS, query);
+    expect(editor().value).toBe(query);
+    expect(
+      screen.getByRole("button", { name: /What the query reads/ }).textContent,
+    ).toMatch(/^DatabaseSPARQL/);
+    // Taken: drawn again with no new query, it does not run again.
+    rerender(<QueryConsole {...props} prefill={null} />);
+    expect(studio.runSparqlQuery).toHaveBeenCalledTimes(1);
+    // A query opened without it is shown, not run.
+    rerender(
+      <QueryConsole
+        {...props}
+        prefill={{ language: "sparql", target: "vkg", query: "ASK {}" }}
+      />,
+    );
+    await waitFor(() => expect(editor().value).toBe("ASK {}"));
+    expect(studio.runSparqlQuery).toHaveBeenCalledTimes(1);
   });
 
   it("runs a draft query and shows its rows, IRIs as links to the term", async () => {
@@ -213,7 +342,7 @@ describe("QueryConsole", () => {
     fireEvent.click(insert());
     expect(editor().value).toBe(sampleQuery("draft", NS));
     // Another target has a sample of its own.
-    pickTarget("Database via VKG (SPARQL)");
+    pickTarget("Database");
     expect(isDisabled(insert())).toBe(false);
     fireEvent.click(insert());
     expect(editor().value).toBe(sampleQuery("vkg", NS));
@@ -258,20 +387,19 @@ describe("QueryConsole", () => {
       const select = screen.getByRole("button", {
         name: /What the query reads/,
       });
-      expect(select.textContent).toContain("Database via VKG (SPARQL)");
+      expect(select.textContent).toContain("Database");
       fireEvent.mouseDown(select);
-      const [draft, lexical] = ["Draft (SPARQL)", "Lexical graph (Cypher)"].map(
-        (label) =>
-          screen
-            .getAllByRole("option")
-            .find((o) => within(o).queryAllByText(label).length > 0),
+      const [draft, lexical] = ["This draft", "Documents"].map((label) =>
+        screen
+          .getAllByRole("option")
+          .find((o) => within(o).queryAllByText(label).length > 0),
       );
       expect(draft).toHaveAttribute("aria-disabled", "true");
       expect(lexical).toBeTruthy();
       expect(lexical).not.toHaveAttribute("aria-disabled", "true");
       // Picking it changes nothing.
       if (draft) fireEvent.mouseUp(draft);
-      expect(select.textContent).toContain("Database via VKG (SPARQL)");
+      expect(select.textContent).toContain("Database");
       fireEvent.click(runButton());
       expect(await screen.findByText("Acme")).toBeTruthy();
       expect(studio.runSparqlQuery).toHaveBeenCalledWith(
@@ -301,7 +429,7 @@ describe("QueryConsole", () => {
       fireEvent.click(runButton());
       fireEvent.keyDown(editor(), { key: "Enter", ctrlKey: true });
       expect(studio.runStudioQuery).not.toHaveBeenCalled();
-      pickTarget("Database via VKG (SPARQL)");
+      pickTarget("Database");
       expect(isDisabled(runButton())).toBe(false);
       fireEvent.click(runButton());
       await waitFor(() =>
@@ -362,14 +490,14 @@ describe("QueryConsole", () => {
     renderConsole();
     fireEvent.click(runButton());
     expect(await screen.findByText(/2 rows, 41 ms, revision 3/)).toBeTruthy();
-    pickTarget("Lexical graph (Cypher)");
+    pickTarget("Documents");
     // The draft's rows would read as the lexical graph's.
     expect(screen.queryByText(/2 rows/)).toBeNull();
     expect(screen.queryByText("Item")).toBeNull();
     const slow = deferred<StudioQueryResult>();
     studio.runStudioQuery.mockReturnValue(slow.promise);
     fireEvent.click(runButton());
-    pickTarget("Draft (SPARQL)");
+    pickTarget("This draft");
     expect(isDisabled(runButton())).toBe(false);
     // The lexical graph's answer comes only now, under the draft.
     await act(async () => slow.resolve(RESULT));

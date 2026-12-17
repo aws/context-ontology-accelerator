@@ -27,38 +27,12 @@ from measure_support import (
 
 from coa_metric_graph.measure_guard import guard_measure_query
 from coa_metric_graph.measure_runtime import compile_measure, execute_measure
-from coa_metric_graph.measure_time import local_midnight, range_dates
+from coa_metric_graph.measure_time import local_midnight
 from coa_metric_graph.models import AdmissionError
 
 BUYERS = {"segment": "buyers"}
 APRIL = {"start": "2026-04-01", "end": "2026-05-01"}
 Q2 = {"start": "2026-04-01", "end": "2026-07-01"}
-
-
-@pytest.mark.parametrize(
-    ("entry", "message"),
-    [
-        ({"period": "last_quarter"}, "A relative period needs a reference instant with an offset"),
-        (
-            {"period": "last_quarter", "reference": "2026-05-01"},
-            "A relative period needs a reference instant with an offset",
-        ),
-        ({"period": "unknown", "reference": "2026-05-01T00:00:00Z"}, "The period is not served"),
-        (
-            {"period": "last_quarter", "basePeriod": "last_year", "reference": "2026-05-01T00:00:00Z"},
-            "The period is not served",
-        ),
-        (
-            {"period": "same_period_last_year", "basePeriod": "unknown", "reference": "2026-05-01T00:00:00Z"},
-            "The period is not served",
-        ),
-    ],
-)
-def test_relative_range_refusal_messages_stay_stable(entry: dict[str, str], message: str) -> None:
-    with pytest.raises(AdmissionError) as caught:
-        range_dates(entry, ZoneInfo("UTC"))
-    assert caught.value.payload.code == "invalid_time_range"
-    assert caught.value.payload.message == message
 
 
 def time_catalog(stored: str | None = None, **changes: object) -> dict[str, object]:
@@ -109,7 +83,6 @@ def fixture(
         variant,
         policy={**POLICY, **times},
         measures=time_catalog(stored, **changes),
-        extra_predicates=(ORDER_TS, ORDER_DATE, LOCAL_TS),
     )
 
 

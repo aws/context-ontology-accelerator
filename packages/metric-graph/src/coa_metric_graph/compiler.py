@@ -18,7 +18,7 @@ from coa_metric_graph.admission import (
     text,
     validate_request_numbers,
 )
-from coa_metric_graph.grammar import render_body, variables
+from coa_metric_graph.grammar import render_body, stated_body, variables
 from coa_metric_graph.guard import guard_query
 from coa_metric_graph.models import AdmissionError, Catalog, Compiled, Condition, Source
 from coa_metric_graph.values import bind, rdf_value
@@ -35,8 +35,6 @@ def selected_source(catalog: Catalog, sources: dict[str, Source]) -> Source:
     source = sources[catalog.source_id]
     if catalog.graph != source.graph:
         raise AdmissionError("composition", "graph_scope", "The requested graph is not the trusted graph")
-    if not set(catalog.predicates) <= set(source.predicates):
-        raise AdmissionError("composition", "predicate_scope", "A requested predicate is not trusted")
     return source
 
 
@@ -69,7 +67,7 @@ def occurrence_lines(condition: Condition, index: int) -> tuple[list[str], list[
     """Freshen every parsed variable except the shared member deterministically."""
     names = {
         name: f"c{index}_v{ordinal}"
-        for ordinal, name in enumerate(sorted(variables(condition.metric.body)))
+        for ordinal, name in enumerate(sorted(variables(stated_body(condition))))
         if name != condition.metric.member
     }
     names[condition.metric.member] = "member"
@@ -78,7 +76,7 @@ def occurrence_lines(condition: Condition, index: int) -> tuple[list[str], list[
     # Each parameter in place as its RDF term, not a VALUES block: see grammar.render_body.
     constants = {name: rdf_value(parameters[name], values[name]) for name in parameters}
     numbers = frozenset(parameter.name for parameter in condition.metric.parameters if parameter.type == "number")
-    return [], render_body(condition.metric.body, names, numbers, constants)
+    return [], render_body(stated_body(condition), names, numbers, constants)
 
 
 def render_query(conditions: tuple[Condition, ...], source: Source, read: Literal["members", "count"]) -> str:

@@ -97,8 +97,8 @@ const CATALOG = {
       {
         segmentId: "seg-1",
         name: "appAffinity",
-        description: "Households with an app affinity",
-        scope: { entityId: "household" },
+        description: "Housemates with an app affinity",
+        scope: { entityId: "housemate" },
         parameters: [],
         body: { sparql: { text: "?member ?p ?o" } },
       },
@@ -186,7 +186,7 @@ describe("the namespace page's Metrics tab", () => {
         {
           segmentId: "withheld-id",
           name: "hidden_graph",
-          scope: { entityId: "household" },
+          scope: { entityId: "housemate" },
           parameters: [{ name: "minScore", type: "number" }],
           bodyKind: "sparql",
         },

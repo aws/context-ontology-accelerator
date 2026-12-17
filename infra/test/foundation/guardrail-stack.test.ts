@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import * as cdk from "aws-cdk-lib";
-import { Template } from "aws-cdk-lib/assertions";
+import { Match, Template } from "aws-cdk-lib/assertions";
 import { GuardrailStack } from "../../lib/stacks/foundation";
 import { DEFAULT_RESOURCE_PREFIX, DEFAULT_ENV } from "../../lib/constants";
 
@@ -50,6 +50,23 @@ describe("GuardrailStack", () => {
           { Type: "US_SOCIAL_SECURITY_NUMBER", Action: "ANONYMIZE" },
           { Type: "CREDIT_DEBIT_CARD_NUMBER", Action: "ANONYMIZE" },
         ],
+      },
+    });
+  });
+
+  test("names are anonymized in responses, not in questions", () => {
+    template.hasResourceProperties("AWS::Bedrock::Guardrail", {
+      Name: `${DEFAULT_RESOURCE_PREFIX}-${DEFAULT_ENV}-guardrail`,
+      SensitiveInformationPolicyConfig: {
+        PiiEntitiesConfig: Match.arrayWith([
+          Match.objectLike({
+            Type: "NAME",
+            InputAction: "NONE",
+            InputEnabled: false,
+            OutputAction: "ANONYMIZE",
+            OutputEnabled: true,
+          }),
+        ]),
       },
     });
   });

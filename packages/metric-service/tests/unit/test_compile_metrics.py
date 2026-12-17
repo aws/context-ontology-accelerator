@@ -283,7 +283,7 @@ def test_tier1_compile_metrics_runs_the_guard_and_returns_the_guarded_statement(
 @pytest.mark.parametrize("segments", [[], [YOUTUBE]], ids=["filter-only", "segment-and-filter"])
 def test_compile_metrics_members_read_with_filters_is_the_statement_evaluate_runs(segments: list[Any]) -> None:
     affinity_catalog()
-    call = {"entity": "household", "segments": segments, "filters": [DMA], "read": "members", "maxMembers": 40}
+    call = {"entity": "housemate", "segments": segments, "filters": [DMA], "read": "members", "maxMembers": 40}
     _, executor = evaluate_affinity(call)
     [executed] = executor.statements
     with patch.object(evaluate_metrics, "_sources_registry", return_value=_Sources({"S1": PG_ITEM})):
@@ -297,8 +297,8 @@ def test_compile_metrics_a_stale_revision_pin_is_refused_as_evaluate_refuses_it(
     pinned = {**CALL, "expectedMetricRevisions": {"revenue": 999}}
     _, compiled, executor = _compile(pinned)
     _, answered, _, _ = _evaluate_sql(pinned)
-    assert compiled == {"status": "refused", "code": answered["code"]} == {"status": "refused",
-                                                                         "code": "revision_mismatch"}  # fmt: skip
+    assert {k: v for k, v in compiled.items() if k != "message"} == {"status": "refused", "code": answered["code"]}
+    assert compiled["code"] == "revision_mismatch" and compiled["message"]  # a refusal says why
     assert executor.calls == []
 
 
@@ -317,7 +317,9 @@ def test_compile_metrics_a_refusal_keeps_the_message_evaluate_gives() -> None:
     assert compiled["code"] == answered["code"] and "answerExecutions" not in compiled
 
 
-def _deployed_compile(tmp_path: Path, row: dict[str, Any]) -> tuple[dict[str, Any], list[Any], list[Any]]:
+def _deployed_compile(
+    tmp_path: Path, row: dict[str, Any], env: dict[str, str] = LAMBDA
+) -> tuple[dict[str, Any], list[Any], list[Any]]:
     """CompileMetrics in the Lambda on a registered graph source, the entry point recording what it is asked."""
     status, imported = _send("/namespaces/{namespaceId}/import-metrics?documentFormat=governed-documents",
                              {"dataSourceId": SOURCE_ID, "documents": _documents(), "loss": []}, _row())  # fmt: skip
@@ -327,7 +329,7 @@ def _deployed_compile(tmp_path: Path, row: dict[str, Any]) -> tuple[dict[str, An
     module = ModuleType("coa_metric_graph.deployed")
 
     def compile_graph(*files: Path, request: dict[str, Any], executor: Any) -> dict[str, Any]:
-        assert executor.endpoint == LAMBDA["COA_GRAPH_NEPTUNE_ENDPOINT"]
+        assert executor.endpoint == f"https://{json.loads(row['configuration'])['dataEndpoint']}:8182"  # never called
         compiled_calls.append((json.loads(Path(files[1]).read_text()), request))
         return {"status": "ok", "query": "SELECT ?member {}"}
 
@@ -337,7 +339,7 @@ def _deployed_compile(tmp_path: Path, row: dict[str, Any]) -> tuple[dict[str, An
     with (
         patch.dict("sys.modules", {"coa_metric_graph.deployed": module}),
         patch.object(evaluate_metrics, "_sources_registry", return_value=_Sources({SOURCE_ID: row})),
-        patch.dict("os.environ", LAMBDA),
+        patch.dict("os.environ", env),
     ):
         response = dispatch(event, None)
     return {"statusCode": response["statusCode"], **json.loads(response["body"])}, compiled_calls, evaluated
@@ -349,6 +351,38 @@ def test_compile_metrics_in_the_lambda_compiles_on_the_registered_graph_source(t
     [(sources, request)] = compiled_calls
     assert list(sources["sources"]) == [SOURCE_ID] and "entity" not in request  # the prototype's request
     assert evaluated == []
+
+
+@pytest.mark.parametrize(
+    ("row", "env"),
+    [
+        pytest.param({**_row(), "status": "PENDING", "queryable": False}, LAMBDA, id="not-approved-or-queryable-yet"),
+        pytest.param({k: v for k, v in _row().items() if k != "graphClusterClaim"}, LAMBDA, id="no-cluster-claim"),
+        pytest.param(_row(), {"AWS_LAMBDA_FUNCTION_NAME": "coa-dev-metric-api"}, id="no-graph-cluster-configured"),
+        pytest.param(_row(predicatePolicy=None), LAMBDA, id="no-predicate-policy"),
+    ],
+)
+def test_compile_metrics_needs_no_usable_executor(tmp_path: Path, row: dict[str, Any], env: dict[str, str]) -> None:
+    """Nothing is sent, so a compile shows the SPARQL whatever the source's verification state or cluster claim.
+
+    The registry here holds no claim row at all: a compile never reads one.
+    """
+    answer, compiled_calls, evaluated = _deployed_compile(tmp_path, row, env)
+    assert answer == {"statusCode": 200, "status": "ok", "language": "SPARQL", "query": "SELECT ?member {}"}
+    assert len(compiled_calls) == 1 and evaluated == []
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        pytest.param(_row(dataNamedGraph=None), id="no-named-graph"),
+        pytest.param({**_row(), "sourceSubType": "GLUE_DATABASE"}, id="not-a-graph-source"),
+    ],
+)
+def test_compile_metrics_still_needs_a_query_it_can_confine(tmp_path: Path, row: dict[str, Any]) -> None:
+    answer, compiled_calls, evaluated = _deployed_compile(tmp_path, row)
+    assert (answer["status"], answer["code"]) == ("refused", "graph_source_unusable") and answer["message"]
+    assert compiled_calls == [] and evaluated == []
 
 
 def test_compile_metrics_in_the_lambda_refuses_an_unusable_graph_source_by_its_reason(tmp_path: Path) -> None:

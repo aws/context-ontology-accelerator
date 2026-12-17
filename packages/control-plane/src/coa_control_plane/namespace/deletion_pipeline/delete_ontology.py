@@ -25,8 +25,8 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     Input: {"namespaceId": str}
     Output: {"namespaceId": str}
 
-    ``delete_all_ontologies`` raises on purpose: the step retries and then lands
-    the namespace in DELETE_FAILED rather than orphaning its AOSS vector index.
+    Engine cleanup errors prevent namespace finalization. A missing endpoint
+    fails this step immediately; transient errors use the workflow's retries.
     ``delete_ontology_artifacts`` (S3) stays best-effort.
     """
     namespace_id = event["namespaceId"]

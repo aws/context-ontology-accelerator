@@ -18,7 +18,8 @@ from there as the authoritative network walkthrough.
 !!! note "When you do NOT need this page"
     If your database is already in the **same VPC** as COA, there is no routing
     to set up. Skip to [Open the database security group](#3-open-the-database-security-group)
-    and add one inbound rule.
+    and add the inbound rules — one per COA security group, including the serve
+    runtime group that metric queries use.
 
 ---
 
@@ -41,7 +42,23 @@ COA runs its database work inside its **own VPC**:
   attached to COA's private subnets and the `{prefix}-lambda-sg` security group.
 - **Federated query** — the Glue managed connector, using the
   `{prefix}-connector-sg` security group.
-- **Direct-JDBC fast path** — the serve runtime role, from the same VPC.
+- **Metric and direct-JDBC table queries** — the serve runtime (Context
+  Manager) on AgentCore, using the **serve runtime security group**. This group
+  has no `{prefix}` name; find it by description (see
+  [Find the serve runtime security group](#find-the-serve-runtime-security-group)).
+
+!!! warning "The three groups do not have the same reach"
+    `{prefix}-lambda-sg` allows egress on the database ports to **any**
+    address, and `{prefix}-connector-sg` does too by default (narrowed to a
+    list if you deploy with `-c connector_egress_cidrs=...`), so a connection
+    test and a scan succeed as soon as there is a route and the database
+    security group admits them.
+    The serve runtime security group allows those ports **only to COA's own VPC
+    CIDR** unless you deploy with the remote network's CIDRs
+    ([context keys](#let-coa-manage-the-connectivity-cdk)). For a database
+    outside COA's VPC this is the usual cause of a source that tests and scans
+    green but whose metric and table questions time out — see
+    [Symptom: scan works, queries time out](#symptom-scan-works-queries-time-out).
 
 When you create a datasource, the connector first does a raw TCP connect to
 `host:port` with a **10-second timeout**. If COA's VPC has no route to the
@@ -79,7 +96,14 @@ overrides the default).
 | MariaDB | `MYSQL` | 3306 |
 | Aurora MySQL | `MYSQL` | 3306 |
 | SQL Server | `SQLSERVER` | 1433 |
+| Redshift | `REDSHIFT` | 5439 |
+| Oracle | `ORACLE` | 1521 |
+| Snowflake | `SNOWFLAKE` | 443 |
 | Neptune | none: an `RDF_SPARQL` graph source, not a database engine (see [Sources](sources.md#registering-an-rdfsparql-graph-source)) | 8182 |
+
+Which security groups you open depends on the engine, because Oracle and
+Snowflake are queried only through Athena federation — see
+[step 3](#3-open-the-database-security-group).
 
 !!! note "MariaDB and Aurora use an existing engine value"
     COA has no separate `MARIADB` or `AURORA` engine. MariaDB speaks the MySQL
@@ -119,7 +143,7 @@ You need four things in place. Gather these identifiers first:
 |---|---|
 | COA VPC id + CIDR | `aws ec2 describe-vpcs` filtered to COA's VPC, or the `{prefix}` stack outputs |
 | COA connector subnets + route tables | the subnets the `{prefix}-sources-db-connector` Lambda and the Glue connector use |
-| COA security groups | `{prefix}-lambda-sg` (discovery) and `{prefix}-connector-sg` (federated query) |
+| COA security groups | `{prefix}-lambda-sg` (discovery), `{prefix}-connector-sg` (federated query), and the serve runtime group (metric / direct-JDBC queries — [find it by description](#find-the-serve-runtime-security-group)) |
 | Database VPC id + CIDR, subnets, route table(s), security group | from the RDS/Aurora instance's networking details |
 
 !!! tip "Resolve COA's VPC and subnets from SSM"
@@ -127,6 +151,42 @@ You need four things in place. Gather these identifiers first:
     `.../network/vpc-id`, `.../network/private-subnet-ids`). Note the prefix is
     spelled as two path parts: a deployment prefixed `accelerator-dev` publishes
     `/accelerator/dev/network/vpc-id`.
+
+### Find the serve runtime security group
+
+`{prefix}-lambda-sg` and `{prefix}-connector-sg` carry their prefix in the name.
+The serve runtime group does not — the serve stack creates it with a
+CloudFormation-generated name, so you look it up by its **description**, which
+is always the fixed string `AgentCore Runtime - Context Manager`.
+
+That description carries no prefix, so it matches **every** COA deployment in
+the Region. Filter on COA's VPC as well, or a second deployment silently adds
+its own group id to the result.
+
+Run these in the account and Region COA is deployed in, replacing the two
+values on the first line with your own:
+
+```bash
+# Deployment prefix and environment, as two separate SSM path parts:
+# a deployment prefixed `accelerator-dev` is PREFIX=accelerator, ENV=dev.
+PREFIX=accelerator; ENV=dev
+
+COA_VPC=$(aws ssm get-parameter --name "/$PREFIX/$ENV/network/vpc-id" \
+  --query Parameter.Value --output text)
+
+SERVE_SG=$(aws ec2 describe-security-groups \
+  --filters Name=description,Values="AgentCore Runtime - Context Manager" \
+            Name=vpc-id,Values="$COA_VPC" \
+  --query "SecurityGroups[].GroupId" --output text)
+
+echo "COA VPC: $COA_VPC"
+echo "serve runtime SG: $SERVE_SG"
+```
+
+Expect **exactly one** id in `$SERVE_SG`. If it is empty, either the serve stack
+has not finished deploying or `PREFIX`/`ENV` do not match this deployment. If it
+contains two space-separated ids, the VPC filter did not apply — check
+`$COA_VPC` resolved to a VPC id (`vpc-…`) rather than an empty string.
 
 ### 1. Create and accept the peering connection
 
@@ -173,29 +233,108 @@ aws ec2 create-route --route-table-id <db-rtb> \
 
 ### 3. Open the database security group
 
-Add one inbound rule on the **database's** security group allowing the engine
-port **from COA's security group** (security-group references work across a
-peering connection in the same Region):
+Three different COA components connect to the database, each with its own
+security group. Add **one inbound rule per group** on the **database's**
+security group, allowing the engine port from that group (security-group
+references work across a peering connection in the same Region):
+
+| # | COA component | Security group | Needed for |
+|---|---|---|---|
+| 1 | Discovery / connection test / scan | `{prefix}-lambda-sg` | Registering the source and listing its tables |
+| 2 | Federated (Athena) queries | `{prefix}-connector-sg` | Questions answered through the federated catalog |
+| 3 | Metric and direct-JDBC table queries | serve runtime group ([find it](#find-the-serve-runtime-security-group)) | Metrics and table questions on a **PostgreSQL, MySQL, SQL Server or Redshift** source |
+
+Use the port your instance listens on, from the
+[engine table](#engine-ports) — `5432`, `3306`, `1433` or `5439`:
 
 ```bash
-aws ec2 authorize-security-group-ingress \
-  --group-id <db-security-group> \
-  --ip-permissions "IpProtocol=tcp,FromPort=<port>,ToPort=<port>,\
-UserIdGroupPairs=[{GroupId=<coa-lambda-sg>,Description=COA discovery}]"
+DB_SG=<db-security-group>
+PORT=5432
+
+# 1. discovery  2. federated queries  3. metric / direct-JDBC queries
+# $SERVE_SG comes from "Find the serve runtime security group" above.
+for SG in "<prefix>-lambda-sg-id" "<prefix>-connector-sg-id" "$SERVE_SG"; do
+  aws ec2 authorize-security-group-ingress \
+    --group-id "$DB_SG" --protocol tcp --port "$PORT" --source-group "$SG"
+done
 ```
 
-- Reference `{prefix}-lambda-sg` for discovery / connection test.
-- Also reference `{prefix}-connector-sg` for federated (Athena) queries.
-- Use the port from the [engine table](#engine-ports): `5432`, `3306`, or `1433`.
+Pass security-group **ids** (`sg-…`), not names — `--source-group` takes a name
+only for EC2-Classic. Resolve the two prefixed groups with:
+
+```bash
+aws ec2 describe-security-groups --output text \
+  --filters Name=group-name,Values="<prefix>-lambda-sg","<prefix>-connector-sg" \
+  --query "SecurityGroups[].[GroupName,GroupId]"
+```
+
+!!! note "Which engines use the serve runtime group"
+    Only engines COA can execute directly take this path: PostgreSQL, MySQL,
+    SQL Server and Redshift. **Snowflake and Oracle have no direct adapter**, so
+    their metrics and table questions are routed through Athena federation and
+    use `{prefix}-connector-sg` instead — the third rule changes nothing for
+    them. This is also why the serve runtime group's egress covers only
+    `5432, 3306, 1433, 5439`.
+
+!!! warning "Omitting the serve runtime group is the common mistake"
+    With only the first two rules in place, the source registers, the connection
+    test passes and discovery lists tables — so the setup looks complete — while
+    every metric question and every direct-JDBC table question times out. Add
+    all three rules.
 
 !!! note "SG references do not cross Regions"
     A security-group reference only works when both SGs are in the **same
     Region** (same-account or cross-account). For a **cross-Region** path,
     allow COA's VPC **CIDR** on the DB SG instead of referencing the SG.
 
-COA's own security groups already permit **egress** on the standard database
-ports (`5432, 3306, 1433, 5439, 1521`), so you do not normally touch COA's
-egress rules.
+`{prefix}-lambda-sg` and `{prefix}-connector-sg` already permit **egress** on
+the standard database ports (`5432, 3306, 1433, 5439, 1521`), so you do not
+normally touch their egress rules. `{prefix}-lambda-sg` allows them to any
+address; `{prefix}-connector-sg` does too unless you deployed with
+`-c connector_egress_cidrs=<cidr>[,...]`, which narrows its DB-port, OCSP and
+HTTPS egress alike — a remote database's CIDR must then be in that list or
+federated queries time out the same way.
+
+!!! danger "The serve runtime group also needs egress to the remote network"
+    The serve runtime group is the exception. It permits `5432, 3306, 1433,
+    5439` **only to COA's own VPC CIDR** — it has no rule for a database outside
+    that VPC. (There is deliberately no Oracle `1521` rule: Oracle has no direct
+    adapter, so its queries go through Athena federation and
+    `{prefix}-connector-sg`.) A database reached over
+    **peering or Transit Gateway** therefore needs the remote CIDRs added to
+    this group, which is what `jdbc_peer_cidrs` / `jdbc_tgw_cidrs` do
+    ([context keys](#let-coa-manage-the-connectivity-cdk)). Without them the
+    connection is dropped outbound: metric queries hang until they time out at
+    60s, with no connection refused and nothing in the database's logs.
+
+#### PrivateLink: admit the serve runtime group on the endpoint
+
+PrivateLink needs no remote CIDR — the interface endpoint's ENIs sit in COA's
+own private subnets, which the serve runtime group's VPC-CIDR egress already
+covers. The **endpoint's** security group blocks it instead. With
+`jdbc_privatelink_*`, COA creates `{prefix}-jdbc-privatelink-sg` and admits only
+`{prefix}-lambda-sg` and `{prefix}-connector-sg` on the endpoint port. The serve
+runtime group is never admitted, so discovery and federated queries work while
+every metric and direct-JDBC table question times out.
+
+Until COA admits the group itself, add the rule by hand:
+
+```bash
+PL_SG=$(aws ec2 describe-security-groups --output text \
+  --filters Name=group-name,Values="<prefix>-jdbc-privatelink-sg" \
+  --query "SecurityGroups[].GroupId")
+
+# $SERVE_SG from "Find the serve runtime security group";
+# the port is the jdbc_privatelink_port you deployed with.
+aws ec2 authorize-security-group-ingress \
+  --group-id "$PL_SG" --protocol tcp --port <jdbc_privatelink_port> \
+  --source-group "$SERVE_SG"
+```
+
+That group is CDK-managed, so re-check the rule after a deployment that changes
+the endpoint. A non-standard `jdbc_privatelink_port` additionally has no egress
+rule on the serve runtime group (it covers only `5432, 3306, 1433, 5439`), and
+no context key adds one.
 
 ### 4. Verify
 
@@ -251,6 +390,10 @@ endpoint rather than route between whole VPCs.
    DNS, or use the generated `vpce-*.amazonaws.com` name).
 4. The NLB security group / target health, not a peering route, governs
    reachability — no cross-VPC route table changes are needed.
+5. Allow the **serve runtime group** inbound on the endpoint's security group,
+   or metric and direct-JDBC table queries time out while discovery works. COA
+   does not do this for you — see
+   [PrivateLink: admit the serve runtime group on the endpoint](#privatelink-admit-the-serve-runtime-group-on-the-endpoint).
 
 ---
 
@@ -290,10 +433,18 @@ Pass the context keys at deploy time (`-c key=value`) or in `cdk.json`:
                [-c jdbc_privatelink_private_dns=<name>]
     ```
 
-COA wires the resulting routes and SG rules to **both** connector security
-groups (`{prefix}-lambda-sg` and `{prefix}-connector-sg`). You still add the
-inbound rule on the **database** security group (step 3) — that lives in the
-database's account/VPC, which COA does not manage.
+COA wires the resulting routes and SG rules to the connector security groups
+(`{prefix}-lambda-sg` and `{prefix}-connector-sg`) **and** adds egress on
+`5432, 3306, 1433, 5439` to each CIDR in `jdbc_peer_cidrs` / `jdbc_tgw_cidrs`
+on the serve runtime group. You still add the inbound rules on the **database**
+security group (step 3) — that lives in the database's account/VPC, which COA
+does not manage.
+
+!!! tip "These keys are the supported way to give serve runtime its egress"
+    The serve runtime group is created by the serve stack, so a rule you add to
+    it by hand is outside the deployment and can be dropped when the stack
+    updates or the runtime is replaced. Pass the CIDRs as context keys and
+    redeploy instead.
 
 !!! warning "Imported VPCs manage their own connectivity"
     If you deploy COA into an **existing** VPC (`-c vpc_id=<id>`), COA does
@@ -326,6 +477,72 @@ database's account/VPC, which COA does not manage.
 | Timeout only cross-Region, SG reference rejected | SG references do not cross Regions | Allow COA's VPC **CIDR** on the DB SG instead of the SG id |
 | Network passes, DB handshake fails | Credentials or TLS, not network | See [Sources](sources.md) and [Cross-Account](cross-account-sources.md) credential setup |
 | Still timing out after routes + SG | Overlapping CIDRs silently misroute | Confirm COA and DB CIDRs do not overlap; if they do, use PrivateLink |
+| Scan and connection test pass, metric / table questions time out | DB SG does not admit the serve runtime group, or that group has no egress to the database's network | [Symptom: scan works, queries time out](#symptom-scan-works-queries-time-out) |
+
+### Symptom: scan works, queries time out
+
+The source is `active`, its connection test passes and discovery lists its
+tables, but metric questions and direct-JDBC table questions time out. The
+discovery Lambda and the serve runtime use **different security groups**, so the
+database path can be open for one and closed for the other.
+
+!!! note "Check the engine first"
+    This applies to **PostgreSQL, MySQL, SQL Server and Redshift** sources. An
+    Oracle or Snowflake source is queried only through Athena federation, so its
+    timeout is a `{prefix}-connector-sg` problem, not a serve runtime one — work
+    through [step 3](#3-open-the-database-security-group) for that group
+    instead.
+
+Check both directions of the serve runtime path:
+
+```bash
+# Set PREFIX, ENV, COA_VPC and SERVE_SG as in
+# "Find the serve runtime security group" above, then:
+DB_SG=<db-security-group>
+PORT=5432   # the engine port this source listens on
+
+# Inbound: does the database admit the serve runtime group?
+aws ec2 describe-security-group-rules \
+  --filters Name=group-id,Values="$DB_SG" \
+  --query "SecurityGroupRules[?!IsEgress].[FromPort,ToPort,ReferencedGroupInfo.GroupId,CidrIpv4]" \
+  --output text
+
+# Outbound: can the serve runtime group reach the database's network?
+aws ec2 describe-security-group-rules \
+  --filters Name=group-id,Values="$SERVE_SG" \
+  --query "SecurityGroupRules[?IsEgress && FromPort==\`$PORT\`].CidrIpv4" \
+  --output text
+```
+
+Expect the database's rules to reference `$SERVE_SG` (or a CIDR covering COA's
+VPC) on the engine port, and the serve runtime's egress to list a CIDR that
+contains the database's address. Fix whichever is missing: inbound with
+[step 3](#3-open-the-database-security-group), outbound with the
+[context keys](#let-coa-manage-the-connectivity-cdk) and a redeploy.
+
+**On a PrivateLink path, check the endpoint's security group instead.** Both
+commands above can look correct — the endpoint is inside COA's VPC, so the
+egress rule is already there — while `{prefix}-jdbc-privatelink-sg` admits only
+the discovery and connector groups:
+
+```bash
+PL_SG=$(aws ec2 describe-security-groups --output text \
+  --filters Name=group-name,Values="<prefix>-jdbc-privatelink-sg" \
+  --query "SecurityGroups[].GroupId")
+
+aws ec2 describe-security-group-rules \
+  --filters Name=group-id,Values="$PL_SG" \
+  --query "SecurityGroupRules[?!IsEgress].[FromPort,ReferencedGroupInfo.GroupId]" \
+  --output text
+```
+
+If `$SERVE_SG` is not among the referenced groups, that is the cause; see
+[PrivateLink: admit the serve runtime group on the endpoint](#privatelink-admit-the-serve-runtime-group-on-the-endpoint).
+
+!!! note "Cross-Region paths need CIDRs on both sides"
+    A security-group reference does not cross Regions. For a database in
+    another Region, allow COA's VPC CIDR on the database group rather than
+    `$SERVE_SG`.
 
 ### Quick checklist
 
@@ -333,7 +550,9 @@ database's account/VPC, which COA does not manage.
 - [ ] Peering/TGW/endpoint is **active**
 - [ ] Route from COA connector subnets → DB CIDR, on **every** such route table
 - [ ] Route from DB subnets → COA CIDR, on **every** such route table
-- [ ] DB security group allows the engine port from `{prefix}-lambda-sg` (and `{prefix}-connector-sg` for federated queries)
+- [ ] DB security group allows the engine port from `{prefix}-lambda-sg` (discovery), `{prefix}-connector-sg` (federated queries) **and the serve runtime group** (metric / direct-JDBC queries)
+- [ ] **Peering / TGW:** serve runtime group has egress to the database's CIDR — deployed with `jdbc_peer_cidrs` / `jdbc_tgw_cidrs`, not just COA's own VPC CIDR
+- [ ] **PrivateLink:** `{prefix}-jdbc-privatelink-sg` admits the serve runtime group on the endpoint port (COA admits only the discovery and connector groups)
 - [ ] Datasource `host`/`port`/`engine` match the table in [Engine ports](#engine-ports) (Aurora → cluster endpoint; MariaDB → `MYSQL`; Neptune is registered as an `RDF_SPARQL` graph source, with no `engine`)
 
 ---

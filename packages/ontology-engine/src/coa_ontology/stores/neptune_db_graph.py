@@ -53,6 +53,7 @@ from coa_common.opensearch import retry_call
 
 from coa_ontology import governed_visibility
 from coa_ontology.stores.base import GraphStore
+from coa_ontology.stores.drop_deadline import check_drop_deadline
 
 log = logging.getLogger(__name__)
 
@@ -284,6 +285,7 @@ def _sparql_update(update: str, *, retry_oom: bool = True) -> None:
     body = urlencode({"update": update})
 
     def _once() -> None:
+        check_drop_deadline()  # an ontology delete's deadline, if it set one; before each attempt
         headers = {"Content-Type": "application/x-www-form-urlencoded"}
         headers.update(_sign("POST", url, body))
         _t0 = _t.perf_counter()
@@ -1568,8 +1570,11 @@ class NeptuneDBGraphStore(GraphStore):
         # touches only typed subjects (still cluster-wide, but far fewer rows).
         subject_pattern = type_filter or "GRAPH ?g {\n            ?s ?_p ?_o .\n          }"
 
+        # Named entities only: anonymous class expressions (owl:unionOf and the like)
+        # are typed owl:Class but are blank nodes with no IRI.
         return f"""
           {subject_pattern}
+          FILTER(isIRI(?s))
           {graph_filter}
           OPTIONAL {{ GRAPH ?g {{ ?s rdfs:label ?label . }} }}
           {text_filter}"""
@@ -1797,12 +1802,13 @@ class NeptuneDBGraphStore(GraphStore):
             return {"status": "error", "error": str(e)}
 
     def count_classes_and_properties(self, ontology_id: str) -> dict | None:
-        """Count distinct owl:Class and property instances in the ontology's named graph."""
+        """Count distinct named owl:Class and property instances in the ontology's named graph."""
         graph_uri = _ontology_graph_uri(ontology_id, self._namespace)
         q = (
             f"SELECT (COUNT(DISTINCT ?c) AS ?classes) (COUNT(DISTINCT ?p) AS ?props) WHERE {{ "
             f"GRAPH <{graph_uri}> {{ "
-            f"{{ ?c a <{OWL}Class> }} UNION {{ ?p a <{OWL}DatatypeProperty> }} UNION {{ ?p a <{OWL}ObjectProperty> }} "
+            f"{{ ?c a <{OWL}Class> . FILTER(isIRI(?c)) }} "
+            f"UNION {{ ?p a <{OWL}DatatypeProperty> }} UNION {{ ?p a <{OWL}ObjectProperty> }} "
             f"}} }}"
         )
         try:
@@ -1827,6 +1833,9 @@ class NeptuneDBGraphStore(GraphStore):
         class. ``coa:groundedTo`` (+ skos:exactMatch / skos:closeMatch) is emitted by
         the inducer on a class grounded to a previously-loaded class; absent →
         the class is novel (net-new this induction).
+
+        Named classes only: anonymous class expressions (blank nodes typed
+        ``owl:Class``) are excluded from both the full and the sample view.
         """
         return f"""
         PREFIX rdf: <{RDF}>
@@ -1838,6 +1847,7 @@ class NeptuneDBGraphStore(GraphStore):
           GRAPH {gi} {{
             ?c rdf:type ?t .
             VALUES ?t {{ owl:Class rdfs:Class }}
+            FILTER(isIRI(?c))
             OPTIONAL {{ ?c rdfs:label ?label }}
             OPTIONAL {{ ?c rdfs:comment ?comment }}
             OPTIONAL {{ ?c coa:groundedTo ?groundedTo }}
@@ -2112,7 +2122,8 @@ class NeptuneDBGraphStore(GraphStore):
         Properties are read only for the domains of the returned classes:
         datatype properties with no ``rdfs:domain`` (or a blank-node domain) are not
         returned, and a class whose IRI is not http, https or urn (e.g. ``tag:``) gets
-        ``properties: []``.
+        ``properties: []``. Anonymous class expressions (blank nodes typed
+        ``owl:Class``) are excluded.
         """
         preference = _preference(label_preference)
         validate_namespace_name(namespace)
@@ -2143,6 +2154,7 @@ class NeptuneDBGraphStore(GraphStore):
                 OPTIONAL {{ ?classUri <{_SCL}isMapped> ?mapped }}
               }}
               FILTER(STRSTARTS(STR(?g), "{ns_prefix}")){_unless_governed_hidden("g", namespace)}
+              FILTER(isIRI(?classUri))
               {prefix_filter}
             }}
             GROUP BY ?classUri

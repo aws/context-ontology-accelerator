@@ -32,7 +32,7 @@ is trusted for query resolution, it is run through a 6-check validation system.
 From the repo root:
 
 ```bash
-uv sync
+uv sync --all-packages
 ```
 
 ### Run Tests
@@ -162,12 +162,6 @@ On import, OSI `datasets` entries must resolve to onboarded data sources. Resolu
 1. If the dataset has a `data_source_id` in `custom_extensions`, verify it exists
 2. Otherwise, attempt name-based matching against known sources
 3. ALL datasets must resolve — unresolved datasets block the import
-
-### Metadata Reconciliation
-
-When importing over existing metrics, metadata is merged additively with priority:
-`STEWARD > OSI_IMPORTED > AI_GENERATED`. Steward edits are never overwritten.
-Synonyms are unioned (case-insensitive dedup); descriptions only update if the current source priority is lower.
 
 ### Sample
 
@@ -303,7 +297,9 @@ The `MetricNeptuneClient` provides:
 - `delete_metric` — DELETE WHERE for all triples with the metric subject
 - `bulk_delete_metrics` — single DELETE WHERE for multiple metrics
 - `resolve_class_uris` — batch-resolves class names/labels to full URIs via
-  SPARQL VALUES query across all namespace graphs. The create/update API calls
+  SPARQL VALUES query across all namespace graphs. A name matches a class's
+  `rdfs:label`, `skos:prefLabel` or `skos:altLabel` (in that order of
+  preference, then the lowest class URI), ignoring language tags. The create/update API calls
   this automatically so users can provide friendly class names (e.g. `"Policy"`)
   which are resolved to full IRIs at write time.
 

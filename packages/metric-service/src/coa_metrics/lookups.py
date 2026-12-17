@@ -14,6 +14,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import Enum
+from typing import Any
 
 import structlog
 from coa_common.domain_models import ReviewStatus, Table
@@ -225,13 +226,19 @@ class SmusCatalogDataSourceLookup(DataSourceLookup):
         namespace_id: str,
         datasources_table: str,
         region: str = "us-east-1",
+        boto_config: Any = None,
     ) -> None:
-        """Configure the SMUS/DataZone catalog lookup and its caches."""
+        """Configure the SMUS/DataZone catalog lookup and its caches.
+
+        ``boto_config`` is the botocore config of the DataZone reads (a write gate bounds them); the reader's own
+        default when None.
+        """
         self._domain_id = domain_id
         self._project_id = project_id
         self._namespace_id = namespace_id
         self._datasources_table = datasources_table
         self._region = region
+        self._boto_config = boto_config
         self._source_present: dict[str, bool] = {}
         # Cheap path: table name → asset id, from search pages only.
         self._names_by_source: dict[str, dict[str, str]] = {}
@@ -252,7 +259,9 @@ class SmusCatalogDataSourceLookup(DataSourceLookup):
             return
 
         try:
-            names = read_asset_names_for_datasource(self._domain_id, self._project_id, data_source_id)
+            names = read_asset_names_for_datasource(
+                self._domain_id, self._project_id, data_source_id, **self._read_options()
+            )
         except Exception as exc:
             logger.warning(
                 "smus_catalog_names_read_failed",
@@ -327,7 +336,9 @@ class SmusCatalogDataSourceLookup(DataSourceLookup):
 
         ds_key = data_source_id if data_source_id.startswith("DS#") else f"DS#{data_source_id}"
         try:
-            table = read_table_for_asset(self._domain_id, asset_id, f"{ds_key}:{table_name}", data_source_id)
+            table = read_table_for_asset(
+                self._domain_id, asset_id, f"{ds_key}:{table_name}", data_source_id, **self._read_options()
+            )
         except Exception as exc:
             logger.warning(
                 "smus_asset_read_failed",
@@ -407,6 +418,10 @@ class SmusCatalogDataSourceLookup(DataSourceLookup):
         not be parsed, else None.
         """
         return self._rejection_reason.get((data_source_id, table_name.lower()))
+
+    def _read_options(self) -> dict[str, Any]:
+        """The reader's keyword for a bounded lookup; none for the reader's own default."""
+        return {} if self._boto_config is None else {"boto_config": self._boto_config}
 
     def catalog_available(self, data_source_id: str) -> bool:
         """Whether the catalog was read successfully; False means absence proves nothing."""

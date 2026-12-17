@@ -87,6 +87,7 @@ from ...query_utils import (
     unmapped_property_filter,
     validate_namespace,
 )
+from ...timeouts import GRAPH_RESOLVE_TIMEOUT_S, GRAPH_TOOL_QUERY_TIMEOUT_S
 from ..nl_to_sql.sql_generator import hit_class_iri
 from .table_tools import TableCatalog
 
@@ -116,11 +117,11 @@ def _is_safe_label(label: str) -> bool:
 MAX_HOPS = 4
 MAX_NODE_LIMIT = 200
 DEFAULT_NODE_LIMIT = 50
-_QUERY_TIMEOUT_S = 25.0
+_QUERY_TIMEOUT_S = GRAPH_TOOL_QUERY_TIMEOUT_S
 _EDGE_QUERY_LIMIT = 1000
 # Resolving the namespace's named graphs gates every other query, so it gets a
 # tighter budget: it matches one triple per graph and must be fast or useless.
-_GRAPH_RESOLVE_TIMEOUT_S = 8.0
+_GRAPH_RESOLVE_TIMEOUT_S = GRAPH_RESOLVE_TIMEOUT_S
 # A namespace holds one graph per published ontology; the cap is a backstop.
 _MAX_GRAPHS = 25
 

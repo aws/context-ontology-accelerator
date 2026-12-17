@@ -90,6 +90,14 @@ class TtlLruCache[K, V]:
         self._evicted(value)
         return None
 
+    def peek(self, key: K) -> V | None:
+        """Return the cached value like :meth:`get`, without the LRU touch and without dropping an expired entry."""
+        with self._lock:
+            entry = self._store.get(key)
+            if entry is None or self._time_fn() - entry[1] >= self._ttl_s:
+                return None
+            return entry[0]
+
     def set(self, key: K, value: V) -> None:
         """Insert/refresh ``key`` and evict the least-recently-used entry if over size."""
         dropped: list[V] = []

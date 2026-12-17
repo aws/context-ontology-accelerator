@@ -54,7 +54,12 @@ test.describe("ontology-designer: draft", () => {
     const classes = await designer.continueInDesigner();
 
     // The same proposal, the revision on screen, and every class the graph has.
-    await expect(designer.title).toHaveText(title);
+    // Both titles name the first 8 characters of the proposal's id.
+    const shortId = proposalId.slice(0, 8);
+    expect(title).toContain(shortId);
+    await expect(designer.title).toHaveText(
+      new RegExp(`^Ontology designer: .*\\b${shortId}\\b`),
+    );
     await expect(designer.revisionLine).toHaveText(
       /^Revision \d+, built on (v\d+|no version), \d+ class(es)?$/,
     );
@@ -69,7 +74,7 @@ test.describe("ontology-designer: draft", () => {
       }),
     ).toBeVisible();
     await expect(designer.inspector).toContainText(
-      "Select a class in the graph to inspect and edit it.",
+      "Select a class in the graph, or find one below, to inspect and edit it.",
     );
     expect(classes.length).toBeGreaterThan(0);
     for (const cls of classes) {
@@ -279,8 +284,10 @@ test.describe("ontology-designer: draft", () => {
     await expect(designer.historyEntry(undone)).toContainText(
       `Undid revision ${changed}`,
     );
-    await expect(change).toContainText("Undone");
-    await expect(change).toContainText(`Undone in revision ${undone}.`);
+    // Redo can still restore it, and the entry says so.
+    await expect(change).toContainText(
+      `Undone in revision ${undone}. Redo can restore it.`,
+    );
 
     await designer.openTab("Inspector");
     await expect(designer.inspectorTitle(term.label)).toBeVisible();
@@ -295,7 +302,8 @@ test.describe("ontology-designer: draft", () => {
     const { namespaceId, proposalId } = requireDesignerEnv();
     await designer.goto(namespaceId, proposalId);
     const revision = await designer.revision();
-    const unmapped = await designer.openChecks();
+    const checks = await designer.openChecks();
+    const { unmapped } = checks;
     expect(
       unmapped.labels.length,
       "the draft has a class with no table mapping",
@@ -307,6 +315,12 @@ test.describe("ontology-designer: draft", () => {
         exact: true,
       }),
     ).toBeVisible();
+    // One line counts every section's lines by severity, and each section's
+    // title counts its own, as the checks' answer has them.
+    await expect(page.getByText(checks.summary, { exact: true })).toBeVisible();
+    await expect(designer.structuredQueriesToggle).toHaveAccessibleName(
+      checks.structuredTitle,
+    );
     await expect(designer.structuredQueriesToggle).toHaveAttribute(
       "aria-expanded",
       "true",

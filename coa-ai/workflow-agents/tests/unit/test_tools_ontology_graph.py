@@ -141,6 +141,27 @@ def test_delete_ontology_refuses_a_user_ontology_while_an_induced_one_exists():
     assert "confirmationCode" not in out and "delete_ontology" not in client.names()
 
 
+def test_delete_ontology_sends_a_failed_delete_of_a_user_ontology_again_while_an_induced_one_exists():
+    """That delete passed COA's check when it began; COA finishes it once its graph is gone, or answers 409."""
+    induced = "http://coa.example/ns1/induced#"
+    failed = {
+        "ontologyId": _UPLOADED,
+        "uri": _UPLOADED,
+        "ontologyType": "user_uploaded",
+        "status": "deleting",
+        "deleteError": "Proposal delete failed: p1",
+    }
+    rows = [failed, {"ontologyId": induced, "uri": induced, "ontologyType": "induced"}]
+    client = FakeOntologyClient(listings=[rows, rows, [failed], []])
+    delete = _tool(client, "delete_ontology")
+
+    preview = delete(ontology_id=_UPLOADED)
+    assert "error" not in preview and preview["confirmationCode"]
+
+    applied = delete(ontology_id=_UPLOADED, apply=True, confirmation_code=preview["confirmationCode"])
+    assert applied["deleted"] is True and client.names().count("delete_ontology") == 1
+
+
 def test_delete_ontology_of_an_induced_target_while_another_induced_exists_previews_and_applies():
     """COA excludes the target from its induced-ontology check, so refusing
     here would deadlock a namespace holding two induced ontologies."""

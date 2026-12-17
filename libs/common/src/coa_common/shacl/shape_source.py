@@ -33,6 +33,7 @@ from rdflib import RDF, BNode, Graph, Literal, Namespace
 from rdflib.namespace import XSD
 from rdflib.term import Node
 
+from coa_common.shacl.rule_identity import RuleRef, rule_refs_by_shape, rule_sort_key
 from coa_common.shacl.safety import ensure_query_prefixes, screen_shapes_graph
 from coa_common.ttl_cache import TtlLruCache
 
@@ -118,6 +119,12 @@ class ParsedShapes:
             parsed (or failed the load-time safety screen). The validator reports
             this as ``validator_error`` rather than a benign "no shapes", so a
             broken artifact never silently disables enforcement.
+        shape_rules: the rule behind each shape that carries a publish-time mark
+            (``coa:ruleId`` / ``coa:ruleName``), so a violated shape is reported by
+            the rule's name. Empty for an artifact published before the marks.
+        rules: the distinct marked rules whose shapes are evaluated, sorted by name.
+        rule_paths: for a constraints artifact, the properties each rule constrains
+            (a rule counts as checked on a result only when one of them was returned).
     """
 
     __slots__ = (
@@ -127,6 +134,9 @@ class ParsedShapes:
         "constraint_count",
         "rule_count",
         "load_error",
+        "shape_rules",
+        "rules",
+        "rule_paths",
     )
 
     def __init__(
@@ -137,9 +147,15 @@ class ParsedShapes:
         constraint_count: int = 0,
         rule_count: int = 0,
         load_error: bool = False,
+        shape_rules: dict[Node, RuleRef] | None = None,
+        rules: tuple[RuleRef, ...] = (),
+        rule_paths: dict[RuleRef, frozenset[str]] | None = None,
     ) -> None:
-        """Store the shapes graph, constrained property URIs, and counts."""
+        """Store the shapes graph, constrained property URIs, counts and rule marks."""
         self.load_error = load_error
+        self.shape_rules = shape_rules or {}
+        self.rules = rules
+        self.rule_paths = rule_paths or {}
         self.graph = graph
         self.constrained_property_uris = constrained_property_uris
         self.shape_count = shape_count
@@ -213,6 +229,7 @@ def _parse_and_index(shapes_ttl: str) -> ParsedShapes:
     # Re-screen at load: a tampered or legacy artifact fails closed (load error).
     screen_shapes_graph(full)
     _type_simple_literals(full)
+    shape_rules = rule_refs_by_shape(full)
 
     constrained: set[str] = set()
     constraint_count = 0
@@ -226,6 +243,8 @@ def _parse_and_index(shapes_ttl: str) -> ParsedShapes:
     # carry >=1 runtime-evaluable predicate — the ONLY ones kept in the pruned
     # graph. Everything else (nodeKind/class/maxCount/sparql-only) is dropped.
     kept_prop_shapes: set = set()
+    # The properties each marked rule constrains, from the property shapes kept above.
+    rule_paths: dict[RuleRef, set[str]] = {}
 
     # A property shape is runtime-relevant if it has an sh:path AND at least one
     # property-based constraint predicate. Collect its path into the index, and
@@ -241,8 +260,12 @@ def _parse_and_index(shapes_ttl: str) -> ParsedShapes:
             constrained.add(str(path))
             constraint_count += n_constraints
             kept_prop_shapes.add(prop_shape)
+            ref = shape_rules.get(prop_shape)
             for owner in full.subjects(SH.property, prop_shape):
                 constrained_shapes.add(str(owner))
+                ref = ref or shape_rules.get(owner)
+            if ref is not None:
+                rule_paths.setdefault(ref, set()).add(str(path))
 
     if not constrained:
         return _EMPTY
@@ -298,6 +321,9 @@ def _parse_and_index(shapes_ttl: str) -> ParsedShapes:
         constrained_property_uris=frozenset(constrained),
         shape_count=len(constrained_shapes),
         constraint_count=constraint_count,
+        shape_rules=shape_rules,
+        rules=tuple(sorted(rule_paths, key=rule_sort_key)),
+        rule_paths={ref: frozenset(paths) for ref, paths in rule_paths.items()},
     )
 
 
@@ -381,6 +407,7 @@ def _parse_rules(shapes_ttl: str) -> ParsedShapes:
     ensure_query_prefixes(full)
     screen_shapes_graph(full)
     _type_simple_literals(full)
+    shape_rules = rule_refs_by_shape(full)
 
     def _present(pred) -> bool:
         return (
@@ -408,11 +435,20 @@ def _parse_rules(shapes_ttl: str) -> ParsedShapes:
     # A sentinel single-element set so ``is_empty`` (which is False here) reports a
     # non-empty, rules-present graph; the value is never used as a column gate in
     # advanced mode.
+    # Each check (the object of sh:sparql / sh:rule) carries its own rule's mark.
+    marked = {
+        ref
+        for pred in (SH.sparql, SH.rule)
+        for check in full.objects(predicate=pred)
+        if (ref := shape_rules.get(check))
+    }
     return ParsedShapes(
         graph=full,
         constrained_property_uris=frozenset({"urn:coa:shacl-rules"}),
         shape_count=len(rule_shapes),
         rule_count=rule_count,
+        shape_rules=shape_rules,
+        rules=tuple(sorted(marked, key=rule_sort_key)),
     )
 
 

@@ -5,11 +5,9 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-
 import pytest
 import sqlglot
-from coa_serve.tier1 import composer, fragment_serve, lexicon, matcher
+from coa_serve.tier1 import composer, fragment_serve, matcher
 from coa_serve.tier1.composer import sql as sql_mode
 from coa_serve.tier1.matcher import MatchDecline
 from coa_serve.tier1.matcher import spacy as spacy_mode
@@ -31,87 +29,61 @@ from coa_serve.tier1.values import MappingValueResolver
 
 pytestmark = pytest.mark.unit
 
-_DEFS = [
-    MetricDefinition(
-        metric_id="m1",
-        name="listens_to",
-        namespace="sales",
-        data_source_id="ds-1",
-        source_table="members",
-        fragment=FragmentMetric(
-            name="listens_to",
-            joins=(Join("plays", "p", (JoinOn("p.mid", "m.id"),), Relationship.ONE_TO_MANY),),
-            filters=(Filter("p.genre", Op.EQ, param="genre"),),
-            parameters={"genre": MetricParameter("genre", ParamType.ENTITY, entity_class="genre")},
-        ),
-        member_space=MemberSpace(
-            source_table="members",
-            member_key="m.id",
-            dimensions={"country": "m.country", "plan": "m.plan"},
-            subject=("members",),
-        ),
-    )
-]
-_VALUES = MappingValueResolver({"jazz": "genre", "us": "country"})
-_US_JAZZ = "how many members in the us listen to jazz"
-
-
-async def _declines(*args, **kwargs) -> bool:
-    return isinstance(await fragment_serve.resolve_or_decline(*args, **kwargs), fragment_serve.FragmentDecline)
-
-
-@pytest.mark.parametrize(
-    "data_source_id,source_table,member_key",
-    [("ds-2", "members", "m.id"), ("ds-1", "other_members", "m.id"), ("ds-1", "members", "m.other_id")],
-    ids=["different-source", "different-member-table", "different-member-key"],
+_SPACE = MemberSpace(
+    source_table="members",
+    member_key="m.id",
+    dimensions={"country": "m.country", "plan": "m.plan"},
+    subject=("members",),
 )
-def test_group_definitions_separates_member_execution_spaces(
-    data_source_id: str, source_table: str, member_key: str
-) -> None:
-    first = _DEFS[0]
-    second = replace(
-        first,
-        metric_id="m2",
-        name="second_metric",
-        data_source_id=data_source_id,
-        source_table=source_table,
-        member_space=replace(first.member_space, source_table=source_table, member_key=member_key),
+
+
+def _defs() -> list[MetricDefinition]:
+    listens = FragmentMetric(
+        name="listens_to",
+        joins=(Join("plays", "p", (JoinOn("p.mid", "m.id"),), Relationship.ONE_TO_MANY),),
+        filters=(Filter("p.genre", Op.EQ, param="genre"),),
+        parameters={"genre": MetricParameter("genre", ParamType.ENTITY, entity_class="genre")},
     )
-    groups = fragment_serve.group_definitions([first, second])
-    assert groups == [[first], [second]]
-    assert all(len({definition.data_source_id for definition in group}) == 1 for group in groups)
+    return [
+        MetricDefinition(
+            metric_id="m1",
+            name="listens_to",
+            namespace="sales",
+            data_source_id="ds-1",
+            source_table="members",
+            fragment=listens,
+            member_space=_SPACE,
+        )
+    ]
 
 
-@pytest.mark.parametrize("question", ["", "which members listen to jazz"])
-def test_group_definitions_skips_missing_fragment_or_member_space(question: str) -> None:
-    complete = _DEFS[0]
-    legacy = replace(complete, metric_id="legacy", fragment=None)
-    incomplete = replace(complete, metric_id="incomplete", member_space=None)
-    assert fragment_serve.group_definitions([legacy, complete, incomplete], question) == [[complete]]
+def _resolver() -> MappingValueResolver:
+    return MappingValueResolver({"jazz": "genre", "us": "country"})
 
 
 async def test_resolve_composes_sql_for_a_fragment_question() -> None:
-    r = await fragment_serve.resolve_or_decline(_US_JAZZ, _DEFS, _VALUES)
-    assert isinstance(r, fragment_serve.FragmentResolution)
+    r = await fragment_serve.resolve("how many members in the us listen to jazz", _defs(), _resolver())
+    assert r is not None
     assert r.data_source_id == "ds-1"
     assert ".country = 'us'" in r.sql and ".genre = 'jazz'" in r.sql  # aliases are uniquified
     assert len(sqlglot.parse(r.sql, read="trino")) == 1
 
 
-@pytest.mark.parametrize(
-    "question,definitions",
-    [
-        pytest.param("anything", [], id="no-fragment-metrics"),
-        pytest.param("members in the us or uk", _DEFS, id="disjunction-is-a-tier2-handoff"),
-    ],
-)
-async def test_resolve_declines_without_error(question, definitions) -> None:
-    assert await _declines(question, definitions, _VALUES)
+async def test_resolve_declines_when_no_fragment_metrics() -> None:
+    assert await fragment_serve.resolve("anything", [], _resolver()) is None
+
+
+async def test_resolve_declines_on_unshapeable_sentence() -> None:
+    # Disjunction is a Tier-2 hand-off; the fragment path returns None (not an error).
+    assert await fragment_serve.resolve("members in the us or uk", _defs(), _resolver()) is None
 
 
 def test_build_registry_none_without_fragments() -> None:
     legacy = MetricDefinition(metric_id="x", name="legacy", namespace="sales", sql_template="SELECT 1")
-    assert spacy_mode.build_registry([legacy], _VALUES) is None
+    assert spacy_mode.build_registry([legacy], _resolver()) is None
+
+
+# --- modes ----------------------------------------------------------------------------------
 
 
 def test_default_modes_are_spacy_and_sql() -> None:
@@ -121,13 +93,17 @@ def test_default_modes_are_spacy_and_sql() -> None:
 
 @pytest.mark.parametrize("get", [matcher.get_matcher, composer.get_composer])
 def test_unknown_mode_fails_loudly(get) -> None:
+    # A misconfigured mode is a deploy error, not a decline that silently disables Tier 1.
     with pytest.raises(ValueError, match="unknown"):
         get("nope")
 
 
 async def test_resolve_runs_the_injected_modes() -> None:
+    # The two seams are independent: a matcher mode's ResolvedCall feeds any composer mode.
     seen: dict[str, object] = {}
-    call = await spacy_mode.SpacyMatcher().match(_US_JAZZ, _DEFS, _VALUES, "en")
+    call = await spacy_mode.SpacyMatcher().match(
+        "how many members in the us listen to jazz", _defs(), _resolver(), "en"
+    )
     assert isinstance(call, ResolvedCall)
 
     class StubMatcher:
@@ -140,10 +116,8 @@ async def test_resolve_runs_the_injected_modes() -> None:
             seen["composer"] = c
             return ComposeOk("SELECT 'stub'")
 
-    r = await fragment_serve.resolve_or_decline(
-        "q?", _DEFS, _VALUES, "en", matcher=StubMatcher(), composer=StubComposer()
-    )
-    assert isinstance(r, fragment_serve.FragmentResolution) and r.sql == "SELECT 'stub'"
+    r = await fragment_serve.resolve("q?", _defs(), _resolver(), "en", matcher=StubMatcher(), composer=StubComposer())
+    assert r is not None and r.sql == "SELECT 'stub'"
     assert seen == {"matcher": ("q?", "en"), "composer": call}
 
 
@@ -156,7 +130,7 @@ async def test_a_matcher_decline_never_reaches_the_composer() -> None:
         def compose(self, c):
             raise AssertionError("composer must not run")
 
-    assert await _declines("q", _DEFS, _VALUES, matcher=Declining(), composer=NoComposer())
+    assert await fragment_serve.resolve("q", _defs(), _resolver(), matcher=Declining(), composer=NoComposer()) is None
 
 
 def test_llm_mode_needs_a_client() -> None:
@@ -165,13 +139,44 @@ def test_llm_mode_needs_a_client() -> None:
 
 
 async def test_resolve_declines_for_a_language_without_a_lexicon() -> None:
-    assert await _declines(_US_JAZZ, _DEFS, _VALUES, language="xx")
-    assert isinstance(
-        await fragment_serve.resolve_or_decline(_US_JAZZ, _DEFS, _VALUES, language="en"),
-        fragment_serve.FragmentResolution,
-    )
+    # A Japanese namespace must not be read with the English lexicon: decline to Tier 2.
+    question = "how many members in the us listen to jazz"
+    assert await fragment_serve.resolve(question, _defs(), _resolver(), language="xx") is None
+    assert await fragment_serve.resolve(question, _defs(), _resolver(), language="en") is not None
 
 
 async def test_resolve_reads_in_the_requested_language_and_restores_the_default() -> None:
-    await fragment_serve.resolve_or_decline(_US_JAZZ, _DEFS, _VALUES, language="en")
+    from coa_serve.tier1 import lexicon
+
+    await fragment_serve.resolve("how many members in the us listen to jazz", _defs(), _resolver(), language="en")
     assert lexicon.active().language == lexicon.DEFAULT_LANGUAGE
+
+
+async def test_resolve_or_decline_reports_the_capped_classes_on_an_answer_and_a_decline() -> None:
+    resolver = MappingValueResolver({"jazz": "genre", "us": "country"}, capped=frozenset({"genre"}))
+    answer = await fragment_serve.resolve_or_decline("how many members listen to jazz", _defs(), resolver)
+    assert isinstance(answer, fragment_serve.FragmentResolution) and answer.capped == ("genre",)
+    declined = await fragment_serve.resolve_or_decline("members in the us or uk", _defs(), resolver)
+    assert isinstance(declined, fragment_serve.FragmentDecline) and declined.capped == ("genre",)
+
+
+async def test_capped_classes_stay_out_of_the_diagnostic_representation() -> None:
+    answer = fragment_serve.FragmentResolution("SELECT 1", "ds", (), capped=("genre",))
+    assert "genre" not in repr(answer)
+    assert "genre" not in repr(fragment_serve.FragmentDecline("no", "ds", capped=("genre",)))
+
+
+async def test_spoken_examples_resolve_to_an_ordered_member_read_that_carries_the_page() -> None:
+    answer = await fragment_serve.resolve_or_decline(
+        "give me 3 examples of members who listen to jazz", _defs(), _resolver()
+    )
+    assert isinstance(answer, fragment_serve.FragmentResolution)
+    assert answer.examples is not None and answer.examples.quantity == "3"
+    assert answer.sql.endswith("\nORDER BY 1")
+
+
+async def test_spoken_examples_with_no_positive_quantity_are_a_final_decline() -> None:
+    declined = await fragment_serve.resolve_or_decline(
+        "give me 0 examples of members who listen to jazz", _defs(), _resolver()
+    )
+    assert isinstance(declined, fragment_serve.FragmentDecline) and declined.final

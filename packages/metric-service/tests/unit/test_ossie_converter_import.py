@@ -1,7 +1,7 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""An Ossie 0.2 document from another tool imports what COA can store and names what it cannot.
+"""F1 §5.7: another tool's Ossie 0.2 file imports what COA can store, and names what it cannot.
 
 A foreign document (no COA extension) is read by the rules in ossie_foreign.py. Table names take 1 to 3
 parts, bare or quoted. Key and join columns become column fields. A dataset without a key is stored without one.
@@ -46,7 +46,7 @@ def _dataset(name: str, source: str, *fields: dict[str, Any], key: list[str] | N
 
 
 def _doc(*datasets: dict[str, Any], **more: Any) -> str:
-    return yaml.safe_dump({"version": "0.2.0.dev0", "name": "foreign", "datasets": list(datasets), **more})
+    return yaml.safe_dump({"version": "0.2.0", "name": "foreign", "datasets": list(datasets), **more})
 
 
 def _import(text: str, *, accept: bool | None = None, source: str | None = SOURCE) -> tuple[int, Any, dict[str, Any]]:

@@ -35,7 +35,8 @@ English lines.
 The records written here add ``tboxSha256`` and ``r2rmlSha256``, the SHA-256 of the revision's
 canonical text (the open record has no hashes). An undo or a redo adds ``target``, the revision whose
 change set it reverses or repeats; a rebase adds ``skipped`` and ``fromVersion``; an applied agent
-change set adds ``changeSetId`` and ``opIndexes``.
+change set adds ``changeSetId``, ``opIndexes`` and ``rationaleMetricsHidden``, whether the turn that wrote
+its rationale hid the governed metrics (a request that hides them reads no other rationale in the history).
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
+from coa_ontology import governed_visibility
 from coa_ontology.studio import draft as store
 from coa_ontology.studio.messages import Message, english, listed, message
 from coa_ontology.studio.ops import (
@@ -361,7 +363,8 @@ def history(namespace: str, proposal_id: str, limit: int = 50, start: int | None
     The walk starts at ``start`` and follows each record's ``baseRevision``, so a number claimed by a
     writer that lost or died (a gap) is never listed. ``next`` is the revision the next page starts
     at, absent on the last page. A ``start`` past the current revision, or one that has no record, is
-    refused with :class:`InvalidHistoryStart`.
+    refused with :class:`InvalidHistoryStart`. A rationale the request may not read
+    (``governed_visibility.withheld``) is None, with ``rationaleWithheld``.
     """
     state = store.require_state(store.get_proposal(namespace, proposal_id), editable=False)
     if start is not None and start > state.revision:
@@ -375,25 +378,26 @@ def history(namespace: str, proposal_id: str, limit: int = 50, start: int | None
             if revision == start:  # a resume point the walk never reaches
                 raise InvalidHistoryStart(start) from None
             raise
-        entries.append(
-            {
-                "revision": revision,
-                "kind": record["kind"],
-                "source": record.get("source") or "user",
-                "rationale": record.get("rationale"),
-                "changeSetId": record.get("changeSetId"),
-                "author": record.get("author"),
-                "at": record.get("at"),
-                "summary": record.get("summary") or [],
-                "summaryMessages": listed(record.get("summaryMessages")),
-                "opCount": len(record.get("ops") or []),
-                "target": record.get("target"),
-                "warnings": record.get("warnings") or [],
-                "warningMessages": listed(record.get("warningMessages")),
-                "active": revision in state.applied,
-                "undone": revision in state.redo,
-            }
-        )
+        entry = {
+            "revision": revision,
+            "kind": record["kind"],
+            "source": record.get("source") or "user",
+            "rationale": record.get("rationale"),
+            "changeSetId": record.get("changeSetId"),
+            "author": record.get("author"),
+            "at": record.get("at"),
+            "summary": record.get("summary") or [],
+            "summaryMessages": listed(record.get("summaryMessages")),
+            "opCount": len(record.get("ops") or []),
+            "target": record.get("target"),
+            "warnings": record.get("warnings") or [],
+            "warningMessages": listed(record.get("warningMessages")),
+            "active": revision in state.applied,
+            "undone": revision in state.redo,
+        }
+        if entry["rationale"] and governed_visibility.withheld(record.get("rationaleMetricsHidden")):
+            entry.update(rationale=None, rationaleWithheld=True)
+        entries.append(entry)
         revision = record.get("baseRevision")
     return {
         "revision": state.revision,

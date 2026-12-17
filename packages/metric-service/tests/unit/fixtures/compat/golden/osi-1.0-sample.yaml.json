@@ -1,0 +1,114 @@
+{
+ "answer": {
+  "datasetsResolved": 2,
+  "metricsCreated": 3,
+  "metricsUpdated": 0,
+  "status": "COMPLETED"
+ },
+ "body": [
+  "content"
+ ],
+ "dataSourceId": null,
+ "governed": {
+  "documents": [],
+  "loss": []
+ },
+ "input": "osi-1.0-sample.yaml",
+ "legacy_metrics": [
+  {
+   "ai_context": {
+    "examples": [],
+    "instructions": "Use for questions about customer engagement, active user counts, or retention.",
+    "synonyms": [
+     "engaged customers",
+     "active users"
+    ]
+   },
+   "data_source_id": "ds-warehouse-prod",
+   "default_time_grain": null,
+   "defined_by": "golden-importer",
+   "description": "Count of customers with at least one order in the last 90 days",
+   "effective_from": "<today>",
+   "expression_dialects": [
+    {
+     "dialect": "POSTGRESQL",
+     "expression": "SELECT COUNT(DISTINCT customer_id) FROM public.customers WHERE last_order_date >= CURRENT_DATE - INTERVAL '90 days'"
+    }
+   ],
+   "fragment": null,
+   "name": "active_customers",
+   "ontology_concepts": [],
+   "return_type": "integer",
+   "source_table": "public.customers",
+   "unit": null
+  },
+  {
+   "ai_context": {
+    "examples": [],
+    "instructions": "",
+    "synonyms": [
+     "AOV",
+     "average basket size"
+    ]
+   },
+   "data_source_id": "ds-warehouse-prod",
+   "default_time_grain": null,
+   "defined_by": "golden-importer",
+   "description": "Average order value for completed orders",
+   "effective_from": "<today>",
+   "expression_dialects": [
+    {
+     "dialect": "POSTGRESQL",
+     "expression": "SELECT AVG(amount) FILTER (WHERE status = 'completed') FROM public.orders"
+    },
+    {
+     "dialect": "DATABRICKS",
+     "expression": "SELECT AVG(CASE WHEN status = 'completed' THEN amount END) FROM public.orders"
+    }
+   ],
+   "fragment": null,
+   "name": "avg_order_value",
+   "ontology_concepts": [],
+   "return_type": "decimal",
+   "source_table": "public.orders",
+   "unit": "USD"
+  },
+  {
+   "ai_context": {
+    "examples": [
+     "What was our total revenue last quarter?",
+     "Show me revenue by region"
+    ],
+    "instructions": "Use this metric when the user asks about revenue, sales totals, or income. Excludes cancelled and refunded orders.",
+    "synonyms": [
+     "total sales",
+     "gross revenue",
+     "income"
+    ]
+   },
+   "data_source_id": "ds-warehouse-prod",
+   "default_time_grain": "MONTH",
+   "defined_by": "golden-importer",
+   "description": "Total revenue from completed orders, excluding refunds",
+   "effective_from": "<today>",
+   "expression_dialects": [
+    {
+     "dialect": "POSTGRESQL",
+     "expression": "SELECT SUM(CASE WHEN status = 'completed' THEN amount ELSE 0 END) FROM public.orders"
+    },
+    {
+     "dialect": "SNOWFLAKE",
+     "expression": "SELECT SUM(IFF(status = 'completed', amount, 0)) FROM public.orders"
+    }
+   ],
+   "fragment": null,
+   "name": "total_revenue",
+   "ontology_concepts": [],
+   "return_type": "decimal",
+   "source_table": "public.orders",
+   "unit": "USD"
+  }
+ ],
+ "route": "/namespaces/{namespaceId}/import-osi",
+ "status": 200
+}

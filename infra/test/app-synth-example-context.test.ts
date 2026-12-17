@@ -539,7 +539,13 @@ describe("the standalone demo graph and the product context", () => {
 
 describe("a retired context key", () => {
   // bin/app.ts checks the context before it builds any stack, so this fails in seconds.
-  it.each(["graph_sources", "evaluate_api", "metric_interchange"])(
+  it.each([
+    "graph_sources",
+    "evaluate_api",
+    "metric_interchange",
+    "serve_evaluate_api_url",
+    "serve_metric_transport",
+  ])(
     "fails the app synth with %s set, naming the key",
     (key) => {
       let stderr = "";

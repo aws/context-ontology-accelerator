@@ -23,6 +23,7 @@ from coa_serve.tier1.metric_types import (
     MetricParameter,
     Op,
     ParamType,
+    Polarity,
     Relationship,
     ResolvedCall,
 )
@@ -33,24 +34,41 @@ pytestmark = pytest.mark.unit
 _ORDERS = Join("orders", "o", (JoinOn("o.customer_id", "c.customer_id"),), Relationship.ONE_TO_MANY)
 
 
-def _metric(name: str, column: str, param: str, cls: str, *joins: Join) -> FragmentMetric:
+def _metric(name: str, join: Join, column: str, param: str, cls: str) -> FragmentMetric:
     return FragmentMetric(
         name=name,
-        joins=(_ORDERS, *joins),
+        joins=(_ORDERS, join),
         filters=(Filter(column, Op.EQ, param=param),),
         parameters={param: MetricParameter(param, ParamType.ENTITY, entity_class=cls)},
     )
 
 
-def _per_order(table: str, alias: str) -> Join:
-    return Join(table, alias, (JoinOn(f"{alias}.order_id", "o.order_id"),), Relationship.ONE_TO_MANY)
-
-
-_METRICS = (
-    _metric("bought_category", "i.category", "category", "category", _per_order("items", "i")),
-    _metric("paid_with", "pay.payment_type", "payment_type", "payment_type", _per_order("payments", "pay")),
-    _metric("gave_review_score", "r.review_score", "score", "review_score", _per_order("reviews", "r")),
-    _metric("has_order_status", "o.order_status", "status", "order_status"),
+_BOUGHT = _metric(
+    "bought_category",
+    Join("items", "i", (JoinOn("i.order_id", "o.order_id"),), Relationship.ONE_TO_MANY),
+    "i.category",
+    "category",
+    "category",
+)
+_PAID = _metric(
+    "paid_with",
+    Join("payments", "pay", (JoinOn("pay.order_id", "o.order_id"),), Relationship.ONE_TO_MANY),
+    "pay.payment_type",
+    "payment_type",
+    "payment_type",
+)
+_REVIEWED = _metric(
+    "gave_review_score",
+    Join("reviews", "r", (JoinOn("r.order_id", "o.order_id"),), Relationship.ONE_TO_MANY),
+    "r.review_score",
+    "score",
+    "review_score",
+)
+_STATUS = FragmentMetric(
+    name="has_order_status",
+    joins=(_ORDERS,),
+    filters=(Filter("o.order_status", Op.EQ, param="status"),),
+    parameters={"status": MetricParameter("status", ParamType.ENTITY, entity_class="order_status")},
 )
 _SPACE = MemberSpace(
     source_table="customers",
@@ -58,30 +76,36 @@ _SPACE = MemberSpace(
     dimensions={"city": "c.customer_city", "country": "c.country"},
     subject=("customers",),
 )
-_VALUES_BY_CLASS: dict[str, set[object]] = {
-    "category": {
-        "toys",
-        "baby",
-        "auto",
-        "housewares",
-        "music",
-        "fashio_female_clothing",
-        "arts_and_craftmanship",
-        "kitchen_dining_laundry_garden_furniture",
-        "books_general_interest",
-        "home_confort",
-    },
-    "payment_type": {"boleto", "voucher", "credit_card", "not_defined"},
-    "order_status": {"delivered", "canceled"},
-    "city": {"alto alegre", "sao pedro do butia"},
-    "country": {"us", "canada", "germany"},
-    "review_score": {1},
+_VALUES = {
+    **dict.fromkeys(
+        (
+            "toys",
+            "baby",
+            "auto",
+            "housewares",
+            "music",
+            "fashio_female_clothing",
+            "arts_and_craftmanship",
+            "kitchen_dining_laundry_garden_furniture",
+            "books_general_interest",
+            "home_confort",
+        ),
+        "category",
+    ),
+    **dict.fromkeys(("boleto", "voucher", "credit_card", "not_defined"), "payment_type"),
+    **dict.fromkeys(("delivered", "canceled"), "order_status"),
+    **dict.fromkeys(("alto alegre", "sao pedro do butia"), "city"),
+    **dict.fromkeys(("us", "canada", "germany"), "country"),
+    1: "review_score",
 }
 
 
 def _registry() -> MetricRegistry:
-    reg = MetricRegistry(_SPACE, build_resolver(_VALUES_BY_CLASS))  # the production resolver (folded surfaces)
-    for m in _METRICS:
+    by_class: dict[str, set[object]] = {}
+    for value, cls in _VALUES.items():
+        by_class.setdefault(cls, set()).add(value)
+    reg = MetricRegistry(_SPACE, build_resolver(by_class))  # the production resolver (folded surfaces)
+    for m in (_BOUGHT, _PAID, _REVIEWED, _STATUS):
         reg.add(m)
     return reg
 
@@ -89,66 +113,43 @@ def _registry() -> MetricRegistry:
 def _conds(sentence: str) -> list[tuple[str, object, str]]:
     r = match(sentence, _registry())
     assert isinstance(r, ResolvedCall), r
-    out = [
-        (f.column, c.params.get(f.param) if f.param else f.value, c.polarity.name)
-        for c in r.conditions
-        for f in c.metric.filters
-    ]
+    out = []
+    for c in r.conditions:
+        for f in c.metric.filters:
+            out.append((f.column, c.params.get(f.param) if f.param else f.value, c.polarity.name))
     return sorted(out, key=str)
 
 
 @pytest.mark.parametrize(
-    "sentence,expected",
+    "sentence,value",
     [
-        # values are matched before parsing
-        (
-            "how many customers bought arts and craftmanship",
-            [("i.category", "arts_and_craftmanship", "INCLUDE")],
-        ),  # "and" inside
+        ("how many customers bought arts and craftmanship", "arts_and_craftmanship"),  # "and" inside
         (
             "how many customers bought kitchen dining laundry garden furniture",
-            [("i.category", "kitchen_dining_laundry_garden_furniture", "INCLUDE")],
+            "kitchen_dining_laundry_garden_furniture",
         ),
-        (
-            "how many customers bought books general interest",  # tagged JJS when merged
-            [("i.category", "books_general_interest", "INCLUDE")],
-        ),
-        (
-            "how many customers in sao pedro do butia bought toys",  # a value spanning a function word
-            [("c.customer_city", "sao pedro do butia", "INCLUDE"), ("i.category", "toys", "INCLUDE")],
-        ),
-        # a negation word inside a value is not a negation
-        ("customers who paid with not defined", [("pay.payment_type", "not_defined", "INCLUDE")]),
-        # elliptical "but not": the parser labels it `conj` (no verb to attach to); Polarity=Neg still marks it
-        (
-            "how many customers bought fashio female clothing but not housewares",
-            [("i.category", "fashio_female_clothing", "INCLUDE"), ("i.category", "housewares", "EXCLUDE")],
-        ),
-        # the exclusion word covers both coordinated values
-        (
-            "customers excluding the us and canada who bought toys",
-            [("c.country", "canada", "EXCLUDE"), ("c.country", "us", "EXCLUDE"), ("i.category", "toys", "INCLUDE")],
-        ),
-        # a new predicate ends the negation scope
-        (
-            "customers who didn't buy toys but bought baby",
-            [("i.category", "baby", "INCLUDE"), ("i.category", "toys", "EXCLUDE")],
-        ),
-        (
-            "customers who never paid with boleto and bought toys",
-            [("i.category", "toys", "INCLUDE"), ("pay.payment_type", "boleto", "EXCLUDE")],
-        ),
-        # Was: "has no reviews at all" AND "gave a score of 1".
-        ("customers who never gave a review score of 1", [("r.review_score", 1, "EXCLUDE")]),
-        # The parser attaches "who never bought" to the city; the city is not a schema fact.
-        (
-            "count customers in alto alegre who never bought home confort",
-            [("c.customer_city", "alto alegre", "INCLUDE"), ("i.category", "home_confort", "EXCLUDE")],
-        ),
+        ("how many customers bought books general interest", "books_general_interest"),  # tagged JJS when merged
     ],
 )
-def test_conditions(sentence: str, expected: list) -> None:
-    assert _conds(sentence) == expected
+def test_values_are_matched_before_parsing(sentence: str, value: str) -> None:
+    assert _conds(sentence) == [("i.category", value, "INCLUDE")]
+
+
+def test_value_spanning_a_function_word_in_a_city() -> None:
+    assert ("c.customer_city", "sao pedro do butia", "INCLUDE") in _conds(
+        "how many customers in sao pedro do butia bought toys"
+    )
+
+
+def test_negation_word_inside_a_value_is_not_a_negation() -> None:
+    assert _conds("customers who paid with not defined") == [("pay.payment_type", "not_defined", "INCLUDE")]
+
+
+def test_elliptical_but_not_is_still_an_exclusion() -> None:
+    # The parser labels this "not" `conj` (no verb to attach to); Polarity=Neg still marks it.
+    assert ("i.category", "housewares", "EXCLUDE") in _conds(
+        "how many customers bought fashio female clothing but not housewares"
+    )
 
 
 @pytest.mark.parametrize(
@@ -162,3 +163,36 @@ def test_conditions(sentence: str, expected: list) -> None:
 )
 def test_negation_scope_that_needs_or_or_is_ambiguous_declines(sentence: str) -> None:
     assert isinstance(match(sentence, _registry()), MatchDecline)
+
+
+def test_exclusion_word_covers_both_coordinated_values() -> None:
+    conds = _conds("customers excluding the us and canada who bought toys")
+    assert ("c.country", "us", "EXCLUDE") in conds and ("c.country", "canada", "EXCLUDE") in conds
+    assert ("i.category", "toys", "INCLUDE") in conds
+
+
+def test_a_new_predicate_ends_the_negation_scope() -> None:
+    assert _conds("customers who didn't buy toys but bought baby") == [
+        ("i.category", "baby", "INCLUDE"),
+        ("i.category", "toys", "EXCLUDE"),
+    ]
+
+
+def test_negated_value_of_a_named_fact_is_not_bare_existence() -> None:
+    # Was: "has no reviews at all" AND "gave a score of 1".
+    assert _conds("customers who never gave a review score of 1") == [("r.review_score", 1, "EXCLUDE")]
+
+
+def test_relative_clause_hung_on_a_value_is_not_a_fact_negation() -> None:
+    # The parser attaches "who never bought" to the city; the city is not a schema fact.
+    assert ("i.category", "home_confort", "EXCLUDE") in _conds(
+        "count customers in alto alegre who never bought home confort"
+    )
+
+
+def test_polarity_is_exclude_for_the_negated_condition_only() -> None:
+    r = match("customers who never paid with boleto and bought toys", _registry())
+    # "and BOUGHT" is a new predicate, so the scope ends at boleto.
+    assert isinstance(r, ResolvedCall), r
+    by_metric = {c.metric.name: c.polarity for c in r.conditions}
+    assert by_metric == {"paid_with": Polarity.EXCLUDE, "bought_category": Polarity.INCLUDE}

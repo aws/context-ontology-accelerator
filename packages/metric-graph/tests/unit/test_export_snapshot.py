@@ -18,11 +18,7 @@ METRICS = Path(__file__).resolve().parents[2] / "examples" / "metrics.yaml"
 def assert_admitted_meaning(restored: Catalog, admitted: Catalog) -> None:
     assert restored.metrics == admitted.metrics
     assert restored.payload == admitted.payload
-    assert (restored.source_id, restored.graph, restored.predicates) == (
-        admitted.source_id,
-        admitted.graph,
-        admitted.predicates,
-    )
+    assert (restored.source_id, restored.graph) == (admitted.source_id, admitted.graph)
     assert {key: value for key, value in restored.envelope.items() if key != "custom_extensions"} == {
         key: value for key, value in admitted.envelope.items() if key != "custom_extensions"
     }

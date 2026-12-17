@@ -15,7 +15,7 @@ import pytest
 from measure_support import ID, JAZZ, interest, write_fixture
 
 from coa_metric_graph import deployed, measure_runtime, neptune_executor
-from coa_metric_graph.measure_runtime import compile_query, compiled_query, execute_measure
+from coa_metric_graph.measure_runtime import compile_query, execute_measure
 from coa_metric_graph.models import AdmissionError
 
 SOCCER = interest(ID + "soccer")
@@ -64,7 +64,9 @@ def test_deployed_compile_graph_never_reaches_neptune(tmp_path: Path, monkeypatc
     monkeypatch.setattr(deployed.NeptuneExecutor, "from_env", staticmethod(lambda: _NeverSends()))
     paths = write_fixture(tmp_path)
     compiled = deployed.compile_graph(*paths, COUNT)
-    assert compiled["status"] == "ok" and compiled["query"] == compiled_query(*paths, COUNT, anchor=True).query
+    # the remote engine's form: the same read with its anchor (measure_compiler.anchor_line), checked the same way
+    anchored = measure_runtime.compiled_query(*paths, COUNT, anchor=True).query
+    assert compiled["status"] == "ok" and compiled["query"] == anchored
 
 
 def test_deployed_compile_graph_needs_the_neptune_configuration_evaluate_needs(

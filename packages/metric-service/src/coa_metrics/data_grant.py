@@ -24,6 +24,7 @@ from coa_common.governed_model.datasets import Dataset
 from coa_common.governed_model.entities import Entity, RdfIriIdentity
 from coa_common.governed_model.metrics import AggMeasure, Metric, SparqlStatementMeasure, SqlStatementMeasure
 from coa_common.governed_model.refusals import ModelError
+from coa_common.governed_model.relationships import Relationship
 from coa_common.governed_model.segments import Segment
 from coa_common.sql_safety import select_tier1_sql_expression
 
@@ -246,6 +247,28 @@ class DataGrant:
             return not graph_source_restricted(dataset.source.data_source_id, self.profile)
         columns = [found.column or found.name for name in fields if (found := dataset.field(name)) is not None]
         return table_readable(dataset.source.table, columns, self.profile)
+
+    def dataset_readable(self, dataset: Dataset) -> bool:
+        """The dataset's table (or graph source) is one the caller may read."""
+        return not self.profile or self._dataset_readable(dataset)
+
+    def dataset_listable(self, dataset: Dataset) -> bool:
+        """The dataset's table (or graph source) and every column of its primary key are ones the caller may read.
+
+        A dataset whose key the caller may not read is not listed at all: its ``primaryKey`` and key field would name
+        the denied column, and Tier 1 cannot compose over a dataset without its key.
+        """
+        return not self.profile or self._dataset_readable(dataset, dataset.primary_key)
+
+    def relationship_readable(self, relationship: Relationship) -> bool:
+        """Every column a relationship joins on, at both ends, is one the caller may read."""
+        if not self.profile:
+            return True
+        ends = (
+            (relationship.from_dataset, relationship.from_columns),
+            (relationship.to_dataset, relationship.to_columns),
+        )
+        return all(self.field_readable(f"{dataset}.{column}") for dataset, columns in ends for column in columns)
 
     def field_readable(self, ref: str) -> bool:
         """A ``dataset.field`` reference the caller may read."""

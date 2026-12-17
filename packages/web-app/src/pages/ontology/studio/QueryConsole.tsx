@@ -45,16 +45,49 @@ export interface ConsoleQuery {
   language: StudioQueryLanguage;
   target: StudioQueryTarget | "vkg";
   query: string;
+  /** Run it as soon as it is open (Run on database). */
+  run?: boolean;
 }
 
 /** The longest query the engine takes. */
 export const MAX_QUERY = 20000;
 
-const TARGETS: { value: ConsoleTarget; label: AppMessage }[] = [
-  { value: "draft", label: "Draft (SPARQL)" },
-  { value: "lexical", label: "Lexical graph (Cypher)" },
-  { value: "vkg", label: "Database via VKG (SPARQL)" },
+/**
+ * What each target reads, with its query language as the option's tag. The
+ * database's line names the active version when it is known.
+ */
+const TARGETS: {
+  value: ConsoleTarget;
+  label: AppMessage;
+  language: string;
+  description: AppMessage;
+}[] = [
+  {
+    value: "draft",
+    label: "This draft",
+    language: "SPARQL",
+    description: "Classes, attributes and relationships, no data rows.",
+  },
+  {
+    value: "lexical",
+    label: "Documents",
+    language: "Cypher",
+    description: "Entities and facts extracted from the documents.",
+  },
+  {
+    value: "vkg",
+    label: "Database",
+    language: "SPARQL",
+    description: "Live rows through the active version, not this draft.",
+  },
 ];
+
+/** The sentence a request for help with a query on each target starts with. */
+const HELP_REQUESTS: Record<ConsoleTarget, AppMessage> = {
+  draft: "Help me with this SPARQL query on the draft:",
+  lexical: "Help me with this Cypher query on the documents:",
+  vkg: "Help me with this SPARQL query on the database:",
+};
 
 /** The lexical graph's tenant labels carry the namespace id without hyphens, cut to 25 characters. */
 function tenantOf(namespace: string): string {
@@ -178,12 +211,16 @@ export interface QueryConsoleProps {
    * under the target, and the console starts on the VKG.
    */
   draftClosedReason?: string;
+  /** The served version, which a database query reads through the VKG; null when unknown. */
+  activeVersion?: number | null;
   /** A query to open; taken once, then `onPrefillTaken` is called. */
   prefill: ConsoleQuery | null;
   onPrefillTaken: () => void;
   onOpenTerm: (iri: string) => void;
   /** Prefill the chat with a message and switch to it. */
   onAsk: (text: string) => void;
+  /** Open the help at what each target reads. */
+  onTargetsHelp: () => void;
 }
 
 function targetOf(q: ConsoleQuery): ConsoleTarget {
@@ -202,15 +239,24 @@ export function QueryConsole({
   readOnly = false,
   deniedReason,
   draftClosedReason,
+  activeVersion = null,
   prefill,
   onPrefillTaken,
   onOpenTerm,
   onAsk,
+  onTargetsHelp,
 }: QueryConsoleProps) {
   const { t } = useAppI18n();
   const targets = TARGETS.map((o) => ({
     value: o.value,
     label: t(o.label),
+    labelTag: o.language,
+    description:
+      o.value === "vkg" && activeVersion !== null
+        ? t("Live rows through active v{version}, not this draft.", {
+            version: activeVersion,
+          })
+        : t(o.description),
     ...(o.value === "draft" && draftClosedReason !== undefined
       ? { disabled: true, disabledReason: draftClosedReason }
       : {}),
@@ -226,6 +272,9 @@ export function QueryConsole({
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [shown, setShown] = useState<Shown | null>(null);
+  // Bumped by a query opened to run at once (Run on database): it runs once
+  // the console shows it, on the target it was opened on.
+  const [runRequest, setRunRequest] = useState(0);
   // Bumped by each run and each query opened: a run's answer is used only
   // while neither has come since.
   const runs = useRef(0);
@@ -248,8 +297,15 @@ export function QueryConsole({
     setError(null);
     // The rows still shown would read as the opened query's.
     setShown(null);
+    if (prefill.run) setRunRequest((n) => n + 1);
     onPrefillTaken();
   }, [prefill, onPrefillTaken]);
+
+  useEffect(() => {
+    if (runRequest > 0) void run();
+    // Once for each request: the query and the target are those it opened.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [runRequest]);
 
   async function run() {
     const queryText = text.trim();
@@ -313,10 +369,9 @@ export function QueryConsole({
 
   function ask() {
     const language = target === "lexical" ? "cypher" : "sparql";
-    const where = targets.find((o) => o.value === target)?.label ?? target;
     const problem = error ? `\n${t("It fails with: {error}", { error })}` : "";
     onAsk(
-      `${t("Help me with this query on {where}:", { where })}\n\`\`\`${language}\n${text.trim()}\n\`\`\`${problem}`,
+      `${t(HELP_REQUESTS[target])}\n\`\`\`${language}\n${text.trim()}\n\`\`\`${problem}`,
     );
   }
 
@@ -356,10 +411,31 @@ export function QueryConsole({
               "Test what the draft, the documents and the database can answer before you accept. Queries are read-only, return at most 1,000 rows and must finish within 20 seconds.",
             )}
       </Box>
+      {/* A read-only draft has no Ask the assistant. */}
+      <Box color="text-body-secondary">
+        {readOnly
+          ? t("Not sure how to write the query? Insert a sample.")
+          : t(
+              "Not sure how to write the query? Insert a sample or ask the assistant.",
+            )}
+      </Box>
       {/* The Draft target is off only inside the list: the reason shows
-          under it too. */}
-      <FormField label={t("Query")} constraintText={draftClosedReason}>
+          under it too. The field shows the whole target, what it reads too. */}
+      <FormField
+        label={t("Query")}
+        info={
+          <Link
+            variant="info"
+            ariaLabel={t("Info about query targets")}
+            onFollow={onTargetsHelp}
+          >
+            {t("Info")}
+          </Link>
+        }
+        constraintText={draftClosedReason}
+      >
         <Select
+          triggerVariant="option"
           selectedOption={targets.find((o) => o.value === target) ?? null}
           options={targets}
           onChange={({ detail }) => {

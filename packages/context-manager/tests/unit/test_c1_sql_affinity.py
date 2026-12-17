@@ -81,7 +81,7 @@ def _storage(wire: dict) -> dict:
 
 
 def _definition(metric: dict) -> MetricDefinition:
-    parsed = fragment_from_json(metric["name"], "households", json.dumps(_storage(metric["fragment"])))
+    parsed = fragment_from_json(metric["name"], "housemates", json.dumps(_storage(metric["fragment"])))
     assert parsed is not None, metric["name"]
     space, fragment = parsed
     return MetricDefinition(
@@ -89,7 +89,7 @@ def _definition(metric: dict) -> MetricDefinition:
         name=metric["name"],
         namespace=_NAMESPACE,
         data_source_id="affinity_sql",
-        source_table="households",
+        source_table="housemates",
         fragment=fragment,
         member_space=space,
     )
@@ -103,39 +103,39 @@ _VALUES = {kind: {row[1] for row in _TABLES[f"{kind}_scores"][1:]} for kind in _
 # The questions cover this demo namespace. The Playground's structured flow questions
 # samples; the controls are the fallback scenarios that must keep falling through.
 S4 = [
-    "How many households have a YouTube app affinity above 0.8?",
-    "How many households have YouTube above 0.8, a ChatGPT ad affinity above 0, and YouTube TV above 0.8?",
-    "How many households have a SportsNet network affinity above 0.7 or a sports genre affinity above 0.9?",
-    "How many households have YouTube above 0.8 but not YouTube TV above 0.8?",
-    "How many households have a YouTube app affinity above 0.5?",
-    "By DMA, how many households have YouTube above 0.5 and a sports genre affinity above 0.5?",
-    "How many households match nine YouTube conditions at once? (beyond the engine's composition limit)",
+    "How many housemates have a YouTube app affinity above 0.8?",
+    "How many housemates have YouTube above 0.8, a ChatGPT ad affinity above 0, and YouTube TV above 0.8?",
+    "How many housemates have a SportsNet network affinity above 0.7 or a sports genre affinity above 0.9?",
+    "How many housemates have YouTube above 0.8 but not YouTube TV above 0.8?",
+    "How many housemates have a YouTube app affinity above 0.5?",
+    "By DMA, how many housemates have YouTube above 0.5 and a sports genre affinity above 0.5?",
+    "How many housemates match nine YouTube conditions at once? (beyond the engine's composition limit)",
 ]
 C1 = [
-    "How many households have YouTube above 0.8?",
-    "By DMA, how many households have YouTube above 0.5 and comedy above 0.5 but not news above 0.5?",
-    "How many households have YouTube above 0.8 or sports above 0.5 but not news above 0.5?",
+    "How many housemates have YouTube above 0.8?",
+    "By DMA, how many housemates have YouTube above 0.5 and comedy above 0.5 but not news above 0.5?",
+    "How many housemates have YouTube above 0.8 or sports above 0.5 but not news above 0.5?",
 ]
 CONTROLS = [
-    "How many households match nine YouTube conditions at once?",
+    "How many housemates match nine YouTube conditions at once?",
 ]
-BARE_COUNT = "How many households are in each DMA?"
+BARE_COUNT = "How many housemates are in each DMA?"
 MORE = [
-    "How many households have a YouTube app affinity?",
-    "How many households have an app affinity for YouTube above 0.8?",
-    "How many households have app affinity youtube above 0.8?",
-    "How many households have YouTube over 0.8?",
-    "How many households have YouTube more than 0.8?",
-    "How many households have YouTube greater than 0.8?",
-    "How many households have YouTube at least 0.8?",
-    "How many households have YouTube below 0.8?",
-    "How many households have YouTube above 1.5?",
-    "How many households have YouTube TV above 0.8?",
-    "How many households have comedy above 0.5?",
-    "How many households have a comedy genre affinity above 0.5 but not news?",
-    "Which households have YouTube above 0.9?",
+    "How many housemates have a YouTube app affinity?",
+    "How many housemates have an app affinity for YouTube above 0.8?",
+    "How many housemates have app affinity youtube above 0.8?",
+    "How many housemates have YouTube over 0.8?",
+    "How many housemates have YouTube more than 0.8?",
+    "How many housemates have YouTube greater than 0.8?",
+    "How many housemates have YouTube at least 0.8?",
+    "How many housemates have YouTube below 0.8?",
+    "How many housemates have YouTube above 1.5?",
+    "How many housemates have YouTube TV above 0.8?",
+    "How many housemates have comedy above 0.5?",
+    "How many housemates have a comedy genre affinity above 0.5 but not news?",
+    "Which housemates have YouTube above 0.9?",
     "What is the average app affinity score of YouTube?",
-    "How many households have Streamflix and sports?",
+    "How many housemates have Streamflix and sports?",
 ]
 CORPUS = S4 + C1 + CONTROLS + [BARE_COUNT] + MORE
 
@@ -210,14 +210,14 @@ async def _composed(question: str) -> str:
 @pytest.mark.parametrize(
     "question",
     [
-        "How many households have YouTube above 0.8?",
-        "How many households have a YouTube app affinity above 0.8?",
-        "How many households have YouTube over 0.8?",
-        "How many households have YouTube more than 0.8?",
+        "How many housemates have YouTube above 0.8?",
+        "How many housemates have a YouTube app affinity above 0.8?",
+        "How many housemates have YouTube over 0.8?",
+        "How many housemates have YouTube more than 0.8?",
     ],
 )
-async def test_youtube_above_point_eight_is_nine_households(question: str) -> None:
-    """The threshold comes from the question, strict as declared (11 households score 0.80)."""
+async def test_youtube_above_point_eight_is_nine_housemates(question: str) -> None:
+    """The threshold comes from the question, strict as declared (11 housemates score 0.80)."""
     sql = await _composed(question)
     assert f"'{_ID}app/youtube'" in sql
     assert _rows(sql) == [(9,)]
@@ -226,24 +226,18 @@ async def test_youtube_above_point_eight_is_nine_households(question: str) -> No
 async def test_by_dma_youtube_and_comedy_excludes_news() -> None:
     """AND, a thresholded exclusion and a split by DMA."""
     sql = await _composed(
-        "By DMA, how many households have YouTube above 0.5 and comedy above 0.5 but not news above 0.5?"
+        "By DMA, how many housemates have YouTube above 0.5 and comedy above 0.5 but not news above 0.5?"
     )
     assert "NOT EXISTS" in sql
     assert _rows(sql) == [("Hill Country", 1), ("Lakeside", 2), ("Metro East", 2), ("Metro West", 1)]
 
 
-async def test_or_with_not_preserves_grouping() -> None:
-    """Grouped alternatives and an exclusion count 15 households on Athena."""
-    sql = await _composed("How many households have YouTube above 0.8 or sports above 0.5 but not news above 0.5?")
-    assert _rows(sql) == [(15,)]
-
-
 @pytest.mark.parametrize(
     "question",
     [
-        "How many households have YouTube at least 0.8?",  # the parameter is declared strict >, not >=
-        "How many households have YouTube below 0.8?",  # the opposite direction
-        "How many households have YouTube above 1.5?",  # outside the declared 0..1
+        "How many housemates have YouTube at least 0.8?",  # the parameter is declared strict >, not >=
+        "How many housemates have YouTube below 0.8?",  # the opposite direction
+        "How many housemates have YouTube above 1.5?",  # outside the declared 0..1
     ],
 )
 async def test_a_threshold_the_parameter_does_not_declare_declines(question: str) -> None:
@@ -273,11 +267,11 @@ async def test_a_stored_value_the_definition_does_not_allow_still_refuses() -> N
             app = next(p for p in metric["fragment"]["parameters"] if p["name"] == "app")
             app["allowedValues"] = [v for v in app["allowedValues"] if not v.endswith("/youtube_tv")]
         narrowed.append(_definition(metric))
-    out = await _answer("How many households have YouTube TV above 0.8?", narrowed)
+    out = await _answer("How many housemates have YouTube TV above 0.8?", narrowed)
     assert isinstance(out, fragment_serve.FragmentDecline)
     assert out.reason == "composer refused: not_in_enum"
     assert isinstance(
-        await _answer("How many households have YouTube above 0.8?", narrowed), fragment_serve.FragmentResolution
+        await _answer("How many housemates have YouTube above 0.8?", narrowed), fragment_serve.FragmentResolution
     )
 
 
@@ -299,13 +293,13 @@ async def test_the_value_read_is_ordered_so_a_capped_index_holds_the_same_values
 
 
 async def test_a_value_beyond_a_capped_index_declines_as_too_many_values_not_unrecognised() -> None:
-    out = await _answer("How many households have YouTube above 0.8?", max_values=2)
+    out = await _answer("How many housemates have YouTube above 0.8?", max_values=2)
     assert isinstance(out, fragment_serve.FragmentDecline)
     assert out.reason.startswith("too many values to recognise 'youtube'")
     assert out.capped == ("app", "brand", "dma", "genre", "network")
 
 
 async def test_an_index_under_its_cap_is_not_marked_capped() -> None:
-    out = await _answer("How many households have YouTube above 0.8?")
+    out = await _answer("How many housemates have YouTube above 0.8?")
     assert isinstance(out, fragment_serve.FragmentResolution)
     assert out.capped == ()

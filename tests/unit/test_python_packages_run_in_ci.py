@@ -77,7 +77,13 @@ def test_no_metric_service_test_skips_on_a_missing_metric_graph() -> None:
 
 
 def _python_projects() -> set[str]:
-    return {str(_project(package)["name"]) for package in PACKAGES}
+    extra = [
+        p.parent
+        for tree in ("coa-ai", "context-edition")
+        for p in (ROOT / tree).glob("*/pyproject.toml")
+        if (p.parent / "project.json").is_file()
+    ]
+    return {str(_project(package)["name"]) for package in [*PACKAGES, *extra]}
 
 
 class _CiLoader(yaml.SafeLoader):
@@ -177,15 +183,25 @@ def _nx_tests() -> list[NxTest]:
     return found
 
 
+def _excluded(test: NxTest, jobs: dict[str, dict[str, Any]]) -> frozenset[str]:
+    """What a job excludes, less the projects the merge train runs in a job of their own."""
+    if test.job != "unit-test-merge-train-python":
+        return test.exclude
+    own = {p for p in test.exclude if (job := jobs.get(f"unit-test-merge-train-{p}")) and not _never_runs(job)}
+    return test.exclude - own
+
+
 def test_every_python_job_runs_every_python_package() -> None:
-    """Each *-python job runs the whole Python slice: run-many naming every member, or affected excluding none."""
+    """Each *-python job runs the whole Python slice: run-many naming every member, or affected excluding none.
+    The merge train may leave out a project that runs in its own unit-test-merge-train-<project> job."""
     python = _python_projects()
-    jobs = {t.job for t in _nx_tests() if t.job.endswith("-python")}
-    assert {"unit-test-mr-python", "unit-test-merge-train-python", "unit-test-main-python"} <= jobs
+    jobs = _ci_jobs()
+    names = {t.job for t in _nx_tests() if t.job.endswith("-python")}
+    assert {"unit-test-mr-python", "unit-test-merge-train-python", "unit-test-main-python"} <= names
     short = [
-        (t.job, sorted(python - (t.projects or python)), sorted(python & t.exclude))
+        (t.job, sorted(python - (t.projects or python)), sorted(python & _excluded(t, jobs)))
         for t in _nx_tests()
-        if t.job.endswith("-python") and (python - (t.projects or python) or python & t.exclude)
+        if t.job.endswith("-python") and (python - (t.projects or python) or python & _excluded(t, jobs))
     ]
     assert short == []
 
@@ -204,7 +220,10 @@ def test_every_run_many_list_that_runs_python_runs_every_python_package() -> Non
 def test_every_affected_job_that_excludes_python_excludes_every_python_package() -> None:
     """The web-app and infra jobs exclude the Python slice; a member left off would run there instead."""
     python = _python_projects()
-    missing = [(t.job, sorted(python - t.exclude)) for t in _nx_tests() if t.exclude & python and python - t.exclude]
+    jobs = _ci_jobs()
+    missing = [
+        (t.job, sorted(python - t.exclude)) for t in _nx_tests() if _excluded(t, jobs) & python and python - t.exclude
+    ]
     assert missing == []
 
 

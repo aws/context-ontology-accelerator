@@ -36,12 +36,12 @@ vi.mock("../api-hooks/use-graph-definitions", () => ({
   useCoaNativeExport: () => ({ data: { documents: mockDocuments } }),
   useReadCoaNativeExport: () => mockRead,
   useOntologyVocabulary: () => ({
-    classes: [{ uri: `${S}Household`, label: "Household" }],
+    classes: [{ uri: `${S}Housemate`, label: "Housemate" }],
     properties: [
       {
         uri: `${S}appAffinity`,
         label: "App affinity",
-        domain: `${S}Household`,
+        domain: `${S}Housemate`,
         range: `${S}AppAffinity`,
         kind: "object",
       },
@@ -62,14 +62,14 @@ vi.mock("../api-hooks/use-graph-definitions", () => ({
       {
         uri: `${S}income`,
         label: "Income",
-        domain: `${S}Household`,
+        domain: `${S}Housemate`,
         range: `${XSD}decimal`,
         kind: "datatype",
       },
       {
         uri: `${S}rating`,
         label: "Rating",
-        domain: `${S}Household`,
+        domain: `${S}Housemate`,
         range: `${XSD}double`,
         kind: "datatype",
       },
@@ -78,21 +78,21 @@ vi.mock("../api-hooks/use-graph-definitions", () => ({
   }),
 }));
 
-const HOUSEHOLD: GovernedDocument = {
+const HOUSEMATE: GovernedDocument = {
   kind: "entity",
-  key: "household",
+  key: "housemate",
   document: {
-    name: "household",
+    name: "housemate",
     identity: {
       kind: "RDF_IRI",
-      class: `${S}Household`,
+      class: `${S}Housemate`,
       memberVariable: "member",
     },
   },
 };
 
 const FORM = contract.form;
-/** The order the builder offers a Household's paths in (pathChoices). */
+/** The order the builder offers a Housemate's paths in (pathChoices). */
 const PATH = { target: 2, score: 3 };
 
 function renderForm(
@@ -121,12 +121,13 @@ function select(wrapper: Wrapper, testId: string, value: string | number) {
   else field.selectOptionByValue(value);
 }
 
-/** A user enters Household, COUNT, YouTube affinity > ?threshold (0.8). */
+/** A user enters Housemate, COUNT, YouTube affinity > ?threshold (0.8). */
 async function buildYoutubeExample(wrapper: Wrapper) {
   const user = userEvent.setup();
-  select(wrapper, "graph-member-class", `${S}Household`);
+  select(wrapper, "graph-member-class", `${S}Housemate`);
   select(wrapper, "graph-add-condition", PATH.target);
-  await user.type(screen.getByLabelText("Value"), YOUTUBE);
+  await user.click(screen.getByLabelText("Value"));
+  await user.paste(YOUTUBE);
   select(wrapper, "graph-add-condition", PATH.score);
   select(wrapper, "graph-condition-1-comparator", ">");
   select(wrapper, "graph-condition-1-compare", "parameter");
@@ -143,7 +144,7 @@ const create = (user: ReturnType<typeof userEvent.setup>) =>
 describe("GraphMetricForm: building a metric in Aggregation, the default mode", () => {
   beforeEach(() => {
     mockCreate.mockReset();
-    mockDocuments = [HOUSEHOLD];
+    mockDocuments = [HOUSEMATE];
   });
 
   it("builds the example into the stored segment with a query preview", async () => {
@@ -156,7 +157,7 @@ describe("GraphMetricForm: building a metric in Aggregation, the default mode", 
       [
         `PREFIX : <${S}>`,
         "SELECT (COUNT(DISTINCT ?member) AS ?value) WHERE {",
-        "  ?member a :Household .",
+        "  ?member a :Housemate .",
         "  ?member :appAffinity ?appAffinity .",
         `  ?appAffinity :target <${YOUTUBE}> .`,
         "  ?appAffinity :score ?score .",
@@ -175,7 +176,7 @@ describe("GraphMetricForm: building a metric in Aggregation, the default mode", 
             document: {
               name: FORM.name,
               description: FORM.description,
-              scope: { entityId: "household" },
+              scope: { entityId: "housemate" },
               parameters: e3.parameters,
               absence: "no_row_or_edge",
               body: { sparql: e3.tree },
@@ -234,25 +235,25 @@ describe("GraphMetricForm: building a metric in Aggregation, the default mode", 
           documents: [
             {
               kind: "dataset",
-              key: "household_members",
+              key: "housemate_members",
               document: {
-                name: "household_members",
+                name: "housemate_members",
                 source: {
                   dataSourceId: FORM.dataSourceId,
-                  graphClass: `${S}Household`,
+                  graphClass: `${S}Housemate`,
                 },
-                primaryKey: ["household"],
-                fields: [{ name: "household", datatype: "iri" }, INCOME],
+                primaryKey: ["housemate"],
+                fields: [{ name: "housemate", datatype: "iri" }, INCOME],
               },
             },
             {
               kind: "entity",
-              key: "household",
+              key: "housemate",
               document: {
-                name: "household",
+                name: "housemate",
                 identity: {
                   kind: "RDF_IRI",
-                  class: `${S}Household`,
+                  class: `${S}Housemate`,
                   memberVariable: "member",
                 },
               },
@@ -263,7 +264,7 @@ describe("GraphMetricForm: building a metric in Aggregation, the default mode", 
               document: {
                 name: `${FORM.name}_segment`,
                 description: FORM.description,
-                scope: { entityId: "household" },
+                scope: { entityId: "housemate" },
                 parameters: e3.parameters,
                 absence: "no_row_or_edge",
                 body: { sparql: e3.tree },
@@ -275,8 +276,8 @@ describe("GraphMetricForm: building a metric in Aggregation, the default mode", 
               document: {
                 name: FORM.name,
                 description: FORM.description,
-                dataset: "household_members",
-                measure: { agg, field: "household_members.income" },
+                dataset: "housemate_members",
+                measure: { agg, field: "housemate_members.income" },
                 scale: 2,
                 filters: [{ segment: `${FORM.name}_segment` }],
               },
@@ -387,7 +388,7 @@ describe("GraphMetricForm: building a metric in Aggregation, the default mode", 
     );
     expect(
       await screen.findByText(
-        `income was added to the dataset household_members, but the metric was not saved: ${TAKEN}`,
+        `income was added to the dataset housemate_members, but the metric was not saved: ${TAKEN}`,
       ),
     ).toBeInTheDocument();
   });
@@ -399,7 +400,7 @@ describe("GraphMetricForm: building a metric in Aggregation, the default mode", 
     handlers.onError(
       new GraphMetricRefusal(
         "in_use",
-        "the change would break ['entity:household', 'metric:sum_income']",
+        "the change would break ['entity:housemate', 'metric:sum_income']",
       ),
     );
     expect(
@@ -422,18 +423,18 @@ describe("GraphMetricForm: building a metric in Aggregation, the default mode", 
     await measureAndSave();
     expect(
       await screen.findByText(
-        "The property can't be added: household has no class, so no member dataset is known.",
+        "The property can't be added: housemate has no class, so no member dataset is known.",
       ),
     ).toBeInTheDocument();
     expect(mockSave).not.toHaveBeenCalled();
   });
 
   it("says the property can't be added when the entity has no readable member dataset", async () => {
-    mockDocuments = [HOUSEHOLD];
+    mockDocuments = [HOUSEMATE];
     await measureAndSave();
     expect(
       await screen.findByText(
-        "The property can't be added: household needs exactly one readable member dataset.",
+        "The property can't be added: housemate needs exactly one readable member dataset.",
       ),
     ).toBeInTheDocument();
     expect(mockSave).not.toHaveBeenCalled();
@@ -444,7 +445,7 @@ describe("GraphMetricForm: building a metric in Aggregation, the default mode", 
       kind: "entity",
       key: "01JOTHER",
       document: {
-        name: "household",
+        name: "housemate",
         identity: {
           kind: "RDF_IRI",
           class: `${S}Other`,
@@ -457,7 +458,7 @@ describe("GraphMetricForm: building a metric in Aggregation, the default mode", 
     expect(
       (
         await screen.findAllByText(
-          "An entity named household, or its dataset household_members, already exists. Name the new entity differently.",
+          "An entity named housemate, or its dataset housemate_members, already exists. Name the new entity differently.",
         )
       ).length,
     ).toBeGreaterThanOrEqual(2); // the form's alert and the new entity name's field (and any announcer)
@@ -515,7 +516,7 @@ describe("GraphMetricForm: building a metric in Aggregation, the default mode", 
     const user = userEvent.setup();
     select(wrapper, "graph-member-class", "__other__");
     const iri = screen.getByLabelText("Member class IRI");
-    await user.type(iri, `${S}Household`);
+    await user.type(iri, `${S}Housemate`);
     select(wrapper, "graph-add-condition", PATH.target);
     await user.type(screen.getByLabelText("Value"), YOUTUBE);
     select(wrapper, "graph-measure", "SUM");
@@ -551,7 +552,7 @@ describe("GraphMetricForm: building a metric in Aggregation, the default mode", 
 
   it("needs at least one condition before anything is sent", async () => {
     const { wrapper } = renderForm();
-    select(wrapper, "graph-member-class", `${S}Household`);
+    select(wrapper, "graph-member-class", `${S}Housemate`);
     await create(userEvent.setup());
     expect(screen.getByText("Add at least one condition.")).toBeInTheDocument();
     expect(mockCreate).not.toHaveBeenCalled();
@@ -562,10 +563,8 @@ describe("GraphMetricForm: building a metric in Aggregation, the default mode", 
 async function fillRawContractForm(wrapper: Wrapper, text: string) {
   const user = userEvent.setup();
   select(wrapper, "graph-member-class", "__other__");
-  await user.type(
-    screen.getByLabelText("Member class IRI"),
-    FORM.entity.classIri,
-  );
+  await user.click(screen.getByLabelText("Member class IRI"));
+  await user.paste(FORM.entity.classIri);
   await user.click(screen.getByText("Raw SPARQL"));
   await user.click(screen.getByLabelText("SPARQL body"));
   await user.paste(text);
@@ -634,7 +633,7 @@ describe("GraphMetricForm: writing a metric in Raw SPARQL", () => {
         opts.onError(
           new GraphMetricRefusal(
             "schema_validation",
-            "dataset.source.graphClass must be a full IRI such as https://example.test/schema/Household (got 'Household')",
+            "dataset.source.graphClass must be a full IRI such as https://example.test/schema/Housemate (got 'Housemate')",
           ),
         ),
     );
@@ -684,14 +683,14 @@ describe("GraphMetricForm: writing a metric in Raw SPARQL", () => {
 
 const AT_LEAST: StoredGraphMetric = {
   segment: definition.entry as GovernedDocument,
-  entity: HOUSEHOLD,
+  entity: HOUSEMATE,
   dataSourceId: "affinity_graph",
 };
 
 describe("GraphMetricForm: editing a stored graph metric", () => {
   beforeEach(() => {
     mockCreate.mockReset();
-    mockDocuments = [HOUSEHOLD];
+    mockDocuments = [HOUSEMATE];
   });
 
   const renderStored = (stored: StoredGraphMetric) =>
@@ -773,8 +772,8 @@ describe("GraphMetricForm: editing a stored graph metric", () => {
     expect(onCreated).toHaveBeenCalled();
   });
 
-  it("opens a segment written in Raw SPARQL as `?member a :Household` as Raw SPARQL, never as a type condition", async () => {
-    // What the server stores for SELECT DISTINCT ?member WHERE { ?member a <…Household> . }: the tree, no text.
+  it("opens a segment written in Raw SPARQL as `?member a :Housemate` as Raw SPARQL, never as a type condition", async () => {
+    // What the server stores for SELECT DISTINCT ?member WHERE { ?member a <…Housemate> . }: the tree, no text.
     const stored = structuredClone(AT_LEAST);
     stored.segment.document = {
       ...stored.segment.document,
@@ -788,7 +787,7 @@ describe("GraphMetricForm: editing a stored graph metric", () => {
             {
               s: { var: "member" },
               p: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
-              o: { iri: `${S}Household` },
+              o: { iri: `${S}Housemate` },
             },
           ],
         },
@@ -798,7 +797,7 @@ describe("GraphMetricForm: editing a stored graph metric", () => {
     expect(screen.getByLabelText("SPARQL body")).toHaveValue(
       [
         "SELECT ?member WHERE {",
-        `  ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <${S}Household> .`,
+        `  ?member <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <${S}Housemate> .`,
         "}",
       ].join("\n"),
     );
@@ -812,7 +811,7 @@ describe("GraphMetricForm: editing a stored graph metric", () => {
 describe("GraphMetricForm: filled from a pasted segment", () => {
   beforeEach(() => {
     mockCreate.mockReset();
-    mockDocuments = [HOUSEHOLD];
+    mockDocuments = [HOUSEMATE];
   });
 
   it("opens a pasted segment whose parameters are not a list as one with no parameters, not as an error", () => {
@@ -837,10 +836,10 @@ describe("GraphMetricForm: filled from a pasted segment", () => {
         key: "broken",
         document: { name: "broken", identity: { kind: "RDF_IRI", class: 42 } },
       },
-      HOUSEHOLD,
+      HOUSEMATE,
     ];
     const { wrapper } = renderForm();
-    select(wrapper, "graph-member-class", `${S}Household`);
+    select(wrapper, "graph-member-class", `${S}Housemate`);
     expect(screen.getByTestId("graph-query-preview").textContent).not.toContain(
       "42",
     );
@@ -874,7 +873,7 @@ describe("GraphMetricForm: filled from a pasted segment", () => {
 describe("GraphMetricForm: a stored typed value keeps its type when edited", () => {
   beforeEach(() => {
     mockCreate.mockReset();
-    mockDocuments = [HOUSEHOLD];
+    mockDocuments = [HOUSEMATE];
   });
 
   it("an xsd:date value stays a date after its text is changed", async () => {
@@ -884,7 +883,7 @@ describe("GraphMetricForm: a stored typed value keeps its type when edited", () 
         key: "joined_on",
         document: {
           name: "joined_on",
-          scope: { entityId: "household" },
+          scope: { entityId: "housemate" },
           parameters: [],
           presets: {},
           absence: "no_row_or_edge",
@@ -906,7 +905,7 @@ describe("GraphMetricForm: a stored typed value keeps its type when edited", () 
           },
         },
       },
-      entity: HOUSEHOLD,
+      entity: HOUSEMATE,
       dataSourceId: "affinity_graph",
     };
     renderForm({

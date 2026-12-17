@@ -27,7 +27,7 @@ def revision(tmp_path: Path, declared: bool) -> tuple[Path, Path, Path]:
     if declared:
         catalog["dimensions"]["channel"] = {"predicate": CHANNEL, "subject": "fact"}  # type: ignore[index]
     policy = {**POLICY, CHANNEL: {"functional": True, "datatypes": [XSD + "string"]}}
-    return write_fixture(tmp_path, "FILTERS", measures=catalog, policy=policy, extra_predicates=(CHANNEL,))
+    return write_fixture(tmp_path, "FILTERS", measures=catalog, policy=policy)
 
 
 def outcome(result: dict[str, object]) -> object:

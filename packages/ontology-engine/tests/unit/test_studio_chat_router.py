@@ -155,3 +155,14 @@ def test_a_question_check_is_accepted_with_202_like_a_message(http):
     assert r.status_code == 404 and r.json()["detail"]["code"] == "QuestionNotFound"
     r = http.post(f"{BASE}/questions/bad%20id/check{_q()}", headers=ALICE)
     assert r.status_code == 422 and r.json()["detail"]["code"] == "InvalidQuestion"
+
+
+def test_a_question_suggestion_is_accepted_with_202_like_a_message(http):
+    reply = {"turnId": "t-9", "seq": 3}
+    with patch.object(studio_router.agent, "send_question_suggestion", return_value=reply) as sent:
+        r = http.post(f"{BASE}/question-suggestions{_q()}", headers=ALICE)
+    assert r.status_code == 202 and r.json() == reply
+    assert sent.call_args.args == (NS, "p-1") and sent.call_args.kwargs == {"author": "alice@example.com"}
+    with patch.object(studio_router.agent.questions, "MAX_QUESTIONS", 0):
+        r = http.post(f"{BASE}/question-suggestions{_q()}", headers=ALICE)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "TooManyQuestions"

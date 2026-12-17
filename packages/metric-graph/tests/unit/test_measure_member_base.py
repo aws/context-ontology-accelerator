@@ -27,7 +27,7 @@ def fixture(tmp_path: Path, variant: str = "CREDIT") -> tuple[Path, Path, Path]:
     measures["max_credit"] = {"aggregate": "MAX", "value": CREDIT, "valueScale": 2}
     catalog["dimensions"] = {"region": {"predicate": REGION}, "product": {"predicate": PRODUCT, "subject": "fact"}}
     policy = {**POLICY, CREDIT: {"functional": True, "datatypes": [XSD + "decimal"]}}
-    return write_fixture(tmp_path, variant, policy=policy, measures=catalog, extra_predicates=(CREDIT,))
+    return write_fixture(tmp_path, variant, policy=policy, measures=catalog)
 
 
 def read(metric: str, *segments: dict[str, object], group_by: str | None = None) -> dict[str, object]:

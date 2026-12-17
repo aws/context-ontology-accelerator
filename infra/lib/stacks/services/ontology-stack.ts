@@ -29,6 +29,13 @@ import {
 import { bundlePython } from "../../utils/python-bundling";
 import { grantIdempotencyTable } from "../../utils/idempotency";
 import { grantGuardDutyAgentPull } from "../../utils/guardduty-agent";
+import {
+  CLAUDE_HAIKU_4_5_PRICE,
+  CLAUDE_SONNET_5_PRICE,
+  COHERE_EMBED_V4_INPUT_PRICE,
+  type TokenPrice,
+  tokenPriceFor,
+} from "../../utils/bedrock-prices";
 import { NetworkStack } from "../foundation/network-stack";
 import {
   DEFAULT_BEDROCK_MODEL_ID,
@@ -134,8 +141,10 @@ export class OntologyStack extends SCLStack {
     // reranker — matching the ontology-engine GROUNDING_LLM_MODEL_ID default.
     const groundingModelId = props.bedrockGroundingLlmModelId ?? chatModelId;
     // NL -> rule drafting (translate_rule / draft-rule route). Defaults to
-    // Opus 5.5; override via bedrockRuleModelId for a non-US deploy (the
-    // default `us.` profile is US-only).
+    // Opus 5.5. The `us.` default is US-only, so outside the US app.ts passes
+    // the effective chat model (configured, else the chat default) when
+    // bedrockRuleModelId is unset (effectiveRuleModelId); the fallback below is
+    // then only reached inside the US.
     const ruleModelId =
       props.bedrockRuleModelId ?? DEFAULT_BEDROCK_RULE_MODEL_ID;
 
@@ -306,9 +315,11 @@ export class OntologyStack extends SCLStack {
         // region-valid profile on a non-US deploy.
         GROUNDING_LLM_MODEL_ID: groundingModelId,
         // NL -> governance-rule drafting (translate_rule / draft-rule route).
-        // Opus 5.5 by default; override via bedrockRuleModelId for a non-US
-        // deploy. Absent the var the engine falls back to the same Opus 5.5
-        // literal (coa_common.bedrock.FALLBACK_RULE_MODEL_ID).
+        // Opus 5.5 by default; outside the US an unset bedrockRuleModelId
+        // follows the effective chat model (effectiveRuleModelId in app.ts),
+        // the same value as BEDROCK_CHAT_MODEL_ID. Absent the
+        // var the engine falls back to the same Opus 5.5 literal
+        // (coa_common.bedrock.FALLBACK_RULE_MODEL_ID).
         BEDROCK_RULE_MODEL_ID: ruleModelId,
         LLM_REGION: cdk.Aws.REGION,
         // SSM path to the Bedrock guardrail id — the app resolves it at runtime
@@ -808,20 +819,29 @@ export class OntologyStack extends SCLStack {
     // Sonnet-class). Grounding defaults to the chat model, so its term/series
     // is only emitted when it actually differs — otherwise the default deploy
     // would plot and charge the same Haiku series twice.
+    // shortcut: the dashboard prices the induction invoker as Claude Sonnet 5 and
+    // the chat/grounding invokers as Claude Haiku 4.5 whatever model is configured
+    // (InductionJobCostUsd prices by the actual model id); pick the price table
+    // from the model id if deployments commonly configure other models.
     const sonnetModelId = inductionModelId; // induction + description generation (Sonnet-priced)
     const haikuModelId = chatModelId; // enrichment / doc-ingestion invoker (Haiku-priced)
     const groundingDistinct = groundingModelId !== chatModelId;
 
-    // ponytail: Hardcoded us-west-2 on-demand list prices (USD per 1K tokens) as of
-    // 2026-07-21 — CloudWatch math cannot look prices up, so these MUST be updated by
-    // hand if AWS Bedrock pricing changes. The Sonnet >200K-context tier ($6/$22.50
-    // per 1M) is intentionally NOT modeled: induction prompts are per-table and small,
-    // so only the base tier applies.
-    const sonnetInputPer1K = 0.003;
-    const sonnetOutputPer1K = 0.015;
-    const haikuInputPer1K = 0.001;
-    const haikuOutputPer1K = 0.005;
-    const embedInputPer1K = 0.00012;
+    // USD per 1M tokens, copied from the AWS Price List (see bedrock-prices.ts,
+    // which cites the usage types and effective dates). Each Claude invoker is
+    // priced at the usage type its own profile prefix bills at (Standard for
+    // us./jp./..., Standard, Global for global.); Cohere embed has a single rate
+    // (the Price List gives it no global usage type).
+    const sonnetPrice = tokenPriceFor(CLAUDE_SONNET_5_PRICE, sonnetModelId);
+    const haikuPrice = tokenPriceFor(CLAUDE_HAIKU_4_5_PRICE, haikuModelId);
+    const groundingPrice = tokenPriceFor(
+      CLAUDE_HAIKU_4_5_PRICE,
+      groundingModelId,
+    );
+    // Cost of one input/output series pair; token counts are divided by 1M
+    // because the prices are per 1M tokens.
+    const tokenCostTerm = (inId: string, outId: string, price: TokenPrice) =>
+      `${inId}*${price.input}/1000000 + ${outId}*${price.output}/1000000`;
 
     const dashboard = new cloudwatch.Dashboard(this, "InductionDashboard", {
       dashboardName: this.prefixed("ontology-induction"),
@@ -1022,22 +1042,25 @@ export class OntologyStack extends SCLStack {
 
     dashboard.addWidgets(
       new cloudwatch.SingleValueWidget({
-        title: "Estimated run cost from AWS/Bedrock tokens (USD)",
+        // The title names the rates so a reader knows the estimate assumes
+        // these models (see the shortcut: comment above).
+        title:
+          "Estimated run cost from AWS/Bedrock tokens (USD, Sonnet 5 / Haiku 4.5 rates)",
         metrics: [
           new cloudwatch.MathExpression({
-            // Total Bedrock spend: tokens are counts, so divide each term by 1000.
+            // Total Bedrock spend.
             // si/so = induction (Sonnet), hi/ho = chat/enrichment (Haiku),
             // ei = embed (input-only). gi/go = grounding (Haiku), added only
             // when the grounding model differs from the chat model — otherwise
             // its tokens are already the hi/ho series and would be double-charged.
             // Cohere embed is input-only (no output term).
             expression: [
-              `si*${sonnetInputPer1K}/1000 + so*${sonnetOutputPer1K}/1000`,
-              `hi*${haikuInputPer1K}/1000 + ho*${haikuOutputPer1K}/1000`,
+              tokenCostTerm("si", "so", sonnetPrice),
+              tokenCostTerm("hi", "ho", haikuPrice),
               ...(groundingDistinct
-                ? [`gi*${haikuInputPer1K}/1000 + go*${haikuOutputPer1K}/1000`]
+                ? [tokenCostTerm("gi", "go", groundingPrice)]
                 : []),
-              `ei*${embedInputPer1K}/1000`,
+              `ei*${COHERE_EMBED_V4_INPUT_PRICE}/1000000`,
             ].join(" + "),
             label: "Est. cost (USD)",
             usingMetrics: {

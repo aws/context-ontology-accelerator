@@ -46,6 +46,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 import structlog
 
+from coa_common.shacl.rule_identity import RuleRef, rule_sort_key
 from coa_common.shacl.runtime_validator import (
     UNVERIFIED_SKIP_REASONS,
     ConformanceWarning,
@@ -146,6 +147,8 @@ def merge_outcomes(outcomes: Sequence[tuple[str, ValidationOutcome]]) -> Validat
     # nothing (the rules plugin, which does not gate on columns) are ignored
     # rather than treated as "everything unvalidated".
     unvalidated_sets: list[set[str]] = []
+    rules_evaluated: set[RuleRef] = set()
+    rules_not_evaluated: set[RuleRef] = set()
 
     for name, outcome in outcomes:
         # Accumulate WHAT each plugin checked regardless of skip — a plugin that
@@ -159,9 +162,13 @@ def merge_outcomes(outcomes: Sequence[tuple[str, ValidationOutcome]]) -> Validat
             # A plugin that ran can still carry a reason: it ran partly (one of
             # its shapes failed), which must survive the merge.
             skip_reasons.add(outcome.skip_reason)
+        # A plugin that skipped still knows which rules its artifact holds and could not run on
+        # this result, so it names them; another plugin that did run them removes them below.
+        rules_not_evaluated.update(outcome.rules_not_evaluated)
         if outcome.skipped:
             continue
         any_ran = True
+        rules_evaluated.update(outcome.rules_evaluated)
         if outcome.unvalidated_columns:
             unvalidated_sets.append(set(outcome.unvalidated_columns))
         for w in outcome.warnings:
@@ -182,6 +189,9 @@ def merge_outcomes(outcomes: Sequence[tuple[str, ValidationOutcome]]) -> Validat
                     # the merge would strip focusNode and the DQ panel would lose
                     # the entity identity the graph path exists to surface.
                     focus=w.focus,
+                    # Preserve the rule behind the shape, for the same reason.
+                    rule=w.rule,
+                    rule_id=w.rule_id,
                 )
             )
 
@@ -225,6 +235,9 @@ def merge_outcomes(outcomes: Sequence[tuple[str, ValidationOutcome]]) -> Validat
         rules_skipped_unprojected=rules_unprojected,
         shapes_evaluated=shapes_evaluated,
         unvalidated_columns=merged_unvalidated,
+        rules_evaluated=sorted(rules_evaluated, key=rule_sort_key),
+        # A rule one plugin could not run but another ran counts as run.
+        rules_not_evaluated=sorted(rules_not_evaluated - rules_evaluated, key=rule_sort_key),
     )
 
 

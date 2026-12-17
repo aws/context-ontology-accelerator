@@ -39,6 +39,9 @@ from coa_common.read_deadline import check_read_deadline
 
 logger = structlog.get_logger(__name__)
 
+# What the store keeps as an IRI; the plan digest filters concepts the same way (import_plan_payload).
+IRI_PREFIXES: tuple[str, ...] = ("http://", "https://", "urn:")
+
 NEPTUNE_ENDPOINT = os.getenv("NEPTUNE_ENDPOINT", "")
 NEPTUNE_REGION = os.getenv("AWS_REGION", "us-east-1")
 NEPTUNE_TIMEOUT = float(os.getenv("NEPTUNE_TIMEOUT", "30"))
@@ -50,6 +53,7 @@ COA = f"urn:{URN_PREFIX}:"
 OWL = "http://www.w3.org/2002/07/owl#"
 RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
 RDFS = "http://www.w3.org/2000/01/rdf-schema#"
+SKOS = "http://www.w3.org/2004/02/skos/core#"
 XSD = "http://www.w3.org/2001/XMLSchema#"
 COA_VOCAB = f"urn:{URN_PREFIX}:vocab#"
 WRITE_TOKEN = COA_VOCAB + "writeToken"
@@ -376,7 +380,9 @@ class MetricNeptuneClient:
 
         For each concept name: if it's already a valid IRI (starts with http/https/urn),
         use it as-is. Otherwise, batch-search for owl:Class entities with matching
-        rdfs:label across all named graphs under this namespace prefix.
+        rdfs:label, skos:prefLabel or skos:altLabel across all named graphs under
+        this namespace prefix. A class whose rdfs:label matches wins over a class
+        that matches only by prefLabel or altLabel.
 
         Returns resolved URIs (unresolvable names are dropped with a warning).
         """
@@ -389,7 +395,7 @@ class MetricNeptuneClient:
         for concept in concept_names:
             if not concept:
                 continue
-            if concept.startswith(("http://", "https://", "urn:")):
+            if concept.startswith(IRI_PREFIXES):
                 _iri(concept)
                 resolved.append(concept)
             else:
@@ -405,38 +411,56 @@ class MetricNeptuneClient:
         # Labels match by lexical form: a concept "空調設備" must resolve a class
         # labelled "空調設備"@ja. Joining the plain VALUES literal on
         # ``rdfs:label ?label`` directly would compare RDF terms, and a
-        # language-tagged literal is a different term from the plain one. ORDER BY
-        # makes the first class per label deterministic when labels collide.
+        # language-tagged literal is a different term from the plain one. A class
+        # may also be named by a synonym (``skos:prefLabel`` / ``skos:altLabel``).
+        # ``?rank`` puts rdfs:label matches first, and ORDER BY makes the first
+        # class per label deterministic when labels collide.
         ns_prefix = f"{_resolve_graph_base()}/{namespace}/"
         values = " ".join(_literal(label) for label in to_resolve)
         query = f"""
-        SELECT ?label ?cls WHERE {{
+        SELECT ?label ?cls ?rank WHERE {{
           VALUES ?label {{ {values} }}
           GRAPH ?g {{
             ?cls {_iri(RDF + "type")} {_iri(OWL + "Class")} .
-            ?cls {_iri(RDFS + "label")} ?classLabel .
+            {{ ?cls {_iri(RDFS + "label")} ?classLabel . BIND(0 AS ?rank) }}
+            UNION
+            {{ ?cls {_iri(SKOS + "prefLabel")} ?classLabel . BIND(1 AS ?rank) }}
+            UNION
+            {{ ?cls {_iri(SKOS + "altLabel")} ?classLabel . BIND(2 AS ?rank) }}
           }}
           FILTER(STRSTARTS(STR(?g), {_literal(ns_prefix)}))
           FILTER(STR(?classLabel) = ?label)
         }}
-        ORDER BY ?label STR(?cls)
+        ORDER BY ?label ?rank STR(?cls)
         """
         result = _sparql_query(query)
         bindings = result["results"]["bindings"]
         if not isinstance(bindings, list):
             raise ValueError("ontology concept query bindings must be a list")
-        found: dict[str, str] = {}
+        found: dict[str, tuple[str, str]] = {}
+        ambiguous: dict[str, set[str]] = {}
         for binding in bindings:
             label = binding["label"]["value"]
             class_binding = binding["cls"]
             if not isinstance(class_binding, dict):
                 raise ValueError("ontology resolver class binding must be an object")
             class_uri = _resolved_class_uri(class_binding.get("value"), class_binding.get("type"))
+            rank = binding.get("rank", {}).get("value", "0")
             if label not in found:
-                found[label] = class_uri
+                found[label] = (class_uri, rank)
+            elif found[label][1] == rank and found[label][0] != class_uri:
+                ambiguous.setdefault(label, {found[label][0]}).add(class_uri)
+        for label, candidates in ambiguous.items():
+            logger.warning(
+                "ontology_concept_ambiguous",
+                concept=label,
+                chosen=found[label][0],
+                candidates=sorted(candidates),
+                namespace=namespace,
+            )
         for label in to_resolve:
             if label in found:
-                resolved.append(found[label])
+                resolved.append(found[label][0])
             else:
                 logger.warning("ontology_concept_not_found", concept=label, namespace=namespace)
 
@@ -798,7 +822,7 @@ class MetricNeptuneClient:
 
         # Object property edges to referenced OWL classes (IRI → IRI)
         for class_uri in metric.ontology_concepts:
-            if class_uri and class_uri.startswith(("http://", "https://", "urn:")):
+            if class_uri and class_uri.startswith(IRI_PREFIXES):
                 triples.append(f"{_iri(uri)} {_iri(COA_VOCAB + 'governedMetricFor')} {_iri(class_uri)} .")
 
         return triples

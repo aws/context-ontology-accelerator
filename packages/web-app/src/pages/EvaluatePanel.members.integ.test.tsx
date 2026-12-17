@@ -12,12 +12,12 @@ import { summarize } from "./EvaluatePanel";
 const api = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }));
 vi.mock("@components/ApiClientProvider", () => ({ useApiClient: () => api }));
 const catalog: EvaluateCatalog = {
-  entities: [{ entityId: "household", name: "household", dimensions: [] }],
+  entities: [{ entityId: "housemate", name: "housemate", dimensions: [] }],
   segments: [
     {
       segmentId: "appAffinity",
       name: "appAffinity",
-      scope: { entityId: "household" },
+      scope: { entityId: "housemate" },
       parameters: [
         {
           name: "app",
@@ -83,7 +83,7 @@ describe("Evaluate members through the real hook", () => {
         [
           "/namespaces/namespace/evaluate-metrics",
           {
-            entity: "household",
+            entity: "housemate",
             segments: [
               { segment: "appAffinity", params: { app: "streamflix" } },
             ],
@@ -94,7 +94,7 @@ describe("Evaluate members through the real hook", () => {
         [
           "/namespaces/namespace/evaluate-metrics",
           {
-            entity: "household",
+            entity: "housemate",
             segments: [
               { segment: "appAffinity", params: { app: "streamflix" } },
             ],

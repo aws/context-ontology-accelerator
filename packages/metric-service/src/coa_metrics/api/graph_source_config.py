@@ -36,8 +36,8 @@ from coa_metrics.neptune_client import _resolve_graph_base
 logger = structlog.get_logger(__name__)
 
 
-def _admitted(item: dict[str, Any] | None, source_id: str, namespace: str) -> str:
-    """The source's name once it is a registered, APPROVED, queryable RDF_SPARQL source of ``namespace``."""
+def _registered(item: dict[str, Any] | None, source_id: str, namespace: str) -> str:
+    """The source's name once it is a registered RDF_SPARQL source of ``namespace``."""
     if not item:
         raise GraphSourceUnusable(
             f"graph source {source_id!r} is not registered in namespace {namespace!r}; register it to evaluate its"
@@ -50,6 +50,13 @@ def _admitted(item: dict[str, Any] | None, source_id: str, namespace: str) -> st
             f"graph source {name!r} is a {kind} source, not an RDF_SPARQL graph source; bind the entity's dataset to"
             " a graph source to evaluate its metrics"
         )
+    return name
+
+
+def _admitted(item: dict[str, Any] | None, source_id: str, namespace: str) -> str:
+    """The source's name once it is a registered, APPROVED, queryable RDF_SPARQL source of ``namespace``."""
+    name = _registered(item, source_id, namespace)
+    assert item is not None  # _registered refuses a missing record
     status = item.get("status") or "unverified"
     if status != "APPROVED":
         raise GraphSourceUnusable(
@@ -67,8 +74,21 @@ def _in_catalog_graphs(graph: str) -> bool:
     return endpoint_host(graph) in {endpoint_host(_resolve_graph_base()), endpoint_host(CATALOG_GRAPH_BASE)}
 
 
+def _scoped(config: SparqlSourceConfig, name: str) -> SparqlSourceConfig:
+    """``config`` once its named graph (outside COA's own graph space) confines every query, else refused."""
+    if not config.data_named_graph:
+        raise GraphSourceUnusable(
+            f"graph source {name!r} declares no named graph; add one on the source to evaluate its metrics"
+        )
+    if _in_catalog_graphs(config.data_named_graph):
+        raise GraphSourceUnusable(
+            f"graph source {name!r} names a graph inside COA's own catalog graphs; point it at its own data graph"
+        )
+    return config
+
+
 def _confined(config: SparqlSourceConfig, name: str, endpoint: str, claim_pk: str | None) -> SparqlSourceConfig:
-    """``config`` once its named graph, allowlist and cluster confine every query, else ``GraphSourceUnusable``."""
+    """``config`` once its named graph and cluster confine every query, else ``GraphSourceUnusable``."""
     platform = endpoint_host(os.environ.get(PLATFORM_ENDPOINT_ENV, "").strip())
     if not platform:  # fail closed when the deployment does not say which cluster is COA's own (no host either)
         raise GraphSourceUnusable(
@@ -80,18 +100,7 @@ def _confined(config: SparqlSourceConfig, name: str, endpoint: str, claim_pk: st
             f"graph source {name!r} is on COA's own catalog cluster, which graph sources may not read; register it on"
             " a graph data cluster"
         )
-    if not config.data_named_graph:
-        raise GraphSourceUnusable(
-            f"graph source {name!r} declares no named graph; add one on the source to evaluate its metrics"
-        )
-    if _in_catalog_graphs(config.data_named_graph):
-        raise GraphSourceUnusable(
-            f"graph source {name!r} names a graph inside COA's own catalog graphs; point it at its own data graph"
-        )
-    if not config.allowed_predicates:
-        raise GraphSourceUnusable(
-            f"graph source {name!r} declares no allowed predicates; add them on the source to evaluate its metrics"
-        )
+    _scoped(config, name)
     # Older deployments have only a trusted endpoint. New ones authorize by resource id and resolve its hosts
     # against Neptune before any executor is built (require_endpoint); an explicitly empty list fails closed.
     if NEPTUNE_CLUSTERS_ENV not in os.environ and config.host.lower() != endpoint_host(endpoint):
@@ -224,10 +233,10 @@ def usable_config(
     """The registered graph source's configuration once the deployed route can answer ``request`` from it.
 
     It must be registered here, RDF_SPARQL, APPROVED (and queryable when the record says), off COA's own catalog
-    cluster, declare its named graph (outside COA's own graph space; the default graph is never read) and its allowed
-    predicates. Its host must resolve to an allowed cluster before an executor is built; older deployments confine
-    it to their configured endpoint. A split, a filter or a measure also needs its predicate declarations. Otherwise
-    ``GraphSourceUnusable`` names the source and the fix.
+    cluster, declare its named graph (outside COA's own graph space; the default graph is never read). Its host must
+    resolve to an allowed cluster before an executor is built; older deployments confine it to their configured
+    endpoint. A split, a filter or a measure also needs its predicate declarations. Otherwise ``GraphSourceUnusable``
+    names the source and the fix.
     """
     name = _admitted(item, source_id, namespace)
     endpoint = os.environ.get(NEPTUNE_ENDPOINT_ENV, "")
@@ -243,4 +252,24 @@ def usable_config(
         ) from exc
     claim = cluster_claim_pk(item) if NEPTUNE_CLUSTERS_ENV in os.environ else None
     _declared_for(_confined(config, name, endpoint, claim), name, request)
+    return config
+
+
+def compilable_config(
+    item: dict[str, Any] | None, source_id: str, namespace: str, request: dict[str, Any]
+) -> SparqlSourceConfig:
+    """The registered graph source's configuration once a query can be compiled for ``request`` (CompileMetrics).
+
+    It must be registered here, RDF_SPARQL, with a valid configuration that names its own data graph (outside COA's
+    graph space): the compiled SPARQL is confined to it. Nothing is sent, so neither the source's verification
+    state nor its cluster is checked; ``usable_config`` adds those before an evaluation.
+    """
+    name = _registered(item, source_id, namespace)
+    try:
+        config = parse_sparql_configuration((item or {}).get("configuration"))
+    except SparqlConfigurationError as exc:
+        raise GraphSourceUnusable(
+            f"graph source {name!r} has an invalid SPARQL configuration; fix it on the source to evaluate its metrics"
+        ) from exc
+    _declared_for(_scoped(config, name), name, request)
     return config

@@ -182,6 +182,7 @@ describe("MetricServiceStack security-in-transit regressions", () => {
       new MetricServiceStack(app, "TestMetricService", {
         vpc: network.vpc,
         lambdaSecurityGroup: network.lambdaSecurityGroup,
+        sparqlSourceEgressSecurityGroup: network.sparqlSourceEgressSecurityGroup,
         aossSecurityGroup: network.aossSecurityGroup,
         neptuneEndpoint:
           "test-neptune.cluster-abc.us-east-1.neptune.amazonaws.com",

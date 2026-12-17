@@ -15,6 +15,7 @@ import ButtonDropdown from "@cloudscape-design/components/button-dropdown";
 import CopyToClipboard from "@cloudscape-design/components/copy-to-clipboard";
 import Header from "@cloudscape-design/components/header";
 import Pagination from "@cloudscape-design/components/pagination";
+import Popover from "@cloudscape-design/components/popover";
 import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import Table, { type TableProps } from "@cloudscape-design/components/table";
@@ -29,11 +30,13 @@ import type {
 } from "../../../services/ontology-engine";
 import { WithVersionLink } from "../ontology-links";
 import { SnapshotFileError, snapshotZipName } from "./snapshot-zip";
+import "./versions.css";
 import {
   byChange,
   byKind,
   CHANGE_TYPES,
   formatBytes,
+  shortIris,
   TERM_KINDS,
   versionChanges,
   type ChangeType,
@@ -131,6 +134,9 @@ export function ChangesTable({
 }) {
   const { t } = useAppI18n();
   const all = useMemo(() => versionChanges(detail.diff), [detail]);
+  // Each IRI by the end that tells it from the others of the table.
+  const shown = useMemo(() => shortIris(all.map((row) => row.iri)), [all]);
+  const shownIri = (iri: string) => shown.get(iri) ?? iri;
   const [change, setChange] = useState<ChangeType | null>(null);
   const [kind, setKind] = useState<TermKind | null>(null);
   const parent = version.parentVersion ?? null;
@@ -150,6 +156,7 @@ export function ChangesTable({
         matchesFilteringText(row, text, [
           t(CHANGE_BADGE[row.change].label),
           t(KIND_LABEL[row.kind]),
+          shownIri(row.iri),
         ]),
       empty: (
         <Box textAlign="center" color="inherit">
@@ -229,16 +236,42 @@ export function ChangesTable({
     {
       id: "iri",
       header: t("IRI"),
-      cell: (row) => (
-        <CopyToClipboard
-          variant="inline"
-          textToCopy={row.iri}
-          copyButtonAriaLabel={t("Copy IRI")}
-          copySuccessText={t("IRI copied")}
-          copyErrorText={t("Failed to copy IRI")}
-        />
-      ),
-      sortingField: "iri",
+      // A long IRI by its end, which tells it from the others: the whole IRI
+      // is its tooltip, opens from it by keyboard or touch too, and is what
+      // Copy IRI copies.
+      cell: (row) => {
+        const end = shownIri(row.iri);
+        return (
+          <CopyToClipboard
+            variant="inline"
+            textToCopy={row.iri}
+            textToDisplay={
+              end === row.iri ? (
+                row.iri
+              ) : (
+                <span title={row.iri}>
+                  <Popover
+                    triggerType="text"
+                    dismissButton={false}
+                    size="large"
+                    renderWithPortal
+                    content={<span className="coa-version-iri">{row.iri}</span>}
+                  >
+                    {end}
+                  </Popover>
+                </span>
+              )
+            }
+            copyButtonAriaLabel={t("Copy IRI")}
+            copySuccessText={t("IRI copied")}
+            copyErrorText={t("Failed to copy IRI")}
+          />
+        );
+      },
+      // In the order the column shows.
+      sortingComparator: (a, b) =>
+        shownIri(a.iri).localeCompare(shownIri(b.iri)) ||
+        a.iri.localeCompare(b.iri),
     },
   ];
 

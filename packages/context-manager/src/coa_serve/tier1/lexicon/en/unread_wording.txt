@@ -2,7 +2,9 @@
 # much ("hardly", "twice"), when or whether it still holds ("stopped", "no longer", "recently"),
 # modality ("might", "want to"), and scoping words read as "in" ("outside", "apart from", "just").
 # A question holding one declines finally, so it goes to Tier 2 with no second Tier 1 guess.
-# A metric's own trigger or preset word is never declined. List base forms; phrases match as written.
+# A word that is a catalog value (a plan named "monthly") is that value, not wording. Verbs of change are not here:
+# aspect verbs are read with their verb complement (aspect_verbs.txt).
+# A metric's own trigger or preset word is never declined. List base forms; a word matches by its text or lemma.
 hardly
 barely
 scarcely
@@ -16,46 +18,35 @@ usually
 always
 almost
 nearly
-daily
-weekly
-monthly
 twice
 thrice
 recently
 lately
 anymore
 longer
-stop
-quit
-start
 might
 could
 would
-want
-wish
-hope
-intend
 nobody
 not just
 outside
 apart
 used to
 other than
-# when the fact held, or how often
+# when the fact held, or how often ("once" before a verb is read structurally: verb_scoping_adverbs.txt)
 previously
 formerly
-once subscribed
-once used
-once had
-once was
-once were
-once did
-once watched
-once owned
-once lived
 originally
 initially
 ago
+hourly
+daily
+nightly
+weekly
+monthly
+quarterly
+yearly
+annually
 every day
 every week
 every month
@@ -96,3 +87,6 @@ past night
 past weekend
 past morning
 past evening
+fail to
+yet to
+nowhere

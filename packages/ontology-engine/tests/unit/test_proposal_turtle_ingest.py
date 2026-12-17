@@ -110,12 +110,18 @@ def accept_client(monkeypatch):
         #   ``#s IN (...) AND attribute_not_exists(#st)``
         #                              (a Turtle edit: the proposal is still in
         #                                review and not open in the designer)
-        # Any other shape is a new call site that must be modelled here.
+        # Any other shape is a new call site that must be modelled here. Each comes ANDed with
+        # ``attribute_exists(PK)``: an update never makes the row.
         cond = kwargs.get("ConditionExpression")
         if cond:
+            assert cond.startswith("attribute_exists(PK)"), cond
+            exists = (Key["PK"], Key["SK"]) in dynamo
+            cond = cond.removeprefix("attribute_exists(PK)").removeprefix(" AND (").removesuffix(")")
             current = item.get("status")
             in_review = [ref for ref in values if ref.startswith(":expected_status_")]
-            if cond == "#s = :expected_status":
+            if not cond:
+                unmet = False
+            elif cond == "#s = :expected_status":
                 unmet = current != values.get(":expected_status")
             elif cond == "attribute_not_exists(#s) OR #s <> :forbidden_status":
                 unmet = current is not None and current == values.get(":forbidden_status")
@@ -130,7 +136,7 @@ def accept_client(monkeypatch):
                 # formats identically under both.
                 cond_msg = f"fake_update_item does not model this ConditionExpression: {cond}"
                 raise AssertionError(cond_msg)
-            if unmet:
+            if unmet or not exists:
                 raise ClientError(
                     {
                         "Error": {

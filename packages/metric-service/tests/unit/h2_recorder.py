@@ -121,12 +121,12 @@ def _legacy_osi() -> None:
         _import_osi(path)
 
 
-HOUSEHOLD_TOTAL = MetricDefinition(
-    name="household_total",
-    description="Every household",
-    expression_dialects=[MetricDialect(dialect="POSTGRESQL", expression="SELECT COUNT(*) FROM households")],
+HOUSEMATE_TOTAL = MetricDefinition(
+    name="housemate_total",
+    description="Every housemate",
+    expression_dialects=[MetricDialect(dialect="POSTGRESQL", expression="SELECT COUNT(*) FROM housemates")],
     data_source_id=gc.SQL_SOURCE["sourceId"],
-    source_table="households",
+    source_table="housemates",
     effective_from="2026-01-15",
     defined_by="console-user",
 )
@@ -135,7 +135,7 @@ HOUSEHOLD_TOTAL = MetricDefinition(
 def _sql_demo_mixed() -> None:
     """The SQL demo's governed catalog, plus a metric-store SQL metric over the same tables."""
     gc._sql_demo()
-    MetricNeptuneClient().create_metric(NS, HOUSEHOLD_TOTAL)
+    MetricNeptuneClient().create_metric(NS, HOUSEMATE_TOTAL)
 
 
 def _sql_metrics_mixed() -> None:

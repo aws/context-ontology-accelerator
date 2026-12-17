@@ -3,11 +3,26 @@
 
 """The SQL measure-shape check: admit only the compiler's registered shapes.
 
-The SQL firewall decides statement type and access; this decides aggregate shape, which nothing else checks:
-one SELECT over declared LEFT JOINs, WHERE terms and once-correlated, never-nested [NOT] EXISTS segments
-(a NOT EXISTS only beside a positive EXISTS, never directly in an OR), pinned aggregate cells (never SUM/AVG
-of DISTINCT), and at most ``GROUPING SETS ((key), ())`` with a LIMIT. No HAVING, CTE, window, set operation
-or other subquery is admitted.
+The SQL firewall decides statement type and access; this decides aggregate shape, which
+nothing else checks. A final statement passes only if it is exactly:
+
+- one SELECT, FROM one catalog table, with LEFT JOINs that each follow a declared
+  relationship from an already-joined dataset (the many->one paths ``measure_sql`` renders);
+- a WHERE conjunction of ``column op literal`` terms and ``EXISTS (SELECT 1 FROM t s WHERE
+  s.k = <fact>.k AND s.col op literal ...)`` semi-joins, each correlated once, on the fact
+  alias and never nested (registry shape 1); the caller's segments may instead form
+  one parenthesised OR group of 2 to max_segments such EXISTS, and an AND conjunction
+  may negate one as NOT EXISTS beside a positive EXISTS, never beside an OR group. Where the
+  catalog serves segmentGroups (one level), an AND conjunction may hold several OR groups and a
+  NOT EXISTS beside them, and the WHERE may instead be one OR of EXISTS and parenthesised AND groups of
+  EXISTS / NOT EXISTS (each with a positive EXISTS); a NOT EXISTS never sits directly in an OR;
+- pinned aggregate cells over the fact alias: SUM, COUNT of a column, COUNT(*),
+  COUNT(DISTINCT column), MIN and MAX, never SUM or AVG of DISTINCT values, and
+  the value count over the same column as the SUM;
+- ungrouped, or ``GROUP BY GROUPING SETS ((key), ())`` with ``GROUPING(key)`` and the key
+  projected, ordered by them, and a LIMIT (registry shape 2).
+
+No HAVING, CTE, window, set operation or other subquery is admitted.
 """
 
 from __future__ import annotations
@@ -18,25 +33,30 @@ from datetime import date, datetime
 
 import sqlglot
 from coa_common.filter_options import MAX_VALUES
+from coa_common.governed_model.aggregates import TABLE
 from sqlglot import TokenType, exp
 
 from coa_serve.tier1.composer.sql.composer import MAX_DECIMAL_PRECISION
 from coa_serve.tier1.measure_dialect import DIALECTS, NUMERIC_DATATYPES, SqlDialect, reserved_identifier
-from coa_serve.tier1.measure_sql import DERIVED_KEY
+from coa_serve.tier1.measure_sql import DERIVED_KEY, value_cell
 from coa_serve.tier1.metric_types import DatasetField, MeasureCatalog, Relationship
 
 _CMP = (exp.EQ, exp.NEQ, exp.GT, exp.LT, exp.GTE, exp.LTE)
 _MANY_TO_ONE = (Relationship.MANY_TO_ONE, Relationship.ONE_TO_ONE)
+# A single-valued cell per served aggregate that reads one value as itself (not a count, a distinct count or a ratio).
+_VALUE_CELLS = {
+    row.trino: {value_cell(row)}
+    for row in TABLE.values()
+    if row.served and not (row.counts_facts or row.distinct or row.ratio)
+}
 # The decoder reads cells by name, so each pinned aggregate carries only its own names.
 _CELL_NAMES = {
-    "sum": {"sum_value"},
     "count": {"value_count"},
     "count_star": {"row_count"},
     "count_distinct": {"fact_count", "distinct_count", "member_count"},
-    "min": {"min_value"},
-    "max": {"max_value"},
+    **_VALUE_CELLS,
 }
-_COMMON_FUNCTIONS = frozenset({"CAST", "COUNT", "GROUPING", "MAX", "MIN", "SUM"})
+_COMMON_FUNCTIONS = frozenset({"CAST", "COUNT", "GROUPING", *(name.upper() for name in _VALUE_CELLS)})
 _CLAUSES = frozenset({"expressions", "from_", "joins", "where", "group", "order", "limit"})
 _EXISTS_CLAUSES = frozenset({"expressions", "from_", "where"})
 _MEMBERS_CLAUSES = frozenset({"expressions", "from_", "joins", "where", "distinct"})
@@ -92,7 +112,7 @@ def _time_literal(node: exp.Expression) -> str | None:
 
 
 def _decimal_literal(node: exp.Expression) -> bool:
-    """CAST('<fixed-point digits>' AS DECIMAL(p, s)) whose digits fit p and s without rounding."""
+    """CAST('<fixed-point digits>' AS DECIMAL(p, s)) whose digits fit p and s without rounding (ATH-1)."""
     if not (isinstance(node, exp.Cast) and isinstance(node.this, exp.Literal) and node.this.is_string):
         return False
     sizes = [e.this for e in node.to.expressions if isinstance(e, exp.DataTypeParam)]
@@ -196,7 +216,7 @@ def _literal_fits(term: exp.Expression, declared: DatasetField | None) -> None:
         fits = datatype in NUMERIC_DATATYPES
     elif literal.is_string:
         fits = datatype in ("string", "iri")
-    elif not literal.this.lstrip("-").isdigit():  # Athena v3 reads an untyped fraction as DOUBLE
+    elif not literal.this.lstrip("-").isdigit():  # Athena v3 reads an untyped fraction as DOUBLE (ATH-1, F5-4)
         raise _Shape(f"{term.sql()!r} compares with an untyped fractional literal, which Athena reads as DOUBLE")
     else:
         fits = datatype in NUMERIC_DATATYPES
@@ -283,7 +303,7 @@ def _members(select: exp.Select, catalog: MeasureCatalog, fact: tuple[str, str],
     if select.args["distinct"].args.get("on") is not None or child_join:
         raise _Shape("a members read selects DISTINCT keys along many->one joins only")
     if select.args.get("where") is None:  # the binder always names a cohort (a segment or an entity filter)
-        raise _Shape("a members read selects a cohort: it has a WHERE")
+        raise _Shape("a members read selects a member set: it has a WHERE")
     if not (isinstance(column, exp.Column) and column.table == fact[0] and column.name in keys):
         raise _Shape("a members read selects only its entity's key, as member")
 
@@ -416,10 +436,13 @@ def _cell(node: exp.Expression, fact: str) -> tuple[str, str]:
     column = arg.expressions[0] if distinct and len(arg.expressions) == 1 else arg
     if not isinstance(column, exp.Column) or column.table != fact:
         raise _Shape(f"{node.sql()!r} must aggregate one fact column")
-    kinds = {(exp.Sum, False): "sum", (exp.Count, False): "count", (exp.Count, True): "count_distinct"}
-    kinds |= {(exp.Min, False): "min", (exp.Max, False): "max"}
-    kind = next((k for (cls, d), k in kinds.items() if isinstance(node, cls) and d == distinct), None)
-    if kind is None or isinstance(node, exp.Window):
+    if not distinct:
+        kind = node.key
+    elif isinstance(node, exp.Count):
+        kind = "count_distinct"
+    else:
+        raise _Shape(f"{node.sql()!r} is not a pinned aggregate")
+    if not isinstance(node, exp.AggFunc) or kind not in _CELL_NAMES or isinstance(node, exp.Window):
         raise _Shape(f"{node.sql()!r} is not a pinned aggregate")
     return kind, column.sql()
 

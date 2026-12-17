@@ -327,6 +327,7 @@ def test_ontology_designer_message_codes_are_the_ones_the_model_documents():
         "StudioTablesCheck",
         "StudioMetricsCheck",
         "StudioStructuredCheck",
+        "StudioRulesCheck",
     }
     documented = {code for shape in sections for code in codes.findall(_member_doc(_STUDIO, shape, "errorCode"))}
     assert documented == set(studio_checks.ERROR_CODES.values())

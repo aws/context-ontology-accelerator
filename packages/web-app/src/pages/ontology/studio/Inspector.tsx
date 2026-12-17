@@ -47,6 +47,7 @@ import {
   splitProperties,
   sqlName,
 } from "./studio-helpers";
+import { StructuredQueriesInfo } from "./StructuredQueriesInfo";
 import { TermPicker } from "./TermPicker";
 import "@pages/pages.css";
 
@@ -399,17 +400,36 @@ export function Inspector(props: InspectorProps) {
           <StatusIndicator type="loading">{t("Loading")}</StatusIndicator>
         </Box>
       ) : !term ? (
-        // One empty state, aligned with the tab's description above it.
-        <div tabIndex={-1} data-inspector-focus="">
-          <Box variant="h2" fontSize="heading-s" padding="n">
-            {t("No class selected")}
-          </Box>
-          <Box color="text-body-secondary">
-            {readOnly
-              ? t("Select a class in the graph to inspect it.")
-              : t("Select a class in the graph to inspect and edit it.")}
-          </Box>
-        </div>
+        // One empty state, aligned with the tab's description above it. A
+        // class can be found here too: a large draft's graph shows only part
+        // of it.
+        <SpaceBetween size="s">
+          <div tabIndex={-1} data-inspector-focus="">
+            <Box variant="h2" fontSize="heading-s" padding="n">
+              {t("No class selected")}
+            </Box>
+            <Box color="text-body-secondary">
+              {readOnly
+                ? t(
+                    "Select a class in the graph, or find one below, to inspect it.",
+                  )
+                : t(
+                    "Select a class in the graph, or find one below, to inspect and edit it.",
+                  )}
+            </Box>
+          </div>
+          <TermPicker
+            ariaLabel={t("Find a class to inspect")}
+            placeholder={t("Find a class to inspect…")}
+            kind="class"
+            search={props.search}
+            onPick={(hit) => {
+              // The box goes with the empty state: focus the class once it shows.
+              focusAfter.current = "title";
+              props.onOpenTerm(hit.iri);
+            }}
+          />
+        </SpaceBetween>
       ) : (
         // One set of forms per term: what was typed for one term never reaches another.
         <TermForms
@@ -843,11 +863,16 @@ function TermForms({
       <Box variant="small" color="text-body-secondary">
         {/* The engine judges this as the Checks do; its subclasses say
             nothing about it, as none of them need be mapped. */}
-        {isClass && term.structuredAnswered
-          ? t(
-              "Structured queries can use this term only through a mapped class below it or equivalent to it.",
-            )
-          : t("Structured queries cannot use this term.")}
+        {isClass && term.structuredAnswered ? (
+          t(
+            "Structured queries can use this term only through a mapped class below it or equivalent to it.",
+          )
+        ) : (
+          <>
+            {t("Structured queries cannot use this term.")}{" "}
+            <StructuredQueriesInfo />
+          </>
+        )}
       </Box>
     ) : (
       <List
@@ -1216,7 +1241,9 @@ function TermForms({
   const groundingSection = (
     <SpaceBetween size="s">
       <Box variant="small" color="text-body-secondary">
-        {t("The reference-ontology class this class stands for.")}
+        {t(
+          "Grounding names the reference-ontology class this class stands for: an exact match is the same concept, a close match a similar one. The graph draws grounded classes apart from the ones that are not grounded.",
+        )}
       </Box>
       {editable ? (
         <Form

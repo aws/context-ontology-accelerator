@@ -12,7 +12,7 @@ from rdflib import URIRef, Variable
 from rdflib.plugins.sparql.parserutils import CompValue
 
 from coa_metric_graph.models import AdmissionError, Metric
-from coa_metric_graph.sparql_parsing import parse_query, translate
+from coa_metric_graph.sparql_parsing import parse_query, translated_query
 
 
 def reject_metadata(message: str) -> AdmissionError:
@@ -61,21 +61,17 @@ def syntax_shape(query: object) -> None:
 
 
 def anchors(metrics: tuple[Metric, ...]) -> set[URIRef]:
-    """Derive outgoing member anchors from every admitted metric AST."""
-    result: set[URIRef] = set()
-    for metric in metrics:
-        outgoing = {
-            URIRef(triple.predicate.value)
-            for triple in metric.body.triples
-            if triple.subject.kind == "variable" and triple.subject.value == metric.member
-        }
-        incoming = any(
-            triple.object.kind == "variable" and triple.object.value == metric.member for triple in metric.body.triples
-        )
-        if not outgoing or incoming:
-            raise reject_metadata("This member-view profile requires outgoing member anchors")
-        result.update(outgoing)
-    return result
+    """The outgoing member anchors of every admitted metric AST; a member reached only as an object adds none.
+
+    The member view names members by the predicates they are the subject of, so an inbound-only metric cannot appear in
+    it. The view is descriptive: it is validated, retained and exported, and no read answers or scopes from it.
+    """
+    return {
+        URIRef(triple.predicate.value)
+        for metric in metrics
+        for triple in metric.body.triples
+        if triple.subject.kind == "variable" and triple.subject.value == metric.member
+    }
 
 
 def algebra_chain(value: object) -> dict[str, dict[str, object]]:
@@ -90,7 +86,7 @@ def algebra_chain(value: object) -> dict[str, dict[str, object]]:
 
 
 def validate_members(chain: dict[str, dict[str, object]], expected_anchors: set[URIRef] | None, graph: str) -> None:
-    """Compare projection, graph and the exact derived anchor set (None: a catalog with no segments has none)."""
+    """Compare projection, graph and the exact outgoing anchor set (None: no metric has one, so only the shape)."""
     root = chain["SelectQuery"]
     projection = root.get("PV")
     if root.get("datasetClause") is not None or chain["Graph"].get("term") != URIRef(graph):
@@ -122,12 +118,12 @@ def validate_metadata(source: str, metrics: tuple[Metric, ...], graph: str) -> N
         if parsed[0]:
             raise reject_metadata("Metadata prefixes and base declarations are unsupported")
         syntax_shape(parsed[1])
-        chain = algebra_chain(translate(parsed).algebra)
+        chain = algebra_chain(translated_query(source).algebra)
     except (ParseBaseException, ValueError, TypeError, KeyError, RecursionError) as error:
         if isinstance(error, AdmissionError):
             raise
         raise reject_metadata("Malformed descriptive member query") from error
-    validate_members(chain, anchors(metrics) if metrics else None, graph)  # no segments: the member view is kept
+    validate_members(chain, anchors(metrics) or None, graph)  # no anchors: the member view is kept
 
 
 def bound_metadata_nesting(source: str) -> None:

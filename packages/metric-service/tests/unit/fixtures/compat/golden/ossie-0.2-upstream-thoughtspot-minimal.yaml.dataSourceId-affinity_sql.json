@@ -1,0 +1,27 @@
+{
+ "answer": {
+  "code": "unsupported_syntax",
+  "losses": [
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:total_order_amount",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   }
+  ],
+  "message": "measure text '' is outside the measure grammar"
+ },
+ "body": [
+  "content",
+  "dataSourceId"
+ ],
+ "dataSourceId": "affinity_sql",
+ "governed": {
+  "documents": [],
+  "loss": []
+ },
+ "input": "ossie-0.2-upstream-thoughtspot-minimal.yaml",
+ "legacy_metrics": [],
+ "route": "/namespaces/{namespaceId}/import-ossie",
+ "status": 400
+}

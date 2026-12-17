@@ -33,7 +33,7 @@ vi.mock("./use-sessions", () => ({
 }));
 
 const call = {
-  entity: "household",
+  entity: "housemate",
   metrics: ["member_count"],
   segments: [
     {

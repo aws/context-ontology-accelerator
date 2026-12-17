@@ -4,7 +4,7 @@
 """An interchange import whose names are taken is refused as the previous release refused it, and stores nothing.
 
 Each file comes from an export of the mixed namespace (``test_interchange_mixed_namespace_unchanged``), and is
-imported where a name it holds is taken: by a raw SQL metric only the metric store holds (household_total), by a
+imported where a name it holds is taken: by a raw SQL metric only the metric store holds (housemate_total), by a
 fragment metric (paid_with), or by a governed metric. The answer (status, code and message) is compared with a
 golden recorded on the previous release, and both stores read the same after the refusal as before it.
 
@@ -34,7 +34,7 @@ RECORDS_IMPORT = "/namespaces/{namespaceId}/import-metrics?documentFormat=metric
 
 def _raw_and_fragment() -> None:
     """The raw SQL metric only the metric store holds, and the fragment metric."""
-    MetricNeptuneClient().create_metric(gc.NAMESPACE, h2.HOUSEHOLD_TOTAL)
+    MetricNeptuneClient().create_metric(gc.NAMESPACE, h2.HOUSEMATE_TOTAL)
     answer = h2._send("POST", gc.ROUTES["osi"], {"content": _fragment_metric_only()})
     assert answer["status"] == 200, answer
 
@@ -45,7 +45,7 @@ def _fragment_only() -> None:
 
 
 def _raw_only() -> None:
-    MetricNeptuneClient().create_metric(gc.NAMESPACE, h2.HOUSEHOLD_TOTAL)
+    MetricNeptuneClient().create_metric(gc.NAMESPACE, h2.HOUSEMATE_TOTAL)
 
 
 @functools.cache
@@ -62,7 +62,7 @@ def _files() -> dict[str, str]:
 
 
 def _ossie_of_the_raw_metric() -> str:
-    """The Ossie file of a namespace whose one metric is the raw SQL metric: a governed household_total."""
+    """The Ossie file of a namespace whose one metric is the raw SQL metric: a governed housemate_total."""
 
     def exported() -> str:
         _raw_only()
@@ -90,8 +90,8 @@ def _ossie_renamed(name: str) -> str:
 def _records_with_a_new_one() -> str:
     """The metric-record file with a new record first, so a refusal of its taken names must also drop that one."""
     doc = json.loads(_files()["records"])
-    (taken, *_) = [r for r in doc["metrics"] if r["name"] == "household_total"]
-    doc["metrics"] = [{**taken, "name": "household_total_new"}, *doc["metrics"]]
+    (taken, *_) = [r for r in doc["metrics"] if r["name"] == "housemate_total"]
+    doc["metrics"] = [{**taken, "name": "housemate_total_new"}, *doc["metrics"]]
     return json.dumps(doc)
 
 
@@ -103,7 +103,7 @@ CASES: dict[str, tuple[Callable[[], None], str, Callable[[], str]]] = {  # case:
     "ossie-fragments-over-the-fragment": (_fragment_only, gc.ROUTES["ossie"], lambda: _files()["ossie-fragments"]),
     "ossie-raw-metric-over-its-subject": (_raw_only, gc.ROUTES["ossie"], _ossie_of_the_raw_metric),
     "native-metric-named-as-raw-subject": (_raw_and_fragment, gc.ROUTES["coa-native"],
-                                           lambda: _native_renamed("household_total")),
+                                           lambda: _native_renamed("housemate_total")),
     "native-metric-named-as-fragment": (_raw_and_fragment, gc.ROUTES["coa-native"],
                                         lambda: _native_renamed("paid_with")),
     "ossie-metric-named-as-fragment": (_fragment_only, gc.ROUTES["ossie"], lambda: _ossie_renamed("paid_with")),

@@ -27,7 +27,7 @@ Components:
 From the repo root:
 
 ```bash
-uv sync
+uv sync --all-packages
 ```
 
 This installs the control-plane and its workspace dependencies (`coa-common`, `coa-control-plane-server`).

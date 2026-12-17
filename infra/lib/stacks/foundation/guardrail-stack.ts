@@ -12,7 +12,8 @@ import { resolveContext, resolveGuardrailTier } from "../../context";
  * PII entity configuration for the PRIMARY guardrail only.
  *
  * PII is anonymized (not blocked) at the LLM input/output boundary so that
- * personal data is masked in model responses to agents. It is intentionally
+ * personal data is masked in model responses to agents. NAME is the exception on
+ * input (see its entry): questions name the entities they ask about. It is intentionally
  * NOT applied to the retrieval (content-screening) guardrail: that guardrail
  * screens ingested documents and retrieved chunks, where named entities are
  * the primary payload of the knowledge graph / ontology. Anonymizing there
@@ -37,11 +38,14 @@ const PII_ENTITIES_CONFIG = [
     outputEnabled: true,
   },
   {
+    // Names are masked in responses only. On input they are left alone: a question names the entities it asks
+    // about (shows, networks, brands, artists), and masking them hands the model "{NAME}" instead of the name.
+    // The question is not shown to anyone else, and data is read under the caller's own grants.
     type: "NAME",
     action: "ANONYMIZE",
-    inputAction: "ANONYMIZE",
+    inputAction: "NONE",
     outputAction: "ANONYMIZE",
-    inputEnabled: true,
+    inputEnabled: false,
     outputEnabled: true,
   },
   {
@@ -115,10 +119,12 @@ const DENIED_TOPICS_CONFIG = [
  *
  * Bedrock evaluates this only when the request marks a grounding source and a
  * query (Converse `guardContent` qualifiers `grounding_source` / `query`), and
- * only on model output. Callers that don't supply those qualifiers are not
- * scored, so this is safe to enable ahead of tagging the synthesis call sites.
- * 0.7 is the midpoint AWS uses in its examples; raise it once real traffic
- * shows how legitimate answers score.
+ * only on model output. No COA call marks them, so these filters score nothing
+ * today; "Contextual grounding check" in deploying.md says why the Tier 3
+ * synthesis call is not simply tagged. CfnGuardrail's
+ * ContextualGroundingPolicyConfig has no tier setting, so these stay on the
+ * Classic tier whatever guardrail_tier is. 0.7 is the midpoint AWS uses in its
+ * examples.
  */
 const CONTEXTUAL_GROUNDING_FILTERS = [
   { type: "GROUNDING", threshold: 0.7 },

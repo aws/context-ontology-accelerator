@@ -29,7 +29,7 @@ from decimal import Decimal
 from typing import Any
 
 from coa_common.fragment_contract import FragmentSpec
-from coa_common.governed_model import _shape
+from coa_common.governed_model import _shape, aggregates
 from coa_common.governed_model.datasets import TIME_GRAINS, Dataset, is_iana_zone
 from coa_common.governed_model.governance import Governance, decode_governance, encode_governance
 from coa_common.governed_model.refusals import (
@@ -43,10 +43,11 @@ from coa_common.governed_model.refusals import (
 GRAINS = frozenset({"FACT", "MEMBER"})
 TIME_SEMANTICS = frozenset({"EVENT", "AS_OF"})
 """When a fact happened (EVENT), or the date a snapshot fact is valid for (AS_OF)."""
-AGGREGATES = frozenset({"COUNT", "COUNT_DISTINCT", "SUM", "AVG", "MIN", "MAX"})
-NUMERIC_ONLY = frozenset({"SUM", "AVG"})
+AGGREGATES = aggregates.served()
+NUMERIC_ONLY = frozenset(name for name in AGGREGATES if aggregates.TABLE[name].input == "numeric")
 NUMERIC_DATATYPES = frozenset({"integer", "decimal", "double"})
-_MEASURE_TEXT = re.compile(r"^(COUNT_DISTINCT|COUNT|SUM|AVG|MIN|MAX)\(\s*([A-Za-z_]\w*\.[A-Za-z_]\w*)\s*\)$")
+_AGGREGATE_NAMES = "|".join(sorted(AGGREGATES, key=lambda name: (-len(name), name)))
+_MEASURE_TEXT = re.compile(rf"^({_AGGREGATE_NAMES})\(\s*([A-Za-z_]\w*\.[A-Za-z_]\w*)\s*\)$")
 _COUNT_DISTINCT_TEXT = re.compile(r"^COUNT\(\s*DISTINCT\s+([A-Za-z_]\w*\.[A-Za-z_]\w*)\s*\)$")
 
 

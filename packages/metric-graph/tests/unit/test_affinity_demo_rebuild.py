@@ -3,7 +3,7 @@
 
 """Rebuilding the affinity demo writes the committed files byte for byte, under any hash seed.
 
-build.py rebuilds the fixture data. Each rebuild here runs in its own interpreter with a different
+DEMO.md tells a user to rebuild the data with build.py. Each rebuild here runs in its own interpreter with a different
 PYTHONHASHSEED, into an empty folder, and every file it writes must equal the committed one. (The context-manager
 fixture that copies graph.nt is checked against it by that package's own graph tests.)
 """
@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-AFFINITY = Path(__file__).resolve().parents[1] / "fixtures" / "affinity"
+AFFINITY = Path(__file__).resolve().parents[2] / "demo" / "affinity"
 
 
 def _rebuild(out: Path, seed: str) -> dict[str, bytes]:

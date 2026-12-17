@@ -189,15 +189,13 @@ yourself first; the pipeline deletes all child resources for you.
 
 ### Prerequisites
 
-Before deleting, the namespace must be:
+Archive an active namespace before requesting deletion (see “Archiving and
+Reactivating a Namespace” above). You can request deletion from either
+`ARCHIVED` or `DELETE_FAILED`. The deployment also needs the ontology teardown
+endpoint configured.
 
-1. **Archived (or already `DELETE_FAILED`)** — only `ARCHIVED` or
-   `DELETE_FAILED` namespaces can be deleted; `ACTIVE` namespaces must be
-   archived first (see "Archiving and Reactivating a Namespace" above)
-
-That's the only precondition on the namespace's *contents*. The only thing
-that can still block the call is something **actively in-flight** right now
-— a source mid-scan/enrichment, an ontology induction/ingest job that hasn't
+Wait for active work to finish before requesting deletion. This includes
+a source mid-scan/enrichment, an ontology induction/ingest job that hasn't
 reached a terminal state, a proposal being accepted, a version being
 published or deployed, an Ontology designer assistant turn,
 or a metric import job still `IN_PROGRESS` — since
@@ -213,8 +211,8 @@ deletion; those are removed by the pipeline itself.
 Returns `202 Accepted` immediately — deletion runs in the background. Poll
 `GET /namespaces/{namespaceId}` for the namespace's `status`, which
 transitions `DELETING` → `DELETED` on success (the namespace then 404s once
-its record is removed) or `DELETING` → `DELETE_FAILED` if a step fails after
-exhausting retries.
+its record is removed) or `DELETING` → `DELETE_FAILED` if a step exhausts its retries
+or encounters a permanent configuration error.
 
 If something is still actively running, you'll receive a `409 Conflict`
 instead of starting the pipeline:
@@ -229,10 +227,20 @@ instead of starting the pipeline:
 Wait for the in-flight job(s) to reach a terminal state, then retry the
 `DELETE` call.
 
+A `503 Service Unavailable` with the message “Ontology teardown is not configured”
+means the delete request stopped before starting the workflow. This request leaves the namespace
+and its remaining data as they were when the request began. Ask your deployment operator to restore
+`ONTOLOGY_ENGINE_ENDPOINT` on the namespace API and ontology deletion functions,
+then retry the same `DELETE` request.
+
+A reactivation and a delete sent at the same time never both succeed. If
+the reactivation wins, the `DELETE` returns `409 Conflict`, the namespace
+stays `ACTIVE` and nothing is deleted. If the delete wins, the status change
+returns `409 Conflict`.
+
 ### Deletion Pipeline
 
-The pipeline runs these steps in order, each with 3 retries (exponential
-backoff) before giving up:
+The pipeline runs these steps in order:
 
 1. **Delete Sources** — deletes all data sources in the namespace via the
    Sources API, then the namespace's credential-secret bindings and
@@ -247,7 +255,7 @@ backoff) before giving up:
 5. **Finalize** — deletes the namespace record and releases its name
    reservation
 
-Every step is retried, and the underlying cleanup calls are safe to retry (a
+The underlying cleanup calls are safe to retry (a
 resource that's already gone counts as deleted). In steps 3 and 4, a resource
 that can't be removed fails the step rather than being left behind: for example,
 a VKG service that can't be deleted ends the deletion in `DELETE_FAILED` instead
@@ -259,7 +267,13 @@ logs of that namespace for good.
 Finalize runs last, so the namespace record, and with it the ability to retry,
 stays until every earlier step has succeeded.
 
-If **any** step exhausts its retries, the namespace lands in `DELETE_FAILED`.
+If the ontology deletion function is missing its endpoint when step 3 runs,
+the workflow marks the namespace `DELETE_FAILED` and keeps its record. Sources
+and metrics may already have been removed. Restore the endpoint and retry the
+deletion to finish cleanup. Previously deleted data stays deleted.
+
+If a step exhausts its retries while the namespace is still `DELETING`,
+it lands in `DELETE_FAILED`.
 Simply retry the `DELETE` call — the pipeline resumes from the beginning, and
 steps for resources that are already gone are no-ops.
 

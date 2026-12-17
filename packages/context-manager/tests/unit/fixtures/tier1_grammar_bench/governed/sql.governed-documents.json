@@ -1,0 +1,818 @@
+{
+  "dataSourceId": "gaphunt_bench_sql",
+  "documentFormat": "governed-documents",
+  "documents": [
+    {
+      "document": {
+        "fields": [
+          {
+            "datatype": "integer",
+            "name": "region_id"
+          },
+          {
+            "datatype": "string",
+            "dimension": true,
+            "name": "region_name"
+          }
+        ],
+        "name": "regions",
+        "primaryKey": [
+          "region_id"
+        ],
+        "source": {
+          "dataSourceId": "gaphunt_bench_sql",
+          "table": "regions"
+        }
+      },
+      "key": "regions",
+      "kind": "dataset"
+    },
+    {
+      "document": {
+        "fields": [
+          {
+            "datatype": "integer",
+            "name": "store_id"
+          },
+          {
+            "datatype": "string",
+            "dimension": true,
+            "name": "store_name"
+          },
+          {
+            "datatype": "integer",
+            "name": "region_id"
+          },
+          {
+            "datatype": "string",
+            "dimension": true,
+            "name": "city"
+          },
+          {
+            "datatype": "date",
+            "name": "opened_date"
+          }
+        ],
+        "name": "stores",
+        "primaryKey": [
+          "store_id"
+        ],
+        "source": {
+          "dataSourceId": "gaphunt_bench_sql",
+          "table": "stores"
+        }
+      },
+      "key": "stores",
+      "kind": "dataset"
+    },
+    {
+      "document": {
+        "fields": [
+          {
+            "datatype": "integer",
+            "name": "customer_id"
+          },
+          {
+            "datatype": "string",
+            "dimension": true,
+            "name": "customer_name"
+          },
+          {
+            "datatype": "string",
+            "dimension": true,
+            "name": "city"
+          },
+          {
+            "datatype": "string",
+            "dimension": true,
+            "name": "state"
+          },
+          {
+            "datatype": "string",
+            "dimension": true,
+            "name": "loyalty_tier"
+          },
+          {
+            "datatype": "integer",
+            "dimension": true,
+            "name": "age"
+          },
+          {
+            "datatype": "date",
+            "dimension": true,
+            "name": "signup_date"
+          }
+        ],
+        "name": "customers",
+        "primaryKey": [
+          "customer_id"
+        ],
+        "source": {
+          "dataSourceId": "gaphunt_bench_sql",
+          "table": "customers"
+        }
+      },
+      "key": "customers",
+      "kind": "dataset"
+    },
+    {
+      "document": {
+        "fields": [
+          {
+            "datatype": "integer",
+            "name": "product_id"
+          },
+          {
+            "datatype": "string",
+            "dimension": true,
+            "name": "product_name"
+          },
+          {
+            "datatype": "string",
+            "dimension": true,
+            "name": "category"
+          },
+          {
+            "datatype": "string",
+            "dimension": true,
+            "name": "brand"
+          },
+          {
+            "datatype": "decimal",
+            "name": "unit_price"
+          }
+        ],
+        "name": "products",
+        "primaryKey": [
+          "product_id"
+        ],
+        "source": {
+          "dataSourceId": "gaphunt_bench_sql",
+          "table": "products"
+        }
+      },
+      "key": "products",
+      "kind": "dataset"
+    },
+    {
+      "document": {
+        "fields": [
+          {
+            "datatype": "integer",
+            "name": "order_id"
+          },
+          {
+            "datatype": "integer",
+            "name": "customer_id"
+          },
+          {
+            "datatype": "integer",
+            "name": "store_id"
+          },
+          {
+            "datatype": "date",
+            "dimension": true,
+            "name": "order_date"
+          },
+          {
+            "datatype": "string",
+            "dimension": true,
+            "name": "channel"
+          },
+          {
+            "datatype": "string",
+            "dimension": true,
+            "name": "status"
+          },
+          {
+            "datatype": "decimal",
+            "name": "total_amount"
+          }
+        ],
+        "name": "orders",
+        "primaryKey": [
+          "order_id"
+        ],
+        "source": {
+          "dataSourceId": "gaphunt_bench_sql",
+          "table": "orders"
+        }
+      },
+      "key": "orders",
+      "kind": "dataset"
+    },
+    {
+      "document": {
+        "fields": [
+          {
+            "datatype": "integer",
+            "name": "order_item_id"
+          },
+          {
+            "datatype": "integer",
+            "name": "order_id"
+          },
+          {
+            "datatype": "integer",
+            "name": "product_id"
+          },
+          {
+            "datatype": "integer",
+            "name": "quantity"
+          },
+          {
+            "datatype": "decimal",
+            "name": "unit_price"
+          },
+          {
+            "datatype": "decimal",
+            "name": "discount"
+          }
+        ],
+        "name": "order_items",
+        "primaryKey": [
+          "order_item_id"
+        ],
+        "source": {
+          "dataSourceId": "gaphunt_bench_sql",
+          "table": "order_items"
+        }
+      },
+      "key": "order_items",
+      "kind": "dataset"
+    },
+    {
+      "document": {
+        "fields": [
+          {
+            "datatype": "integer",
+            "name": "return_id"
+          },
+          {
+            "datatype": "integer",
+            "name": "order_item_id"
+          },
+          {
+            "datatype": "date",
+            "dimension": true,
+            "name": "return_date"
+          },
+          {
+            "datatype": "string",
+            "dimension": true,
+            "name": "reason"
+          },
+          {
+            "datatype": "decimal",
+            "name": "refund_amount"
+          }
+        ],
+        "name": "returns",
+        "primaryKey": [
+          "return_id"
+        ],
+        "source": {
+          "dataSourceId": "gaphunt_bench_sql",
+          "table": "returns"
+        }
+      },
+      "key": "returns",
+      "kind": "dataset"
+    },
+    {
+      "document": {
+        "fields": [
+          {
+            "datatype": "integer",
+            "name": "product_id"
+          },
+          {
+            "datatype": "string",
+            "dimension": true,
+            "name": "supplier_name"
+          },
+          {
+            "datatype": "decimal",
+            "name": "unit_cost"
+          }
+        ],
+        "name": "supplier_costs",
+        "primaryKey": [
+          "product_id"
+        ],
+        "source": {
+          "dataSourceId": "gaphunt_bench_sql",
+          "table": "supplier_costs"
+        }
+      },
+      "key": "supplier_costs",
+      "kind": "dataset"
+    },
+    {
+      "document": {
+        "fields": [
+          {
+            "datatype": "integer",
+            "name": "customer_id"
+          },
+          {
+            "datatype": "decimal",
+            "name": "completed_total"
+          },
+          {
+            "datatype": "integer",
+            "name": "completed_orders"
+          }
+        ],
+        "name": "customer_order_totals",
+        "primaryKey": [
+          "customer_id"
+        ],
+        "source": {
+          "dataSourceId": "gaphunt_bench_sql",
+          "table": "customer_order_totals"
+        }
+      },
+      "key": "customer_order_totals",
+      "kind": "dataset"
+    },
+    {
+      "document": {
+        "dataset": "customers",
+        "memberKey": "customer_id",
+        "name": "customer"
+      },
+      "key": "customer",
+      "kind": "entity"
+    },
+    {
+      "document": {
+        "cardinality": "MANY_TO_ONE",
+        "from": "orders",
+        "fromKey": [
+          "customer_id"
+        ],
+        "name": "orders_to_customers",
+        "to": "customers",
+        "toKey": [
+          "customer_id"
+        ]
+      },
+      "key": "orders_to_customers",
+      "kind": "relationship"
+    },
+    {
+      "document": {
+        "cardinality": "MANY_TO_ONE",
+        "from": "orders",
+        "fromKey": [
+          "store_id"
+        ],
+        "name": "orders_to_stores",
+        "to": "stores",
+        "toKey": [
+          "store_id"
+        ]
+      },
+      "key": "orders_to_stores",
+      "kind": "relationship"
+    },
+    {
+      "document": {
+        "cardinality": "MANY_TO_ONE",
+        "from": "order_items",
+        "fromKey": [
+          "order_id"
+        ],
+        "name": "order_items_to_orders",
+        "to": "orders",
+        "toKey": [
+          "order_id"
+        ]
+      },
+      "key": "order_items_to_orders",
+      "kind": "relationship"
+    },
+    {
+      "document": {
+        "cardinality": "MANY_TO_ONE",
+        "from": "order_items",
+        "fromKey": [
+          "product_id"
+        ],
+        "name": "order_items_to_products",
+        "to": "products",
+        "toKey": [
+          "product_id"
+        ]
+      },
+      "key": "order_items_to_products",
+      "kind": "relationship"
+    },
+    {
+      "document": {
+        "cardinality": "MANY_TO_ONE",
+        "from": "returns",
+        "fromKey": [
+          "order_item_id"
+        ],
+        "name": "returns_to_order_items",
+        "to": "order_items",
+        "toKey": [
+          "order_item_id"
+        ]
+      },
+      "key": "returns_to_order_items",
+      "kind": "relationship"
+    },
+    {
+      "document": {
+        "cardinality": "MANY_TO_ONE",
+        "from": "stores",
+        "fromKey": [
+          "region_id"
+        ],
+        "name": "stores_to_regions",
+        "to": "regions",
+        "toKey": [
+          "region_id"
+        ]
+      },
+      "key": "stores_to_regions",
+      "kind": "relationship"
+    },
+    {
+      "document": {
+        "cardinality": "MANY_TO_ONE",
+        "from": "supplier_costs",
+        "fromKey": [
+          "product_id"
+        ],
+        "name": "supplier_costs_to_products",
+        "to": "products",
+        "toKey": [
+          "product_id"
+        ]
+      },
+      "key": "supplier_costs_to_products",
+      "kind": "relationship"
+    },
+    {
+      "document": {
+        "description": "Customers whose completed_total is greater than min_total",
+        "entity": "customer",
+        "parameters": [
+          {
+            "bounds": [
+              0,
+              100000
+            ],
+            "default": 500,
+            "name": "min_total",
+            "op": "gt",
+            "type": "number"
+          }
+        ],
+        "presets": [
+          {
+            "name": "vip",
+            "values": {
+              "min_total": 2000
+            }
+          },
+          {
+            "name": "whale",
+            "values": {
+              "min_total": 5000
+            }
+          }
+        ],
+        "segmentId": "big_spenders",
+        "synonyms": [
+          "high spenders",
+          "top spenders"
+        ]
+      },
+      "key": "big_spenders",
+      "kind": "segment"
+    },
+    {
+      "document": {
+        "description": "Customers with at least one order (any status) through a channel",
+        "entity": "customer",
+        "parameters": [
+          {
+            "name": "channel",
+            "type": "enum",
+            "values": [
+              "web",
+              "mobile",
+              "store"
+            ]
+          }
+        ],
+        "presets": [],
+        "segmentId": "channel_users",
+        "synonyms": [
+          "shoppers via"
+        ]
+      },
+      "key": "channel_users",
+      "kind": "segment"
+    },
+    {
+      "document": {
+        "description": "Customers in a loyalty tier (NULL tier never matches)",
+        "entity": "customer",
+        "parameters": [
+          {
+            "name": "tier",
+            "type": "enum",
+            "values": [
+              "Bronze",
+              "Silver",
+              "Gold"
+            ]
+          }
+        ],
+        "presets": [
+          {
+            "name": "premium",
+            "values": {
+              "tier": "Gold"
+            }
+          }
+        ],
+        "segmentId": "loyalty_members",
+        "synonyms": [
+          "tier members"
+        ]
+      },
+      "key": "loyalty_members",
+      "kind": "segment"
+    },
+    {
+      "document": {
+        "description": "Customers with at least one order item in a product category",
+        "entity": "customer",
+        "parameters": [
+          {
+            "entityClass": "product_category",
+            "name": "category",
+            "type": "entity"
+          }
+        ],
+        "presets": [],
+        "segmentId": "category_buyers",
+        "synonyms": [
+          "purchasers of"
+        ]
+      },
+      "key": "category_buyers",
+      "kind": "segment"
+    },
+    {
+      "document": {
+        "description": "Customers whose age satisfies the bound (NULL age never matches)",
+        "entity": "customer",
+        "parameters": [
+          {
+            "bounds": [
+              0,
+              120
+            ],
+            "name": "age",
+            "ops": [
+              "gt",
+              "gte",
+              "lt",
+              "lte",
+              "between"
+            ],
+            "type": "number"
+          }
+        ],
+        "presets": [],
+        "segmentId": "aged",
+        "synonyms": [
+          "aged"
+        ]
+      },
+      "key": "aged",
+      "kind": "segment"
+    },
+    {
+      "document": {
+        "description": "Customers with at least min_returns returns on their orders",
+        "entity": "customer",
+        "parameters": [
+          {
+            "bounds": [
+              1,
+              50
+            ],
+            "default": 1,
+            "name": "min_returns",
+            "op": "gte",
+            "type": "number"
+          }
+        ],
+        "presets": [
+          {
+            "name": "serial_returner",
+            "values": {
+              "min_returns": 3
+            }
+          }
+        ],
+        "segmentId": "returners",
+        "synonyms": [
+          "customers who returned"
+        ]
+      },
+      "key": "returners",
+      "kind": "segment"
+    },
+    {
+      "document": {
+        "fact": "orders",
+        "measure": {
+          "agg": "count",
+          "field": "orders.order_id"
+        },
+        "name": "order_count",
+        "source": "gaphunt_bench_sql",
+        "synonyms": [
+          "number of orders",
+          "volume"
+        ]
+      },
+      "key": "order_count",
+      "kind": "metric"
+    },
+    {
+      "document": {
+        "fact": "orders",
+        "measure": {
+          "agg": "count_distinct",
+          "field": "orders.customer_id"
+        },
+        "name": "distinct_buyers",
+        "source": "gaphunt_bench_sql",
+        "synonyms": [
+          "unique buyers",
+          "unique customers who ordered"
+        ]
+      },
+      "key": "distinct_buyers",
+      "kind": "metric"
+    },
+    {
+      "document": {
+        "fact": "orders",
+        "filter": [
+          {
+            "field": "status",
+            "op": "eq",
+            "value": "completed"
+          }
+        ],
+        "measure": {
+          "agg": "sum",
+          "field": "orders.total_amount"
+        },
+        "name": "total_revenue",
+        "source": "gaphunt_bench_sql",
+        "synonyms": [
+          "revenue",
+          "sales",
+          "gross sales"
+        ]
+      },
+      "key": "total_revenue",
+      "kind": "metric"
+    },
+    {
+      "document": {
+        "fact": "order_items",
+        "measure": {
+          "agg": "sum",
+          "field": "order_items.quantity"
+        },
+        "name": "units_sold",
+        "source": "gaphunt_bench_sql",
+        "synonyms": [
+          "units",
+          "items sold",
+          "volume"
+        ]
+      },
+      "key": "units_sold",
+      "kind": "metric"
+    },
+    {
+      "document": {
+        "fact": "returns",
+        "measure": {
+          "agg": "sum",
+          "field": "returns.refund_amount"
+        },
+        "name": "refund_total",
+        "source": "gaphunt_bench_sql",
+        "synonyms": [
+          "refunds",
+          "refunded amount"
+        ]
+      },
+      "key": "refund_total",
+      "kind": "metric"
+    },
+    {
+      "document": {
+        "fact": "orders",
+        "filter": [
+          {
+            "field": "status",
+            "op": "eq",
+            "value": "completed"
+          }
+        ],
+        "measure": {
+          "agg": "avg",
+          "field": "orders.total_amount"
+        },
+        "name": "avg_order_value",
+        "source": "gaphunt_bench_sql",
+        "synonyms": [
+          "AOV",
+          "average basket"
+        ]
+      },
+      "key": "avg_order_value",
+      "kind": "metric"
+    },
+    {
+      "document": {
+        "fact": "orders",
+        "filter": [
+          {
+            "field": "status",
+            "op": "eq",
+            "value": "completed"
+          }
+        ],
+        "measure": {
+          "agg": "min",
+          "field": "orders.total_amount"
+        },
+        "name": "smallest_order",
+        "source": "gaphunt_bench_sql",
+        "synonyms": [
+          "minimum order value",
+          "lowest order"
+        ]
+      },
+      "key": "smallest_order",
+      "kind": "metric"
+    },
+    {
+      "document": {
+        "fact": "orders",
+        "filter": [
+          {
+            "field": "status",
+            "op": "eq",
+            "value": "completed"
+          }
+        ],
+        "measure": {
+          "agg": "max",
+          "field": "orders.total_amount"
+        },
+        "name": "largest_order",
+        "source": "gaphunt_bench_sql",
+        "synonyms": [
+          "maximum order value",
+          "biggest order"
+        ]
+      },
+      "key": "largest_order",
+      "kind": "metric"
+    },
+    {
+      "document": {
+        "fact": "supplier_costs",
+        "grant": "denied",
+        "measure": {
+          "agg": "sum",
+          "field": "supplier_costs.unit_cost"
+        },
+        "name": "supplier_margin",
+        "source": "gaphunt_bench_sql",
+        "synonyms": []
+      },
+      "key": "supplier_margin",
+      "kind": "metric"
+    }
+  ]
+}

@@ -72,6 +72,7 @@ describe("OntologyGraphFlow", () => {
       <OntologyGraphFlow nodes={nodes} edges={edges} />,
     );
     expect(screen.getByText("Grounded class")).toBeTruthy();
+    expect(screen.getByText("Not grounded")).toBeTruthy();
     unmount();
 
     render(
@@ -80,7 +81,9 @@ describe("OntologyGraphFlow", () => {
         edges={[]}
       />,
     );
-    expect(screen.getByText("Novel class")).toBeTruthy();
+    // A graph that does not tell grounded classes apart calls them classes.
+    expect(screen.getByText("Class")).toBeTruthy();
+    expect(screen.queryByText("Not grounded")).toBeNull();
     expect(screen.queryByText("Grounded class")).toBeNull();
   });
 

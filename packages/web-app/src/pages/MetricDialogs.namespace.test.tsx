@@ -102,7 +102,7 @@ describe.each([
     await userEvent.upload(
       screen.getByLabelText("File"),
       new File(
-        [JSON.stringify({ version: "0.2.0.dev0", name: "m" })],
+        [JSON.stringify({ version: "0.2.0", name: "m" })],
         "metrics.json",
         { type: "application/json" },
       ),

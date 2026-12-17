@@ -15,23 +15,14 @@ import SegmentedControl from "@cloudscape-design/components/segmented-control";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import { formatCloudscapeTimestamp } from "@utils/timestamps";
-import type { AppMessage } from "../../../i18n/appMessages";
 import { useAppI18n } from "../../../i18n/LocaleProvider";
 import type {
   StudioHistory,
   StudioHistoryEntry,
 } from "../../../services/studio";
 import { historyFates } from "./studio-helpers";
-import { studioMessageLines } from "./studio-messages";
+import { studioMessageLines, WITHHELD } from "./studio-messages";
 import "@pages/pages.css";
-
-/** The kinds a badge names; a plain change needs none. */
-const KIND_BADGES: Partial<Record<StudioHistoryEntry["kind"], AppMessage>> = {
-  open: "Opened",
-  undo: "Undo",
-  redo: "Redo",
-  rebase: "Update",
-};
 
 /** A summary up to this many lines shows whole; a longer one shows its first lines. */
 const SUMMARY_WHOLE = 3;
@@ -71,6 +62,8 @@ export interface HistoryPanelProps {
   onRefresh: () => void;
   /** Reads the next (older) page; offered while `history.nextToken` is set. */
   onLoadOlder: () => void;
+  /** The draft takes no change (its proposal left review): Redo restores nothing. */
+  readOnly?: boolean;
 }
 
 export function HistoryPanel({
@@ -79,6 +72,7 @@ export function HistoryPanel({
   error,
   onRefresh,
   onLoadOlder,
+  readOnly = false,
 }: HistoryPanelProps) {
   const { t, locale } = useAppI18n();
   const [view, setView] = useState<View>("effect");
@@ -118,44 +112,37 @@ export function HistoryPanel({
   function renderEntry(e: StudioHistoryEntry) {
     const undone = isUndone(e);
     const fate = fates.get(e.revision);
+    // A redo says first which revision it redid, then what that revision
+    // changed; an undo's own line already says "Undid revision N". The lines
+    // say what an entry is, so only the assistant's changes have a badge.
+    const redid =
+      e.kind === "redo" && e.target !== null
+        ? t("Redid revision {revision}", { revision: e.target })
+        : null;
     const lines = studioMessageLines(t, e.summaryMessages, e.summary);
     const folds = lines.length > SUMMARY_WHOLE;
     const open = unfolded.has(e.revision);
     const visible = folds && !open ? lines.slice(0, SUMMARY_FIRST) : lines;
-    const kindBadge = KIND_BADGES[e.kind];
     const author = e.author ?? t("unknown");
-    const badges = [
-      kindBadge && (
-        <Badge key="kind" color="grey">
-          {t(kindBadge)}
-        </Badge>
-      ),
-      e.source === "agent" && (
-        <Badge key="agent" color="green">
-          {t("Assistant")}
-        </Badge>
-      ),
-      // What Redo can restore, as the engine keeps it for Redo.
-      (e.undone || (fate?.kind === "undone" && fate.restorable)) && (
-        <Badge key="undone" color="grey">
-          {t("Undone")}
-        </Badge>
-      ),
-    ].filter(Boolean);
-    const notes = [
-      e.kind === "redo" &&
-        e.target !== null &&
-        t("Redo of revision {revision}.", { revision: e.target }),
+    // What Redo can restore, as the engine keeps it for Redo. A read-only
+    // draft keeps its redo stack, but nothing on it can be redone.
+    const restorable =
+      !readOnly && (e.undone || (fate?.kind === "undone" && fate.restorable));
+    const note =
       fate &&
-        (fate.kind === "undone"
-          ? t("Undone in revision {revision}.", { revision: fate.revision })
-          : t("Redone in revision {revision}.", { revision: fate.revision })),
-    ].filter((note): note is string => typeof note === "string");
+      (fate.kind === "redone"
+        ? t("Redone in revision {revision}.", { revision: fate.revision })
+        : restorable
+          ? t("Undone in revision {revision}. Redo can restore it.", {
+              revision: fate.revision,
+            })
+          : t("Undone in revision {revision}.", { revision: fate.revision }));
     return {
       id: `history-${e.revision}`,
       icon: <Icon name={kindIcon(e)} variant={undone ? "subtle" : "normal"} />,
       content: (
         <Box color={undone ? "text-status-inactive" : undefined}>
+          {redid && <div>{redid}</div>}
           {visible.length === 1
             ? visible[0]
             : visible.length > 1 && (
@@ -196,19 +183,19 @@ export function HistoryPanel({
                   })}
             </span>
           </Box>
-          {badges.length > 0 && (
-            <SpaceBetween direction="horizontal" size="xxs">
-              {badges}
-            </SpaceBetween>
+          {e.source === "agent" && (
+            <div>
+              <Badge color="green">{t("Assistant")}</Badge>
+            </div>
           )}
-          {notes.length > 0 && (
+          {note && (
             <Box variant="small" color="text-body-secondary">
-              {notes.join(" ")}
+              {note}
             </Box>
           )}
-          {e.rationale && (
+          {(e.rationale || e.rationaleWithheld) && (
             <Box variant="small" color="text-body-secondary">
-              {e.rationale}
+              {e.rationaleWithheld ? t(WITHHELD) : e.rationale}
             </Box>
           )}
           {studioMessageLines(t, e.warningMessages, e.warnings).map(

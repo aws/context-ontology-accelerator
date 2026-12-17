@@ -171,12 +171,12 @@ def test_a_fact_with_two_values_is_refused_before_execution(demo: tuple[dict[str
 
 
 def test_segment_count_and_members_calls_are_unchanged(demo: tuple[dict[str, str], Path]) -> None:
-    """L5 on the bundled path: 9 households score above 0.8 for youtube (hand-computed from data.json)."""
+    """L5 on the bundled path: 9 housemates score above 0.8 for youtube (hand-computed from data.json)."""
     segments = CALLS["sum"]["body"]["segments"]
-    status, count = _send(EVALUATE, {"entity": "household", "segments": segments, "metrics": ["member_count"]},
+    status, count = _send(EVALUATE, {"entity": "housemate", "segments": segments, "metrics": ["member_count"]},
                           demo[0])  # fmt: skip
     assert (status, count["status"], count["value"]) == (200, "ok", 9), count
-    status, members = _send(EVALUATE, {"entity": "household", "segments": segments, "read": "members",
+    status, members = _send(EVALUATE, {"entity": "housemate", "segments": segments, "read": "members",
                                        "maxMembers": 40}, demo[0])  # fmt: skip
     expected = [f"https://example.test/affinity/id/hh/{h}" for h in
                 ("H01", "H02", "H03", "H04", "H05", "H08", "H30", "H32", "H34")]  # fmt: skip

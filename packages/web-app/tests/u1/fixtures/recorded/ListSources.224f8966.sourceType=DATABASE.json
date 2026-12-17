@@ -1,0 +1,30 @@
+{
+  "operationId": "ListSources",
+  "pathTemplate": "/namespaces/{namespaceId}/sources",
+  "method": "GET",
+  "path": "/namespaces/224f8966-246c-4d6f-beba-d601478660ee/sources",
+  "query": {
+    "sourceType": "DATABASE"
+  },
+  "status": 200,
+  "contentType": "application/json",
+  "body": {
+    "items": [
+      {
+        "sourceId": "ab2b5c4f-4cdb-4efb-bc16-58b964008856",
+        "namespaceId": "224f8966-246c-4d6f-beba-d601478660ee",
+        "name": "affinity-graph",
+        "sourceType": "DATABASE",
+        "sourceSubType": "RDF_SPARQL",
+        "status": "APPROVED",
+        "createdAt": 1792595058,
+        "updatedAt": 1792744380
+      }
+    ]
+  },
+  "provenance": {
+    "source": "coa-dev, read-only GET as the demo user",
+    "deployedHead": "c493211f1",
+    "recordedAt": "20261025T051609Z"
+  }
+}

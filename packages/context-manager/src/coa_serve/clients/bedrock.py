@@ -15,6 +15,7 @@ is exception-safe and returns a status dict.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import functools
 import os
@@ -116,14 +117,27 @@ _GUARDRAIL_POLICY_PATHS = [
     ("wordPolicy", "managedWordLists"),
     ("sensitiveInformationPolicy", "piiEntities"),
     ("sensitiveInformationPolicy", "regexes"),
+    # Only reported when a request tags a grounding source; a pass is ``action: NONE``.
+    ("contextualGroundingPolicy", "filters"),
 ]
 
 # Policy keys we can actually parse (derived, so the two can never drift apart).
 _KNOWN_POLICY_KEYS = frozenset(policy for policy, _ in _GUARDRAIL_POLICY_PATHS)
 
-# Actions we understand. Anything else — including a future Bedrock action, or
-# ``contextualGroundingPolicy``, which we do not parse — must NOT be read as
-# permission: an unrecognized shape could be a block we failed to see.
+
+def _item_keys_by_policy() -> dict[str, frozenset[str]]:
+    """The item-list keys we parse, grouped by policy (``wordPolicy`` has two)."""
+    grouped: dict[str, set[str]] = {}
+    for policy_key, items_key in _GUARDRAIL_POLICY_PATHS:
+        grouped.setdefault(policy_key, set()).add(items_key)
+    return {policy_key: frozenset(items) for policy_key, items in grouped.items()}
+
+
+_KNOWN_ITEM_KEYS = _item_keys_by_policy()
+
+# Actions we understand. Anything else — including a future Bedrock action, or a
+# policy we do not parse — must NOT be read as permission: an unrecognized shape
+# could be a block we failed to see.
 _KNOWN_ACTIONS = frozenset({"BLOCKED", "ANONYMIZED", "NONE"})
 
 # Timeout for queue.get() to prevent deadlock if thread dies without signaling.
@@ -157,6 +171,9 @@ def _rejects_temperature(model_id: str) -> bool:
     return any(name in model_id for name in _models_rejecting_temperature())
 
 
+# Model ids observed to reject ``inferenceConfig.topP``: the same newer models that reject ``temperature``
+# may deprecate ``top_p`` too. The first rejection is learned and later calls to that model omit it.
+_MODELS_REJECTING_TOP_P: set[str] = set()
 # Model ids observed to reject ``thinking`` in additionalModelRequestFields. Asking for no
 # thinking is a speed setting, never a reason for the call to fail: the first rejection is
 # learned and later calls to that model omit the field.
@@ -194,6 +211,27 @@ def _carries_guardrail_action(value: object) -> bool:
     return False
 
 
+def _unparsed_keys(assessment: dict) -> list[str]:
+    """Names of keys in one assessment that carry a guardrail action we do not parse.
+
+    An unknown policy or an ``action`` set on the assessment itself, a key inside
+    a known policy other than the item list we parse, or an ``action`` set
+    directly on a known policy. Schema names only, so they are safe to log.
+    """
+    found: list[str] = []
+    for key, value in assessment.items():
+        if key not in _KNOWN_POLICY_KEYS:
+            if key == "action" or _carries_guardrail_action(value):
+                found.append(key)
+        elif isinstance(value, dict):
+            found.extend(
+                f"{key}.{sub_key}"
+                for sub_key, sub in value.items()
+                if sub_key not in _KNOWN_ITEM_KEYS[key] and (sub_key == "action" or _carries_guardrail_action(sub))
+            )
+    return found
+
+
 def _assessment_is_unparsed(assessment: dict) -> bool:
     """Whether one assessment holds a shape we cannot classify.
 
@@ -201,9 +239,9 @@ def _assessment_is_unparsed(assessment: dict) -> bool:
 
     * a known policy whose items are not a list, whose item is not a dict, or
       whose action is outside :data:`_KNOWN_ACTIONS`;
-    * an *unknown* key that carries a guardrail action — a policy Bedrock added
-      that we do not parse (e.g. ``contextualGroundingPolicy``), which could be a
-      block we never saw.
+    * any key that carries a guardrail action we do not parse (see
+      :func:`_unparsed_keys`) — a policy Bedrock added, or a new member of a
+      known one, which could be a block we never saw.
 
     Unknown keys that carry NO action are benign metadata and are ignored:
     Bedrock always attaches ``appliedGuardrailDetails`` (and
@@ -220,12 +258,10 @@ def _assessment_is_unparsed(assessment: dict) -> bool:
         for item in items:
             if not isinstance(item, dict) or item.get("action") not in _KNOWN_ACTIONS:
                 return True
-    for key, value in assessment.items():
-        if key in _KNOWN_POLICY_KEYS:
-            continue
-        if _carries_guardrail_action(value):
-            return True
-    return False
+            # Only the item's own action is read; one nested deeper is unparsed.
+            if any(_carries_guardrail_action(v) for k, v in item.items() if k != "action"):
+                return True
+    return bool(_unparsed_keys(assessment))
 
 
 def _trace_has_unparsed_shape(guardrail_trace: Mapping[str, Any]) -> bool:
@@ -319,6 +355,33 @@ def _redacted_assessment_actions(guardrail_trace: Mapping[str, Any]) -> list[str
                 if isinstance(item, dict):
                     out.append(f"{policy_key}:{item.get('type')}={item.get('action')}")
     return out
+
+
+def _log_guardrail_trace(
+    outcome: GuardrailOutcome, stop_reason: str, guardrail_trace: dict, *, streaming: bool = False
+) -> None:
+    """Log a guardrail intervention with derived labels only.
+
+    NEVER log the trace object: it carries the raw matched values (a real person's
+    name under a PII NAME match). ``unparsed`` names the action-bearing keys the
+    classifier could not read (schema names, never values), which is why an
+    UNKNOWN failed closed when that is the cause. Nothing is logged for NONE.
+
+    Best-effort: callers log before acting on the outcome, so a failing log sink
+    must not replace the outcome with its own exception.
+    """
+    if outcome is GuardrailOutcome.NONE:
+        return
+    with contextlib.suppress(Exception):
+        logger.info(
+            "guardrail_trace",
+            outcome=outcome.value,
+            blocked=outcome is GuardrailOutcome.BLOCKED,
+            stop_reason=stop_reason,
+            actions=_redacted_assessment_actions(guardrail_trace),
+            unparsed=sorted({k for a in assessments_from_trace(guardrail_trace) for k in _unparsed_keys(a)}),
+            **({"streaming": True} if streaming else {}),
+        )
 
 
 def _decision_for(outcome: GuardrailOutcome) -> str:
@@ -447,6 +510,7 @@ class BedrockLLMClient:
         guardrail_id: str | None = None,
         max_tokens: int = 4096,
         temperature: float | None = None,
+        top_p: float | None = None,
         guard_content: str | None = None,
         model_id: str | None = None,
         effort: str | None = None,
@@ -466,6 +530,8 @@ class BedrockLLMClient:
             max_tokens: Maximum output tokens.
             temperature: Sampling temperature; omitted when None or when the model
                 rejects it (see _rejects_temperature).
+            top_p: Nucleus-sampling cutoff; omitted when None or when the model
+                rejects it (the first rejection is learned and the call retried).
             guard_content: Text wrapped in a guardContent block for prompt-attack
                 evaluation, leaving the main prompt unchecked.
             model_id: Per-call model override; defaults to the client's model.
@@ -496,6 +562,7 @@ class BedrockLLMClient:
             guardrail_id=guardrail_id,
             max_tokens=max_tokens,
             temperature=temperature,
+            top_p=top_p,
             guard_content=guard_content,
             model_id=model_id,
         )
@@ -544,14 +611,10 @@ class BedrockLLMClient:
         blocked = outcome is GuardrailOutcome.BLOCKED
 
         if outcome is not GuardrailOutcome.NONE:
-            # NEVER log the trace object (see _redacted_assessment_actions).
-            logger.info(
-                "guardrail_trace",
-                outcome=outcome.value,
-                blocked=blocked,
-                stop_reason=stop_reason,
-                actions=_redacted_assessment_actions(guardrail_trace),
-            )
+            # NEVER log the trace object: it carries the raw matched values (a real
+            # person's name under a PII NAME match), so logging it would write
+            # plaintext PII to CloudWatch. Only derived labels.
+            _log_guardrail_trace(outcome, stop_reason, guardrail_trace)
 
         # Emitted before the no-text check below: a hard block is the decision we
         # most need counted, and it is also the case most likely to return no
@@ -718,9 +781,9 @@ class BedrockLLMClient:
                 # Classified rather than a bare bool so a traceless intervention is
                 # UNKNOWN, not allowed.
                 if guardrail_triggered:
-                    loop.call_soon_threadsafe(
-                        queue.put_nowait, _classify_guardrail("guardrail_intervened", guardrail_trace)
-                    )
+                    stream_outcome = _classify_guardrail("guardrail_intervened", guardrail_trace)
+                    _log_guardrail_trace(stream_outcome, stop_reason, guardrail_trace, streaming=True)
+                    loop.call_soon_threadsafe(queue.put_nowait, stream_outcome)
                 _fail_usage(REASON_MISSING_USAGE)
                 loop.call_soon_threadsafe(queue.put_nowait, None)
             except Exception as e:
@@ -785,14 +848,20 @@ class BedrockLLMClient:
         The rejection is remembered per model id in ``_MODELS_REJECTING_EFFORT``, so only the
         first call to such a model pays the failed request; converse() omits the effort after that.
         """
-        # At most three learnings (cache points, effort, thinking), each stripping only its own field.
-        for _ in range(4):
+        # At most four learnings (cache points, top_p, effort, thinking), each stripping only its own field.
+        for _ in range(5):
             try:
                 return call_fn(**request)
             except ClientError as e:
                 if e.response.get("Error", {}).get("Code") != "ValidationException":
                     raise
                 msg = str(e)
+                inference = request.get("inferenceConfig") or {}
+                if "topP" in inference and "top_p" in msg.lower():
+                    inference.pop("topP")
+                    _MODELS_REJECTING_TOP_P.add(request["modelId"])
+                    logger.warning("retry_without_top_p", model=request["modelId"])
+                    continue
                 if _has_cache_points(request) and ("cache" in msg.lower()):
                     _strip_cache_points(request)
                     _MODELS_REJECTING_CACHE.add(request["modelId"])
@@ -823,6 +892,7 @@ class BedrockLLMClient:
         guardrail_id: str | None = None,
         max_tokens: int = 4096,
         temperature: float | None = None,
+        top_p: float | None = None,
         guard_content: str | None = None,
         model_id: str | None = None,
     ) -> ConverseRequestTypeDef:
@@ -835,6 +905,8 @@ class BedrockLLMClient:
             max_tokens: Max output tokens.
             temperature: Sampling temperature; omitted from inferenceConfig when None
                 or when the model rejects it (see _rejects_temperature).
+            top_p: Nucleus-sampling cutoff; omitted from inferenceConfig when None or
+                when the model is known to reject it (``_MODELS_REJECTING_TOP_P``).
             guard_content: If provided, this text is wrapped in a guardContent block
                 and appended as a separate content item. The guardrail evaluates ONLY
                 this block for prompt attack detection — the main prompt text is not
@@ -843,6 +915,8 @@ class BedrockLLMClient:
         """
         effective_model_id = self._effective_model_id(model_id)
         inference: InferenceConfigurationTypeDef = {"maxTokens": max_tokens}
+        if top_p is not None and effective_model_id not in _MODELS_REJECTING_TOP_P:
+            inference["topP"] = top_p
         if temperature is not None:
             if _rejects_temperature(effective_model_id):
                 # Logged per call so a caller whose temperature=0 is never sent stays visible.

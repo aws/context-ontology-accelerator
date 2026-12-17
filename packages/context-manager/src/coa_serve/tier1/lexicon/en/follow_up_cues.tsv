@@ -1,0 +1,17 @@
+# Words that mark a question as continuing the last one. role<TAB>phrase
+#   connector: "and", "also": open a follow-up, and may stack ("and also what about Denver?")
+#   opening:   "what about", "only": open a follow-up after the connectors ("what about Denver?")
+#   closing:   "too", "instead": end a follow-up ("big spenders too?")
+# Words that also open a complete question ("so", "now", "then") are left out; a follow-up worded otherwise answers as asked.
+connector	and
+connector	also
+opening	only
+opening	what about
+opening	how about
+opening	same for
+opening	same with
+opening	same thing for
+opening	same thing with
+closing	too
+closing	as well
+closing	instead

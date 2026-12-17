@@ -83,6 +83,22 @@ logging.basicConfig(
     force=True,  # override any handler uvicorn/root already installed
 )
 
+# At DEBUG these SDKs log whole request and response bodies: Strands each model request of the designer assistant,
+# botocore each AWS call's payload and answer, boto3 each resource call's (the DynamoDB items: chat memory, change
+# sets), the OpenSearch client each search and its hits. They hold what the namespace's grants protect and its log
+# group does not, so these loggers never go below INFO, whatever ``LOG_LEVEL`` is.
+BODY_LOGGERS = ("strands", "botocore", "boto3", "opensearch")
+
+
+def keep_body_loggers_quiet() -> None:
+    """Set each of :data:`BODY_LOGGERS` to the service's level, or INFO if that is lower."""
+    level = max(logging.INFO, logging.getLogger().level)
+    for name in BODY_LOGGERS:
+        logging.getLogger(name).setLevel(level)
+
+
+keep_body_loggers_quiet()
+
 
 class _NoQueryString(logging.Filter):
     """Drop the query string from uvicorn's access log lines.

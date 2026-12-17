@@ -10,6 +10,8 @@ import contextlib
 from unittest.mock import MagicMock, patch
 
 import pytest
+from coa_common.guardrail_metrics import _POLICY_FILTER_TYPES
+from coa_serve.clients.bedrock import _GUARDRAIL_POLICY_PATHS
 
 
 @pytest.mark.unit
@@ -757,6 +759,10 @@ def _trace(side: str, policy: str, items_key: str, items: list[dict]) -> dict:
 
 _ANON_NAME = [{"type": "NAME", "action": "ANONYMIZED", "match": "Fidel Castro"}]
 _BLOCK_VIOLENCE = [{"type": "VIOLENCE", "action": "BLOCKED", "confidence": "HIGH"}]
+_GROUNDING_PASS = [
+    {"type": "GROUNDING", "threshold": 0.7, "score": 0.93, "action": "NONE", "detected": False},
+    {"type": "RELEVANCE", "threshold": 0.7, "score": 0.88, "action": "NONE", "detected": False},
+]
 
 
 def _converse_client(response: dict):
@@ -920,9 +926,7 @@ class TestGuardrailOutcomeClassification:
                 {
                     "guardrail": {
                         "inputAssessment": {"0": {"sensitiveInformationPolicy": {"piiEntities": _ANON_NAME}}},
-                        "outputAssessment": {
-                            "0": {"contextualGroundingPolicy": {"filters": [{"action": "SOMETHING"}]}}
-                        },
+                        "outputAssessment": {"0": {"futurePolicy": {"widgets": [{"action": "BLOCKED"}]}}},
                     }
                 }
             )
@@ -1038,7 +1042,7 @@ class TestGuardrailOutcomeClassification:
                 {
                     "guardrail": {
                         "outputAssessment": {"0": {"contentPolicy": {"filters": _BLOCK_VIOLENCE}}},
-                        "inputAssessment": {"0": {"contextualGroundingPolicy": {"filters": [{"action": "X"}]}}},
+                        "inputAssessment": {"0": {"futurePolicy": {"widgets": [{"action": "X"}]}}},
                     }
                 }
             )
@@ -1112,6 +1116,157 @@ class TestGuardrailOutcomeClassification:
         assert result.guardrail_blocked is False
         assert "{NAME}" in result.text
 
+    async def test_passing_grounding_filter_beside_anonymized_pii_is_anonymized(self):
+        """A passing grounding check (``action: NONE``) must not turn a masked answer into UNKNOWN."""
+        from coa_serve.clients.base import GuardrailOutcome
+
+        client = _converse_client(
+            _intervened(
+                {
+                    "guardrail": {
+                        "inputAssessment": {"0": {"sensitiveInformationPolicy": {"piiEntities": _ANON_NAME}}},
+                        "outputAssessments": {"0": [{"contextualGroundingPolicy": {"filters": _GROUNDING_PASS}}]},
+                    }
+                }
+            )
+        )
+
+        result = await client.converse("test", guardrail_id="gr-1")
+
+        assert result.outcome is GuardrailOutcome.ANONYMIZED
+        assert result.guardrail_blocked is False
+        assert "{NAME}" in result.text
+
+    async def test_action_set_directly_on_a_known_policy_is_unknown(self, capsys):
+        """An ``action`` on the policy itself, not on an item, is unparsed too, and the log says so."""
+        from coa_serve.clients.base import GuardrailOutcome
+
+        client = _converse_client(
+            _intervened(
+                {
+                    "guardrail": {
+                        "inputAssessment": {"0": {"sensitiveInformationPolicy": {"piiEntities": _ANON_NAME}}},
+                        "outputAssessment": {"0": {"contentPolicy": {"filters": [], "action": "BLOCKED"}}},
+                    }
+                }
+            )
+        )
+
+        result = await client.converse("test", guardrail_id="gr-1")
+
+        assert result.outcome is GuardrailOutcome.UNKNOWN
+        assert result.text == ""
+        out = capsys.readouterr().out
+        assert "contentPolicy.action" in out
+        assert "Fidel Castro" not in out
+
+    async def test_action_set_directly_on_the_assessment_is_unknown(self):
+        from coa_serve.clients.base import GuardrailOutcome
+
+        client = _converse_client(
+            _intervened(
+                {
+                    "guardrail": {
+                        "inputAssessment": {
+                            "0": {"sensitiveInformationPolicy": {"piiEntities": _ANON_NAME}, "action": "BLOCKED"}
+                        }
+                    }
+                }
+            )
+        )
+
+        result = await client.converse("test", guardrail_id="gr-1")
+
+        assert result.outcome is GuardrailOutcome.UNKNOWN
+        assert result.text == ""
+
+    async def test_action_nested_inside_an_item_is_unknown(self):
+        from coa_serve.clients.base import GuardrailOutcome
+
+        nested = [{"type": "NAME", "action": "ANONYMIZED", "detail": {"action": "BLOCKED"}}]
+        client = _converse_client(
+            _intervened(_trace("inputAssessment", "sensitiveInformationPolicy", "piiEntities", nested))
+        )
+
+        result = await client.converse("test", guardrail_id="gr-1")
+
+        assert result.outcome is GuardrailOutcome.UNKNOWN
+        assert result.text == ""
+
+    async def test_second_item_list_of_a_policy_is_parsed(self):
+        """``regexes`` is sensitiveInformationPolicy's second item list; masking there is still ANONYMIZED."""
+        from coa_serve.clients.base import GuardrailOutcome
+
+        client = _converse_client(
+            _intervened(
+                {
+                    "guardrail": {
+                        "outputAssessments": {
+                            "0": [
+                                {
+                                    "sensitiveInformationPolicy": {
+                                        "piiEntities": _ANON_NAME,
+                                        "regexes": [{"name": "employee-id", "action": "ANONYMIZED"}],
+                                    },
+                                }
+                            ]
+                        }
+                    }
+                }
+            )
+        )
+
+        result = await client.converse("test", guardrail_id="gr-1")
+
+        assert result.outcome is GuardrailOutcome.ANONYMIZED
+        assert "{NAME}" in result.text
+
+    async def test_failed_grounding_filter_is_blocked(self):
+        from coa_serve.clients.base import GuardrailOutcome
+
+        failed = [{**_GROUNDING_PASS[0], "score": 0.21, "action": "BLOCKED", "detected": True}, _GROUNDING_PASS[1]]
+        client = _converse_client(
+            _intervened(
+                {"guardrail": {"outputAssessments": {"0": [{"contextualGroundingPolicy": {"filters": failed}}]}}},
+                text="Sorry, the model cannot answer this question.",
+            )
+        )
+
+        result = await client.converse("test", guardrail_id="gr-1")
+
+        assert result.outcome is GuardrailOutcome.BLOCKED
+        assert result.guardrail_blocked is True
+
+    async def test_unknown_sub_key_with_an_action_inside_a_known_policy_is_unknown(self):
+        """Only the parsed item list of a known policy is trusted; an extra action-bearing key is not."""
+        from coa_serve.clients.base import GuardrailOutcome
+
+        client = _converse_client(
+            _intervened(
+                {
+                    "guardrail": {
+                        "inputAssessment": {"0": {"sensitiveInformationPolicy": {"piiEntities": _ANON_NAME}}},
+                        "outputAssessments": {
+                            "0": [
+                                {
+                                    "contextualGroundingPolicy": {
+                                        "filters": _GROUNDING_PASS,
+                                        # Hypothetical member: no botocore model has it today.
+                                        "findings": [{"action": "BLOCKED"}],
+                                    }
+                                }
+                            ]
+                        },
+                    }
+                }
+            )
+        )
+
+        result = await client.converse("test", guardrail_id="gr-1")
+
+        assert result.outcome is GuardrailOutcome.UNKNOWN
+        assert result.text == ""
+
     async def test_plural_output_assessments_list_is_parsed(self):
         """``outputAssessments`` (plural) nests the assessment inside a LIST.
 
@@ -1145,7 +1300,7 @@ class TestGuardrailOutcomeClassification:
     async def test_unrecognized_policy_shape_is_unknown_not_none(self):
         """A policy type absent from the known paths must not read as 'allowed'.
 
-        ``_GUARDRAIL_POLICY_PATHS`` is a fixed list of six, so a new Bedrock policy
+        ``_GUARDRAIL_POLICY_PATHS`` is a fixed list, so a new Bedrock policy
         would otherwise silently fail open.
         """
         from coa_serve.clients.base import GuardrailOutcome
@@ -1304,6 +1459,35 @@ def _stream_client(events: list[dict]):
 class TestStreamGuardrailOutcome:
     """Streaming shares the classifier, and now reports and raises consistently."""
 
+    async def test_unknown_stream_outcome_logs_its_cause(self, capsys):
+        from coa_serve.clients.base import GuardrailBlockedError
+
+        client = _stream_client(
+            [
+                {"contentBlockDelta": {"delta": {"text": "partial"}}},
+                {"messageStop": {"stopReason": "guardrail_intervened"}},
+                {
+                    "metadata": {
+                        "trace": {
+                            "guardrail": {
+                                "inputAssessment": {"0": {"sensitiveInformationPolicy": {"piiEntities": _ANON_NAME}}},
+                                "outputAssessments": {"0": [{"futurePolicy": {"widgets": [{"action": "BLOCKED"}]}}]},
+                            }
+                        }
+                    }
+                },
+            ]
+        )
+
+        with pytest.raises(GuardrailBlockedError, match="guardrail_unknown"):
+            async for _ in client.converse_stream("test", guardrail_id="gr-1"):
+                pass
+
+        out = capsys.readouterr().out
+        assert "guardrail_trace" in out
+        assert "futurePolicy" in out
+        assert "Fidel Castro" not in out
+
     async def test_stream_requests_the_trace(self):
         client = _stream_client([{"contentBlockDelta": {"delta": {"text": "hi"}}}])
 
@@ -1441,6 +1625,62 @@ class TestStreamGuardrailOutcome:
         assert "".join(received) == "leaked prefix"
 
 
+def _failing_trace_log(event: str, **_kwargs) -> None:
+    if event == "guardrail_trace":
+        raise OSError("log sink unavailable")
+
+
+@pytest.mark.unit
+class TestStreamGuardrailOutcomeSurvivesLogFault:
+    """A failing trace log must not turn a streamed block into an unblocked answer."""
+
+    @pytest.mark.parametrize(
+        ("trace_events", "decision"),
+        [
+            (
+                [
+                    {
+                        "metadata": {
+                            "trace": {
+                                "guardrail": {
+                                    "outputAssessment": {"0": {"contentPolicy": {"filters": _BLOCK_VIOLENCE}}}
+                                }
+                            }
+                        }
+                    }
+                ],
+                "BLOCK",
+            ),
+            ([], "UNKNOWN"),
+        ],
+        ids=["blocked", "unknown"],
+    )
+    async def test_synthesizer_still_reports_block(self, trace_events, decision):
+        from coa_serve.tier3.synthesizer import Synthesizer
+        from coa_serve.tier3.vector_retriever import ChunkResult
+
+        client = _stream_client(
+            [
+                {"contentBlockDelta": {"delta": {"text": "leaked prefix"}}},
+                {"messageStop": {"stopReason": "guardrail_intervened"}},
+                *trace_events,
+            ]
+        )
+        synth = Synthesizer(client, guardrail_id="gr-1")
+        chunk = ChunkResult(chunk_id="c1", text="SLA is 10 days", source_doc="policy.pdf", relevance_score=0.9)
+
+        with (
+            patch("coa_serve.clients.bedrock.logger.info", side_effect=_failing_trace_log),
+            patch("coa_serve.clients.bedrock.emit_guardrail_decision") as emit,
+        ):
+            result = await synth.synthesize_stream("q", [chunk], [])
+
+        assert result.guardrail_blocked is True
+        assert "leaked prefix" not in result.answer
+        assert emit.call_count == 1
+        assert emit.call_args.kwargs["decision"] == decision
+
+
 @pytest.mark.unit
 class TestConverseTemperatureObservability:
     """Temperature reaches models that accept it, is omitted for those that reject it, and the omission is logged."""
@@ -1542,3 +1782,8 @@ class TestTemperatureModelListPriming:
             for node in ast.walk(ast.parse(inspect.getsource(main)))
         )
         assert primed
+
+
+@pytest.mark.unit
+def test_the_decision_log_maps_every_policy_path_the_classifier_reads():
+    assert {(policy, items) for policy, items, _ in _POLICY_FILTER_TYPES} == set(_GUARDRAIL_POLICY_PATHS)

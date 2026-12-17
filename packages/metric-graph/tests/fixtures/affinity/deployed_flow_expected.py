@@ -3,7 +3,7 @@
 
 """Expected answers for the deployed console's 8-step affinity flow (step 4).
 
-Computed from the synthetic data.json alone: scores compare strictly as decimals, a household is counted once, and
+Computed from the synthetic data.json alone: scores compare strictly as decimals, a housemate is counted once, and
 nothing from the prototype is imported (standard library only), so the engine under test cannot shape its own
 expectations. Step 8 (the compiled SPARQL the app shows) is a property of every answered step, not a value.
 
@@ -23,7 +23,7 @@ MAX_SEGMENTS = 8
 
 
 def selected(data: Data, kind: str, target: str, min_score: str) -> set[str]:
-    """Households whose score for the target is strictly above min_score (decimals)."""
+    """Housemates whose score for the target is strictly above min_score (decimals)."""
     return {h for h, d in data.items() if Decimal(d["scores"].get(kind, {}).get(target, "-1")) > Decimal(min_score)}
 
 
@@ -33,15 +33,15 @@ def segment(kind: str, target: str, min_score: str, exclude: bool = False) -> An
     return {**entry, "polarity": "exclude"} if exclude else entry
 
 
-def members(households: set[str]) -> Answer:
-    """The members answer: household IRIs, sorted."""
-    return {"status": "ok", "members": sorted(f"{ID}/hh/{h}" for h in households)}
+def members(housemates: set[str]) -> Answer:
+    """The members answer: housemate IRIs, sorted."""
+    return {"status": "ok", "members": sorted(f"{ID}/hh/{h}" for h in housemates)}
 
 
-def by_dma(data: Data, households: set[str]) -> Answer:
-    """The grouped count answer: households per DMA, sorted by DMA."""
+def by_dma(data: Data, housemates: set[str]) -> Answer:
+    """The grouped count answer: housemates per DMA, sorted by DMA."""
     counts: dict[str, int] = {}
-    for h in households:
+    for h in housemates:
         counts[data[h]["dma"]] = counts.get(data[h]["dma"], 0) + 1
     return {"status": "ok", "groups": [{"key": key, "value": counts[key]} for key in sorted(counts)]}
 
@@ -102,7 +102,7 @@ def calls(data: Data) -> dict[str, Answer]:
                 "segments": [segment("app", "youtube", "0.5"), segment("genre", "sports", "0.5")],
                 "segmentLogic": "AND",
                 "metrics": ["member_count"],
-                "groupBy": [{"field": "households.dma"}],
+                "groupBy": [{"field": "housemates.dma"}],
             },
             "expected": by_dma(data, youtube_05 & sports_05),
         },

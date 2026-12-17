@@ -112,6 +112,64 @@ class TestBuildFormsInput:
         content = json.loads(entry["content"])
         assert content["tableName"] == "orders"
 
+    def test_non_ascii_text_is_not_escaped(self):
+        """Japanese text takes one character per character, not 7 (#1683).
+
+        ``columns`` is JSON inside the form JSON, so an escaped ``\\u9867`` is
+        escaped again as ``\\\\u9867``.
+        """
+        table = _rich_table()
+        table.business_metadata.description = "顧客の注文"
+        table.columns[1].business_metadata.description = "顧客名"
+        table.business_metadata.synonyms = ["購入"]
+        table.business_metadata.glossary_terms = ["注文"]
+        table.business_metadata.tags = ["販売"]
+        table.technical_metadata.partition_keys = ["日付"]
+        table.primary_key.columns = ["番号"]
+        table.foreign_keys[0].target_table = "顧客表"
+        content = build_forms_input(table)[0]["content"]
+
+        for text in ("顧客の注文", "顧客名", "購入", "注文", "販売", "日付", "番号", "顧客表"):
+            assert text in content
+        assert "\\u" not in content
+        # One character per character: the same table with ASCII text of equal
+        # length serializes to the same length.
+        ascii_table = _rich_table()
+        ascii_table.business_metadata.description = "a" * 5
+        ascii_table.columns[1].business_metadata.description = "a" * 3
+        ascii_table.business_metadata.synonyms = ["a" * 2]
+        ascii_table.business_metadata.glossary_terms = ["a" * 2]
+        ascii_table.business_metadata.tags = ["a" * 2]
+        ascii_table.technical_metadata.partition_keys = ["a" * 2]
+        ascii_table.primary_key.columns = ["a" * 2]
+        ascii_table.foreign_keys[0].target_table = "a" * 3
+        assert len(content) == len(build_forms_input(ascii_table)[0]["content"])
+
+    def test_non_ascii_text_roundtrips(self):
+        table = _rich_table()
+        table.business_metadata.description = "顧客の注文"
+        table.columns[1].business_metadata.description = "顧客名"
+        content = json.loads(build_forms_input(table)[0]["content"])
+
+        restored = deserialize_form(content)
+
+        assert restored.business_metadata.description == "顧客の注文"
+        assert restored.columns[1].business_metadata.description == "顧客名"
+
+    def test_content_escaped_by_the_old_encoder_still_reads(self):
+        """Assets written before #1683 hold ``\\uXXXX`` escapes and must still load."""
+        table = _rich_table()
+        table.columns[1].business_metadata.description = "顧客名"
+        form = serialize_form(table)
+        # Both encodings as the old code wrote them: default ensure_ascii=True.
+        form["columns"] = json.dumps(json.loads(form["columns"]))
+        old_content = json.dumps(form)
+        assert "\\\\u9867" in old_content
+
+        restored = deserialize_form(json.loads(old_content))
+
+        assert restored.columns[1].business_metadata.description == "顧客名"
+
 
 class TestDeserializeForm:
     def test_roundtrip_preserves_core_fields(self):

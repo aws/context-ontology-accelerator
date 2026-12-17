@@ -4,7 +4,7 @@
 """A multi-value filter is served by default, because both engines take the Smithy seam form.
 
 `equals` with several values means ANY of them and `notEquals` NONE of them. The SQL route answers on the affinity
-data in an in-memory SQL engine, checked against an oracle computed from ``data.json`` (a household has one DMA).
+data in an in-memory SQL engine, checked against an oracle computed from ``data.json`` (a housemate has one DMA).
 The graph route hands its runtime the Smithy form. ``COA_SMITHY_FILTER_SEAM=off`` still refuses them.
 """
 
@@ -35,7 +35,7 @@ YOUTUBE = {"segment": "appAffinity", "params": {"app": f"{ID}app/youtube", "minS
 
 
 def _oracle(operator: str) -> int:
-    """Households whose YouTube score is above 0.5 and whose DMA is (equals) or is not (notEquals) listed."""
+    """Housemates whose YouTube score is above 0.5 and whose DMA is (equals) or is not (notEquals) listed."""
     scored = [h for h in DATA.values() if Decimal(h["scores"]["app"].get("youtube", "-1")) > Decimal("0.5")]
     return sum(1 for h in scored if (h["dma"] in DMAS) is (operator == "equals"))
 
@@ -53,8 +53,8 @@ def _sql(call: dict[str, Any]) -> tuple[dict[str, Any], _SqliteExecutor]:
 
 
 def _call(operator: str) -> dict[str, Any]:
-    dma = {"dimension": "households.dma", "operator": operator, "values": DMAS}
-    return {"entity": "household", "segments": [YOUTUBE], "read": "count", "filters": [dma]}
+    dma = {"dimension": "housemates.dma", "operator": operator, "values": DMAS}
+    return {"entity": "housemate", "segments": [YOUTUBE], "read": "count", "filters": [dma]}
 
 
 @pytest.mark.parametrize("operator", ["equals", "notEquals"])

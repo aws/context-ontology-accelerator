@@ -65,7 +65,7 @@ CASES = {
 def files(tmp_path: Path, measures: dict[str, object] = MEASURES) -> tuple[Path, Path, Path]:
     policy = {**POLICY, CREDIT: {"functional": True, "datatypes": [XSD + "decimal"]}}
     paths = write_fixture(tmp_path, "CREDIT", policy=policy, measures=measures,
-                          extra_predicates=(CREDIT, RDF_TYPE), extra_segments=(CREDIT_AT_LEAST,))  # fmt: skip
+                          extra_segments=(CREDIT_AT_LEAST,))  # fmt: skip
     trig = Path(json.loads(paths[1].read_text())["sources"]["fm"]["dataset_path"])
     typed = "".join(f"id:{member} a <{CUSTOMER}> . " for member in ("C1", "C2", "C3"))
     trig.write_text(trig.read_text().replace("\n}\n", f"\n{typed}\n}}\n"))

@@ -64,11 +64,10 @@ def test_a_source_without_the_record_reads_as_before(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("value", "code"),
-    [("not a list", "invalid_shape"), (["relative"], "invalid_iri"),
-     (["https://example.test/untrusted"], "predicate_scope")],
-    ids=["not-a-list", "relative-iri", "untrusted"],
+    [("not a list", "invalid_shape"), (["relative"], "invalid_iri")],
+    ids=["not-a-list", "relative-iri"],
 )  # fmt: skip
-def test_the_fact_record_is_admitted_as_trusted_predicates(tmp_path: Path, value: object, code: str) -> None:
+def test_the_fact_record_is_admitted_as_absolute_iris(tmp_path: Path, value: object, code: str) -> None:
     paths = declared(tmp_path, value)
     result = measure_runtime.execute_measure(*paths, request("sum_amount"))
     assert (result["status"], result.get("stage"), result.get("code")) == ("refused", "configuration", code), result

@@ -103,14 +103,14 @@ Options:
 - `answersClarification` — marks the request as a reply to a follow-up:
   `{id}` or `{id, text}` (see [Follow-up questions](#follow-up-questions)).
 
-Structured requests are off by default and not yet supported. A deployment that configures serve's EvaluateMetrics
-route (`serve_evaluate_api_url`; see
+Structured requests are not yet supported. A deployment whose serve is named the metric API function
+(`METRIC_SERVICE_LAMBDA_ARN`, which the CDK and Terraform deploys always set; see
 [Deploying](deploying.md#graph-tier-1-and-metric-refresh)) reads `structuredRequest` in a request body: an
 EvaluateMetrics call (`entity`, `segments`, `metrics`, `groupBy`, `filters`; see
 [Metrics → Evaluating Metrics Directly](metrics.md#evaluating-metrics-directly)) for the request's namespace. Serve
-then answers no question: it sends the call unchanged to the deployed EvaluateMetrics route with the caller's own
-token and returns the route's answer, or its typed refusal, as a Tier 1 result. A value that is not an object is a
-`400` `ValidationError` on `structuredRequest`, and a call with no caller token a `401`. Without the route
+then answers no question: it sends the call unchanged to the metric API function, invoked with the caller's own
+identity, and returns the route's answer, or its typed refusal, as a Tier 1 result. A value that is not an object is a
+`400` `ValidationError` on `structuredRequest`, and a call with no caller token a `401`. Without the function
 configured, the member is not read: the body is answered by the tiers as one without it. The Playground's structured
 sample prompts use it.
 
@@ -194,7 +194,7 @@ For interactive use — and for any query that may take more than a few seconds
 (Tier 3 synthesis, multi-step retrieval) — use the **streaming** path rather than
 the synchronous REST endpoint. It POSTs to the AgentCore Runtime `/invocations`
 endpoint with SSE (Server-Sent Events) and carries a much larger resolution budget
-(**170 s** by default, `resolve_timeout_s`), so it is not subject to the 29 s API
+(**200 s** by default, `resolve_timeout_s`), so it is not subject to the 29 s API
 Gateway ceiling. It also streams resolution steps, generated SQL, and results as
 they are produced instead of blocking for a single response. (A schema-blind
 caller receives step names and timings only, and the answer arrives once, in the
@@ -304,11 +304,21 @@ Notes:
   also selects `uselessVariable`, but from that class's table, and it is an answer:
   a row means yes, no row means no. When NL→SPARQL is in the chain (a namespace
   with a graph source, or `nl_to_sparql` pinned), an answer that has rows but a
-  confidence below 0.3 does not end the chain either. The best such answer is kept,
-  and with `tierOverride: 2` it is the answer when no later engine answers, ahead of
-  the placeholder row; the trace step `t2.sql.failed`, `t2.vkg.failed` or
-  `t2.sparql.failed` gives the reason `low_confidence`. A question left with no answer
-  gets no result (404).
+  confidence below the Tier-2 threshold (`TIER2_CONFIDENCE_FLOOR`, default 0.3, see
+  [Routing settings](#routing-settings)) does not end the chain either. The best such
+  answer is kept, and with `tierOverride: 2` it is the answer when no later engine
+  answers, ahead of the placeholder row. Each kept answer is recorded as the trace step
+  `t2.sql.failed`, `t2.vkg.failed` or `t2.sparql.failed` with the reason
+  `low_confidence` and the status `deferred` (it was `failed` before; the Playground
+  labels it "NL→SQL result kept as fallback", for example), and with a plain-language
+  `message` such as "NL→SQL returned 42 rows at confidence 0.15 (below 0.3); kept as a
+  fallback in case no other Tier-2 engine answers." A low-confidence empty result that
+  is set aside keeps the status `failed` and gets a `message` such as "Ontop returned no
+  rows at confidence 0.2 (below 0.3), so this result was set aside." Neither message
+  says how the request ended. Without `tierOverride: 2`, a kept answer that ends the
+  chain is still below the threshold, so it is not used (see
+  [Tier-2 fallback fields](#tier-2-fallback-fields)). A question left with no answer
+  under `tierOverride: 2` gets no result (404).
 - **A question about a term no table holds is declined, not answered with a stand-in.**
   Both engines are told the namespace's terms that no table maps and that hang off its
   mapped classes: the attributes and relationships of mapped classes that no column or
@@ -456,6 +466,72 @@ Behaviour notes:
   guaranteed pass, rather than at the planner's discretion) is roadmap work,
   tracked as issue #417.
 
+#### Tier-2 fallback fields
+
+Unless the request pins Tier 2 (`tierOverride: 2`), a Tier-2 result whose confidence
+is below the threshold (`TIER2_CONFIDENCE_FLOOR`, default 0.3) is not used, even when
+it has rows: the request goes on to Tier 3, Deep Reasoning, or, for a routed
+`writer_first` question, the Deep Reasoning SQL agent. A field refusal
+(`NOT_ANSWERABLE_FIELD`) that goes on to Tier 3 is not such a drop, whatever its
+confidence. When a result is dropped, the response says so with three optional
+fields on `result`. All three are absent when nothing was dropped.
+
+| Field | What it is |
+|---|---|
+| `fallback` | `true` when a Tier-2 result was found but not used, and a later tier or mode produced this answer |
+| `fallbackReason` | Why it was not used. Today always `tier2_low_confidence`; clients must tolerate values added later |
+| `droppedResult` | The result that was not used: `{ tier, strategy, confidence, threshold, rowCount, truncated, queryUsed?, sparqlGenerated? }`. `strategy` is the engine (`nl_to_sql`, `ontop`, `nl_to_sparql` or `deep-reasoning` for the SQL agent). `rowCount` counts the rows after the `maxResults` cap, and `truncated` is `true` when the cap cut them. `queryUsed` and `sparqlGenerated` follow the same rules as the top-level fields of the same names (`viewSource` and `viewOntology`) |
+
+Reading these fields:
+
+- **The rows are never returned.** `droppedResult` describes the result; its rows are
+  not part of the response, and the answer itself is unchanged.
+- **The last drop is reported.** When a request drops more than one result, for
+  example the SQL writer's and then the SQL agent's, `droppedResult` describes the last
+  one. The trace has a step for each.
+- **Only the request's own Tier-2 run is reported.** The fields are set on the cascade
+  and on a routed structured question, whichever tier or mode then answered, including
+  the execution-error fallback. A compound part or a task step never sets them on the
+  combined answer, and neither does the structured leg of a hybrid plan or the
+  execution-error fallback's own Tier-2 run; those drops appear in the trace only.
+- **An error carries none of them.** If the request ends in an error after a drop, the
+  error response has no drop fields; the trace step and the log keep the drop.
+- **The same fields on every surface.** The REST response, the streaming `done` event
+  and the MCP `query` tool all carry them.
+
+Each drop also records the trace step `t2.dropped` (status `skipped`). Its `message`,
+which is returned to every caller, including one who cannot see the schema, reads for
+example "Tier 2 (NL→SQL) found 42 rows, but its confidence (0.15) is below the 0.3
+threshold, so they were not used. The answer came from Tier 3." The second sentence
+names what produced the answer: Tier 3, Deep Reasoning, the Tier-2 SQL agent, another
+Tier-2 engine, Tier 1, or the combined answer of a hybrid, compound or task plan; a
+compound part or task step that got no structured answer says "no structured answer
+for this part", and a request that ended in an error says "The request then ended with
+an error." instead. A live streaming `step` event carries only the first sentence; the
+`done` event carries the completed trace. The step's `detail` (engine, confidence,
+threshold, row count, truncation) is withheld from schema-blind callers like any other
+step detail.
+
+When the Ontop keyword fallback reaches a class through a synonym (`skos:altLabel`) or a
+preferred label (`skos:prefLabel`) instead of its `rdfs:label`, the `t2.vkg.context`
+step's `detail` ends with `matched: <variant> -> <class label>` (up to three variants per
+class), so a wrong match can be traced to the label that caused it. Like other step
+details, it is withheld from schema-blind callers.
+
+Serve logs each case once per Tier-2 run that returns no result on a request that does
+not pin Tier 2, as `tier2_fallback_decision` with a `failure_reason`. The first rule
+that matches applies:
+
+| Rule | Case | `failure_reason` | Event logged by the Tier-2 run |
+|---|---|---|---|
+| 1 | A field refusal (`NOT_ANSWERABLE_FIELD`) in a namespace with a document source, which goes on to Tier 3, at any confidence | `tier2_not_answerable_field` | `tier2_not_answerable_field_fallthrough` |
+| 2 | A returned result below the threshold, dropped as described above | `tier2_low_confidence` | `tier2_dropped_low_confidence` (strategy, confidence, threshold, row count, truncated) |
+| 3 | The engine chain returned nothing, and at least one empty result was set aside as `empty_low_confidence` | `tier2_rejected_low_confidence` | none besides `tier2_fallback_decision` |
+| 4 | Anything else: every engine errored or declined, or only the no-mapping placeholder came back | `all_strategies_failed` | none besides `tier2_fallback_decision` |
+
+A routed `writer_first` question can run Tier 2 twice (the writer, then the agent),
+and each run logs its own decision.
+
 #### Routed-plan response fields
 
 A routed answer can be a single tier's result, or — for a question with
@@ -575,6 +651,7 @@ default is used; serve still starts.
 |---|---|---|
 | `ROUTED_SQL_MODE` | `writer_first` | `writer_first`: a routed structured question runs the single-shot SQL writer, and the Deep Reasoning SQL agent only when the writer's answer is weak (no rows, a single row whose values are all zero or NULL, or confidence below `ROUTED_SQL_AGENT_BELOW`). The writer's "cannot answer" refusal (see [Tier 2](#tier-2-structured-query-nl-to-sql)) is final and gets no agent run; when the agent fails or returns no rows, the writer's rows are kept. `agent`: the agent runs straight away |
 | `ROUTED_SQL_AGENT_BELOW` | `0.6` | The writer confidence, 0 to 1, below which `writer_first` also runs the agent |
+| `TIER2_CONFIDENCE_FLOOR` | `0.3` | The Tier-2 confidence, 0.0 to 0.3, below which a Tier-2 result is not used (see [Tier-2 fallback fields](#tier-2-fallback-fields)), an empty result is set aside, and a result is kept only as a fallback inside the engine chain. It applies to the cascade and to routed structured questions on every path, but not to the Tier-2 tool inside Deep Reasoning, which keeps 0.3. The ceiling is 0.3 because the Deep Reasoning SQL agent's answers whose query ran are raised to a confidence of at least 0.3, and an NL→SQL answer that no majority of its candidate queries agreed on gets 0.3; a higher threshold would drop those answers. Lower it to use more low-confidence Tier-2 answers instead of falling through to Tier 3 |
 | `SPECULATIVE_DEEP_REASONING` | `on` | Start a document answer's Deep Reasoning attempt in parallel with the standard answer. `off`: start it only after the standard answer hedges |
 | `EXHAUSTIVE_SINGLE_TIER` | `on` | Keep an enumeration question over documents ("list every X") on the single document tier, with a wider retrieval. `off`: send it to Deep Reasoning |
 | `TIER3_EXHAUSTIVE_TOP_K` | `50` | Passages, 1 to 200, the document tier retrieves for an enumeration question |
@@ -605,8 +682,8 @@ the setting these options were measured with. Set an option yourself to change i
 `false` switches a boolean option off, `"planner"` restores the ontology look-up
 step, and `prefetchMode: "off"` skips the first pass. An operator can restore the
 previous behaviour (every option off unless the request sets it) for the whole
-deployment with `DEEP_REASONING_DEFAULT_OPTIONS=off` on the serve runtime (the
-CDK context parameter `serve_deep_reasoning_default_options=off`). Because the
+deployment with `DEEP_REASONING_DEFAULT_OPTIONS=off` on the serve runtime (see
+[Deep Reasoning default options](deploying.md#deep-reasoning-default-options)). Because the
 REST endpoint forwards none of these options, a REST Deep Reasoning request always
 gets the recommended set; that deployment setting is its only switch. A value
 of the wrong type is rejected with **400**; a number outside its range is clamped
@@ -955,25 +1032,33 @@ Every word of the question must be one of the following, or the question decline
 | Shape | Words | Example |
 |---|---|---|
 | A value | a value one of your segments selects, read from the graph's labels; the words of the entity, class, segment, parameter and metric names | "YouTube app affinity" |
-| A threshold | `above`, `over`, `more than`, `greater than`, `higher than`, `at least`, `below`, `under`, `less than`, `lower than`, `at most`, and a number. It binds only to a segment whose number parameter declares that comparison, inside its bounds. A count or list question without `or` may leave the threshold out, and then takes the segment's default | "above 0.8" |
+| A threshold | `above`, `over`, `more than`, `greater than`, `higher than`, `at least`, `below`, `under`, `less than`, `lower than`, `at most`, and a number. It binds to a segment whose number parameter declares that comparison, inside its bounds, or to a metric whose only parameter is a number ("customers who spent over 50"). A count or list question without `or` may leave the threshold out, and then takes the segment's default. The question declines when a noun follows the number ("more than 6 orders"), because the metric declares no unit, and when one number-only metric is given two different values ("VIP big spenders who spent over 50") | "above 0.8" |
 | Combining | `and`, `but`, `or`, a comma; `not`, `but not`, `and not`, `without`, `excluding`, `except`. Conditions combine in one AND or one OR; an exclusion only narrows an AND. One level of brackets groups conditions, and "A or B but not C" reads as (A or B) and not C | "A or B but not C" |
-| A count or a list | `how many`, `number of`, `count`; `which`, `list` (at most 100 members) | "Which households ..." |
-| Member examples | `give me N examples of` a cohort, with a single positive integer. Returns up to `N` qualifying member identities, subject to `maxResults`. `partial` is true when more members match. | “Give me 5 examples of YouTube app fans” |
+| A count or a list | `how many`, `number of`, `count`; `which`, `list` (at most 100 members) | "Which housemates ..." |
+| Member examples | `give me N examples of` a member set, with a single positive integer. Returns up to `N` qualifying member identities, subject to `maxResults`. On a SQL source, `partial` is true when the sample is full, so more members may match. On a graph source the answer is the first `N` members of the qualifying set in sorted order, with `partial` true when more members qualify. | “Give me 5 examples of YouTube app fans” |
 | An aggregate | `average`, `mean`, `highest`, `maximum`, `top`, `lowest`, `minimum`, for a saved metric of that aggregate and one value, with no threshold, exclusion or grouping. The scope may be `of any`, `of all`, `across (all)`, `among (all)`, `over all`, or a trailing `have`/`has` | "What is the average YouTube app affinity score?" |
 | A grouping | `by`, `per`, `for each`, and a dimension the entity declares (not on a list) | "... by *dimension*" |
 | Filler | `a`, `an`, `the`, `have`, `has`, `with`, `whose`, `who`, `that`, `is`, `are`, `of`, `what`, `having`, `fan`, `fans` | |
 
-SQL fragment examples have a page ceiling of 999. Graph examples use the existing
-100-member complete-set limit. Tier 1 declines ambiguous or invalid quantities
+SQL fragment examples have a page ceiling of 999. Graph examples read the whole
+qualifying set and keep its first `N`. Graph Tier 1 reads at most 100 members; a
+governed fragment metric on a graph source reads up to the Tier 1 member ceiling
+(`SCL_TIER1_MAX_MEMBERS` at deploy, `TIER1_MAX_MEMBERS` at runtime, 10,000 by
+default). A larger set is refused `row_limit`, so for a 500-member cohort “give me
+1 example” gets one member (`partial`) from a fragment metric and `row_limit` from
+Graph Tier 1. The graph engine reads the whole qualifying set even when `N` is small.
+Tier 1 declines ambiguous or invalid quantities
 such as “five or six” and “0”. Examples have no score-based ranking.
 
 A question that declines goes on as described above.
 
 For a raw-SQL metric, the system:
 1. Looks for each metric's name and synonyms in the question (exact, case-insensitive)
-2. If none appears, falls back to a fuzzy string match (similarity of at least 0.88) that catches
-   typos and plurals. No embedding is used: a paraphrase without the name or a synonym falls
-   through to Tier 2
+2. If none appears, falls back to a fuzzy string match (similarity of at least 0.88) that tolerates
+   a typo, plural or abbreviation of the name or a synonym of a traditional metric (SQL or SPARQL);
+   such a near miss answers with a confidence below 1.0. No embedding is used: a paraphrase without the name or a synonym falls
+   through to Tier 2. Governed (fragment) definitions are matched exactly: author a variant
+   spelling as a synonym
 3. Declines when it cannot confirm that the metric covers the whole question (see below); a decline falls through to Tier 2, then Tier 3
 4. Retrieves its SQL expression
 5. Executes the SQL against the source database
@@ -1009,6 +1094,7 @@ and can express the predicate:
 | *"What was average revenue?"* | Tier 2 — asks for a different aggregate than the metric computes |
 | *"How many open claims does AnyCompany have?"* | Tier 2 — your own namespace name is left over too; Tier 1 won't guess whether it filters the data |
 | *"Hello. What was total revenue? Thanks!"* | Tier 1 — greetings and sign-offs are padding, not qualifiers |
+| *"What was total revenue in yen?"* | Tier 2 — a currency or a percentage asks for a conversion or a ratio the metric does not compute |
 
 The rationale panel names what was left over (*"Matched total_revenue but 'gold
 loyalty tier' can't be applied to it; routing to structured query"*), and the trace
@@ -1033,7 +1119,7 @@ The `t1.metric_match` trace step reports this as `governedDefinitionForwarded: t
 so you can confirm the definition was passed on rather than inferring it from the
 answer. It is `false` only when the matched metric has no SQL template to forward.
 
-Two consequences worth knowing:
+Three consequences worth knowing:
 
 - **Your own company or dataset name is a qualifier like any other.** If your
   namespace is `AnyCompany` and you ask *"How many open claims does AnyCompany
@@ -1047,6 +1133,12 @@ Two consequences worth knowing:
   unconsumed, so Tier 1 declines — but Tier 2 gets the `active_customer` formula,
   including the recency rule it encodes, rather than inventing its own notion of
   "active".
+- **Deep Reasoning does not run the declined metric either.** If Tier 2 finds no rows
+  or fails, and the question falls back to Deep Reasoning, the declined metric is not
+  offered to `metric_lookup`, because that tool runs a metric over its whole period.
+  If the planner names it anyway, the step returns no rows and points to `nl_to_sql`,
+  which can apply the qualifier to the governed definition. Other metrics stay
+  available.
 
 Two ways to still get the deterministic Tier-1 answer:
 
@@ -1080,16 +1172,17 @@ through to Tier 2, then Tier 3. It doesn't skip the word as filler. These all de
   (*"hardly"*, *"might"*, *"about"*, *"nobody"*);
 - a verb before a metric's trigger that no list names (*"stopped being interested in
   jazz"*, *"members who signed off in 2020"*), and a trigger that heads another verb
-  through "to" (*"households that used to use Netflix"*);
+  through "to" (*"housemates that used to use Netflix"*);
 - a noun read as a time adverbial that is neither a listed word nor a value (*"every
   year"*, *"every week"*), and *"each year"* where the catalog has a year dimension;
-- a stored value that is a negating word (*"households where none use Netflix"*).
+- a stored value that is a negating word (*"housemates where none use Netflix"*).
 
-The LLM matcher (off by default; see
-[Deploying → Tier-1 LLM matcher](deploying.md#tier-1-llm-matcher)) would read a question
-the deterministic matcher declines. The check that confirms its reading isn't part of
-this release, so with the switch on, Tier 1 still declines those questions without calling
-the model.
+The LLM matcher (on by default; see
+[Deploying → Tier-1 LLM matcher](deploying.md#tier-1-llm-matcher)) reads a question
+the deterministic matcher declines, unless the decline is final (a shape Tier 1 refuses
+whoever reads it, such as the wording above). The model only proposes an intent: every value,
+number and word of it is confirmed against the governed catalog, and anything that is not
+confirmed declines to Tier 2.
 
 A request with `options.dimensions` skips the fragment path where the namespace has fragment metrics; the raw-SQL
 path and Tier 2 bind the dimensions.
@@ -1114,7 +1207,7 @@ ImportMetrics) is answered through EvaluateMetrics and Tier 1, not through Tier 
 
 The SQL Firewall validates all generated SQL before execution (only SELECT allowed, table/column access controls enforced).
 
-The primary guardrail anonymizes personal data in the question before the SQL writer sees it: names, email addresses, phone numbers, US Social Security numbers and card numbers become `{NAME}`, `{EMAIL}`, `{PHONE}`, `{US_SOCIAL_SECURITY_NUMBER}` and `{CREDIT_DEBIT_CARD_NUMBER}`. A value the guardrail reads as a person's name, such as a film title, a customer or a product, is masked too, so a question like "What were the total royalties for Saltmarsh Requiem under LA-450?" reaches the writer as "... for {NAME} under LA-450?". NL-to-SQL never runs SQL whose string literal contains one of these placeholders (a placeholder assembled from pieces, for example by concatenation, is not caught): the attempt counts as a failed generation (trace step `t2.sql.failed`, reason `guardrail_masked_literal`) and the question moves on to the next strategy or tier, which may still not be able to answer it. If an earlier attempt for the same question already returned a clean empty result, that result is the answer. The VKG (Ontop) strategy and Deep Reasoning do not apply this check yet. Rephrasing the question with an identifier the guardrail does not mask (for example the agreement code alone) avoids it. See [PII masking in questions](deploying.md#pii-masking-in-questions) for the trade-off.
+The primary guardrail anonymizes personal data in the question before the SQL writer sees it: email addresses, phone numbers, US Social Security numbers and card numbers become `{EMAIL}`, `{PHONE}`, `{US_SOCIAL_SECURITY_NUMBER}` and `{CREDIT_DEBIT_CARD_NUMBER}`. Names are left as written in the question, because a question names the entities it asks about, and are masked in the answer (`{NAME}`). NL-to-SQL never runs SQL whose string literal contains one of these placeholders (a placeholder assembled from pieces, for example by concatenation, is not caught): the attempt counts as a failed generation (trace step `t2.sql.failed`, reason `guardrail_masked_literal`) and the question moves on to the next strategy or tier, which may still not be able to answer it. If an earlier attempt for the same question already returned a clean empty result, that result is the answer. The VKG (Ontop) strategy and Deep Reasoning do not apply this check yet. See [PII masking in questions](deploying.md#pii-masking-in-questions).
 
 Two kinds of strategy result are never used as the Tier 2 answer while another strategy or Tier 3 can
 still run, on every Tier 2 path: the default `nl_to_sql_first`, `ontop_first`, a pinned strategy, the
@@ -1128,8 +1221,11 @@ parallel `best` mode and Deep Reasoning's structured tool.
   With `tierOverride: 2` nothing runs after Tier 2, so there the placeholder row is the answer when no
   other strategy answered, except with `best` (see the `strategy` notes above).
 - **Empty with low confidence (`empty_low_confidence`).** A query that returns no rows with confidence
-  below 0.3 is more likely wrong than truly empty, so it is rejected the same way (trace step
-  `t2.sql.failed`, `t2.sparql.failed` or `t2.vkg.failed`). An empty result at or above 0.3 is kept as a real "no data" answer.
+  below the Tier-2 threshold (`TIER2_CONFIDENCE_FLOOR`, default 0.3) is more likely wrong than truly
+  empty, so it is rejected the same way (trace step `t2.sql.failed`, `t2.sparql.failed` or
+  `t2.vkg.failed`, with a plain-language `message`). The parallel `best` mode records the step for
+  such a candidate even when another candidate wins. An empty result at or above the threshold is
+  kept as a real "no data" answer.
 
 Neither strategy answers a question about a term that no table maps, such as a class or
 attribute added in the Ontology designer: it declines, and the question goes on to
@@ -1330,7 +1426,7 @@ cannot be listed this way, so only Glue databases are counted.
 - **Synthesis**: combines retrieved context into a natural language answer using Bedrock
 
 > **Latency note.** Tier 3 synthesis is an iterative retrieve-and-reason loop and
-> routinely runs **20–90 s** end to end — longer than the 29 s REST ceiling. Query
+> routinely runs **20–90 s** end to end — longer than the default 29 s REST ceiling. Query
 > Tier 3 over the [streaming endpoint](#streaming-recommended-for-interactive-query),
 > not the synchronous REST endpoint, or it will return `rest_deadline_exceeded`.
 
@@ -1381,6 +1477,8 @@ The Playground maintains conversation sessions:
 - Sessions persist across page reloads
 - Multi-turn context enriches subsequent queries (the system remembers what you asked before)
 - Session history is stored in DynamoDB with user ownership validation
+
+A complete question is answered as you typed it, even after earlier turns. Only a follow-up that depends on the previous question is read together with it. For example, after "How many customers bought jazz?", the question "How many customers in Denver?" is answered on its own, while "Bought rap?" or "In Denver?" is answered as "How many customers bought rap?" or "How many customers bought jazz in Denver?".
 
 ## Translate and Search APIs
 

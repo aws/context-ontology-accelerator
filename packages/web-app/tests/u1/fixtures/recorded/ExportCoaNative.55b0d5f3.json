@@ -1,0 +1,17 @@
+{
+  "operationId": "ExportCoaNative",
+  "pathTemplate": "/namespaces/{namespaceId}/export-coa-native",
+  "method": "GET",
+  "path": "/namespaces/55b0d5f3-72aa-4c02-850f-901ccb2140b0/export-coa-native",
+  "query": {},
+  "status": 200,
+  "contentType": "application/json",
+  "body": {
+    "content": "{\n  \"documents\": [],\n  \"format\": \"coa-native-governed-model\",\n  \"formatVersion\": 1,\n  \"loss\": [],\n  \"name\": \"55b0d5f3-72aa-4c02-850f-901ccb2140b0\",\n  \"schema\": \"urn:coa:schema:governed-model:1\"\n}\n"
+  },
+  "provenance": {
+    "source": "coa-dev, read-only GET as the demo user",
+    "deployedHead": "c493211f1",
+    "recordedAt": "20261025T051854Z"
+  }
+}

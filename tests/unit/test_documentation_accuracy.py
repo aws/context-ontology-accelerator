@@ -416,13 +416,17 @@ def test_deploy_env_refusals_point_at_a_section_that_names_what_deploy_allows() 
         assert refused in section, f"the section never says {refused} is refused"
 
 
-def test_the_llm_matcher_rows_say_what_this_release_does_as_serve_does() -> None:
-    """deploying.md's Tier-1 LLM matcher section says what serve.md says: the reading check isn't in this release,
-    so the switch changes nothing yet. It names no internal work it is waiting for."""
-    section = _markdown_section(_REPO_ROOT / "external-docs" / "content" / "deploying.md", "Tier-1 LLM matcher")
-    serve = (_REPO_ROOT / "external-docs" / "content" / "serve.md").read_text()
-    assert "isn't part of\nthis release" in serve or "isn't part of this release" in serve, "precondition: serve.md"
-    assert "isn't part of this release" in " ".join(section.split())
+def test_the_llm_matcher_rows_say_the_matcher_is_on_by_default_as_serve_does() -> None:
+    """deploying.md's Tier-1 LLM matcher section says what serve.md says: the matcher is on by default (cascade, spaCy
+    first) and the deploy switch turns it off. It names no internal work it is waiting for."""
+    section = " ".join(
+        _markdown_section(_REPO_ROOT / "external-docs" / "content" / "deploying.md", "Tier-1 LLM matcher").split()
+    )
+    serve = " ".join((_REPO_ROOT / "external-docs" / "content" / "serve.md").read_text().split())
+    assert "The LLM matcher (on by default" in serve, "precondition: serve.md"
+    assert "**on by default** (matcher mode `cascade`)" in section
+    assert "SCL_TIER1_LLM_MATCHER=false" in section
+    assert "isn't part of this release" not in section and "isn't part of this release" not in serve
     assert "lexicon extensions" not in section, "the deploy guide names internal follow-up work"
 
 
@@ -462,14 +466,27 @@ def test_governed_metrics_api_row_names_every_tool_and_effect() -> None:
         assert effect in row, f"the governed-metrics API row never names {effect}"
 
 
-def test_serve_evaluate_api_url_row_says_structured_requests_are_not_read_without_the_route() -> None:
-    """Without COA_EVALUATE_API_URL, structured_call does not read structuredRequest, so the body is answered as a
-    question, as serve.md says; the deploying row for the route says the same and not that it answers 503."""
+def test_the_metric_function_setting_says_structured_requests_are_not_read_without_it() -> None:
+    """Without METRIC_SERVICE_LAMBDA_ARN, structured_call does not read structuredRequest, so the body is answered as a
+    question, as serve.md says; deploying.md says the same of the function serve invokes, and names its context keys."""
     serve_src = _REPO_ROOT / "packages" / "context-manager" / "src" / "coa_serve"
     structured = (serve_src / "structured_request.py").read_text()
-    assert "if not os.environ.get(API_URL_ENV" in structured, "precondition: structured_call checks the route first"
+    assert "if not os.environ.get(METRIC_SERVICE_LAMBDA_ARN_ENV" in structured, (
+        "precondition: structured_call checks the function first"
+    )
     deploying = _REPO_ROOT / "external-docs" / "content" / "deploying.md"
     section = _markdown_section(deploying, "Graph Tier 1 and metric refresh")
-    row = next(line for line in section.splitlines() if line.startswith("| `serve_evaluate_api_url` |"))
-    assert "503" not in row, "the serve_evaluate_api_url row says structured requests answer 503 without the route"
-    assert "`structuredRequest` is not read" in row
+    assert "`structuredRequest` is not read" in " ".join(section.split())
+    assert "`METRIC_SERVICE_LAMBDA_ARN`" in section, "the section never names the function setting serve reads"
+    assert "`evaluate_api`" not in section and "evaluate_api=" not in section, "the section names the removed switch"
+    assert "serve_evaluate_api_url" in section and "removed" in section
+    for key in (
+        "resolve_timeout_s",
+        "serve_tier1_route_seconds",
+        "metric_api_timeout_s",
+        "metric_mcp_budget_s",
+        "metric_graph_source_timeout_s",
+        "metric_api_memory_mb",
+        "mcp_cm_invoke_timeout_s",
+    ):
+        assert any(line.startswith(f"| `{key}` |") for line in section.splitlines()), f"no row for {key}"

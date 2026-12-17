@@ -1,9 +1,9 @@
 {
  "calls": [
   {
-   "name": "households that watched sports for 30+ minutes",
+   "name": "housemates that watched sports for 30+ minutes",
    "call": {
-    "entity": "household",
+    "entity": "housemate",
     "segments": [
      {
       "segment": "watched_genre",
@@ -25,7 +25,7 @@
   {
    "name": "their viewing minutes by DMA",
    "call": {
-    "entity": "household",
+    "entity": "housemate",
     "segments": [
      {
       "segment": "watched_genre",
@@ -40,7 +40,7 @@
     ],
     "groupBy": [
      {
-      "field": "households.dma"
+      "field": "housemates.dma"
      }
     ]
    },
@@ -65,7 +65,7 @@
   {
    "name": "their viewing minutes in September 2026 (New York time)",
    "call": {
-    "entity": "household",
+    "entity": "housemate",
     "segments": [
      {
       "segment": "watched_genre",
@@ -95,7 +95,7 @@
   {
    "name": "heavy viewers (preset, minMinutes 120): viewing minutes",
    "call": {
-    "entity": "household",
+    "entity": "housemate",
     "segments": [
      {
       "segment": "watched_genre",
