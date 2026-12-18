@@ -1788,6 +1788,9 @@ export const MESSAGES_JA = {
   "Validation passed": "検証に合格しました",
   "Validation failed: {count} error": "検証に失敗: {count} 件のエラー",
   "Validation failed: {count} errors": "検証に失敗: {count} 件のエラー",
+  "Validation not started": "検証を開始できませんでした",
+  "The validation service is busy right now. Wait a moment and run Validate again.":
+    "検証サービスが混み合っています。しばらく待ってから、もう一度「検証」を実行してください。",
   "{errors} error · {warnings} warning · {infos} info":
     "エラー {errors} 件 · 警告 {warnings} 件 · 情報 {infos} 件",
   "Object props": "オブジェクトプロパティ",
@@ -1822,6 +1825,7 @@ export const MESSAGES_JA = {
   "Deploys the new version as soon as it is published, so it becomes the served ontology. Clear this to deploy it later from {versions}.":
     "公開後すぐに新しいバージョンをデプロイし、提供中のオントロジーにします。オフにすると、後で{versions}からデプロイできます。",
   "Proposal {id}…": "提案 {id}…",
+  "{label} · {id} · {date}": "{label}・{id}・{date}",
   "Unsaved edits. Click Save changes to upload.":
     "未保存の編集があります。「変更を保存」をクリックしてアップロードしてください。",
   "Choose which edits to save": "保存する編集を選択してください",
@@ -1865,14 +1869,13 @@ export const MESSAGES_JA = {
     "却下済み / キャンセル済み: 公開されずに終了しました。デザイナーのドラフトがあった場合は、引き続き閲覧できます。",
   "Unstructured Induction": "非構造化データの誘導",
   "Structured Induction": "構造化データの誘導",
-  "Datasource(s)": "データソース",
   "Lexical Graph": "語彙グラフ",
   "Tables / columns": "テーブル / 列",
   "Novel classes": "新規クラス",
   "New concepts created because they didn't match any grounding target.":
     "グラウンディング対象に一致しなかったため新しく作成された概念です。",
-  "Classes that did match are reused (grounded) and not counted here. The graph colors grounded and novel classes differently.":
-    "一致したクラスは再利用（グラウンディング）され、ここには含まれません。グラフではグラウンディング済みクラスと新規クラスを別の色で表示します。",
+  "Classes that did match are reused (grounded) and not counted here. The graph colors them apart from the classes that are not grounded.":
+    "一致したクラスは再利用（グラウンディング）され、ここには含まれません。グラフでは、それらをグラウンディングされていないクラスとは別の色で表示します。",
   "Loading ontology from storage…":
     "ストレージからオントロジーを読み込んでいます…",
   "Rendering ontology…": "オントロジーを描画しています…",
@@ -1965,7 +1968,7 @@ export const MESSAGES_JA = {
     "スクロールでズーム · ドラッグで移動 · 右クリックでオプション",
   "{label} — double-click to expand sub-classes":
     "{label} — ダブルクリックでサブクラスを展開",
-  "Novel class": "新規クラス",
+  "Not grounded": "未グラウンディング",
   "Grounded class": "グラウンディング済みクラス",
   "Full screen": "全画面表示",
   "Exit full screen": "全画面表示を終了",
@@ -2593,6 +2596,8 @@ export const MESSAGES_JA = {
   "A deployment is running": "デプロイを実行中です",
   "Governed metrics that your role cannot see":
     "このロールでは表示できないガバナンス対象メトリクス",
+  "Hidden because it may name governed metrics that your role cannot see.":
+    "このロールでは表示できないガバナンス対象メトリクスが含まれている可能性があるため、表示していません。",
   "Deploying would break governed metrics that your role cannot see. Someone who can see them has to deploy this version.":
     "デプロイすると、このロールでは表示できないガバナンス対象メトリクスが壊れます。それらを表示できるユーザーがこのバージョンをデプロイする必要があります。",
   "This deploy breaks governed metrics that your role cannot see.":
@@ -2736,8 +2741,10 @@ export const MESSAGES_JA = {
   "Exact match": "完全一致",
   "Close match": "近似一致",
   "No grounding": "グラウンディングなし",
-  "Select a class in the graph to inspect and edit it.":
-    "グラフでクラスを選択すると、内容を確認して編集できます。",
+  "Select a class in the graph, or find one below, to inspect and edit it.":
+    "グラフでクラスを選択するか下で検索すると、内容を確認して編集できます。",
+  "Find a class to inspect": "確認するクラスを検索",
+  "Find a class to inspect…": "確認するクラスを検索…",
   "This term is read-only here: the draft cannot change, or the term belongs to another ontology.":
     "この用語はここでは読み取り専用です。ドラフトを変更できないか、用語が別のオントロジーに属しています。",
   "Language: {lang}": "言語: {lang}",
@@ -2778,8 +2785,8 @@ export const MESSAGES_JA = {
   "This deletes the relationship {label} and any mappings of it from the draft. You can undo this.":
     "リレーションシップ {label} と、そのマッピングがあればマッピングもドラフトから削除します。この操作は元に戻せます。",
   Grounding: "グラウンディング",
-  "The reference-ontology class this class stands for.":
-    "このクラスが表す参照オントロジーのクラスです。",
+  "Grounding names the reference-ontology class this class stands for: an exact match is the same concept, a close match a similar one. The graph draws grounded classes apart from the ones that are not grounded.":
+    "グラウンディングは、このクラスが表す参照オントロジーのクラスを示します。完全一致は同じ概念、近似一致は似た概念です。グラフでは、グラウンディング済みのクラスを未グラウンディングのクラスと区別して表示します。",
   "Grounding kind": "グラウンディングの種類",
   "Grounding target": "グラウンディング先",
   "Save grounding": "グラウンディングを保存",
@@ -2820,10 +2827,8 @@ export const MESSAGES_JA = {
   "{name} (uses {class})": "{name}（{class} を使用）",
   "An automatic deployment is held until you deploy this version from {versions} and acknowledge them.":
     "{versions}からこのバージョンをデプロイしてこれらを確認するまで、自動デプロイは保留されます。",
-  Opened: "開始",
   "Refresh history": "履歴を更新",
   "Change history": "変更履歴",
-  Undone: "元に戻し済み",
   "Entries to show": "表示する項目",
   "Changes in effect": "有効な変更",
   "All entries": "すべての項目",
@@ -2838,15 +2843,17 @@ export const MESSAGES_JA = {
     "リビジョン {revision}、{author}、{time}",
   "Revision {revision}, {author}": "リビジョン {revision}、{author}",
   "Show {count} more": "さらに {count} 件を表示",
-  "Redo of revision {revision}.": "リビジョン {revision} のやり直しです。",
   "Undone in revision {revision}.":
     "リビジョン {revision} で元に戻されました。",
+  "Undone in revision {revision}. Redo can restore it.":
+    "リビジョン {revision} で元に戻されました。やり直しで復元できます。",
   "Redone in revision {revision}.":
     "リビジョン {revision} でやり直されました。",
   // The lines of the change history, by the codes the engine sends.
   "Opened the draft on v{version}": "v{version} をベースにドラフトを開きました",
   "Opened the draft on no version": "バージョンなしでドラフトを開きました",
   "Undid revision {revision}": "リビジョン {revision} を元に戻しました",
+  "Redid revision {revision}": "リビジョン {revision} をやり直しました",
   "Added class {label}": "クラス {label} を追加しました",
   "Renamed {term} to {label}": "{term} の名前を {label} に変更しました",
   "Changed the description of {term}": "{term} の説明を変更しました",
@@ -2917,6 +2924,10 @@ export const MESSAGES_JA = {
   "Show all classes": "すべてのクラスを表示",
   "Double-click a class to focus on it.":
     "クラスをダブルクリックするとフォーカスします。",
+  "This draft has more than {limit} classes, so the graph shows one class and its neighbours. Use Find a class to move around.":
+    "このドラフトには {limit} 件を超えるクラスがあるため、グラフには 1 つのクラスとその隣接クラスだけを表示します。「クラスを検索」で移動できます。",
+  "It starts on the class linked to the most other classes.":
+    "最初は、つながっているほかのクラスが最も多いクラスを表示します。",
   "Actions for {label}": "{label} のアクション",
   "This proposal is open in the Ontology designer. The page was reloaded; review the draft and accept again.":
     "この提案はオントロジーデザイナーで開かれています。ページを再読み込みしました。ドラフトを確認してから再度承認してください。",
@@ -2954,6 +2965,7 @@ export const MESSAGES_JA = {
   Chat: "チャット",
   Discard: "破棄",
   Discarded: "破棄済み",
+  "Not applied": "未適用",
   "Hide preview": "プレビューを非表示",
   "Message from {author}": "{author} からのメッセージ",
   "Message to the assistant": "アシスタントへのメッセージ",
@@ -2961,9 +2973,12 @@ export const MESSAGES_JA = {
   "Previewing a change set: green is added, orange changed and red removed.":
     "変更セットをプレビューしています。緑は追加、オレンジは変更、赤は削除を表します。",
   Send: "送信",
-  "Sent with: {labels}": "一緒に送信: {labels}",
-  "Sent with: {labels} (the first {max} of {count} selected)":
-    "一緒に送信: {labels}（選択した {count} 件のうち最初の {max} 件）",
+  "Context: {labels} (selected in the graph)":
+    "コンテキスト: {labels}（グラフで選択）",
+  "Context: {labels} (the first {max} of {count} selected in the graph)":
+    "コンテキスト: {labels}（グラフで選択した {count} 件のうち最初の {max} 件）",
+  "Remove the selected terms from the message":
+    "選択した用語をメッセージから外す",
   "Show on graph": "グラフに表示",
   "Steps ({count})": "ステップ（{count}）",
   "The assistant is still working on the previous message.":
@@ -3018,7 +3033,9 @@ export const MESSAGES_JA = {
   "Every class has a table mapping, and so do the attributes and relationships of mapped classes and the relationships into them.":
     "すべてのクラスがテーブルにマッピングされており、マッピング済みクラスの属性とリレーションシップ、およびマッピング済みクラスへのリレーションシップもマッピングされています。",
   "No metric would break.": "壊れるメトリクスはありません。",
-  "{metric} needs {class}": "{metric} には {class} が必要です",
+  "These governed metrics would break: {metrics}":
+    "次のガバナンス対象メトリクスが壊れます: {metrics}",
+  "{metric} (needs {class})": "{metric}（{class} が必要）",
   "Run full validation": "完全な検証を実行",
   "The validation failed.": "検証を実行できませんでした。",
   "The validation passed.": "検証に合格しました。",
@@ -3066,9 +3083,18 @@ export const MESSAGES_JA = {
   "Ask the assistant": "アシスタントに質問",
   "Compared with the data": "データとの比較",
   "Full validation": "完全な検証",
+  "About full validation": "完全な検証について",
+  "Checks logical consistency (HermiT), subclass cycles, disconnected classes and missing labels, among other things. It reports problems but doesn't block Accept. Takes a few seconds. The OoPS! scan runs only when an endpoint is configured, and then sends the draft to that service.":
+    "論理的な整合性（HermiT）、サブクラスの循環、つながりのないクラス、ラベルの欠落などをチェックします。問題を報告しますが、承認は妨げません。数秒かかります。OoPS! スキャンはエンドポイントが設定されている場合にのみ実行され、その場合はドラフトをそのサービスに送信します。",
+  "SHACL rules: not checked (no rules were given to this run)":
+    "SHACL ルール: チェックしていません（この実行には SHACL ルールが渡されていません）",
   "It fails with: {error}": "次のエラーで失敗します: {error}",
-  "Help me with this query on {where}:":
-    "{where} に対するこのクエリについて手伝ってください:",
+  "Help me with this SPARQL query on the draft:":
+    "ドラフトに対するこの SPARQL クエリについて手伝ってください:",
+  "Help me with this Cypher query on the documents:":
+    "ドキュメントに対するこの Cypher クエリについて手伝ってください:",
+  "Help me with this SPARQL query on the database:":
+    "データベースに対するこの SPARQL クエリについて手伝ってください:",
   "What the query reads": "クエリの対象",
   "Query text": "クエリテキスト",
   Run: "実行",
@@ -3086,10 +3112,10 @@ export const MESSAGES_JA = {
   "only the first rows are shown; add a LIMIT":
     "先頭の行のみ表示しています。LIMIT を追加してください",
   "No rows.": "行がありません。",
-  "Which medications did each patient receive?":
-    "各患者はどの薬を投与されましたか？",
+  "A question this ontology must be able to answer":
+    "このオントロジーが回答できなければならない質問",
   "Expected answer (optional)": "期待される回答（任意）",
-  "Patient names with medication names": "患者名と薬剤名",
+  "What a correct answer contains": "正しい回答に含まれるもの",
   "Add question": "質問を追加",
   "The assistant is still working on another message; check again when it is done.":
     "アシスタントはまだ別のメッセージを処理しています。完了してからもう一度チェックしてください。",
@@ -3103,12 +3129,31 @@ export const MESSAGES_JA = {
   "Ran a {language} query: {count} rows":
     "{language} クエリを実行しました: {count} 行",
   "Open in Query console": "クエリコンソールで開く",
-  "Draft (SPARQL)": "ドラフト（SPARQL）",
-  "Lexical graph (Cypher)": "語彙グラフ（Cypher）",
-  "Database via VKG (SPARQL)": "VKG 経由のデータベース（SPARQL）",
-  Answerable: "回答可能",
-  "Expressible, no data": "表現可能（データなし）",
-  "Not expressible": "表現不可",
+  "This draft": "このドラフト",
+  "Classes, attributes and relationships, no data rows.":
+    "クラス、属性、リレーションシップ。データ行はありません。",
+  "Entities and facts extracted from the documents.":
+    "ドキュメントから抽出したエンティティとファクト。",
+  "Live rows through the active version, not this draft.":
+    "このドラフトではなく、アクティブなバージョンを通したライブの行。",
+  "Live rows through active v{version}, not this draft.":
+    "このドラフトではなく、アクティブな v{version} を通したライブの行。",
+  "Not sure how to write the query? Insert a sample.":
+    "クエリの書き方がわからない場合は、サンプルを挿入してください。",
+  "Not sure how to write the query? Insert a sample or ask the assistant.":
+    "クエリの書き方がわからない場合は、サンプルを挿入するか、アシスタントに質問してください。",
+  "Info about query targets": "クエリの対象についての情報",
+  "Not checked on this draft (last result on another draft: {result})":
+    "このドラフトでは未チェック（別のドラフトでの最後の結果: {result}）",
+  "Run on database": "データベースで実行",
+  'Run query of question "{question}" on the database':
+    "質問「{question}」のクエリをデータベースで実行",
+  "View suggested change": "提案された変更を表示",
+  'View the change suggested for question "{question}"':
+    "質問「{question}」に提案された変更を表示",
+  "Can answer": "回答可能",
+  "Can express, no data": "表現可能（データなし）",
+  "Can't express yet": "まだ表現できない",
   "Loading the conversation": "会話を読み込み中",
   "A message, with the terms sent with it, is at most 8 KB; Japanese, Korean and other non-Latin characters take up to 3 bytes each.":
     "メッセージは、一緒に送る用語を含めて最大 8 KB です。日本語、韓国語などのラテン文字以外の文字は 1 文字あたり最大 3 バイトになります。",
@@ -3120,8 +3165,9 @@ export const MESSAGES_JA = {
     "クエリは最大 8 KB です。日本語、韓国語などのラテン文字以外の文字は 1 文字あたり最大 3 バイトになります。",
   'Check question "{question}"': "質問「{question}」をチェック",
   'Open query of question "{question}"': "質問「{question}」のクエリを開く",
-  'Edit question "{question}"': "質問「{question}」を編集",
-  'Delete question "{question}"': "質問「{question}」を削除",
+  'More actions for question "{question}"': "質問「{question}」のその他の操作",
+  "Show reasoning": "理由を表示",
+  'Show reasoning for question "{question}"': "質問「{question}」の理由を表示",
   "Delete question?": "質問を削除しますか？",
   "It is removed, with its last check, for every draft of this namespace and cannot be undone.":
     "この質問は最後のチェック結果とともに、この名前空間のすべてのドラフトから削除されます。この操作は元に戻せません。",
@@ -3182,16 +3228,11 @@ export const MESSAGES_JA = {
     "{port} を指定してください。Neptune ソースで使用できるポートはこれだけです。",
   "The endpoint's port must be {port}, the only port a Neptune source accepts.":
     "エンドポイントのポートは {port} にしてください。Neptune ソースで使用できるポートはこれだけです。",
-  "Allowed predicates": "許可する述語",
   "Predicate policy": "述語の制約",
-  "Predicate policy must be a JSON object with declarations for allowed predicates.":
-    "述語の制約は、許可された述語の宣言を含む JSON オブジェクトで入力してください。",
-  "JSON declarations about allowed predicates: functional, inverseFunctional and iriValued are booleans; datatypes is a list of datatype IRIs. Declare only constraints your source guarantees. Splits, filters and measures need these declarations; members and counts do not.":
-    "許可された述語の制約を JSON で宣言します。functional、inverseFunctional、iriValued は真偽値、datatypes はデータ型 IRI のリストです。データソースが保証する制約だけを宣言してください。内訳、フィルター、指標にはこの宣言が必要ですが、メンバー一覧と件数には不要です。",
-  "The predicate IRIs graph metrics may read from this source, one per line. Graph metrics are answered from a source only when it lists them; every query is confined to them.":
-    "グラフメトリクスがこのデータソースから読み取れる述語 IRI を 1 行に 1 つずつ入力します。グラフメトリクスは、データソースがその述語を列挙している場合にのみ回答され、すべてのクエリはこれらの述語に限定されます。",
-  "none (graph metrics are not answered)":
-    "なし（グラフメトリクスは回答されません）",
+  "Predicate policy must be a JSON object of predicate declarations.":
+    "述語の制約は、述語の宣言を含む JSON オブジェクトで入力してください。",
+  "JSON declarations about predicates: functional, inverseFunctional and iriValued are booleans; datatypes is a list of datatype IRIs. Declare only constraints your source guarantees. Splits, filters and measures need these declarations; members and counts do not.":
+    "述語の制約を JSON で宣言します。functional、inverseFunctional、iriValued は真偽値、datatypes はデータ型 IRI のリストです。データソースが保証する制約だけを宣言してください。内訳、フィルター、指標にはこの宣言が必要ですが、メンバー一覧と件数には不要です。",
   "{file} ({kind})": "{file}（{kind}）",
   "Exported {count} file: {files}.":
     "{count} 件のファイルをエクスポートしました: {files}。",
@@ -3277,12 +3318,12 @@ export const MESSAGES_JA = {
     "説明が {max} 文字を超えています",
   "Graph (SPARQL) definition": "グラフ（SPARQL）定義",
   "New entity name": "新しいエンティティの名前",
-  "A name for the kind of member, for example household.":
-    "メンバーの種類を表す名前です（例: household）。",
+  "A name for the kind of member, for example housemate.":
+    "メンバーの種類を表す名前です（例: housemate）。",
   "Name the entity": "エンティティに名前を付ける",
   "Member class IRI": "メンバークラス IRI",
-  "The rdf:type of the entity's members in the graph, for example https://example.test/affinity/schema/Household.":
-    "グラフ内でのエンティティのメンバーの rdf:type です（例: https://example.test/affinity/schema/Household）。",
+  "The rdf:type of the entity's members in the graph, for example https://example.test/affinity/schema/Housemate.":
+    "グラフ内でのエンティティのメンバーの rdf:type です（例: https://example.test/affinity/schema/Housemate）。",
   "Paste the class IRI": "クラス IRI を貼り付け",
   "Member variable": "メンバー変数",
   "The SPARQL variable that binds each member.":
@@ -3487,6 +3528,10 @@ export const MESSAGES_JA = {
   "A document repeats a key.": "ドキュメントでキーが重複しています。",
   "Two metric definitions in one import share a name.":
     "1 回のインポートで 2 つのメトリクス定義が同じ名前を使っています。",
+  "A phrase used in questions would have two meanings: two metrics or segments answer to it. Give each phrase to one definition.":
+    "質問で使われる語句に 2 つの意味ができてしまいます。2 つのメトリクスまたはセグメントがその語句に対応しています。語句は 1 つの定義だけに割り当ててください。",
+  "This metric repeats the measure and filters of a stored metric that answers to the same phrase.":
+    "このメトリクスは、同じ語句に対応する保存済みメトリクスの測定値とフィルターを繰り返しています。",
   "A definition with that name already exists in this namespace.":
     "この名前空間には、その名前の定義がすでに存在します。",
   "The metric-record file names a metric that already exists in this namespace, including one created during import. Nothing in the file was imported.":
@@ -3634,6 +3679,29 @@ export const MESSAGES_JA = {
     "COA EvaluateMetrics の応答: {status}（実行 {count} 回{as}）。",
   "the graph endpoint returned an error":
     "グラフのエンドポイントがエラーを返しました",
+  "the query names a term the data stores only under its sub-terms, and the rewrite did not fix it":
+    "クエリが、データではサブ用語の下にのみ格納されている用語を指定しており、書き換えでも解決しませんでした",
+  "a name in the query is stored differently in the data":
+    "クエリ内の名前が、データでは別の形で格納されています",
+  "{term} (its data is under {children})":
+    "{term}（データは {children} の下にあります）",
+  "No data is stored under {pairs}. The store does not infer, so the query was rewritten to name the stored terms.":
+    "{pairs} の下にはデータが格納されていません。ストアは推論を行わないため、格納されている用語を指定するようにクエリを書き換えました。",
+  '"{name}" was a pattern of spellings; asked for the name itself':
+    "「{name}」は綴りのパターンだったため、名前そのものを問い合わせました",
+  '"{name}" is not stored; the closest stored names are {stored}':
+    "「{name}」は格納されていません。最も近い格納済みの名前は {stored} です",
+  '"{name}" is not stored': "「{name}」は格納されていません",
+  '"{name}" is stored as {stored}':
+    "「{name}」は {stored} として格納されています",
+  '"{name}" is not stored as written':
+    "「{name}」は記述どおりには格納されていません",
+  "Names checked against the data: {parts}. The query was rewritten once.":
+    "データと照合した名前: {parts}。クエリを 1 回書き換えました。",
+  "Matching the governed catalog": "ガバナンス対象カタログと照合中",
+  "Governed call": "ガバナンス対象の呼び出し",
+  "Governed catalog": "ガバナンス対象カタログ",
+  "Choose subject": "対象を選択",
   "(default graph)": "（デフォルトグラフ）",
   "(deployment region)": "（デプロイ先のリージョン）",
   "- optional": "（任意）",
@@ -3822,6 +3890,8 @@ export const MESSAGES_JA = {
   "An Ossie metric needs a name.": "Ossie メトリクスには名前が必要です。",
   "The Ossie metric's measure {measure} is not one aggregate of one field, so it cannot fill the form.":
     "Ossie メトリクスのメジャー {measure} は 1 つのフィールドの 1 つの集計ではないため、フォームに入力できません。",
+  "The Ossie metric {name} carries a parameterized metric the console cannot read. Use Import instead.":
+    "Ossie メトリクス {name} には、コンソールで読み取れないパラメーター化メトリクスが含まれています。代わりにインポートを使用してください。",
   // A form field's record key beside its label (E7).
   "· {key}": "· {key}",
   // A pasted definition in YAML (E6).
@@ -3956,7 +4026,6 @@ export const MESSAGES_JA = {
   "SQL query used": "使用された SQL クエリ",
   "Database queries use this version within a few minutes.":
     "データベースクエリは数分以内にこのバージョンを使用します。",
-  Update: "更新",
   "Ontology › Induction › Versions": "オントロジー › 誘導 › バージョン",
   // Ontology designer: its help panel, the Accept tooltip and the accept's flash.
   "Ontology designer help": "オントロジーデザイナーのヘルプ",
@@ -3969,10 +4038,17 @@ export const MESSAGES_JA = {
   "Undo, Redo and History": "「元に戻す」「やり直す」と履歴",
   "Undo and Redo step through your changes. The History tab lists the draft's revisions, newest first, with what each one changed, who made it and when.":
     "「元に戻す」と「やり直す」で、変更を 1 つずつ取り消したりやり直したりできます。「履歴」タブには、ドラフトのリビジョンが新しい順に、それぞれの変更内容、変更した人、日時とともに表示されます。",
-  "Ask the assistant to review part of the ontology or to make a change. The classes selected in the graph go with your message. The assistant does not change the draft itself. It proposes change sets: Show on graph previews one, Apply all or Apply selected applies it as one revision, and Discard drops it.":
-    "アシスタントに、オントロジーの一部のレビューや変更を依頼できます。グラフで選択しているクラスは、メッセージと一緒に送られます。アシスタントがドラフトを直接変更することはなく、変更セットを提案します。「グラフに表示」でプレビューし、「すべて適用」または「選択した項目を適用」で 1 つのリビジョンとして適用し、「破棄」でその変更セットを破棄します。",
-  "The Query tab runs read-only queries: SPARQL on the draft, Cypher on the documents' lexical graph, or SPARQL on the source databases through the VKG. A database query runs with your own table grants and reads the active version's mappings, not the draft's. If your role can view the namespace's sources, it also shows the SQL query used.":
-    "「クエリ」タブでは、読み取り専用のクエリを実行します。ドラフトには SPARQL、ドキュメントの語彙グラフには Cypher、VKG 経由のソースデータベースには SPARQL を使います。データベースへのクエリは自分のテーブル権限で実行され、ドラフトではなくアクティブなバージョンのマッピングを使います。ロールで名前空間のデータソースを閲覧できる場合は、使用された SQL クエリも表示されます。",
+  "Ask the assistant to review part of the ontology or to make a change. The classes selected in the graph go with your message; ✕ on the Context line under the box leaves them out until the selection changes. The assistant does not change the draft itself. It proposes change sets: Show on graph previews one, Apply all or Apply selected applies it as one revision, and Discard drops it.":
+    "アシスタントに、オントロジーの一部のレビューや変更を依頼できます。グラフで選択しているクラスは、メッセージと一緒に送られます。入力欄の下の「コンテキスト」行で ✕ を選ぶと、選択が変わるまでそれらを送りません。アシスタントがドラフトを直接変更することはなく、変更セットを提案します。「グラフに表示」でプレビューし、「すべて適用」または「選択した項目を適用」で 1 つのリビジョンとして適用し、「破棄」でその変更セットを破棄します。",
+  "The Query tab runs read-only queries on the target chosen above the box. Insert sample puts a query that returns rows in the box, and Ask the assistant asks for help with the one in it.":
+    "「クエリ」タブでは、入力欄の上で選んだ対象に読み取り専用のクエリを実行します。「サンプルを挿入」を選ぶと、行を返すクエリが入力欄に入ります。「アシスタントに質問」を選ぶと、入力欄のクエリについてアシスタントに手伝ってもらえます。",
+  "Query targets": "クエリの対象",
+  "SPARQL on the draft's classes, attributes and relationships. The draft holds no data rows, so a query on it shows what the draft can express, not what the data holds.":
+    "ドラフトのクラス、属性、リレーションシップに対する SPARQL です。ドラフトにはデータ行がないため、ドラフトへのクエリでわかるのは、データの内容ではなく、ドラフトで表現できる内容です。",
+  "Cypher on the entities and facts extracted from the documents, in the namespace's lexical graph.":
+    "名前空間の語彙グラフにある、ドキュメントから抽出したエンティティとファクトに対する Cypher です。",
+  "SPARQL on the live rows of the source databases, through the VKG, with your own table grants. The VKG maps the active version, not this draft. If your role can view the namespace's sources, the result also shows the SQL query used.":
+    "VKG を通して、ソースデータベースのライブの行に対して自分のテーブル権限で実行する SPARQL です。VKG がマッピングするのは、このドラフトではなくアクティブなバージョンです。ロールで名前空間のデータソースを閲覧できる場合は、結果に使用された SQL クエリも表示されます。",
   "When a newer version is published": "新しいバージョンが公開されたとき",
   "If another version is published after the draft was built, Accept is off until you update the draft. Update to the latest version merges the proposal onto the newest version again and replays your changes on it. Changes that no longer apply are listed, and you can update without them.":
     "ドラフトの作成後に別のバージョンが公開されると、ドラフトを更新するまで「承認」は使えません。「最新バージョンに更新」を選ぶと、提案を最新バージョンにマージし直し、その上で変更を再適用します。適用できなくなった変更は一覧に表示され、それらを除いて更新できます。",
@@ -4001,9 +4077,21 @@ export const MESSAGES_JA = {
   // Ontology designer: the chat's placeholder on a Mac, and the empty chat and Questions tab.
   "Ask the assistant to review or change the draft… (⌘+Enter sends)":
     "ドラフトのレビューや変更をアシスタントに依頼…（⌘+Enter で送信）",
-  "Write a question below and choose Add question, then choose Check to test it against this draft.":
-    "下に質問を入力して「質問を追加」を押し、続けて「チェック」を押すと、このドラフトで質問を検証できます。",
+  "Write a question below and choose Add question, or choose Suggest questions to have the assistant suggest some from this draft and the documents. Then choose Check to test one against this draft.":
+    "下に質問を入力して「質問を追加」を押すか、「質問を提案」を押してこのドラフトとドキュメントから質問をアシスタントに提案させます。続けて「チェック」を押すと、このドラフトで質問を検証できます。",
   "No questions yet.": "質問はまだありません。",
+  // Ontology designer: competency questions the assistant suggests (Questions tab and Chat tab).
+  "Suggest questions": "質問を提案",
+  "The assistant is still working on another message; ask for suggestions again when it is done.":
+    "アシスタントはまだ別のメッセージを処理しています。終わってから、もう一度提案を依頼してください。",
+  "Suggested questions": "提案された質問",
+  "None is saved until you add it. Added questions appear in the Questions tab.":
+    "追加するまで保存されません。追加した質問は「質問」タブに表示されます。",
+  'Add question "{question}"': "質問「{question}」を追加",
+  "Added to the questions": "質問に追加済み",
+  "Add all": "すべて追加",
+  "Suggest questions asks the assistant for 3 to 5 questions from the draft's classes, relationships, attributes and table mappings, and from the documents. It does not read the database's rows. The questions show in the Chat tab, and none is saved until you add it.":
+    "「質問を提案」は、ドラフトのクラス、リレーションシップ、属性、テーブルマッピングとドキュメントから、質問を 3〜5 個アシスタントに提案させます。データベースの行は読みません。質問は「チャット」タブに表示され、追加するまでどれも保存されません。",
   // The accept's result: {version} is the published version, linked to its page.
   "Published as version {version}.":
     "バージョン {version} として公開しました。",
@@ -4265,7 +4353,13 @@ export const MESSAGES_JA = {
     "バージョン番号を選ぶと、そのバージョンのページが開きます。作成元、ベースのバージョンと比べて追加、削除、変更された各用語、そして最近のデプロイを確認できます。",
   // The designer on a read-only draft, its Latest and Active notice and the
   // notice that a newer version was published.
-  "Ontology designer (read-only)": "オントロジーデザイナー（読み取り専用）",
+  "Ontology designer: {label} ({id})":
+    "オントロジーデザイナー: {label}（{id}）",
+  "Ontology designer (read-only): {label} ({id})":
+    "オントロジーデザイナー（読み取り専用）: {label}（{id}）",
+  "Ontology designer: Proposal {id}": "オントロジーデザイナー: 提案 {id}",
+  "Ontology designer (read-only): Proposal {id}":
+    "オントロジーデザイナー（読み取り専用）: 提案 {id}",
   "This proposal was accepted as v{version}. The draft can't be changed.":
     "この提案は v{version} として承認されました。ドラフトは変更できません。",
   "This draft starts from Latest (v{latest}). Active is v{active}.":
@@ -4278,8 +4372,8 @@ export const MESSAGES_JA = {
   "Inspect the class selected in the graph, its attributes and its relationships.":
     "グラフで選択したクラスと、その属性とリレーションシップを確認できます。",
   "No class selected": "クラスが選択されていません",
-  "Select a class in the graph to inspect it.":
-    "グラフでクラスを選択すると、内容を確認できます。",
+  "Select a class in the graph, or find one below, to inspect it.":
+    "グラフでクラスを選択するか下で検索すると、内容を確認できます。",
   "Ask questions about the draft or ask for changes. The assistant suggests changes as a change set; nothing changes until you choose Apply.":
     "ドラフトについて質問したり、変更を依頼したりできます。アシスタントは変更を変更セットとして提案します。「適用」を選ぶまで、何も変更されません。",
   "No messages yet. Ask about the draft or ask for a change, for example “Add a parent class Party to Customer.”":
@@ -4291,16 +4385,46 @@ export const MESSAGES_JA = {
     "ドラフトの問題、構造化クエリが回答できない内容、ドラフトとデータとの違いを表示します。変更のたびに更新されます。",
   "Problems in the draft, what structured queries can't answer, and how the draft differs from the data.":
     "ドラフトの問題、構造化クエリが回答できない内容、ドラフトとデータとの違いを表示します。",
-  "Unknown domains ({count})": "不明なドメイン（{count}）",
-  "Unknown ranges ({count})": "不明な範囲（{count}）",
-  "Classes used as datatypes ({count})":
-    "データ型として使われているクラス（{count}）",
-  "Subclass cycles ({count})": "サブクラスの循環（{count}）",
-  "Missing labels ({count})": "ラベルなし（{count}）",
-  "Shared labels ({count})": "同じラベル（{count}）",
-  "Unconnected classes ({count})": "つながりのないクラス（{count}）",
-  "Other findings ({count})": "その他の検出結果（{count}）",
-  "Structured queries ({count})": "構造化クエリ（{count}）",
+  // {findings} is a section's counts by severity, such as "1 warning, 2 info".
+  "Unknown domains ({findings})": "不明なドメイン（{findings}）",
+  "Unknown ranges ({findings})": "不明な範囲（{findings}）",
+  "Classes used as datatypes ({findings})":
+    "データ型として使われているクラス（{findings}）",
+  "Subclass cycles ({findings})": "サブクラスの循環（{findings}）",
+  "Missing labels ({findings})": "ラベルなし（{findings}）",
+  "Shared labels ({findings})": "同じラベル（{findings}）",
+  "Unconnected classes ({findings})": "つながりのないクラス（{findings}）",
+  "Other findings ({findings})": "その他の検出結果（{findings}）",
+  "Structured queries ({findings})": "構造化クエリ（{findings}）",
+  "Structured queries": "構造化クエリ",
+  "What structured queries are": "構造化クエリとは",
+  "Structured queries answer questions from the source databases: SPARQL queries through the VKG, and questions in plain language that become SQL. They use only the classes mapped to tables, and the attributes and relationships mapped to columns or joins.":
+    "構造化クエリは、ソースデータベースから質問に回答します。VKG を経由する SPARQL クエリと、SQL に変換される自然言語の質問です。使われるのは、テーブルにマッピングされたクラスと、列や結合にマッピングされた属性とリレーションシップだけです。",
+  "Compared with the data ({findings})": "データとの比較（{findings}）",
+  "Rules ({findings})": "ルール（{findings}）",
+  // The Checks tab's Rules section: the Active rules of Governance > Rules that the draft no longer matches.
+  "{count} rule names terms this draft removed":
+    "{count} 件のルールが、このドラフトで削除された用語を指しています",
+  "{count} rules name terms this draft removed":
+    "{count} 件のルールが、このドラフトで削除された用語を指しています",
+  "{count} rule names terms this draft renamed or merged":
+    "{count} 件のルールが、このドラフトで名前が変わったか統合された用語を指しています",
+  "{count} rules name terms this draft renamed or merged":
+    "{count} 件のルールが、このドラフトで名前が変わったか統合された用語を指しています",
+  "{count} rule checks a datatype other than its attribute's range":
+    "{count} 件のルールが、属性の範囲とは異なるデータ型を検査しています",
+  "{count} rules check a datatype other than their attribute's range":
+    "{count} 件のルールが、属性の範囲とは異なるデータ型を検査しています",
+  "{old} is now {new}": "{old} は {new} になりました",
+  "{attribute} is {range}, the rule checks {datatype}":
+    "{attribute} は {range}、ルールが検査するのは {datatype}",
+  "The Active rules name only terms this draft keeps, with their datatypes.":
+    "アクティブなルールは、このドラフトに残る用語だけを、そのデータ型のまま指しています。",
+  "No rule is Active in this namespace.":
+    "この名前空間にアクティブなルールはありません。",
+  "The rules could not be checked.": "ルールを確認できませんでした。",
+  // The name of a line's status icon, which a screen reader reads.
+  Success: "成功",
   // The Query and Questions tabs.
   "Test what the draft, the documents and the database can answer before you accept. Queries are read-only, return at most 1,000 rows and must finish within 20 seconds.":
     "承認する前に、ドラフト、ドキュメント、データベースで何に回答できるかをテストできます。クエリは読み取り専用で、返される行は最大 1,000 行です。クエリは 20 秒以内に完了する必要があります。",
@@ -4308,17 +4432,20 @@ export const MESSAGES_JA = {
     "ドキュメントとデータベースで何に回答できるかをテストできます。クエリは読み取り専用で、返される行は最大 1,000 行です。クエリは 20 秒以内に完了する必要があります。",
   "The box already holds the sample.":
     "入力欄にはすでにサンプルが入っています。",
-  "Questions the ontology must be able to answer, shared by every draft in this namespace.":
-    "オントロジーが回答できなければならない質問です。この名前空間のすべてのドラフトで共有されます。",
-  "Questions the ontology must be able to answer, shared by every draft in this namespace. Choose Check to have the assistant test one against this draft.":
-    "オントロジーが回答できなければならない質問です。この名前空間のすべてのドラフトで共有されます。「チェック」を選ぶと、アシスタントがこのドラフトで質問をテストします。",
-  "Checked on revision {revision}: {count} row":
-    "リビジョン {revision} でチェック: {count} 行",
-  "Checked on revision {revision}: {count} rows":
-    "リビジョン {revision} でチェック: {count} 行",
-  "Checked on another draft: {count} row": "別のドラフトでチェック: {count} 行",
-  "Checked on another draft: {count} rows":
-    "別のドラフトでチェック: {count} 行",
+  "Competency questions are what this ontology must be able to answer. Every draft in the namespace shares them.":
+    "コンピテンシー質問は、このオントロジーが回答できなければならない質問です。名前空間のすべてのドラフトで共有されます。",
+  "Competency questions are what this ontology must be able to answer. Every draft in the namespace shares them. Choose Check to have the assistant test a question against this draft. It reports whether the draft can answer it, can express it but finds no data, or can't express it yet.":
+    "コンピテンシー質問は、このオントロジーが回答できなければならない質問です。名前空間のすべてのドラフトで共有されます。「チェック」を選ぶと、アシスタントがこのドラフトで質問をテストし、ドラフトが回答できるか、表現できるがデータがないか、まだ表現できないかを報告します。",
+  "Revision {revision} of this draft can answer it: the query returns {count} row.":
+    "このドラフトのリビジョン {revision} は回答できます。クエリは {count} 行を返します。",
+  "Revision {revision} of this draft can answer it: the query returns {count} rows.":
+    "このドラフトのリビジョン {revision} は回答できます。クエリは {count} 行を返します。",
+  "Revision {revision} of this draft can express it, but the query finds no data.":
+    "このドラフトのリビジョン {revision} は表現できますが、クエリでデータが見つかりません。",
+  "Revision {revision} of this draft can't express it yet.":
+    "このドラフトのリビジョン {revision} はまだ表現できません。",
+  "Revision {revision} of this draft can answer it: the query returns more than {count} rows.":
+    "このドラフトのリビジョン {revision} は回答できます。クエリは {count} 行を超える行を返します。",
   // The History tab.
   "Each edit to this draft is saved as a revision, newest first. Accepting the draft publishes its latest revision as a new version.":
     "このドラフトへの編集はそれぞれリビジョンとして保存され、新しい順に表示されます。ドラフトを承認すると、最新のリビジョンが新しいバージョンとして公開されます。",
@@ -4327,6 +4454,10 @@ export const MESSAGES_JA = {
   // The accept dialog.
   "Publish as v{version}": "v{version} として公開",
   "Publish as the next version": "次のバージョンとして公開",
+  "Accept and publish": "承認して公開",
+  "Accept and publish as v{version}": "承認して v{version} として公開",
+  "Another version took the number while this dialog was open: the accept now publishes v{version}. Choose Accept and publish as v{version} to go on.":
+    "このダイアログを開いている間に別のバージョンがその番号を使いました。承認すると v{version} が公開されます。続けるには「承認して v{version} として公開」を選んでください。",
   "Draft revision {revision}": "ドラフトのリビジョン {revision}",
   "Accepting publishes v{version}: Latest (v{latest}) plus this proposal's changes. This is true even if an older version is active.":
     "承認すると v{version} が公開されます。内容は「最新」（v{latest}）にこの提案の変更を加えたものです。古いバージョンがアクティブな場合も同じです。",
@@ -4336,25 +4467,34 @@ export const MESSAGES_JA = {
     "承認すると v{version} が公開されます。「最新」のバージョンがないため、内容はこの提案の変更だけです。",
   "Accepting publishes the next version: this proposal's changes, with no Latest version to start from.":
     "承認すると次のバージョンが公開されます。「最新」のバージョンがないため、内容はこの提案の変更だけです。",
-  "Compared with v{version}: {added} added, {changed} changed and {removed} removed term(s).":
-    "v{version} と比べて、追加 {added} 件、変更 {changed} 件、削除 {removed} 件の用語があります。",
-  "Compared with no version: {added} added, {changed} changed and {removed} removed term(s).":
-    "バージョンなしの状態と比べて、追加 {added} 件、変更 {changed} 件、削除 {removed} 件の用語があります。",
+  "Terms compared with v{version}: {added} added, {changed} changed, {removed} removed.":
+    "v{version} と比べた用語: 追加 {added} 件、変更 {changed} 件、削除 {removed} 件。",
+  "Terms compared with no version: {added} added, {changed} changed, {removed} removed.":
+    "バージョンなしの状態と比べた用語: 追加 {added} 件、変更 {changed} 件、削除 {removed} 件。",
+  "{count} of {total} competency question answerable":
+    "{total} 件中 {count} 件のコンピテンシー質問に回答可能",
+  "{count} of {total} competency questions answerable":
+    "{total} 件中 {count} 件のコンピテンシー質問に回答可能",
+  "{answer} can answer, {express} can express with no data, {cannot} can't express yet and {unchecked} not checked on this draft.":
+    "このドラフトで回答可能 {answer} 件、表現可能（データなし） {express} 件、まだ表現できない {cannot} 件、未チェック {unchecked} 件。",
   // The designer's help.
   "The designer edits this proposal's draft. Accept publishes the draft, exactly as shown, as the next version. With Deploy immediately checked, it also deploys that version.":
     "デザイナーでは、この提案のドラフトを編集します。「承認」を選ぶと、表示されているとおりのドラフトが次のバージョンとして公開されます。「すぐにデプロイ」がオンの場合は、そのバージョンのデプロイも行われます。",
-  "After every change, the Checks tab lists the structural problems of the revision on screen, grouped by kind with errors first, what structured queries cannot answer in it, and how it compares with the data. Run full validation validates the draft as Validate does on the proposal page.":
-    "「チェック」タブには、変更のたびに、表示中のリビジョンの構造上の問題が種類ごとに（エラーを先頭に）表示され、そのリビジョンで構造化クエリが回答できない内容と、データとの比較も表示されます。「完全な検証を実行」を選ぶと、提案ページの「検証」と同じようにドラフトを検証します。",
+  "After every change, the Checks tab lists the structural problems of the revision on screen, grouped by kind with errors first, what structured queries cannot answer in it, how it compares with the data, and the Active rules it no longer matches. Run full validation validates the draft as Validate does on the proposal page.":
+    "「チェック」タブには、変更のたびに、表示中のリビジョンの構造上の問題が種類ごとに（エラーを先頭に）表示され、そのリビジョンで構造化クエリが回答できない内容、データとの比較、そのリビジョンに合わなくなったアクティブなルールも表示されます。「完全な検証を実行」を選ぶと、提案ページの「検証」と同じようにドラフトを検証します。",
   "The Questions tab keeps the competency questions the ontology must answer, shared by every draft of the namespace. Check asks the assistant to test a question against this draft with a query. Follow its work in the Chat tab; the result comes back on the question:":
     "「質問」タブには、オントロジーが回答できなければならないコンピテンシー質問を保存します。質問は名前空間のすべてのドラフトで共有されます。「チェック」を選ぶと、アシスタントがクエリを使って、このドラフトで質問に回答できるかをテストします。作業の様子は「チャット」タブで確認でき、結果は次のように質問に表示されます:",
   "No check has run since the question was written or its text changed.":
     "質問が作成されてから、または質問の文章が変更されてから、まだチェックされていません。",
   "The assistant's query on this draft returns rows.":
     "このドラフトに対するアシスタントのクエリが行を返します。",
-  "The draft can express the question, but the query returns no rows yet.":
-    "ドラフトで質問を表現できますが、クエリはまだ行を返しません。",
-  "The draft has no terms to express the question. The assistant also suggests the change set that would add them.":
-    "ドラフトには質問を表現する用語がありません。アシスタントは、それらの用語を追加する変更セットも提案します。",
+  "Not checked on this draft": "このドラフトでは未チェック",
+  "The last check ran on another proposal's draft; its result shows in parentheses. Choose Check to test the question against this draft.":
+    "最後のチェックは別の提案のドラフトで実行されました。その結果は括弧内に表示されます。このドラフトで質問をテストするには「チェック」を選んでください。",
+  "The draft can express the question, but its query returns no rows: a draft holds no data rows. Run on database runs the query on the database's rows.":
+    "ドラフトで質問を表現できますが、ドラフトにはデータ行がないため、クエリは行を返しません。「データベースで実行」を選ぶと、データベースの行に対してクエリを実行します。",
+  "The draft has no terms to express the question. The assistant also suggests the change set that would add them, which View suggested change opens in the Chat tab.":
+    "ドラフトには質問を表現する用語がありません。アシスタントは、それらの用語を追加する変更セットも提案します。「提案された変更を表示」を選ぶと、その変更セットを「チャット」タブで開きます。",
   // The terms of the version lifecycle, used word for word in every help panel.
   "A suggested ontology change from an induction. You review it on its page or in the Ontology designer.":
     "誘導から生まれたオントロジーの変更案です。提案のページまたはオントロジーデザイナーでレビューします。",
@@ -4763,6 +4903,14 @@ export const MESSAGES_JA = {
     "{units}で{warnings}（行はそのまま返されました）。",
   "Rules checked across {units} — all passed.":
     "{units}でルールを検証しました — すべて合格。",
+  "The rules checked on this result.": "この結果で検証されたルールです。",
+  "Rules checked:": "検証されたルール:",
+  "Rules checked (+{count} more):": "検証されたルール（ほか{count}件）:",
+  "{name} — passed": "{name} — 合格",
+  "{name} — not checked (a column it reads was not returned)":
+    "{name} — 未検証（読み取る列が返されませんでした）",
+  "{name} — {count} flagged": "{name} — {count}が違反",
+  "{name} — flagged": "{name} — 違反",
   "Some rules could not be evaluated — the namespace has no sampled data for their target class yet.":
     "一部のルールは評価できませんでした — この名前空間には、対象クラスのサンプルデータがまだありません。",
   "No pending rules to validate in this namespace.":
@@ -4854,4 +5002,18 @@ export const MESSAGES_JA = {
     "マッピングされたテーブルと列はすべてソースカタログにあります。",
   "a column the query reads is not in the source":
     "クエリが読み取る列がソースにありません",
+  // Tier-2 drop visibility: a result found but not used, and one kept as a fallback.
+  "Tier 2 result not used (low confidence)":
+    "Tier 2 の結果は不使用（信頼度が低い）",
+  "NL→SQL result kept as fallback": "NL→SQL の結果をフォールバックとして保持",
+  "VKG result kept as fallback": "VKG の結果をフォールバックとして保持",
+  "NL→SPARQL result kept as fallback":
+    "NL→SPARQL の結果をフォールバックとして保持",
+  Deferred: "保留",
+  "A Tier 2 result was not used because its confidence was low.":
+    "信頼度が低いため、Tier 2 の結果は使用されませんでした。",
+  "Tier 2 result not used: {rows} at confidence {confidence}, below the {threshold} threshold":
+    "Tier 2 の結果は不使用: {rows}、信頼度 {confidence}（しきい値 {threshold} 未満）",
+  "Tier 2 result not used: {rows} (capped) at confidence {confidence}, below the {threshold} threshold":
+    "Tier 2 の結果は不使用: {rows}（上限で打ち切り）、信頼度 {confidence}（しきい値 {threshold} 未満）",
 } as const;

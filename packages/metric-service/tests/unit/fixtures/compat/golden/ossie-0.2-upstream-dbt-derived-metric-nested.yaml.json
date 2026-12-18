@@ -1,0 +1,18 @@
+{
+ "answer": {
+  "code": "schema_validation",
+  "message": "dataset:orders: a foreign dataset needs a target data source"
+ },
+ "body": [
+  "content"
+ ],
+ "dataSourceId": null,
+ "governed": {
+  "documents": [],
+  "loss": []
+ },
+ "input": "ossie-0.2-upstream-dbt-derived-metric-nested.yaml",
+ "legacy_metrics": [],
+ "route": "/namespaces/{namespaceId}/import-ossie",
+ "status": 400
+}

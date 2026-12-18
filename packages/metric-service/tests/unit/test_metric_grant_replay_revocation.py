@@ -41,6 +41,12 @@ OUTCOMES = {
 def world(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)  # moto answers AWS's own endpoints
     monkeypatch.setenv("IDEMPOTENCY_TABLE", "test-idempotency")
+    # The moto table lives in us-east-1: pin the client's region (and fake credentials) as the other idempotency
+    # tests do, or a shell with another AWS_REGION answers "idempotency store unavailable".
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
     quiet = {"_get_opensearch": MagicMock(), "_get_eventbridge": MagicMock()}
     with (
         mock_idempotency_table("test-idempotency"),

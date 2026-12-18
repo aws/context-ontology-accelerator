@@ -64,17 +64,15 @@ describe("the example deploy context", () => {
     });
   });
 
-  it("names the API route only by a placeholder in the all-on test context", () => {
+  it("names no API route in the all-on test context: serve invokes the metric API function directly", () => {
     const allOn = JSON.parse(fs.readFileSync(ALL_ON, "utf8"));
-    expect(allOn.serve_evaluate_api_url).toBe(
-      "https://abc123def4.execute-api.us-west-2.amazonaws.com/prod/",
-    );
+    expect(allOn).not.toHaveProperty("serve_evaluate_api_url");
+    expect(allOn).not.toHaveProperty("evaluate_api");
   });
 
   const SERVE_KEYS = [
     "serve",
     "serve_graph_tier1",
-    "serve_evaluate_api_url",
     "serve_tier1_refresh_interval_s",
   ];
 

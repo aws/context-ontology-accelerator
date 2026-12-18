@@ -1,11 +1,21 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Explicit migration of fragment metrics to the target model (entity, segment and metrics).
+"""Dual reader and explicit migration for stored ``fragmentSpec`` records (LTR §4).
 
-``split_fragment`` is lossless (``join_split`` rebuilds the identical spec) and never rewrites a record.
-``migrate_fragments`` writes only when nothing has to be guessed: a join becomes a relationship only when
-declared ``many_to_one``/``one_to_one``, because ``one_to_many`` is also the storage default.
+Reading: ``split_fragment`` splits one stored FragmentSpec in memory into the entity
+(member key, dimensions, dimension joins, matching hints), the segment (joins, filters,
+parameters, presets) and one metric per measure. The split is lossless: ``join_split``
+rebuilds the identical FragmentSpec, so serving through the split cannot change an
+answer. Reading never rewrites a stored record.
+
+Migration: ``migrate_fragments`` writes target objects for a record only when nothing has
+to be guessed, and reports every record as ``migrated``, ``needs_author`` or ``refused``.
+A join becomes a relationship only when its cardinality is declared ``many_to_one`` or
+``one_to_one``; ``one_to_many`` is also the storage default, so it is never inferred.
+Records that share a table, member key and source but map a dimension name to
+different columns are refused together, in any order. A fragment's
+``count`` measure becomes ``member_count``, COUNT_DISTINCT of the entity key.
 """
 
 from __future__ import annotations
@@ -16,15 +26,21 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
-from coa_common.fragment_contract import Filter, FragmentSpec, Join, MetricMeasure, MetricParameter
+from coa_common.fragment_contract import (
+    TARGET_AGGREGATES,
+    Filter,
+    FragmentSpec,
+    Join,
+    MetricMeasure,
+    MetricParameter,
+)
 from coa_common.governed_model._shape import is_iri
 from coa_common.governed_model.datasets import Dataset
 from coa_common.governed_model.metrics import AggMeasure, decode_metric, encode_metric
-from coa_common.governed_model.refusals import CONFLICTING_ENTITY, ModelError
+from coa_common.governed_model.refusals import CONFLICTING_ENTITY, CORRUPT_RECORD, ModelError
 from coa_common.governed_model.segments import decode_segment, encode_segment
 
 DECLARED_CARDINALITIES = {"many_to_one": "MANY_TO_ONE", "one_to_one": "ONE_TO_ONE"}
-_TARGET_AGG = {"count": "COUNT_DISTINCT", "sum": "SUM", "avg": "AVG", "min": "MIN", "max": "MAX"}
 
 
 @dataclass(frozen=True)
@@ -35,6 +51,16 @@ class FragmentRecord:
     data_source_id: str
     source_table: str
     spec: FragmentSpec
+
+
+@dataclass(frozen=True)
+class ReadResult:
+    """One listed record: readable, or flagged corrupt with a code."""
+
+    name: str
+    record: FragmentRecord | None
+    code: str | None = None
+    detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -90,6 +116,23 @@ class MigrationRow:
     reason: str = ""
 
 
+# -- reading -----------------------------------------------------------------------------
+
+
+def read_fragment_records(raw: list[dict[str, Any]]) -> list[ReadResult]:
+    """Parse stored records; a corrupt literal is listed with ``corrupt_record``, never dropped."""
+    out = []
+    for row in raw:
+        try:
+            spec = FragmentSpec.from_json(row["fragmentSpec"])
+            out.append(
+                ReadResult(row["name"], FragmentRecord(row["name"], row["dataSourceId"], row["sourceTable"], spec))
+            )
+        except (ValueError, TypeError, KeyError) as exc:
+            out.append(ReadResult(str(row.get("name", "")), None, CORRUPT_RECORD, f"{type(exc).__name__}: {exc}"))
+    return out
+
+
 def _aliases(record: FragmentRecord) -> dict[str, str]:
     """Alias -> table for the base table and every join the fragment declares."""
     spec = record.spec
@@ -102,7 +145,7 @@ def _aliases(record: FragmentRecord) -> dict[str, str]:
 def _target(measure: MetricMeasure, aliases: dict[str, str], key: str) -> tuple[bool, AggMeasure | None]:
     alias, _, column = (key if measure.agg == "count" else measure.column).partition(".")
     table = aliases.get(alias)
-    agg = _TARGET_AGG.get(measure.agg)
+    agg = TARGET_AGGREGATES.get(measure.agg)
     if table is None or agg is None:
         return measure.agg == "count", None
     return measure.agg == "count", AggMeasure(agg, f"{table}.{column}")
@@ -141,10 +184,15 @@ def join_split(split: FragmentSplit) -> FragmentSpec:
     )
 
 
-def member_space_conflicts(records: list[FragmentRecord], dataset_for: dict[str, str] | None = None) -> dict[str, str]:
-    """Records on one (source, table) whose member keys or dimension columns disagree, order-independent.
+# -- conflicts ---------------------------------------------------------------------------
 
-    Records the author maps to different datasets (``dataset_for``) are different member spaces even on one table.
+
+def member_space_conflicts(records: list[FragmentRecord], dataset_for: dict[str, str] | None = None) -> dict[str, str]:
+    """Records on one (source, table) whose member spaces disagree, order-independent.
+
+    They disagree when their member keys differ (one entity per dataset) or when one
+    dimension name maps to different columns (by default). Records the author maps to
+    different datasets (``dataset_for``) are different member spaces even on one table.
     """
     mapped = dataset_for or {}
     groups: dict[tuple[str, str, str], list[FragmentRecord]] = defaultdict(list)
@@ -166,6 +214,9 @@ def member_space_conflicts(records: list[FragmentRecord], dataset_for: dict[str,
             )
             conflicts.update({record.name: reason for record in members})
     return conflicts
+
+
+# -- migration ---------------------------------------------------------------------------
 
 
 class _NeedsAuthor(Exception):
@@ -321,7 +372,7 @@ def _segment_doc(record: FragmentRecord, resolve: _Resolver, class_iris: dict[st
 
 
 def _metric_doc(record: FragmentRecord, m: MetricMeasure, resolve: _Resolver) -> dict[str, Any]:
-    agg = _TARGET_AGG.get(m.agg)
+    agg = TARGET_AGGREGATES.get(m.agg)
     if agg is None:
         raise _NeedsAuthor("unsupported_measure", f"measure {m.name} has no target aggregate for {m.agg}")
     dataset, field_name = resolve.field(record.spec.member_key if m.agg == "count" else m.column)
@@ -482,7 +533,9 @@ def migrate_fragments(
 ) -> list[MigrationRow]:
     """Explicitly migrate fragment records; report every one, and never rewrite the input.
 
-    ``class_iris`` maps entity class names to IRIs; ``dataset_for`` picks the dataset when several bind its table.
+    Two author inputs, both explicit: ``class_iris`` maps a fragment's entity class name to the IRI the
+    target model needs, and ``dataset_for`` maps a record to the dataset holding its member space
+    when several datasets bind its table.
     """
     mapped = dataset_for or {}
     inputs: dict[str, Any] = {

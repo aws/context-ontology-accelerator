@@ -1,10 +1,19 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""SQL composer for parameterized metrics: one ``SELECT`` from a resolved request's typed bodies.
+"""Query composer for parameterized metrics (Part A, SQL).
 
-Pure logic, no I/O. Values bind as sqlglot-rendered literals, never string interpolation.
-Expected failures return a typed ``ComposeRefusal`` rather than raising.
+Takes a parameterized metric and a resolved request and renders one top-level
+``SELECT`` from the metric's typed body (joins + filters) — no raw SQL in the
+definition, so the same body can render to SQL now and SPARQL later. Pure logic:
+no I/O, no execution.
+
+Values bind as sqlglot-rendered literals, never string interpolation. Expected
+failures (undeclared field, out-of-bounds value, unbound parameter) return a typed
+``ComposeRefusal`` rather than raising. Full-statement SQL metrics are not fragments
+and never reach the composer — they run on the legacy substitution path.
+
+Types live in ``metric_types.py``. Spec: ``adr-business-layer.md``.
 """
 
 from __future__ import annotations
@@ -15,6 +24,7 @@ from decimal import Decimal, InvalidOperation
 import sqlglot
 import structlog
 from coa_common.governed_model._shape import is_table
+from coa_common.governed_model.aggregates import TABLE, Aggregate, AggregateTableError
 
 from coa_serve.tier1.metric_types import (
     Agg,
@@ -29,6 +39,7 @@ from coa_serve.tier1.metric_types import (
     MetricParameter,
     Op,
     ParamType,
+    Placeholder,
     Polarity,
     Read,
     RefusalReason,
@@ -39,6 +50,27 @@ from coa_serve.tier1.metric_types import (
 )
 
 logger = structlog.get_logger(__name__)
+
+# The composer's COUNT counts distinct members: it is the served distinct-count row (load_table checks there is one).
+_MEMBER_COUNT = next(row for row in TABLE.values() if row.served and row.distinct)
+_COMPOSED = frozenset(agg.value for agg in Agg)
+
+
+def aggregate_of(agg: Agg) -> Aggregate:
+    """The aggregate table's row for a composer aggregate."""
+    return _MEMBER_COUNT if agg is Agg.COUNT else TABLE[agg.name]
+
+
+def composer_agg(row: Aggregate) -> Agg | ComposeRefusal:
+    """The composer aggregate a served row composes as; any count composes as the composer's member count."""
+    if not row.served:
+        return ComposeRefusal(RefusalReason.UNSUPPORTED_FEATURE, f"the composer does not render {row.name.lower()}")
+    if row.distinct or row.counts_facts:
+        return Agg.COUNT
+    if row.name.lower() not in _COMPOSED:
+        raise AggregateTableError(f"aggregates.tsv serves {row.name}, which the SQL composer has no aggregate for")
+    return Agg(row.name.lower())
+
 
 _SQL_OP: dict[Op, str] = {
     Op.EQ: "=",
@@ -51,8 +83,15 @@ _SQL_OP: dict[Op, str] = {
 
 
 def compose(call: ResolvedCall) -> ComposeResult:
-    """Render one SELECT from a resolved request, or a typed refusal."""
-    # Zero conditions is "all members"; the matcher emits it only when the member subject is named.
+    """Render one SELECT from a resolved request.
+
+    Validates each condition's parameters, then builds the query from the typed
+    bodies joined on the shared member. Returns a typed refusal for any expected
+    failure.
+    """
+    # Zero conditions is a valid "all members" query (e.g. "how many customers") —
+    # no filters, just the member space. The matcher only emits this when the sentence
+    # names the member subject, so an empty/garbage sentence still declines upstream.
     every = call.every_condition()
     excluded = sum(1 for c in every if c.polarity is Polarity.EXCLUDE)
     limits = segment_logic_refusal(call.logic, "logic") or segment_limits_refusal(
@@ -98,7 +137,8 @@ def _resolve_group_by(call: ResolvedCall) -> tuple[str | None, Join | None] | Co
     raw = call.space.dimensions.get(call.group_by)
     if raw is None:
         return ComposeRefusal(RefusalReason.UNKNOWN_DIMENSION, f"no dimension {call.group_by!r}")
-    # A join-backed group-by dimension brings its own join, or GROUP BY references an unjoined alias.
+    # A join-backed group-by dimension ("per studio_city", a column on the workouts
+    # join) must bring its own join, or the GROUP BY references an unjoined alias.
     group_join = call.space.dimension_joins.get(call.group_by)
     if group_join is not None and any(
         j.table == group_join.table for c in call.every_condition() for j in c.metric.joins
@@ -129,7 +169,9 @@ def _measure_parts(
 def _render_conditions(call: ResolvedCall) -> tuple[list[str], list[str]] | ComposeRefusal:
     """Render every condition's joins and WHERE terms in order, refusing on the first failure.
 
-    Each is an existence check on the member key, so a member's facts aggregate once however many segment rows match.
+    Every condition is an existence check on the member key, with or without a measure: a
+    segment only selects members and never contributes rows, so a member with two matching
+    segment rows still has each of its facts aggregated once.
     """
     if call.groups:
         return _render_grouped(call)
@@ -151,9 +193,10 @@ def _render_conditions(call: ResolvedCall) -> tuple[list[str], list[str]] | Comp
 
 
 def _render_grouped(call: ResolvedCall) -> tuple[list[str], list[str]] | ComposeRefusal:
-    """The call's conditions and each bracketed group, combined by its logic.
+    """The call's items, its conditions and each bracketed group, combined by its logic.
 
-    An excluded condition is a NOT EXISTS conjunct of an AND level, never on an OR level or without a positive item.
+    A group is its conditions' existence checks joined by its logic, in brackets. An excluded condition is a NOT
+    EXISTS conjunct of an AND level, never on an OR level, and never without a positive item beside it.
     """
     levels = [(call.logic, call.conditions, len(call.groups))] + [(g.logic, g.conditions, 0) for g in call.groups]
     for logic, conditions, groups in levels:
@@ -191,7 +234,11 @@ def _level_refusal(logic: str, conditions: tuple[Condition, ...], groups: int) -
 
 
 def _unconsumed_refusal(cond: Condition) -> ComposeRefusal | None:
-    """Refuse a supplied value no filter reads, rather than ignore it; measure parameters go to the measure path."""
+    """Refuse a supplied value that no filter of the metric reads, instead of ignoring it.
+
+    Values for the metric's declared measure parameters (a preset may bind them) are not
+    cohort filters, so they are left to the measure path.
+    """
     consumed = {f.param for f in cond.metric.filters if f.param is not None}
     consumed |= {name for m in cond.metric.measures.values() for name in m.parameters}
     unconsumed = sorted(set(cond.params) - consumed)
@@ -206,13 +253,6 @@ def _remap(identifier: str, amap: dict[str, str]) -> str:
     return f"{amap[alias]}{dot}{col}" if dot and alias in amap else identifier
 
 
-def _table_sql(name: str) -> str:
-    """A ``table``, ``schema.table`` or ``catalog.schema.table`` name as sqlglot renders it."""
-    *qualifiers, table = name.split(".")
-    catalog, db = [None, None, *qualifiers][-2:]
-    return sqlglot.exp.table_(table, db=db, catalog=catalog).sql()
-
-
 def _assemble(
     projection: str,
     source_table: str,
@@ -221,6 +261,7 @@ def _assemble(
     wheres: list[str],
     group_col: str | None,
 ) -> str:
+    """Stitch the rendered pieces into one SELECT, dropping the clauses not needed."""
     clauses = [
         f"SELECT {projection}",
         f"FROM {_table_sql(source_table)} {canon_alias}",
@@ -232,7 +273,7 @@ def _assemble(
 
 
 def _render_member_exists(cond, index: int, space) -> tuple[list[str], str] | ComposeRefusal:
-    """Render a condition as [NOT] EXISTS of a fact correlated on the member key.
+    """Render a condition as "this member has a fact satisfying it": [NOT] EXISTS on the member key.
 
     A condition means "the member has SOME fact (row) matching it" — evaluated per member,
     independently of every other condition. The member is identified by ``member_key``,
@@ -265,6 +306,7 @@ def _render_member_exists(cond, index: int, space) -> tuple[list[str], str] | Co
         rest = metric.joins[1:]
         correlation = " AND ".join(f"{_remap(o.left, amap)} = {_remap(o.right, amap)}" for o in first.on)
     else:
+        # Go through the member table so the correlation is on the member key.
         inner = f"{alias}_k{index}"
         amap[alias] = inner
         body_from = f"{_table_sql(space.source_table)} {inner}"
@@ -274,8 +316,9 @@ def _render_member_exists(cond, index: int, space) -> tuple[list[str], str] | Co
     terms = [correlation]
     for f in metric.filters:
         if cond.polarity is Polarity.EXCLUDE and _omitted_when_negated(metric, f, cond.params):
-            # This default is a cutoff for ASSERTING the fact ("uses Netflix" = score > 0.5); a bare
-            # denial ("doesn't use Netflix") means no row at all, not "no row above the default".
+            # The author marked this default as a cutoff for ASSERTING the fact ("uses Netflix"
+            # = score above 0.5): denying it without a qualifier ("doesn't use Netflix") denies
+            # it at every level — no row at all, not "no row above the default".
             continue
         rendered = _render_filter(metric, f, cond.params, amap)
         if isinstance(rendered, ComposeRefusal):
@@ -300,7 +343,7 @@ def _render_join(j: Join, amap: dict[str, str]) -> str:
 def _render_filter(
     metric: FragmentMetric | MetricMeasure, f: Filter, supplied: dict[str, object], amap: dict[str, str]
 ) -> str | ComposeRefusal:
-    # The composed text is read as Trino and runs as is on Athena, so its numbers are typed.
+    # The composed text is read as Trino and runs as is on Athena, so its numbers are typed (ATH-1).
     return render_predicate(metric.parameters, f, supplied, amap, exact=True)
 
 
@@ -320,6 +363,8 @@ def render_predicate(
     value = bind_filter_value(parameters, f, supplied)
     if isinstance(value, ComposeRefusal):
         return value
+    if isinstance(value, Placeholder):
+        return f"{_remap(f.column, amap)} {_SQL_OP[f.op]} :{value.name}"
     literal = exact_literal(value) if exact else render_literal(value)
     if isinstance(literal, ComposeRefusal):
         return literal
@@ -337,13 +382,20 @@ def bind_filter_value(
         value = supplied.get(f.param, param.default)
         if value is None:
             return ComposeRefusal(RefusalReason.UNBOUND_PARAMETER, f"{f.param!r} has no value")
-        # Rendering is by Python type, so coerce here (wire "0.8" renders unquoted), never assume the caller did.
+        if isinstance(value, Placeholder):
+            return value
+        # _validate returns the value coerced to its declared type, so a number
+        # supplied as the wire string "0.8" renders unquoted. Rendering is by Python
+        # type, so coercion must happen here, not be assumed of the caller.
         return validate_value(param, value)
     if f.value is None:
         return ComposeRefusal(RefusalReason.BAD_DEFINITION, f"filter on {f.column!r} has neither a param nor a value")
     rendered: object = f.value
-    # Stored literals are Strings (Smithy MetricFilter.value): ordering compares render numeric ones as
-    # numbers (`age > 18`); EQ/NE keep the string so `zip = '90210'` stays a varchar compare.
+    # A stored literal arrives as a String (Smithy MetricFilter.value). For an ordering
+    # comparison a numeric-looking literal is a number, not a lexical string compare —
+    # render `age > 18`, not `age > '18'`. EQ/NE keep the string so a varchar category
+    # (`zip = '90210'`) is not broken into an integer compare. (A typed quick fix; a
+    # column-type-aware coercion would also cover EQ — tracked separately.)
     if isinstance(rendered, str) and f.op in (Op.GT, Op.LT, Op.GTE, Op.LTE):
         coerced = _coerce_number(rendered)
         if coerced is not None:
@@ -352,6 +404,11 @@ def bind_filter_value(
 
 
 _DECIMAL_TOKEN = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
+
+def render_comparison(column: str, op: Op, value: object) -> str:
+    """``column op literal`` with the value rendered exactly as given (no numeric coercion)."""
+    return comparison(column, op, render_literal(value))
 
 
 def comparison(column: str, op: Op, literal: str) -> str:
@@ -379,23 +436,6 @@ def _as_number(num: Decimal) -> int | Decimal:
     return int(num) if num == num.to_integral_value() and not too_many_digits(num) else num
 
 
-def too_many_digits(number: int | Decimal) -> bool:
-    """More whole digits than any DECIMAL holds, read without expanding the number (1E+1000000 is as cheap as 1)."""
-    if isinstance(number, bool):
-        return False
-    if isinstance(number, int):
-        return abs(number) >= 10**MAX_DECIMAL_PRECISION  # an int comparison, never a conversion to digits
-    return number.is_finite() and number.adjusted() >= MAX_DECIMAL_PRECISION
-
-
-def too_many_fraction_digits(number: object) -> bool:
-    """More digits after the point than any DECIMAL holds, read without writing the number out (1E-1000000)."""
-    if not isinstance(number, Decimal) or not number.is_finite():
-        return False
-    exponent = number.as_tuple().exponent
-    return isinstance(exponent, int) and -exponent > MAX_DECIMAL_PRECISION
-
-
 def _coerce_number(token: str) -> int | Decimal | None:
     """Return a real number for a numeric string, else None (dates/words stay strings)."""
     num = finite_decimal(token)
@@ -405,10 +445,14 @@ def _coerce_number(token: str) -> int | Decimal | None:
 def _fan_out_refusal(measure: MetricMeasure, group_gj: Join | None = None) -> ComposeRefusal | None:
     """Refuse an additive measure that a one-to-many join would double-count.
 
-    The chasm/fan trap: SUM/AVG is safe only on the single fanning table's own column; COUNT(DISTINCT) always is.
-    Conditions render as [NOT] EXISTS and never fan; a one-to-many group-by join does.
+    SUM/AVG over the main rowset is only safe when the aggregated column sits on
+    the single table a fan-out join expands — any other shape (a column on the
+    un-fanned side, or two fanning joins multiplying each other) over-counts, the
+    chasm/fan trap. COUNT(DISTINCT member) is always safe, so only SUM/AVG is gated.
+    Conditions render as [NOT] EXISTS, so they never fan the main rowset. A one-to-many
+    group-by join (``per studio_city``) fans the rowset too, so it counts.
     """
-    if measure.agg not in (Agg.SUM, Agg.AVG) or not measure.column:
+    if not aggregate_of(measure.agg).summed or not measure.column:
         return None
     fanning = [j for j in measure.joins if j.relationship is Relationship.ONE_TO_MANY]
     if group_gj is not None and group_gj.relationship is Relationship.ONE_TO_MANY:
@@ -425,19 +469,28 @@ def _fan_out_refusal(measure: MetricMeasure, group_gj: Join | None = None) -> Co
 
 
 def _foreign_alias(measure: MetricMeasure, member_alias: str) -> str | None:
-    """The first alias the measure reads outside the member and its own joins: a segment's, which has no rows here."""
+    """The first alias the measure reads that is neither the member's nor one of its own joins.
+
+    Segments are existence checks, so a measure column or filter on a segment's alias has
+    no joined rows to aggregate.
+    """
     own = {member_alias, *(j.alias for j in measure.joins)}
-    column = "" if measure.agg is Agg.COUNT else measure.column  # COUNT reads the member key
+    column = "" if aggregate_of(measure.agg).distinct else measure.column  # a member count reads the member key
     read = [column, *(f.column for f in measure.filters)]
     return next((c.split(".", 1)[0] for c in read if "." in c and c.split(".", 1)[0] not in own), None)
 
 
 def _resolve_measure(call: ResolvedCall) -> tuple[MetricMeasure, str, list[str], str] | ComposeRefusal:
-    """Find the requested measure; return ``(measure, rendered_column, rendered_joins, filter_where)``."""
+    """Find the requested measure and render its column, joins, and filter predicate.
+
+    Returns ``(measure, rendered_column, rendered_joins, filter_where)``. The measure's own
+    join aliases are suffixed (``o`` → ``o_m``), so they can't clash with any other join;
+    its filters render into an ``agg(CASE WHEN ... THEN x END)`` scope.
+    """
     for cond in call.every_condition():
         m = cond.metric.measures.get(call.measure or "")
         if m is not None:
-            for name in call.measure_params:
+            for name in call.measure_params:  # reject any supplied measure param that isn't declared
                 if name not in m.parameters:
                     return ComposeRefusal(RefusalReason.UNDECLARED_FIELD, f"{name!r} not a measure param")
             foreign = _foreign_alias(m, call.space.alias)
@@ -447,7 +500,9 @@ def _resolve_measure(call: ResolvedCall) -> tuple[MetricMeasure, str, list[str],
                 )
             amap: dict[str, str] = {}
             for j in m.joins:
-                # Always suffix: a measure and a condition may both join `orders o` under one alias.
+                # Always suffix the measure's join aliases, even for a single condition — a
+                # measure and a condition can both join `orders o`, which would otherwise
+                # emit two `JOIN orders o` with the same alias.
                 amap[j.alias] = f"{j.alias}_m"
             measure_col = _remap(m.column, amap) if m.column else ""
             terms: list[str] = []
@@ -470,21 +525,25 @@ def _projection(
 ):
     prefix = f"{group_col}, " if group_col else ""
     if measure is not None:
-        if measure.agg is not Agg.COUNT and not measure.column:
+        row = aggregate_of(measure.agg)
+        if not row.distinct and not measure.column:
             return ComposeRefusal(
                 RefusalReason.BAD_DEFINITION, f"measure {measure.name!r} needs a column for {measure.agg}"
             )
-        operand = member if measure.agg is Agg.COUNT else measure_col
-        # Measure filters scope the aggregate with CASE WHEN (its NULLs are skipped), not FILTER (WHERE),
-        # which Redshift, MySQL, BigQuery and T-SQL reject and sqlglot mis-renders for Snowflake.
+        operand = member if row.distinct else measure_col
+        # A measure's filters scope the aggregate to matching rows (returned orders, say).
+        # CASE WHEN rather than FILTER (WHERE): aggregates skip the NULLs it yields, so it
+        # is equivalent — and portable, where FILTER is not (Redshift, MySQL, BigQuery and
+        # T-SQL reject it, and sqlglot rewrites it to invalid SQL for Snowflake).
         if measure_where:
             operand = f"CASE WHEN {measure_where} THEN {operand} END"
-        agg_sql = f"COUNT(DISTINCT {operand})" if measure.agg is Agg.COUNT else f"{measure.agg.upper()}({operand})"
+        agg_sql = f"COUNT(DISTINCT {operand})" if row.distinct else f"{row.trino.upper()}({operand})"
         return f"{prefix}{agg_sql} AS {measure.name}"
     if call.read is Read.COUNT:
         return f"{prefix}COUNT(DISTINCT {member}) AS n"
     if group_col:
-        # A members read cannot also group: the member column would be neither aggregated nor grouped.
+        # A members read cannot also group — the member column would be neither
+        # aggregated nor grouped. Ask for a count or a measure to break out by.
         return ComposeRefusal(
             RefusalReason.BAD_DEFINITION, "cannot group a members read; use a count or a measure to break out by"
         )
@@ -492,7 +551,11 @@ def _projection(
 
 
 def validate_value(param: MetricParameter, value: object) -> object | ComposeRefusal:
-    """Validate a supplied value; NUMBER returns as int/Decimal, ENUM/ENTITY pass through, other types refuse."""
+    """Validate a supplied value against its parameter and return it coerced to type.
+
+    A NUMBER comes back as an ``int``/``Decimal`` (so a wire string "0.8" renders as an
+    exact unquoted SQL number); ENUM and ENTITY values pass through, any other type is refused.
+    """
     if param.type is ParamType.NUMBER:
         num = finite_decimal(value)
         if num is None:
@@ -513,7 +576,8 @@ def validate_value(param: MetricParameter, value: object) -> object | ComposeRef
     if param.type is ParamType.ENUM and param.allowed_values and str(value) not in param.allowed_values:
         return ComposeRefusal(RefusalReason.NOT_IN_ENUM, f"{value!r} not allowed")
     if param.type not in (ParamType.ENUM, ParamType.ENTITY):
-        # An unvalidated type (TIME_WINDOW) must never reach the SQL as an unchecked literal.
+        # A type with no validation or rendering here (TIME_WINDOW) must not reach the SQL as
+        # an unchecked literal: refuse, so the question declines instead.
         return ComposeRefusal(RefusalReason.BAD_DEFINITION, f"{param.type.value} parameters are not supported")
     return value
 
@@ -541,7 +605,7 @@ def exact_literal(value: object) -> str | ComposeRefusal:
     """A number typed exactly: a fractional Decimal, or an int beyond BIGINT, as CAST('<digits>' AS DECIMAL(p, s)).
 
     Athena engine v3 reads an untyped decimal literal as DOUBLE, which rounds 0.8000000000000000001
-    to 0.8; precision and scale are the value's own, so the cast never rounds.
+    to 0.8 (ATH-1); precision and scale are the value's own, so the cast never rounds.
     """
     if isinstance(value, bool) or not isinstance(value, (int, Decimal)):
         return render_literal(value)
@@ -554,9 +618,33 @@ def exact_literal(value: object) -> str | ComposeRefusal:
     digits = format(number.copy_abs(), "f")
     whole, _, fraction = digits.partition(".")
     precision = max(len(whole.lstrip("0")) + len(fraction), 1)
-    if precision > MAX_DECIMAL_PRECISION:  # no DECIMAL holds it, so it is refused, never rounded
+    if precision > MAX_DECIMAL_PRECISION:  # no DECIMAL holds it, so it is refused, never rounded (F5-3)
         return ComposeRefusal(
             RefusalReason.UNSUPPORTED_KIND, f"a DECIMAL holds at most {MAX_DECIMAL_PRECISION} digits, not {precision}"
         )
     text = sqlglot.exp.Literal.string(("-" if number < 0 else "") + digits).sql()
     return f"CAST({text} AS DECIMAL({precision}, {len(fraction)}))"
+
+
+def _table_sql(name: str) -> str:
+    """A ``table``, ``schema.table`` or ``catalog.schema.table`` name as sqlglot renders it."""
+    *qualifiers, table = name.split(".")
+    catalog, db = [None, None, *qualifiers][-2:]
+    return sqlglot.exp.table_(table, db=db, catalog=catalog).sql()
+
+
+def too_many_digits(number: int | Decimal) -> bool:
+    """More whole digits than any DECIMAL holds, read without expanding the number (1E+1000000 is as cheap as 1)."""
+    if isinstance(number, bool):
+        return False
+    if isinstance(number, int):
+        return abs(number) >= 10**MAX_DECIMAL_PRECISION  # an int comparison, never a conversion to digits
+    return number.is_finite() and number.adjusted() >= MAX_DECIMAL_PRECISION
+
+
+def too_many_fraction_digits(number: object) -> bool:
+    """More digits after the point than any DECIMAL holds, read without writing the number out (1E-1000000)."""
+    if not isinstance(number, Decimal) or not number.is_finite():
+        return False
+    exponent = number.as_tuple().exponent
+    return isinstance(exponent, int) and -exponent > MAX_DECIMAL_PRECISION

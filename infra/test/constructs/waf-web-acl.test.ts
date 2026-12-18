@@ -15,6 +15,7 @@ const mkTemplate = (props: {
   scope: "REGIONAL" | "CLOUDFRONT";
   namePrefix: string;
   rateLimit?: number;
+  rateLimitUriPathPrefix?: string;
 }) => {
   const app = new cdk.App({
     context: { resource_prefix: DEFAULT_RESOURCE_PREFIX, env: DEFAULT_ENV },
@@ -76,6 +77,36 @@ describe("WafWebAcl", () => {
             RateBasedStatement: {
               AggregateKeyType: "IP",
               Limit: 500,
+            },
+          },
+        }),
+      ]),
+    });
+  });
+
+  it("can scope the rate rule to a URI path prefix", () => {
+    const template = mkTemplate({
+      scope: "CLOUDFRONT",
+      namePrefix: "edge",
+      rateLimit: 10,
+      rateLimitUriPathPrefix: "/waf-proof/",
+    });
+    template.hasResourceProperties("AWS::WAFv2::WebACL", {
+      Rules: Match.arrayWith([
+        Match.objectLike({
+          Name: "RateLimitPerIp",
+          Statement: {
+            RateBasedStatement: {
+              AggregateKeyType: "IP",
+              Limit: 10,
+              ScopeDownStatement: {
+                ByteMatchStatement: {
+                  FieldToMatch: { UriPath: {} },
+                  PositionalConstraint: "STARTS_WITH",
+                  SearchString: "/waf-proof/",
+                  TextTransformations: [{ Priority: 0, Type: "NONE" }],
+                },
+              },
             },
           },
         }),

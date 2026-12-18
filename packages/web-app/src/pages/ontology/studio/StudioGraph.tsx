@@ -113,6 +113,11 @@ export interface StudioGraphProps {
   onHidePreview?: () => void;
   /** Changed by the page when the room around the graph changes: the graph frames itself again. */
   frameKey?: string;
+  /**
+   * No class was asked for: the engine chose the focus view's class, and the
+   * graph says why it starts there.
+   */
+  defaultFocus?: boolean;
 }
 
 export function StudioGraph({
@@ -127,6 +132,7 @@ export function StudioGraph({
   preview = null,
   onHidePreview,
   frameKey,
+  defaultFocus = false,
 }: StudioGraphProps) {
   const { t } = useAppI18n();
   const shownGraph = preview ?? graph;
@@ -229,11 +235,23 @@ export function StudioGraph({
           <Button onClick={() => onFocus(null)}>{t("Show all classes")}</Button>
         )}
       </SpaceBetween>
+      {/* Above the limit there is no full graph: say so, and how to move. */}
+      {graph.mode === "focus" && graph.totalClasses > FULL_GRAPH_LIMIT && (
+        <Box variant="small">
+          {t(
+            "This draft has more than {limit} classes, so the graph shows one class and its neighbours. Use Find a class to move around.",
+            { limit: FULL_GRAPH_LIMIT },
+          )}
+        </Box>
+      )}
       {graph.mode === "focus" && (
         <Box variant="small">
           {focusBefore}
           <strong>{focusLabel}</strong>
-          {focusAfter} {t("Double-click a class to focus on it.")}
+          {focusAfter}{" "}
+          {defaultFocus &&
+            `${t("It starts on the class linked to the most other classes.")} `}
+          {t("Double-click a class to focus on it.")}
         </Box>
       )}
       {preview && (

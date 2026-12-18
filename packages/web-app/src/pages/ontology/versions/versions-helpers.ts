@@ -689,3 +689,55 @@ export function listNames(
         t(", and {count} more", { count: names.length - NAMES_IN_A_SENTENCE })
     : listed;
 }
+
+/** IRIs up to this long show whole in a table cell. */
+const SHORT_IRI = 40;
+
+/**
+ * The end of `iri` from its `segments`-th path or fragment segment from the
+ * last, after an ellipsis, as in "…/class/Premium-customer"; the whole IRI
+ * once it has no more. A trailing separator ends no segment. One with no
+ * separator at all (a URN, say) first shows its last characters.
+ */
+function iriEnd(iri: string, segments: number): string {
+  const end = iri.replace(/[#/]+$/, "").length;
+  const separators: number[] = [];
+  for (let i = 0; i < end; i++)
+    if (iri[i] === "/" || iri[i] === "#") separators.push(i);
+  if (segments <= separators.length) {
+    const start = separators[separators.length - segments];
+    return start > 0 ? `…${iri.slice(start)}` : iri;
+  }
+  const chars = Array.from(iri);
+  return separators.length === 0 && segments === 2 && chars.length > SHORT_IRI
+    ? `…${chars.slice(-(SHORT_IRI - 1)).join("")}`
+    : iri;
+}
+
+/**
+ * How a table shows its IRIs: a short one whole, a long one by its end, at
+ * least its last two segments, and as many more as it takes to tell it from
+ * the others (two classes' attributes of one name, for example). The table
+ * keeps the whole IRI to copy and to show on demand.
+ */
+export function shortIris(
+  iris: readonly string[],
+): ReadonlyMap<string, string> {
+  const shown = new Map<string, string>();
+  const unique = [...new Set(iris)];
+  let pending = unique.filter((iri) => iri.length > SHORT_IRI);
+  for (const iri of unique) if (iri.length <= SHORT_IRI) shown.set(iri, iri);
+  for (let segments = 2; pending.length > 0; segments++) {
+    const ends = new Map(unique.map((iri) => [iri, iriEnd(iri, segments)]));
+    const counts = new Map<string, number>();
+    for (const end of ends.values())
+      counts.set(end, (counts.get(end) ?? 0) + 1);
+    pending = pending.filter((iri) => {
+      const end = ends.get(iri) ?? iri;
+      if (end !== iri && counts.get(end) !== 1) return true;
+      shown.set(iri, end);
+      return false;
+    });
+  }
+  return shown;
+}

@@ -541,6 +541,15 @@ def build_ontology_tools(client: CoaApiClient, namespace_id: str) -> list[AgentT
         Raises:
             RuntimeError: the ingest job failed (its ``error`` says why) or the
                 poll timed out.
+            CoaApiError: COA refused the upload, e.g. 409 while an ontology
+                delete runs in the namespace (nothing was started; retry once it
+                has ended), while another upload of the same ontology runs
+                (retry once it has finished; one that stopped reads as failed
+                after six hours, and the ontology must then be deleted before
+                it is uploaded again), or while a delete of this
+                ontology has not finished (delete it again first; when
+                list_ontologies does not show it, COA runs that delete again
+                itself: upload once it has finished).
         """
         timeout_seconds = clamp(timeout_seconds, 1, _MAX_WAIT_S)
         safe_path = safe_relative_path(file_path, label="ontology file path")
@@ -707,7 +716,9 @@ def build_ontology_tools(client: CoaApiClient, namespace_id: str) -> list[AgentT
           grounded against this one (COA answers 409). The refusal names the
           induced ontologies; delete those first. Once none is
           left, deleting an uploaded ontology also deletes any proposals
-          grounded against it (listed in the preview).
+          grounded against it (listed in the preview). One already
+          ``deleting`` is not refused here: COA finishes a delete that has
+          dropped the ontology's graph, and answers 409 to one that had not.
 
         With ``apply=True`` this calls ``DeleteOntology`` and polls until the
         ontology is no longer listed (COA keeps it listed as ``deleting``
@@ -738,8 +749,10 @@ def build_ontology_tools(client: CoaApiClient, namespace_id: str) -> list[AgentT
             Dry run: ``{dryRun: True, ontology: {...}, proposalsToDelete: [...],
             datasourceIds: [...], confirmationCode, note}``. Applied:
             ``{dryRun: False, deleted: True, ontologyId, proposalsToDelete}``
-            (the proposals COA was asked to remove with it; its proposal
-            cleanup is best-effort). Refused: ``{error: "not_found" (plus
+            (the proposals COA was asked to remove with it; one of them it
+            could not delete ends the delete with a ``deleteError`` once the
+            graph and embeddings are gone, and applying again finishes it,
+            see Raises). Refused: ``{error: "not_found" (plus
             ``knownOntologyIds``) | "refused" (plus ``inducedOntologyIds``
             when induced ontologies block it) | "confirmation", errors: [...]}``
             with nothing deleted.
@@ -772,7 +785,8 @@ def build_ontology_tools(client: CoaApiClient, namespace_id: str) -> list[AgentT
                     "grounding catalog)"
                 ],
             }
-        if record.get("ontologyType") != _INDUCED:
+        # A delete already under way passed COA's check when it began: COA finishes it once its graph is gone.
+        if record.get("ontologyType") != _INDUCED and record.get("status") != _ROW_DELETING:
             induced = sorted(
                 str(_ontology_id_of(o))
                 for o in listed

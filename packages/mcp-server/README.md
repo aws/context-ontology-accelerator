@@ -64,7 +64,7 @@ as EvaluateMetrics and returns the statement EvaluateMetrics hands to its query 
 For model authoring, pass `dataSourceId` and `documents` to `validate_metric_model`, then the same arguments to
 `import_metric_model`. Each document is `{kind, key, document}`; supported kinds are dataset, relationship, entity,
 segment and metric. SQL models bind datasets to declared source tables. Graph models bind them to imported
-ontology classes, use `RDF_IRI` entity identities, and express segments as SPARQL patterns over allowed predicates.
+ontology classes, use `RDF_IRI` entity identities, and express segments as SPARQL patterns over the source's named graph.
 Read actual source schema with `describe_schema` rather than inventing identifiers. The adapters select the
 service's inline-document format and preserve its atomic import, dry-run, grant and reference checks.
 
@@ -89,9 +89,13 @@ npx @modelcontextprotocol/inspector uv run python -m coa_mcp
 The server listens on port 8000 (`SCL_MCP_PORT`), on `127.0.0.1` by default, so it cannot be reached from
 another host or from outside a Docker container. Set `SCL_MCP_HOST` to choose the address yourself. The deployed
 AgentCore container sets `SCL_MCP_HOST=0.0.0.0`, because AgentCore's ingress and authorizer sit in front of it. If
-you run the server in Docker locally with authentication on, set `SCL_MCP_HOST=0.0.0.0` inside the container and
-publish the port on loopback only (`-p 127.0.0.1:8000:8000`). With `SCL_AUTH_ENABLED=false` the server refuses to
-start unless `SCL_MCP_HOST` is a loopback address (`127.0.0.1`, `::1` or `localhost`).
+you run the server from the shared image in Docker locally with authentication on, set `SCL_MCP_MODE=true` and
+`SCL_MCP_HOST=0.0.0.0` inside the container and publish the port on loopback only (`-p 127.0.0.1:8000:8000`):
+without `SCL_MCP_MODE=true` the image starts Context Manager on 8080 instead. With `SCL_AUTH_ENABLED=false` the
+server refuses to start unless `SCL_MCP_HOST` is a loopback address (`127.0.0.1`, `::1` or `localhost`).
+
+Only those three values count: another loopback address, such as `127.0.0.2`, is refused too, so a server without
+authentication always runs with FastMCP's `Host` and `Origin` checks (DNS-rebinding protection).
 
 With `SCL_AUTH_ENABLED=false`, there is no authenticated caller. All metric tools,
 including `list_metrics`, and `describe_schema` refuse with **403** before contacting a

@@ -10,7 +10,8 @@ from unittest.mock import patch
 
 import pytest
 from botocore.exceptions import ClientError
-from coa_common.bedrock import BedrockTruncationError
+from coa_common.bedrock import DEFAULT_MODEL_ID, BedrockTruncationError
+from coa_common.bedrock_metrics import cost_for
 from coa_sources.database.pipeline.enrichment_metrics import (
     BedrockTokenUsageCounter,
     EnrichmentContext,
@@ -84,19 +85,45 @@ class TestBedrockTokenUsageCounter:
         assert counter.input_tokens == 300
         assert counter.output_tokens == 150
 
-    def test_estimated_cost_calculation(self) -> None:
-        counter = BedrockTokenUsageCounter()
-        # 1M input tokens = $1.00, 1M output tokens = $5.00
+    def test_defaults_to_the_model_the_enrichment_client_invokes(self) -> None:
+        assert BedrockTokenUsageCounter().model_id == DEFAULT_MODEL_ID
+
+    def test_us_haiku_profile_is_priced_at_the_standard_rate(self) -> None:
+        counter = BedrockTokenUsageCounter("us.anthropic.claude-haiku-4-5-20251001-v1:0")
+        # Price List, Haiku 4.5 Standard: $1.10 per 1M input, $5.50 per 1M output.
+        counter.record_call(1_000_000, 1_000_000)
+
+        assert counter.estimated_calls_cost_usd == pytest.approx(6.60)
+
+    def test_global_haiku_profile_is_priced_at_the_global_rate(self) -> None:
+        counter = BedrockTokenUsageCounter("global.anthropic.claude-haiku-4-5-20251001-v1:0")
+        # Price List, Haiku 4.5 Standard, Global: $1.00 / $5.00 per 1M.
         counter.record_call(1_000_000, 1_000_000)
 
         assert counter.estimated_calls_cost_usd == pytest.approx(6.00)
 
+    def test_a_configured_sonnet_model_is_priced_as_sonnet(self) -> None:
+        counter = BedrockTokenUsageCounter("us.anthropic.claude-sonnet-5")
+        # Price List, Sonnet 5 Standard: $2.20 / $11.00 per 1M.
+        counter.record_call(1_000_000, 1_000_000)
+
+        assert counter.estimated_calls_cost_usd == pytest.approx(13.20)
+
     def test_estimated_cost_small_usage(self) -> None:
-        counter = BedrockTokenUsageCounter()
+        counter = BedrockTokenUsageCounter("us.anthropic.claude-haiku-4-5-20251001-v1:0")
         counter.record_call(1000, 500)
 
-        # 1000 * 1.00/1M + 500 * 5.00/1M = 0.001 + 0.0025 = 0.0035
-        assert counter.estimated_calls_cost_usd == pytest.approx(0.0035)
+        # 1000 * 1.10/1M + 500 * 5.50/1M = 0.0011 + 0.00275 = 0.00385
+        assert counter.estimated_calls_cost_usd == pytest.approx(0.00385)
+
+    def test_matches_the_induction_cost_table(self) -> None:
+        counter = BedrockTokenUsageCounter("jp.anthropic.claude-haiku-4-5-20251001-v1:0")
+        counter.record_call(1234, 567)
+        counter.record_call(89, 10)
+
+        assert counter.estimated_calls_cost_usd == pytest.approx(
+            cost_for("jp.anthropic.claude-haiku-4-5-20251001-v1:0", 1323, 577)
+        )
 
 
 class TestClassifyBedrockError:
@@ -237,16 +264,19 @@ class TestEnrichmentMetricEmitter:
     @patch("coa_sources.database.pipeline.enrichment_metrics.emit_metric")
     def test_emit_enrichment_estimated_cost(self, mock_emit) -> None:
         emitter = self._make_emitter()
+        # An explicit model keeps the test independent of BEDROCK_CHAT_MODEL_ID, which sets
+        # DEFAULT_MODEL_ID at import (test_defaults_to_the_model_the_enrichment_client_invokes covers that wiring).
+        emitter._token_counter.model_id = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
         emitter.emit_bedrock_invocation_metrics(stage="Pass1", latency_ms=100.0, input_tokens=1000, output_tokens=500)
 
         mock_emit.reset_mock()
         emitter.emit_enrichment_estimated_cost()
 
-        # 1000 * 1.00/1M + 500 * 5.00/1M = 0.001 + 0.0025 = 0.0035
+        # Haiku 4.5 Standard: $1.10 per 1M input and $5.50 per 1M output tokens.
         mock_emit.assert_called_once()
         args = mock_emit.call_args[0]
         assert args[0] == "EnrichmentEstimatedCostUsd"
-        assert args[1] == pytest.approx(0.0035)
+        assert args[1] == pytest.approx(1000 * 1.10e-6 + 500 * 5.50e-6)
 
     @patch("coa_sources.database.pipeline.enrichment_metrics.emit_metric")
     def test_emit_enrichment_estimated_cost_zero_when_no_invocations(self, mock_emit) -> None:

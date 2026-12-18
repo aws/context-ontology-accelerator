@@ -73,11 +73,7 @@ def test_untouched_catalog_roundtrip_preserves_complete_admitted_state(tmp_path:
 
     assert restored.metrics == catalog.metrics
     assert restored.payload == catalog.payload
-    assert (restored.source_id, restored.graph, restored.predicates) == (
-        catalog.source_id,
-        catalog.graph,
-        catalog.predicates,
-    )
+    assert (restored.source_id, restored.graph) == (catalog.source_id, catalog.graph)
     envelope = dict(catalog.envelope)
     restored_envelope = dict(restored.envelope)
     envelope["custom_extensions"] = canonical_json(catalog.payload)

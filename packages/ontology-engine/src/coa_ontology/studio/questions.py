@@ -6,7 +6,11 @@ A question is a row ``STUDIOCQ#{questionId}`` under ``NAMESPACE#{ns}``, so every
 namespace shares the questions and the namespace purge removes them. The client mints the id.
 ``lastCheck`` holds the latest verdict of the assistant: the proposal and revision it checked, the
 status (``answerable``, ``expressible`` or ``not_expressible``), the query it ran, a sample of the
-rows and its explanation. Changing a question's text clears it, since the verdict was about the old text.
+rows and its explanation, and for a ``not_expressible`` one the change set its turn proposed to make the
+question expressible (``changeSetId``). Changing a question's text clears it, since the verdict was about
+the old text.
+It also records whether the turn that checked it hid the governed metrics (``metricsHidden``): a request
+that hides them reads the query, explanation and sample of no other check (:func:`_check_view`).
 """
 
 from __future__ import annotations
@@ -18,7 +22,7 @@ from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 from coa_common import validate_namespace_name
 
-from coa_ontology import dynamo_store
+from coa_ontology import dynamo_store, governed_visibility
 from coa_ontology.studio import draft as store
 
 SK_PREFIX = "STUDIOCQ#"
@@ -79,13 +83,29 @@ def _key(namespace: str, question_id: str) -> dict[str, str]:
     return {"PK": dynamo_store._namespace_pk(namespace), "SK": SK_PREFIX + check_id(question_id)}
 
 
+def _check_view(check: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The latest check as this request may read it: the assistant's query and explanation may be withheld.
+
+    A request that hides the governed metrics gets them only from a check whose turn hid them too
+    (``governed_visibility.withheld``); otherwise both are None and the sample empty, as the query's
+    literals come back in its rows, with ``withheld`` when the check held any of them.
+    """
+    if check is None:
+        return None
+    shown = {k: v for k, v in check.items() if k != "metricsHidden"}
+    written = any(check.get(k) for k in ("query", "explanation", "sample"))
+    if written and governed_visibility.withheld(check.get("metricsHidden")):
+        shown.update(query=None, explanation=None, sample=[], withheld=True)
+    return shown
+
+
 def _shape(item: dict[str, Any]) -> dict[str, Any]:
     item = store._plain(item)
     return {
         "questionId": item["SK"][len(SK_PREFIX) :],
         "text": item["text"],
         "expectation": item.get("expectation"),
-        "lastCheck": item.get("lastCheck"),
+        "lastCheck": _check_view(item.get("lastCheck")),
         "createdAt": item.get("createdAt"),
         "updatedAt": item.get("updatedAt"),
         "updatedBy": item.get("updatedBy"),
@@ -123,6 +143,25 @@ def list_questions(namespace: str, *, limit: int, after: tuple[str, str] | None 
         ordered = [q for q in ordered if _order(q) > after]
     page = ordered[:limit]
     return {"questions": page, "next": _order(page[-1]) if len(ordered) > limit else None}
+
+
+_COVERAGE_KEYS = {"answerable": "answerable", "expressible": "expressible", "not_expressible": "notExpressible"}
+
+
+def coverage(namespace: str, proposal_id: str) -> dict[str, int]:
+    """How the namespace's questions stand on ``proposal_id``'s draft, by the latest check of each.
+
+    A question whose latest check ran on another proposal's draft, or that has none, is ``unchecked``.
+    """
+    counts = {"total": 0, "answerable": 0, "expressible": 0, "notExpressible": 0, "unchecked": 0}
+    for item in _items(namespace):
+        check = item.get("lastCheck")
+        counts["total"] += 1
+        if isinstance(check, dict) and check.get("proposalId") == proposal_id:
+            counts[_COVERAGE_KEYS[check["status"]]] += 1
+        else:
+            counts["unchecked"] += 1
+    return counts
 
 
 def get_question(namespace: str, question_id: str) -> dict[str, Any]:
@@ -200,9 +239,15 @@ def record_check(
     row_count: int,
     rows: list[list[Any]],
     explanation: str | None = None,
+    truncated: bool = False,
+    change_set_id: str | None = None,
     checked_text: str,
 ) -> dict[str, Any]:
     """Store the verdict of a check as the question's ``lastCheck``, if its text is still ``checked_text``.
+
+    ``truncated``: the query matched more rows than a query returns, so ``row_count`` is that cap; the
+    check keeps ``truncated`` only then. ``change_set_id``: the change set the check's turn proposed to
+    make the question expressible, kept as ``changeSetId`` (see :func:`link_change_set`).
 
     :class:`QuestionNotFound` if the question is gone, :class:`QuestionChanged` if its text changed:
     the verdict was about the old text.
@@ -218,7 +263,12 @@ def record_check(
         "sample": _sample(rows),
         "explanation": explanation,
         "checkedAt": store._now(),
+        "metricsHidden": governed_visibility.hidden(),  # recorded on the turn's thread, which keeps its mark
     }
+    if truncated:
+        last["truncated"] = True
+    if change_set_id:
+        last["changeSetId"] = change_set_id
     try:
         item = dynamo_store._get_table().update_item(
             Key=_key(namespace, question_id),
@@ -234,3 +284,23 @@ def record_check(
         get_question(namespace, question_id)  # QuestionNotFound when it is gone
         raise QuestionChanged("The question changed while it was checked; check it again") from e
     return _shape(item)
+
+
+def link_change_set(namespace: str, question_id: str, *, proposal_id: str, checked_at: str, change_set_id: str) -> bool:
+    """Keep ``change_set_id`` as the change set that the question's latest check suggests (``changeSetId``).
+
+    Only while ``lastCheck`` is still the check of ``proposal_id`` made at ``checked_at``: a later check, an
+    edit of the text or a deletion leaves the question as it is, and the answer is False.
+    """
+    try:
+        dynamo_store._get_table().update_item(
+            Key=_key(namespace, question_id),
+            UpdateExpression="SET lastCheck.changeSetId = :cs",
+            ConditionExpression="attribute_exists(PK) AND lastCheck.checkedAt = :at AND lastCheck.proposalId = :p",
+            ExpressionAttributeValues={":cs": change_set_id, ":at": checked_at, ":p": proposal_id},
+        )
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            raise
+        return False
+    return True

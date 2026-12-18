@@ -8,12 +8,15 @@ through the local API on the affinity demo, and each must answer what plain Pyth
 The plain-language front end's bodies (``resolve`` on dev and hand prompts) must answer the same oracle whenever
 every segment they name is one the demo declares; otherwise they may be refused for that, but never for their
 wire shape. The fixtures record their client heads; ``fixtures/client_contract/check_fresh.sh`` rebuilds them from
-the clients' current heads and fails on drift. See its PROVENANCE.md.
+the clients' current heads and fails on drift, run here and by the gate. See its PROVENANCE.md.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
 import urllib.error
 import urllib.request
 from decimal import Decimal
@@ -22,21 +25,31 @@ from typing import Any
 
 import pytest
 
-from .test_local_api import AFFINITY_NS, ORIGIN, tv_and_affinity  # noqa: F401  (the served demos)
+from .client_contract_repos import client_repos
+from .test_local_api import AFFINITY, AFFINITY_NS, ORIGIN, tv_and_affinity  # noqa: F401  (the served demos)
 
 pytestmark = [
     pytest.mark.unit,
 ]
 
 CONTRACT = Path(__file__).resolve().parent / "fixtures" / "client_contract"
-DATA_JSON = Path(__file__).resolve().parents[4] / "packages/metric-graph/tests/fixtures/affinity/data.json"
-if not DATA_JSON.exists():
-    pytest.skip(f"{DATA_JSON} is not in the public mirror", allow_module_level=True)
 PANEL: dict[str, str] = json.loads((CONTRACT / "demo_ui.json").read_text())["bodies"]
 FRONT_END: dict[str, dict[str, Any]] = json.loads((CONTRACT / "nl_frontend.json").read_text())["bodies"]
 DECLARED = {s["segmentId"] for s in json.loads((CONTRACT / "panel_catalog.json").read_text())["segments"]}
-DATA: dict[str, Any] = json.loads(DATA_JSON.read_text())
+DATA: dict[str, Any] = json.loads((AFFINITY / "data.json").read_text())
 WIRE_SHAPE_CODES = {"not_in_enum", "invalid_type", "undeclared_field", "invalid_shape"}
+
+CLIENT_REPOS = client_repos(os.environ)  # DEMO_UI_REPO, NL_FRONTEND_REPO: the checkouts check_fresh.sh reads
+
+
+@pytest.mark.skipif(
+    shutil.which("node") is None or CLIENT_REPOS is None or not all((r / ".git").exists() for r in CLIENT_REPOS),
+    reason="set DEMO_UI_REPO and NL_FRONTEND_REPO to the client checkouts (and have node) to check freshness",
+)
+def test_the_fixtures_are_what_the_client_heads_build() -> None:
+    """Drift between the frozen bodies and the clients' heads fails the suite itself."""
+    run = subprocess.run(["bash", str(CONTRACT / "check_fresh.sh"), str(CONTRACT)], capture_output=True, text=True)
+    assert run.returncode == 0, run.stdout + run.stderr
 
 
 def _post(base: str, raw: str) -> tuple[int, Any]:
@@ -84,7 +97,7 @@ def _observed(answer: dict[str, Any], expected: dict[str, Any]) -> dict[str, Any
         observed["members"] = sorted(m["value"] for m in answer["members"])
     if "groups" in expected and isinstance(answer.get("groups"), list):
         observed["groups"] = {
-            g["key"]["households.dma"] if isinstance(g["key"], dict) else g["key"]: g["value"] for g in answer["groups"]
+            g["key"]["housemates.dma"] if isinstance(g["key"], dict) else g["key"]: g["value"] for g in answer["groups"]
         }
     return observed
 
@@ -122,7 +135,7 @@ def test_an_unreadable_segment_logic_is_a_typed_answer_over_http(tv_and_affinity
     assert (status, answer["status"], answer["code"], answer["answerExecutions"]) == (200, "refused", code, 0)
 
 
-LAKESIDE = {"field": "households.dma", "op": "eq", "value": "Lakeside"}
+LAKESIDE = {"field": "housemates.dma", "op": "eq", "value": "Lakeside"}
 
 
 @pytest.mark.parametrize(
@@ -131,7 +144,7 @@ LAKESIDE = {"field": "households.dma", "op": "eq", "value": "Lakeside"}
 def test_the_new_filter_form_answers_as_the_legacy_form_over_http(tv_and_affinity: str, read: dict[str, Any]) -> None:  # noqa: F811
     """The filter contract: {dimension, operator, values} with one value answers exactly as {field, op, value}."""
     base = {k: v for k, v in json.loads(PANEL["2_one_condition"]).items() if k not in ("read", "maxMembers", "metrics")}
-    new = {"dimension": "households.dma", "operator": "equals", "values": ["Lakeside"]}
+    new = {"dimension": "housemates.dma", "operator": "equals", "values": ["Lakeside"]}
     legacy_status, legacy = _post(tv_and_affinity, json.dumps({**base, **read, "filters": [LAKESIDE]}))
     new_status, answer = _post(tv_and_affinity, json.dumps({**base, **read, "filters": [new]}))
     legacy.pop("query", None), answer.pop("query", None)
@@ -142,9 +155,9 @@ def test_the_new_filter_form_answers_as_the_legacy_form_over_http(tv_and_affinit
     strict=True, raises=AssertionError, reason="graph serves no filter on a member count yet (graph slices A-C)"
 )
 def test_the_new_filter_form_answers_like_the_legacy_form_over_http(tv_and_affinity: str) -> None:  # noqa: F811
-    """Both forms of one filter must give the same ANSWER, not only the same refusal."""
+    """m-1: both forms of one filter must give the same ANSWER, not only the same refusal."""
     base = {k: v for k, v in json.loads(PANEL["2_one_condition"]).items() if k not in ("read", "maxMembers")}
-    new = {"dimension": "households.dma", "operator": "equals", "values": ["Lakeside"]}
+    new = {"dimension": "housemates.dma", "operator": "equals", "values": ["Lakeside"]}
     _, legacy = _post(tv_and_affinity, json.dumps({**base, "metrics": ["member_count"], "filters": [LAKESIDE]}))
     _, answer = _post(tv_and_affinity, json.dumps({**base, "metrics": ["member_count"], "filters": [new]}))
     expected = _expected({**base, "metrics": ["member_count"]}, dma="Lakeside")
@@ -154,8 +167,8 @@ def test_the_new_filter_form_answers_like_the_legacy_form_over_http(tv_and_affin
 @pytest.mark.parametrize(
     ("filters", "segments", "code"),
     [
-        ([{"dimension": "households.dma", "operator": "equals", "values": []}], True, "invalid_shape"),
-        ([{"dimension": "households.dma", "operator": "EQUALS", "values": ["Lakeside"]}], True, "not_in_enum"),
+        ([{"dimension": "housemates.dma", "operator": "equals", "values": []}], True, "invalid_shape"),
+        ([{"dimension": "housemates.dma", "operator": "EQUALS", "values": ["Lakeside"]}], True, "not_in_enum"),
         ([{"dimension": "scores.score", "operator": "gt", "values": [0.5]}], False, "undeclared_filter"),
     ],
     ids=["empty", "upper-case", "unknown-field-check-order-step-2"],
@@ -173,5 +186,5 @@ def test_the_new_filter_forms_refuse_typed_over_http(
 
 
 def test_the_exclusion_step_answers_three() -> None:
-    """The demo's step 5 (YouTube above 0.8, not YouTube TV above 0.5) is 3 households in data.json."""
+    """The demo's step 5 (YouTube above 0.8, not YouTube TV above 0.5) is 3 housemates in data.json."""
     assert _expected(json.loads(PANEL["5_exclusion"])) == {"status": "ok", "value": 3}

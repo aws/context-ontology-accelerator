@@ -23,7 +23,7 @@ from coa_metrics.api import evaluate_metrics
 from coa_serve.tier2.cedar_authorizer import NullCedarAuthorizer
 from coa_serve.tier2.sql_firewall import SQLFirewall
 
-from .test_evaluate_metrics_graph import SOCCER_MOMS_INTO_JAZZ, _demo, declare_member
+from .test_evaluate_metrics_graph import SOCCER_FANS_INTO_JAZZ, _demo, declare_member
 from .test_evaluate_metrics_handler import CALL, CELLS, PG_ITEM, ROUTE, _Executor, _governed, _Sources
 from .test_evaluate_metrics_no_fallback import ENTRY_POINTS, _recorder
 from .test_governed_store import neptune  # noqa: F401  (the local SPARQL engine fixture)
@@ -90,7 +90,7 @@ def _graph(tmp_path: Path, call: dict[str, Any], runtime: _Runtime, sources: _Co
     with (
         patch.dict("os.environ", env, clear=False),
         patch.object(evaluate_metrics, "_sources_registry", return_value=sources),
-        patch("coa_metrics.api.graph_source._runtime", return_value=runtime),
+        patch("coa_metrics.api.graph_demo._runtime", return_value=runtime),
     ):
         response = evaluate_metrics.handler(event, None)
     body: dict[str, Any] = json.loads(response["body"])
@@ -131,7 +131,7 @@ def test_graph_configuration_stage_refusal_counts(tmp_path: Path, fallbacks: lis
     declare_member()
     sources = _CountingSources({"G1": GRAPH_ITEM})
     runtime = _Runtime({"status": "ok", "value": 2, "query": "SELECT 2"})
-    body = _graph(tmp_path, {**SOCCER_MOMS_INTO_JAZZ, "entity": "nobody"}, runtime, sources)
+    body = _graph(tmp_path, {**SOCCER_FANS_INTO_JAZZ, "entity": "nobody"}, runtime, sources)
     assert (body["status"], body["code"]) == ("refused", "incompatible_member")
     counters = _counters(body, runtime.executions, sources, fallbacks)
     assert counters == {"answerExecutions": 0, "executed": 0, "fallbacks": 0, "lookups": 1}
@@ -142,7 +142,7 @@ def test_graph_composition_stage_refusal_counts(tmp_path: Path, fallbacks: list[
     declare_member()
     sources = _CountingSources({"G1": GRAPH_ITEM})
     runtime = _Runtime({"status": "refused", "code": "unknown_metric", "stage": "compilation"})
-    body = _graph(tmp_path, {**SOCCER_MOMS_INTO_JAZZ, "segments": [{"segment": "nope"}]}, runtime, sources)
+    body = _graph(tmp_path, {**SOCCER_FANS_INTO_JAZZ, "segments": [{"segment": "nope"}]}, runtime, sources)
     assert (body["status"], body["code"]) == ("refused", "unknown_metric")
     counters = _counters(body, runtime.executions, sources, fallbacks)
     assert counters == {"answerExecutions": 0, "executed": 0, "fallbacks": 0, "lookups": 1}

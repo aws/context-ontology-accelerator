@@ -4,7 +4,7 @@
 """One logical catalog, backed once by SQL and once by SPARQL, answers the same JSON the same way.
 
 The affinity catalog is the graph fixture's (governed documents plus its RDF data) and its SQL twin from the
-boundary tests (the same households and scores in an in-memory SQL engine). Each body is sent unchanged to
+boundary tests (the same housemates and scores in an in-memory SQL engine). Each body is sent unchanged to
 both; both are admitted alike, and both answers have the same field names, types and members.
 """
 
@@ -32,13 +32,13 @@ pytestmark = [
 YOUTUBE = {"segment": "appAffinity", "params": {"app": f"{ID}app/youtube", "minScore": 0.5}}
 CHATGPT_AD = {"segment": "brandAffinity", "params": {"brand": f"{ID}brand/chatgpt_ad", "minScore": 0.0}}
 BODIES: dict[str, dict[str, Any]] = {
-    "count": {"entity": "household", "segments": [YOUTUBE], "read": "count"},
-    "members": {"entity": "household", "segments": [YOUTUBE], "read": "members", "maxMembers": 40},
-    "and": {"entity": "household", "segments": [YOUTUBE, CHATGPT_AD], "segmentLogic": "AND", "read": "count"},
-    "or": {"entity": "household", "segments": [YOUTUBE, CHATGPT_AD], "segmentLogic": "OR", "read": "count"},
-    "unknown_segment": {"entity": "household", "segments": [{"segment": "nope"}], "read": "count"},
+    "count": {"entity": "housemate", "segments": [YOUTUBE], "read": "count"},
+    "members": {"entity": "housemate", "segments": [YOUTUBE], "read": "members", "maxMembers": 40},
+    "and": {"entity": "housemate", "segments": [YOUTUBE, CHATGPT_AD], "segmentLogic": "AND", "read": "count"},
+    "or": {"entity": "housemate", "segments": [YOUTUBE, CHATGPT_AD], "segmentLogic": "OR", "read": "count"},
+    "unknown_segment": {"entity": "housemate", "segments": [{"segment": "nope"}], "read": "count"},
     "unknown_entity": {"entity": "nope", "segments": [YOUTUBE], "read": "count"},
-    "bad_logic": {"entity": "household", "segments": [YOUTUBE, CHATGPT_AD], "segmentLogic": "and", "read": "count"},
+    "bad_logic": {"entity": "housemate", "segments": [YOUTUBE, CHATGPT_AD], "segmentLogic": "and", "read": "count"},
 }
 
 

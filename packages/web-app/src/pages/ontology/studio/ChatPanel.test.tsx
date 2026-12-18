@@ -185,6 +185,9 @@ const HOW_TO_START =
   "No messages yet. Ask about the draft or ask for a change, for example “Add a parent class Party to Customer.”";
 /** The empty conversation where no message can be sent. */
 const NO_MESSAGES = "No messages were sent on this draft.";
+/** What stands in for a text the caller's grant may not read. */
+const WITHHELD =
+  "Hidden because it may name governed metrics that your role cannot see.";
 /** The line above the conversation, whatever it holds. */
 const ABOUT_CHAT =
   "Ask questions about the draft or ask for changes. The assistant suggests changes as a change set; nothing changes until you choose Apply.";
@@ -218,6 +221,35 @@ describe("ChatPanel", () => {
     expect(screen.getByText("Steps (3)")).toBeTruthy();
     expect(await screen.findByText("Contracts name suppliers")).toBeTruthy();
     expect(studio.listStudioEvents).toHaveBeenCalledWith(api, "ns", "p-1", 0);
+  });
+
+  it("brings the change set a question's check suggested into view and focuses it, once the conversation is on screen", async () => {
+    studio.listStudioEvents.mockResolvedValue(
+      events([ASK, ...LOOK, PROPOSED, ANSWER, ENDED], "completed"),
+    );
+    studio.listStudioChangeSets.mockResolvedValue({
+      revision: 2,
+      changeSets: [CS],
+    });
+    const scrolled: Element[] = [];
+    const original = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = function (this: Element) {
+      scrolled.push(this);
+    };
+    onTestFinished(() => {
+      Element.prototype.scrollIntoView = original;
+    });
+    const onChangeSetShown = vi.fn();
+    render(
+      <ChatPanel {...props({ shownChangeSet: "cs-1", onChangeSetShown })} />,
+    );
+    expect(await screen.findByText("Contracts name suppliers")).toBeTruthy();
+    await waitFor(() => expect(onChangeSetShown).toHaveBeenCalledTimes(1));
+    const card = document.querySelector('[data-change-set="cs-1"]');
+    expect(card).not.toBeNull();
+    expect(document.activeElement).toBe(card);
+    expect(scrolled).toEqual([card]);
+    expect(card?.textContent).toContain("Contracts name suppliers");
   });
 
   it("reads every page of the past events", async () => {
@@ -401,7 +433,9 @@ describe("ChatPanel", () => {
       />,
     );
     expect(await screen.findByText(HOW_TO_START)).toBeTruthy();
-    expect(screen.getByText("Sent with: Party")).toBeTruthy();
+    expect(
+      screen.getByText("Context: Party (selected in the graph)"),
+    ).toBeTruthy();
     studio.sendStudioMessage.mockResolvedValue({ turnId: T1, seq: 1 });
     studio.listStudioEvents.mockResolvedValueOnce(events([ASK], "running"));
     const box = screen.getByLabelText("Message to the assistant");
@@ -424,6 +458,73 @@ describe("ChatPanel", () => {
       (screen.getByRole("button", { name: "Send" }) as HTMLButtonElement)
         .disabled,
     ).toBe(true);
+  });
+
+  it("sends without the selection once its context is removed, until the selection changes", async () => {
+    studio.listStudioEvents.mockResolvedValue(events([], null));
+    studio.sendStudioMessage.mockResolvedValue({ turnId: T1, seq: 1 });
+    const party = [{ iri: "http://e/o#Party", label: "Party" }];
+    const { rerender } = render(<ChatPanel {...props({ selection: party })} />);
+    await screen.findByText("Context: Party (selected in the graph)");
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Remove the selected terms from the message",
+      }),
+    );
+    expect(screen.queryByText(/^Context: /)).toBeNull();
+    // The button took itself away: focus goes on to the message box.
+    expect(document.activeElement).toBe(
+      screen.getByLabelText("Message to the assistant"),
+    );
+    fireEvent.change(screen.getByLabelText("Message to the assistant"), {
+      target: { value: "Add a Supplier class" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() =>
+      expect(studio.sendStudioMessage).toHaveBeenCalledWith(
+        api,
+        "ns",
+        "p-1",
+        "Add a Supplier class",
+        [],
+      ),
+    );
+
+    rerender(
+      <ChatPanel
+        {...props({
+          selection: [{ iri: "http://e/o#Customer", label: "Customer" }],
+        })}
+      />,
+    );
+    expect(
+      screen.getByText("Context: Customer (selected in the graph)"),
+    ).toBeTruthy();
+    // A return to the selection left out brings it back too.
+    rerender(<ChatPanel {...props({ selection: party })} />);
+    expect(
+      screen.getByText("Context: Party (selected in the graph)"),
+    ).toBeTruthy();
+  });
+
+  it("turns off removing the context where the role may not send", async () => {
+    studio.listStudioEvents.mockResolvedValue(events([], null));
+    const deniedReason = "Your role on this namespace does not allow this.";
+    render(
+      <ChatPanel
+        {...props({
+          editable: false,
+          deniedReason,
+          selection: [{ iri: "http://e/o#Party", label: "Party" }],
+        })}
+      />,
+    );
+    await screen.findByText("Context: Party (selected in the graph)");
+    const remove = screen.getByRole("button", {
+      name: "Remove the selected terms from the message",
+    });
+    expect(remove.getAttribute("aria-disabled")).toBe("true");
+    expect(remove).toHaveAccessibleDescription(deniedReason);
   });
 
   it("says when another turn is still running", async () => {
@@ -680,7 +781,7 @@ describe("ChatPanel", () => {
     }));
     render(<ChatPanel {...props({ selection })} />);
     expect(
-      await screen.findByText(/\(the first 20 of 22 selected\)/),
+      await screen.findByText(/\(the first 20 of 22 selected in the graph\)/),
     ).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Message to the assistant"), {
       target: { value: "Review these" },
@@ -830,7 +931,9 @@ describe("ChatPanel", () => {
     });
     render(<ChatPanel {...props({ editable: false, readOnly: true })} />);
     expect(await screen.findByText("Added class Supplier")).toBeTruthy();
-    expect(screen.getByText("Pending")).toBeTruthy();
+    // The draft can no longer change: a pending change set was never applied.
+    expect(screen.getByText("Not applied")).toBeTruthy();
+    expect(screen.queryByText("Pending")).toBeNull();
     expect(screen.queryByRole("button", { name: "Apply all" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Discard" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Show on graph" })).toBeNull();
@@ -877,6 +980,30 @@ describe("ChatPanel", () => {
     });
   });
 
+  it("shows the questions the assistant suggested, each with Add", async () => {
+    const suggested: StudioChatEvent = {
+      seq: 2,
+      turnId: T1,
+      at: null,
+      type: "question_suggestions",
+      questions: [
+        { text: "Which customers placed an order?", expectation: "Names" },
+        { text: "What is the total of each order?" },
+      ],
+    };
+    studio.listStudioEvents.mockResolvedValue(
+      events([ASK, suggested, ANSWER, ENDED], "completed"),
+    );
+    render(<ChatPanel {...props()} />);
+    expect(await screen.findByText("Suggested questions")).toBeTruthy();
+    expect(
+      screen.getByRole("button", {
+        name: 'Add question "Which customers placed an order?"',
+      }),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add all" })).toBeTruthy();
+  });
+
   it("shows the start of each query the assistant ran, so two with as many rows can be told apart", async () => {
     const induced =
       "PREFIX ex: <http://e/o#>\nSELECT ?c WHERE {\n  ?c a ex:Customer\n}";
@@ -918,6 +1045,42 @@ describe("ChatPanel", () => {
       target: "draft",
       query: documents,
     });
+  });
+
+  it("says why it shows no text of a turn that may name governed metrics the caller cannot see", async () => {
+    const withheld: StudioChatEvent[] = [
+      { ...ASK, text: "", withheld: true },
+      { ...LOOK[0], text: "", withheld: true },
+      { ...LOOK[1], input: "", withheld: true },
+      { ...LOOK[2], summary: "", withheld: true },
+      {
+        seq: 5,
+        turnId: T1,
+        at: null,
+        type: "query",
+        language: "sparql",
+        target: "draft",
+        query: "",
+        rowCount: 2,
+        withheld: true,
+      },
+      { ...ANSWER, text: "", withheld: true },
+      ENDED,
+    ];
+    studio.listStudioEvents.mockResolvedValue(events(withheld, "completed"));
+    render(<ChatPanel {...props({ onOpenQuery: vi.fn() })} />);
+    expect(await screen.findByText("Ran a SPARQL query: 2 rows")).toBeTruthy();
+    expect(screen.getByText("Party")).toBeTruthy(); // the terms sent with it are the draft's
+    expect(
+      screen.queryByRole("button", { name: "Open in Query console" }),
+    ).toBeNull();
+    fireEvent.click(screen.getByText("Steps (3)"));
+    // The message, the assistant's text while it worked, the tool's input and its result, and the answer.
+    expect(screen.getAllByText(WITHHELD)).toHaveLength(5);
+    // The tool call keeps its tool's name, and says its input is hidden rather than showing none.
+    expect(screen.getByText("find_terms").parentElement?.textContent).toBe(
+      `find_terms ${WITHHELD}`,
+    );
   });
 
   it("writes the line of a change set it has not read in the user's language", async () => {

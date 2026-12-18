@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import contextlib
+import logging
+from collections.abc import Callable, Iterator
+from typing import Any
 from unittest.mock import patch
 
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, EndpointConnectionError
 from coa_common.constants import IMPORT_VOCAB_URI
 from coa_ontology import dynamo_store, proposals
 from coa_ontology.studio import draft as store
 from coa_ontology.studio.ops import parse_nt
 from coa_ontology.versions import publish, snapshot
+from fastapi import HTTPException
 from rdflib import OWL, RDF, URIRef
 
 from .studio_fakes import (
@@ -435,6 +439,139 @@ def test_a_retried_commit_that_had_already_landed_is_not_a_conflict_when_reads_l
     with lagging_reads(versions_aws.table), _first_update_reported_lost(versions_aws.table):
         _commit(0, n)
     assert stored_state().revision == n
+
+
+@contextlib.contextmanager
+def _first_update_held(table: Any, meanwhile: Callable[[], Any] | None = None) -> Iterator[list[dict[str, Any]]]:
+    """The first ``update_item`` meets a transaction that holds its row (a designer's first message checks the
+    proposal's row in one, a proposal's deletion deletes it in one), and DynamoDB refuses it; the next goes through.
+    ``meanwhile`` is what that transaction did, done before the refusal."""
+    real_update, calls = table.update_item, []
+
+    def held_once(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        if len(calls) == 1:
+            if meanwhile is not None:
+                meanwhile()
+            raise ClientError({"Error": {"Code": "TransactionConflictException", "Message": "busy"}}, "UpdateItem")
+        return real_update(**kwargs)
+
+    with patch.object(table, "update_item", side_effect=held_once), patch.object(dynamo_store, "_sleep"):
+        yield calls
+
+
+def test_commit_tries_again_while_a_transaction_holds_the_proposal_row(versions_aws: Any) -> None:
+    opened_draft()
+    n = _claim()
+    with _first_update_held(versions_aws.table) as calls:
+        _commit(0, n)
+    assert len(calls) == 2 and calls[0] == calls[1]  # sent again with its condition
+    assert stored_state().revision == n
+
+
+def test_open_tries_again_while_a_transaction_holds_the_proposal_row(versions_aws: Any) -> None:
+    publish_base()
+    seed_proposal()
+    with _first_update_held(versions_aws.table) as calls:
+        state = store.open_draft(NS, "p-1", "alice")
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert stored_state() == state
+
+
+def test_update_proposal_tries_again_while_a_transaction_holds_the_proposal_row(versions_aws: Any) -> None:
+    seed_proposal()
+    with _first_update_held(versions_aws.table) as calls:
+        dynamo_store.update_proposal("p-1", namespace=NS, status="accepted", expected_status="pending")
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert stored_row()["status"] == "accepted"
+
+
+def _partition(proposal_id: str = "p-1") -> list[str]:
+    """The sort keys left in the proposal's partition."""
+    items = dynamo_store._get_table().query(
+        KeyConditionExpression="PK = :pk",
+        ExpressionAttributeValues={":pk": dynamo_store._proposal_pk(NS, proposal_id)},
+        ConsistentRead=True,
+    )["Items"]
+    return sorted(i["SK"] for i in items)
+
+
+def _deleted() -> None:
+    dynamo_store.delete_proposal(NS, "p-1")
+
+
+def test_update_proposal_held_by_the_proposal_s_deletion_does_not_make_the_row_again(versions_aws: Any) -> None:
+    """The write met the transaction that deleted the proposal: sent again, it fails its condition rather than
+    leave a row with only the fields it sets."""
+    seed_proposal()
+    with (
+        _first_update_held(versions_aws.table, meanwhile=_deleted) as calls,
+        pytest.raises(ClientError) as raised,
+    ):
+        dynamo_store.update_proposal("p-1", namespace=NS, status="rejected", reject_reason="Not this one")
+    assert len(calls) == 2
+    assert raised.value.response["Error"]["Code"] == "ConditionalCheckFailedException"
+    assert _partition() == []
+
+
+def test_reject_of_a_proposal_deleted_meanwhile_says_it_is_not_found(versions_aws: Any) -> None:
+    seed_proposal()
+    with _first_update_held(versions_aws.table, meanwhile=_deleted):
+        rejected = proposals.reject_proposals(proposals.RejectRequest(proposal_ids=["p-1"], reason="no"), namespace=NS)
+    assert rejected == [{"proposal_id": "p-1", "error": "not found"}]
+    assert _partition() == []
+
+
+def test_cancel_of_a_proposal_deleted_meanwhile_is_not_found(versions_aws: Any) -> None:
+    seed_proposal()
+    with _first_update_held(versions_aws.table, meanwhile=_deleted), pytest.raises(HTTPException) as raised:
+        proposals.cancel_proposal("p-1", namespace=NS)
+    assert raised.value.status_code == 404
+    assert _partition() == []
+
+
+def test_commit_held_by_the_proposal_s_deletion_finds_it_gone(versions_aws: Any) -> None:
+    opened_draft()
+    n = _claim()
+    with _first_update_held(versions_aws.table, meanwhile=_deleted), pytest.raises(store.ProposalNotFound):
+        _commit(0, n)
+    assert _partition() == []
+
+
+def test_open_held_by_the_proposal_s_deletion_finds_it_gone(versions_aws: Any) -> None:
+    publish_base()
+    seed_proposal()
+    with _first_update_held(versions_aws.table, meanwhile=_deleted), pytest.raises(store.ProposalNotFound):
+        store.open_draft(NS, "p-1", "alice")
+    assert _partition() == []
+
+
+def test_a_failed_accept_of_a_proposal_deleted_meanwhile_records_nothing(
+    versions_aws: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Its row is gone, not accepted: nothing is written, and the log says so."""
+    with caplog.at_level(logging.WARNING, logger="proposals.accept"):
+        proposals._accept_fail("p-1", NS, "Publish failed", step="publish")
+    assert _partition() == []
+    assert "was deleted" in caplog.text and "already accepted" not in caplog.text
+
+
+def test_a_failed_accept_whose_proposal_cannot_be_read_again_records_nothing_and_does_not_raise(
+    versions_aws: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A late failure of an accepted proposal, and DynamoDB unreachable when its row is read again: the worker logs
+    it and writes nothing, rather than raise out of its failure handling."""
+    seed_proposal(status="accepted")
+    unreachable = EndpointConnectionError(endpoint_url="https://dynamodb")
+    with (
+        patch.object(proposals, "_read_again", side_effect=unreachable) as read_again,
+        caplog.at_level(logging.WARNING, logger="proposals.accept"),
+    ):
+        proposals._accept_fail("p-1", NS, "Publish failed", step="publish")
+    row = stored_row()
+    assert row["status"] == "accepted" and "accept_error" not in row and "accept_progress" not in row
+    read_again.assert_called_once()
+    assert "could not be read again" in caplog.text and "already accepted" not in caplog.text
 
 
 def test_commit_moves_the_base_only_for_a_rebase():

@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Mapping
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from coa_common.fragment_contract import FragmentSpec, body_shape_error, structural_errors
@@ -17,7 +18,7 @@ from coa_common.fragment_contract import FragmentSpec, body_shape_error, structu
 from coa_metrics.api.contract import check_metric_label
 from coa_metrics.api.fragment_mapping import fragment_to_dict
 from coa_metrics.api.import_job_store import MetricDisposition
-from coa_metrics.neptune_client import MetricAiContext, MetricDefinition, MetricDialect
+from coa_metrics.neptune_client import IRI_PREFIXES, MetricAiContext, MetricDefinition, MetricDialect
 
 # Schema versions are cumulative. v3 adds the definition's ``label`` to v2, and
 # v4 adds a fragment metric's ``fragment`` body to v3. A plan is written at the
@@ -30,6 +31,20 @@ from coa_metrics.neptune_client import MetricAiContext, MetricDefinition, Metric
 # of null is accepted in any version: plans written earlier on the fragment line
 # carried it on every definition.
 #
+# v5 adds an UPDATE entry's ``expectedDigest``: the digest of the stored metric the
+# plan read (``definition_digest``). The worker writes the entry only while the stored
+# metric still has that digest or already is the planned definition, so a replayed
+# chunk keeps an edit made after its first apply. A plan is written as v5 only when an
+# UPDATE entry carries a digest; every other plan keeps its v2, v3 or v4 bytes, and an
+# older plan still applies with no check. A v5 entry has an ``expectedDigest`` key
+# (null unless it is a guarded UPDATE); a v2 to v4 entry never has one.
+#
+# v5 reaches far more plans than v3 and v4: any import that overwrites a metric whose
+# stored definition can be digested writes one. A worker without v5 refuses such a
+# plan the same way it refuses v3 and v4 (see below), so a rollback, or an older worker
+# that picks up a retried offset during a deploy, fails those offsets until a worker
+# that reads v5 is back. Deploy this worker before any job writes a v5 plan.
+#
 # After a rollback, a pre-label worker rejects a v3 plan ("unsupported offset
 # plan payload schema version 3"), so only imports that carry labels are
 # affected. The error propagates out of the handler: SQS retries the offset up
@@ -41,10 +56,12 @@ from coa_metrics.neptune_client import MetricAiContext, MetricDefinition, Metric
 # planned by the old worker, which has no label field, so those metrics are
 # imported without their labels. A worker without fragment metrics refuses a v4
 # plan by version in the same way, before applying any of it.
-_PLAN_SCHEMA_VERSION = 4
+_PLAN_SCHEMA_VERSION = 5
+_PLAN_SCHEMA_VERSION_WITH_FRAGMENTS = 4
 _PLAN_SCHEMA_VERSION_WITHOUT_FRAGMENTS = 3
 _PLAN_SCHEMA_VERSION_WITHOUT_LABELS = 2
-_READABLE_PLAN_SCHEMA_VERSIONS = frozenset({2, 3, 4})
+_READABLE_PLAN_SCHEMA_VERSIONS = frozenset({2, 3, 4, 5})
+_DIGEST_PATTERN = re.compile(r"[0-9a-f]{64}")
 _DEFINITION_KEYS_V2 = frozenset(
     {
         "name",
@@ -74,6 +91,8 @@ class PlannedMetric:
     definition: MetricDefinition | None = None
     warning: str | None = None
     error: str | None = None
+    expected_digest: str | None = None
+    """UPDATE only: ``definition_digest`` of the stored metric the plan read; None applies the write unchecked."""
 
     def __post_init__(self) -> None:
         """Validate disposition-specific payload invariants."""
@@ -83,6 +102,12 @@ class PlannedMetric:
             raise ValueError("planned metric name must be a non-empty string")
         if not isinstance(self.disposition, MetricDisposition):
             raise ValueError("planned metric disposition must be a MetricDisposition")
+
+        if self.expected_digest is not None:
+            if self.disposition != MetricDisposition.UPDATE:
+                raise ValueError("only an UPDATE planned metric may contain an expected digest")
+            if not isinstance(self.expected_digest, str) or not _DIGEST_PATTERN.fullmatch(self.expected_digest):
+                raise ValueError("planned metric expected digest must be 64 lowercase hex characters")
 
         if self.disposition == MetricDisposition.ERROR:
             if self.definition is not None:
@@ -135,13 +160,16 @@ class OffsetPlanPayload:
 
 
 def canonical_plan_payload_bytes(plan: OffsetPlanPayload) -> bytes:
-    """Return the plan as deterministic UTF-8 JSON bytes at the lowest schema version that holds it (2, 3 or 4)."""
+    """Return the plan as deterministic UTF-8 JSON bytes at the lowest schema version that holds it (2, 3, 4 or 5)."""
     if not isinstance(plan, OffsetPlanPayload):
         raise ValueError("plan must be an OffsetPlanPayload")
+    has_digest = any(entry.expected_digest is not None for entry in plan.entries)
     has_fragment = any(entry.definition is not None and entry.definition.fragment for entry in plan.entries)
     has_label = any(entry.definition is not None and entry.definition.label is not None for entry in plan.entries)
-    if has_fragment:
+    if has_digest:
         schema_version = _PLAN_SCHEMA_VERSION
+    elif has_fragment:
+        schema_version = _PLAN_SCHEMA_VERSION_WITH_FRAGMENTS
     elif has_label:
         schema_version = _PLAN_SCHEMA_VERSION_WITHOUT_FRAGMENTS
     else:
@@ -150,7 +178,7 @@ def canonical_plan_payload_bytes(plan: OffsetPlanPayload) -> bytes:
     value = {
         "schemaVersion": schema_version,
         "offset": plan.offset,
-        "entries": [_serialize_entry(entry, with_label=with_label) for entry in plan.entries],
+        "entries": [_serialize_entry(entry, with_label=with_label, with_digest=has_digest) for entry in plan.entries],
     }
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
 
@@ -184,8 +212,8 @@ def plan_payload_sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _serialize_entry(entry: PlannedMetric, *, with_label: bool) -> dict[str, Any]:
-    return {
+def _serialize_entry(entry: PlannedMetric, *, with_label: bool, with_digest: bool) -> dict[str, Any]:
+    serialized = {
         "sourceIndex": entry.source_index,
         "name": entry.name,
         "disposition": entry.disposition.value,
@@ -195,6 +223,33 @@ def _serialize_entry(entry: PlannedMetric, *, with_label: bool) -> dict[str, Any
         "warning": entry.warning,
         "error": entry.error,
     }
+    if with_digest:
+        serialized["expectedDigest"] = entry.expected_digest
+    return serialized
+
+
+def definition_digest(definition: MetricDefinition) -> str:
+    """The SHA-256 of a definition's canonical JSON: what a plan pins about a stored metric and what a write leaves.
+
+    The metric store does not give back exactly what it was given: it drops an empty optional text and a concept
+    that is not an IRI, keeps one triple per distinct concept, and returns concepts in no fixed
+    order. The digest is taken over the form the store keeps, so the planned definition and the stored
+    metric it becomes have the same digest.
+    """
+    kept = replace(
+        definition,
+        default_time_grain=definition.default_time_grain or None,
+        unit=definition.unit or None,
+        return_type=definition.return_type or None,
+        defined_by=definition.defined_by or None,
+        effective_from=definition.effective_from or None,
+        label=definition.label or None,
+        ontology_concepts=sorted({c for c in definition.ontology_concepts if c.startswith(IRI_PREFIXES)}),
+    )
+    canonical = _serialize_definition(kept, with_label=True)
+    return hashlib.sha256(
+        json.dumps(canonical, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    ).hexdigest()
 
 
 def _serialize_definition(definition: MetricDefinition, *, with_label: bool) -> dict[str, Any]:
@@ -225,17 +280,16 @@ def _serialize_definition(definition: MetricDefinition, *, with_label: bool) -> 
     if with_label:
         serialized["label"] = definition.label
     if definition.fragment:
-        # Only on a fragment metric (a v4 plan), so a SQL metric's definition keeps v2's or v3's exact keys.
+        # Only on a fragment metric (a v4 or v5 plan), so a SQL metric's definition keeps v2's or v3's exact keys.
         serialized["fragment"] = definition.fragment.to_dict()
     return serialized
 
 
 def _parse_entry(value: object, index: int, schema_version: int) -> PlannedMetric:
-    entry = _exact_mapping(
-        value,
-        {"sourceIndex", "name", "disposition", "definition", "warning", "error"},
-        f"offset plan payload entry {index}",
-    )
+    keys = {"sourceIndex", "name", "disposition", "definition", "warning", "error"}
+    if schema_version >= _PLAN_SCHEMA_VERSION:
+        keys = keys | {"expectedDigest"}
+    entry = _exact_mapping(value, keys, f"offset plan payload entry {index}")
     source_index = _non_negative_integer(entry["sourceIndex"], f"offset plan payload entry {index} sourceIndex")
     name = _string(entry["name"], f"offset plan payload entry {index} name", non_empty=True)
     raw_disposition = _string(
@@ -252,6 +306,7 @@ def _parse_entry(value: object, index: int, schema_version: int) -> PlannedMetri
     definition = None if raw_definition is None else _parse_definition(raw_definition, index, schema_version)
     warning = _optional_string(entry["warning"], f"offset plan payload entry {index} warning")
     error = _optional_string(entry["error"], f"offset plan payload entry {index} error")
+    expected_digest = _optional_string(entry.get("expectedDigest"), f"offset plan payload entry {index} expectedDigest")
     try:
         return PlannedMetric(
             source_index=source_index,
@@ -260,6 +315,7 @@ def _parse_entry(value: object, index: int, schema_version: int) -> PlannedMetri
             definition=definition,
             warning=warning,
             error=error,
+            expected_digest=expected_digest,
         )
     except ValueError as exc:
         raise ValueError(f"offset plan payload entry {index} is invalid: {exc}") from exc
@@ -270,8 +326,8 @@ def _parse_definition(value: object, entry_index: int, schema_version: int) -> M
     raw_fragment = value.get("fragment") if isinstance(value, Mapping) else None
     if isinstance(value, Mapping) and "fragment" in value:
         value = {k: v for k, v in value.items() if k != "fragment"}
-    if raw_fragment is not None and schema_version < _PLAN_SCHEMA_VERSION:
-        raise ValueError(f"{description} fragment needs schema version {_PLAN_SCHEMA_VERSION}")
+    if raw_fragment is not None and schema_version < _PLAN_SCHEMA_VERSION_WITH_FRAGMENTS:
+        raise ValueError(f"{description} fragment needs schema version {_PLAN_SCHEMA_VERSION_WITH_FRAGMENTS}")
     keys = _DEFINITION_KEYS_V2 if schema_version == _PLAN_SCHEMA_VERSION_WITHOUT_LABELS else _DEFINITION_KEYS_V3
     definition = _exact_mapping(value, keys, description)
 

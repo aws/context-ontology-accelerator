@@ -1,0 +1,24 @@
+{
+  "humanIdentity": {
+    "userId": "uuid-1234",
+    "email": "alice@example.com",
+    "groups": ["analysts", "namespace-readers"],
+    "agentMetadata": "mcp-client"
+  },
+  "expectedPrincipalKeys": [
+    "User::uuid-1234",
+    "User::alice@example.com",
+    "Group::analysts",
+    "Group::namespace-readers"
+  ],
+  "attackerControlledProfile": {
+    "userId": "attacker",
+    "email": "attacker@example.com",
+    "groups": ["platform-admin"]
+  },
+  "deployedScenarios": [
+    "tests/integ/test_token_authorizer_integ.py::test_rest_api_accepts_the_real_id_token",
+    "packages/mcp-server/tests/integ/test_mcp_runtime.py::TestMcpConnect::test_initialize_returns_server_info",
+    "packages/mcp-server/tests/integ/test_mcp_runtime.py::TestToolsList::test_list_returns_every_tool"
+  ]
+}

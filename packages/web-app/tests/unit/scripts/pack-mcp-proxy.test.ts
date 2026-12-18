@@ -3,7 +3,8 @@
 
 // The MCP page tells users to unzip coa-mcp-proxy-src.zip and run
 // `npm install && npm run build`. These tests pin what the zip must contain for
-// that to work with the npm that ships with Node 22: a build-only package.json
+// that to work with npm 10 (the npm in Node 22), since users build the proxy on
+// their own Node (the proxy README allows Node 18+): a build-only package.json
 // (no test toolchain, whose dev tree npm 10 cannot resolve) that still has the
 // `build` script, with every direct dependency pinned to the version in
 // pnpm-lock.yaml, and a byte-stable, valid archive so the published SHA-256

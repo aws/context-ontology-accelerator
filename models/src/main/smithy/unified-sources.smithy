@@ -22,8 +22,6 @@ use com.amazon.semanticcontext.common#Uuid
 // ── input-bound suppressions for our shapes only ─────────────────────────────────
 // main's input-bounds linters (linters.smithy) stay on for every other shape. Input bounds (@length/@range) are
 // not set on these members yet, so the bounds linters are suppressed for them only.
-apply SparqlConfiguration$allowedPredicates @suppress(["InputCollectionMissingLength"])
-
 apply SparqlConfiguration$predicatePolicy @suppress(["InputCollectionMissingLength"])
 
 apply SparqlPredicateDeclaration$datatypes @suppress(["InputCollectionMissingLength"])
@@ -519,12 +517,8 @@ structure SparqlConfiguration {
     /// Credential for non-SigV4 auth modes. Rejected for `neptune`.
     credentialSecretArn: SecretArn
 
-    /// The predicates graph metrics on this source may read (absolute IRIs, unique). The graph route answers
-    /// from a source only when it declares them; a query outside them is refused before it is sent.
-    allowedPredicates: SparqlPredicateList
-
-    /// Trusted declarations about allowed predicates (for example that a dimension is functional), keyed by
-    /// predicate IRI; each key must be in allowedPredicates.
+    /// Trusted declarations about predicates (for example that a dimension is functional), keyed by
+    /// predicate IRI.
     predicatePolicy: SparqlPredicatePolicy
 }
 
@@ -1991,7 +1985,7 @@ operation UpdateSourceMetadata {
         customConnectorConfiguration: CustomConnectorConfiguration
 
         /// RDF_SPARQL policy update. Supply the current full configuration with
-        /// the desired allowedPredicates and predicatePolicy. Connection fields,
+        /// the desired predicatePolicy. Connection fields,
         /// authentication and dataNamedGraph must remain unchanged.
         /// A policy change pauses queries until reachability re-verification succeeds.
         sparqlConfiguration: SparqlConfiguration

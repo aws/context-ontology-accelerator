@@ -565,6 +565,10 @@ operation ListInducedDatasources {
 /// Proposals are ordered by creation time, newest first, so the first page
 /// holds the newest `maxResults` matches and later pages continue with older
 /// ones. Keep paging until `nextToken` is absent.
+///
+/// A proposal's ``auto_deploy_held`` lists the governed metrics that held its
+/// auto-deploy as ``GetProposal``'s ``autoDeployHeld`` does: for a caller whose
+/// grant declares `allowedMetrics` the list is empty and ``metricsHidden`` is true.
 @readonly
 @paginated(inputToken: "nextToken", outputToken: "nextToken", pageSize: "maxResults", items: "proposals")
 @http(method: "GET", uri: "/namespaces/{namespaceId}/proposals", code: 200)
@@ -1164,7 +1168,8 @@ operation ValidateProposal {
         /// Optional SHACL shapes Turtle for tier-1 SHACL validation.
         shaclShapesTurtle: TurtleDocument
 
-        /// Optional competency-question prompts for tier-3 LLM validators.
+        /// Optional competency questions. Tier 3 does not evaluate them: it lists each one
+        /// back as an info finding (CQ_NOT_EVALUATED).
         competencyQuestions: CompetencyQuestionList
 
         /// Optional idempotency token. A retry with the same token and the same
@@ -1590,7 +1595,8 @@ list StringList {
 // ── Proposal validation ─────────────────────────────────────────────
 /// Validation tier identifier — selects which validators to run.
 enum ProposalValidationTier {
-    /// Tier 1: blocking validators (findings block acceptance).
+    /// Tier 1: the core validators. Their findings do not block acceptance; the value
+    /// keeps its earlier name.
     TIER1_BLOCKING = "tier1_blocking"
 
     /// Tier 2: scoring validators (findings contribute to a quality score).
@@ -1672,7 +1678,7 @@ structure ProposalValidationReport {
     @required
     proposalId: Uuid
 
-    /// Whether the proposal passed validation (no blocking findings).
+    /// Whether the proposal passed validation (no error findings).
     @required
     passed: Boolean
 

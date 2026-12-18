@@ -25,6 +25,7 @@ from coa_common import metric_grant_read, resolve_region
 from coa_common.constants import validate_namespace_id
 from coa_common.idempotency import idempotent_create
 from coa_common.logging import setup_logging
+from coa_common.response import security_headers
 
 from coa_ontology import governed_visibility
 
@@ -59,6 +60,8 @@ _CORS_HEADERS = {
     "Access-Control-Allow-Origin": _ALLOWED_ORIGIN,
     # Lets a browser client read the modelled error type on a cross-origin error response.
     "Access-Control-Expose-Headers": "x-amzn-ErrorType",
+    # API Gateway sends a proxy response as this handler wrote it, so the security headers are written here.
+    **security_headers(),
 }
 
 # The header a restJson1 client reads first to pick an error's modelled type. The engine sets it on an error whose
@@ -67,9 +70,22 @@ _ERROR_TYPE_HEADER = "X-Amzn-ErrorType"
 
 
 def _error_headers(error: HTTPError) -> dict[str, str]:
-    """The CORS headers, plus the engine's ``X-Amzn-ErrorType`` when it named one."""
-    error_type = error.headers.get(_ERROR_TYPE_HEADER) if error.headers is not None else None
-    return {**_CORS_HEADERS, _ERROR_TYPE_HEADER: error_type} if error_type else _CORS_HEADERS
+    """The CORS headers, plus the engine's ``X-Amzn-ErrorType`` and ``Retry-After`` when it set them.
+
+    A 429 from a job-launching route carries the backend's retry hint. Every other backend header is dropped.
+    """
+    if error.headers is None:
+        return _CORS_HEADERS
+    headers = dict(_CORS_HEADERS)
+    error_type = error.headers.get(_ERROR_TYPE_HEADER)
+    if error_type:
+        headers[_ERROR_TYPE_HEADER] = error_type
+    retry_after = error.headers.get("Retry-After")
+    if retry_after:
+        headers["Retry-After"] = retry_after
+        # A browser reads a cross-origin response header only when it is exposed.
+        headers["Access-Control-Expose-Headers"] = f"{headers['Access-Control-Expose-Headers']}, Retry-After"
+    return headers
 
 
 # POST operations made retry-safe by an optional ``clientToken`` (Smithy
@@ -165,6 +181,9 @@ _PATH_MAP = {
     ),
     "/namespaces/{namespaceId}/proposals/{proposalId}/studio/questions/{questionId}/check": (
         "/ontology/proposals/{proposalId}/studio/questions/{questionId}/check"
+    ),
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/question-suggestions": (
+        "/ontology/proposals/{proposalId}/studio/question-suggestions"
     ),
     "/namespaces/{namespaceId}/studio/questions": "/ontology/studio/questions",
     "/namespaces/{namespaceId}/studio/questions/{questionId}": "/ontology/studio/questions/{questionId}",
@@ -346,7 +365,13 @@ def _handle_system_health() -> dict:
 # declares allowedMetrics they leave the governed-metrics graph out (containment): see ``_governed_visibility``.
 # Every other read names an ontology, and the governed-metrics id is refused on each (``catalog.reserved``).
 # The version, deploy, proposal and designer routes below list the governed metrics a change would break; for such
-# a caller they give only how many (``governed_visibility.visible_metrics``).
+# a caller they say only that some would break, with no name and no count (``governed_visibility.visible_metrics``).
+# So do the checks of a designer assistant turn such a caller begins, a message, a question check or a question
+# suggestion, which read the same list: the engine carries the mark into the turn. A turn that showed the metrics may
+# have named them in what its steward and model wrote, so such a caller reads none of it: of the chat's events (the
+# suggested questions included), the change sets' reasons (also in the apply and discard answers and the history) and
+# the questions' checks (also in a save's answer). The proposal list carries each proposal's held auto-deploy metrics,
+# as the proposal does, so it hides them the same way.
 _CONTAINED_READS = frozenset(
     {
         ("GET", "/namespaces/{namespaceId}/ontology/versions/{version}"),
@@ -354,6 +379,17 @@ _CONTAINED_READS = frozenset(
         ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}"),
         ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/accept-preview"),
         ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/checks"),
+        ("POST", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/messages"),
+        ("POST", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/questions/{questionId}/check"),
+        ("POST", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/question-suggestions"),
+        ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/events"),
+        ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/changesets"),
+        ("POST", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/changesets/{changeSetId}/apply"),
+        ("POST", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/changesets/{changeSetId}/discard"),
+        ("GET", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/history"),
+        ("GET", "/namespaces/{namespaceId}/studio/questions"),
+        ("PUT", "/namespaces/{namespaceId}/studio/questions/{questionId}"),
+        ("GET", "/namespaces/{namespaceId}/proposals"),
         ("GET", "/namespaces/{namespaceId}/graph/search"),
         ("GET", "/namespaces/{namespaceId}/graph/class"),
         ("GET", "/namespaces/{namespaceId}/graph/object-property"),
@@ -442,17 +478,22 @@ def handler(event: dict, context) -> dict:
 
     hide_governed = False
     if (event.get("httpMethod"), resource) in _CONTAINED_READS:
-        hide_governed, refusal = _governed_visibility(event)
+        hidden, refusal = _governed_visibility(event)
         if refusal is not None:
             return refusal
+        # Only a grant read as not hiding the governed metrics shows them; any other answer hides them.
+        hide_governed = hidden is not False
 
     operation = _IDEMPOTENT_POSTS.get(resource)
     if operation and event.get("httpMethod") == "POST":
         return idempotent_create(
             event,
-            lambda e: _forward(e, timeout=_IDEMPOTENT_BACKEND_TIMEOUT_SECONDS),
+            lambda e: _forward(e, timeout=_IDEMPOTENT_BACKEND_TIMEOUT_SECONDS, hide_governed=hide_governed),
             operation=operation,
             headers=lambda: dict(_CORS_HEADERS),
+            # A message's turn reads the governed metrics as its caller may: a retry after that changed is a 409. The
+            # message turns of earlier releases always showed them, so a visible caller matches their records.
+            replay_context={"governedMetrics": "hidden"} if hide_governed else None,
         )
     return _forward(event, timeout=_BACKEND_TIMEOUT_SECONDS, hide_governed=hide_governed)
 

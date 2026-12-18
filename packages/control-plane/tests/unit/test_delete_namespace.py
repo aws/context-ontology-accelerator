@@ -9,6 +9,7 @@ import json
 from unittest.mock import MagicMock, patch
 
 import pytest
+from botocore.exceptions import ClientError
 from coa_common.constants import RESOURCE_PREFIX
 
 MODULE = "coa_control_plane.namespace.delete_handler"
@@ -53,43 +54,72 @@ def reset_singletons():
 
 @pytest.mark.unit
 class TestDeleteNamespaceAsync:
-    def test_successful_delete_starts_sfn_and_returns_202(self):
+    @pytest.mark.parametrize("value", [None, "   ", " / "])
+    def test_missing_teardown_endpoint_preserves_namespace(self, monkeypatch, value):
+        from coa_control_plane.namespace.delete_handler import handler
+
+        if value is None:
+            monkeypatch.delenv("ONTOLOGY_ENGINE_ENDPOINT")
+        else:
+            monkeypatch.setenv("ONTOLOGY_ENGINE_ENDPOINT", value)
+        dao = MagicMock()
+        dao.get.return_value = _NS_ITEM
+        with (
+            patch(f"{MODULE}._get_ns_dao", return_value=dao),
+            patch(f"{MODULE}._get_sfn_client") as workflow,
+            patch(f"{MODULE}._check_active_operations") as active_ops,
+        ):
+            response = handler(_make_event(), None)
+        assert response["statusCode"] == 503
+        assert "Restore the endpoint and retry" in json.loads(response["body"])["message"]
+        active_ops.assert_not_called()
+        workflow.assert_not_called()
+        dao.update.assert_not_called()
+
+    def test_successful_delete_starts_sfn_and_returns_202(self, monkeypatch):
+        monkeypatch.setenv("ONTOLOGY_ENGINE_ENDPOINT", " https://ontology.internal/ ")
         mock_dao = MagicMock()
         mock_dao.get.return_value = {**_NS_ITEM, "status": "ARCHIVED"}
         mock_sfn = MagicMock()
+        mock_sfn.start_execution.return_value = {"executionArn": "arn:exec:mine"}
 
         with (
             patch(f"{MODULE}._get_ns_dao", return_value=mock_dao),
             patch(f"{MODULE}._get_sfn_client", return_value=mock_sfn),
-            patch(f"{MODULE}._check_active_operations", return_value=[]),
+            patch(f"{MODULE}._check_active_operations", return_value=[]) as active_ops,
         ):
             from coa_control_plane.namespace.delete_handler import handler
 
             resp = handler(_make_event(), None)
 
+        active_ops.assert_called_once_with(_NS_ITEM["namespaceId"], "https://ontology.internal")
         assert resp["statusCode"] == 202
         body = json.loads(resp["body"])
         assert body["namespaceId"] == "11111111-1111-4111-8111-111111111111"
         assert body["status"] == "DELETING"
 
-        # Status set to DELETING before starting the execution.
-        mock_dao.update.assert_called_once_with(
-            key={"PK": "NS#11111111-1111-4111-8111-111111111111", "SK": "METADATA"},
-            update_fields={"status": "DELETING"},
-        )
+        mock_dao.update.assert_called_once()
+        update_kwargs = mock_dao.update.call_args.kwargs
+        # The write records which execution owns the deletion.
+        assert update_kwargs["update_fields"] == {"status": "DELETING", "deletionExecutionArn": "arn:exec:mine"}
+        assert update_kwargs["condition"] == "#s = :read"
+        assert update_kwargs["condition_names"] == {"#s": "status"}
+        assert update_kwargs["condition_values"] == {":read": "ARCHIVED"}
 
         mock_sfn.start_execution.assert_called_once()
         kwargs = mock_sfn.start_execution.call_args.kwargs
-        assert kwargs["name"] == "delete-11111111-1111-4111-8111-111111111111"
+        assert kwargs["name"].startswith("delete-11111111-1111-4111-8111-111111111111-")
+        assert len(kwargs["name"]) == len("delete-11111111-1111-4111-8111-111111111111-") + 8
         sfn_input = json.loads(kwargs["input"])
         assert sfn_input["namespaceId"] == "11111111-1111-4111-8111-111111111111"
         assert sfn_input["namespaceName"] == "sales"
         assert sfn_input["athenaWorkgroupName"] == f"{RESOURCE_PREFIX}-dev-sales"
         assert sfn_input["dataZoneProjectId"] == "proj-abc"
 
-    def test_retry_from_delete_failed_uses_unique_execution_name(self):
+    @pytest.mark.parametrize("status", ["ARCHIVED", "DELETE_FAILED"])
+    def test_every_request_starts_its_own_execution(self, status):
         mock_dao = MagicMock()
-        mock_dao.get.return_value = {**_NS_ITEM, "status": "DELETE_FAILED"}
+        mock_dao.get.return_value = {**_NS_ITEM, "status": status}
         mock_sfn = MagicMock()
 
         with (
@@ -99,12 +129,12 @@ class TestDeleteNamespaceAsync:
         ):
             from coa_control_plane.namespace.delete_handler import handler
 
-            resp = handler(_make_event(), None)
+            handler(_make_event(), None)
+            handler(_make_event(), None)
 
-        assert resp["statusCode"] == 202
-        kwargs = mock_sfn.start_execution.call_args.kwargs
-        assert kwargs["name"].startswith("delete-11111111-1111-4111-8111-111111111111-retry-")
-        assert kwargs["name"] != "delete-11111111-1111-4111-8111-111111111111"
+        names = [c.kwargs["name"] for c in mock_sfn.start_execution.call_args_list]
+        assert len(set(names)) == 2
+        assert mock_dao.update.call_args.kwargs["condition_values"] == {":read": status}
 
     def test_blocked_by_active_operation_returns_409(self):
         mock_dao = MagicMock()
@@ -195,19 +225,34 @@ class TestDeleteNamespaceAsync:
         assert body["status"] == "DELETING"
         mock_dao.update.assert_not_called()
 
-    def test_sfn_execution_already_exists_returns_202(self):
-        """Race: two concurrent DELETE calls both pass the DELETING check before either
-        starts the execution. The second start_execution call hits
-        ExecutionAlreadyExists — this must be treated as success (202), not 500."""
+    def test_reactivated_after_read_returns_409_and_stops_its_execution(self):
+        """The losing request stops the execution it started."""
         mock_dao = MagicMock()
-        mock_dao.get.return_value = {**_NS_ITEM, "status": "ARCHIVED"}
+        mock_dao.get.side_effect = [{**_NS_ITEM, "status": "ARCHIVED"}, {**_NS_ITEM, "status": "ACTIVE"}]
+        mock_dao.update.side_effect = ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
         mock_sfn = MagicMock()
+        mock_sfn.start_execution.return_value = {"executionArn": "arn:exec:1"}
 
-        class _ExecutionAlreadyExists(Exception):
-            pass
+        with (
+            patch(f"{MODULE}._get_ns_dao", return_value=mock_dao),
+            patch(f"{MODULE}._get_sfn_client", return_value=mock_sfn),
+            patch(f"{MODULE}._check_active_operations", return_value=[]),
+        ):
+            from coa_control_plane.namespace.delete_handler import handler
 
-        mock_sfn.exceptions.ExecutionAlreadyExists = _ExecutionAlreadyExists
-        mock_sfn.start_execution.side_effect = _ExecutionAlreadyExists()
+            resp = handler(_make_event(), None)
+
+        assert resp["statusCode"] == 409
+        mock_sfn.stop_execution.assert_called_once()
+        assert mock_sfn.stop_execution.call_args.kwargs["executionArn"] == "arn:exec:1"
+        assert mock_dao.get.call_args.kwargs == {"consistent_read": True}
+
+    def test_lost_to_a_concurrent_delete_returns_202_and_stops_its_own_execution(self):
+        mock_dao = MagicMock()
+        mock_dao.get.side_effect = [{**_NS_ITEM, "status": "DELETE_FAILED"}, {**_NS_ITEM, "status": "DELETING"}]
+        mock_dao.update.side_effect = ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+        mock_sfn = MagicMock()
+        mock_sfn.start_execution.return_value = {"executionArn": "arn:exec:2"}
 
         with (
             patch(f"{MODULE}._get_ns_dao", return_value=mock_dao),
@@ -219,6 +264,66 @@ class TestDeleteNamespaceAsync:
             resp = handler(_make_event(), None)
 
         assert resp["statusCode"] == 202
+        assert json.loads(resp["body"])["status"] == "DELETING"
+        assert mock_sfn.stop_execution.call_args.kwargs["executionArn"] == "arn:exec:2"
+
+    def test_record_removed_after_read_returns_404_and_stops_its_execution(self):
+        """A concurrent deletion's Finalize removed the record: the namespace is gone, not left in place."""
+        mock_dao = MagicMock()
+        mock_dao.get.side_effect = [{**_NS_ITEM, "status": "ARCHIVED"}, None]
+        mock_dao.update.side_effect = ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+        mock_sfn = MagicMock()
+        mock_sfn.start_execution.return_value = {"executionArn": "arn:exec:3"}
+
+        with (
+            patch(f"{MODULE}._get_ns_dao", return_value=mock_dao),
+            patch(f"{MODULE}._get_sfn_client", return_value=mock_sfn),
+            patch(f"{MODULE}._check_active_operations", return_value=[]),
+        ):
+            from coa_control_plane.namespace.delete_handler import handler
+
+            resp = handler(_make_event(), None)
+
+        assert resp["statusCode"] == 404
+        assert mock_sfn.stop_execution.call_args.kwargs["executionArn"] == "arn:exec:3"
+
+    def test_a_failed_stop_still_returns_409(self):
+        mock_dao = MagicMock()
+        mock_dao.get.side_effect = [{**_NS_ITEM, "status": "ARCHIVED"}, {**_NS_ITEM, "status": "ACTIVE"}]
+        mock_dao.update.side_effect = ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+        mock_sfn = MagicMock()
+        mock_sfn.stop_execution.side_effect = RuntimeError("throttled")
+
+        with (
+            patch(f"{MODULE}._get_ns_dao", return_value=mock_dao),
+            patch(f"{MODULE}._get_sfn_client", return_value=mock_sfn),
+            patch(f"{MODULE}._check_active_operations", return_value=[]),
+        ):
+            from coa_control_plane.namespace.delete_handler import handler
+
+            resp = handler(_make_event(), None)
+
+        assert resp["statusCode"] == 409
+
+    def test_other_write_errors_are_raised(self):
+        mock_dao = MagicMock()
+        mock_dao.get.return_value = {**_NS_ITEM, "status": "ARCHIVED"}
+        mock_dao.update.side_effect = ClientError(
+            {"Error": {"Code": "ProvisionedThroughputExceededException"}}, "UpdateItem"
+        )
+        mock_sfn = MagicMock()
+
+        with (
+            patch(f"{MODULE}._get_ns_dao", return_value=mock_dao),
+            patch(f"{MODULE}._get_sfn_client", return_value=mock_sfn),
+            patch(f"{MODULE}._check_active_operations", return_value=[]),
+        ):
+            from coa_control_plane.namespace.delete_handler import handler
+
+            with pytest.raises(ClientError):
+                handler(_make_event(), None)
+
+        mock_sfn.stop_execution.assert_not_called()
 
     def test_sfn_start_failure_returns_500_without_status_change(self):
         """When start_execution fails, status stays unchanged (ARCHIVED) so
@@ -226,11 +331,6 @@ class TestDeleteNamespaceAsync:
         mock_dao = MagicMock()
         mock_dao.get.return_value = {**_NS_ITEM, "status": "ARCHIVED"}
         mock_sfn = MagicMock()
-
-        class _ExecutionAlreadyExists(Exception):
-            pass
-
-        mock_sfn.exceptions.ExecutionAlreadyExists = _ExecutionAlreadyExists
         mock_sfn.start_execution.side_effect = RuntimeError("SFN unavailable")
 
         with (
@@ -270,7 +370,7 @@ class TestCheckActiveOperations:
             patch(f"{MODULE}._check_active_induction_jobs", return_value=["b"]),
             patch(f"{MODULE}._check_active_import_jobs", return_value=["c"]),
         ):
-            result = _check_active_operations("11111111-1111-4111-8111-111111111111")
+            result = _check_active_operations(_NS_ITEM["namespaceId"], "https://ontology.internal")
 
         assert result == ["a", "b", "c"]
 
@@ -282,7 +382,7 @@ class TestCheckActiveOperations:
             patch(f"{MODULE}._check_active_induction_jobs", return_value=[]),
             patch(f"{MODULE}._check_active_import_jobs", return_value=[]),
         ):
-            result = _check_active_operations("11111111-1111-4111-8111-111111111111")
+            result = _check_active_operations(_NS_ITEM["namespaceId"], "https://ontology.internal")
 
         assert result == []
 
@@ -366,7 +466,7 @@ class TestCheckActiveInductionJobs:
         mock_cm.__enter__.return_value = mock_resp
 
         with patch(f"{MODULE}.urllib_request.urlopen", return_value=mock_cm):
-            result = _check_active_induction_jobs("11111111-1111-4111-8111-111111111111")
+            result = _check_active_induction_jobs(_NS_ITEM["namespaceId"], "https://ontology.internal")
 
         assert result == []
 
@@ -379,17 +479,11 @@ class TestCheckActiveInductionJobs:
         mock_cm.__enter__.return_value = mock_resp
 
         with patch(f"{MODULE}.urllib_request.urlopen", return_value=mock_cm):
-            result = _check_active_induction_jobs("11111111-1111-4111-8111-111111111111")
+            result = _check_active_induction_jobs(_NS_ITEM["namespaceId"], "https://ontology.internal")
 
         assert len(result) == 1
         assert result[0].startswith("3 ontology job(s) in progress:")
         assert "Ontology designer assistant turn" in result[0]
-
-    def test_endpoint_not_configured_skips_check(self, monkeypatch):
-        monkeypatch.delenv("ONTOLOGY_ENGINE_ENDPOINT", raising=False)
-        from coa_control_plane.namespace.delete_handler import _check_active_induction_jobs
-
-        assert _check_active_induction_jobs("11111111-1111-4111-8111-111111111111") == []
 
     def test_unreachable_endpoint_fails_open_after_retries(self, monkeypatch):
         """If the ontology-engine can't be reached after retries, deletion is allowed (fail open)."""
@@ -402,7 +496,7 @@ class TestCheckActiveInductionJobs:
             patch(f"{MODULE}.urllib_request.urlopen", side_effect=URLError("unreachable")),
             patch(f"{MODULE}.time.sleep"),  # don't actually sleep in tests
         ):
-            result = _check_active_induction_jobs("11111111-1111-4111-8111-111111111111")
+            result = _check_active_induction_jobs(_NS_ITEM["namespaceId"], "https://ontology.internal")
 
         assert result == []
 
@@ -422,7 +516,7 @@ class TestCheckActiveInductionJobs:
             patch(f"{MODULE}.urllib_request.urlopen", side_effect=[URLError("transient"), mock_cm]),
             patch(f"{MODULE}.time.sleep"),
         ):
-            result = _check_active_induction_jobs("11111111-1111-4111-8111-111111111111")
+            result = _check_active_induction_jobs(_NS_ITEM["namespaceId"], "https://ontology.internal")
 
         assert len(result) == 1
         assert result[0].startswith("2 ontology job(s) in progress:")

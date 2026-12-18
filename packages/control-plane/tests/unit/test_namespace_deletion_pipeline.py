@@ -15,6 +15,7 @@ import pytest
 from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 from coa_common.constants import RESOURCE_PREFIX
+from structlog.testing import capture_logs
 
 pytestmark = pytest.mark.unit
 
@@ -36,6 +37,7 @@ def reset_singletons():
     import coa_control_plane.namespace.deletion_pipeline.mark_failed as mf
 
     ds._lambda_client = None
+    ds._ns_dao = None
     dm._lambda_client = None
     mf._ns_dao = None
     dp._ns_dao = None
@@ -49,6 +51,33 @@ def _lambda_payload(status_code: int, body: dict) -> dict:
 
 @pytest.mark.usefixtures("sources_table")
 class TestDeleteSources:
+    @pytest.fixture(autouse=True)
+    def ns_record(self):
+        from coa_control_plane.namespace.deletion_pipeline import delete_sources
+
+        dao = MagicMock()
+        dao.get.return_value = {"PK": "NS#ns-123", "SK": "METADATA", "status": "DELETING"}
+        with patch.object(delete_sources, "_get_ns_dao", return_value=dao):
+            yield dao
+
+    @pytest.mark.parametrize("record", [{"status": "ACTIVE"}, {"status": "ARCHIVED"}, None])
+    def test_a_namespace_not_deleting_is_left_alone(self, ns_record, record):
+        from coa_control_plane.namespace.deletion_pipeline import delete_sources
+
+        ns_record.get.return_value = record
+        mock_client = MagicMock()
+
+        with (
+            patch.object(delete_sources, "_get_lambda_client", return_value=mock_client),
+            patch.object(delete_sources, "delete_graphrag_indexes") as mock_graphrag,
+            pytest.raises(RuntimeError, match="not DELETING"),
+        ):
+            delete_sources.handler({"namespaceId": "ns-123"}, None)
+
+        assert ns_record.get.call_args.kwargs == {"consistent_read": True}
+        mock_client.invoke.assert_not_called()
+        mock_graphrag.assert_not_called()
+
     def test_deletes_all_sources_across_pages(self):
         from coa_control_plane.namespace.deletion_pipeline import delete_sources
 
@@ -290,6 +319,15 @@ class TestDeletePlatform:
         for mock in mocks.values():
             mock.assert_not_called()
 
+    def test_another_executions_deletion_is_left_alone(self, ns_record):
+        ns_record.get.return_value = {**ns_record.get.return_value, "deletionExecutionArn": "arn:exec:theirs"}
+
+        result, mocks = self._run({"namespaceId": "ns-123", "execution": {"arn": "arn:exec:mine"}})
+
+        assert isinstance(result, RuntimeError)
+        for mock in mocks.values():
+            mock.assert_not_called()
+
     def test_a_missing_namespace_is_already_finalized(self, ns_record):
         ns_record.get.return_value = None
 
@@ -361,10 +399,16 @@ class TestFinalize:
     def test_deletes_namespace_records_and_returns_deleted(self):
         from coa_control_plane.namespace.deletion_pipeline import finalize
 
-        with patch.object(finalize, "delete_namespace_records") as mock_delete:
+        dao = MagicMock()
+        dao.get.return_value = {"PK": "NS#ns-123", "SK": "METADATA", "status": "DELETING"}
+        with (
+            patch.object(finalize, "_get_ns_dao", return_value=dao),
+            patch.object(finalize, "delete_namespace_records") as mock_delete,
+        ):
             result = finalize.handler({"namespaceId": "ns-123", "namespaceName": "sales"}, None)
 
-        mock_delete.assert_called_once_with("ns-123", "sales")
+        # No execution in the event: the delete still runs under the DELETING condition, with no owner to match.
+        mock_delete.assert_called_once_with("ns-123", "sales", "")
         assert result == {"namespaceId": "ns-123", "status": "DELETED"}
 
 
@@ -374,10 +418,42 @@ class TestMarkFailed:
 
         mock_dao = MagicMock()
 
-        with patch.object(mark_failed, "_get_ns_dao", return_value=mock_dao):
-            result = mark_failed.handler({"namespaceId": "ns-123", "error": {"Error": "States.TaskFailed"}}, None)
+        event = {"namespaceId": "ns-123", "execution": {"arn": "arn:exec:1"}, "error": {"Error": "States.TaskFailed"}}
+        with patch.object(mark_failed, "_get_ns_dao", return_value=mock_dao), capture_logs() as logs:
+            result = mark_failed.handler(event, None)
 
         mock_dao.update.assert_called_once_with(
-            key={"PK": "NS#ns-123", "SK": "METADATA"}, update_fields={"status": "DELETE_FAILED"}
+            key={"PK": "NS#ns-123", "SK": "METADATA"},
+            update_fields={"status": "DELETE_FAILED"},
+            condition="#s = :deleting AND (#e = :me OR attribute_not_exists(#e))",
+            condition_names={"#s": "status", "#e": "deletionExecutionArn"},
+            condition_values={":deleting": "DELETING", ":me": "arn:exec:1"},
         )
         assert result == {"namespaceId": "ns-123", "status": "DELETE_FAILED"}
+        assert [(e["event"], e["log_level"]) for e in logs] == [("namespace_deletion_failed", "error")]
+
+    def test_a_namespace_no_longer_deleting_keeps_its_status(self):
+        """An execution that lost the race to a reactivation must not overwrite ACTIVE."""
+        from coa_control_plane.namespace.deletion_pipeline import mark_failed
+
+        mock_dao = MagicMock()
+        mock_dao.update.side_effect = ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+
+        with patch.object(mark_failed, "_get_ns_dao", return_value=mock_dao), capture_logs() as logs:
+            result = mark_failed.handler({"namespaceId": "ns-123", "error": {"Error": "States.TaskFailed"}}, None)
+
+        assert result == {"namespaceId": "ns-123", "status": None}
+        # A lost race is not a failure anyone needs paging for.
+        assert [(e["event"], e["log_level"]) for e in logs] == [
+            ("namespace_deletion_failed_status_left_unchanged", "warning")
+        ]
+
+    def test_other_write_errors_are_raised(self):
+        """Only a lost condition is swallowed; anything else fails the task so Step Functions shows it."""
+        from coa_control_plane.namespace.deletion_pipeline import mark_failed
+
+        mock_dao = MagicMock()
+        mock_dao.update.side_effect = ClientError({"Error": {"Code": "InternalServerError"}}, "UpdateItem")
+
+        with patch.object(mark_failed, "_get_ns_dao", return_value=mock_dao), pytest.raises(ClientError):
+            mark_failed.handler({"namespaceId": "ns-123", "error": {"Error": "States.TaskFailed"}}, None)

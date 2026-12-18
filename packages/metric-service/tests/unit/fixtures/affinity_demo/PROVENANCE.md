@@ -11,23 +11,23 @@ This is a byte copy of the graph prototype's affinity demo (`demo/affinity/`), t
 | EXPECTED.json | demo/affinity/EXPECTED.json | a59655e88241c65c… |
 | demo_catalog.json | demo/affinity/demo_catalog.json (governed-model documents, legacy.import_namespace form) | 2f8825348efbc7db… |
 
-The generator's input, `data.json` (40 households, scores as decimal strings), is not copied here: the tests read
+The generator's input, `data.json` (40 housemates, scores as decimal strings), is not copied here: the tests read
 `packages/metric-graph/tests/fixtures/affinity/data.json`.
 
 **One change:** in `sources.json`, `dataset_path` is the relative `graph.trig`, not the original absolute path into the prototype's checkout. `SHA256SUMS` lists the copies as they are here.
 
 **Second change:** `demo_catalog.json` declares each segment's comparison and absence semantics on its four segments: `absence: no_row_or_edge`, and `minScore` declares `operator: ">"` (the template's strict comparison). The service paths now require these declarations; The prototype's own demo folder should declare them too.
 
-**Third change:** `demo_catalog.json` declares `households.dma` `filterable: true`, so a filter on the
-household's own dimension passes the filter check order's field check (an undeclared or non-filterable field is `undeclared_filter`).
+**Third change:** `demo_catalog.json` declares `housemates.dma` `filterable: true`, so a filter on the
+housemate's own dimension passes the filter check order's field check (an undeclared or non-filterable field is `undeclared_filter`).
 
 **Fourth change (allowed entity values):** `demo_catalog.json` declares `allowedValues` on each
 segment's entity parameter (app, brand, genre, network): the member IRIs `https://example.test/affinity/id/<kind>/<t>`
 for every target `<t>` that `data.json` scores for that kind, sorted. Discovery then lists them, so a caller can build
 every call from ListSegments alone. The prototype's own demo folder should declare them too.
 
-**Fifth change:** `measures.json` declares `memberClass: https://example.test/affinity/schema/Household`,
-the entity's class, so the graph runtime's member universe is the declared class (every household here is typed with
+**Fifth change:** `measures.json` declares `memberClass: https://example.test/affinity/schema/Housemate`,
+the entity's class, so the graph runtime's member universe is the declared class (every housemate here is typed with
 it, so no answer changes). Once graph fails closed without it, a read without memberClass refuses.
 
 **Refresh (2026-10-21):** `sources.json` and `segments.yaml` are now byte

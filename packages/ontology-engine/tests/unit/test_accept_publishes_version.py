@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import logging
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -415,6 +417,31 @@ class TestFinalStatusFlip:
         assert "late failure" in row["accept_error"]
         assert row["accept_progress"] == {"step": "publish", "state": "failed"}
 
+    @pytest.mark.parametrize(
+        "unreadable", [_throttled, lambda: EndpointConnectionError(endpoint_url="https://dynamodb")]
+    )
+    def test_a_late_publish_failure_whose_proposal_cannot_be_read_again_ends_the_worker_quietly(
+        self, client: Any, fake_publish: Any, caplog: pytest.LogCaptureFixture, unreadable: Any
+    ) -> None:
+        """The worker's failure handling reads the row again to tell an accepted proposal from a deleted one; when
+        that read fails too, it logs and writes nothing, and the accept that finished meanwhile stays."""
+        http, _, aws = client
+
+        def _publish(req, *, on_progress=None):
+            _set_status(aws, "accepted")
+            raise RuntimeError("late failure")
+
+        fake_publish.side_effect = _publish
+        _seed(aws)
+        with (
+            patch.object(proposals, "_read_again", side_effect=unreadable()),
+            caplog.at_level(logging.ERROR, logger="proposals.accept"),
+        ):
+            assert http.post("/ontology/proposals/p-1/accept").status_code == 202
+        row = _proposal(aws)
+        assert row["status"] == "accepted" and row["accept_error"] == "" and "accept_progress" not in row
+        assert any(r.exc_info for r in caplog.records if "could not be read again" in r.getMessage())
+
     def test_success_clears_the_previous_error_and_records_progress(self, client, fake_publish):
         http, _, aws = client
         fake_publish.side_effect = [RuntimeError("first try"), 1]
@@ -780,6 +807,23 @@ class TestGetProposalMemberNames:
         body = http.get("/ontology/proposals/p-1").json()
         held = {"reason": "BREAKING_METRICS", "metrics": [], "metricsHidden": True}
         assert body["autoDeployHeld"] == body["auto_deploy_held"] == held
+
+    def test_the_proposal_list_names_the_metrics_that_held_a_deploy_only_to_a_caller_who_may_see_them(
+        self, client, monkeypatch
+    ):
+        from coa_ontology import governed_visibility
+        from coa_ontology.versions import deploy
+
+        http, start, aws = client
+        metric = {"metricId": "margin", "name": "Margin", "missingClassIri": "https://x/C"}
+        start.side_effect = deploy.BreakingMetricsError([metric])
+        _seed(aws)
+        http.post("/ontology/proposals/p-1/accept")
+        (listed,) = http.get(f"/ontology/proposals/?namespace={NS}").json()["proposals"]
+        assert listed["auto_deploy_held"] == {"reason": "BREAKING_METRICS", "metrics": [metric]}
+        monkeypatch.setattr(governed_visibility, "hidden", lambda: True)
+        (listed,) = http.get(f"/ontology/proposals/?namespace={NS}").json()["proposals"]
+        assert listed["auto_deploy_held"] == {"reason": "BREAKING_METRICS", "metrics": [], "metricsHidden": True}
 
     def test_the_auto_deploy_status_is_read_from_its_deployment_on_each_call(self, client):
         http, _, aws = client

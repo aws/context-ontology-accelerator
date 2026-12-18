@@ -12,7 +12,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock
 
 import pytest
-from coa_mcp.tools.execution import QUERY_TIMEOUT_MS_MAX
+from coa_mcp.tools.execution import QUERY_TIMEOUT_MS_MAX, RequestValidationError
 from coa_mcp.tools.execution import execute_graph_traversal as _execute_graph_traversal
 from coa_mcp.tools.execution import execute_query as _execute_query
 from coa_mcp.tools.execution import execute_rag_retrieval as _execute_rag_retrieval
@@ -252,6 +252,20 @@ class TestExecuteQuery:
         await execute_query(mock_cm, "test", "ns", profile, "tok", timeout_ms=5000)
         payload = mock_cm.invoke.call_args[0][0]
         assert payload["options"]["timeoutMs"] == 5000
+
+    @pytest.mark.asyncio
+    async def test_name_catalog_forwarded_only_as_a_boolean(self, mock_cm, profile):
+        """``nameCatalog`` (experimental, opt in) reaches ``options`` when it is a bool, and only then."""
+        await execute_query(mock_cm, "test", "ns", profile, "tok", name_catalog=True)
+        assert mock_cm.invoke.call_args[0][0]["options"]["nameCatalog"] is True
+        await execute_query(mock_cm, "test", "ns", profile, "tok", name_catalog=False)
+        assert mock_cm.invoke.call_args[0][0]["options"]["nameCatalog"] is False  # an explicit opt out is sent
+        await execute_query(mock_cm, "test", "ns", profile, "tok")
+        assert "nameCatalog" not in mock_cm.invoke.call_args[0][0]["options"]
+        calls_before = mock_cm.invoke.call_count
+        with pytest.raises(RequestValidationError):
+            await execute_query(mock_cm, "test", "ns", profile, "tok", name_catalog="yes")  # type: ignore[arg-type]
+        assert mock_cm.invoke.call_count == calls_before  # refused before any Context Manager call
 
     @pytest.mark.asyncio
     async def test_absent_timeout_ms_not_forwarded(self, mock_cm, profile):

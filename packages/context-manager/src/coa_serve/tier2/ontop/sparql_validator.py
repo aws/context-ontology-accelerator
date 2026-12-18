@@ -3,8 +3,10 @@
 
 """Validate LLM-generated SPARQL before execution.
 
-Stages: rdflib syntax parse, URI existence against the published ontology in
-Neptune, a conservative domain/range check, and a projection/determinism check.
+Two-stage validation:
+1. Syntax validation using rdflib's SPARQL parser
+2. URI existence check — the vocabulary terms of the parsed query (predicates and ``rdf:type`` classes), verified
+   against the published ontology in Neptune
 
 If validation fails, the pipeline falls through to Tier 3 with the failed
 SPARQL as a hint for the knowledge retriever.
@@ -22,12 +24,13 @@ from typing import Any
 import structlog
 from coa_common.constants import URN_PREFIX as _URN_PREFIX
 from coa_common.constants import StructuredBackend
+from coa_common.ttl_cache import TtlLruCache
+from rdflib import RDF, RDFS, URIRef, Variable
 from rdflib.paths import Path
 from rdflib.plugins.sparql import prepareQuery
-from rdflib.term import URIRef
+from rdflib.plugins.sparql.parserutils import CompValue
 
 from ...clients.base import GraphClient
-from ...clients.ttl_cache import TtlLruCache
 from ...query_utils import (
     IS_MAPPED_IRI,
     NEPTUNE_HINT_PREFIX,
@@ -40,19 +43,23 @@ from ...query_utils import (
     unmapped_property_filter,
     validate_namespace,
 )
-from ..sparql_algebra import SAFE_URI_RE as _SAFE_URI_RE
+from ..sparql.query_rules import typed_plain_counts
+from ..sparql.stored_terms import negates, read_terms
+from ..sparql_algebra import SAFE_URI_RE, exists_body, parse
 
 logger = structlog.get_logger(__name__)
 
-_MAX_FEEDBACK_CHARS = 240
+# Public: the native strategy keeps instance IRIs read from data to this shape too.
 
-# Max URIs to validate per query. LLM-generated SPARQL can reference many IRIs;
-# validating all would produce large Neptune VALUES clauses risking timeouts.
-# 10 is sufficient to catch hallucinated URIs (the primary failure mode).
-_MAX_URI_VALIDATION_COUNT = 10
-# Max terms the query console's pre-translation check reads. Higher than the cap
-# above because a miss here is not a hallucination but a real term with no mapping,
-# and a multi-join query names more than ten terms; one VALUES clause keeps it cheap.
+# Each check below is a round trip to the ontology store inside the request's deadline, so each is bounded:
+# - the terms a check reads (vocabulary IRIs, domain pairs, typed literals); the rest is logged, not checked;
+# - the classes the superclass lookup expands (also what ends it on a deep or cyclic hierarchy);
+# - the error text handed back to the LLM for its retry.
+_MAX_TERMS_CHECKED = 20
+_MAX_SUPERCLASSES = 200
+_MAX_FEEDBACK_CHARS = 240
+# Max terms the query console's pre-translation check reads. Higher than the cap above because a miss here is
+# not a hallucination but a real term with no mapping, and a multi-join query names more than ten terms.
 _MAX_VKG_TERM_CHECK_COUNT = 50
 # The properties deploy marked unmapped are read per namespace and kept this long, so a
 # validation costs no Neptune query for them and a deploy is seen within a minute (the
@@ -95,6 +102,9 @@ class ValidationResult:
 
     valid: bool
     error: str | None = None
+    # A finding the data may not share (a domain/range mismatch: rdfs:domain is an inference rule, not a constraint
+    # the data must meet); a translator may run such a query on its last attempt.
+    waivable: bool = False
 
 
 class SPARQLValidator:
@@ -105,20 +115,28 @@ class SPARQLValidator:
         graph_client: GraphClient,
         graph_uri_template: str | None = None,
         *,
+        entity_counts: bool = True,
         clock: Callable[[], float] = time.monotonic,
         backend: StructuredBackend = StructuredBackend.SQL,
     ):
         """Bind the graph client and named-graph URI template for validation.
 
-        ``clock`` is the monotonic clock for the kept reads of each namespace's unmapped
-        properties, injectable for tests. ``backend`` is the backend that answers the
-        validated queries: the ``coa:isMapped false`` property marker comes from the
-        R2RML, so only a query a SQL backend answers is refused for naming a marked
-        property. The native writer of a graph source (``RDF_SPARQL``) is checked
-        without it.
+        Args:
+            graph_client: Graph client used for URI existence checks.
+            graph_uri_template: Optional named-graph URI template; a default is
+                resolved when None.
+            entity_counts: Reject a plain COUNT over a typed entity (B1a). The native
+                SPARQL translator turns it off: its query rules check counts more widely.
+            clock: The monotonic clock for the kept reads of each namespace's unmapped
+                properties, injectable for tests.
+            backend: The backend that answers the validated queries: the ``coa:isMapped false``
+                property marker comes from the R2RML, so only a query a SQL backend answers is
+                refused for naming a marked property. The native writer of a graph source
+                (``RDF_SPARQL``) is checked without it.
         """
         self._graph = graph_client
         self._graph_uri_template = get_graph_uri_template(graph_uri_template)
+        self._entity_counts = entity_counts
         self._checks_unmapped = backend == StructuredBackend.SQL
         self._unmapped: TtlLruCache[str, frozenset[str]] = TtlLruCache(
             ttl_s=_UNMAPPED_CACHE_TTL_S, max_size=_UNMAPPED_CACHE_NAMESPACES, time_fn=clock
@@ -167,8 +185,21 @@ class SPARQLValidator:
         if not dr_result.valid:
             return dr_result
 
-        # Stage 4: fail-closed determinism / projection checks on defects detectable
-        # from the SPARQL text alone (unaliased aggregates, plain entity counts).
+        # Stage 4: determinism / projection check (B1a + B1b). Fail-CLOSED on
+        # DETERMINISTICALLY detectable defects only: (a) an aggregate projection with
+        # no explicit `AS ?alias`, or aliased to a non-descriptive bare name that
+        # drifts run-to-run (?count/?value/?result/?n) — the direct cause of the
+        # ~1-in-3 KeyError for typed clients; and (b) a plain COUNT(?v) over a
+        # variable typed as a class instance (?v a :Class), which counts
+        # join-multiplied rows and drifts between COUNT and COUNT(DISTINCT) run to
+        # run (measured 2/10 on the HAVING/GROUP-BY family). Both are wrong
+        # regardless of the question. It does NOT judge LIMIT or the COUNT-vs-DISTINCT
+        # choice for LITERAL-valued counts — those need the NL question's intent (a
+        # prompt-side rule + the determinism regression suite own them); guessing
+        # there would over-block. Column NAME drift between two correct names
+        # (?id vs ?claimId) is likewise left to the prompt — both are valid, so
+        # failing closed would reject correct output. (b) is off on the native
+        # path, whose query rules (R5) check every entity count instead.
         return self._validate_projection_aliases(sparql)
 
     # Aggregate functions whose SELECT projection must carry a stable, explicit,
@@ -272,52 +303,28 @@ class SPARQLValidator:
             return entity_count
         return ValidationResult(valid=True)
 
-    # A COUNT( ?v ) — single variable, NOT already DISTINCT, NOT COUNT(*).
-    _PLAIN_COUNT_RE = re.compile(r"\bCOUNT\s*\(\s*(?!DISTINCT\b)\??(\w+)\s*\)", re.IGNORECASE)
-
-    # ?v is a typed class instance: `?v a <Class>` or `?v rdf:type <Class>`, where
-    # the type is an IRI (<...>), a prefixed name (ind:Claims), or `a` shorthand.
-    # Also matches blank-node subjects (`_:b1 a :Class`) so a typed blank node is
-    # not missed. Captures the subject name (var name, or blank-node label) in one
-    # of two alternation groups.
-    _TYPED_SUBJECT_RE = re.compile(
-        r"(?:\?(\w+)|_:(\w+))\s+(?:a|rdf:type)\s+(?:<[^>]+>|\w*:\w+)",
-        re.IGNORECASE,
-    )
-
     def _validate_entity_count_distinct(self, sparql: str) -> ValidationResult:
         """Fail-closed when a plain ``COUNT(?v)`` counts a typed class instance.
 
-        ``?v a :Class`` / ``?v rdf:type :Class`` marks ``?v`` as an ENTITY. Counting
-        it with a bare ``COUNT`` (no DISTINCT) counts join-multiplied solution rows,
-        so on 1-to-many joins the count inflates and the same question drifts between
-        ``COUNT`` and ``COUNT(DISTINCT)`` between runs. Entity counts must be
-        ``COUNT(DISTINCT ?v)``.
-
-        Conservative — fires ONLY when BOTH hold, both read from the SPARQL text:
-          1. a plain ``COUNT(?v)`` (single var, not already DISTINCT, not ``*``), and
-          2. ``?v`` is a typed subject somewhere in the query (``?v a <...>`` or
-             ``?v rdf:type <...>``).
-        A count of a datatype-property value (``COUNT(DISTINCT ?status)``,
-        ``COUNT(?amount)``) is left alone — those variables are not typed entities.
+        ``?v a :Class`` marks ``?v`` as an ENTITY. Counting it with a bare ``COUNT`` (no DISTINCT) counts
+        join-multiplied solution rows, so on 1-to-many joins the count inflates and the same question drifts between
+        ``COUNT`` and ``COUNT(DISTINCT)`` between runs (the B1a instance measured on the HAVING/GROUP-BY family).
+        Read on the parsed query, so a string literal or a comment never matches. A count of an untyped or
+        literal-valued variable, and ``COUNT(*)``, are left alone.
         """
-        # findall returns (var, bnode) tuples (one group empty per match); collect
-        # whichever side matched so both ?var and _:bnode typed subjects are covered.
-        typed_vars = {v or b for v, b in self._TYPED_SUBJECT_RE.findall(sparql)}
-        if not typed_vars:
+        counts = typed_plain_counts(sparql) if self._entity_counts else []
+        if not counts:
             return ValidationResult(valid=True)
-        for var in self._PLAIN_COUNT_RE.findall(sparql):
-            if var in typed_vars:
-                return ValidationResult(
-                    valid=False,
-                    error=(
-                        f"COUNT(?{var}) counts a typed entity (?{var} is bound via "
-                        "`a <Class>`) with row multiplicity — use "
-                        f"COUNT(DISTINCT ?{var}) so the count is stable and does not "
-                        "inflate on 1-to-many joins."
-                    ),
-                )
-        return ValidationResult(valid=True)
+        var = counts[0]
+        return ValidationResult(
+            valid=False,
+            error=(
+                f"COUNT(?{var}) counts a typed entity (?{var} is bound via "
+                "`a <Class>`) with row multiplicity — use "
+                f"COUNT(DISTINCT ?{var}) so the count is stable and does not "
+                "inflate on 1-to-many joins."
+            ),
+        )
 
     # Matches single- or double-quoted SPARQL string literals (with backslash
     # escapes), including the triple-quoted long forms, so their contents can be
@@ -378,13 +385,15 @@ class SPARQLValidator:
     def _validate_syntax(self, sparql: str) -> ValidationResult:
         """Parse SPARQL with rdflib to check syntax validity."""
         try:
-            prepareQuery(sparql)
+            parse(sparql)
             return ValidationResult(valid=True)
-        except Exception:
-            logger.debug("sparql_syntax_error", sparql_length=len(sparql))
-            return ValidationResult(valid=False, error="SPARQL syntax error")
-
-    _subject_names = ""
+        except Exception as e:
+            # The parser's message (position and what it expected) is what lets the retry fix the query.
+            detail = " ".join(str(e).split())[:_MAX_FEEDBACK_CHARS]
+            logger.debug("sparql_syntax_error", sparql_length=len(sparql), detail=detail)
+            return ValidationResult(
+                valid=False, error=f"SPARQL syntax error: {detail}" if detail else "SPARQL syntax error"
+            )
 
     async def _validate_uris(
         self, sparql: str, namespace: str, graph_iris: list[str] | None = None
@@ -399,21 +408,24 @@ class SPARQLValidator:
                     logger.warning("malformed_governed_metric_uri", urn=urn, namespace=namespace)
                     return ValidationResult(valid=False, error="Malformed GovernedMetric URI")
 
-            uris = self._uris_to_check(sparql, namespace)
-            if not uris:
+            safe_uris = self._uris_to_check(sparql, namespace)
+            if not safe_uris:
                 return await self._refuse_unmapped_names(sparql, namespace)
-            if any(not _SAFE_URI_RE.match(uri) for uri in uris):
+            if any(not SAFE_URI_RE.match(uri) for uri in safe_uris):  # keeps injection out of the query
                 return ValidationResult(valid=False, error="URI contains invalid characters")
 
-            values_clause = " ".join(f"(<{uri}>)" for uri in uris)
+            # Single round-trip batch check: count URIs that exist as subjects
+            values_clause = " ".join(f"(<{uri}>)" for uri in safe_uris)
             graph_uri_prefix = namespace_graph_prefix(self._graph_uri_template, namespace)
-            # A property deploy marked unmapped is not counted, so a query naming one gets
-            # the feedback of an unknown IRI. That is for a SQL backend only (see
-            # ``backend`` in ``__init__``).
+            # COUNT(DISTINCT ?s) is what makes this safe to scope: a subject in two
+            # of the namespace's graphs still counts once, so the threshold below is
+            # unaffected by the query form.
+            # A property deploy marked unmapped is not counted, so a query naming one gets the feedback of an unknown
+            # IRI. That is for a SQL backend only (see ``backend`` in ``__init__``).
             unmapped = unmapped_property_filter("?s") if self._checks_unmapped else ""
             body = f"VALUES (?s) {{ {values_clause} }} ?s ?p ?o . {unmapped}"
             found, present = await self._found_subjects(body, graph_uri_prefix, graph_iris)
-            if found < len(uris) and graph_iris:
+            if found < len(safe_uris) and graph_iris:
                 unscoped, present_unscoped = await self._found_subjects(body, graph_uri_prefix, None)
                 if unscoped > found:
                     logger.warning(
@@ -425,15 +437,15 @@ class SPARQLValidator:
                     )
                 found, present = unscoped, present_unscoped
 
-            if found < len(uris):
-                missing = [u for u in uris if u not in present] if present is not None else []
+            if found < len(safe_uris):
+                missing = [u for u in safe_uris if u not in present] if present is not None else []
                 logger.warning(
                     "uri_batch_check_failed",
                     namespace=namespace,
-                    expected=len(uris),
+                    expected=len(safe_uris),
                     found=found,
                     graphs=len(graph_iris or []),
-                    uris=(missing or uris)[:5],
+                    uris=(missing or safe_uris)[:5],
                 )
                 return ValidationResult(valid=False, error=self._missing_message(missing))
 
@@ -552,7 +564,7 @@ class SPARQLValidator:
         a class marker of the namespace here.
         """
         terms = sorted(
-            t for t in {*classes, *properties} if not t.startswith(self._STANDARD_PREFIXES) and _SAFE_URI_RE.match(t)
+            t for t in {*classes, *properties} if not t.startswith(self._STANDARD_PREFIXES) and SAFE_URI_RE.match(t)
         )[:_MAX_VKG_TERM_CHECK_COUNT]
         if not terms:
             return None
@@ -596,7 +608,17 @@ class SPARQLValidator:
         return " ".join(sentences) or None
 
     def _uris_to_check(self, sparql: str, namespace: str) -> list[str]:
-        return self._extract_uris(sparql)[:_MAX_URI_VALIDATION_COUNT]
+        """The terms of the query the existence check reads: its vocabulary, at most ``_MAX_TERMS_CHECKED`` of it."""
+        uris = self._vocabulary_iris(sparql)
+        if len(uris) > _MAX_TERMS_CHECKED:
+            logger.info(
+                "uri_check_capped",
+                namespace=namespace,
+                total=len(uris),
+                checked=_MAX_TERMS_CHECKED,
+                unchecked=uris[_MAX_TERMS_CHECKED:][:5],
+            )
+        return uris[:_MAX_TERMS_CHECKED]
 
     @staticmethod
     def _missing_message(missing: list[str]) -> str:
@@ -618,11 +640,12 @@ class SPARQLValidator:
         """
         scoped = graph_scoped_body(body, graph_uri_prefix, graph_iris)
         rows = await self._graph.query(
-            f"SELECT (COUNT(DISTINCT ?s) AS ?found){self._subject_names} WHERE {{ {scoped} }}"
+            "SELECT (COUNT(DISTINCT ?s) AS ?found) "
+            f'(GROUP_CONCAT(DISTINCT STR(?s); separator=" ") AS ?iris) WHERE {{ {scoped} }}'
         )
         if not rows:
             return 0, None
-        iris = rows[0].get("iris") if self._subject_names else None
+        iris = rows[0].get("iris")
         return int(rows[0]["found"]), set(str(iris).split()) if iris is not None else None
 
     async def _ask_scoped(self, body: str, graph_uri_prefix: str, graph_iris: list[str] | None) -> bool:
@@ -635,15 +658,22 @@ class SPARQLValidator:
         "http://purl.org/",
     )
 
-    def _extract_uris(self, sparql: str) -> list[str]:
-        """Extract domain-specific entity URIs (excludes standard vocabs and bare namespaces).
+    def _vocabulary_iris(self, sparql: str) -> list[str]:
+        """The ontology terms the query names: its predicates and ``rdf:type`` classes, sorted.
 
-        GovernedMetric IRIs (``urn:coa:{ns}:metric:{name}``) are
-        well-formed by pattern but not http subjects in the ontology graph, so
-        they are excluded from the http URI-existence check.
+        Read on the parsed query, so prefixed names count, and predicates inside property paths and EXISTS bodies
+        too. Other IRIs (subjects, objects) are instances, which the ontology does not hold. Standard vocabularies,
+        bare namespaces and non-http IRIs (``urn:`` metric IRIs have their own check) are left out.
         """
-        all_uris = re.findall(r"<(http[^>]+)>", sparql)
-        return [u for u in all_uris if not u.startswith(self._STANDARD_PREFIXES) and not u.endswith(("#", "/"))]
+        terms = read_terms(sparql)
+        predicates, classes = terms.predicates, terms.classes
+        return sorted(
+            u
+            for u in predicates | classes
+            if u.startswith(("http://", "https://"))
+            and not u.startswith(self._STANDARD_PREFIXES)
+            and not u.endswith(("#", "/"))
+        )
 
     async def _validate_domain_range(
         self, sparql: str, namespace: str, graph_iris: list[str] | None = None
@@ -666,21 +696,28 @@ class SPARQLValidator:
         if not pairs:
             return ValidationResult(valid=True)
 
-        # Limit to keep the Neptune round-trip bounded.
-        pairs = pairs[:_MAX_URI_VALIDATION_COUNT]
-        for class_uri, prop_uri in pairs:
-            if not (_SAFE_URI_RE.match(class_uri) and _SAFE_URI_RE.match(prop_uri)):
-                continue
+        pairs = [(c, p) for c, p in pairs if SAFE_URI_RE.match(c) and SAFE_URI_RE.match(p)][:_MAX_TERMS_CHECKED]
+        if pairs:
             try:
-                compatible = await self._is_domain_compatible(class_uri, prop_uri, namespace, graph_iris)
+                verdicts = await self._domain_verdicts(pairs, namespace, graph_iris)
+                if graph_iris and False in verdicts.values():
+                    # A compatible domain published in an unmarked graph would read as a mismatch; confirm over the
+                    # full prefix before rejecting.
+                    verdicts = await self._domain_verdicts(pairs, namespace, None)
             except Exception as e:
                 logger.debug("domain_range_check_skipped", error=str(e))
-                continue  # fail-open on any error
-            if compatible is False:
+                verdicts = {}  # fail-open on any error
+            mismatch = next((pair for pair in pairs if verdicts.get(pair) is False), None)
+            if mismatch is not None:
+                class_uri, prop_uri = mismatch
                 logger.warning("domain_range_mismatch", class_uri=class_uri, prop_uri=prop_uri)
-                return ValidationResult(valid=False, error="Property used on incompatible class (domain mismatch)")
+                return ValidationResult(
+                    valid=False,
+                    error=f"Property <{prop_uri}> used on incompatible class <{class_uri}> (domain mismatch)",
+                    waivable=True,
+                )
 
-        return await self._validate_literal_ranges(sparql, namespace, graph_iris, _MAX_URI_VALIDATION_COUNT)
+        return await self._validate_literal_ranges(sparql, namespace, graph_iris, _MAX_TERMS_CHECKED)
 
     async def _validate_literal_ranges(
         self, sparql: str, namespace: str, graph_iris: list[str] | None, limit: int
@@ -690,8 +727,8 @@ class SPARQLValidator:
         except Exception as e:
             logger.warning("property_literal_type_extract_failed", error=str(e), namespace=namespace)
             return ValidationResult(valid=True)
-        for prop_uri, literal_type in range_pairs[:limit]:
-            if not (_SAFE_URI_RE.match(prop_uri) and _SAFE_URI_RE.match(literal_type)):
+        for prop_uri, literal_type in range_pairs[:_MAX_TERMS_CHECKED]:
+            if not (SAFE_URI_RE.match(prop_uri) and SAFE_URI_RE.match(literal_type)):
                 continue
             try:
                 compatible = await self._is_range_compatible(prop_uri, literal_type, namespace, graph_iris)
@@ -700,7 +737,9 @@ class SPARQLValidator:
                 continue
             if compatible is False:
                 logger.warning("range_mismatch", prop_uri=prop_uri, literal_type=literal_type)
-                return ValidationResult(valid=False, error="Literal type incompatible with property range")
+                return ValidationResult(
+                    valid=False, error="Literal type incompatible with property range", waivable=True
+                )
 
         return ValidationResult(valid=True)
 
@@ -725,44 +764,23 @@ class SPARQLValidator:
         return None
 
     def _extract_typed_property_uses(self, sparql: str) -> list[tuple[str, str]]:
-        """Extract (class_uri, property_uri) pairs where a typed var uses a property.
+        """Extract (class_uri, property_uri) pairs where a typed variable uses a property.
 
-        Maps each variable to its asserted ``a <Class>`` type, then pairs it with
-        each property applied to that variable. Handles BOTH explicit ``<http…>``
-        IRIs AND prefixed names (``ind:Foo``) — expanding the latter via the
-        query's PREFIX declarations — because the LLM is instructed to emit
-        prefixed names, so a full-IRI-only check would rarely fire. Conservative:
-        yields nothing on anything it cannot resolve (caller treats empty as
-        "pass"), so it never false-rejects.
+        Read on the parsed query, so every triple counts (also after ``;`` / ``,``, with prefixed names expanded). A
+        type applies where it is in scope: in its own group and the groups nested in it, never from one UNION branch
+        to the other, out of an OPTIONAL / MINUS / EXISTS body, or across a subquery. A variable with more than one
+        class there is skipped, since its property may belong to either. Conservative: a pair is only ever a reason
+        to ask, and anything unreadable yields nothing.
         """
-        prefixes = self._parse_prefixes(sparql)
-
-        def _resolve(t: str) -> str | None:
-            return self._resolve_uri_token(t, prefixes)
-
-        # A term is either <IRI> or a prefixed name (pfx:Local). Used for both
-        # the class (after `a`/`rdf:type`) and the property position.
-        term = r"(?:<(?:http[^>]+)>|\w+:\w+)"
-        type_re = re.compile(rf"\?(\w+)\s+(?:a|rdf:type)\s+({term})")
-        var_to_class: dict[str, str] = {}
-        for m in type_re.finditer(sparql):
-            cls = _resolve(m.group(2).strip("<>"))
-            if cls:
-                var_to_class[m.group(1)] = cls
-
-        prop_re = re.compile(rf"\?(\w+)\s+({term})")
+        types: list[tuple[tuple[Any, ...], Variable, str]] = []
+        uses: list[tuple[tuple[Any, ...], Variable, str]] = []
+        _collect_typing(parse(sparql).algebra, (), types, uses)
         pairs: list[tuple[str, str]] = []
-        for m in prop_re.finditer(sparql):
-            var = m.group(1)
-            raw = m.group(2).strip("<>")
-            # Skip the rdf:type predicate itself ('a' won't match \w+:\w+; rdf:type would).
-            if raw in ("rdf:type",):
-                continue
-            prop = _resolve(raw)
-            cls = var_to_class.get(var)
-            if cls and prop and not prop.startswith(self._STANDARD_PREFIXES):
-                pairs.append((cls, prop))
-        return pairs
+        for where, var, prop in uses:
+            classes = {cls for at, v, cls in types if v == var and where[: len(at)] == at}
+            if len(classes) == 1 and not prop.startswith(self._STANDARD_PREFIXES):
+                pairs.append((classes.pop(), prop))
+        return list(dict.fromkeys(pairs))
 
     def _extract_property_literal_types(self, sparql: str) -> list[tuple[str, str]]:
         """Extract (property_uri, xsd_type_uri) pairs from typed literal usage.
@@ -788,30 +806,71 @@ class SPARQLValidator:
 
         return pairs
 
-    async def _is_domain_compatible(
-        self, class_uri: str, prop_uri: str, namespace: str, graph_iris: list[str] | None = None
-    ) -> bool | None:
-        """Return False on a clear domain mismatch, True if compatible, None if unknown.
+    async def _domain_verdicts(
+        self, pairs: list[tuple[str, str]], namespace: str, graph_iris: list[str] | None
+    ) -> dict[tuple[str, str], bool | None]:
+        """Per (class, property): False on a clear domain mismatch, True if compatible, None if no domain declared.
 
-        Asks Neptune: does ``prop`` declare an ``rdfs:domain`` that is NOT
-        ``class`` and NOT a superclass of ``class``? If such a declared,
-        incompatible domain exists → False. If the property has a compatible
-        declared domain → True. If the property declares no domain (or it can't
-        be determined) → None (treated as pass by the caller).
+        The declared domains of the properties in one round trip, then the superclasses of the classes whose property
+        declares one. A domain is compatible when it is the class or one of its superclasses.
         """
-        graph_uri_prefix = namespace_graph_prefix(self._graph_uri_template, namespace)
-        # Does the property have ANY declared domain compatible with class?
-        compat = f"<{prop_uri}> rdfs:domain ?d . <{class_uri}> rdfs:subClassOf* ?d ."
-        if await self._ask_scoped(compat, graph_uri_prefix, graph_iris):
-            return True
-        # No compatible domain found — does it declare a domain at all?
-        if await self._ask_scoped(f"<{prop_uri}> rdfs:domain ?d .", graph_uri_prefix, graph_iris):
-            if graph_iris:
-                # A compatible domain published in an unmarked graph would read as a
-                # mismatch; confirm over the full prefix before rejecting.
-                return await self._is_domain_compatible(class_uri, prop_uri, namespace, None)
-            return False  # declares a domain, but none compatible with class → mismatch
-        return None  # no declared domain → cannot judge → pass
+        prefix = namespace_graph_prefix(self._graph_uri_template, namespace)
+        props = sorted({p for _, p in pairs})
+        body = f"VALUES ?p {{ {' '.join(f'<{p}>' for p in props)} }} ?p <{RDFS.domain}> ?d"
+        domains = await self._bindings(body, "?p ?d", prefix, graph_iris)
+        classes = sorted({c for c, p in pairs if domains.get(p)})
+        supers = await self._superclasses(classes, prefix, graph_iris) if classes else {}
+        verdicts: dict[tuple[str, str], bool | None] = {}
+        for c, p in pairs:
+            ancestors, incomplete = supers.get(c, ({c}, False))
+            if not domains.get(p):
+                verdicts[(c, p)] = None
+            elif domains[p] & ancestors:
+                verdicts[(c, p)] = True
+            else:  # an unfinished closure is no evidence of a mismatch
+                verdicts[(c, p)] = None if incomplete else False
+        return verdicts
+
+    async def _superclasses(
+        self, classes: list[str], graph_uri_prefix: str, graph_iris: list[str] | None
+    ) -> dict[str, tuple[set[str], bool]]:
+        """Each class with all its superclasses across the namespace's graphs, and whether the closure stopped short.
+
+        A ``subClassOf*`` path only follows edges inside one graph, and a namespace published as several modules
+        keeps a class's edge in its own module: so the closure is taken per graph, then again from the superclasses
+        it reached, until nothing new turns up (one round per module boundary on the chain). Bounded by the classes
+        expanded; a closure cut short is reported, so its verdict is unknown rather than a mismatch.
+        """
+        reach: dict[str, set[str]] = {}
+        todo = set(classes)
+        # Each round expands only classes not expanded before, so the class cap also ends the loop.
+        while todo and len(reach) < _MAX_SUPERCLASSES:
+            body = f"VALUES ?c {{ {' '.join(f'<{c}>' for c in sorted(todo))} }} ?c <{RDFS.subClassOf}>* ?sup"
+            found = await self._bindings(body, "?c ?sup", graph_uri_prefix, graph_iris)
+            for c in todo:
+                reach[c] = found.get(c, set()) | {c}
+            todo = {s for ups in found.values() for s in ups if SAFE_URI_RE.match(s)} - reach.keys()
+        out: dict[str, tuple[set[str], bool]] = {}
+        for c in classes:
+            seen, frontier = {c}, [c]
+            while frontier:
+                frontier = [s for x in frontier for s in reach.get(x, ()) if s not in seen]
+                seen.update(frontier)
+            out[c] = (seen, bool(seen - reach.keys()))  # a superclass not expanded: the chain may go on
+        return out
+
+    async def _bindings(
+        self, body: str, variables: str, graph_uri_prefix: str, graph_iris: list[str] | None
+    ) -> dict[str, set[str]]:
+        """``SELECT DISTINCT ?k ?v`` over ``body`` (scoped like the other checks), as k -> {v}."""
+        key, value = variables.replace("?", "").split()
+        scoped = graph_scoped_body(body, graph_uri_prefix, graph_iris)
+        rows = await self._graph.query(f"SELECT DISTINCT {variables} WHERE {{ {scoped} }}")
+        out: dict[str, set[str]] = {}
+        for row in rows or []:
+            if row.get(key) is not None and row.get(value) is not None:
+                out.setdefault(str(row[key]), set()).add(str(row[value]))
+        return out
 
     # XSD numeric type hierarchy: subtypes that are compatible with their supertypes.
     # e.g. xsd:integer is-a xsd:decimal, so a literal typed xsd:integer is compatible
@@ -830,7 +889,7 @@ class SPARQLValidator:
         """Return False on a clear range mismatch, True if compatible, None if unknown.
 
         Asks Neptune: does ``prop`` declare an ``rdfs:range`` that is incompatible
-        with ``literal_type``? Same fail-open semantics as _is_domain_compatible.
+        with ``literal_type``? Fail-open like the domain check.
         Also checks XSD type hierarchy (e.g. xsd:integer is compatible with
         rdfs:range xsd:decimal).
         """
@@ -852,3 +911,47 @@ class SPARQLValidator:
             # Same reason as the domain check: confirm over the full prefix.
             return await self._is_range_compatible(prop_uri, literal_type, namespace, None)
         return False  # declares a range, but not compatible with literal type
+
+
+def _collect_typing(
+    node: object,
+    where: tuple[Any, ...],
+    types: list[tuple[tuple[Any, ...], Variable, str]],
+    uses: list[tuple[tuple[Any, ...], Variable, str]],
+) -> None:
+    """Record ``?v a <C>`` (types) and ``?v <p> ?o`` (uses) with ``where``, the chain of scopes they sit in.
+
+    A type applies to a use when its chain is a prefix of the use's: the same group or one nested in it. A negated
+    pattern (NOT EXISTS, !EXISTS, the right of MINUS) is not read: its triples need not hold, so a "mismatch" there
+    may be the very thing the query excludes.
+    """
+    if isinstance(node, (list, tuple)):
+        for item in node:
+            _collect_typing(item, where, types, uses)
+        return
+    if not isinstance(node, CompValue):
+        return
+    name, key = node.name, id(node)
+    if negates(node):
+        return
+    if name == "BGP":
+        for s, p, o in node.triples:
+            if isinstance(s, Variable) and isinstance(p, URIRef):
+                if p != RDF.type:
+                    uses.append((where, s, str(p)))
+                elif isinstance(o, URIRef):
+                    types.append((where, s, str(o)))
+    elif name == "Union":
+        _collect_typing(node.p1, (*where, (key, 1)), types, uses)
+        _collect_typing(node.p2, (*where, (key, 2)), types, uses)
+    elif name == "Minus":
+        _collect_typing(node.p1, where, types, uses)
+    elif name == "LeftJoin":
+        _collect_typing(node.p1, where, types, uses)
+        _collect_typing([node.p2, node.expr], (*where, (key, 2)), types, uses)
+    elif name == "Builtin_EXISTS":
+        _collect_typing(exists_body(node), (*where, (key,)), types, uses)  # the algebra of the body
+    elif name == "Project" or name.endswith("Query"):
+        _collect_typing(node.p, ((key,),), types, uses)  # a (sub)query starts a scope of its own
+    else:
+        _collect_typing([v for k, v in node.items() if k != "_vars"], where, types, uses)

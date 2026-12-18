@@ -4,7 +4,7 @@
 
 A request carries segments[] (1 to the catalog's maxSegments, default 8) and an optional segmentLogic "AND" | "OR"
 (default AND); filters stay AND-ed outside the group, and each condition only filters members. AND keeps one
-FILTER EXISTS per segment with typed inline parameters; OR renders one FILTER (EXISTS {...} || EXISTS {...}), and the
+FILTER EXISTS per segment (existing texts byte-identical); OR renders one FILTER (EXISTS {...} || EXISTS {...}), and the
 guard admits exactly that registered group. Fixture (measure_support): jazz interest = C1, C2; soccer interest = C1;
 interested_in(jazz, 0.75) = C1 (0.9), C2 (0.8); buyers = C1, C2, C3; C1 O1 100 + O2 50, C2 O3 30 + O5 (no amount),
 C3 O4 20; C1 and C3 West, C2 East.
@@ -107,14 +107,14 @@ def test_segment_logic_is_and_or_or(tmp_path: Path, logic: object, code: str) ->
 
 
 def test_or_on_a_grouped_member_count_is_answered(tmp_path: Path) -> None:
-    """Grouped EXISTS coverage serves OR conditions with default and explicit score thresholds."""
+    """C1: served since the grouped coverage form takes EXISTS for OR; soccer fans C1, jazz >= 0.75 C1 and C2."""
     request = {"segments": [SOCCER_FANS, JAZZ_075], "segmentLogic": "OR", "metrics": ["member_count"],
                "groupBy": [{"field": "region"}]}  # fmt: skip
     result = execute_measure(*write_fixture(tmp_path), request)
     assert (result["status"], result["groups"]) == ("ok", [{"key": "East", "value": 1}, {"key": "West", "value": 1}])
 
 
-def test_and_texts_match_inline_parameter_golden(tmp_path: Path) -> None:
+def test_existing_and_texts_are_byte_identical(tmp_path: Path) -> None:
     golden = json.loads(GOLDEN.read_text())
     paths = write_fixture(tmp_path)
     for name, request in golden["requests"].items():

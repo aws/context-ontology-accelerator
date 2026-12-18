@@ -30,6 +30,7 @@ SUFFIXES = [
     "/checks",
     "/queries",
     "/questions/{questionId}/check",
+    "/question-suggestions",
 ]
 PROPOSAL = "0f1e2d3c-4b5a-4968-8776-655443322110"
 NAMESPACE = "11111111-1111-4111-8111-111111111111"
@@ -86,14 +87,14 @@ def test_a_change_set_id_is_filled_into_the_engine_path(mock_urlopen, mod):
     resp.__exit__ = MagicMock(return_value=False)
     mock_urlopen.return_value = resp
     event = {
-        "httpMethod": "POST",
-        "resource": f"{STUDIO}/changesets/{{changeSetId}}/apply",
+        "httpMethod": "GET",
+        "resource": f"{STUDIO}/changesets/{{changeSetId}}/preview",
         "pathParameters": {"namespaceId": NAMESPACE, "proposalId": PROPOSAL, "changeSetId": "20261020T0000Z-ab12cd34"},
         "queryStringParameters": None,
         "requestContext": {"authorizer": {"principalId": "alice@example.com"}},
-        "body": '{"expectedRevision": 3}',
+        "body": None,
     }
     mod.handler(event, None)
     url = mock_urlopen.call_args[0][0].full_url
-    path = f"/ontology/proposals/{PROPOSAL}/studio/changesets/20261020T0000Z-ab12cd34/apply"
+    path = f"/ontology/proposals/{PROPOSAL}/studio/changesets/20261020T0000Z-ab12cd34/preview"
     assert url == f"{mod.ENDPOINT}{path}?namespace={NAMESPACE}"

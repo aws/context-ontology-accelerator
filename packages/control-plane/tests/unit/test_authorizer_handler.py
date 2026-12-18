@@ -618,7 +618,7 @@ CONTROL_PLANE_ROUTES: list[tuple[str, str, str]] = [
     ("POST", "/namespaces/{namespaceId}/import-osi", "manageMetric"),
     ("POST", "/namespaces/{namespaceId}/import-osi/upload-url", "manageMetric"),
     ("POST", "/namespaces/{namespaceId}/import-metrics", "manageMetric"),
-    # Metric service — EvaluateMetrics and its discovery reads; the governed-model import writes
+    # Metric service — EvaluateMetrics and its discovery reads
     ("POST", "/namespaces/{namespaceId}/evaluate-metrics", "readMetric"),
     ("POST", "/namespaces/{namespaceId}/evaluate-metrics/compile", "readMetric"),
     ("GET", "/namespaces/{namespaceId}/evaluate-metrics/catalog", "readMetric"),
@@ -677,6 +677,7 @@ CONTROL_PLANE_ROUTES: list[tuple[str, str, str]] = [
         "/namespaces/{namespaceId}/proposals/{proposalId}/studio/questions/{questionId}/check",
         "manageOntology",
     ),
+    ("POST", "/namespaces/{namespaceId}/proposals/{proposalId}/studio/question-suggestions", "manageOntology"),
     ("GET", "/namespaces/{namespaceId}/studio/questions", "viewOntology"),
     ("PUT", "/namespaces/{namespaceId}/studio/questions/{questionId}", "manageOntology"),
     ("DELETE", "/namespaces/{namespaceId}/studio/questions/{questionId}", "manageOntology"),

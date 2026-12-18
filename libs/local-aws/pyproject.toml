@@ -1,0 +1,30 @@
+[project]
+name = "coa-local-aws"
+version = "0.4.1"
+description = "Credential-free local AWS lane for COA integration tests (dev only)"
+requires-python = ">=3.12"
+
+dependencies = [
+    "boto3>=1.35.0",
+    "flask>=3.1",
+    "flask-cors>=6.0",
+    "moto[dynamodb,s3,sqs]>=5.2.1",
+    "pytest>=8.0",
+    "werkzeug>=3.1.9",
+]
+
+[project.entry-points.pytest11]
+coa_local_aws = "coa_local_aws.pytest_entry"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/coa_local_aws"]
+
+[tool.pytest.ini_options]
+markers = [
+    "unit: Unit tests",
+    "integ: Integration tests",
+]

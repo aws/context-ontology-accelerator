@@ -48,6 +48,7 @@ function metricTemplate(context: Record<string, unknown> = {}): Template {
     new MetricServiceStack(app, "Metric", {
       vpc: network.vpc,
       lambdaSecurityGroup: network.lambdaSecurityGroup,
+      sparqlSourceEgressSecurityGroup: network.sparqlSourceEgressSecurityGroup,
       aossSecurityGroup: network.aossSecurityGroup,
       neptuneEndpoint: ENDPOINT,
       neptuneClusterArn: CLUSTER_ARN,

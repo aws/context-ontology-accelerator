@@ -77,6 +77,7 @@ import {
   isAcceptTerminalFailure,
   isProposalAcceptInProgress,
   proposalStatusIndicator,
+  validationStartFailure,
 } from "./helpers";
 import {
   parseConceptMatches,
@@ -87,7 +88,10 @@ import { TurtleHighlight } from "@components/TurtleHighlight";
 import { parseTurtleEntities, type TurtleEntity } from "./turtle";
 import { ProposalEntitiesPanel } from "./ProposalEntitiesPanel";
 import { ProposalHelpPanel } from "./ProposalHelpPanel";
-import { formatTimestamp } from "@utils/helpers";
+import {
+  formatCloudscapeDate,
+  formatCloudscapeTimestamp,
+} from "@utils/timestamps";
 import { isRecord } from "@utils/type-guards";
 import { useAppI18n, type AppTranslate } from "../../../i18n/LocaleProvider";
 import {
@@ -745,6 +749,9 @@ export function ProposalDetailPage() {
   const [validation, setValidation] = useState<ProposalValidationJob | null>(
     null,
   );
+  // Set when a Validate request was refused with 429 (service busy): shown as
+  // a retry prompt instead of a failed validation.
+  const [validationBusy, setValidationBusy] = useState<string | null>(null);
   const [repairing, setRepairing] = useState(false);
   const [repairOffenders, setRepairOffenders] = useState<
     DatatypeOffender[] | null
@@ -1558,7 +1565,9 @@ export function ProposalDetailPage() {
       status: "pending",
       created_at: new Date().toISOString(),
     });
+    setValidationBusy(null);
     setValidating(true);
+    let started = false;
     try {
       const initial = await validateProposal(
         apiClient,
@@ -1568,6 +1577,7 @@ export function ProposalDetailPage() {
           tiers: ["tier1_blocking", "tier2_scoring", "tier3_review"],
         },
       );
+      started = true;
       setValidation(initial);
 
       const start = Date.now();
@@ -1583,12 +1593,21 @@ export function ProposalDetailPage() {
         if (job.status === "completed" || job.status === "failed") return;
       }
     } catch (e) {
+      // Only a refused start is "not started"; a 429 while polling a running
+      // job keeps the normal error handling.
+      const failure = validationStartFailure(e, started, t);
+      if (failure.busy !== null) {
+        // The placeholder above stood for a job that never started.
+        setValidation(null);
+        setValidationBusy(failure.busy);
+        return;
+      }
       setValidation({
         job_id: "",
         proposal_id: proposalId,
         status: "failed",
         created_at: new Date().toISOString(),
-        error: (e as Error).message,
+        error: failure.error,
       });
     } finally {
       setValidating(false);
@@ -1641,6 +1660,9 @@ export function ProposalDetailPage() {
   if (!proposal) return null;
 
   const md = (proposal.metadata ?? {}) as Record<string, unknown>;
+  const datasourceIds = Array.isArray(md.datasource_ids)
+    ? md.datasource_ids.filter((id): id is string => typeof id === "string")
+    : [];
   // Gates every edit + accept control on this page. See proposalIsReadOnly.
   const isReadOnly = proposalIsReadOnly(proposal.status);
   // The Ontology designer owns the draft once opened: the Turtle, entity and
@@ -1719,9 +1741,17 @@ export function ProposalDetailPage() {
         )
       : "";
   const hasComputedOntology = proposalHasComputedOntology(proposal.status);
-  const title =
-    (md.label as string) ||
-    t("Proposal {id}…", { id: proposalId?.slice(0, 8) ?? "" });
+  const shortId = proposalId?.slice(0, 8) ?? "";
+  const label = typeof md.label === "string" ? md.label : "";
+  const name = label || t("Proposal {id}…", { id: shortId });
+  // A title that tells proposals apart: their kind, id and the day they were made.
+  const title = label
+    ? t("{label} · {id} · {date}", {
+        label,
+        id: shortId,
+        date: formatCloudscapeDate(proposal.created_at, locale),
+      })
+    : name;
   const statusReason = t("This action is unavailable for the current status.");
   // The engine saves edits only while the proposal is in review, so not during an accept.
   const saveLocked = editLocked || isAccepting;
@@ -2092,6 +2122,16 @@ export function ProposalDetailPage() {
             </Alert>
           )}
 
+          {validationBusy && (
+            <Alert
+              type="warning"
+              header={t("Validation not started")}
+              dismissible
+              onDismiss={() => setValidationBusy(null)}
+            >
+              {validationBusy}
+            </Alert>
+          )}
           {validation && (
             <ValidationResults
               job={validation}
@@ -2253,7 +2293,7 @@ export function ProposalDetailPage() {
               onDismiss={() => {
                 if (!cancelling) setConfirmingCancel(false);
               }}
-              header={t('Cancel proposal "{name}"?', { name: title })}
+              header={t('Cancel proposal "{name}"?', { name })}
               footer={
                 <Box float="right">
                   <SpaceBetween direction="horizontal" size="xs">
@@ -2356,15 +2396,18 @@ export function ProposalDetailPage() {
                 },
                 {
                   label: t("Created"),
-                  value: formatTimestamp(proposal.created_at, locale),
+                  value: formatCloudscapeTimestamp(proposal.created_at, locale),
                 },
                 {
-                  label: t("Datasource(s)"),
+                  label:
+                    proposal.source_type !== "UNSTRUCTURED" &&
+                    datasourceIds.length > 1
+                      ? t("Data sources")
+                      : t("Data source"),
                   value:
                     proposal.source_type === "UNSTRUCTURED"
                       ? t("Lexical Graph")
-                      : ((md.datasource_ids as string[]) ?? []).join(", ") ||
-                        "—",
+                      : datasourceIds.join(", ") || "—",
                 },
                 ...(proposal.source_type !== "UNSTRUCTURED"
                   ? [

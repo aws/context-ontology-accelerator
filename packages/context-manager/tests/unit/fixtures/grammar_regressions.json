@@ -1,0 +1,1451 @@
+[
+ {
+  "phrasing_id": "R001",
+  "intent_id": "regression-A",
+  "kind": "canonical",
+  "text": "What is the total revenue excluding web orders?",
+  "expect_dsl": "aggregate(total_revenue | - | order.channel not in [web] | - | -)"
+ },
+ {
+  "phrasing_id": "R002",
+  "intent_id": "regression-A",
+  "kind": "canonical",
+  "text": "revenue for mobile or web orders only",
+  "expect_dsl": "aggregate(total_revenue | - | order.channel in [mobile,web] | - | -)"
+ },
+ {
+  "phrasing_id": "R003",
+  "intent_id": "regression-A",
+  "kind": "canonical",
+  "text": "Total revenue excluding the Toys category",
+  "expect_dsl": "aggregate(total_revenue | - | product.category not in [Toys] | - | -)"
+ },
+ {
+  "phrasing_id": "R004",
+  "intent_id": "regression-A",
+  "kind": "canonical",
+  "text": "How many customers who bought Toys excluding the Home category",
+  "expect_dsl": "count(count customer | category_buyers[category=Toys] | product.category not in [Home] | - | -)"
+ },
+ {
+  "phrasing_id": "R005",
+  "intent_id": "regression-A",
+  "kind": "canonical",
+  "text": "revenue for customers who shop via web or mobile",
+  "expect_dsl": "aggregate(total_revenue | OR(channel_users[channel=mobile], channel_users[channel=web]) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R006",
+  "intent_id": "regression-B",
+  "kind": "canonical",
+  "text": "How many orders were placed in March 2025?",
+  "expect_dsl": "aggregate(order_count | - | - | - | 2025-03-01..2025-03-31)"
+ },
+ {
+  "phrasing_id": "R007",
+  "intent_id": "regression-B",
+  "kind": "canonical",
+  "text": "orders by store region in Q1 2024",
+  "expect_dsl": "grouped(order_count | - | - | by store.region | 2024-01-01..2024-03-31)"
+ },
+ {
+  "phrasing_id": "R008",
+  "intent_id": "regression-B",
+  "kind": "canonical",
+  "text": "How many customers by loyalty tier?",
+  "expect_dsl": "grouped(count customer | - | - | by customer.loyalty_tier | -)"
+ },
+ {
+  "phrasing_id": "R009",
+  "intent_id": "regression-B",
+  "kind": "canonical",
+  "text": "How many are there?",
+  "expect_dsl": "decline(no_output)"
+ },
+ {
+  "phrasing_id": "R010",
+  "intent_id": "regression-C",
+  "kind": "canonical",
+  "text": "total revenue for customers who bought Books and of Electronics",
+  "expect_dsl": "aggregate(total_revenue | AND(category_buyers[category=Books], category_buyers[category=Electronics]) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R011",
+  "intent_id": "regression-C",
+  "kind": "canonical",
+  "text": "total revenue for customers who bought Books or of Electronics",
+  "expect_dsl": "aggregate(total_revenue | OR(category_buyers[category=Books], category_buyers[category=Electronics]) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R012",
+  "intent_id": "regression-T",
+  "kind": "canonical",
+  "text": "total revenue from December 2024 to January 2025",
+  "expect_dsl": "aggregate(total_revenue | - | - | - | 2024-12-01..2025-01-31)"
+ },
+ {
+  "phrasing_id": "R013",
+  "intent_id": "regression-T",
+  "kind": "canonical",
+  "text": "total revenue for Dec 2024 through Jan 2025",
+  "expect_dsl": "aggregate(total_revenue | - | - | - | 2024-12-01..2025-01-31)"
+ },
+ {
+  "phrasing_id": "R014",
+  "intent_id": "regression-T",
+  "kind": "canonical",
+  "text": "revenue during the first half of 2025",
+  "expect_dsl": "aggregate(total_revenue | - | - | - | 2025-01-01..2025-06-30)"
+ },
+ {
+  "phrasing_id": "R015",
+  "intent_id": "regression-T",
+  "kind": "canonical",
+  "text": "revenue in the last quarter",
+  "expect_dsl": "decline(relative_time)"
+ },
+ {
+  "phrasing_id": "R016",
+  "intent_id": "regression-D",
+  "kind": "canonical",
+  "text": "How many Toys buyers ordered in March 2025?",
+  "expect_dsl": "count(count customer | category_buyers[category=Toys] | - | - | 2025-03-01..2025-03-31)"
+ },
+ {
+  "phrasing_id": "R017",
+  "intent_id": "regression-D",
+  "kind": "canonical",
+  "text": "How many Gold members ordered in 2024?",
+  "expect_dsl": "count(count customer | loyalty_members[tier=Gold] | - | - | 2024-01-01..2024-12-31)"
+ },
+ {
+  "phrasing_id": "R018",
+  "intent_id": "regression-D",
+  "kind": "canonical",
+  "text": "How many customers who bought Books ordered in Q1 2025?",
+  "expect_dsl": "count(count customer | category_buyers[category=Books] | - | - | 2025-01-01..2025-03-31)"
+ },
+ {
+  "phrasing_id": "R019",
+  "intent_id": "regression-E",
+  "kind": "canonical",
+  "text": "Average order count for big spenders",
+  "expect_dsl": "decline(aggregate_mismatch)"
+ },
+ {
+  "phrasing_id": "R020",
+  "intent_id": "regression-E",
+  "kind": "canonical",
+  "text": "What is the average order count in 2025?",
+  "expect_dsl": "decline(aggregate_mismatch)"
+ },
+ {
+  "phrasing_id": "R021",
+  "intent_id": "regression-E",
+  "kind": "canonical",
+  "text": "mean number of orders for Gold members",
+  "expect_dsl": "decline(aggregate_mismatch)"
+ },
+ {
+  "phrasing_id": "R022",
+  "intent_id": "regression-F",
+  "kind": "canonical",
+  "text": "How many Gold members with some orders",
+  "expect_dsl": "decline(unknown_term)"
+ },
+ {
+  "phrasing_id": "R023",
+  "intent_id": "regression-F",
+  "kind": "canonical",
+  "text": "How many customers who have ever shopped via web",
+  "expect_dsl": "count(count customer | channel_users[channel=web] | - | - | -)"
+ },
+ {
+  "phrasing_id": "R024",
+  "intent_id": "regression-F",
+  "kind": "canonical",
+  "text": "How many Gold members are there in every region",
+  "expect_dsl": "decline(unknown_term)"
+ },
+ {
+  "phrasing_id": "R025",
+  "intent_id": "regression-F",
+  "kind": "canonical",
+  "text": "How many shiny Gold members are there?",
+  "expect_dsl": "decline(unknown_term)"
+ },
+ {
+  "phrasing_id": "R026",
+  "intent_id": "regression-F",
+  "kind": "canonical",
+  "text": "Total revenue for Gold members in the northern stores",
+  "expect_dsl": "decline(unknown_term)"
+ },
+ {
+  "phrasing_id": "R027",
+  "intent_id": "regression-F",
+  "kind": "canonical",
+  "text": "How many Gold members are there, sorted alphabetically?",
+  "expect_dsl": "decline(unknown_term)"
+ },
+ {
+  "phrasing_id": "R028",
+  "intent_id": "regression-G",
+  "kind": "canonical",
+  "text": "We want to see the customers who are purchasers of Books",
+  "expect_dsl": "members(count customer | category_buyers[category=Books] | - | - | -)"
+ },
+ {
+  "phrasing_id": "R029",
+  "intent_id": "regression-G",
+  "kind": "canonical",
+  "text": "Can you show me how many Gold members there are?",
+  "expect_dsl": "count(count customer | loyalty_members[tier=Gold] | - | - | -)"
+ },
+ {
+  "phrasing_id": "R030",
+  "intent_id": "regression-G",
+  "kind": "canonical",
+  "text": "I'd like the total revenue for Gold members",
+  "expect_dsl": "aggregate(total_revenue | loyalty_members[tier=Gold] | - | - | -)"
+ },
+ {
+  "phrasing_id": "R031",
+  "intent_id": "regression-G",
+  "kind": "canonical",
+  "text": "Please give me total revenue in 2025",
+  "expect_dsl": "aggregate(total_revenue | - | - | - | 2025-01-01..2025-12-31)"
+ },
+ {
+  "phrasing_id": "R032",
+  "intent_id": "regression-G",
+  "kind": "canonical",
+  "text": "Could you tell me the number of orders in March 2025?",
+  "expect_dsl": "aggregate(order_count | - | - | - | 2025-03-01..2025-03-31)"
+ },
+ {
+  "phrasing_id": "R033",
+  "intent_id": "regression-G",
+  "kind": "canonical",
+  "text": "We need to know how many big spenders there are",
+  "expect_dsl": "count(count customer | big_spenders | - | - | -)"
+ },
+ {
+  "phrasing_id": "R034",
+  "intent_id": "regression-G",
+  "kind": "canonical",
+  "text": "How many Gold members, we wonder?",
+  "expect_dsl": "decline(unknown_term)"
+ },
+ {
+  "phrasing_id": "R035",
+  "intent_id": "regression-H",
+  "kind": "canonical",
+  "text": "How many big spenders with a completed total above 1500",
+  "expect_dsl": "count(count customer | big_spenders[min_total>1500] | - | - | -)"
+ },
+ {
+  "phrasing_id": "R036",
+  "intent_id": "regression-H",
+  "kind": "canonical",
+  "text": "total revenue for big spenders with a completed total above 1500 in 2025",
+  "expect_dsl": "aggregate(total_revenue | big_spenders[min_total>1500] | - | - | 2025-01-01..2025-12-31)"
+ },
+ {
+  "phrasing_id": "R037",
+  "intent_id": "regression-I",
+  "kind": "canonical",
+  "text": "total revenue for store region in West South",
+  "expect_dsl": "aggregate(total_revenue | - | store.region in [South,West] | - | -)"
+ },
+ {
+  "phrasing_id": "R038",
+  "intent_id": "regression-I",
+  "kind": "canonical",
+  "text": "total revenue for West or South store region",
+  "expect_dsl": "aggregate(total_revenue | - | store.region in [South,West] | - | -)"
+ },
+ {
+  "phrasing_id": "R039",
+  "intent_id": "regression-I",
+  "kind": "canonical",
+  "text": "total revenue for store region in West or South",
+  "expect_dsl": "aggregate(total_revenue | - | store.region in [South,West] | - | -)"
+ },
+ {
+  "phrasing_id": "R040",
+  "intent_id": "regression-J",
+  "kind": "canonical",
+  "text": "total revenue excluding Silver tier customers",
+  "expect_dsl": "aggregate(total_revenue | - | customer.loyalty_tier not in [Silver] | - | -)"
+ },
+ {
+  "phrasing_id": "R041",
+  "intent_id": "regression-J",
+  "kind": "canonical",
+  "text": "total revenue for customers not in the Silver tier",
+  "expect_dsl": "aggregate(total_revenue | - | customer.loyalty_tier not in [Silver] | - | -)"
+ },
+ {
+  "phrasing_id": "R042",
+  "intent_id": "regression-K",
+  "kind": "canonical",
+  "text": "total revenue for all customers in the Gold loyalty tier",
+  "expect_dsl": "aggregate(total_revenue | loyalty_members[tier=Gold] | - | - | -)"
+ },
+ {
+  "phrasing_id": "R043",
+  "intent_id": "regression-K",
+  "kind": "canonical",
+  "text": "How many customers who ever made at least 2 returns",
+  "expect_dsl": "count(count customer | returners[min_returns>=2] | - | - | -)"
+ },
+ {
+  "phrasing_id": "R044",
+  "intent_id": "regression-K",
+  "kind": "canonical",
+  "text": "total revenue for not all customers in Gold",
+  "expect_dsl": "decline(unknown_term)"
+ },
+ {
+  "phrasing_id": "R045",
+  "intent_id": "regression-K",
+  "kind": "canonical",
+  "text": "total revenue for some customers",
+  "expect_dsl": "decline(unknown_term)"
+ },
+ {
+  "phrasing_id": "R046",
+  "intent_id": "regression-K",
+  "kind": "canonical",
+  "text": "total revenue for orders in March",
+  "expect_dsl": "decline(relative_time)"
+ },
+ {
+  "phrasing_id": "R047",
+  "intent_id": "regression-L",
+  "kind": "canonical",
+  "text": "Give me the total revenue for customers in portland",
+  "expect_dsl": "aggregate(total_revenue | - | customer.city=Portland | - | -)"
+ },
+ {
+  "phrasing_id": "R048",
+  "intent_id": "regression-L",
+  "kind": "canonical",
+  "text": "tabulate total revenue for gold customers",
+  "expect_dsl": "aggregate(total_revenue | loyalty_members[tier=Gold] | - | - | -)"
+ },
+ {
+  "phrasing_id": "R049",
+  "intent_id": "regression-L",
+  "kind": "canonical",
+  "text": "Report the total revenue across customers who bought home products",
+  "expect_dsl": "aggregate(total_revenue | category_buyers[category=Home] | - | - | -)"
+ },
+ {
+  "phrasing_id": "R050",
+  "intent_id": "regression-L",
+  "kind": "canonical",
+  "text": "Tell me total revenue over orders placed between 2025-01-01 and 2025-03-31",
+  "expect_dsl": "aggregate(total_revenue | - | - | - | 2025-01-01..2025-03-31)"
+ },
+ {
+  "phrasing_id": "R051",
+  "intent_id": "regression-L",
+  "kind": "canonical",
+  "text": "Show me the total revenue per loyalty tier",
+  "expect_dsl": "grouped(total_revenue | - | - | by customer.loyalty_tier | -)"
+ },
+ {
+  "phrasing_id": "R052",
+  "intent_id": "regression-M",
+  "kind": "canonical",
+  "text": "I need the customers who made at least 2 returns",
+  "expect_dsl": "members(count customer | returners[min_returns>=2] | - | - | -)"
+ },
+ {
+  "phrasing_id": "R053",
+  "intent_id": "regression-M",
+  "kind": "canonical",
+  "text": "Get the premium customers",
+  "expect_dsl": "members(count customer | loyalty_members@premium | - | - | -)"
+ },
+ {
+  "phrasing_id": "R054",
+  "intent_id": "regression-M",
+  "kind": "canonical",
+  "text": "Get the number of customers who made at least 2 returns",
+  "expect_dsl": "count(count customer | returners[min_returns>=2] | - | - | -)"
+ },
+ {
+  "phrasing_id": "R055",
+  "intent_id": "regression-M",
+  "kind": "canonical",
+  "text": "I need the average order value for Gold customers",
+  "expect_dsl": "aggregate(avg_order_value | loyalty_members[tier=Gold] | - | - | -)"
+ },
+ {
+  "phrasing_id": "R056",
+  "intent_id": "regression-N",
+  "kind": "canonical",
+  "text": "total revenue for customers where signup date is from 2023-01-01 through 2024-12-31",
+  "expect_dsl": "aggregate(total_revenue | - | customer.signup_date between 2023-01-01..2024-12-31 | - | -)"
+ },
+ {
+  "phrasing_id": "R057",
+  "intent_id": "regression-N",
+  "kind": "canonical",
+  "text": "total revenue for customers where signup date is during 2023-01-01 to 2024-12-31",
+  "expect_dsl": "aggregate(total_revenue | - | customer.signup_date between 2023-01-01..2024-12-31 | - | -)"
+ },
+ {
+  "phrasing_id": "R058",
+  "intent_id": "regression-O",
+  "kind": "canonical",
+  "text": "How many customers who returned",
+  "expect_dsl": "decline(missing_parameter)"
+ },
+ {
+  "phrasing_id": "R059",
+  "intent_id": "regression-O",
+  "kind": "canonical",
+  "text": "How many high spenders",
+  "expect_dsl": "decline(missing_parameter)"
+ },
+ {
+  "phrasing_id": "R060",
+  "intent_id": "regression-O",
+  "kind": "canonical",
+  "text": "How many big spenders",
+  "expect_dsl": "count(count customer | big_spenders | - | - | -)"
+ },
+ {
+  "phrasing_id": "R061",
+  "intent_id": "regression-O",
+  "kind": "canonical",
+  "text": "How many returners",
+  "expect_dsl": "count(count customer | returners | - | - | -)"
+ },
+ {
+  "phrasing_id": "R062",
+  "intent_id": "regression-P",
+  "kind": "canonical",
+  "text": "total revenue for customers on mobile aged over 30",
+  "expect_dsl": "aggregate(total_revenue | AND(aged[age>30], channel_users[channel=mobile]) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R063",
+  "intent_id": "regression-P",
+  "kind": "canonical",
+  "text": "total revenue for mobile customers",
+  "expect_dsl": "aggregate(total_revenue | channel_users[channel=mobile] | - | - | -)"
+ },
+ {
+  "phrasing_id": "R064",
+  "intent_id": "regression-P",
+  "kind": "canonical",
+  "text": "total revenue for orders on mobile",
+  "expect_dsl": "aggregate(total_revenue | - | order.channel=mobile | - | -)"
+ },
+ {
+  "phrasing_id": "R065",
+  "intent_id": "regression-P",
+  "kind": "canonical",
+  "text": "total revenue for customers on mobile or web",
+  "expect_dsl": "decline(ambiguous_reference)"
+ },
+ {
+  "phrasing_id": "R066",
+  "intent_id": "regression-P",
+  "kind": "canonical",
+  "text": "count of customers with an order between 2025-01-01 and 2025-03-31",
+  "expect_dsl": "count(count customer | - | - | - | 2025-01-01..2025-03-31)"
+ },
+ {
+  "phrasing_id": "R067",
+  "intent_id": "regression-P",
+  "kind": "canonical",
+  "text": "How many Gold orders",
+  "expect_dsl": "aggregate(order_count | loyalty_members[tier=Gold] | - | - | -)"
+ },
+ {
+  "phrasing_id": "R068",
+  "intent_id": "regression-Q",
+  "kind": "decoy",
+  "text": "total revenue for customers aged over 30 or on mobile and in Gold",
+  "expect_dsl": "decline(unparsed)"
+ },
+ {
+  "phrasing_id": "R069",
+  "intent_id": "regression-Q",
+  "kind": "decoy",
+  "text": "average order value over time",
+  "expect_dsl": "decline(unparsed)"
+ },
+ {
+  "phrasing_id": "R070",
+  "intent_id": "regression-Q",
+  "kind": "decoy",
+  "text": "how many customers have ever been in Silver tier",
+  "expect_dsl": "decline(unknown_term)"
+ },
+ {
+  "phrasing_id": "R071",
+  "intent_id": "regression-Q",
+  "kind": "decoy",
+  "text": "total revenue for customers who ordered twice",
+  "expect_dsl": "decline(unknown_term)"
+ },
+ {
+  "phrasing_id": "R072",
+  "intent_id": "regression-Q",
+  "kind": "decoy",
+  "text": "total revenue for every month",
+  "expect_dsl": "decline(relative_time)"
+ },
+ {
+  "phrasing_id": "R073",
+  "intent_id": "regression-Q",
+  "kind": "decoy",
+  "text": "report the median order value",
+  "expect_dsl": "decline(unsupported_operator)"
+ },
+ {
+  "phrasing_id": "R074",
+  "intent_id": "regression-Q",
+  "kind": "decoy",
+  "text": "total revenue for customers on jazz",
+  "expect_dsl": "decline(unknown_term)"
+ },
+ {
+  "phrasing_id": "R075",
+  "intent_id": "regression-Q",
+  "kind": "decoy",
+  "text": "total revenue since 2025-01-01",
+  "expect_dsl": "decline(unparsed)"
+ },
+ {
+  "phrasing_id": "R076",
+  "intent_id": "regression-Q",
+  "kind": "decoy",
+  "text": "total revenue over the average order",
+  "expect_dsl": "decline(unparsed)"
+ },
+ {
+  "phrasing_id": "R077",
+  "intent_id": "regression-N",
+  "kind": "decoy",
+  "text": "How many customers aged three or older are there?",
+  "expect_dsl": "decline(unknown_term)"
+ },
+ {
+  "phrasing_id": "R078",
+  "intent_id": "regression-G",
+  "kind": "canonical",
+  "text": "total revenue by store city, store region not in Mountain",
+  "expect_dsl": "grouped(total_revenue | - | store.region not in [Mountain] | by store.city | -)"
+ },
+ {
+  "phrasing_id": "R079",
+  "intent_id": "regression-G",
+  "kind": "canonical",
+  "text": "orders by store city and store region",
+  "expect_dsl": "grouped(order_count | - | - | by store.city, store.region | -)"
+ },
+ {
+  "phrasing_id": "R080",
+  "intent_id": "regression-H",
+  "kind": "canonical",
+  "text": "Show me every customer who counts as a big spender",
+  "expect_dsl": "members(count customer | big_spenders | - | - | -)"
+ },
+ {
+  "phrasing_id": "R081",
+  "intent_id": "regression-H",
+  "kind": "canonical",
+  "text": "How many Silver members aged 18 to 34 and not aged 35 to 49 have an in-store order?",
+  "expect_dsl": "count(count customer | AND(NOT(aged[age between 35..49]), aged[age between 18..34], loyalty_members[tier=Silver]) | order.channel=store | - | -)"
+ },
+ {
+  "phrasing_id": "R082",
+  "intent_id": "regression-H",
+  "kind": "canonical",
+  "text": "How many customers with an in-store order are Silver members aged 18 to 34 but not aged 35 to 49?",
+  "expect_dsl": "count(count customer | AND(NOT(aged[age between 35..49]), aged[age between 18..34], loyalty_members[tier=Silver]) | order.channel=store | - | -)"
+ },
+ {
+  "phrasing_id": "R083",
+  "intent_id": "regression-H",
+  "kind": "canonical",
+  "text": "How many big spenders with spend over 250 but not over 750?",
+  "expect_dsl": "count(count customer | AND(NOT(big_spenders[min_total>750]), big_spenders[min_total>250]) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R084",
+  "intent_id": "regression-H",
+  "kind": "canonical",
+  "text": "List big spenders who spent more than 250 but didn't spend over 750",
+  "expect_dsl": "members(count customer | AND(NOT(big_spenders[min_total>750]), big_spenders[min_total>250]) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R085",
+  "intent_id": "regression-I",
+  "kind": "decoy",
+  "text": "how many customers with more than one order",
+  "expect_dsl": "decline(unparsed)"
+ },
+ {
+  "phrasing_id": "R086",
+  "intent_id": "regression-I",
+  "kind": "canonical",
+  "text": "list Gold tier members or big spenders with store region West",
+  "expect_dsl": "members(count customer | OR(big_spenders, loyalty_members[tier=Gold]) | store.region=West | - | -)"
+ },
+ {
+  "phrasing_id": "R087",
+  "intent_id": "regression-I",
+  "kind": "decoy",
+  "text": "list premium customers (loyalty tier Gold store region West)",
+  "expect_dsl": "decline(unknown_term)"
+ },
+ {
+  "phrasing_id": "R088",
+  "intent_id": "regression-I",
+  "kind": "decoy",
+  "text": "list premium customers (loyalty tier Gold West)",
+  "expect_dsl": "decline(unknown_term)"
+ },
+ {
+  "phrasing_id": "R089",
+  "intent_id": "regression-I",
+  "kind": "canonical",
+  "text": "total revenue where store region is not not West",
+  "expect_dsl": "aggregate(total_revenue | - | store.region=West | - | -)"
+ },
+ {
+  "phrasing_id": "R090",
+  "intent_id": "regression-I",
+  "kind": "canonical",
+  "text": "total revenue where store region is not outside West",
+  "expect_dsl": "aggregate(total_revenue | - | store.region=West | - | -)"
+ },
+ {
+  "phrasing_id": "R091",
+  "intent_id": "regression-I",
+  "kind": "canonical",
+  "text": "total revenue by store region (big spenders or Gold loyalty members) and aged over 30",
+  "expect_dsl": "grouped(total_revenue | AND(OR(big_spenders, loyalty_members[tier=Gold]), aged[age>30]) | - | by store.region | -)"
+ },
+ {
+  "phrasing_id": "R092",
+  "intent_id": "regression-I",
+  "kind": "canonical",
+  "text": "list big spenders with store region West or Gold tier members",
+  "expect_dsl": "members(count customer | OR(big_spenders, loyalty_members[tier=Gold]) | store.region=West | - | -)"
+ },
+ {
+  "phrasing_id": "R093",
+  "intent_id": "regression-I",
+  "kind": "canonical",
+  "text": "total revenue by store region ( big spenders )",
+  "expect_dsl": "grouped(total_revenue | big_spenders | - | by store.region | -)"
+ },
+ {
+  "phrasing_id": "R094",
+  "intent_id": "regression-I",
+  "kind": "canonical",
+  "text": "how many customers aged over 30 or below 20",
+  "expect_dsl": "count(count customer | OR(aged[age<20], aged[age>30]) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R095",
+  "intent_id": "regression-grammar-forms",
+  "kind": "canonical",
+  "text": "how many customers live in Austin, Boston, and Seattle",
+  "expect_dsl": "count(count customer | - | customer.city in [Austin,Boston,Seattle] | - | -)"
+ },
+ {
+  "phrasing_id": "R096",
+  "intent_id": "regression-grammar-forms",
+  "kind": "canonical",
+  "text": "total revenue for customers in Austin, Boston, and Seattle",
+  "expect_dsl": "aggregate(total_revenue | - | customer.city in [Austin,Boston,Seattle] | - | -)"
+ },
+ {
+  "phrasing_id": "R097",
+  "intent_id": "regression-grammar-forms",
+  "kind": "canonical",
+  "text": "how many premium customers (Gold)",
+  "expect_dsl": "count(count customer | loyalty_members@premium | - | - | -)"
+ },
+ {
+  "phrasing_id": "R098",
+  "intent_id": "regression-grammar-forms",
+  "kind": "canonical",
+  "text": "how many premium customers (loyalty tier Gold tier)",
+  "expect_dsl": "count(count customer | loyalty_members@premium | - | - | -)"
+ },
+ {
+  "phrasing_id": "R099",
+  "intent_id": "regression-grammar-forms",
+  "kind": "canonical",
+  "text": "how many premium customers (tier Gold members)",
+  "expect_dsl": "count(count customer | loyalty_members@premium | - | - | -)"
+ },
+ {
+  "phrasing_id": "R100",
+  "intent_id": "regression-grammar-forms",
+  "kind": "canonical",
+  "text": "how many customers who have not ever returned",
+  "expect_dsl": "decline(unknown_term)"
+ },
+ {
+  "phrasing_id": "R101",
+  "intent_id": "regression-grammar-forms",
+  "kind": "canonical",
+  "text": "how many customers who have never ever ordered",
+  "expect_dsl": "decline(unknown_term)"
+ },
+ {
+  "phrasing_id": "R102",
+  "intent_id": "regression-grammar-forms",
+  "kind": "decoy",
+  "text": "total revenue between 2024-01-01 before 2024-03-31",
+  "expect_dsl": "decline(unparsed)"
+ },
+ {
+  "phrasing_id": "R103",
+  "intent_id": "regression-grammar-forms",
+  "kind": "decoy",
+  "text": "total revenue from January 2024 before March 2024",
+  "expect_dsl": "decline(unparsed)"
+ },
+ {
+  "phrasing_id": "R104",
+  "intent_id": "regression-grammar-forms",
+  "kind": "decoy",
+  "text": "total revenue January 2024 before March 2024",
+  "expect_dsl": "decline(unparsed)"
+ },
+ {
+  "phrasing_id": "R105",
+  "intent_id": "regression-grammar-forms",
+  "kind": "decoy",
+  "text": "total revenue in January 2024 after March 2024",
+  "expect_dsl": "decline(unparsed)"
+ },
+ {
+  "phrasing_id": "R106",
+  "intent_id": "regression-grammar-forms",
+  "kind": "canonical",
+  "text": "how many customers (Gold tier, Silver tier,)",
+  "expect_dsl": "count(count customer | AND(loyalty_members[tier=Gold], loyalty_members[tier=Silver]) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R107",
+  "intent_id": "regression-grammar-forms",
+  "kind": "canonical",
+  "text": "how many customers (Gold tier members but)",
+  "expect_dsl": "count(count customer | loyalty_members[tier=Gold] | - | - | -)"
+ },
+ {
+  "phrasing_id": "R108",
+  "intent_id": "regression-grammar-forms",
+  "kind": "canonical",
+  "text": "average order value over customers",
+  "expect_dsl": "aggregate(avg_order_value | - | - | - | -)"
+ },
+ {
+  "phrasing_id": "R109",
+  "intent_id": "regression-grammar-forms",
+  "kind": "canonical",
+  "text": "total revenue over customers in Austin",
+  "expect_dsl": "decline(ambiguous_reference)"
+ },
+ {
+  "phrasing_id": "R110",
+  "intent_id": "regression-grammar-forms",
+  "kind": "canonical",
+  "text": "how many big spenders with total spend is over 250",
+  "expect_dsl": "count(count customer | big_spenders[min_total>250] | - | - | -)"
+ },
+ {
+  "phrasing_id": "R111",
+  "intent_id": "regression-grammar-forms",
+  "kind": "canonical",
+  "text": "how many big spenders with total spend over 250 total spend",
+  "expect_dsl": "count(count customer | big_spenders[min_total>250] | - | - | -)"
+ },
+ {
+  "phrasing_id": "R112",
+  "intent_id": "regression-grammar-forms",
+  "kind": "canonical",
+  "text": "how many customers from in Austin",
+  "expect_dsl": "count(count customer | - | customer.city=Austin | - | -)"
+ },
+ {
+  "phrasing_id": "R113",
+  "intent_id": "regression-grammar-forms",
+  "kind": "canonical",
+  "text": "how many the web orders",
+  "expect_dsl": "aggregate(order_count | - | order.channel=web | - | -)"
+ },
+ {
+  "phrasing_id": "R114",
+  "intent_id": "regression-grammar-forms",
+  "kind": "canonical",
+  "text": "how many category buyers of Toys and of of Books",
+  "expect_dsl": "count(count customer | AND(category_buyers[category=Books], category_buyers[category=Toys]) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R115",
+  "intent_id": "regression-grammar-forms",
+  "kind": "canonical",
+  "text": "how many channel users with both web and mobile",
+  "expect_dsl": "count(count customer | AND(channel_users[channel=mobile], channel_users[channel=web]) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R116",
+  "intent_id": "regression-grammar-forms",
+  "kind": "canonical",
+  "text": "how many loyalty members with both Gold and Silver",
+  "expect_dsl": "count(count customer | AND(loyalty_members[tier=Gold], loyalty_members[tier=Silver]) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R117",
+  "intent_id": "regression-grammar-forms",
+  "kind": "canonical",
+  "text": "how many customers who are not ever big spenders",
+  "expect_dsl": "decline(unknown_term)"
+ },
+ {
+  "phrasing_id": "R118",
+  "intent_id": "regression-OR",
+  "kind": "canonical",
+  "text": "how many Gold members who are big spenders or returners",
+  "expect_dsl": "count(count customer | OR(AND(big_spenders, loyalty_members[tier=Gold]), returners) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R119",
+  "intent_id": "regression-OR",
+  "kind": "canonical",
+  "text": "how many big spenders, and Silver members or returners",
+  "expect_dsl": "count(count customer | OR(AND(big_spenders, loyalty_members[tier=Silver]), returners) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R120",
+  "intent_id": "regression-OR",
+  "kind": "canonical",
+  "text": "how many customers who made at least 2 returns, but who are Gold members or Silver members",
+  "expect_dsl": "count(count customer | OR(AND(loyalty_members[tier=Gold], returners[min_returns>=2]), loyalty_members[tier=Silver]) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R121",
+  "intent_id": "regression-OR",
+  "kind": "canonical",
+  "text": "how many customers who are not big spenders and who are Gold members or returners",
+  "expect_dsl": "count(count customer | OR(AND(NOT(big_spenders), loyalty_members[tier=Gold]), returners) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R122",
+  "intent_id": "regression-OR",
+  "kind": "canonical",
+  "text": "how many customers who are not returners and are Silver members or big spenders",
+  "expect_dsl": "count(count customer | OR(AND(NOT(returners), loyalty_members[tier=Silver]), big_spenders) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R123",
+  "intent_id": "regression-OR",
+  "kind": "canonical",
+  "text": "how many customers aged over 40 who are Silver members or returners",
+  "expect_dsl": "count(count customer | OR(AND(aged[age>40], loyalty_members[tier=Silver]), returners) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R124",
+  "intent_id": "regression-OR",
+  "kind": "canonical",
+  "text": "how many customers who are Gold members and big spenders or returners",
+  "expect_dsl": "count(count customer | OR(AND(big_spenders, loyalty_members[tier=Gold]), returners) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R125",
+  "intent_id": "regression-OR",
+  "kind": "canonical",
+  "text": "how many customers who are Gold members or big spenders and returners",
+  "expect_dsl": "count(count customer | OR(AND(big_spenders, returners), loyalty_members[tier=Gold]) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R126",
+  "intent_id": "regression-OR",
+  "kind": "canonical",
+  "text": "how many customers who are Gold members or Silver members, and who made at least 2 returns or are aged over 60",
+  "expect_dsl": "count(count customer | OR(AND(loyalty_members[tier=Silver], returners[min_returns>=2]), aged[age>60], loyalty_members[tier=Gold]) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R127",
+  "intent_id": "regression-NOT",
+  "kind": "canonical",
+  "text": "how many big spenders or customers who are not returners",
+  "expect_dsl": "count(count customer | OR(NOT(returners), big_spenders) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R128",
+  "intent_id": "regression-NOT",
+  "kind": "canonical",
+  "text": "how many customers who are not (big spenders or returners)",
+  "expect_dsl": "count(count customer | AND(NOT(big_spenders), NOT(returners)) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R129",
+  "intent_id": "regression-NOT",
+  "kind": "canonical",
+  "text": "how many customers who are not not returners",
+  "expect_dsl": "count(count customer | returners | - | - | -)"
+ },
+ {
+  "phrasing_id": "R130",
+  "intent_id": "regression-NOT",
+  "kind": "canonical",
+  "text": "how many Silver members who are not (aged over 60 and returners)",
+  "expect_dsl": "count(count customer | AND(OR(NOT(aged[age>60]), NOT(returners)), loyalty_members[tier=Silver]) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R131",
+  "intent_id": "regression-NOT",
+  "kind": "canonical",
+  "text": "total revenue where customer age is not under 30",
+  "expect_dsl": "aggregate(total_revenue | - | customer.age>=30 | - | -)"
+ },
+ {
+  "phrasing_id": "R132",
+  "intent_id": "regression-NOT",
+  "kind": "canonical",
+  "text": "total revenue where customer age is not between 30 and 40",
+  "expect_dsl": "decline(unparsed)"
+ },
+ {
+  "phrasing_id": "R133",
+  "intent_id": "regression-NOT",
+  "kind": "canonical",
+  "text": "how many returners but not (big spenders with total spend over 1000 or Gold members)",
+  "expect_dsl": "count(count customer | AND(NOT(big_spenders[min_total>1000]), returners) | customer.loyalty_tier not in [Gold] | - | -)"
+ },
+ {
+  "phrasing_id": "R134",
+  "intent_id": "regression-CMP",
+  "kind": "canonical",
+  "text": "how many big spenders with total spend under 300",
+  "expect_dsl": "count(count customer | big_spenders[min_total<300] | - | - | -)"
+ },
+ {
+  "phrasing_id": "R135",
+  "intent_id": "regression-CMP",
+  "kind": "canonical",
+  "text": "how many big spenders with total spend between 300 and 800",
+  "expect_dsl": "count(count customer | big_spenders[min_total between 300..800] | - | - | -)"
+ },
+ {
+  "phrasing_id": "R136",
+  "intent_id": "regression-CMP",
+  "kind": "canonical",
+  "text": "how many customers with at most 2 returns",
+  "expect_dsl": "count(count customer | returners[min_returns<=2] | - | - | -)"
+ },
+ {
+  "phrasing_id": "R137",
+  "intent_id": "regression-CMP",
+  "kind": "canonical",
+  "text": "how many customers with fewer than 3 returns",
+  "expect_dsl": "count(count customer | returners[min_returns<3] | - | - | -)"
+ },
+ {
+  "phrasing_id": "R138",
+  "intent_id": "regression-CMP",
+  "kind": "canonical",
+  "text": "how many customers aged exactly 30",
+  "expect_dsl": "count(count customer | aged[age=30] | - | - | -)"
+ },
+ {
+  "phrasing_id": "R139",
+  "intent_id": "regression-CMP",
+  "kind": "canonical",
+  "text": "total revenue where customer age is exactly 30",
+  "expect_dsl": "aggregate(total_revenue | - | customer.age=30 | - | -)"
+ },
+ {
+  "phrasing_id": "R140",
+  "intent_id": "regression-CMP",
+  "kind": "canonical",
+  "text": "how many returners or customers with total spend under 300",
+  "expect_dsl": "count(count customer | OR(big_spenders[min_total<300], returners) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R141",
+  "intent_id": "regression-CMP",
+  "kind": "canonical",
+  "text": "how many returners but not big spenders with total spend under 300",
+  "expect_dsl": "count(count customer | AND(NOT(big_spenders[min_total<300]), returners) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R142",
+  "intent_id": "regression-CMP",
+  "kind": "canonical",
+  "text": "how many returners older than 30",
+  "expect_dsl": "count(count customer | AND(aged[age>30], returners) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R143",
+  "intent_id": "regression-CMP",
+  "kind": "canonical",
+  "text": "how many customers younger than 25 who are Gold members or returners",
+  "expect_dsl": "count(count customer | OR(AND(aged[age<25], loyalty_members[tier=Gold]), returners) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R144",
+  "intent_id": "regression-CMP",
+  "kind": "canonical",
+  "text": "how many big spenders under 300",
+  "expect_dsl": "count(count customer | big_spenders[min_total<300] | - | - | -)"
+ },
+ {
+  "phrasing_id": "R145",
+  "intent_id": "regression-CMP",
+  "kind": "canonical",
+  "text": "how many customers with no more than 2 returns or aged at most 25",
+  "expect_dsl": "count(count customer | OR(aged[age<=25], returners[min_returns<=2]) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R146",
+  "intent_id": "regression-OR",
+  "kind": "canonical",
+  "text": "how many customers who are Gold members and who are big spenders or returners",
+  "expect_dsl": "count(count customer | OR(AND(big_spenders, loyalty_members[tier=Gold]), returners) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R147",
+  "intent_id": "regression-OR",
+  "kind": "canonical",
+  "text": "how many customers who are not big spenders, Gold members or returners",
+  "expect_dsl": "decline(ambiguous_reference)"
+ },
+ {
+  "phrasing_id": "R148",
+  "intent_id": "regression-OR",
+  "kind": "canonical",
+  "text": "how many customers who are not big spenders Gold members or returners",
+  "expect_dsl": "count(count customer | OR(AND(NOT(big_spenders), loyalty_members[tier=Gold]), returners) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R149",
+  "intent_id": "regression-OR",
+  "kind": "canonical",
+  "text": "how many customers who are not Gold members or Silver members",
+  "expect_dsl": "count(count customer | - | customer.loyalty_tier not in [Gold,Silver] | - | -)"
+ },
+ {
+  "phrasing_id": "R150",
+  "intent_id": "regression-OR",
+  "kind": "canonical",
+  "text": "how many customers who are not Gold or Silver members",
+  "expect_dsl": "count(count customer | - | customer.loyalty_tier not in [Gold,Silver] | - | -)"
+ },
+ {
+  "phrasing_id": "R151",
+  "intent_id": "regression-OR",
+  "kind": "canonical",
+  "text": "how many customers who are not Gold members, big spenders or returners",
+  "expect_dsl": "decline(ambiguous_reference)"
+ },
+ {
+  "phrasing_id": "R152",
+  "intent_id": "regression-NOT",
+  "kind": "canonical",
+  "text": "how many customers who signed up after March 2023",
+  "expect_dsl": "count(count customer | - | customer.signup_date>2023-03-31 | - | -)"
+ },
+ {
+  "phrasing_id": "R153",
+  "intent_id": "regression-NOT",
+  "kind": "canonical",
+  "text": "how many customers who signed up before March 2023",
+  "expect_dsl": "count(count customer | - | customer.signup_date<2023-03-01 | - | -)"
+ },
+ {
+  "phrasing_id": "R154",
+  "intent_id": "regression-NOT",
+  "kind": "canonical",
+  "text": "how many customers who signed up not after March 2023",
+  "expect_dsl": "count(count customer | - | customer.signup_date<=2023-03-31 | - | -)"
+ },
+ {
+  "phrasing_id": "R155",
+  "intent_id": "regression-NOT",
+  "kind": "canonical",
+  "text": "how many customers who signed up not before March 2023",
+  "expect_dsl": "count(count customer | - | customer.signup_date>=2023-03-01 | - | -)"
+ },
+ {
+  "phrasing_id": "R156",
+  "intent_id": "regression-NOT",
+  "kind": "canonical",
+  "text": "total revenue for customers who are not (Gold members or Silver members)",
+  "expect_dsl": "aggregate(total_revenue | - | customer.loyalty_tier not in [Gold,Silver] | - | -)"
+ },
+ {
+  "phrasing_id": "R157",
+  "intent_id": "regression-CMP",
+  "kind": "canonical",
+  "text": "how many customers aged between 30 and 20",
+  "expect_dsl": "decline(param_out_of_bounds)"
+ },
+ {
+  "phrasing_id": "R158",
+  "intent_id": "regression-CMP",
+  "kind": "canonical",
+  "text": "how many big spenders with total spend between 800 and 300",
+  "expect_dsl": "decline(param_out_of_bounds)"
+ },
+ {
+  "phrasing_id": "R159",
+  "intent_id": "regression-CMP",
+  "kind": "canonical",
+  "text": "how many customers with exactly 2 returns and exactly 3 returns",
+  "expect_dsl": "count(count customer | AND(returners[min_returns=2], returners[min_returns=3]) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R160",
+  "intent_id": "regression-F8",
+  "kind": "decoy",
+  "text": "Largest order from customers who are either 34 or younger, or both big spenders and either web shoppers or mobile shoppers.",
+  "expect_dsl": "decline(depth_exceeded)"
+ },
+ {
+  "phrasing_id": "R161",
+  "intent_id": "regression-STD",
+  "kind": "canonical",
+  "text": "how many customers who are not big spenders and Gold members or returners",
+  "expect_dsl": "count(count customer | OR(AND(NOT(big_spenders), loyalty_members[tier=Gold]), returners) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R162",
+  "intent_id": "regression-STD",
+  "kind": "canonical",
+  "text": "how many customers who are Gold members or returners and big spenders",
+  "expect_dsl": "count(count customer | OR(AND(big_spenders, returners), loyalty_members[tier=Gold]) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R163",
+  "intent_id": "regression-STD",
+  "kind": "canonical",
+  "text": "how many customers who are (Gold members or returners) and big spenders",
+  "expect_dsl": "count(count customer | AND(OR(loyalty_members[tier=Gold], returners), big_spenders) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R164",
+  "intent_id": "regression-STD",
+  "kind": "canonical",
+  "text": "how many customers who are either Gold members or returners, and big spenders",
+  "expect_dsl": "count(count customer | AND(OR(loyalty_members[tier=Gold], returners), big_spenders) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R165",
+  "intent_id": "regression-STD",
+  "kind": "canonical",
+  "text": "how many customers who are Gold members, Silver members or returners",
+  "expect_dsl": "count(count customer | OR(loyalty_members[tier=Gold], loyalty_members[tier=Silver], returners) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R166",
+  "intent_id": "regression-STD",
+  "kind": "canonical",
+  "text": "how many customers who are big spenders but not returners or Gold members",
+  "expect_dsl": "decline(ambiguous_reference)"
+ },
+ {
+  "phrasing_id": "R167",
+  "intent_id": "regression-STD",
+  "kind": "canonical",
+  "text": "how many customers excluding Bronze and Gold tier customers",
+  "expect_dsl": "count(count customer | - | customer.loyalty_tier not in [Bronze,Gold] | - | -)"
+ },
+ {
+  "phrasing_id": "R168",
+  "intent_id": "regression-STD",
+  "kind": "canonical",
+  "text": "how many customers who are VIP big spenders",
+  "expect_dsl": "count(count customer | big_spenders@vip | - | - | -)"
+ },
+ {
+  "phrasing_id": "R169",
+  "intent_id": "regression-STD",
+  "kind": "canonical",
+  "text": "how many customers who are not Gold members and returners or big spenders and Silver members",
+  "expect_dsl": "count(count customer | OR(AND(NOT(loyalty_members[tier=Gold]), returners), AND(big_spenders, loyalty_members[tier=Silver])) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R170",
+  "intent_id": "regression-STD",
+  "kind": "canonical",
+  "text": "How many Gold orders by month in 2025",
+  "expect_dsl": "grouped(order_count | loyalty_members[tier=Gold] | - | - | 2025-01-01..2025-12-31 per month)"
+ },
+ {
+  "phrasing_id": "R171",
+  "intent_id": "regression-STD",
+  "kind": "canonical",
+  "text": "how many customers who are big spenders over 250 or premium members have an order on mobile",
+  "expect_dsl": "count(count customer | OR(big_spenders[min_total>250], loyalty_members@premium) | order.channel=mobile | - | -)"
+ },
+ {
+  "phrasing_id": "R172",
+  "intent_id": "regression-STD",
+  "kind": "canonical",
+  "text": "List customers who bought Books, Electronics or Grocery, excluding the Bronze and Silver tiers",
+  "expect_dsl": "members(count customer | OR(category_buyers[category=Books], category_buyers[category=Electronics], category_buyers[category=Grocery]) | customer.loyalty_tier not in [Bronze,Silver] | - | -)"
+ },
+ {
+  "phrasing_id": "R173",
+  "intent_id": "regression-STD",
+  "kind": "decoy",
+  "text": "how many customers have ever been in Gold tier",
+  "expect_dsl": "decline(unknown_term)"
+ },
+ {
+  "phrasing_id": "R174",
+  "intent_id": "regression-STD",
+  "kind": "decoy",
+  "text": "how many customers who are not ever returners",
+  "expect_dsl": "decline(unknown_term)"
+ },
+ {
+  "phrasing_id": "R175",
+  "intent_id": "regression-STD",
+  "kind": "decoy",
+  "text": "customer list - Apparel/Toys buyers or Bronze tier",
+  "expect_dsl": "decline(unparsed)"
+ },
+ {
+  "phrasing_id": "R176",
+  "intent_id": "regression-STD",
+  "kind": "decoy",
+  "text": "how many customers who shop via store, are premium members or are Bronze members, excluding the Bronze and Gold tiers",
+  "expect_dsl": "decline(unparsed)"
+ },
+ {
+  "phrasing_id": "R177",
+  "intent_id": "regression-STD",
+  "kind": "canonical",
+  "text": "how many customers who are not (Books buyers and Toys buyers)",
+  "expect_dsl": "count(count customer | OR(NOT(category_buyers[category=Books]), NOT(category_buyers[category=Toys])) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R178",
+  "intent_id": "regression-STD",
+  "kind": "canonical",
+  "text": "how many customers who are not both Books buyers and Toys buyers",
+  "expect_dsl": "count(count customer | OR(NOT(category_buyers[category=Books]), NOT(category_buyers[category=Toys])) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R179",
+  "intent_id": "regression-STD",
+  "kind": "canonical",
+  "text": "how many customers who are not (web shoppers and mobile shoppers)",
+  "expect_dsl": "count(count customer | OR(NOT(channel_users[channel=mobile]), NOT(channel_users[channel=web])) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R180",
+  "intent_id": "regression-STD",
+  "kind": "canonical",
+  "text": "how many customers who are not Books and Toys buyers",
+  "expect_dsl": "count(count customer | AND(NOT(category_buyers[category=Books]), NOT(category_buyers[category=Toys])) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R181",
+  "intent_id": "regression-STD",
+  "kind": "decoy",
+  "text": "how many Gold Silver members",
+  "expect_dsl": "decline(unparsed)"
+ },
+ {
+  "phrasing_id": "R182",
+  "intent_id": "regression-STD",
+  "kind": "decoy",
+  "text": "how many Silver Gold orders",
+  "expect_dsl": "decline(unparsed)"
+ },
+ {
+  "phrasing_id": "R183",
+  "intent_id": "regression-STD",
+  "kind": "canonical",
+  "text": "how many customers excluding Gold or Silver tier customers",
+  "expect_dsl": "count(count customer | - | customer.loyalty_tier not in [Gold,Silver] | - | -)"
+ },
+ {
+  "phrasing_id": "R184",
+  "intent_id": "regression-STD",
+  "kind": "decoy",
+  "text": "how many customers who are Gold members and Gold members",
+  "expect_dsl": "decline(unparsed)"
+ },
+ {
+  "phrasing_id": "R185",
+  "intent_id": "regression-STD",
+  "kind": "decoy",
+  "text": "how many customers who are returners on mobile",
+  "expect_dsl": "decline(unparsed)"
+ },
+ {
+  "phrasing_id": "R186",
+  "intent_id": "regression-STD",
+  "kind": "canonical",
+  "text": "how many Gold big spenders",
+  "expect_dsl": "count(count customer | AND(big_spenders, loyalty_members[tier=Gold]) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R187",
+  "intent_id": "regression-RECOVER",
+  "kind": "canonical",
+  "text": "unique buyers for returners who've made 5 or more returns",
+  "expect_dsl": "aggregate(distinct_buyers | returners[min_returns>=5] | - | - | -)"
+ },
+ {
+  "phrasing_id": "R188",
+  "intent_id": "regression-RECOVER",
+  "kind": "canonical",
+  "text": "lowest order by store city, excluding Mountain region stores",
+  "expect_dsl": "grouped(smallest_order | - | store.region not in [Mountain] | by store.city | -)"
+ },
+ {
+  "phrasing_id": "R189",
+  "intent_id": "regression-RECOVER",
+  "kind": "canonical",
+  "text": "Midwest region stores: average order value by customer city",
+  "expect_dsl": "grouped(avg_order_value | - | store.region=Midwest | by customer.city | -)"
+ },
+ {
+  "phrasing_id": "R190",
+  "intent_id": "regression-RECOVER",
+  "kind": "canonical",
+  "text": "minimum order value per store city for stores not in the Mountain region",
+  "expect_dsl": "grouped(smallest_order | - | store.region not in [Mountain] | by store.city | -)"
+ },
+ {
+  "phrasing_id": "R191",
+  "intent_id": "regression-RECOVER",
+  "kind": "canonical",
+  "text": "how many customers who ordered from stores in Mountain or South",
+  "expect_dsl": "count(count customer | - | store.region in [Mountain,South] | - | -)"
+ },
+ {
+  "phrasing_id": "R192",
+  "intent_id": "regression-NEITHER",
+  "kind": "canonical",
+  "text": "how many customers other than Gold or Silver members",
+  "expect_dsl": "count(count customer | - | customer.loyalty_tier not in [Gold,Silver] | - | -)"
+ },
+ {
+  "phrasing_id": "R193",
+  "intent_id": "regression-NEITHER",
+  "kind": "canonical",
+  "text": "how many customers who are neither Gold nor Silver members",
+  "expect_dsl": "count(count customer | - | customer.loyalty_tier not in [Gold,Silver] | - | -)"
+ },
+ {
+  "phrasing_id": "R194",
+  "intent_id": "regression-NEITHER",
+  "kind": "canonical",
+  "text": "how many customers who are neither big spenders nor returners",
+  "expect_dsl": "count(count customer | AND(NOT(big_spenders), NOT(returners)) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R195",
+  "intent_id": "regression-NEITHER",
+  "kind": "canonical",
+  "text": "how many customers who are not Gold members or big spenders",
+  "expect_dsl": "decline(ambiguous_reference)"
+ },
+ {
+  "phrasing_id": "R196",
+  "intent_id": "regression-NEITHER",
+  "kind": "canonical",
+  "text": "how many customers who are either not Gold members or big spenders",
+  "expect_dsl": "count(count customer | OR(NOT(loyalty_members[tier=Gold]), big_spenders) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R197",
+  "intent_id": "regression-NEITHER",
+  "kind": "canonical",
+  "text": "how many customers who are (not Gold members) or big spenders",
+  "expect_dsl": "count(count customer | OR(NOT(loyalty_members[tier=Gold]), big_spenders) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R198",
+  "intent_id": "regression-NEITHER",
+  "kind": "canonical",
+  "text": "how many big spenders who are not Gold or Silver members",
+  "expect_dsl": "count(count customer | big_spenders | customer.loyalty_tier not in [Gold,Silver] | - | -)"
+ },
+ {
+  "phrasing_id": "R199",
+  "intent_id": "regression-REVIEW",
+  "kind": "canonical",
+  "text": "how many customers who are (big spenders and not Gold members) or Silver members",
+  "expect_dsl": "count(count customer | OR(AND(NOT(loyalty_members[tier=Gold]), big_spenders), loyalty_members[tier=Silver]) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R200",
+  "intent_id": "regression-REVIEW",
+  "kind": "canonical",
+  "text": "how many customers who are both big spenders and not Gold members, or Silver members",
+  "expect_dsl": "count(count customer | OR(AND(NOT(loyalty_members[tier=Gold]), big_spenders), loyalty_members[tier=Silver]) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R201",
+  "intent_id": "regression-REVIEW",
+  "kind": "canonical",
+  "text": "how many customers who are returners and (big spenders and not Gold members) or Silver members",
+  "expect_dsl": "count(count customer | OR(AND(NOT(loyalty_members[tier=Gold]), big_spenders, returners), loyalty_members[tier=Silver]) | - | - | -)"
+ },
+ {
+  "phrasing_id": "R202",
+  "intent_id": "regression-REVIEW",
+  "kind": "decoy",
+  "text": "how many customers who are Gold nor Silver members",
+  "expect_dsl": "decline(unparsed)"
+ },
+ {
+  "phrasing_id": "R203",
+  "intent_id": "regression-REVIEW",
+  "kind": "canonical",
+  "text": "total revenue from orders in stores",
+  "expect_dsl": "aggregate(total_revenue | - | order.channel=store | - | -)"
+ },
+ {
+  "phrasing_id": "R204",
+  "intent_id": "regression-REVIEW",
+  "kind": "canonical",
+  "text": "how many customers who are not Gold or Silver members or big spenders",
+  "expect_dsl": "decline(ambiguous_reference)"
+ },
+ {
+  "phrasing_id": "R205",
+  "intent_id": "regression-REVIEW",
+  "kind": "canonical",
+  "text": "how many customers excluding Gold or Silver members or returners",
+  "expect_dsl": "decline(ambiguous_reference)"
+ },
+ {
+  "phrasing_id": "R206",
+  "intent_id": "regression-REVIEW",
+  "kind": "canonical",
+  "text": "how many orders in stores in the West region",
+  "expect_dsl": "decline(ambiguous_reference)"
+ },
+ {
+  "phrasing_id": "R207",
+  "intent_id": "regression-REVIEW",
+  "kind": "canonical",
+  "text": "total revenue in stores by store city",
+  "expect_dsl": "grouped(total_revenue | - | order.channel=store | by store.city | -)"
+ }
+]

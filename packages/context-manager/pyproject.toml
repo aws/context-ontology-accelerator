@@ -1,6 +1,6 @@
 [project]
 name = "coa-serve"
-version = "0.4.0"
+version = "0.4.1"
 description = "Serve layer Context Manager — query orchestration"
 requires-python = ">=3.12"
 
@@ -34,6 +34,8 @@ dependencies = [
     # layer (filler, prepositions, negation, superlatives) instead of hand-maintained
     # word lists. The trained English model must be bundled into the serve runtime.
     "spacy>=3.8,<3.9",
+    # Tier-1 grammar: grammar.cfg is an NLTK context-free grammar read by its left-corner chart parser.
+    "nltk==3.10.4",
     # Direct reference, not a uv "sources" entry: the serve Dockerfile strips
     # the uv sources table before `uv pip install`, so a source there vanishes in the image.
     "en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl#sha256=1932429db727d4bff3deed6b34cfc05df17794f4a52eeb26cf8928f7c1a0fb85",
@@ -47,7 +49,7 @@ dependencies = [
     # exists for cp312, so it installs in the AgentCore serve container.
     "cedarpy>=4.8.0",
     # graphrag-lexical-graph — required for the lexical-baseline Tier 3 strategy.
-    "graphrag-lexical-graph==3.21.0",
+    "graphrag-lexical-graph==3.21.1",
     # The run filter sets the toolkit retriever's embeddings as numpy arrays.
     "numpy>=2.0",
     # Serve reads its BEDROCK_NO_TEMP_MODELS to omit temperature/top_p, and the toolkit's

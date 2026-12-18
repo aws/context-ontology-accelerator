@@ -46,7 +46,7 @@ export interface NamespaceStackProps extends cdk.StackProps {
    * the deletion pipeline's DeleteOntology step (to purge ontology data:
    * Neptune graphs, AOSS vector index, DynamoDB records).
    */
-  readonly ontologyEngineEndpoint?: string;
+  readonly ontologyEngineEndpoint: string;
 }
 
 /**
@@ -608,7 +608,7 @@ export class NamespaceStack extends SCLStack {
       functionName: this.prefixed("asset-type-cr"),
       entry: path.join(__dirname, "../../lambdas/asset-type-handler.ts"),
       handler: "handler",
-      runtime: lambda.Runtime.NODEJS_22_X,
+      runtime: lambda.Runtime.NODEJS_24_X,
       timeout: cdk.Duration.seconds(30),
     });
 
@@ -743,9 +743,7 @@ export class NamespaceStack extends SCLStack {
             produce: (): string =>
               deletionPipeline.stateMachine.stateMachineArn,
           }),
-          ...(props.ontologyEngineEndpoint && {
-            ONTOLOGY_ENGINE_ENDPOINT: props.ontologyEngineEndpoint,
-          }),
+          ONTOLOGY_ENGINE_ENDPOINT: props.ontologyEngineEndpoint,
           // Lets get_handler resolve VKG service health from ECS
           // (resolve_vkg_health). Absent this var the resolver short-circuits
           // to UNKNOWN for every namespace.
@@ -906,8 +904,13 @@ export class NamespaceStack extends SCLStack {
         resourcePrefix: this.prefixed(""),
       });
 
-    // Start the deletion pipeline's Step Functions execution.
+    // Start the deletion pipeline's Step Functions execution, and stop the one
+    // a DELETE started when the DELETE loses its status race.
     deletionPipeline.stateMachine.grantStartExecution(namespaceApiFn);
+    deletionPipeline.stateMachine.grantExecution(
+      namespaceApiFn,
+      "states:StopExecution",
+    );
 
     // Allow DeletePlatform to assume this Lambda's own execution role.
     // grantAssumeRole only adds an identity policy on the *grantee* — it

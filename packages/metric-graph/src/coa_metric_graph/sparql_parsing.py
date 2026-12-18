@@ -7,11 +7,17 @@ once can corrupt it for the life of the process, whether or not it has parsed be
 local API serves each request on its own thread, so every parse it reaches in this package goes through these
 functions, which hold the one process-wide lock (``coa_common.sparql_parse_lock``), shared with metric-service's local
 store.
+
+Parsing is slow (pyparsing, tens of milliseconds a query) and the guards parse the same text several times per
+request, so query parses and translations are cached by text. A cached result is shared: callers read it and never
+change it. Translation changes the parse tree it is given, so ``translated_query`` translates a parse of its own and
+never a tree ``parse_query`` returned.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import lru_cache
 
 from pyparsing import ParseResults
 from rdflib.plugins.sparql.algebra import translateQuery
@@ -23,10 +29,12 @@ from rdflib.term import URIRef
 from coa_metric_graph.shared_options import sparql_parse_lock
 
 PARSE_LOCK = sparql_parse_lock.PARSE_LOCK
+_CACHED_TEXTS = 4096
 
 
+@lru_cache(maxsize=_CACHED_TEXTS)
 def parse_query(text: str) -> ParseResults:
-    """The parse tree of a query text."""
+    """The parse tree of a query text, shared by every caller of the same text."""
     with PARSE_LOCK:
         return parseQuery(text)
 
@@ -37,10 +45,11 @@ def parse_update(text: str) -> CompValue:
         return parseUpdate(text)
 
 
-def translate(tree: ParseResults) -> Query:
-    """The translated query of a parse tree."""
+@lru_cache(maxsize=_CACHED_TEXTS)
+def translated_query(text: str) -> Query:
+    """The translated query of a query text, shared by every caller of the same text."""
     with PARSE_LOCK:
-        return translateQuery(tree)
+        return translateQuery(parseQuery(text))
 
 
 def prepared_query(text: str, namespaces: Mapping[str, URIRef]) -> Query:
@@ -51,6 +60,5 @@ def prepared_query(text: str, namespaces: Mapping[str, URIRef]) -> Query:
 
 def query_algebra(text: str) -> CompValue:
     """The translated algebra of a query text."""
-    with PARSE_LOCK:
-        algebra: CompValue = translateQuery(parseQuery(text)).algebra
-        return algebra
+    algebra: CompValue = translated_query(text).algebra
+    return algebra

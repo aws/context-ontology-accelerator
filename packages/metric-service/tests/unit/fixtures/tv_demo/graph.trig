@@ -1,18 +1,18 @@
 @prefix ex: <https://example.test/tv/schema/> . @prefix id: <https://example.test/tv/id/> . @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
 <https://example.test/tv/graph> {
-  id:H1 a ex:Household ; ex:dma "New York" ; ex:hasViewer id:V1 , id:V2 .
+  id:H1 a ex:Housemate ; ex:dma "New York" ; ex:hasViewer id:V1 , id:V2 .
   id:V1 a ex:Viewer .
   id:V2 a ex:Viewer .
-  id:H2 a ex:Household ; ex:dma "New York" ; ex:hasViewer id:V3 .
+  id:H2 a ex:Housemate ; ex:dma "New York" ; ex:hasViewer id:V3 .
   id:V3 a ex:Viewer .
-  id:H3 a ex:Household ; ex:dma "Los Angeles" ; ex:hasViewer id:V4 , id:V5 .
+  id:H3 a ex:Housemate ; ex:dma "Los Angeles" ; ex:hasViewer id:V4 , id:V5 .
   id:V4 a ex:Viewer .
   id:V5 a ex:Viewer .
-  id:H4 a ex:Household ; ex:dma "Los Angeles" ; ex:hasViewer id:V6 .
+  id:H4 a ex:Housemate ; ex:dma "Los Angeles" ; ex:hasViewer id:V6 .
   id:V6 a ex:Viewer .
-  id:H5 a ex:Household ; ex:dma "Chicago" ; ex:hasViewer id:V7 .
+  id:H5 a ex:Housemate ; ex:dma "Chicago" ; ex:hasViewer id:V7 .
   id:V7 a ex:Viewer .
-  id:H6 a ex:Household ; ex:dma "Chicago" ; ex:hasViewer id:V8 , id:V9 .
+  id:H6 a ex:Housemate ; ex:dma "Chicago" ; ex:hasViewer id:V8 , id:V9 .
   id:V8 a ex:Viewer .
   id:V9 a ex:Viewer .
   id:V1 ex:ageBand "18-34" .

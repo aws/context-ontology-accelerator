@@ -39,18 +39,18 @@ _HIERARCHY = {_HAS: (_GENRE, _NETWORK), _AFF: (_GAFF,)}
 
 _ABOX = f"""
 @prefix ex: <{_O}> .
-ex:h1 a ex:Household ; ex:hasGenreInterest ex:a1 .
-ex:h2 a ex:Household ; ex:hasGenreInterest ex:a2 ; ex:hasNetworkAffinity ex:a3 .
+ex:h1 a ex:Housemate ; ex:hasGenreInterest ex:a1 .
+ex:h2 a ex:Housemate ; ex:hasGenreInterest ex:a2 ; ex:hasNetworkAffinity ex:a3 .
 ex:a1 a ex:GenreInterest ; ex:aboutGenre ex:comedy .
 ex:a2 a ex:GenreInterest ; ex:aboutGenre ex:drama .
 ex:a3 ex:forNetwork ex:abc .
 """
 
 _PARENT_QUERY = f"""PREFIX ex: <{_O}>
-SELECT (COUNT(DISTINCT ?h) AS ?n) WHERE {{ ?h a ex:Household ; ex:hasInterest ?a . ?a ex:aboutGenre ex:comedy . }}"""
+SELECT (COUNT(DISTINCT ?h) AS ?n) WHERE {{ ?h a ex:Housemate ; ex:hasInterest ?a . ?a ex:aboutGenre ex:comedy . }}"""
 _CHILD_QUERY = f"""PREFIX ex: <{_O}>
 SELECT (COUNT(DISTINCT ?h) AS ?n) WHERE {{
-  ?h a ex:Household ; ex:hasGenreInterest ?a . ?a ex:aboutGenre ex:comedy . }}"""
+  ?h a ex:Housemate ; ex:hasGenreInterest ?a . ?a ex:aboutGenre ex:comedy . }}"""
 
 
 def _graph() -> Graph:
@@ -161,14 +161,14 @@ def _strategy(translations: list[TranslationResult], present: dict[str, bool]):
 
 
 def _translation(sparql: str) -> TranslationResult:
-    tbox = TBoxContext(classes=[{"uri": _O + "Household"}], properties=[], hierarchy=dict(_HIERARCHY))
+    tbox = TBoxContext(classes=[{"uri": _O + "Housemate"}], properties=[], hierarchy=dict(_HIERARCHY))
     return TranslationResult(sparql=sparql, confidence=0.9, valid=True, tbox_context=tbox, trace_steps=[])
 
 
 async def _resolve(strategy: SparqlStrategy) -> tuple:
     trace = TraceCollector()
     ctx = StrategyContext(embedding=None, options={}, trace=trace, deadline=None, profile={})
-    return await strategy.resolve("households with a comedy affinity", "ns", ctx), trace
+    return await strategy.resolve("housemates with a comedy affinity", "ns", ctx), trace
 
 
 class TestStrategy:
@@ -303,9 +303,11 @@ class TestPrompt:
     def test_the_hierarchy_is_rendered_with_the_no_inference_rule(self) -> None:
         builder = TBoxContextBuilder(MagicMock(), "https://ontology-workbench.local/{namespace}")
         ctx = TBoxContext(
-            classes=[{"uri": _O + "Household", "label": "household"}],
+            classes=[{"uri": _O + "Housemate", "label": "housemate"}],
             properties=[],
-            object_properties=[{"uri": _HAS, "domain": "", "range_class": _AFF}],
+            # Only children already in this context are named: a gated, unmapped or denied term never reaches the
+            # prompt through the hierarchy.
+            object_properties=[{"uri": uri, "domain": "", "range_class": _AFF} for uri in (_HAS, _GENRE, _NETWORK)],
             hierarchy=dict(_HIERARCHY),
         )
         out = builder.format_for_prompt(ctx, "ns")
@@ -315,5 +317,5 @@ class TestPrompt:
 
     def test_no_hierarchy_section_without_declared_children(self) -> None:
         builder = TBoxContextBuilder(MagicMock(), "https://ontology-workbench.local/{namespace}")
-        ctx = TBoxContext(classes=[{"uri": _O + "Household", "label": "household"}], properties=[])
+        ctx = TBoxContext(classes=[{"uri": _O + "Housemate", "label": "housemate"}], properties=[])
         assert "Hierarchy" not in builder.format_for_prompt(ctx, "ns")

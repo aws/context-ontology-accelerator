@@ -126,11 +126,14 @@ describe("HistoryPanel", () => {
     showAll();
     expect(listed()).toEqual(["history-3", "history-2"]);
     const newest = screen.getByTestId("history-3");
-    expect(within(newest).getByText("Undo")).toBeTruthy();
+    // The line says what the entry is: no badge says it again.
     expect(within(newest).getByText("Undid revision 2")).toBeTruthy();
+    expect(within(newest).queryByText("Undo")).toBeNull();
     const undone = screen.getByTestId("history-2");
-    expect(within(undone).getByText("Undone")).toBeTruthy();
-    expect(within(undone).getByText("Undone in revision 3.")).toBeTruthy();
+    expect(within(undone).queryByText("Undone")).toBeNull();
+    expect(
+      within(undone).getByText("Undone in revision 3. Redo can restore it."),
+    ).toBeTruthy();
     expect(within(undone).getByText(/also labelled 'Order'/)).toBeTruthy();
     // The last page offers no older revisions.
     expect(
@@ -156,6 +159,22 @@ describe("HistoryPanel", () => {
     expect(
       within(screen.getByTestId("history-3")).queryByText("Assistant"),
     ).toBeNull();
+  });
+
+  it("says why it shows no rationale the caller's grant may not read", () => {
+    const entries = HISTORY.entries.map((e) =>
+      e.source === "agent"
+        ? { ...e, rationale: null, rationaleWithheld: true }
+        : e,
+    );
+    renderPanel({ history: { ...HISTORY, entries } });
+    showAll();
+    const agent = screen.getByTestId("history-2");
+    expect(
+      within(agent).getByText(
+        "Hidden because it may name governed metrics that your role cannot see.",
+      ),
+    ).toBeTruthy();
   });
 
   it("refreshes on demand and shows a load error", () => {
@@ -200,15 +219,20 @@ describe("HistoryPanel", () => {
     ).toHaveAttribute("aria-pressed", "true");
     expect(listed()).toEqual(["history-7", "history-2", "history-0"]);
     expect(screen.getByText("Showing 3 of 7 loaded revisions")).toBeTruthy();
-    // The change Redo put back says so; the open has its kind as a badge.
+    // The change Redo put back says so; the open says what it is in its line.
     expect(
       within(screen.getByTestId("history-2")).getByText(
         "Redone in revision 5.",
       ),
     ).toBeTruthy();
     expect(
-      within(screen.getByTestId("history-0")).getByText("Opened"),
+      within(screen.getByTestId("history-0")).getByText(
+        "Opened the draft on v5",
+      ),
     ).toBeTruthy();
+    expect(
+      within(screen.getByTestId("history-0")).queryByText("Opened"),
+    ).toBeNull();
 
     showAll();
     expect(listed()).toEqual([
@@ -222,11 +246,15 @@ describe("HistoryPanel", () => {
     ]);
     expect(screen.getByText("Showing 7 of 7 loaded revisions")).toBeTruthy();
     const redo = screen.getByTestId("history-5");
-    expect(within(redo).getByText("Redo")).toBeTruthy();
-    expect(within(redo).getByText("Redo of revision 2.")).toBeTruthy();
+    // A redo says which revision it redid, then what that revision changed.
+    expect(within(redo).getByText("Redid revision 2")).toBeTruthy();
+    expect(within(redo).getByText("Added class Clinic")).toBeTruthy();
+    expect(within(redo).queryByText("Redo")).toBeNull();
     const undone = screen.getByTestId("history-4");
-    expect(within(undone).getByText("Undone")).toBeTruthy();
-    expect(within(undone).getByText("Undone in revision 6.")).toBeTruthy();
+    expect(within(undone).queryByText("Undone")).toBeNull();
+    expect(
+      within(undone).getByText("Undone in revision 6. Redo can restore it."),
+    ).toBeTruthy();
     // Dimmed, and said in words as well.
     expect(
       within(undone)
@@ -261,12 +289,15 @@ describe("HistoryPanel", () => {
     ).toBeTruthy();
     showAll();
     const change = screen.getByTestId("history-1");
-    // Redo holds the redo, not the change: the change still carries the badge.
-    expect(within(change).getByText("Undone")).toBeTruthy();
-    expect(within(change).getByText("Undone in revision 4.")).toBeTruthy();
-    const redo = screen.getByTestId("history-3");
+    // Redo holds the redo, not the change: the change still says Redo can
+    // restore it.
     expect(
-      within(redo).getByText("Redo of revision 1. Undone in revision 4."),
+      within(change).getByText("Undone in revision 4. Redo can restore it."),
+    ).toBeTruthy();
+    const redo = screen.getByTestId("history-3");
+    expect(within(redo).getByText("Redid revision 1")).toBeTruthy();
+    expect(
+      within(redo).getByText("Undone in revision 4. Redo can restore it."),
     ).toBeTruthy();
   });
 
@@ -286,7 +317,7 @@ describe("HistoryPanel", () => {
     });
     expect(listed()).toEqual(["history-2"]);
     expect(
-      within(screen.getByTestId("history-2")).getByText("Redo of revision 1."),
+      within(screen.getByTestId("history-2")).getByText("Redid revision 1"),
     ).toBeTruthy();
     expect(
       screen.queryByText("No changes in effect among the loaded revisions."),
@@ -307,7 +338,7 @@ describe("HistoryPanel", () => {
     ).toBeTruthy();
   });
 
-  it("keeps the note but drops the Undone badge once a later change emptied the redo stack", () => {
+  it("no longer says Redo can restore a change once a later change emptied the redo stack", () => {
     renderPanel({
       history: page([
         entry(52, { summary: ["Renamed care_site to site"] }),
@@ -322,13 +353,22 @@ describe("HistoryPanel", () => {
     expect(listed()).toEqual(["history-52"]);
     showAll();
     const ward = screen.getByTestId("history-50");
-    expect(within(ward).queryByText("Undone")).toBeNull();
     expect(within(ward).getByText("Undone in revision 51.")).toBeTruthy();
+    expect(within(ward).queryByText(/Redo can restore it/)).toBeNull();
     expect(
       within(ward)
         .getByText("Added class Ward")
         .closest('[class*="text-status-inactive"]'),
     ).toBeTruthy();
+  });
+
+  it("does not say Redo can restore a change on a read-only draft", () => {
+    // The engine keeps the redo stack when review ends, but nothing can be redone.
+    renderPanel({ readOnly: true });
+    showAll();
+    const undone = screen.getByTestId("history-2");
+    expect(within(undone).getByText("Undone in revision 3.")).toBeTruthy();
+    expect(within(undone).queryByText(/Redo can restore it/)).toBeNull();
   });
 
   it("gives a plain change no badge, and each warning a line of its own", () => {

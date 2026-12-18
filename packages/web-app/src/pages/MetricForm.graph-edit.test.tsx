@@ -11,7 +11,7 @@ import { MetricForm } from "./MetricForm";
 
 const STORED = {
   segment: definition.entry,
-  entity: { kind: "entity", key: "household", document: { name: "household" } },
+  entity: { kind: "entity", key: "housemate", document: { name: "housemate" } },
   dataSourceId: "g1",
 };
 let mockLegacyError: Error | null = null;
@@ -37,7 +37,7 @@ vi.mock("../api-hooks/use-evaluate-metrics", () => ({
             {
               segmentId: "appAffinityAtLeast",
               name: "appAffinityAtLeast",
-              scope: { entityId: "household" },
+              scope: { entityId: "housemate" },
               body: { sparql: {} },
             },
           ],

@@ -46,7 +46,7 @@ describe("ChatBubble engine answers", () => {
         {...baseProps}
         response={{
           ...engineAnswer,
-          queryUsed: "SELECT COUNT(DISTINCT f.household_id) FROM households f",
+          queryUsed: "SELECT COUNT(DISTINCT f.housemate_id) FROM housemates f",
         }}
       />,
     );
@@ -98,7 +98,7 @@ describe("ChatBubble engine qualifiers", () => {
         {...baseProps}
         response={{
           ...engineAnswer,
-          resultRows: [{ "households.dma": "Lakeside", member_count: 2 }],
+          resultRows: [{ "housemates.dma": "Lakeside", member_count: 2 }],
           qualifiers: { overlap: true },
         }}
       />,

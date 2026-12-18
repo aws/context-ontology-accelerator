@@ -40,6 +40,7 @@ function metricStack(
   return new MetricServiceStack(app, "TestMetricService", {
     vpc: network.vpc,
     lambdaSecurityGroup: network.lambdaSecurityGroup,
+    sparqlSourceEgressSecurityGroup: network.sparqlSourceEgressSecurityGroup,
     aossSecurityGroup: network.aossSecurityGroup,
     neptuneEndpoint: "test-neptune.cluster-abc.us-east-1.neptune.amazonaws.com",
     neptuneClusterArn:
@@ -99,14 +100,74 @@ describe("MetricServiceStack graph route", () => {
       }),
     );
     const { Timeout, Environment } = apiFn(template).Properties;
-    expect(Timeout).toBe(121);
+    expect(Timeout).toBeGreaterThan(120);
     expect(Environment.Variables.QUERY_INTEGRATION_TIMEOUT_S).toBe("120");
   });
 
-  it("gives direct MCP evaluations their time budget", () => {
-    expect(apiFn(Template.fromStack(metricStack())).Properties.Timeout).toBe(
-      120,
-    );
+  it("refuses a Lambda timeout that leaves the REST integration no time to return", () => {
+    expect(() =>
+      metricStack(undefined, {
+        api_endpoint_type: "REGIONAL",
+        query_integration_timeout_s: "120",
+        metric_api_timeout_s: "120",
+        metric_mcp_budget_s: "100",
+      }),
+    ).toThrow(/metric_api_timeout_s=120 must leave a second/);
+  });
+
+  // The timeout chain a direct invocation (serve's governed Tier 1, the MCP server) runs in, which API Gateway does
+  // not bound (utils/metric-timeouts.ts): MCP invoke 210 > serve resolve 200 > route 130 <= metric budget 140 <
+  // metric Lambda 150. The Lambda's CPU scales with its memory.
+  describe("the direct-invocation budget", () => {
+    const env = (context: Record<string, string> = {}) =>
+      apiFn(Template.fromStack(metricStack(undefined, context))).Properties;
+
+    it("runs the metric API for 150 s with 1769 MB, a 140 s budget and a 145 s graph source ceiling", () => {
+      const { Timeout, MemorySize, Environment } = env();
+      expect(Timeout).toBe(150);
+      expect(MemorySize).toBe(1769);
+      expect(Environment.Variables).toMatchObject({
+        METRIC_MCP_BUDGET_S: "140",
+        METRIC_GRAPH_SOURCE_TIMEOUT_S: "145",
+      });
+    });
+
+    it("takes the timeout, memory and budget from context, the budget staying 5 s under the timeout", () => {
+      const { Timeout, MemorySize, Environment } = env({
+        metric_api_timeout_s: "200",
+        metric_api_memory_mb: "3008",
+        metric_mcp_budget_s: "190",
+      });
+      expect(Timeout).toBe(200);
+      expect(MemorySize).toBe(3008);
+      expect(Environment.Variables).toMatchObject({
+        METRIC_MCP_BUDGET_S: "190",
+        METRIC_GRAPH_SOURCE_TIMEOUT_S: "195",
+      });
+      // The default budget follows a lower timeout instead of failing the synth.
+      expect(
+        env({ metric_api_timeout_s: "130" }).Environment.Variables
+          .METRIC_MCP_BUDGET_S,
+      ).toBe("125");
+    });
+  });
+
+  it.each([
+    [{ metric_api_timeout_s: "29" }, /metric_api_timeout_s=29/],
+    [{ metric_api_timeout_s: "901" }, /metric_api_timeout_s=901/],
+    [{ metric_api_memory_mb: "64" }, /metric_api_memory_mb=64/],
+    [{ metric_api_memory_mb: "10241" }, /metric_api_memory_mb=10241/],
+    [{ metric_api_memory_mb: "big" }, /metric_api_memory_mb=big/],
+    [
+      { metric_mcp_budget_s: "146" },
+      /metric_mcp_budget_s=146: must be at least 5 s under/,
+    ],
+    [
+      { metric_graph_source_timeout_s: "151" },
+      /metric_graph_source_timeout_s=151/,
+    ],
+  ])("refuses %o at synth", (context, message) => {
+    expect(() => metricStack(undefined, context)).toThrow(message);
   });
 });
 
@@ -128,8 +189,9 @@ describe("MetricServiceStack", () => {
   test("creates metric API Lambda function", () => {
     template.hasResourceProperties("AWS::Lambda::Function", {
       Runtime: "python3.12",
-      Timeout: 120,
-      MemorySize: 512,
+      // REST stays at API Gateway's 29 s; a direct call may take up to its budget (140 s) within the 150 s timeout
+      Timeout: 150,
+      MemorySize: 1769,
     });
   });
 
@@ -1022,6 +1084,7 @@ describe("MetricServiceStack EvaluateMetrics SQL route (Athena)", () => {
       new MetricServiceStack(app, "TestMetricServiceAthena", {
         vpc: network.vpc,
         lambdaSecurityGroup: network.lambdaSecurityGroup,
+        sparqlSourceEgressSecurityGroup: network.sparqlSourceEgressSecurityGroup,
         aossSecurityGroup: network.aossSecurityGroup,
         neptuneEndpoint:
           "test-neptune.cluster-abc.us-east-1.neptune.amazonaws.com",
@@ -1213,6 +1276,7 @@ describe("MetricServiceStack EvaluateMetrics SQL route (Athena)", () => {
     "athena:StartQueryExecution",
     "athena:StopQueryExecution",
     "athena:GetQueryExecution",
+    "athena:StopQueryExecution",
     "athena:GetQueryResults",
     "athena:GetWorkGroup",
     "athena:GetDataCatalog",
@@ -1280,6 +1344,7 @@ describe("MetricServiceStack EvaluateMetrics SQL route (Athena)", () => {
     "athena:StartQueryExecution",
     "athena:StopQueryExecution",
     "athena:GetQueryExecution",
+    "athena:StopQueryExecution",
     "athena:GetQueryResults",
     "athena:GetWorkGroup",
     "athena:GetDataCatalog",
@@ -1379,6 +1444,7 @@ describe("MetricServiceStack with a long resource_prefix", () => {
       new MetricServiceStack(app, "TestMetricService", {
         vpc: network.vpc,
         lambdaSecurityGroup: network.lambdaSecurityGroup,
+        sparqlSourceEgressSecurityGroup: network.sparqlSourceEgressSecurityGroup,
         aossSecurityGroup: network.aossSecurityGroup,
         neptuneEndpoint:
           "test-neptune.cluster-abc.us-east-1.neptune.amazonaws.com",
@@ -1395,4 +1461,62 @@ describe("MetricServiceStack with a long resource_prefix", () => {
     );
     expectValidAossNames(template);
   });
+});
+
+// The metric API reaches a graph source's own cluster (in this VPC or a peered network) through the network stack's
+// SPARQL source egress group; the shared Lambda group reaches only this deployment's Neptune.
+describe("MetricServiceStack graph source egress", () => {
+  const metricApiSecurityGroups = (template: Template): string => {
+    const fn = Object.values(
+      template.findResources("AWS::Lambda::Function"),
+    ).find(
+      (r) =>
+        r.Properties?.Handler === "coa_metrics.api.metric_api_handler.handler",
+    );
+    if (!fn) throw new Error("Metric API Lambda missing from template");
+    return JSON.stringify(fn.Properties.VpcConfig.SecurityGroupIds);
+  };
+
+  it("the metric API Lambda carries the SPARQL source egress group and the shared Lambda group", () => {
+    const groups = metricApiSecurityGroups(Template.fromStack(metricStack()));
+    expect(groups).toContain("SparqlSourceEgressSG");
+    expect(groups).toContain("LambdaSG");
+  });
+});
+
+// The graph metric planner's settings reach the metric API only when their context key is set.
+describe("MetricServiceStack graph metric planner settings", () => {
+  const apiEnv = (context: Record<string, string>): Record<string, unknown> => {
+    const fn = Object.values(
+      Template.fromStack(metricStack(undefined, context)).findResources(
+        "AWS::Lambda::Function",
+      ),
+    ).find(
+      (r) =>
+        r.Properties?.Handler === "coa_metrics.api.metric_api_handler.handler",
+    );
+    if (!fn) throw new Error("Metric API Lambda missing from template");
+    return fn.Properties.Environment.Variables;
+  };
+  const SETTINGS: Record<string, [string, string]> = {
+    metric_graph_max_members: ["METRIC_GRAPH_MAX_MEMBERS", "4000"],
+    metric_graph_anchor_segments: ["METRIC_GRAPH_ANCHOR_SEGMENTS", "false"],
+    metric_graph_join_order: ["METRIC_GRAPH_JOIN_ORDER", "false"],
+    metric_graph_flat_reads: ["METRIC_GRAPH_FLAT_READS", "false"],
+    metric_graph_simple_reads: ["METRIC_GRAPH_SIMPLE_READS", "false"],
+  };
+
+  it("sets none of them by default", () => {
+    const env = apiEnv({});
+    for (const [name] of Object.values(SETTINGS)) {
+      expect(env).not.toHaveProperty(name);
+    }
+  });
+
+  it.each(Object.entries(SETTINGS))(
+    "passes %s through as its variable",
+    (key, [name, value]) => {
+      expect(apiEnv({ [key]: value })[name]).toBe(value);
+    },
+  );
 });

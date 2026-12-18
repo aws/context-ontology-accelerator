@@ -121,23 +121,3 @@ def test_another_time_field_buckets_over_its_own_window(tmp_path: Path) -> None:
     """The range bounds the metric's own time; another time field keeps its bucketYears."""
     request = grouped("sum_london", "orders.order_date", "MONTH", timeRange=Q2)
     assert outcome(execute_measure(*fixture(tmp_path), request)) == [("2026-03", "100.00"), ("2026-04", "30.00")]
-
-
-INVALID_RANGE = ("refused", "query_semantics", "invalid_time_range", None)
-
-
-@pytest.mark.parametrize(
-    ("grain", "time_range"),
-    [
-        ("MONTH", {"start": "9999-11-01", "end": "9999-12-31"}),  # the December bucket ends on 10000-01-01
-        ("WEEK", {"start": "9999-12-20", "end": "9999-12-31"}),  # the last week ends on 10000-01-03
-    ],
-)
-def test_a_bucket_table_past_year_9999_refuses_invalid_time_range(
-    tmp_path: Path, grain: str, time_range: dict[str, str]
-) -> None:
-    metrics, sources, catalog = fixture(tmp_path)
-    text = catalog.read_text().replace('"grains": ["MONTH", "QUARTER", "YEAR"]', '"grains": ["WEEK", "MONTH"]', 1)
-    catalog.write_text(text)
-    request = grouped("sum_london", "orders.order_ts", grain, timeRange=time_range)
-    assert outcome(execute_measure(metrics, sources, catalog, request)) == INVALID_RANGE

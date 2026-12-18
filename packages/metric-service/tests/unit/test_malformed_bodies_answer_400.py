@@ -100,7 +100,7 @@ def test_an_ossie_extension_nested_too_deep_answers_400(data: str, monkeypatch: 
     """Refused before the sources or the catalog are read."""
     monkeypatch.setattr(interchange, "_source_map", MagicMock(side_effect=AssertionError("the sources were read")))
     dataset = {"name": "d", "source": "s.t", "custom_extensions": [{"vendor_name": "COA", "data": data}]}
-    document = {"version": "0.2.0.dev0", "name": "NS", "datasets": [dataset]}
+    document = {"version": "0.2.0", "name": "NS", "datasets": [dataset]}
     answer = _send("POST", "/import-metrics?documentFormat=ossie", json.dumps({"content": json.dumps(document)}))
     assert answer["statusCode"] == 400, answer
     assert json.loads(answer["body"])["code"] == "invalid_shape", answer

@@ -6,6 +6,23 @@ import HelpPanel from "@cloudscape-design/components/help-panel";
 import type { AppMessage } from "../../../i18n/appMessages";
 import { useAppI18n } from "../../../i18n/LocaleProvider";
 import { VersionDefinitions } from "../versions/VersionHelpSections";
+import { STRUCTURED_QUERIES } from "./studio-messages";
+
+/** What each target of the Query tab reads, as its list names them. */
+const QUERY_TARGETS: readonly [target: AppMessage, reads: AppMessage][] = [
+  [
+    "This draft",
+    "SPARQL on the draft's classes, attributes and relationships. The draft holds no data rows, so a query on it shows what the draft can express, not what the data holds.",
+  ],
+  [
+    "Documents",
+    "Cypher on the entities and facts extracted from the documents, in the namespace's lexical graph.",
+  ],
+  [
+    "Database",
+    "SPARQL on the live rows of the source databases, through the VKG, with your own table grants. The VKG maps the active version, not this draft. If your role can view the namespace's sources, the result also shows the SQL query used.",
+  ],
+];
 
 /** What each result of a question's check means, in the order a check reaches them. */
 const QUESTION_RESULTS: readonly [result: AppMessage, meaning: AppMessage][] = [
@@ -13,43 +30,52 @@ const QUESTION_RESULTS: readonly [result: AppMessage, meaning: AppMessage][] = [
     "Not checked",
     "No check has run since the question was written or its text changed.",
   ],
-  ["Answerable", "The assistant's query on this draft returns rows."],
   [
-    "Expressible, no data",
-    "The draft can express the question, but the query returns no rows yet.",
+    "Not checked on this draft",
+    "The last check ran on another proposal's draft; its result shows in parentheses. Choose Check to test the question against this draft.",
+  ],
+  ["Can answer", "The assistant's query on this draft returns rows."],
+  [
+    "Can express, no data",
+    "The draft can express the question, but its query returns no rows: a draft holds no data rows. Run on database runs the query on the database's rows.",
   ],
   [
-    "Not expressible",
-    "The draft has no terms to express the question. The assistant also suggests the change set that would add them.",
+    "Can't express yet",
+    "The draft has no terms to express the question. The assistant also suggests the change set that would add them, which View suggested change opens in the Chat tab.",
   ],
 ];
+
+/** Where an Info link asks the help to move focus: its heading, or the section on query targets. */
+export type HelpTopic = "designer" | "queryTargets";
 
 /**
  * The Ontology designer's help, in the app's tools drawer: what Accept does,
  * the terms of a version's lifecycle as every help defines them, then
  * editing, the Inspector, Undo, Redo and History, and each other tab of the
- * side panel with what a question's results mean, what to do when a newer
- * version was published, and full screen.
+ * side panel with what each query target reads, what a question's results
+ * mean, what to do when a newer version was published, and full screen.
  *
- * The Info link opens the drawer, or finds it open, without moving focus to
- * it. So it sets `focusTarget` and bumps `focusRequest`: the panel then moves
- * focus to its heading and clears `focusTarget`. Opened later from its
- * toolbar button, the panel leaves focus to the app layout, which moves it to
- * the drawer's close button.
+ * An Info link opens the drawer, or finds it open, without moving focus to
+ * it. So it sets `focusTarget` to its topic and bumps `focusRequest`: the
+ * panel then moves focus to that topic's heading and clears `focusTarget`.
+ * Opened later from its toolbar button, the panel leaves focus to the app
+ * layout, which moves it to the drawer's close button.
  */
 export function StudioHelpPanel({
   focusRequest,
   focusTarget,
 }: {
   focusRequest: number;
-  focusTarget: React.MutableRefObject<boolean>;
+  focusTarget: React.MutableRefObject<HelpTopic | null>;
 }) {
   const { t } = useAppI18n();
   const heading = useRef<HTMLHeadingElement>(null);
+  const queryTargets = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
-    if (!focusTarget.current) return;
-    focusTarget.current = false;
-    heading.current?.focus();
+    const topic = focusTarget.current;
+    if (topic === null) return;
+    focusTarget.current = null;
+    (topic === "queryTargets" ? queryTargets : heading).current?.focus();
   }, [focusRequest, focusTarget]);
   return (
     <HelpPanel
@@ -86,21 +112,34 @@ export function StudioHelpPanel({
       <h3>{t("Chat")}</h3>
       <p>
         {t(
-          "Ask the assistant to review part of the ontology or to make a change. The classes selected in the graph go with your message. The assistant does not change the draft itself. It proposes change sets: Show on graph previews one, Apply all or Apply selected applies it as one revision, and Discard drops it.",
+          "Ask the assistant to review part of the ontology or to make a change. The classes selected in the graph go with your message; ✕ on the Context line under the box leaves them out until the selection changes. The assistant does not change the draft itself. It proposes change sets: Show on graph previews one, Apply all or Apply selected applies it as one revision, and Discard drops it.",
         )}
       </p>
       <h3>{t("Checks")}</h3>
       <p>
         {t(
-          "After every change, the Checks tab lists the structural problems of the revision on screen, grouped by kind with errors first, what structured queries cannot answer in it, and how it compares with the data. Run full validation validates the draft as Validate does on the proposal page.",
+          "After every change, the Checks tab lists the structural problems of the revision on screen, grouped by kind with errors first, what structured queries cannot answer in it, how it compares with the data, and the Active rules it no longer matches. Run full validation validates the draft as Validate does on the proposal page.",
         )}
       </p>
+      <h3>{t("Structured queries")}</h3>
+      <p>{t(STRUCTURED_QUERIES)}</p>
       <h3>{t("Query")}</h3>
       <p>
         {t(
-          "The Query tab runs read-only queries: SPARQL on the draft, Cypher on the documents' lexical graph, or SPARQL on the source databases through the VKG. A database query runs with your own table grants and reads the active version's mappings, not the draft's. If your role can view the namespace's sources, it also shows the SQL query used.",
+          "The Query tab runs read-only queries on the target chosen above the box. Insert sample puts a query that returns rows in the box, and Ask the assistant asks for help with the one in it.",
         )}
       </p>
+      <h3 ref={queryTargets} tabIndex={-1}>
+        {t("Query targets")}
+      </h3>
+      <dl>
+        {QUERY_TARGETS.map(([target, reads]) => (
+          <React.Fragment key={target}>
+            <dt>{t(target)}</dt>
+            <dd>{t(reads)}</dd>
+          </React.Fragment>
+        ))}
+      </dl>
       <h3>{t("Questions")}</h3>
       <p>
         {t(
@@ -115,6 +154,11 @@ export function StudioHelpPanel({
           </React.Fragment>
         ))}
       </dl>
+      <p>
+        {t(
+          "Suggest questions asks the assistant for 3 to 5 questions from the draft's classes, relationships, attributes and table mappings, and from the documents. It does not read the database's rows. The questions show in the Chat tab, and none is saved until you add it.",
+        )}
+      </p>
       <h3>{t("When a newer version is published")}</h3>
       <p>
         {t(

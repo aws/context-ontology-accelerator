@@ -37,7 +37,7 @@ prototype = Path(sys.argv[3])
 files = tuple(prototype / name for name in ("segments.yaml", "sources.json", "measures.json"))
 request = {
     "segments": [
-        {"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youtube", "minScore": 0.8}}
+        {"segment": "appAffinity", "params": {"app": "https://example.test/affinity/id/app/youstream", "minScore": 0.8}}
     ],
     "metrics": ["member_count"],
 }
@@ -107,7 +107,7 @@ SELECT = "SELECT ?s WHERE { GRAPH <https://e.test/g> { ?s <https://e.test/p> ?o 
 
 
 def _run(script: str = SCRIPT, *paths: Path) -> dict[str, object]:
-    paths = paths or (PACKAGE / "src", ROOT / "libs" / "common" / "src", PACKAGE / "tests/fixtures/affinity/prototype")
+    paths = paths or (PACKAGE / "src", ROOT / "libs" / "common" / "src", PACKAGE / "demo" / "affinity" / "prototype")
     done = subprocess.run(
         [sys.executable, "-I", "-B", "-W", "ignore", "-c", script, *map(str, paths)],
         capture_output=True,

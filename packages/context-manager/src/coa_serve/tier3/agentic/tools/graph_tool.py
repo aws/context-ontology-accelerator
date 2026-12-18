@@ -131,7 +131,7 @@ ENTITY_MENTIONS = (
 # rejected before a query is built.
 _SOURCE_ID_PATTERN = re.compile(r"^[A-Za-z0-9:_.\-]{1,256}$")
 
-# Compatibility contract with graphrag-lexical-graph 3.21.0's persisted
+# Compatibility contract with graphrag-lexical-graph's persisted
 # ``Entity.search_str``. Keep this tiny local copy instead of importing the
 # toolkit's private graph_utils module at import time: that module eagerly pulls
 # the toolkit and LlamaIndex graph stack, violating this tool's lazy-import
@@ -140,7 +140,7 @@ _GRAPHRAG_SEARCH_STRING_PATTERN = re.compile(r"([^\s\w]|_)+")
 
 
 def normalize_graphrag_search_text(value: str) -> str:
-    """Normalize a query candidate exactly like toolkit 3.21.0 ``search_str``."""
+    """Normalize a query candidate exactly like the installed toolkit's ``search_str``."""
     normalized = _GRAPHRAG_SEARCH_STRING_PATTERN.sub(" ", value)
     while "  " in normalized:
         normalized = normalized.replace("  ", " ")

@@ -59,7 +59,7 @@ def test_uploaded_synchronous_files_validate_without_writing(store, document_for
         "governed-documents": {k: v for k, v in governed().items() if k != "documentFormat"},
         "coa-native": native(),
         "ossie": {
-            "version": "0.2.0.dev0",
+            "version": "0.2.0",
             "name": NAMESPACE,
             "datasets": [
                 {

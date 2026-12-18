@@ -3,7 +3,7 @@
 
 """The affinity demo graph types every node, as a source registered through the graph-source flow would.
 
-Households stay aff:Household; the 342 affinity records are aff:Affinity; each of the 14 targets carries the class the
+Housemates stay aff:Housemate; the 342 affinity records are aff:Affinity; each of the 14 targets carries the class the
 governed catalog names for its segment's value parameter (aff:App, aff:Brand, aff:Genre, aff:Network) and also
 aff:Target, their common superclass, because nothing infers it. Typing only adds triples: the graph is the base
 graph, rebuilt here from data.json alone, plus rdf:type triples. So every governed segment, for every target, and every
@@ -23,14 +23,14 @@ from rdflib import RDF, XSD, Dataset, Graph, Literal, URIRef
 
 from coa_metric_graph import measure_runtime
 
-AFFINITY = Path(__file__).resolve().parents[1] / "fixtures" / "affinity"
+AFFINITY = Path(__file__).resolve().parents[2] / "demo" / "affinity"
 sys.path.insert(0, str(AFFINITY))
 import build  # noqa: E402  (the demo's own generator: its KINDS, condition() and CALLS)
 
 PROTOTYPE = AFFINITY / "prototype"
 EXPECTED = json.loads((AFFINITY / "EXPECTED.json").read_text())["calls"]
 SCHEMA = build.SCHEMA
-HOUSEHOLD, AFFINITY_CLASS, TARGET_CLASS = (URIRef(SCHEMA + name) for name in ("Household", "Affinity", "Target"))
+HOUSEMATE, AFFINITY_CLASS, TARGET_CLASS = (URIRef(SCHEMA + name) for name in ("Housemate", "Affinity", "Target"))
 TARGET, SCORE = URIRef(SCHEMA + "target"), URIRef(SCHEMA + "score")
 
 
@@ -43,18 +43,18 @@ def _graph() -> Graph:
 def _base() -> Graph:
     """The graph before every node was typed, rebuilt from data.json alone, not from build.trig.
 
-    Its shape is the shape of the real affinity dataset: each household typed Household with
-    its dma; each scored affinity a node linked from its household, with one target and one decimal score.
+    Its shape is the one discovered on coa-dev (realont/REAL_DATA_SHAPE.md, d08): each housemate typed Housemate with
+    its dma; each scored affinity a node linked from its housemate, with one target and one decimal score.
     """
     base = Graph()
     for hh, item in json.loads((AFFINITY / "data.json").read_text()).items():
-        household = URIRef(f"{build.ID}hh/{hh}")
-        base.add((household, RDF.type, HOUSEHOLD))
-        base.add((household, URIRef(SCHEMA + "dma"), Literal(item["dma"])))
+        housemate = URIRef(f"{build.ID}hh/{hh}")
+        base.add((housemate, RDF.type, HOUSEMATE))
+        base.add((housemate, URIRef(SCHEMA + "dma"), Literal(item["dma"])))
         for kind, scores in item["scores"].items():
             for target, score in scores.items():
                 node = URIRef(f"{build.ID}aff/{hh}/{kind}/{target}")
-                base.add((household, URIRef(SCHEMA + f"{kind}Affinity"), node))
+                base.add((housemate, URIRef(SCHEMA + f"{kind}Affinity"), node))
                 base.add((node, TARGET, URIRef(f"{build.ID}{kind}/{target}")))
                 base.add((node, SCORE, Literal(score, datatype=XSD.decimal)))
     return base
@@ -72,11 +72,11 @@ def _catalog_classes() -> dict[str, str]:
     return classes
 
 
-def test_every_node_has_the_expected_type_and_count():
+def test_every_node_is_typed_with_the_counts_found_on_coa_dev():
     graph = _graph()
     types = Counter(str(cls) for cls in graph.objects(None, RDF.type))
     assert types == {
-        SCHEMA + "Household": 40,
+        SCHEMA + "Housemate": 40,
         SCHEMA + "Affinity": 342,
         SCHEMA + "App": 4,
         SCHEMA + "Brand": 3,
@@ -117,7 +117,7 @@ def test_the_graph_is_the_base_from_data_json_plus_type_triples_only():
 
 
 def _outcome(result: dict) -> dict:
-    """A result's outcome as EXPECTED.json writes it."""
+    """A result's outcome as EXPECTED.json writes it (run_demo.outcome)."""
     if result["status"] != "ok":
         return {key: result[key] for key in ("status", "stage", "code")}
     if "members" in result:

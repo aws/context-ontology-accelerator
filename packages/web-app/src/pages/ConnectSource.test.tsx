@@ -182,6 +182,11 @@ async function clickNext() {
   await user.click(screen.getByRole("button", { name: /^next$/i }));
 }
 
+async function pasteField(placeholder: string, value: string) {
+  await user.click(screen.getByPlaceholderText(placeholder));
+  await user.paste(value);
+}
+
 /** Walk the Glue wizard from step 1 → step 3 (enrichment) with valid inputs. */
 async function navigateToEnrichmentStep() {
   await clickNext();
@@ -202,7 +207,7 @@ async function fillCustomConnectorStep() {
     screen.getByPlaceholderText("My Custom Connector"),
     "my-connector",
   );
-  await user.type(screen.getByPlaceholderText(CONNECTOR_ARN), CONNECTOR_ARN);
+  await pasteField(CONNECTOR_ARN, CONNECTOR_ARN);
   await user.type(screen.getByPlaceholderText("my_connector_db"), "my_db");
 }
 
@@ -230,12 +235,9 @@ async function fillDatabricksStep(
     screen.getByPlaceholderText("My Databricks Warehouse"),
     "my-warehouse",
   );
-  await user.type(
-    screen.getByPlaceholderText(DATABRICKS_HOST),
-    overrides.host ?? DATABRICKS_HOST,
-  );
-  await user.type(
-    screen.getByPlaceholderText(DATABRICKS_HTTP_PATH),
+  await pasteField(DATABRICKS_HOST, overrides.host ?? DATABRICKS_HOST);
+  await pasteField(
+    DATABRICKS_HTTP_PATH,
     overrides.httpPath ?? DATABRICKS_HTTP_PATH,
   );
   await user.type(
@@ -246,13 +248,12 @@ async function fillDatabricksStep(
     screen.getByPlaceholderText("sales"),
     overrides.schema ?? "sales",
   );
-  await user.type(
-    screen.getByPlaceholderText(DATABRICKS_SECRET_ARN),
+  await pasteField(
+    DATABRICKS_SECRET_ARN,
     overrides.secretArn ?? DATABRICKS_SECRET_ARN,
   );
   const roleArn = overrides.roleArn ?? DATABRICKS_ROLE_ARN;
-  if (roleArn)
-    await user.type(screen.getByPlaceholderText(DATABRICKS_ROLE_ARN), roleArn);
+  if (roleArn) await pasteField(DATABRICKS_ROLE_ARN, roleArn);
 }
 
 /** Select the Documents tile, name the source, and attach one file.
@@ -1671,10 +1672,7 @@ async function fillSparqlStep(
     screen.getByPlaceholderText("support-graph"),
     "support-graph",
   );
-  await user.type(
-    screen.getByPlaceholderText(SPARQL_ENDPOINT_PLACEHOLDER),
-    endpoint,
-  );
+  await pasteField(SPARQL_ENDPOINT_PLACEHOLDER, endpoint);
 }
 
 async function submitFromReview() {
@@ -1747,27 +1745,9 @@ describe("ConnectSource — RDF_SPARQL graph source", () => {
     expect(cfg.dataNamedGraph).toBe("https://coa.example.com/graphs/support");
   });
 
-  it("sends the allowed predicates, one IRI per line", async () => {
-    render(<ConnectSource />, { wrapper });
-    await fillSparqlStep();
-    await user.click(screen.getByLabelText("Allowed predicates"));
-    await user.paste(
-      "  https://example.test/s/appAffinity \n\nhttps://example.test/s/dma\n",
-    );
-    await submitFromReview();
-    const cfg =
-      mockCreate.mock.calls[0][0].body.databaseSource.sparqlConfiguration;
-    expect(cfg.allowedPredicates).toEqual([
-      "https://example.test/s/appAffinity",
-      "https://example.test/s/dma",
-    ]);
-  }, 15000);
-
   it("sends predicate declarations in the create API shape", async () => {
     render(<ConnectSource />, { wrapper });
     await fillSparqlStep();
-    await user.click(screen.getByLabelText("Allowed predicates"));
-    await user.paste("https://example.test/schema/dma");
     await user.click(screen.getByLabelText("Predicate policy"));
     await user.paste(
       JSON.stringify({
@@ -1789,16 +1769,12 @@ describe("ConnectSource — RDF_SPARQL graph source", () => {
     JSON.stringify({
       "https://example.test/schema/dma": { functional: "yes" },
     }),
-    JSON.stringify({
-      "https://example.test/not-allowed": { functional: true },
-    }),
+    JSON.stringify({ "not an iri": { functional: true } }),
   ])(
     "refuses invalid predicate policy before connect: %s",
     async (policy) => {
       render(<ConnectSource />, { wrapper });
       await fillSparqlStep();
-      await user.click(screen.getByLabelText("Allowed predicates"));
-      await user.paste("https://example.test/schema/dma");
       await user.click(screen.getByLabelText("Predicate policy"));
       await user.paste(policy);
       await clickNext();
@@ -1810,15 +1786,6 @@ describe("ConnectSource — RDF_SPARQL graph source", () => {
     },
     15000,
   );
-
-  it("sends no allowed predicates when none are given", async () => {
-    render(<ConnectSource />, { wrapper });
-    await fillSparqlStep();
-    await submitFromReview();
-    expect(
-      mockCreate.mock.calls[0][0].body.databaseSource.sparqlConfiguration,
-    ).not.toHaveProperty("allowedPredicates", expect.anything());
-  }, 15000);
 
   it("omits the port when it is cleared, so the server default applies", async () => {
     render(<ConnectSource />, { wrapper });

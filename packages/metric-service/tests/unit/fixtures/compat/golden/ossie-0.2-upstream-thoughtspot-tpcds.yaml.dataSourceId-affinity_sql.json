@@ -1,0 +1,105 @@
+{
+ "answer": {
+  "code": "schema_validation",
+  "losses": [
+   {
+    "message": "a computed field is not stored as a field",
+    "object": "field:customer.customer_full_name",
+    "path": "expression",
+    "reason": "computed_field"
+   },
+   {
+    "message": "dataset.source.table must be a name of letters, digits and _, starting with a letter or _, optionally qualified once as schema.table (got 'SELECT sr_item_sk, sr_ticket_number, sr_return_amt AS RET\u2026')",
+    "object": "dataset:store_returns_sv",
+    "path": "",
+    "reason": "dataset_not_stored"
+   },
+   {
+    "message": "no dataset 'store_returns_sv' in namespace 'GOLDEN'",
+    "object": "relationship:store_returns_sv_to_store",
+    "path": "",
+    "reason": "relationship_not_stored"
+   },
+   {
+    "message": "no dataset 'store_returns_sv' in namespace 'GOLDEN'",
+    "object": "relationship:store_returns_sv_to_store_sales",
+    "path": "",
+    "reason": "relationship_not_stored"
+   },
+   {
+    "message": "no dataset 'store_returns_sv' in namespace 'GOLDEN'",
+    "object": "relationship:store_returns_sv_to_item",
+    "path": "",
+    "reason": "relationship_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:total_sales",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:total_profit",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:customer_lifetime_value",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:sales_by_brand",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:store_productivity",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:total_return_quantity",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:avg_price_adjustment",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:profit_margin",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:prior_period_profit",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   }
+  ],
+  "message": "dataset.source.table must be a name of letters, digits and _, starting with a letter or _, optionally qualified once as schema.table (got 'SELECT sr_item_sk, sr_ticket_number, sr_return_amt AS RET\u2026')"
+ },
+ "body": [
+  "content",
+  "dataSourceId"
+ ],
+ "dataSourceId": "affinity_sql",
+ "governed": {
+  "documents": [],
+  "loss": []
+ },
+ "input": "ossie-0.2-upstream-thoughtspot-tpcds.yaml",
+ "legacy_metrics": [],
+ "route": "/namespaces/{namespaceId}/import-ossie",
+ "status": 400
+}

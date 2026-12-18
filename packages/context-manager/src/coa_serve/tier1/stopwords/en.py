@@ -35,6 +35,6 @@ GROUPS: tuple[str, ...] = (
     # qualifier class this gate exists to catch. A greeting that loses its second
     # word still gates; that is the safe direction to fail.
     "hello hi hiya hey greetings thanks thank thankyou thx cheers regards welcome",
-    # Units and currencies — "revenue in USD" asks nothing extra of the SQL.
-    "usd eur gbp jpy cad aud chf cny inr dollar dollars euro euros pound pounds yen currency percent percentage pct",
+    # Currencies and percentages are absent on purpose: "revenue in yen" asks for a conversion and
+    # "what percentage is the revenue" for a ratio, which the metric's SQL does not compute.
 )

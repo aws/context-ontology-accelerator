@@ -14,12 +14,17 @@ from __future__ import annotations
 import asyncio
 import json
 from unittest.mock import AsyncMock
+from urllib.parse import quote
 
 import pytest
+from coa_common.constants import GOVERNED_METRICS_ONTOLOGY_ID
 from coa_serve.tier1 import metric_resolver
 from coa_serve.tier1.metric_resolver import MetricResolver
 
 pytestmark = pytest.mark.unit
+
+# Governed metrics live only in the namespace's governed-metrics graph; the resolver ignores any other graph.
+_GOVERNED_GRAPH = quote(GOVERNED_METRICS_ONTOLOGY_ID, safe="")
 
 _QUESTION = "How many open claims do we have?"
 
@@ -37,7 +42,7 @@ def _binding(expression: str, namespace: str = "insurance", name: str = "open_cl
         "name": name,
         "aiContext": json.dumps({"synonyms": [name.replace("_", " ")]}),
         "expressionDialects": json.dumps([{"dialect": "TRINO", "expression": expression}]),
-        "g": f"https://ontology-workbench.local/{namespace}/urn%3Acoa%3Avocab%23GovernedMetrics",
+        "g": f"https://ontology-workbench.local/{namespace}/{_GOVERNED_GRAPH}",
     }
 
 
@@ -112,7 +117,7 @@ async def test_neptune_is_read_at_most_once_per_namespace_per_ttl():
     assert neptune.query.await_count == after_start + 2
 
 
-async def test_a_failed_lookup_withholds_expired_metrics_and_waits_a_ttl_before_retrying():
+async def test_a_failed_lookup_keeps_serving_the_cache_and_waits_a_ttl_before_retrying():
     neptune = AsyncMock()
     neptune.query.return_value = [_binding("SELECT COUNT(*) FROM claim")]
     clock = _Clock()
@@ -120,9 +125,9 @@ async def test_a_failed_lookup_withholds_expired_metrics_and_waits_a_ttl_before_
 
     neptune.query.side_effect = RuntimeError("throttled")
     clock.now += metric_resolver.LOOKUP_TTL_S + 1
-    assert not (await resolver.match(_QUESTION, "insurance")).found
+    assert (await resolver.match(_QUESTION, "insurance")).found
     calls = neptune.query.await_count
-    assert not (await resolver.match(_QUESTION, "insurance")).found
+    assert (await resolver.match(_QUESTION, "insurance")).found
     assert neptune.query.await_count == calls
 
     neptune.query.side_effect = None
@@ -276,7 +281,7 @@ async def test_a_mis_cased_request_does_not_hold_back_the_namespaces_refresh():
     assert (await resolver.match(_QUESTION, "insurance")).sql_template == "SELECT NEW"
 
 
-async def test_a_slow_read_withholds_expired_metrics_while_refreshing_in_the_background(monkeypatch):
+async def test_a_slow_read_serves_the_cached_metric_and_refreshes_in_the_background(monkeypatch):
     monkeypatch.setattr(metric_resolver, "_INLINE_READ_TIMEOUT_S", 0.01)
     neptune = AsyncMock()
     neptune.query.return_value = [_binding("SELECT OLD")]
@@ -291,7 +296,7 @@ async def test_a_slow_read_withholds_expired_metrics_while_refreshing_in_the_bac
     neptune.query.side_effect = slow_read
     clock.now += metric_resolver.LOOKUP_TTL_S + 1
 
-    assert not (await resolver.match(_QUESTION, "insurance")).found
+    assert (await resolver.match(_QUESTION, "insurance")).sql_template == "SELECT OLD"
     released.set()
     await asyncio.sleep(0.05)
     assert (await resolver.match(_QUESTION, "insurance")).sql_template == "SELECT NEW"
@@ -372,15 +377,19 @@ def test_a_namespace_read_names_its_metric_graph_instead_of_filtering_every_grap
 
 
 def test_a_full_refresh_still_filters_by_the_graph_prefix():
+    # Only the governed-metrics graph is read.
     sparql = metric_resolver._metric_list_sparql("https://graphs.example/{namespace}")
 
-    assert 'FILTER(STRSTARTS(STR(?g), "https://graphs.example/"))' in sparql
+    assert 'FILTER(STRSTARTS(STR(?g), "https://graphs.example/") ' in sparql
+    assert f'STRENDS(STR(?g), "/{_GOVERNED_GRAPH}")' in sparql  # only the governed-metrics graph
 
 
 def test_a_template_with_text_after_the_namespace_keeps_the_prefix_filter():
+    # Only the governed-metrics graph is read.
     sparql = metric_resolver._metric_list_sparql("https://graphs.example/{namespace}/v2", namespace="insurance")
 
-    assert 'FILTER(STRSTARTS(STR(?g), "https://graphs.example/insurance/"))' in sparql
+    assert 'FILTER(STRSTARTS(STR(?g), "https://graphs.example/insurance/") ' in sparql
+    assert f'STRENDS(STR(?g), "/{_GOVERNED_GRAPH}")' in sparql
     assert "BIND(" not in sparql
 
 
@@ -444,7 +453,7 @@ async def test_an_older_full_refresh_landing_late_keeps_a_newer_namespace_read()
     assert (await resolver.match(_QUESTION, "insurance")).sql_template == "SELECT V2"
 
 
-async def test_a_failed_index_rebuild_withholds_expired_metrics_across_namespace_reads(monkeypatch):
+async def test_a_failed_index_rebuild_keeps_serving_the_previous_metrics(monkeypatch):
     neptune = AsyncMock()
     neptune.query.return_value = [_binding("SELECT V1")]
     clock = _Clock()
@@ -460,12 +469,12 @@ async def test_a_failed_index_rebuild_withholds_expired_metrics_across_namespace
     neptune.query.return_value = [_binding("SELECT V2")]
     clock.now += metric_resolver.LOOKUP_TTL_S + 1
 
-    assert not (await resolver.match(_QUESTION, "insurance")).found
+    assert (await resolver.match(_QUESTION, "insurance")).sql_template == "SELECT V1"
     monkeypatch.setattr(resolver, "_build_indexes", original)
     neptune.query.return_value = [_binding("SELECT SUM(amount) FROM sale", namespace="retail", name="total_sales")]
     assert (await resolver.match("total sales", "retail")).found
 
-    assert not (await resolver.match(_QUESTION, "insurance")).found
+    assert (await resolver.match(_QUESTION, "insurance")).sql_template == "SELECT V1"
 
 
 async def test_a_successful_namespace_read_stops_retrying_a_failed_startup_refresh():

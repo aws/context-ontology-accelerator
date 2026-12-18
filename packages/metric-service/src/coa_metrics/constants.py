@@ -15,7 +15,18 @@ _DIALECT_HINTS: dict[str, str] = {
     "ATHENA": "for Athena-backed sources, use TRINO",
 }
 
-__all__ = ["VALID_SQL_DIALECTS", "SqlDialect", "dialect_hint", "invalid_dialect_message"]
+QUERY_BACKEND_SQL = "SQL"
+QUERY_BACKEND_SPARQL = "SPARQL"
+"""A metric's ``queryBackend`` (Smithy ``QueryBackend``): its expression's language. Absent reads as SQL."""
+
+__all__ = [
+    "QUERY_BACKEND_SPARQL",
+    "QUERY_BACKEND_SQL",
+    "VALID_SQL_DIALECTS",
+    "SqlDialect",
+    "dialect_hint",
+    "invalid_dialect_message",
+]
 
 
 def dialect_hint(dialect: str) -> str | None:

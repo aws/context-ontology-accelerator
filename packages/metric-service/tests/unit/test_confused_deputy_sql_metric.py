@@ -95,12 +95,18 @@ def test_evaluate_and_compile_refuse_before_anything_runs_and_show_no_statement(
 
 
 @pytest.mark.parametrize("route", [name for name in CALLS if name not in {"evaluate", "compile"}])
-def test_every_read_withholds_the_definition_over_the_restricted_table(analyst: str, route: str) -> None:
-    method, resource, request = CALLS[route]
+def test_every_read_withholds_the_definition_over_the_restricted_table(
+    analyst: str, route: str, request: pytest.FixtureRequest
+) -> None:
+    method, resource, call = CALLS[route]
     shown = HR_TEXT if route.startswith("get") else HR_TEXT[:2]  # listings hold other metrics' SQL too
-    author = _send("steward", method, resource, **request)
+    if route == "catalog" and request.node.callspec.params["analyst"] == "column-denied":
+        # The catalog lists the datasets Tier 1 composes over, so a table the caller may read is named; the denied
+        # column and its expression are not (a table it may not read is held to the full text above).
+        shown = HR_TEXT[1:2]
+    author = _send("steward", method, resource, **call)
     assert any(text in author.response["body"] for text in shown), (route, author.body)
-    answer = _send(analyst, method, resource, **request)
+    answer = _send(analyst, method, resource, **call)
     assert answer.status == 200, answer.response
     if route != "catalog":  # the evaluate catalog leaves out what it cannot evaluate for the caller
         assert "head_cost" in answer.response["body"] or "people_cost" in answer.response["body"], route

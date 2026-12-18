@@ -91,7 +91,7 @@ def test_each_of_two_allowed_clusters_evaluates_on_its_own_endpoint(
 
     def select(executor: NeptuneExecutor, *_: Any) -> bytes:
         routed.append(executor.endpoint)
-        return json.dumps({"head": {"vars": ["member", "invalid"]}, "results": {"bindings": []}}).encode()
+        return json.dumps({"head": {"vars": ["member"]}, "results": {"bindings": []}}).encode()
 
     original_endpoint = os.environ.get("COA_GRAPH_NEPTUNE_ENDPOINT")
     with patch.object(NeptuneExecutor, "select", select):
@@ -121,7 +121,7 @@ def test_unlisted_or_spoofed_cluster_is_refused_before_a_query(
     with patch.object(
         NeptuneExecutor,
         "select",
-        return_value=b'{"head":{"vars":["member","invalid"]},"results":{"bindings":[]}}',
+        return_value=b'{"head":{"vars":["member"]},"results":{"bindings":[]}}',
     ) as select:
         answer, _ = _evaluate(tmp_path, row, environment, (entry, []))
     assert (answer["status"], answer.get("code"), answer["answerExecutions"]) == (
@@ -183,7 +183,7 @@ def test_verified_reader_and_custom_endpoints_route_to_the_same_allowed_cluster(
 
     def select(executor: NeptuneExecutor, *_: Any) -> bytes:
         routed.append(executor.endpoint)
-        return b'{"head":{"vars":["member","invalid"]},"results":{"bindings":[]}}'
+        return b'{"head":{"vars":["member"]},"results":{"bindings":[]}}'
 
     with patch.object(NeptuneExecutor, "select", select):
         answer, _ = _evaluate(

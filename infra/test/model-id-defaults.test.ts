@@ -43,7 +43,7 @@ describe("model-id defaults agree across TypeScript, Python and preflight", () =
       `_DEFAULT_${name}_MODEL_ID in preflight-deploy.sh`,
     );
 
-  it("serve query LLM: ts-shared = coa_serve config.py = coa_serve clients/bedrock.py = preflight", () => {
+  it("serve query LLM: ts-shared = coa_serve config.py = coa_serve clients/bedrock.py = preflight = guardrail live test", () => {
     const configPy = read(
       "packages",
       "context-manager",
@@ -71,6 +71,23 @@ describe("model-id defaults agree across TypeScript, Python and preflight", () =
       ),
     ).toBe(DEFAULT_BEDROCK_LLM_MODEL_ID);
     expect(preflightDefault("LLM")).toBe(DEFAULT_BEDROCK_LLM_MODEL_ID);
+    // The public mirror ships no tests/integ/ and no ci/: check the live test only when either is present, so a
+    // source checkout that loses the file still fails.
+    const liveTestPath = path.join(
+      REPO,
+      "tests",
+      "integ",
+      "test_guardrail_decisions_live.py",
+    );
+    if (fs.existsSync(liveTestPath) || fs.existsSync(path.join(REPO, "ci"))) {
+      expect(
+        match(
+          fs.readFileSync(liveTestPath, "utf8"),
+          /os\.environ\.get\("INTEG_MODEL_ID",\s*"([^"]+)"\)/,
+          "INTEG_MODEL_ID default in test_guardrail_decisions_live.py",
+        ),
+      ).toBe(DEFAULT_BEDROCK_LLM_MODEL_ID);
+    }
   });
 
   it("document-search threshold: infra default = coa_serve config.py", () => {

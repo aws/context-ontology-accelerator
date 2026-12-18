@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The execution layer's SPARQL firewall.
 
-Just before submission, every final query must be read-only and stay inside the source's graph and predicate scope.
+Just before submission, every final query must be read-only, stay inside the source's named graph and use only
+constant IRI predicates.
 It shares no code with the metric guards, so neither layer relies on the other. Every node is checked, including the
 operand of EXISTS and NOT EXISTS, which RDFLib may leave as parse-tree patterns: GraphGraphPattern is checked like
 Graph and TriplesBlock like BGP, in the active graph. A node the firewall does not know fails closed. A query that
@@ -27,8 +28,8 @@ CHECKED = frozenset(  # the algebra and expression nodes whose operands the walk
      "LeftJoin", "Minus", "Union", "Group", "AggregateJoin", "ToMultiSet", "values", "Function", "RelationalExpression",
      "ConditionalAndExpression", "ConditionalOrExpression", "UnaryNot", "UnaryMinus", "UnaryPlus", "AdditiveExpression",
      "MultiplicativeExpression", "GroupGraphPatternSub", "GroupOrUnionGraphPattern", "OptionalGraphPattern",
-     "MinusGraphPattern", "TriplesBlock", "InlineData"}
-)  # fmt: skip  # the last six: parse-tree patterns RDFLib leaves under EXISTS and NOT EXISTS
+     "MinusGraphPattern", "TriplesBlock", "InlineData", "TrueFilter"}
+)  # fmt: skip  # six parse-tree patterns RDFLib leaves under EXISTS and NOT EXISTS; TrueFilter: OPTIONAL's test
 CHECKED_PREFIXES = ("Builtin_", "Aggregate_")
 NEPTUNE_HINTS = "http://aws.amazon.com/neptune/vocab/v01/QueryHints#"
 HINT_TEXT = re.compile(re.escape("aws.amazon.com/neptune/vocab"), re.IGNORECASE)
@@ -86,10 +87,10 @@ def known(node: CompValue) -> None:
         raise unsupported(f"A final query uses an operator the firewall does not check ({node.name})")
 
 
-def trusted_predicates(triples: list[tuple[object, ...]], source: Source) -> None:
-    """Every predicate is a trusted IRI: no variable, path or untrusted predicate."""
-    if any(not isinstance(triple[1], URIRef) or str(triple[1]) not in source.predicates for triple in triples):
-        raise AdmissionError("guard", "predicate_scope", "A final query uses a predicate outside the source's scope")
+def constant_predicates(triples: list[tuple[object, ...]]) -> None:
+    """Every predicate is a constant IRI: no variable or path predicate scans the graph."""
+    if any(not isinstance(triple[1], URIRef) for triple in triples):
+        raise AdmissionError("guard", "predicate_scope", "A final query uses a predicate that is not a constant IRI")
 
 
 def scoped(node: CompValue, source: Source, inside: bool) -> bool:
@@ -104,7 +105,7 @@ def scoped(node: CompValue, source: Source, inside: bool) -> bool:
         triples = block_triples(node) if node.name == "TriplesBlock" else [tuple(t) for t in node.get("triples") or []]
         if triples and not inside:
             raise graph_scope("A final query reads outside the trusted graph")
-        trusted_predicates(triples, source)
+        constant_predicates(triples)
     known(node)
     return inside
 

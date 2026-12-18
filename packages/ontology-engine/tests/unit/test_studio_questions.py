@@ -7,7 +7,7 @@ from __future__ import annotations
 from unittest.mock import patch
 
 import pytest
-from coa_ontology import dynamo_store
+from coa_ontology import dynamo_store, governed_visibility
 from coa_ontology.studio import questions
 from coa_ontology.studio import router as studio_router
 from fastapi import FastAPI
@@ -114,6 +114,57 @@ def test_a_check_is_stored_and_a_new_text_clears_it(versions_aws):
             rows=[],
             checked_text=TEXT,
         )
+
+
+def test_a_change_set_is_linked_only_to_the_check_it_was_proposed_for(versions_aws):
+    questions.put_question(NS, "q-1", TEXT, None, author="a")
+    check = dict(proposal_id="p-1", revision=4, status="not_expressible", query=None, row_count=0, rows=[])
+    first = questions.record_check(NS, "q-1", **check, change_set_id="cs-1", checked_text=TEXT)["lastCheck"]
+    assert first["changeSetId"] == "cs-1"
+    at = first["checkedAt"]
+    assert questions.link_change_set(NS, "q-1", proposal_id="p-1", checked_at=at, change_set_id="cs-2")
+    assert questions.get_question(NS, "q-1")["lastCheck"] == {**first, "changeSetId": "cs-2"}
+    # Another draft's check, a later check and a deletion are left as they are.
+    assert not questions.link_change_set(NS, "q-1", proposal_id="p-2", checked_at=at, change_set_id="cs-3")
+    with patch.object(questions.store, "_now", return_value="2099-01-01T00:00:00+00:00"):
+        later = questions.record_check(NS, "q-1", **check, checked_text=TEXT)["lastCheck"]
+    assert "changeSetId" not in later
+    assert not questions.link_change_set(NS, "q-1", proposal_id="p-1", checked_at=at, change_set_id="cs-3")
+    assert questions.get_question(NS, "q-1")["lastCheck"] == later
+    questions.delete_question(NS, "q-1")
+    assert not questions.link_change_set(NS, "q-9", proposal_id="p-1", checked_at=at, change_set_id="cs-3")
+    assert not questions.link_change_set(NS, "q-1", proposal_id="p-1", checked_at=at, change_set_id="cs-3")
+
+
+@pytest.mark.parametrize("marked", [False, None], ids=["a turn that showed them", "a check stored before the mark"])
+def test_a_request_that_hides_the_governed_metrics_reads_no_query_or_explanation_of_a_turn_that_did_not(
+    versions_aws, marked
+):
+    """Not in the listing or the answer of a save, nor the rows, which can echo the query's literals; the verdict
+    and the row count stay, and a check of a turn that hid them reads as it was written."""
+    questions.put_question(NS, "q-1", TEXT, None, author="a")
+    questions.put_question(NS, "q-2", "Which orders ship today?", None, author="a")
+    check = {"proposal_id": "p-1", "revision": 4, "status": "answerable", "row_count": 1}
+    check |= {"query": "SELECT ?margin WHERE {}", "rows": [[{"type": "literal", "value": "x"}]]}
+    shown = questions.record_check(NS, "q-1", **check, explanation="Margin would break", checked_text=TEXT)
+    if marked is None:
+        key = questions._key(NS, "q-1")
+        dynamo_store._get_table().update_item(Key=key, UpdateExpression="REMOVE lastCheck.metricsHidden")
+    with governed_visibility.marked(governed_visibility.HIDDEN):
+        kept = questions.record_check(
+            NS, "q-2", **check, explanation="Orders ship", checked_text="Which orders ship today?"
+        )["lastCheck"]
+        listed = [q["lastCheck"] for q in questions.list_questions(NS, limit=50)["questions"]]
+        saved = questions.put_question(NS, "q-1", TEXT, "Names", author="b")["lastCheck"]
+    last = shown["lastCheck"]
+    assert "metricsHidden" not in last and kept["explanation"] == "Orders ship" and kept["query"] == check["query"]
+    assert listed == [{**last, "query": None, "explanation": None, "sample": [], "withheld": True}, kept]
+    assert saved == listed[0] and questions.get_question(NS, "q-1")["lastCheck"] == last
+    questions.put_question(NS, "q-3", "Who ships late?", None, author="a")
+    empty = {**check, "status": "not_expressible", "query": None, "row_count": 0, "rows": []}
+    unsaid = questions.record_check(NS, "q-3", **empty, checked_text="Who ships late?")["lastCheck"]
+    with governed_visibility.marked(governed_visibility.HIDDEN):
+        assert questions.get_question(NS, "q-3")["lastCheck"] == unsaid  # nothing to withhold, nor to say so
 
 
 def test_the_namespace_purge_removes_the_questions(versions_aws):

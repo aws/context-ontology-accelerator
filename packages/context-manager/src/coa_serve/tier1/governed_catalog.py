@@ -197,7 +197,15 @@ def measure_catalog(
     segments, segment_names = _segments(catalog, namespace, entities, by_id, rels)
     metrics = {m.name: met for m in catalog.metrics(namespace) if (met := _metric(m, segment_names)) is not None}
     return MeasureCatalog(
-        entities, datasets, rels, segments, metrics, max_groups, max_segments, serves_segment_groups=True
+        entities,
+        datasets,
+        rels,
+        segments,
+        metrics,
+        max_groups,
+        max_segments,
+        serves_segment_groups=True,
+        serves_param_operators=True,
     )  # limits: the handler's; segmentGroups served since tier1's SQL compiler renders them
 
 

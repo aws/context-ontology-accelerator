@@ -17,7 +17,7 @@ pydantic>=2.14.2
 # (coa_ontology.rules._extract_document_text). The Fargate image installs from
 # THIS file (not pyproject.toml), so a pyproject-only entry never reaches the
 # container and PDF import 422s with "PDF import requires the pypdf dependency".
-pypdf>=7.1.1
+pypdf>=7.2.0
 python-multipart>=0.0.32
 pyyaml>=6.0.3
 # structlog is imported by the Rules engine modules (rules.py, rules_store.py,

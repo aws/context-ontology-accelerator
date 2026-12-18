@@ -10,7 +10,6 @@ import copy
 import pytest
 from coa_common.fragment_contract import FragmentSpec
 from coa_common.governed_model import refusals
-from coa_common.governed_model.calls import plan_call
 from coa_common.governed_model.catalog import Catalog
 from coa_common.governed_model.fragment_reader import FragmentRecord, migrate_fragments
 from coa_common.governed_model.sources import Capabilities, Source
@@ -58,11 +57,7 @@ def test_unmapped_record_on_a_table_two_datasets_bind_is_ambiguous_not_conflicti
 
 
 @pytest.mark.parametrize("field", ["nope.x", "members.nope"])
-def test_group_by_field_references_are_validated(field: str) -> None:
-    catalog = _catalog()
-    metric = catalog.create_metric(
-        "N1", {"name": "n", "dataset": "members", "measure": {"agg": "COUNT", "field": "members.member_id"}}, "P"
-    )
+def test_an_unknown_field_reference_is_refused(field: str) -> None:
     with pytest.raises(refusals.ModelError) as caught:
-        plan_call(catalog, "N1", {"read": "MEASURE", "metrics": [metric.metric_id], "groupBy": [{"field": field}]})
+        _catalog().resolve_field("N1", field)
     assert caught.value.code == refusals.UNKNOWN_REFERENCE

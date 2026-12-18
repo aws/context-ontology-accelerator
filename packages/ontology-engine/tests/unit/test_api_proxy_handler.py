@@ -275,6 +275,42 @@ class TestHandler:
         assert parse_qs(proxied.query)["namespace"][0] == "33333333-3333-4333-8333-333333333333"
 
     @patch("urllib.request.urlopen")
+    def test_http_429_forwards_retry_after(self, mock_urlopen, mod):
+        """A shed validation request's retry hint reaches the API caller."""
+        import io
+        from email.message import Message
+        from urllib.error import HTTPError
+
+        hdrs = Message()
+        hdrs["Retry-After"] = "30"
+        hdrs["X-Internal"] = "not-forwarded"
+        body = b'{"detail": "At most 4 proposal validations run at once; retry shortly"}'
+        mock_urlopen.side_effect = HTTPError(
+            url="http://test", code=429, msg="Too Many Requests", hdrs=hdrs, fp=io.BytesIO(body)
+        )
+
+        event = {
+            "httpMethod": "POST",
+            "resource": "/namespaces/{namespaceId}/proposals/{proposalId}/validate",
+            "pathParameters": {"namespaceId": "11111111-1111-4111-8111-111111111111", "proposalId": "p-1"},
+            "queryStringParameters": None,
+            "body": "{}",
+        }
+        result = mod.handler(event, None)
+
+        assert result["statusCode"] == 429
+        assert result["headers"]["Retry-After"] == "30"
+        # A browser reads a cross-origin response header only when it is exposed.
+        exposed = [h.strip().lower() for h in result["headers"]["Access-Control-Expose-Headers"].split(",")]
+        assert "retry-after" in exposed
+        assert "x-amzn-errortype" in exposed
+        assert "X-Internal" not in result["headers"]
+        assert result["body"] == body.decode()
+        # The shared CORS header dict is not mutated for later responses.
+        assert "Retry-After" not in mod._CORS_HEADERS
+        assert "retry-after" not in mod._CORS_HEADERS["Access-Control-Expose-Headers"].lower()
+
+    @patch("urllib.request.urlopen")
     def test_url_error_returns_502(self, mock_urlopen, mod):
         mock_urlopen.side_effect = URLError("Connection refused")
 
@@ -559,6 +595,12 @@ class TestCorsHeaders:
 
         assert result["statusCode"] == 200
         assert result["headers"]["Access-Control-Allow-Origin"] == "https://app.example.com"
+        # API Gateway sends this proxy response as written: the proxy writes the security headers.
+        assert result["headers"]["Strict-Transport-Security"] == "max-age=63072000; includeSubDomains; preload"
+        assert result["headers"]["X-Content-Type-Options"] == "nosniff"
+        assert result["headers"]["X-Frame-Options"] == "DENY"
+        assert result["headers"]["Referrer-Policy"] == "strict-origin-when-cross-origin"
+        assert result["headers"]["Cache-Control"] == "no-store"
 
     @patch("urllib.request.urlopen")
     def test_cors_header_in_http_error_response(self, mock_urlopen, mod):
@@ -578,6 +620,8 @@ class TestCorsHeaders:
 
         assert result["statusCode"] == 404
         assert result["headers"]["Access-Control-Allow-Origin"] == "https://app.example.com"
+        assert "Retry-After" not in result["headers"]
+        assert result["headers"]["X-Content-Type-Options"] == "nosniff"
 
     @patch("urllib.request.urlopen")
     def test_cors_header_in_url_error_response(self, mock_urlopen, mod):

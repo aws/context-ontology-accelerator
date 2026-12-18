@@ -57,17 +57,23 @@ def test_rest_keeps_the_gateway_s_29_seconds() -> None:
 def test_mcp_gets_its_own_budget_within_the_lambda_s_remaining_time(monkeypatch) -> None:
     event = {"requestContext": {"stage": "mcp"}}
     monkeypatch.delenv("METRIC_MCP_BUDGET_S", raising=False)
-    assert channel_budget_s(event, _Context(120_000)) == 110.0
-    assert channel_budget_s(event, _Context(50_000)) == 48.0  # the remaining time less the return margin
+    assert channel_budget_s(event, _Context(150_000)) == 140.0  # under the function's 150 s timeout
+    assert channel_budget_s(event, _Context(120_000)) == 118.0  # the remaining time less the return margin
+    assert channel_budget_s(event, _Context(50_000)) == 48.0
     monkeypatch.setenv("METRIC_MCP_BUDGET_S", "60")
     assert channel_budget_s(event, _Context(120_000)) == 60.0
     assert _caller_budget_ms(90_000, 60.0) == 60_000 and _caller_budget_ms(30_000, 60.0) == 30_000
+    monkeypatch.setenv("METRIC_MCP_BUDGET_S", "200")  # the deployment sets it; the function's own time still bounds it
+    assert channel_budget_s(event, _Context(300_000)) == 200.0
+    assert channel_budget_s(event, _Context(150_000)) == 148.0
+    monkeypatch.setenv("METRIC_MCP_BUDGET_S", "190")  # a Lambda timeout of 200 s leaves room for a 190 s budget
+    assert channel_budget_s(event, _Context(200_000)) == 190.0
 
 
 def test_without_a_context_the_mcp_budget_alone_bounds_the_call(monkeypatch) -> None:
     monkeypatch.delenv("METRIC_MCP_BUDGET_S", raising=False)
     event = {"requestContext": {"stage": "mcp"}}
-    assert channel_budget_s(event, None) == channel_budget_s(event, object()) == 110.0
+    assert channel_budget_s(event, None) == channel_budget_s(event, object()) == 140.0
 
 
 def test_a_lambda_without_the_return_margin_starts_no_new_work() -> None:
@@ -122,3 +128,19 @@ def test_gateway_cold_start_spends_channel_caller_and_hop_budgets(monkeypatch):
     assert 3.8 < _caller_deadline(_channel_deadline(event, None), {"timeoutMs": 7000}).remaining_s() <= 4.0
     event["headers"] = {"X-Coa-Query-Budget-Ms": "500"}
     assert _caller_deadline(_channel_deadline(event, None), {"timeoutMs": 1000}).expired()
+
+
+def test_the_registered_graph_source_ceiling_sits_above_the_direct_budget_and_is_settable(monkeypatch) -> None:
+    """The source's own ceiling must not end a count before the call's deadline does (140 s direct)."""
+    import importlib
+
+    from coa_metrics.api import graph_contract
+
+    try:
+        monkeypatch.delenv("METRIC_GRAPH_SOURCE_TIMEOUT_S", raising=False)
+        assert importlib.reload(graph_contract).REGISTERED_TIMEOUT_SECONDS == 145.0
+        monkeypatch.setenv("METRIC_GRAPH_SOURCE_TIMEOUT_S", "200")
+        assert importlib.reload(graph_contract).REGISTERED_TIMEOUT_SECONDS == 200.0
+    finally:
+        monkeypatch.delenv("METRIC_GRAPH_SOURCE_TIMEOUT_S", raising=False)
+        importlib.reload(graph_contract)

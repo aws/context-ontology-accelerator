@@ -8,10 +8,12 @@ import * as origins from "aws-cdk-lib/aws-cloudfront-origins";
 import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as s3deploy from "aws-cdk-lib/aws-s3-deployment";
 import * as acm from "aws-cdk-lib/aws-certificatemanager";
+import * as path from "path";
 import { Construct } from "constructs";
 import { SCLConstruct } from "./scl-construct";
 import { AccessLogsBucket } from "./access-logs-bucket";
 import { RuntimeConfig, RUNTIME_CONFIG_FILENAME } from "@coa/shared";
+import { excludeFromBrandEnv } from "../utils/brand-env";
 
 /**
  * Build the Content-Security-Policy for the SPA.
@@ -34,11 +36,15 @@ import { RuntimeConfig, RUNTIME_CONFIG_FILENAME } from "@coa/shared";
  *
  * @param cognitoDomainPrefix Cognito hosted-UI domain prefix, when the
  *   deployment provisions a user pool. Required for sign-in: see `cognitoHostedUiOrigin`.
+ * @param sameOriginBackends Private mode (#1769): the API and AgentCore are
+ *   served from the page's own origin, so `'self'` covers them and neither
+ *   their origins nor the `https:` fallback are added.
  */
 export function buildContentSecurityPolicy(
   runtimeConfig: RuntimeConfig,
   override?: string,
   cognitoDomainPrefix?: string,
+  sameOriginBackends = false,
 ): string {
   if (override) return override;
 
@@ -57,13 +63,16 @@ export function buildContentSecurityPolicy(
     }
   };
 
-  const apiOrigin = originOf(runtimeConfig.apiEndpoint);
+  const apiOrigin = sameOriginBackends
+    ? undefined
+    : originOf(runtimeConfig.apiEndpoint);
   const authOrigin = originOf(runtimeConfig.authority);
 
   // AgentCore origin for SSE streaming (Playground fetches directly)
-  const agentCoreOrigin = runtimeConfig.serveRuntimeArn
-    ? `https://bedrock-agentcore.${runtimeConfig.region}.amazonaws.com`
-    : undefined;
+  const agentCoreOrigin =
+    runtimeConfig.serveRuntimeArn && !sameOriginBackends
+      ? `https://bedrock-agentcore.${runtimeConfig.region}.amazonaws.com`
+      : undefined;
 
   // Cognito user-pool IdP endpoint. The browser OIDC flow always calls this
   // directly (discovery `/.well-known/openid-configuration`, JWKS, token), so
@@ -116,7 +125,7 @@ export function buildContentSecurityPolicy(
 
   // No API endpoint configured at all → permit scheme-level so the app still
   // works. A cross-stack (token) endpoint is resolved above and never lands here.
-  if (!apiOrigin) {
+  if (!apiOrigin && !sameOriginBackends) {
     connect.add("https:");
   }
 
@@ -272,6 +281,27 @@ export class PublicUIConstruct extends SCLConstruct {
         ]
       : undefined;
 
+    const spaOriginRequest = new cloudfront.experimental.EdgeFunction(
+      this,
+      "SpaOriginRequest",
+      {
+        runtime: lambda.Runtime.NODEJS_24_X,
+        handler: "index.handler",
+        code: lambda.Code.fromAsset(
+          path.join(__dirname, "../../lambda/spa-origin-request"),
+        ),
+        description: this.prefixed("spa-origin-request"),
+      },
+    );
+    excludeFromBrandEnv(spaOriginRequest.lambda);
+    const defaultEdgeLambdas = [
+      ...(edgeLambdas ?? []),
+      {
+        functionVersion: spaOriginRequest.currentVersion,
+        eventType: cloudfront.LambdaEdgeEventType.ORIGIN_REQUEST,
+      },
+    ];
+
     // Dedicated CloudFront access-log bucket. Legacy standard logging delivers
     // via a bucket ACL grant, so this bucket enables ACLs
     // (BUCKET_OWNER_PREFERRED) while still blocking all public access.
@@ -290,7 +320,7 @@ export class PublicUIConstruct extends SCLConstruct {
         viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
         cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
         responseHeadersPolicy,
-        ...(edgeLambdas && { edgeLambdas }),
+        edgeLambdas: defaultEdgeLambdas,
       },
       additionalBehaviors: {
         // runtime-config.json must never be cached — it contains per-environment
@@ -320,19 +350,6 @@ export class PublicUIConstruct extends SCLConstruct {
       },
       defaultRootObject: "index.html",
       minimumProtocolVersion: cloudfront.SecurityPolicyProtocol.TLS_V1_2_2021,
-      // SPA routing: return index.html for 403/404 so client-side routing works
-      errorResponses: [
-        {
-          httpStatus: 403,
-          responseHttpStatus: 200,
-          responsePagePath: "/index.html",
-        },
-        {
-          httpStatus: 404,
-          responseHttpStatus: 200,
-          responsePagePath: "/index.html",
-        },
-      ],
       ...(props.webAclId && { webAclId: props.webAclId }),
       // Custom domain + ACM cert (us-east-1). Attaching a cert is what makes
       // minimumProtocolVersion (TLS_V1_2_2021) take effect — the default

@@ -9,11 +9,14 @@ import json
 import os
 from typing import Any
 
+from botocore.exceptions import ClientError
 from coa_common.constants import validate_namespace_id
 from coa_common.dao import DynamoDBDAO
 from coa_common.language_tags import effective_namespace_language
 from coa_common.response import api_response
 from coa_control_plane_server.models.namespace_status import NamespaceStatus
+
+from coa_control_plane.namespace.source_count import namespace_source_count
 
 _ns_dao: DynamoDBDAO | None = None
 
@@ -30,6 +33,24 @@ def _get_ns_dao() -> DynamoDBDAO:
     if _ns_dao is None:
         _ns_dao = DynamoDBDAO(os.environ["NAMESPACES_TABLE"], region=os.environ["AWS_REGION"])
     return _ns_dao
+
+
+def _write_status(key: dict[str, str], read_status: str, new_status: str) -> tuple[dict[str, Any] | None, bool]:
+    """Set new_status if the status is still the one read; return the record after, and whether this call wrote it."""
+    dao = _get_ns_dao()
+    try:
+        dao.update(
+            key=key,
+            update_fields={"status": new_status},
+            condition="#s = :expected",
+            condition_names={"#s": "status"},
+            condition_values={":expected": read_status},
+        )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+            raise
+        return dao.get(key, consistent_read=True), False
+    return dao.get(key), True
 
 
 def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
@@ -79,11 +100,12 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             {"message": f"Cannot transition from {current_status} to {new_status}. Allowed: {sorted(allowed)}"},
         )
 
-    _get_ns_dao().update(key={"PK": f"NS#{namespace_id}", "SK": "METADATA"}, update_fields={"status": new_status})
-
-    updated = _get_ns_dao().get({"PK": f"NS#{namespace_id}", "SK": "METADATA"})
+    updated, wrote = _write_status({"PK": f"NS#{namespace_id}", "SK": "METADATA"}, current_status, new_status)
     if not updated:
         return api_response(404, {"message": "Namespace not found"})
+    # A duplicate request already made this change: answer as it did.
+    if not wrote and updated.get("status") != new_status:
+        return api_response(409, {"message": f"Namespace status changed from {current_status}; retry the request"})
     ns = {
         "namespaceId": updated.get("namespaceId"),
         "name": updated.get("name"),
@@ -93,7 +115,7 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         "status": updated.get("status"),
         "language": effective_namespace_language(updated),
         "dataZoneProjectId": updated.get("dataZoneProjectId"),
-        "sourceCount": updated.get("sourceCount", 0),
+        "sourceCount": namespace_source_count(updated),
         "createdAt": updated.get("createdAt"),
         "updatedAt": updated.get("updatedAt"),
         "athenaWorkgroupName": updated.get("athenaWorkgroupName"),

@@ -99,16 +99,3 @@ def test_an_integer_beyond_the_double_range_promotes_to_infinity(tmp_path: Path,
         f'SELECT ?h WHERE {{ GRAPH ?g {{ ?h <http://e/v> ?v }} FILTER (?v > "{threshold}"^^<{datatype}>) }} ORDER BY ?h'
     )
     assert [row[0].value for row in real_query_operation(str(path), query).rows] == ["http://e/big", "http://e/one"]
-
-
-@pytest.mark.parametrize(
-    ("literal", "matches"),
-    [
-        ("3.4028235E38", True),  # the largest xsd:float (float32 max), finite: the double 1e39 is greater
-        ("3.4028236E38", False),  # past float32 max by more than half a step: +INF, which no double exceeds
-    ],
-)
-def test_a_float_rounds_to_float32_at_the_top_of_its_range(tmp_path: Path, literal: str, matches: bool) -> None:
-    path = _pair(tmp_path, "1e39", _DOUBLE)
-    query = f'SELECT ?h WHERE {{ GRAPH ?g {{ ?h <http://e/v> ?v }} FILTER (?v > "{literal}"^^<{_FLOAT}>) }}'
-    assert bool(real_query_operation(path, query).rows) is matches

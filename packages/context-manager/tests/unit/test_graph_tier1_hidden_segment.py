@@ -26,7 +26,7 @@ pytestmark = pytest.mark.unit
 _BASE = parse_catalog(CATALOG_BODY)
 _APP = next(s for s in _BASE.segments if s.name == "appAffinity")
 _HIDDEN = replace(_APP, segment_id="seg-hidden", name="appChurnedHidden")
-_HOUSEHOLD = next(e for e in _BASE.entities if e.name == _APP.entity)
+_HOUSEMATE = next(e for e in _BASE.entities if e.name == _APP.entity)
 _METRIC = GraphMetric(
     "metric-1",
     "app_affinity_score_avg",
@@ -34,7 +34,7 @@ _METRIC = GraphMetric(
     "app",
     _APP.value_class,
     "score",
-    _HOUSEHOLD.entity_id,
+    _HOUSEMATE.entity_id,
     (_APP.segment_id,),
 )
 _GRANT = {"allowedMetrics": ["app_affinity_score_avg"]}
@@ -50,8 +50,8 @@ def _bind(question: str, catalog: GraphCatalog) -> BoundCall | GraphDecline:
 @pytest.mark.parametrize(
     "question",
     [
-        "How many households are hidden youtube fans?",
-        "How many households are churned hidden youtube fans?",
+        "How many housemates are hidden youtube fans?",
+        "How many housemates are churned hidden youtube fans?",
     ],
 )
 def test_a_hidden_segments_name_reads_as_an_unknown_word(question: str) -> None:
@@ -85,7 +85,7 @@ def test_a_value_parameter_of_a_segment_read_only_as_part_of_a_metric_is_an_unkn
         names = {s.name for s in readable.segments}
         rows = {name: values for name, values in demo_rows(catalog.segments).items() if name in names}
         result = bind(
-            "How many households are vendorapp comedy fans?", readable, LabelIndex.from_rows(readable.segments, rows)
+            "How many housemates are vendorapp comedy fans?", readable, LabelIndex.from_rows(readable.segments, rows)
         )
         assert isinstance(result, GraphDecline), result
         return result
@@ -113,7 +113,7 @@ def _with_secret_in_its_body() -> GraphCatalog:
     "question",
     [
         "What is the average secretapp app affinity score?",
-        "How many households are secretapp fans?",
+        "How many housemates are secretapp fans?",
     ],
 )
 def test_a_constant_in_a_hidden_segments_body_is_not_a_known_value(question: str) -> None:

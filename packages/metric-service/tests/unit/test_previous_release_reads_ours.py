@@ -1,7 +1,7 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""What the previous release (v0.3.6) does with what this release writes, so a rollback is safe.
+"""What the previous release (v0.3.6) does with what this release writes, so a rollback is safe (C1, C2).
 
 C1: an OSI 1.0 export holding a fragment metric is refused whole by v0.3.6, naming the record and the field; never
 half-imported. C2: an import plan this release writes for SQL metrics is one v0.3.6 reads; a plan holding a fragment

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import os
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -95,6 +96,14 @@ class ActiveExistsError(Exception):
 
 class VersionStateError(Exception):
     """A version or deployment row is no longer in the status this transition requires."""
+
+
+class OntologyDeleteInProgress(Exception):
+    """An ontology delete holds this namespace's deploy lock, so an upload's registry row may not be written."""
+
+
+class OntologyDeleteUnfinished(Exception):
+    """A delete of this ontology began and has not finished (:func:`acquire_delete_lock`)."""
 
 
 class DeployLockLostError(Exception):
@@ -250,13 +259,14 @@ class _TransactionRejected(Exception):
 def _transact(operations: list[tuple[str, dict[str, Any]]]) -> None:
     """Run ``operations`` (``(kind, args)`` pairs) as one all-or-nothing transaction.
 
-    Raises :class:`_TransactionRejected` when a condition failed; other cancellations
-    (throttling, conflicts) propagate as ``ClientError``.
+    Raises :class:`_TransactionRejected` when a condition failed. A transaction cancelled only for a conflict or
+    throttling wrote nothing and is sent again a few times (``dynamo_store._retry_conflicts``): an upload's transaction
+    checks the lock item (:func:`_upload_checks`). Other cancellations propagate as ``ClientError``.
     """
     table = dynamo_store._get_table()
     items = [{kind: {"TableName": table.name, **args}} for kind, args in operations]
     try:
-        table.meta.client.transact_write_items(TransactItems=items)
+        dynamo_store._retry_conflicts(table.meta.client.transact_write_items, TransactItems=items)
     except ClientError as e:
         reasons = e.response.get("CancellationReasons") or []
         failed = [r.get("Code") == "ConditionalCheckFailed" for r in reasons]
@@ -776,31 +786,361 @@ def list_deployments(namespace: str, *, limit: int | None = None) -> list[dict[s
 # ── Deploy lock ───────────────────────────────────────────────────────────
 
 
-def acquire_deploy_lock(namespace: str, deployment_id: str) -> None:
-    """Take the namespace deploy lock, or raise :class:`DeployLockHeldError` naming its live holder."""
+def _lock_put(namespace: str, deployment_id: str) -> dict[str, Any]:
+    """The put that takes the deploy lock when it is free or its holder's heartbeat is stale."""
     now = _now()
     ts = int(now.timestamp())
+    return {
+        "Item": {
+            "PK": _pk(namespace),
+            "SK": _LOCK_SK,
+            "deployment_id": deployment_id,
+            "heartbeat_ts": ts,
+            "updated_at": now.isoformat(),
+        },
+        "ConditionExpression": (
+            "attribute_not_exists(PK) OR attribute_not_exists(heartbeat_ts) OR heartbeat_ts < :stale"
+        ),
+        "ExpressionAttributeValues": {":stale": ts - STALE_SECONDS},
+    }
+
+
+def _lock_held_by(namespace: str, deployment_id: str) -> None:
+    """After the lock's condition failed: return if ``deployment_id`` holds it, else raise :class:`DeployLockHeldError`.
+
+    botocore may have sent again a write that had landed.
+    """
+    holder = (_get(namespace, _LOCK_SK) or {}).get("deployment_id", "")
+    if holder != deployment_id:
+        raise DeployLockHeldError(str(holder))
+
+
+def acquire_deploy_lock(namespace: str, deployment_id: str) -> None:
+    """Take the namespace deploy lock, or raise :class:`DeployLockHeldError` naming its live holder."""
+    # An upload's stub transaction (:func:`put_ingest_stub`) condition-checks this item; while it is in flight
+    # DynamoDB rejects a plain write to the item with TransactionConflict, so the lock's writes are retried.
     try:
-        dynamo_store._get_table().put_item(
-            Item={
-                "PK": _pk(namespace),
-                "SK": _LOCK_SK,
-                "deployment_id": deployment_id,
-                "heartbeat_ts": ts,
-                "updated_at": now.isoformat(),
-            },
-            ConditionExpression=(
-                "attribute_not_exists(PK) OR attribute_not_exists(heartbeat_ts) OR heartbeat_ts < :stale"
-            ),
-            ExpressionAttributeValues={":stale": ts - STALE_SECONDS},
-        )
+        dynamo_store._retry_conflicts(dynamo_store._get_table().put_item, **_lock_put(namespace, deployment_id))
     except ClientError as e:
         if not _conditional_failed(e):
             raise
-        holder = (_get(namespace, _LOCK_SK) or {}).get("deployment_id", "")
-        if holder == deployment_id:  # botocore may have retried a put that had landed: the lock is ours
-            return
-        raise DeployLockHeldError(str(holder)) from e
+        _lock_held_by(namespace, deployment_id)
+
+
+def _cancellation_codes(error: ClientError, count: int) -> list[str]:
+    """Each of a cancelled transaction's ``count`` operations' code ("None" for one that passed).
+
+    Raises ``error`` for another error, and for an answer without one code per operation: it does not say what the
+    transaction's checks found.
+    """
+    reasons = error.response.get("CancellationReasons") or []
+    codes = [code for code in (reason.get("Code") for reason in reasons) if isinstance(code, str)]
+    if (
+        error.response.get("Error", {}).get("Code") != "TransactionCanceledException"
+        or len(reasons) != count
+        or len(codes) != count
+    ):
+        raise error
+    return codes
+
+
+def _send_decided(operations: list[tuple[str, dict[str, Any]]], decide: Callable[[list[str]], bool | None]) -> bool:
+    """Send ``operations`` as one transaction: True once written, else what ``decide`` makes of its cancellation codes.
+
+    ``decide`` may raise; None means the codes do not settle it. Then a transaction cancelled only for conflicts or
+    throttling is sent again a few times, and then raised, as is any other.
+    """
+    table = dynamo_store._get_table()
+    items = [{kind: {"TableName": table.name, **args}} for kind, args in operations]
+    attempt = 1
+    while True:
+        try:
+            table.meta.client.transact_write_items(TransactItems=items)
+            return True
+        except ClientError as e:
+            codes = _cancellation_codes(e, len(items))
+            outcome = decide(codes)
+            if outcome is not None:
+                return outcome
+            held = set(codes) - {"None", "ConditionalCheckFailed"}
+            if not held or not held <= dynamo_store.RETRIED_CANCELLATIONS or attempt >= dynamo_store.CONFLICT_ATTEMPTS:
+                raise
+        dynamo_store._sleep(dynamo_store._JITTER.uniform(0, dynamo_store.CONFLICT_BACKOFF_SECONDS * 2 ** (attempt - 1)))
+        attempt += 1
+
+
+# Beside a namespace's registry rows while a delete of that ontology has not finished: written in the transaction that
+# takes the delete's lock (acquire_delete_lock). ``checking_by`` names the delete making the route's checks now, and
+# ``passed_by`` the last delete that passed them, whose teardown may have begun; each delete writes, removes or clears
+# only what names it, so one whose lock was taken over changes nothing the next one wrote. The mark goes once the
+# teardown of ``passed_by`` is done and no delete is checking (finish_delete_mark). Its lock going stale says only
+# that the delete stopped, not that the graph is gone. The prefix is as long as the registry rows' ``ONTOLOGY#``, so
+# any id a registry row's sort key holds fits DynamoDB's 1024-byte limit here too: keep the two the same length.
+_DELETE_MARK_PREFIX = "DELETING#"
+
+
+def _delete_mark_key(namespace: str, ontology_id: str) -> dict[str, str]:
+    return {"PK": _pk(namespace), "SK": f"{_DELETE_MARK_PREFIX}{ontology_id}"}
+
+
+def acquire_delete_lock(namespace: str, deployment_id: str, ontology_id: str) -> None:
+    """:func:`acquire_deploy_lock` for delete ``deployment_id`` of ``ontology_id``, marking it in the same transaction.
+
+    The mark names the delete as the one checking now; a mark an earlier delete of it left keeps its ``passed_by``.
+    While the mark is there an upload of the ontology is refused (:func:`put_ingest_stub`), and a delete of it runs
+    even when its graph and row are gone.
+    """
+    lock = _lock_put(namespace, deployment_id)
+    mark = (
+        "Update",
+        {
+            "Key": _delete_mark_key(namespace, ontology_id),
+            "UpdateExpression": (
+                "SET ontology_id = :oid, checking_by = :id, started_at = if_not_exists(started_at, :now)"
+            ),
+            "ExpressionAttributeValues": {
+                ":oid": ontology_id,
+                ":id": deployment_id,
+                ":now": lock["Item"]["updated_at"],
+            },
+        },
+    )
+
+    def decide(codes: list[str]) -> bool | None:
+        if codes[0] != "ConditionalCheckFailed":
+            return None
+        _lock_held_by(namespace, deployment_id)
+        return True
+
+    _send_decided([("Put", lock), mark], decide)
+
+
+def delete_mark(namespace: str, ontology_id: str) -> dict[str, Any] | None:
+    """The mark of a delete of ``ontology_id`` that has not finished (:func:`acquire_delete_lock`), if there is one."""
+    return _get(namespace, f"{_DELETE_MARK_PREFIX}{ontology_id}")
+
+
+def _failed_condition(codes: list[str]) -> bool | None:
+    return False if "ConditionalCheckFailed" in codes else None
+
+
+def pass_delete_checks(namespace: str, ontology_id: str, deployment_id: str) -> bool:
+    """Record on the mark that delete ``deployment_id``, the one checking, passed its checks; False when it cannot.
+
+    It cannot when it no longer holds the lock or another delete checks now. Its teardown may begin only then, and a
+    later delete of the ontology need not make the checks again.
+    """
+    operations: list[tuple[str, dict[str, Any]]] = [
+        (
+            "Update",
+            {
+                "Key": _delete_mark_key(namespace, ontology_id),
+                "UpdateExpression": "SET passed_by = :id REMOVE checking_by",
+                "ConditionExpression": "checking_by = :id",
+                "ExpressionAttributeValues": {":id": deployment_id},
+            },
+        ),
+        ("ConditionCheck", _lock_holder_args(namespace, deployment_id)),
+    ]
+    return _send_decided(operations, _failed_condition)
+
+
+def withdraw_delete_mark(namespace: str, ontology_id: str, deployment_id: str) -> None:
+    """Take back the mark of delete ``deployment_id``, refused while it checked.
+
+    The mark goes when no delete passed its checks under it; otherwise only its ``checking_by`` does.
+    """
+    key = _delete_mark_key(namespace, ontology_id)
+    values = {":id": deployment_id}
+    steps: list[tuple[str, dict[str, Any]]] = [
+        ("Delete", {"ConditionExpression": "checking_by = :id AND attribute_not_exists(passed_by)"}),
+        # Only while a delete that passed is named, so the mark never names none.
+        (
+            "Update",
+            {
+                "UpdateExpression": "REMOVE checking_by",
+                "ConditionExpression": "checking_by = :id AND attribute_exists(passed_by)",
+            },
+        ),
+    ]
+    for _ in range(dynamo_store.CONFLICT_ATTEMPTS):
+        for kind, args in steps:
+            if _send_decided([(kind, {"Key": key, "ExpressionAttributeValues": values, **args})], _failed_condition):
+                return
+        mark = delete_mark(namespace, ontology_id)
+        if not mark or mark.get("checking_by") != deployment_id:
+            return  # another delete checks now
+
+
+def _finish_operation(
+    namespace: str, ontology_id: str, deployment_id: str, mark: dict[str, Any] | None
+) -> tuple[str, dict[str, Any]] | None:
+    """The write that records delete ``deployment_id``'s teardown done on ``mark``; None when the mark is not its own.
+
+    The mark goes, unless a later delete is checking: then only ``passed_by`` does, and that one decides.
+    """
+    if not mark or mark.get("passed_by") != deployment_id:
+        return None
+    key = _delete_mark_key(namespace, ontology_id)
+    checker = mark.get("checking_by")
+    if checker:
+        return (
+            "Update",
+            {
+                "Key": key,
+                "UpdateExpression": "REMOVE passed_by",
+                "ConditionExpression": "passed_by = :id AND checking_by = :checker",
+                "ExpressionAttributeValues": {":id": deployment_id, ":checker": checker},
+            },
+        )
+    return (
+        "Delete",
+        {
+            "Key": key,
+            "ConditionExpression": "passed_by = :id AND attribute_not_exists(checking_by)",
+            "ExpressionAttributeValues": {":id": deployment_id},
+        },
+    )
+
+
+def finish_delete_mark(namespace: str, ontology_id: str, deployment_id: str) -> bool:
+    """Record that delete ``deployment_id``'s teardown of ``ontology_id`` is done; False when a later delete passed.
+
+    A mark already gone reads as done: a write of its own that landed, its answer lost, or a later delete finished.
+    """
+    for _ in range(dynamo_store.CONFLICT_ATTEMPTS):
+        mark = delete_mark(namespace, ontology_id)
+        if mark is None:
+            return True
+        operation = _finish_operation(namespace, ontology_id, deployment_id, mark)
+        if operation is None:
+            return False
+        if _send_decided([operation], _failed_condition):
+            return True
+    return False
+
+
+def finish_registered_delete(namespace: str, ontology_id: str, deployment_id: str) -> bool:
+    """Delete the registry row of delete ``deployment_id`` and record its teardown done, in one transaction.
+
+    False when a later delete passed its checks since (one that took this delete's stale lock over finishes it); the
+    mark decides, as the row names the last delete that flipped it, which may have been refused after. A row already
+    gone reads as done, so a transaction of its own that landed, its answer lost, is not taken for a takeover. With
+    no mark, a row there is not this delete's: the one that took it over finished, and the ontology was made again.
+    """
+    for _ in range(dynamo_store.CONFLICT_ATTEMPTS):
+        mark = delete_mark(namespace, ontology_id)
+        if mark is not None and mark.get("passed_by") != deployment_id:
+            return False
+        row = dynamo_store.get_ontology_registry(namespace, ontology_id, consistent=True)
+        if mark is None:
+            return row is None
+        if row is None:
+            return finish_delete_mark(namespace, ontology_id, deployment_id)
+        # No condition on the row: the mark's says this delete still owns the teardown, and an upload worker still
+        # running when the delete began may have rewritten the row since.
+        operations: list[tuple[str, dict[str, Any]]] = [
+            (
+                "Delete",
+                {"Key": {"PK": dynamo_store._namespace_pk(namespace), "SK": dynamo_store._ontology_sk(ontology_id)}},
+            )
+        ]
+        operation = _finish_operation(namespace, ontology_id, deployment_id, mark)
+        if operation is not None:
+            operations.append(operation)
+        if _send_decided(operations, _failed_condition):
+            return True
+    return False
+
+
+def _upload_checks(namespace: str, ontology_id: str) -> list[tuple[str, dict[str, Any]]]:
+    """An upload's checks: no live ontology delete holds the deploy lock, and none of this ontology is unfinished."""
+    return [
+        (
+            "ConditionCheck",
+            {
+                "Key": {"PK": _pk(namespace), "SK": _LOCK_SK},
+                "ConditionExpression": (
+                    "attribute_not_exists(PK) OR attribute_not_exists(heartbeat_ts) OR heartbeat_ts < :stale "
+                    "OR NOT begins_with(deployment_id, :delete)"
+                ),
+                "ExpressionAttributeValues": {
+                    ":stale": int(_now().timestamp()) - STALE_SECONDS,
+                    ":delete": DELETE_LOCK_PREFIX,
+                },
+            },
+        ),
+        (
+            "ConditionCheck",
+            {"Key": _delete_mark_key(namespace, ontology_id), "ConditionExpression": "attribute_not_exists(PK)"},
+        ),
+    ]
+
+
+def _upload_decided(codes: list[str]) -> bool | None:
+    """An upload transaction ending in :func:`_upload_checks`: False when only its own conditions failed."""
+    *own, lock, unfinished = codes
+    if lock == "ConditionalCheckFailed":  # a live delete: it may well finish the other on its own
+        raise OntologyDeleteInProgress
+    if unfinished == "ConditionalCheckFailed":
+        raise OntologyDeleteUnfinished
+    if "ConditionalCheckFailed" in own and set(codes) <= {"None", "ConditionalCheckFailed"}:
+        return False
+    return None
+
+
+def _stub_put(namespace: str, ontology_id: str, fields: dict[str, Any], condition: str) -> tuple[str, dict[str, Any]]:
+    now = _now()
+    return (
+        "Put",
+        {
+            "Item": {
+                "PK": dynamo_store._namespace_pk(namespace),
+                "SK": dynamo_store._ontology_sk(ontology_id),
+                "namespace": namespace,
+                "ontology_id": ontology_id,
+                **fields,
+                "created_at": now.isoformat(),
+                "updated_at": now.isoformat(),
+            },
+            "ConditionExpression": condition,
+        },
+    )
+
+
+def put_ingest_stub(namespace: str, ontology_id: str, fields: dict[str, Any]) -> bool:
+    """Write an upload's stub registry row; False when a row is already there.
+
+    One transaction with :func:`_upload_checks`. A delete reads the registry strongly consistently under its lock and
+    drops the graph while it holds it, so an upload that wrote its row, and then its graph, in between would leave the
+    ontology's old classes beside its new ones or lose the new ones with the drop. Raises
+    :class:`OntologyDeleteInProgress` or :class:`OntologyDeleteUnfinished` when a check failed. A row is taken to be
+    there only when the checks passed; a transaction cancelled for a conflict or throttling is sent again a few times,
+    and then raises, as does one cancelled for no known cause or with an incomplete answer.
+    """
+    stub = _stub_put(namespace, ontology_id, fields, "attribute_not_exists(PK)")
+    return _send_decided([stub, *_upload_checks(namespace, ontology_id)], _upload_decided)
+
+
+def take_over_ingest_stub(
+    namespace: str, ontology_id: str, fields: dict[str, Any], previous_job_id: str, *, unstarted: bool
+) -> bool:
+    """Replace the stub row an upload that ended, or never started, left; False when it is no longer that stub.
+
+    ``previous_job_id`` names the job of the upload that wrote it ("" for a stub that names none). With ``unstarted``
+    that job is recorded failed in the same transaction, unless it started meanwhile, so its worker never starts on
+    the stub (``dynamo_store.start_ingest_job``). Checked, and sent, as :func:`put_ingest_stub`.
+    """
+    owner = "ingest_job_id = :previous" if previous_job_id else "attribute_not_exists(ingest_job_id)"
+    stub = _stub_put(namespace, ontology_id, fields, f"#s = :ingesting AND {owner}")
+    stub[1]["ExpressionAttributeNames"] = {"#s": "status"}
+    stub[1]["ExpressionAttributeValues"] = {":ingesting": "ingesting"}
+    if previous_job_id:
+        stub[1]["ExpressionAttributeValues"][":previous"] = previous_job_id
+    operations = [stub]
+    if unstarted and previous_job_id:
+        operations.append(("Put", dynamo_store.unstarted_ingest_job_fence(namespace, previous_job_id, ontology_id)))
+    return _send_decided([*operations, *_upload_checks(namespace, ontology_id)], _upload_decided)
 
 
 def _heartbeat_args(namespace: str, deployment_id: str) -> dict[str, Any]:
@@ -816,7 +1156,9 @@ def _heartbeat_args(namespace: str, deployment_id: str) -> dict[str, Any]:
 def heartbeat_deploy_lock(namespace: str, deployment_id: str) -> bool:
     """Refresh the lock's heartbeat; return False when ``deployment_id`` no longer holds it."""
     try:
-        dynamo_store._get_table().update_item(**_heartbeat_args(namespace, deployment_id))
+        dynamo_store._retry_conflicts(
+            dynamo_store._get_table().update_item, **_heartbeat_args(namespace, deployment_id)
+        )
     except ClientError as e:
         if _conditional_failed(e):
             return False
@@ -827,7 +1169,9 @@ def heartbeat_deploy_lock(namespace: str, deployment_id: str) -> bool:
 def release_deploy_lock(namespace: str, deployment_id: str) -> None:
     """Delete the lock if ``deployment_id`` holds it (no-op otherwise)."""
     try:
-        dynamo_store._get_table().delete_item(**_lock_holder_args(namespace, deployment_id))
+        dynamo_store._retry_conflicts(
+            dynamo_store._get_table().delete_item, **_lock_holder_args(namespace, deployment_id)
+        )
     except ClientError as e:
         if not _conditional_failed(e):
             raise

@@ -36,7 +36,7 @@ NOT_COMEDY_05 = _condition("genre", "comedy", 0.5, polarity="exclude")
 
 # The grouped call combines alternatives with a thresholded exclusion.
 Q2_WIRE = {
-    "entity": "household",
+    "entity": "housemate",
     "metrics": ["member_count"],
     "segmentLogic": "AND",
     "segments": [NOT_NEWS_05],
@@ -59,17 +59,17 @@ def _decline(question: str) -> GraphDecline:
 class TestQ2Binds:
     def test_grouped_conditions_bind_to_the_expected_call(self):
         """The question "A or B but not C" reads as (A or B) and not C."""
-        q = "How many households have YouTube above 0.8 or sports above 0.5 but not news above 0.5?"
+        q = "How many housemates have YouTube above 0.8 or sports above 0.5 but not news above 0.5?"
         assert _call(q) == Q2_WIRE
 
     def test_the_bracketed_q2_binds_to_the_same_call(self):
-        q = "How many households have (YouTube above 0.8 or sports above 0.5) and not news above 0.5?"
+        q = "How many housemates have (YouTube above 0.8 or sports above 0.5) and not news above 0.5?"
         assert _call(q) == Q2_WIRE
 
     def test_a_and_not_b_or_c_binds_with_the_exclusion_inside_the_and_group(self):
-        q = "How many households have (YouTube above 0.8 and not news above 0.5) or sports above 0.5?"
+        q = "How many housemates have (YouTube above 0.8 and not news above 0.5) or sports above 0.5?"
         assert _call(q) == {
-            "entity": "household",
+            "entity": "housemate",
             "metrics": ["member_count"],
             "segmentLogic": "OR",
             "segments": [SPORTS_05],
@@ -79,7 +79,7 @@ class TestQ2Binds:
     def test_each_separately_negated_exclusion_is_its_own_top_level_segment(self):
         """The served form of an exclusion: "but not C and not D" is two excluded top-level segments."""
         q = (
-            "How many households have YouTube above 0.8 or sports above 0.5"
+            "How many housemates have YouTube above 0.8 or sports above 0.5"
             " but not news above 0.5 and not comedy above 0.5?"
         )
         assert _call(q) == {**Q2_WIRE, "segments": [NOT_NEWS_05, NOT_COMEDY_05]}
@@ -87,11 +87,11 @@ class TestQ2Binds:
     def test_a_positive_group_after_an_exclusion_is_one_more_and_item(self):
         """As today's flat "A and not C and D": each exclusion carries its own negation; the group is positive."""
         q = (
-            "How many households have YouTube above 0.8 and not news above 0.5"
+            "How many housemates have YouTube above 0.8 and not news above 0.5"
             " and (sports above 0.5 or comedy above 0.5)?"
         )
         assert _call(q) == {
-            "entity": "household",
+            "entity": "housemate",
             "metrics": ["member_count"],
             "segmentLogic": "AND",
             "segments": [YOUTUBE_08, NOT_NEWS_05],
@@ -99,7 +99,7 @@ class TestQ2Binds:
         }
 
     def test_two_groups_and_nothing_else_bind(self):
-        q = "How many households have (YouTube above 0.8 or sports above 0.5) and (news above 0.5 or comedy above 0.5)?"
+        q = "How many housemates have (YouTube above 0.8 or sports above 0.5) and (news above 0.5 or comedy above 0.5)?"
         news, comedy = _condition("genre", "news", 0.5), _condition("genre", "comedy", 0.5)
         assert _call(q)["segmentGroups"] == [
             {"logic": "OR", "segments": [YOUTUBE_08, SPORTS_05]},
@@ -109,22 +109,22 @@ class TestQ2Binds:
 
 class TestFlatQuestionsAreUnchanged:
     def test_a_flat_and_with_an_exclusion_binds_as_today(self):
-        q = "How many households have YouTube above 0.8 and sports above 0.5 but not news above 0.5?"
+        q = "How many housemates have YouTube above 0.8 and sports above 0.5 but not news above 0.5?"
         assert _call(q) == {
-            "entity": "household",
+            "entity": "housemate",
             "metrics": ["member_count"],
             "segments": [YOUTUBE_08, SPORTS_05, NOT_NEWS_05],
         }
 
     def test_unbracketed_and_mixed_with_or_still_declines_as_today(self):
-        decline = _decline("How many households have YouTube above 0.8 and sports above 0.5 or news above 0.5?")
+        decline = _decline("How many housemates have YouTube above 0.8 and sports above 0.5 or news above 0.5?")
         assert decline.reason == "the question mixes AND and OR; ask one at a time"
 
     @pytest.mark.parametrize(
         "question",
         [
-            "How many households (YouTube above 0.8)?",  # from the phrasing set
-            "How many households have (YouTube above 0.8) and sports above 0.5 or news above 0.5?",
+            "How many housemates (YouTube above 0.8)?",  # from the phrasing set
+            "How many housemates have (YouTube above 0.8) and sports above 0.5 or news above 0.5?",
         ],
     )
     def test_a_parenthetical_without_a_connective_keeps_todays_reading(self, question):
@@ -133,12 +133,12 @@ class TestFlatQuestionsAreUnchanged:
         assert (decline.code, decline.reason) == ("", "unrecognised term '('")
 
     def test_an_exclusion_under_or_keeps_todays_mixed_decline(self):
-        q = "How many households have YouTube above 0.8 or not news above 0.5 and sports above 0.5?"
+        q = "How many housemates have YouTube above 0.8 or not news above 0.5 and sports above 0.5?"
         assert (_decline(q).code, _decline(q).reason) == ("", "the question mixes AND and OR; ask one at a time")
 
     def test_the_mixed_decline_stays_byte_identical(self):
         """A declined corpus question preserves its reason and adds no code to its trace."""
-        q = "How many households have YouTube above 0.8 and sports above 0.5 or news above 0.5?"
+        q = "How many housemates have YouTube above 0.8 and sports above 0.5 or news above 0.5?"
         assert _decline(q).code == ""
 
 
@@ -146,14 +146,14 @@ class TestNamedDeclines:
     @pytest.mark.parametrize(
         "question",
         [
-            "How many households have (YouTube above 0.8 and sports above 0.5 or news above 0.5)?",
-            "How many households have (YouTube above 0.8 or) sports above 0.5?",
-            "How many households have comedy (above 0.5 and YouTube above 0.8 or sports above 0.5)?",
-            "How many households have (comedy above 0.5 and YouTube above 0.8 or) sports above 0.5?",
-            "How many households have (YouTube above 0.8 or sports above 0.5 but not) news above 0.5?",
-            "How many households have (sports above 0.5 or YouTube) above 0.8?",
-            "How many households have (YouTube above 0.8 except news) above 0.5?",
-            "How many households have (YouTube above 0.8 or sports above 0.5 ,) news above 0.5?",
+            "How many housemates have (YouTube above 0.8 and sports above 0.5 or news above 0.5)?",
+            "How many housemates have (YouTube above 0.8 or) sports above 0.5?",
+            "How many housemates have comedy (above 0.5 and YouTube above 0.8 or sports above 0.5)?",
+            "How many housemates have (comedy above 0.5 and YouTube above 0.8 or) sports above 0.5?",
+            "How many housemates have (YouTube above 0.8 or sports above 0.5 but not) news above 0.5?",
+            "How many housemates have (sports above 0.5 or YouTube) above 0.8?",
+            "How many housemates have (YouTube above 0.8 except news) above 0.5?",
+            "How many housemates have (YouTube above 0.8 or sports above 0.5 ,) news above 0.5?",
         ],
         ids=[
             "mixed-inside",
@@ -176,7 +176,7 @@ class TestNamedDeclines:
 
     def test_nested_brackets_decline_by_name(self):
         q = (
-            "How many households have ((YouTube above 0.8 or sports above 0.5) and comedy above 0.5)"
+            "How many housemates have ((YouTube above 0.8 or sports above 0.5) and comedy above 0.5)"
             " and not news above 0.5?"
         )
         decline = _decline(q)
@@ -186,7 +186,7 @@ class TestNamedDeclines:
     def test_the_bracketed_exclusion_clause_with_its_own_connective_declines(self, exclusion):
         """An exclusion after a bracket: the bracket around A or B does not say whether D is excluded."""
         q = (
-            "How many households have (YouTube above 0.8 or sports above 0.5)"
+            "How many housemates have (YouTube above 0.8 or sports above 0.5)"
             f" {exclusion} news above 0.5 and comedy above 0.5?"
         )
         assert _decline(q).code == "excluded_group_not_served"
@@ -195,7 +195,7 @@ class TestNamedDeclines:
     def test_an_exclusion_clause_with_its_own_connective_declines(self, connective):
         """ "A or B except C or D" and "A or B except C and D" are not served."""
         q = (
-            "How many households have YouTube above 0.8 or sports above 0.5"
+            "How many housemates have YouTube above 0.8 or sports above 0.5"
             f" except news above 0.5 {connective} comedy above 0.5?"
         )
         decline = _decline(q)
@@ -206,19 +206,19 @@ class TestNamedDeclines:
 
     def test_an_exclusion_with_nothing_before_it_declines(self):
         """Never read as applying to what follows."""
-        decline = _decline("How many households not news above 0.5, but YouTube above 0.8 or sports above 0.5?")
+        decline = _decline("How many housemates not news above 0.5, but YouTube above 0.8 or sports above 0.5?")
         assert (decline.code, decline.reason) == ("exclusion_without_base", "an exclusion needs a condition before it")
 
     def test_an_excluded_group_declines(self):
         """The question "not (A or B)" is not served."""
-        decline = _decline("How many households have YouTube above 0.8 but not (news above 0.5 or comedy above 0.5)?")
+        decline = _decline("How many housemates have YouTube above 0.8 but not (news above 0.5 or comedy above 0.5)?")
         assert decline.code == "excluded_group_not_served"
 
 
 class TestADeclineInsideAGroupedReadingIsFinal:
     """A grouped question with an unread clause declines; it is never read flat."""
 
-    QUESTION = "How many households have YouTube above 0.8 or zzqx above 0.5 but not news above 0.5?"
+    QUESTION = "How many housemates have YouTube above 0.8 or zzqx above 0.5 but not news above 0.5?"
 
     def test_the_unread_clause_declines_the_question(self):
         decline = _decline(self.QUESTION)
@@ -227,7 +227,7 @@ class TestADeclineInsideAGroupedReadingIsFinal:
 
     def test_without_the_unread_clause_the_question_binds(self):
         """The control: the same shape with every clause read is answered."""
-        q = "How many households have YouTube above 0.8 or sports above 0.5 but not news above 0.5?"
+        q = "How many housemates have YouTube above 0.8 or sports above 0.5 but not news above 0.5?"
         assert _call(q) == Q2_WIRE
 
 
@@ -244,7 +244,7 @@ CRAFTS_05 = _condition("genre", "arts_crafts", 0.5)
 class TestAStoredLabelWinsOverStructure:
     def test_a_bracketed_label_reads_as_the_label(self):
         """When the whole bracketed text resolves as one stored label, it is the label, never a group."""
-        result = bind("How many households have Arts (and Crafts) above 0.5?", CATALOG, _crafts_index())
+        result = bind("How many housemates have Arts (and Crafts) above 0.5?", CATALOG, _crafts_index())
         assert isinstance(result, BoundCall), result
         (entry,) = result.call["segments"]
         assert entry["params"]["genre"] == f"{ID}genre/arts_crafts" and "segmentGroups" not in result.call
@@ -252,8 +252,8 @@ class TestAStoredLabelWinsOverStructure:
     @pytest.mark.parametrize(
         "question",
         [
-            "How many households have YouTube above 0.8 or Arts (and Crafts) above 0.5 but not news above 0.5?",
-            "How many households have (YouTube above 0.8 or Arts (and Crafts) above 0.5) and not news above 0.5?",
+            "How many housemates have YouTube above 0.8 or Arts (and Crafts) above 0.5 but not news above 0.5?",
+            "How many housemates have (YouTube above 0.8 or Arts (and Crafts) above 0.5) and not news above 0.5?",
         ],
         ids=["unbracketed", "inside-a-group"],
     )

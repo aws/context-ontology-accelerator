@@ -113,3 +113,10 @@ def test_a_retired_variable_set_off_refuses_the_deploy(tmp_path: Path, variable:
     assert result.returncode != 0
     assert f"ERROR: {variable}={value} was removed: {feature}." in result.stderr
     assert not pnpm_log.exists() or not any('"cdk"' in line for line in pnpm_log.read_text().splitlines())
+
+
+def test_synchronous_query_context_reaches_synth_and_deploy(tmp_path: Path) -> None:
+    cdk, _ = _deploy(tmp_path, SCL_API_ENDPOINT_TYPE="REGIONAL", SCL_QUERY_INTEGRATION_TIMEOUT_S="60")
+    for argv in cdk.values():
+        assert "api_endpoint_type=REGIONAL" in argv
+        assert "query_integration_timeout_s=60" in argv

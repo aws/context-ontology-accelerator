@@ -1875,12 +1875,17 @@ export class SourcesStack extends SCLStack {
       encryption: sqs.QueueEncryption.SQS_MANAGED,
       enforceSSL: true,
     });
+    // The worker gets this count too, so its last delivery marks the source failed before SQS dead-letters it.
+    const bulkReviewMaxReceives = 3;
     const bulkReviewQueue = new sqs.Queue(this, "BulkReviewQueue", {
       queueName: this.prefixed("sources-bulk-review-queue"),
       visibilityTimeout: cdk.Duration.minutes(6),
       encryption: sqs.QueueEncryption.SQS_MANAGED,
       enforceSSL: true,
-      deadLetterQueue: { maxReceiveCount: 3, queue: bulkReviewDlq },
+      deadLetterQueue: {
+        maxReceiveCount: bulkReviewMaxReceives,
+        queue: bulkReviewDlq,
+      },
     });
 
     const bulkReviewWorkerFn = new lambda.Function(this, "BulkReviewWorkerFn", {
@@ -1919,6 +1924,7 @@ export class SourcesStack extends SCLStack {
         PROJECT_ACCESS_ROLE_ARN: projectAccessRoleArn,
         // Parallel revision writes per worker invocation. Tunable per env.
         BULK_REVIEW_PARALLELISM: "10",
+        BULK_REVIEW_MAX_RECEIVE_COUNT: String(bulkReviewMaxReceives),
         // Self-continuation: a source larger than one invocation can process
         // is paged by re-enqueuing to this same queue with a nextToken. Every
         // table is eventually approved with no silent drop.

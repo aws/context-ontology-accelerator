@@ -16,9 +16,10 @@ import dataclasses
 import pytest
 from coa_common.governed_model.catalog import Catalog
 from coa_common.governed_model.sources import Source
+from coa_serve.tier1.call_binding import bind_metric_request
 from coa_serve.tier1.governed_catalog import _segment, measure_catalog
 from coa_serve.tier1.measure_sql import CompiledRead, compile_read
-from coa_serve.tier1.metric_types import BoundSegment, MetricRead, Op
+from coa_serve.tier1.metric_types import BoundSegment, ComposeRefusal, MetricRead, Op
 
 from .test_governed_measure_catalog import _dataset
 
@@ -116,3 +117,82 @@ def test_a_parameter_without_a_declared_operator_keeps_the_body_operator() -> No
     by_id = {e.entity_id: e.name for e in governed.entities("N1")}
     segment = _segment(undeclared, projected.entities, by_id, projected.relationships)
     assert segment is not None and [f.op for f in segment.filters] == [Op.GT]
+
+
+def _stated_sql(operators: dict[str, str], value: object, *, dialect: str = "POSTGRESQL") -> str:
+    projected = measure_catalog(_catalog(">", dialect), "N1")
+    bound = BoundSegment("scored", {"threshold": value}, operators=operators)
+    compiled = compile_read(MetricRead("customer", "member_count", (bound,)), projected)
+    assert isinstance(compiled, CompiledRead), compiled
+    return compiled.sql
+
+
+@pytest.mark.parametrize(
+    ("operator", "rendered"),
+    [("eq", "s0.score = 0.5"), ("gte", "s0.score >= 0.5"), ("lt", "s0.score < 0.5"), ("lte", "s0.score <= 0.5")],
+)
+def test_a_stated_operator_replaces_the_declared_one(operator: str, rendered: str) -> None:
+    assert rendered in _stated_sql({"threshold": operator}, "0.5")
+
+
+def test_a_stated_between_is_a_low_and_a_high_bound_of_one_condition() -> None:
+    assert "s0.score >= 0.2 AND s0.score <= 0.8" in _stated_sql({"threshold": "between"}, ("0.2", "0.8"))
+
+
+def test_a_stated_operator_keeps_its_typed_literal_on_trino() -> None:
+    assert "s0.score < CAST('0.5' AS DECIMAL(1, 1))" in _stated_sql({"threshold": "lt"}, "0.5", dialect="TRINO")
+
+
+def test_a_stated_between_keeps_both_typed_literals_on_trino() -> None:
+    sql = _stated_sql({"threshold": "between"}, ("0.2", "0.8"), dialect="TRINO")
+    assert "s0.score >= CAST('0.2' AS DECIMAL(1, 1)) AND s0.score <= CAST('0.8' AS DECIMAL(1, 1))" in sql
+
+
+def test_a_stated_operator_on_an_excluded_segment_is_compared_as_stated() -> None:
+    kept = BoundSegment("scored", {"threshold": "0.1"})
+    excluded = BoundSegment("scored", {"threshold": "0.5"}, exclude=True, operators={"threshold": "lt"})
+    read = MetricRead("customer", "member_count", (kept, excluded))
+    compiled = compile_read(read, measure_catalog(_catalog(">"), "N1"))
+    assert isinstance(compiled, CompiledRead), compiled
+    assert "score > 0.1" in compiled.sql and "NOT EXISTS" in compiled.sql and "score < 0.5" in compiled.sql
+
+
+def _request(value: object) -> dict[str, object]:
+    return {
+        "entity": "customer",
+        "metrics": ["member_count"],
+        "segments": [{"segment": "scored", "params": {"threshold": value}}],
+    }
+
+
+@pytest.mark.parametrize("value", [{"operator": "lt", "value": 0.5}, {"operator": "between", "value": [0.2, 0.8]}])
+def test_the_request_validator_reads_a_value_that_states_its_operator(value: object) -> None:
+    bound = bind_metric_request(_request(value), measure_catalog(_catalog(">"), "N1"))
+    assert not isinstance(bound, ComposeRefusal) and bound.segments[0].operators == {"threshold": value["operator"]}
+
+
+@pytest.mark.parametrize(
+    ("value", "code"),
+    [
+        ({"operator": "near", "value": 0.5}, "not_in_enum"),
+        ({"operator": "between", "value": 0.5}, "invalid_shape"),
+        ({"operator": "lt", "value": [0.5]}, "invalid_shape"),
+        ({"operator": "lt", "value": 9}, "out_of_bounds"),
+    ],
+)
+def test_a_stated_operator_is_validated_like_any_value(value: object, code: str) -> None:
+    refusal = bind_metric_request(_request(value), measure_catalog(_catalog(">"), "N1"))
+    assert isinstance(refusal, ComposeRefusal) and refusal.reason.value == code
+
+
+def test_a_stated_between_from_the_wire_binds_a_low_and_a_high() -> None:
+    bound = bind_metric_request(
+        _request({"operator": "between", "value": [0.2, 0.8]}), measure_catalog(_catalog(">"), "N1")
+    )
+    assert not isinstance(bound, ComposeRefusal) and bound.segments[0].params["threshold"] == (0.2, 0.8)
+
+
+def test_a_layer_that_does_not_serve_stated_operators_refuses_them() -> None:
+    projected = dataclasses.replace(measure_catalog(_catalog(">"), "N1"), serves_param_operators=False)
+    refusal = bind_metric_request(_request({"operator": "lt", "value": 0.5}), projected)
+    assert isinstance(refusal, ComposeRefusal) and refusal.reason.value == "invalid_shape"

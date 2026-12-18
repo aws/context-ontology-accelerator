@@ -1,0 +1,121 @@
+{
+ "answer": {
+  "carried": [],
+  "conversions": [
+   {
+    "message": "stored without a key, and with no entity",
+    "object": "dataset:orders",
+    "path": "primary_key",
+    "reason": "no_primary_key"
+   },
+   {
+    "message": "no COA extension: fail-closed defaults",
+    "object": "model",
+    "path": "",
+    "reason": "foreign_defaults"
+   }
+  ],
+  "imported": 4,
+  "losses": [
+   {
+    "message": "measure text 'SUM(orders.amount) - SUM(orders.cost_amount)' is outside the measure grammar",
+    "object": "metric:gross_profit",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '(SUM(orders.amount) - SUM(orders.cost_amount)) - SUM(orders.expense_amount)' is outside the measure grammar",
+    "object": "metric:net_profit",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   }
+  ],
+  "refused": []
+ },
+ "body": [
+  "acceptLosses",
+  "content",
+  "dataSourceId"
+ ],
+ "dataSourceId": "affinity_sql",
+ "governed": {
+  "documents": [
+   {
+    "document": {
+     "fields": [
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "amount"
+       },
+       "name": "revenue"
+      },
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "cost_amount"
+       },
+       "name": "cost"
+      },
+      {
+       "datatype": "decimal",
+       "expr": {
+        "column": "expense_amount"
+       },
+       "name": "expenses"
+      }
+     ],
+     "name": "orders",
+     "primaryKey": [],
+     "source": {
+      "dataSourceId": "affinity_sql",
+      "table": "schema.table"
+     }
+    },
+    "key": "orders",
+    "kind": "dataset"
+   },
+   {
+    "document": {
+     "dataset": "orders",
+     "measure": {
+      "agg": "SUM",
+      "field": "orders.cost"
+     },
+     "name": "cost"
+    },
+    "key": "<id:1>",
+    "kind": "metric"
+   },
+   {
+    "document": {
+     "dataset": "orders",
+     "measure": {
+      "agg": "SUM",
+      "field": "orders.expenses"
+     },
+     "name": "expenses"
+    },
+    "key": "<id:2>",
+    "kind": "metric"
+   },
+   {
+    "document": {
+     "dataset": "orders",
+     "measure": {
+      "agg": "SUM",
+      "field": "orders.revenue"
+     },
+     "name": "revenue"
+    },
+    "key": "<id:3>",
+    "kind": "metric"
+   }
+  ],
+  "loss": []
+ },
+ "input": "ossie-0.2-upstream-dbt-derived-metric-nested.yaml",
+ "legacy_metrics": [],
+ "route": "/namespaces/{namespaceId}/import-ossie",
+ "status": 200
+}

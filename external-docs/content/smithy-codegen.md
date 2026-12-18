@@ -155,4 +155,4 @@ This runs `scripts/smithy-generate.sh` which:
 2. Installs the workspace from `pnpm-lock.yaml` with `pnpm install --frozen-lockfile` and builds the TypeScript clients
 3. Runs `openapi-generator-cli -g python` — produces Pydantic v2 server models from the OpenAPI specs
 
-The script needs pnpm on `PATH` and stops before the Gradle build if it is missing. `make setup` installs the version `.mise.toml` pins when pnpm is missing (`scripts/install-pnpm.sh`). To run the script on its own, install it first, with `mise install` or `./scripts/install-pnpm.sh`. After generation, run `uv sync` to link the new Python workspace packages.
+The script needs pnpm on `PATH` and stops before the Gradle build if it is missing. `make setup` installs the version `.mise.toml` pins when pnpm is missing (`scripts/install-pnpm.sh`). To run the script on its own, install it first, with `mise install` or `./scripts/install-pnpm.sh`. After generation, run `uv sync --all-packages` to link the new Python workspace packages.

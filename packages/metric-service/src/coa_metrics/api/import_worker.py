@@ -8,8 +8,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from collections import Counter
 from collections.abc import Mapping
 from contextlib import closing
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import boto3
@@ -57,6 +59,7 @@ from coa_metrics.api.import_plan_payload import (
     OffsetPlanPayload,
     PlannedMetric,
     canonical_plan_payload_bytes,
+    definition_digest,
     parse_plan_payload,
     plan_payload_sha256,
 )
@@ -230,6 +233,17 @@ def _duplicate_overwrite_warning(metric_name: str, earlier: MetricDefinition, la
     )
 
 
+def _digest_or_none(stored: MetricDefinition | None) -> str | None:
+    """The digest of a stored metric; None when absent or not writable as a plan definition (then unchecked)."""
+    if stored is None:
+        return None
+    try:
+        return definition_digest(stored)
+    except ValueError as exc:
+        logger.warning("metric_import_digest_unavailable", name=stored.name, error=str(exc))
+        return None
+
+
 def _durable_error(index: int, osi_metric: OsiMetric, error: ValueError) -> PlannedMetric:
     message = f"{osi_metric.name}: {error}"
     logger.warning("metric_import_error", name=osi_metric.name, error=str(error))
@@ -313,6 +327,7 @@ def _build_offset_plan(
             warning = _duplicate_overwrite_warning(
                 metric_definition.name, planned[metric_definition.name], metric_definition
             )
+            expected_digest = None
         else:
             writer = _writer(namespace_id) if writer is None else writer
             held = writer.governed(metric_definition.name) is not None
@@ -332,9 +347,11 @@ def _build_offset_plan(
             if existing is None:
                 disposition = MetricDisposition.CREATE
                 warning = None
+                expected_digest = None
             else:
                 disposition = MetricDisposition.UPDATE
                 warning = _overwrite_warning(metric_definition.name, existing, metric_definition)
+                expected_digest = _digest_or_none(existing)
         planned[metric_definition.name] = metric_definition
 
         entries.append(
@@ -344,9 +361,16 @@ def _build_offset_plan(
                 disposition=disposition,
                 definition=metric_definition,
                 warning=warning,
+                expected_digest=expected_digest,
             )
         )
 
+    # shortcut: a name written twice in one chunk is not guarded: the second write's stored state is the first
+    # write's, which a replay cannot tell from an edit. Guard it when a plan can name each write's expected state.
+    repeated = {
+        name for name, count in Counter(entry.name for entry in entries if entry.definition).items() if count > 1
+    }
+    entries = [replace(entry, expected_digest=None) if entry.name in repeated else entry for entry in entries]
     return OffsetPlanPayload(offset=offset, entries=tuple(entries))
 
 
@@ -512,11 +536,19 @@ def _load_plan_payload(namespace_id: str, job_id: str, reference: OffsetPlanRefe
 def _changed_since_planned(name: str) -> str:
     """Why a planned metric was not written: another writer created it, or changed this import's own earlier write.
 
-    UpdateMetric rewrites a metric without this import's write token, so a replay can't tell the two apart, and says
-    both. A metric another writer deleted after this import created it is created again on a replay.
+    UpdateMetric rewrites a metric without this import's write token, so a replay of a CREATE can't tell the two
+    apart, and says both. A metric another writer deleted after this import created it is created again on a replay.
     """
     return (
         f"a metric named '{name}' was created or changed by another writer since this import planned it; "
+        "it was not imported"
+    )
+
+
+def _changed_since_update_planned(name: str) -> str:
+    """Why a planned UPDATE was not written: the stored metric is no longer as the plan read it (or is gone)."""
+    return (
+        f"a metric named '{name}' was changed or deleted by another writer since this import planned it; "
         "it was not imported"
     )
 
@@ -536,18 +568,39 @@ def _converge(
     neptune: MetricNeptuneClient,
     token: str | None = None,
     writer: MetricWriter | None = None,
+    expected_digest: str | None = None,
 ) -> bool:
-    """Write one planned metric; False when another writer created it meanwhile.
+    """Write one planned metric; False when another writer created or changed it meanwhile.
 
     A planned UPDATE (``token`` None) overwrites the stored metric, or creates it. A planned CREATE writes with the
     plan's ``token``; a metric of its name already stored is this plan's own earlier write (a replayed chunk) only
     while it still holds that token. Another writer's is left as it is.
+
+    A planned UPDATE with an ``expected_digest`` writes only while the stored metric still has that digest (what the
+    plan read), or already is the planned definition (this plan's own earlier write: nothing to write). Any other
+    stored state, a deleted metric included, is another writer's edit and stays. The check and the write are two
+    steps, so an edit between them is still lost; closing that needs a conditional update in the store.
+    A stored metric that already is the planned definition is not rewritten: a governed update would only publish a
+    new revision of the same content and restamp its ``updatedBy``.
 
     A fragment metric, and a metric a governed metric holds, go through the one writer, without a token: a replayed
     fragment create reads as created meanwhile. A raw SQL metric no governed metric holds is still written to the
     metric store with its token (the spike's shortcut: the governed writer carries no write token yet).
     """
     writer = writer or _writer(namespace_id)
+    if token is None and expected_digest is not None:
+        held = writer.governed(definition.name) is not None
+        stored = writer.definition(definition.name) if held else neptune.get_metric(namespace_id, definition.name)
+        stored_digest = _digest_or_none(stored)
+        if stored_digest == definition_digest(definition):
+            return True
+        if stored_digest != expected_digest:
+            logger.warning(
+                "metric_import_update_refused",
+                name=definition.name,
+                reason="deleted" if stored is None else "digest_unavailable" if stored_digest is None else "changed",
+            )
+            return False
     if definition.fragment is not None or writer.governed(definition.name) is not None:
         return _converge_governed(writer, definition, token)
     if neptune.get_metric(namespace_id, definition.name) is None:
@@ -651,8 +704,13 @@ def _apply_offset_plan(
 
         token = _plan_token(job_id, plan.offset, entry) if entry.disposition == MetricDisposition.CREATE else None
         writer = _writer(namespace_id) if writer is None else writer
-        if not _converge(namespace_id, entry.definition, neptune, token, writer):
-            errors.append(f"{entry.name}: {_changed_since_planned(entry.name)}")
+        if not _converge(namespace_id, entry.definition, neptune, token, writer, entry.expected_digest):
+            reason = (
+                _changed_since_update_planned(entry.name)
+                if entry.disposition == MetricDisposition.UPDATE and entry.expected_digest is not None
+                else _changed_since_planned(entry.name)
+            )
+            errors.append(f"{entry.name}: {reason}")
             continue
 
         warnings.extend(fragment_warnings(entry.definition))

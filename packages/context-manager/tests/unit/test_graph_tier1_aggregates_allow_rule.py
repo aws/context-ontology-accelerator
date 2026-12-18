@@ -27,7 +27,7 @@ CONTRACT = json.loads((FIXTURES / "t1a-catalog-and-calls.json").read_text())
 ROWS = json.loads((Path(__file__).parent / "fixtures" / "graph-aggregate-phrasings.json").read_text())["rows"]
 DECIDED = {
     "Average YouTube": "decline",  # it names no measure: the average of what?
-    "How many households have YouTube?": "bind",  # a bare value takes its segment's default, as on SQL
+    "How many housemates have YouTube?": "bind",  # a bare value takes its segment's default, as on SQL
 }
 
 

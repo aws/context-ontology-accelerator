@@ -1,0 +1,147 @@
+{
+ "answer": {
+  "code": "schema_validation",
+  "losses": [
+   {
+    "message": "a computed field is not stored as a field",
+    "object": "field:ecommerce_orders.created_date",
+    "path": "expression",
+    "reason": "computed_field"
+   },
+   {
+    "message": "a computed field is not stored as a field",
+    "object": "field:ecommerce_orders.created_month",
+    "path": "expression",
+    "reason": "computed_field"
+   },
+   {
+    "message": "a computed field is not stored as a field",
+    "object": "field:ecommerce_orders.delivered",
+    "path": "expression",
+    "reason": "computed_field"
+   },
+   {
+    "message": "dataset.source.table must be a name of letters, digits and _, starting with a letter or _, optionally qualified once as schema.table (got 'select * from `ecommerce`.`users`')",
+    "object": "dataset:ecommerce_users",
+    "path": "",
+    "reason": "dataset_not_stored"
+   },
+   {
+    "message": "a computed field is not stored as a field",
+    "object": "field:order_items.item_value",
+    "path": "expression",
+    "reason": "computed_field"
+   },
+   {
+    "message": "a computed field is not stored as a field",
+    "object": "field:cities.in_vietnam",
+    "path": "expression",
+    "reason": "computed_field"
+   },
+   {
+    "message": "dataset.source.table must be a name of letters, digits and _, starting with a letter or _, optionally qualified once as schema.table (got 'select {{ #ecommerce_orders.* }}\\nfrom {{ #ecommerce_orde\u2026')",
+    "object": "dataset:delivered_orders",
+    "path": "",
+    "reason": "dataset_not_stored"
+   },
+   {
+    "message": "no dataset 'ecommerce_users' in namespace 'GOLDEN'",
+    "object": "relationship:ecommerce_orders_to_ecommerce_users",
+    "path": "",
+    "reason": "relationship_not_stored"
+   },
+   {
+    "message": "'merchants_to_cities' must join cities on its key ('id',)",
+    "object": "relationship:merchants_to_cities",
+    "path": "",
+    "reason": "relationship_not_stored"
+   },
+   {
+    "message": "no dataset 'delivered_orders' in namespace 'GOLDEN'",
+    "object": "relationship:delivered_orders_to_ecommerce_users",
+    "path": "",
+    "reason": "relationship_not_stored"
+   },
+   {
+    "message": "no dataset 'ecommerce_users' in namespace 'GOLDEN'",
+    "object": "relationship:merchants_to_ecommerce_users",
+    "path": "",
+    "reason": "relationship_not_stored"
+   },
+   {
+    "message": "dataset 'ecommerce_orders' declares no fields ['created_date']",
+    "object": "relationship:ecommerce_orders_to_reporting__calendar",
+    "path": "",
+    "reason": "relationship_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:ecommerce_orders__count_orders",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:ecommerce_orders__delivered_orders",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:ecommerce_users__count_users",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:order_items__total_quantity",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:order_items__custom_total_quantity",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:cities__downstream_measure",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:total_revenue",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:count_orders",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '' is outside the measure grammar",
+    "object": "metric:revenue_share_of_all_merchants",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   }
+  ],
+  "message": "dataset.source.table must be a name of letters, digits and _, starting with a letter or _, optionally qualified once as schema.table (got 'select * from `ecommerce`.`users`')"
+ },
+ "body": [
+  "content",
+  "dataSourceId"
+ ],
+ "dataSourceId": "affinity_sql",
+ "governed": {
+  "documents": [],
+  "loss": []
+ },
+ "input": "ossie-0.2-upstream-holistics-ecommerce.yaml",
+ "legacy_metrics": [],
+ "route": "/namespaces/{namespaceId}/import-ossie",
+ "status": 400
+}

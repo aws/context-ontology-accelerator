@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import queue
 import re
@@ -46,12 +47,56 @@ from coa_metric_graph.sparql_parsing import parse_query, query_algebra
 ENDPOINT_ENV = "COA_GRAPH_NEPTUNE_ENDPOINT"
 REGION_ENV = "COA_GRAPH_NEPTUNE_REGION"
 ROW_CAP_ENV = "COA_GRAPH_ROW_CAP"
-DEFAULT_ROW_CAP = 10_000
+DEFAULT_ROW_CAP = 10_001  # one past a full default members read (10,000), which shows there are more
 MAX_ROW_CAP = 100_000
 MAX_BODY_BYTES = 16 * 1024 * 1024
 CHUNK_BYTES = 64 * 1024
 TLS = ssl.create_default_context()
 TIMEOUT_CODES = frozenset({"TimeLimitExceededException"})
+_WHERE = re.compile(r"\bWHERE\s*\{", re.IGNORECASE)
+
+
+def with_query_timeout(text: str, timeout_seconds: float) -> str:
+    """The checked text with Neptune's per-query timeout, so the server stops at the deadline the caller waits for.
+
+    Without it a query the caller has given up on runs on to the cluster's own limit. The hint is the first triple of
+    the outermost WHERE group (where Neptune reads it); a text with no WHERE group is sent as it is.
+    """
+    found = _WHERE.search(text)
+    if found is None:
+        return text
+    millis = max(1, math.ceil(timeout_seconds * 1000))
+    hint = f" <{NEPTUNE_HINTS}Query> <{NEPTUNE_HINTS}queryTimeout> {millis} ."
+    return text[: found.end()] + hint + text[found.end() :]
+
+
+JOIN_ORDER_SETTING = "METRIC_GRAPH_JOIN_ORDER"  # "false", "0" or "no" leaves the join order to Neptune's planner
+
+
+def with_join_order(text: str, *, anchored: bool) -> str:
+    """Add Neptune's joinOrder "Ordered" hint to an anchored read; any other text is unchanged.
+
+    The hint makes the read start from the anchor's constant instead of every member of the class. ``anchored`` is the
+    compiled spec's anchor, carried with the guarded query; the text itself is never searched for one, so a string
+    literal cannot turn the hint on.
+    """
+    found = _WHERE.search(text)
+    if not join_order_on() or not anchored or found is None:
+        return text
+    hint = f' <{NEPTUNE_HINTS}Query> <{NEPTUNE_HINTS}joinOrder> "Ordered" .'
+    return text[: found.end()] + hint + text[found.end() :]
+
+
+_HINT_TRIPLE = re.compile(
+    r"\s*<" + re.escape(NEPTUNE_HINTS) + r"[^>]*>\s*<" + re.escape(NEPTUNE_HINTS) + r"[^>]*>\s*[^\s.]+\s*\."
+)
+
+
+def without_query_hints(text: str) -> str:
+    """The text as an engine without Neptune's hints evaluates it: the hint triples removed, as Neptune reads them."""
+    return _HINT_TRIPLE.sub("", text)
+
+
 RESOURCE_CODES = frozenset({"MemoryLimitExceededException"})
 SERVER_TIMEOUT_MARGIN_MS = 1000
 TIMEOUT_HINT = (URIRef(NEPTUNE_HINTS + "Query"), URIRef(NEPTUNE_HINTS + "queryTimeout"))
@@ -234,11 +279,25 @@ def _outer_triples(text: str) -> list[list[object]]:
     return [row.as_list() for row in first.triples] if first.name == "TriplesBlock" else []
 
 
-def timed(text: str, timeout_ms: int) -> str:
-    """Insert only executor-owned triples at the start of the rechecked query's outer WHERE."""
+def join_order_on() -> bool:
+    """Whether the operator left the joinOrder hint on (``METRIC_GRAPH_JOIN_ORDER``, default on)."""
+    return os.environ.get(JOIN_ORDER_SETTING, "true").strip().lower() not in {"false", "0", "no"}
+
+
+def timed(text: str, timeout_ms: int, *, anchored: bool | None = None, dfe: bool = False) -> str:
+    """Insert only executor-owned triples at the start of the rechecked query's outer WHERE.
+
+    The hints are the server timeout, joinOrder "Ordered" for an anchored read and useDFE for a flat read. ``anchored``
+    and ``dfe`` are the compiled spec's decisions carried with the guarded query; with ``anchored`` left out the text's
+    own anchor shape decides. The hinted text is parsed again and sent only when its outer WHERE starts with exactly
+    these triples, so a hint can never land in an inner group.
+    """
     hints = f"<{TIMEOUT_HINT[0]}> <{TIMEOUT_HINT[1]}> {int(timeout_ms)} ."
-    if needs_join_order(text):
+    ordered = needs_join_order(text) if anchored is None else anchored
+    if ordered and join_order_on():
         hints += f'  <{NEPTUNE_HINTS}Query> <{NEPTUNE_HINTS}joinOrder> "Ordered" .'
+    if dfe:
+        hints += f"  <{NEPTUNE_HINTS}Query> <{NEPTUNE_HINTS}useDFE> true ."
     at = where_group(text)
     hinted = f"{text[: at + 1]} {hints} {text[at + 1 :]}"
     try:
@@ -328,8 +387,11 @@ class NeptuneExecutor:
         return cls(endpoint=endpoint, region=region, row_cap=parsed_row_cap(env.get(ROW_CAP_ENV)))
 
     def select(self, query: GuardedQuery, timeout_seconds: float) -> bytes:
-        """One signed POST of the re-checked guarded text, bounded by the deadline on both sides of the wire."""
-        text = timed(recheck(query), server_timeout_ms(timeout_seconds))
+        """One signed POST of the re-checked guarded text, bounded by the deadline on both sides of the wire.
+
+        Neptune's own timeout is a margin below the client deadline (``server_timeout_ms``), so the engine stops first.
+        """
+        text = timed(recheck(query), server_timeout_ms(timeout_seconds), anchored=query.anchored, dfe=query.dfe)
         url = f"{self.endpoint}/sparql"
         body = urlencode({"query": text}).encode("ascii")
         headers = {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/sparql-results+json"}

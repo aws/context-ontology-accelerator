@@ -22,7 +22,7 @@ const wrapper = ({ children }: { children: React.ReactNode }) => (
     {children}
   </QueryClientProvider>
 );
-const cls = { uri: "https://example.test/Household", label: "Household" };
+const cls = { uri: "https://example.test/Housemate", label: "Housemate" };
 
 const vocabulary = () =>
   renderHook(() => useOntologyVocabulary("ns"), { wrapper }).result;
@@ -45,7 +45,7 @@ describe("ontology vocabulary read failures", () => {
     expect(result.current.classes).toEqual([]);
     client.send.mockImplementation(async (command: unknown) => {
       if (command instanceof ListOntologiesCommand)
-        return { ontologies: [{ ontologyId: "o1", name: "Households" }] };
+        return { ontologies: [{ ontologyId: "o1", name: "Housemates" }] };
       if (command instanceof GetOntologyOverviewCommand)
         return { classes: [cls] };
       throw unexpected(command);

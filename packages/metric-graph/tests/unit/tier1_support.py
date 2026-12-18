@@ -23,7 +23,6 @@ def typed_paths(
     *,
     member_class: bool = True,
     extra: str = "",
-    predicates: tuple[str, ...] = (),
     policy: dict[str, object] | None = None,
     **measures: object,
 ) -> tuple[Path, Path, Path]:
@@ -33,7 +32,7 @@ def typed_paths(
     if raw.pop("allowed_region", False):
         raw["filterable"]["region"] = {**raw["filterable"]["region"], "allowedValues": ["West", "East", "North"]}  # type: ignore[index]
     files = write_fixture(
-        tmp_path, measures=raw, policy=policy or SKU_FUNCTIONAL, extra_predicates=(RDF_TYPE, *predicates),
+        tmp_path, measures=raw, policy=policy or SKU_FUNCTIONAL,
         **({} if member_class else {"member_class": None}),
     )  # fmt: skip
     trig = Path(json.loads(files[1].read_text())["sources"]["fm"]["dataset_path"])

@@ -8,13 +8,15 @@
  * most serious first: the governed metrics it would break, the mapped terms
  * it takes out of structured queries, what it removes, renames and merges,
  * and the terms it adds or changes that structured queries cannot answer.
+ * Its summary also counts the competency questions the draft answers.
  */
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import Checkbox from "@cloudscape-design/components/checkbox";
 import Link from "@cloudscape-design/components/link";
+import LiveRegion from "@cloudscape-design/components/live-region";
 import Modal from "@cloudscape-design/components/modal";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import Spinner from "@cloudscape-design/components/spinner";
@@ -35,6 +37,7 @@ import {
   nextVersionNumber,
 } from "./studio-helpers";
 import { errorSentence, studioMessageText } from "./studio-messages";
+import { StructuredQueriesInfo } from "./StructuredQueriesInfo";
 import "@pages/pages.css";
 
 const SHOWN = 20;
@@ -128,6 +131,49 @@ export function AcceptDialog({
   const [deploy, setDeploy] = useState(defaultDeploy);
   // The version the accept publishes, once the newest one was read.
   const [next, setNext] = useState<number | null>(null);
+  // Accept reads the newest version again: another accept may have taken the
+  // number meanwhile. Then the dialog reads its preview again (a published
+  // version means updating the draft first), names the new number, and the
+  // user confirms it.
+  const [rereading, setRereading] = useState(false);
+  const [moved, setMoved] = useState(false);
+  const [previewRequest, setPreviewRequest] = useState(0);
+  // Bumped when the dialog opens, closes or goes away (the proposal page
+  // closes it by unmounting it): a read answers only the click that sent it.
+  const acceptRun = useRef(0);
+  useEffect(() => {
+    acceptRun.current += 1;
+    setRereading(false);
+    setMoved(false);
+    return () => {
+      acceptRun.current += 1;
+    };
+  }, [visible]);
+
+  async function accept() {
+    const run = ++acceptRun.current;
+    setRereading(true);
+    let latest: number | null = null;
+    try {
+      latest = nextVersionNumber(
+        await listOntologyVersionsPage(apiClient, namespace, { maxResults: 1 }),
+      );
+    } catch {
+      // Unread: the accept goes ahead as the dialog names it.
+    }
+    if (run !== acceptRun.current) return;
+    setRereading(false);
+    if (latest !== null && next !== null && latest !== next) {
+      setNext(latest);
+      // A lower number (the versions were purged) takes no other's number.
+      setMoved(latest > next);
+      setPreviewRequest((n) => n + 1);
+      return;
+    }
+    if (latest !== null) setNext(latest);
+    setMoved(false);
+    onAccept(deploy);
+  }
 
   useEffect(() => {
     if (!visible) return;
@@ -152,7 +198,16 @@ export function AcceptDialog({
     return () => {
       live = false;
     };
-  }, [visible, apiClient, namespace, proposalId, revision, onPreview, t]);
+  }, [
+    visible,
+    apiClient,
+    namespace,
+    proposalId,
+    revision,
+    onPreview,
+    t,
+    previewRequest,
+  ]);
 
   // Best effort: unread, the dialog names the next version without its number.
   useEffect(() => {
@@ -177,6 +232,7 @@ export function AcceptDialog({
 
   const counts = preview ? diffCounts(preview.diff) : null;
   const structured = preview?.structured;
+  const questions = preview?.questions;
   // The added or changed terms that no table mapping backs: the first terms of
   // each group, attributes and relationships of mapped classes first, as the
   // Checks tab lists them, so many new classes cannot hide them.
@@ -213,17 +269,33 @@ export function AcceptDialog({
             </Button>
             <Button
               variant="primary"
-              loading={accepting}
+              loading={accepting || rereading}
               disabled={!preview || preview.rebaseRequired}
-              onClick={() => onAccept(deploy)}
+              onClick={() => void accept()}
             >
-              {t("Accept")}
+              {/* What the header says the accept does. */}
+              {next === null
+                ? t("Accept and publish")
+                : t("Accept and publish as v{version}", { version: next })}
             </Button>
           </SpaceBetween>
         </Box>
       }
     >
       {error && <Alert type="error">{error}</Alert>}
+      {/* Once the preview read again still lets the accept go ahead: a
+          published version asks for an update instead (below). Announced, as
+          the focus stays on the button whose name changed. */}
+      {moved && next !== null && preview && !preview.rebaseRequired && (
+        <Alert type="info">
+          <LiveRegion tagName="span">
+            {t(
+              "Another version took the number while this dialog was open: the accept now publishes v{version}. Choose Accept and publish as v{version} to go on.",
+              { version: next },
+            )}
+          </LiveRegion>
+        </Alert>
+      )}
       {!preview && !error && <Spinner />}
       {preview && counts && (
         <SpaceBetween size="m">
@@ -256,14 +328,42 @@ export function AcceptDialog({
             <Box>
               {preview.baseVersion === null
                 ? t(
-                    "Compared with no version: {added} added, {changed} changed and {removed} removed term(s).",
+                    "Terms compared with no version: {added} added, {changed} changed, {removed} removed.",
                     { ...counts },
                   )
                 : t(
-                    "Compared with v{version}: {added} added, {changed} changed and {removed} removed term(s).",
+                    "Terms compared with v{version}: {added} added, {changed} changed, {removed} removed.",
                     { ...counts, version: preview.baseVersion },
                   )}
             </Box>
+            {/* Answerable: this draft's last check can answer the question
+                or express it, as a draft holds no data rows. */}
+            {questions && questions.total > 0 && (
+              <div>
+                <Box>
+                  {t(
+                    questions.total === 1
+                      ? "{count} of {total} competency question answerable"
+                      : "{count} of {total} competency questions answerable",
+                    {
+                      count: questions.answerable + questions.expressible,
+                      total: questions.total,
+                    },
+                  )}
+                </Box>
+                <Box variant="small" color="text-body-secondary">
+                  {t(
+                    "{answer} can answer, {express} can express with no data, {cannot} can't express yet and {unchecked} not checked on this draft.",
+                    {
+                      answer: questions.answerable,
+                      express: questions.expressible,
+                      cannot: questions.notExpressible,
+                      unchecked: questions.unchecked,
+                    },
+                  )}
+                </Box>
+              </div>
+            )}
           </SpaceBetween>
           {preview.rebaseRequired && (
             <Alert
@@ -351,7 +451,8 @@ export function AcceptDialog({
               <Box variant="h4">
                 {t("Removed from structured queries ({count})", {
                   count: removedCount,
-                })}
+                })}{" "}
+                <StructuredQueriesInfo />
               </Box>
               <ul className="coa-compact-list">
                 {removedTerms.slice(0, SHOWN).map((term) => {
@@ -428,7 +529,8 @@ export function AcceptDialog({
               <Box variant="h4">
                 {t("Not answered by structured queries ({count})", {
                   count: unansweredCount,
-                })}
+                })}{" "}
+                <StructuredQueriesInfo />
               </Box>
               <ul className="coa-compact-list">
                 {unanswered.map((term) => (
@@ -446,9 +548,11 @@ export function AcceptDialog({
               )}
             </div>
           )}
+          {/* Fixed while the accept starts: it runs with the choice it was given. */}
           <DeployImmediatelyCheckbox
             checked={deploy}
             onChange={setDeploy}
+            disabled={rereading || accepting}
             namespace={namespace}
           />
         </SpaceBetween>

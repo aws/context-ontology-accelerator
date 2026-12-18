@@ -13,6 +13,20 @@ import type { AppMessage } from "../../../i18n/appMessages";
 import type { AppTranslate } from "../../../i18n/LocaleProvider";
 import type { StudioFinding, StudioMessage } from "../../../services/studio";
 
+/**
+ * What stands in for a text that an assistant turn's sender or model wrote while the governed metrics were
+ * shown, which the engine withholds from a caller whose grant hides them (`withheld`, `rationaleWithheld`).
+ */
+export const WITHHELD: AppMessage =
+  "Hidden because it may name governed metrics that your role cannot see.";
+
+/**
+ * What structured queries are, as the designer's help defines them; the
+ * Checks, the Accept dialog and the Inspector show it behind an info icon.
+ */
+export const STRUCTURED_QUERIES: AppMessage =
+  "Structured queries answer questions from the source databases: SPARQL queries through the VKG, and questions in plain language that become SQL. They use only the classes mapped to tables, and the attributes and relationships mapped to columns or joins.";
+
 /** Each code's sentence: the engine's English (`studio/messages.py`), with the same placeholders. */
 const SENTENCES: ReadonlyMap<string, AppMessage> = new Map<string, AppMessage>([
   // The lines of a history entry.
@@ -122,6 +136,7 @@ const SENTENCES: ReadonlyMap<string, AppMessage> = new Map<string, AppMessage>([
     "BASE_MAPPING_UNREADABLE",
     "The table mappings of the version the draft was built on could not be read.",
   ],
+  ["RULES_UNCHECKED", "The rules could not be checked."],
   // Why an assistant turn ended early (`messageCode` of its turn_ended event).
   [
     "MESSAGE_BLOCKED",

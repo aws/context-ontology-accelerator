@@ -10,7 +10,9 @@ import os
 import subprocess
 import sys
 from collections import deque
+from collections.abc import Awaitable
 from dataclasses import replace
+from inspect import iscoroutine
 from unittest.mock import patch
 
 import pytest
@@ -24,6 +26,8 @@ from coa_serve.tier3.graph_traverser import GraphEntity
 from coa_serve.tier3.synthesizer import SynthesisResult
 from coa_serve.tier3.vector_retriever import ChunkResult
 from coa_serve.trace import TraceCollector
+
+from .synthesis_timeout import synthesis_timeout
 
 NS = "acme"
 
@@ -509,6 +513,36 @@ class TestResultContract:
 
 @pytest.mark.unit
 class TestAggregateBudgetStop:
+    @pytest.mark.parametrize(
+        ("elapsed_s", "expected_timeout_s"),
+        [pytest.param(10, 24, id="remaining-plus-reserve"), pytest.param(29, 10, id="floor")],
+    )
+    async def test_synthesis_timeout_after_retrieval(self, elapsed_s: int, expected_timeout_s: int) -> None:
+        src = FakeClockSource()
+        retriever = make_retriever(
+            decomposer=FakeDecomposer([SubQuestion(text="q")]),
+            controller=FakeController(on_loop=lambda *_: src.advance(elapsed_s), stops=[StopReason.queue_drained]),
+            synthesizer=FakeSynthesizer(),
+            clock_source=src,
+            budget=AgenticBudgetConfig(time_budget_s=30, synthesis_reserve_s=4),
+        )
+        real_wait_for = asyncio.wait_for
+        synthesis_timeouts: list[float | None] = []
+
+        async def record_synthesis_timeout[T](fut: Awaitable[T], timeout: float | None) -> T:
+            if iscoroutine(fut) and fut.cr_code is AgenticRetriever._synthesize.__code__:
+                synthesis_timeouts.append(timeout)
+            return await real_wait_for(fut, timeout)
+
+        with (
+            patch.object(retriever_module, "_MIN_SYNTHESIS_TIMEOUT_S", 10),
+            patch.object(asyncio, "wait_for", record_synthesis_timeout),
+        ):
+            result = await retriever.resolve("q", NS)
+
+        assert synthesis_timeouts == [expected_timeout_s]
+        assert result.synthesized_answer == "ok"
+
     async def test_time_budget_expiry_ends_loop_and_flags_partial(self):
         src = FakeClockSource()
 
@@ -854,13 +888,6 @@ class _WorkingAnswerScreener:
 _WA = "the grounded working answer"
 
 
-class _HangingSynth:
-    """A synthesizer whose call never returns inside the bounded window."""
-
-    async def synthesize(self, *a, **k):
-        await asyncio.sleep(60)
-
-
 class _AllScreenedOutSynth:
     """Stands in for the synthesizer screening EVERY chunk out: returns its
     no-context sentinel with empty ``prompt_chunks`` / ``graph_entities``, as the
@@ -881,7 +908,7 @@ class TestWorkingAnswerScreening:
     the retrieval guardrail first — fail-closed: a block or a screener error drops
     it. Security is not negotiable regardless of cost."""
 
-    def _retriever(self, *, screener, synthesizer, working_answer=_WA):
+    def _retriever(self, *, screener, synthesizer, working_answer=_WA, budget: AgenticBudgetConfig | None = None):
         def populate(ctx, clock, queue):
             ctx.chunks.append(make_chunk("c1"))
             ctx.set_working_answer("q", working_answer)
@@ -891,7 +918,7 @@ class TestWorkingAnswerScreening:
             controller=FakeController(on_loop=populate, stops=[StopReason.sufficiency_satisfied]),
             decomposer=FakeDecomposer([SubQuestion(text="q")]),
             synthesizer=synthesizer,
-            budget=AgenticBudgetConfig(),
+            budget=budget or AgenticBudgetConfig(),
             clock_source=FakeClockSource(),
             final_semantic_search=False,
             chunk_screener=screener,
@@ -924,18 +951,16 @@ class TestWorkingAnswerScreening:
         assert synth.calls[0]["working_answer"] == ""
 
     async def test_timeout_fallback_uses_the_allowed_working_answer(self):
-        retriever = self._retriever(screener=_WorkingAnswerScreener(), synthesizer=_HangingSynth())
-
-        with patch.object(retriever_module, "_MIN_SYNTHESIS_TIMEOUT_S", 0.05):
+        with synthesis_timeout() as (budget, synth):
+            retriever = self._retriever(screener=_WorkingAnswerScreener(), synthesizer=synth, budget=budget)
             result = await retriever.resolve("q", NS)
 
         assert result.synthesized_answer == _WA
         assert result.supporting_content == ()  # no screened set produced on timeout
 
     async def test_timeout_fallback_drops_the_blocked_working_answer(self):
-        retriever = self._retriever(screener=_WorkingAnswerScreener(blocks=True), synthesizer=_HangingSynth())
-
-        with patch.object(retriever_module, "_MIN_SYNTHESIS_TIMEOUT_S", 0.05):
+        with synthesis_timeout() as (budget, synth):
+            retriever = self._retriever(screener=_WorkingAnswerScreener(blocks=True), synthesizer=synth, budget=budget)
             result = await retriever.resolve("q", NS)
 
         # The blocked working answer must not become the fallback answer.
@@ -969,9 +994,8 @@ class TestWorkingAnswerScreening:
         # With no retrieval guardrail there is nothing to screen, so a synthesis
         # timeout must still cite the gathered context rather than dropping every
         # citation.
-        retriever = self._retriever(screener=None, synthesizer=_HangingSynth())
-
-        with patch.object(retriever_module, "_MIN_SYNTHESIS_TIMEOUT_S", 0.05):
+        with synthesis_timeout() as (budget, synth):
+            retriever = self._retriever(screener=None, synthesizer=synth, budget=budget)
             result = await retriever.resolve("q", NS)
 
         assert result.synthesized_answer == _WA

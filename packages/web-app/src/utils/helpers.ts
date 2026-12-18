@@ -17,12 +17,9 @@ export function validateS3Prefix(value: string, t: AppTranslate): string {
   return "";
 }
 
-/** `date` as local date and time, in `locale` when given (else the browser's). */
-export function formatTimestamp(
-  date: Date | string | undefined,
-  locale?: string,
-): string {
+/** `date` as local date and time, in the browser's format. */
+export function formatTimestamp(date: Date | string | undefined): string {
   if (!date) return "—";
   const d = date instanceof Date ? date : new Date(date);
-  return d.toLocaleString(locale);
+  return d.toLocaleString();
 }

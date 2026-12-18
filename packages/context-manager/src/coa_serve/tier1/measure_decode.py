@@ -11,8 +11,8 @@ The rules run in a fixed order, each before the next can see the data:
 3. duplicates: a group whose row count exceeds its distinct-fact count is
    ``fan_out_detected`` for SUM, AVG, MIN and MAX; for SUM and AVG, so are per-group fact
    counts that add up to more than the total row's (a fact in two groups);
-4. missing values: a NULL-key group means facts without the dimension value, which is
-   ``incomplete_dimension``, never a group;
+4. missing values: a NULL-key group is facts without the dimension value, a group of its own
+   (key ``None``), as SQL ``GROUP BY`` shows it; under a time grain it is ``incomplete_dimension``, as on graph;
 5. values: SUM and the extrema as returned, COUNTs as integers, AVG divided here.
 
 A count cell that is not a non-negative integer is ``malformed_result``, never 0.
@@ -24,13 +24,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import ROUND_HALF_EVEN, Decimal, localcontext
 
-from coa_serve.tier1.measure_sql import CompiledRead
-from coa_serve.tier1.metric_types import ComposeRefusal, MeasureAgg, RefusalReason
+from coa_common.governed_model.aggregates import Aggregate
+
+from coa_serve.tier1.measure_sql import CompiledRead, aggregate_row, value_cell
+from coa_serve.tier1.metric_types import ComposeRefusal, RefusalReason
 
 Row = Mapping[str, object]
 
-_CHECKED = frozenset({MeasureAgg.SUM, MeasureAgg.AVG, MeasureAgg.MIN, MeasureAgg.MAX})
-_CROSS_CHECKED = frozenset({MeasureAgg.SUM, MeasureAgg.AVG})
 _AVG_EXTRA_DIGITS = 6
 
 
@@ -101,51 +101,57 @@ def _avg(row: Row, scale: int | None) -> AvgValue:
     return AvgValue(_divide(total, n, scale), total, n)
 
 
-def _value(compiled: CompiledRead, row: Row) -> object:
+def _value(compiled: CompiledRead, aggregate: Aggregate, row: Row) -> object:
     """The answer cell(s) of one row, null for SUM/AVG/MIN/MAX over no facts."""
-    agg, facts = compiled.agg, _count(row, "fact_count")
-    if agg is MeasureAgg.COUNT:
+    facts = _count(row, "fact_count")
+    if aggregate.counts_facts:
         return facts
-    if agg is MeasureAgg.COUNT_DISTINCT:
+    if aggregate.distinct:
         return _count(row, "distinct_count")
-    if agg is MeasureAgg.AVG:
+    if aggregate.ratio:
         return _avg(row, compiled.scale) if facts else AvgValue(None, None, 0)
     if facts == 0:
         return None
-    return _exact(row.get("sum_value" if agg is MeasureAgg.SUM else f"{agg}_value"))
+    return _exact(row.get(value_cell(aggregate)))
 
 
-# The count cells each aggregate's statement projects and the decoder reads (measure_sql._cells).
-_COUNT_CELLS = {
-    MeasureAgg.COUNT: ("fact_count",),
-    MeasureAgg.COUNT_DISTINCT: ("distinct_count", "fact_count"),
-    MeasureAgg.SUM: ("row_count", "fact_count"),
-    MeasureAgg.AVG: ("value_count", "row_count", "fact_count"),
-    MeasureAgg.MIN: ("row_count", "fact_count"),
-    MeasureAgg.MAX: ("row_count", "fact_count"),
-}
+def _reads_value(aggregate: Aggregate) -> bool:
+    return "row_count" in count_cells(aggregate)
 
 
-def _check_counts(agg: MeasureAgg, rows: Sequence[Row]) -> None:
+def count_cells(aggregate: Aggregate) -> tuple[str, ...]:
+    """The count cells an aggregate's statement projects and the decoder reads (measure_sql.aggregate_cells)."""
+    if aggregate.counts_facts:
+        return ("fact_count",)
+    if aggregate.distinct:
+        return ("distinct_count", "fact_count")
+    return ("value_count", "row_count", "fact_count") if aggregate.ratio else ("row_count", "fact_count")
+
+
+def _check_counts(aggregate: Aggregate, rows: Sequence[Row]) -> None:
     """Every projected count cell of every row, the total row included, is a non-negative integer."""
+    cells = count_cells(aggregate)
     for row in rows:
-        for cell in _COUNT_CELLS[agg]:
+        for cell in cells:
             _count(row, cell)
 
 
-def _duplicated(compiled: CompiledRead, row: Row) -> bool:
-    return compiled.agg in _CHECKED and _count(row, "row_count") != _count(row, "fact_count")
+def _duplicated(aggregate: Aggregate, row: Row) -> bool:
+    """A value read whose rows outnumber its facts reached a fact twice."""
+    return _reads_value(aggregate) and _count(row, "row_count") != _count(row, "fact_count")
 
 
-def _decode_ungrouped(compiled: CompiledRead, rows: Sequence[Row]) -> MetricAnswer | ComposeRefusal:
+def _decode_ungrouped(
+    compiled: CompiledRead, aggregate: Aggregate, rows: Sequence[Row]
+) -> MetricAnswer | ComposeRefusal:
     if len(rows) > 1:
         raise _Malformed(f"{len(rows)} rows for an ungrouped read")
     if not rows:
-        return MetricAnswer(value=_value(compiled, {"fact_count": 0, "value_count": 0, "distinct_count": 0}))
+        return MetricAnswer(value=_value(compiled, aggregate, {"fact_count": 0, "value_count": 0, "distinct_count": 0}))
     row = rows[0]
-    if _count(row, "fact_count") and _duplicated(compiled, row):
+    if _count(row, "fact_count") and _duplicated(aggregate, row):
         return ComposeRefusal(RefusalReason.FAN_OUT_DETECTED, "a fact was reached more than once")
-    return MetricAnswer(value=_value(compiled, row))
+    return MetricAnswer(value=_value(compiled, aggregate, row))
 
 
 def _split_total(rows: Sequence[Row]) -> tuple[Row | None, list[Row]]:
@@ -156,38 +162,40 @@ def _split_total(rows: Sequence[Row]) -> tuple[Row | None, list[Row]]:
     return (totals[0] if totals else None), [r for r in rows if r.get("is_total") == 0]
 
 
-def _grouped_refusal(compiled: CompiledRead, total: Row | None, groups: list[Row]) -> ComposeRefusal | None:
-    """Overflow, then duplicates, then missing values; None when the groups can be answered."""
-    if sum(1 for g in groups if g.get("group_key") is not None) > compiled.max_groups:
+def _grouped_refusal(
+    compiled: CompiledRead, aggregate: Aggregate, total: Row | None, groups: list[Row]
+) -> ComposeRefusal | None:
+    """Overflow, then a time grain's NULL key, then duplicates; None when the groups can be answered."""
+    if len(groups) > compiled.max_groups:  # the NULL-key group is a group, and the LIMIT counts it
         return ComposeRefusal(RefusalReason.ROW_LIMIT, f"more than {compiled.max_groups} groups")
+    if compiled.grain is not None and any(g.get("group_key") is None for g in groups):  # as graph refuses it
+        return ComposeRefusal(RefusalReason.INCOMPLETE_DIMENSION, "some facts have no time value for the grain")
     facts = [_count(g, "fact_count") for g in groups]
-    if any(_duplicated(compiled, g) for g in groups):
+    if any(_duplicated(aggregate, g) for g in groups):
         return ComposeRefusal(RefusalReason.FAN_OUT_DETECTED, "a fact was reached more than once in a group")
     overall = _count(total, "fact_count") if total is not None else sum(facts)
-    if compiled.agg in _CROSS_CHECKED and sum(facts) > overall:
+    if _reads_value(aggregate) and aggregate.summed and sum(facts) > overall:
         return ComposeRefusal(RefusalReason.FAN_OUT_DETECTED, f"groups hold {sum(facts)} facts of {overall}")
-    if any(g.get("group_key") is None for g in groups):
-        return ComposeRefusal(RefusalReason.INCOMPLETE_DIMENSION, "some facts have no value for the dimension")
     return None
 
 
-def _decode_grouped(compiled: CompiledRead, rows: Sequence[Row]) -> MetricAnswer | ComposeRefusal:
+def _decode_grouped(compiled: CompiledRead, aggregate: Aggregate, rows: Sequence[Row]) -> MetricAnswer | ComposeRefusal:
     total, groups = _split_total(rows)
     if not groups:
         if total is not None and _count(total, "fact_count"):
             raise _Malformed("facts with no group rows")
         return MetricAnswer(groups=())
-    refusal = _grouped_refusal(compiled, total, groups)
+    refusal = _grouped_refusal(compiled, aggregate, total, groups)
     if refusal is not None:
         return refusal
-    return MetricAnswer(groups=tuple(GroupValue(g["group_key"], _value(compiled, g)) for g in groups))
+    return MetricAnswer(groups=tuple(GroupValue(g["group_key"], _value(compiled, aggregate, g)) for g in groups))
 
 
 def _decode_member_counts(compiled: CompiledRead, rows: Sequence[Row]) -> MetricAnswer | ComposeRefusal:
     """Distinct members, ungrouped or grouped; grouped counts must cover the cohort.
 
     A single-valued dimension's keyed groups must add up to the ungrouped total of the same
-    statement; a NULL-key group (members without a value) never counts as a group. A declared
+    statement, the NULL-key group (members without a value) included. A declared
     multi-valued dimension counts a member in each of its groups and reports the overlap.
     """
     if not compiled.grouped:
@@ -195,8 +203,7 @@ def _decode_member_counts(compiled: CompiledRead, rows: Sequence[Row]) -> Metric
             raise _Malformed(f"{len(rows)} rows for an ungrouped read")
         return MetricAnswer(value=_count(rows[0], "member_count") if rows else 0)
     total, groups = _split_total(rows)
-    keyed = [g for g in groups if g.get("group_key") is not None]
-    if len(keyed) > compiled.max_groups:
+    if len(groups) > compiled.max_groups:
         return ComposeRefusal(RefusalReason.ROW_LIMIT, f"more than {compiled.max_groups} groups")
     members = _count(total, "member_count") if total is not None else 0
     counts = [_count(g, "member_count") for g in groups]
@@ -204,8 +211,8 @@ def _decode_member_counts(compiled: CompiledRead, rows: Sequence[Row]) -> Metric
         if members:
             raise _Malformed("members with no group rows")
         return MetricAnswer(groups=())
-    covered = sum(_count(g, "member_count") for g in keyed)
-    if len(keyed) < len(groups) or (not compiled.overlap and covered != members):
+    covered = sum(counts)
+    if not compiled.overlap and covered != members:
         return ComposeRefusal(RefusalReason.INCOMPLETE_DIMENSION, f"groups hold {covered} of {members} members")
     values = tuple(GroupValue(g["group_key"], n) for g, n in zip(groups, counts, strict=True))
     return MetricAnswer(groups=values, overlap=compiled.overlap)
@@ -218,7 +225,9 @@ def decode_rows(compiled: CompiledRead, rows: Sequence[Row]) -> MetricAnswer | C
             return _decode_member_counts(compiled, rows)
         if compiled.as_of and rows and rows[0].get("as_of") is None:
             rows = []  # only undated snapshots: there is no as-of point, so no facts
-        _check_counts(compiled.agg, rows)
-        return _decode_grouped(compiled, rows) if compiled.grouped else _decode_ungrouped(compiled, rows)
+        aggregate = aggregate_row(compiled.agg)
+        _check_counts(aggregate, rows)
+        decode = _decode_grouped if compiled.grouped else _decode_ungrouped
+        return decode(compiled, aggregate, rows)
     except _Malformed as err:
         return ComposeRefusal(RefusalReason.MALFORMED_RESULT, str(err))

@@ -734,3 +734,75 @@ describe("RationalePanel", () => {
     });
   });
 });
+
+describe("RationalePanel — rule names", () => {
+  function panelWithRuleStep(detail: Record<string, unknown>) {
+    const message: ChatMessage = {
+      id: "msg-rules",
+      role: "assistant",
+      content: "No.",
+      timestamp: new Date("2026-01-01T12:00:00Z"),
+      response: {
+        requestId: "req-rules",
+        result: {
+          tier: 3,
+          confidence: { score: 0.9, rationale: "ok" },
+          trace: [
+            {
+              step: "shacl_validate",
+              status: "success",
+              durationMs: 12,
+              toolUsed: "pyshacl",
+              detail,
+            },
+          ],
+        },
+      },
+    };
+    return renderPanel({ message });
+  }
+
+  it("names each rule the answer was checked against and which one flagged it", () => {
+    panelWithRuleStep({
+      instancesValidated: 28,
+      source: "tier3-graph",
+      violationCount: 1,
+      violationsByGroup: [
+        {
+          shape: "shacl_rules:cross-field rule",
+          component: "SPARQLConstraintComponent",
+          rowCount: 1,
+          rule: "Permitted use must match trust tuition permission",
+        },
+      ],
+      rulesApplied: [
+        {
+          name: "Permitted use must match trust tuition permission",
+          result: "violated",
+        },
+        {
+          name: "Trust cannot both exclude and permit tuition",
+          result: "passed",
+        },
+      ],
+    });
+    expect(screen.getByText("Rules checked:")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Permitted use must match trust tuition permission — 1 instance flagged",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Trust cannot both exclude and permit tuition — passed"),
+    ).toBeInTheDocument();
+  });
+
+  it("shows no rule list for a trace that names no rules", () => {
+    panelWithRuleStep({
+      instancesValidated: 28,
+      violationCount: 0,
+      rulesChecked: 2,
+    });
+    expect(screen.queryByText("Rules checked:")).not.toBeInTheDocument();
+  });
+});

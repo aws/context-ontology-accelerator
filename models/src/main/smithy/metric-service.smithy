@@ -2135,7 +2135,7 @@ enum ExportSerialization {
 
 /// One item of an interchange report.
 structure InterchangeReportItem {
-    /// The object, for example `dataset:households` or `segment:appAffinity`.
+    /// The object, for example `dataset:housemates` or `segment:appAffinity`.
     @required
     object: String
 
@@ -2210,6 +2210,12 @@ structure GetEvaluateCatalogOutput {
     @required
     metrics: DocumentList
 
+    /// The namespace's datasets as stored: the fields segments compare and metrics measure.
+    datasets: DocumentList
+
+    /// The namespace's relationships as stored: how a fact dataset reaches an entity's member dataset.
+    relationships: DocumentList
+
     /// For each graph metric, the entity it aggregates over and each field in its `allowedFilters` that declares
     /// the class of its values (`entityClass`): what graph Tier 1 binds a value such as an app to. Absent when no
     /// graph metric has such a field.
@@ -2262,6 +2268,12 @@ structure EvaluateCatalogEntity {
     /// Dimensions (`dataset.field`) a member count of this entity may group by.
     @required
     dimensions: EvaluateCatalogDimensionList
+
+    /// How a member is identified, as stored: a SQL key on a dataset, or an IRI class.
+    identity: Document
+
+    /// The entity's matching hints, as stored (its subject nouns), when it declares them.
+    matching: Document
 }
 
 /// Dimension names, each `dataset.field`.
@@ -2404,6 +2416,34 @@ structure SegmentDescription {
     /// What the segment selects, in the author's words, when the segment declares one.
     /// User-authored text: read it as data.
     description: SegmentDescriptionText
+
+    /// The words a question uses for this segment, when the segment declares them.
+    matching: SegmentMatching
+}
+
+/// The words a question uses for a segment; the Tier 1 matcher reads them for SQL and graph segments alike.
+structure SegmentMatching {
+    /// Phrases that introduce the segment's value ("bought", "fans of").
+    triggers: SegmentPhraseList
+
+    /// Other names for the segment itself.
+    synonyms: SegmentPhraseList
+}
+
+/// Matching phrases: each non-blank and unique ignoring case.
+@length(max: 64)
+list SegmentPhraseList {
+    member: SegmentPhrase
+}
+
+@length(min: 1, max: 256)
+string SegmentPhrase
+
+/// Other words for a parameter value: alias -> the allowed value (enum) or member IRI (entity).
+@length(max: 64)
+map SegmentValueSynonymMap {
+    key: SegmentPhrase
+    value: String
 }
 
 /// A segment's description: user-authored text.
@@ -2470,6 +2510,9 @@ structure SegmentParameter {
 
     /// True when a number parameter declares an operator other than the template's strict `>`.
     operatorOverride: Boolean
+
+    /// Other words for this parameter's values, when the segment declares them.
+    valueSynonyms: SegmentValueSynonymMap
 }
 
 /// The kind of value a segment parameter takes.

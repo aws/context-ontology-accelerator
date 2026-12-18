@@ -2,7 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import React from "react";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import createWrapper from "@cloudscape-design/components/test-utils/dom";
 import { afterEach, describe, it, expect, vi, beforeEach } from "vitest";
@@ -140,10 +147,56 @@ describe("AcceptDialog", () => {
     ).toBeTruthy();
     expect(
       screen.getByText(
-        "Compared with v1: 0 added, 0 changed and 0 removed term(s).",
+        "Terms compared with v1: 0 added, 0 changed, 0 removed.",
       ),
     ).toBeTruthy();
     expect(screen.queryByText(/Accept revision/)).toBeNull();
+    // Its button says what the header says.
+    expect(
+      screen.getByRole("button", { name: "Accept and publish as v2" }),
+    ).toBeTruthy();
+  });
+
+  it("counts the competency questions this draft can answer or express", async () => {
+    studio.getStudioAcceptPreview.mockResolvedValue(
+      preview({
+        questions: {
+          total: 5,
+          answerable: 1,
+          expressible: 1,
+          notExpressible: 1,
+          unchecked: 2,
+        },
+      }),
+    );
+    renderDialog();
+    expect(
+      await screen.findByText("2 of 5 competency questions answerable"),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(
+        "1 can answer, 1 can express with no data, 1 can't express yet and 2 not checked on this draft.",
+      ),
+    ).toBeTruthy();
+  });
+
+  it.each([
+    [
+      "no question",
+      {
+        total: 0,
+        answerable: 0,
+        expressible: 0,
+        notExpressible: 0,
+        unchecked: 0,
+      },
+    ],
+    ["an engine that does not count them", undefined],
+  ])("says nothing of competency questions with %s", async (_, questions) => {
+    studio.getStudioAcceptPreview.mockResolvedValue(preview({ questions }));
+    renderDialog();
+    await screen.findByText("Draft revision 2");
+    expect(screen.queryByText(/competency question/)).toBeNull();
   });
 
   it("numbers on from the newest version, also one that failed or was retired", async () => {
@@ -174,6 +227,9 @@ describe("AcceptDialog", () => {
     expect(
       screen.getByRole("dialog", { name: "Publish as the next version" }),
     ).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "Accept and publish" }),
+    ).toBeTruthy();
   });
 
   it("publishes the first version, or the first of a new history, from the proposal's changes alone", async () => {
@@ -192,7 +248,7 @@ describe("AcceptDialog", () => {
     ).toBeTruthy();
     expect(
       screen.getByText(
-        "Compared with no version: 0 added, 0 changed and 0 removed term(s).",
+        "Terms compared with no version: 0 added, 0 changed, 0 removed.",
       ),
     ).toBeTruthy();
   });
@@ -231,6 +287,12 @@ describe("AcceptDialog", () => {
     ].map((title) => text.indexOf(title));
     expect(order.every((at) => at >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
+    // Both structured-query headings say what structured queries are.
+    expect(
+      within(screen.getByRole("dialog")).getAllByRole("button", {
+        name: "What structured queries are",
+      }),
+    ).toHaveLength(2);
   });
 
   it("says that breaking metrics the caller's grant leaves out exist, without naming them", async () => {
@@ -320,8 +382,120 @@ describe("AcceptDialog", () => {
     // A click on the rest of the description still turns it over.
     fireEvent.click(screen.getByText(/^Deploys the new version/));
     expect(deploy).not.toBeChecked();
-    fireEvent.click(screen.getByRole("button", { name: "Accept" }));
-    expect(onAccept).toHaveBeenCalledWith(false);
+    fireEvent.click(
+      screen.getByRole("button", { name: /^Accept and publish/ }),
+    );
+    await waitFor(() => expect(onAccept).toHaveBeenCalledWith(false));
+  });
+
+  /** The versions after another accept reserved v2 and failed: v1 is still Latest. */
+  const V2_FAILED = {
+    versions: [
+      { version: 2, status: "FAILED", ontologyId: "o", source: "PROPOSAL" },
+      { version: 1, status: "PUBLISHED", ontologyId: "o", source: "PROPOSAL" },
+    ],
+    activeVersion: 1,
+  };
+
+  it("reads the newest version again on Accept, and asks again when another took the number", async () => {
+    const onAccept = vi.fn();
+    renderDialog(onAccept);
+    const button = await screen.findByRole("button", {
+      name: "Accept and publish as v2",
+    });
+    engine.listOntologyVersionsPage.mockResolvedValue(V2_FAILED);
+    fireEvent.click(button);
+    expect(
+      await screen.findByText(
+        "Another version took the number while this dialog was open: the accept now publishes v3. Choose Accept and publish as v3 to go on.",
+      ),
+    ).toBeTruthy();
+    expect(screen.getByRole("dialog", { name: "Publish as v3" })).toBeTruthy();
+    // It read the preview again: still built on Latest, so the accept can go ahead.
+    expect(studio.getStudioAcceptPreview).toHaveBeenCalledTimes(2);
+    expect(onAccept).not.toHaveBeenCalled();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Accept and publish as v3" }),
+    );
+    await waitFor(() => expect(onAccept).toHaveBeenCalledWith(true));
+    expect(engine.listOntologyVersionsPage).toHaveBeenCalledTimes(3);
+  });
+
+  it("asks for an update, not a new number, when another accept published the version", async () => {
+    const onAccept = vi.fn();
+    renderDialog(onAccept);
+    const button = await screen.findByRole("button", {
+      name: "Accept and publish as v2",
+    });
+    engine.listOntologyVersionsPage.mockResolvedValue(versions(2, 1));
+    studio.getStudioAcceptPreview.mockResolvedValue(
+      preview({ rebaseRequired: true, headVersion: 2 }),
+    );
+    fireEvent.click(button);
+    expect(
+      await screen.findByText("Update to the latest version first"),
+    ).toBeTruthy();
+    expect(screen.queryByText(/^Another version took the number/)).toBeNull();
+    expect(
+      (
+        screen.getByRole("button", {
+          name: "Accept and publish as v3",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+    expect(onAccept).not.toHaveBeenCalled();
+  });
+
+  it("starts no accept from a click the dialog went away from", async () => {
+    // The proposal page closes the dialog by unmounting it.
+    const onAccept = vi.fn();
+    const { unmount } = renderDialog(onAccept);
+    const button = await screen.findByRole("button", {
+      name: "Accept and publish as v2",
+    });
+    let answer: (v: unknown) => void = () => undefined;
+    engine.listOntologyVersionsPage.mockReturnValue(
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+    );
+    fireEvent.click(button);
+    // The choice is fixed while the accept starts.
+    expect(
+      screen.getByRole("checkbox", { name: "Deploy immediately" }),
+    ).toBeDisabled();
+    unmount();
+    await act(async () => answer(versions(1)));
+    expect(onAccept).not.toHaveBeenCalled();
+  });
+
+  it("takes no lower number for another's: it reads the preview again and waits", async () => {
+    const onAccept = vi.fn();
+    renderDialog(onAccept);
+    const button = await screen.findByRole("button", {
+      name: "Accept and publish as v2",
+    });
+    // The versions were purged meanwhile.
+    engine.listOntologyVersionsPage.mockResolvedValue(versions());
+    fireEvent.click(button);
+    expect(
+      await screen.findByRole("button", { name: "Accept and publish as v1" }),
+    ).toBeTruthy();
+    expect(screen.queryByText(/^Another version took the number/)).toBeNull();
+    expect(onAccept).not.toHaveBeenCalled();
+  });
+
+  it("accepts as named when the newest version cannot be read again", async () => {
+    const onAccept = vi.fn();
+    renderDialog(onAccept);
+    const button = await screen.findByRole("button", {
+      name: "Accept and publish as v2",
+    });
+    engine.listOntologyVersionsPage.mockRejectedValue(
+      new Error("Service Unavailable"),
+    );
+    fireEvent.click(button);
+    await waitFor(() => expect(onAccept).toHaveBeenCalledWith(true));
   });
 
   it("counts the terms past the first 20", async () => {

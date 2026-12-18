@@ -79,7 +79,7 @@ vi.mock("../api-hooks/use-graph-metric", () => ({
 const GRAPH = {
   segmentId: "seg-1",
   name: "appAffinity",
-  scope: { entityId: "household" },
+  scope: { entityId: "housemate" },
   parameters: [],
   body: { sparql: { text: "?member ?p ?o" } },
 };
@@ -190,7 +190,7 @@ describe("metric listings in a mixed namespace", () => {
           {
             segmentId: "hidden",
             name: "hidden_graph",
-            scope: { entityId: "household" },
+            scope: { entityId: "housemate" },
             bodyKind: "sparql",
           },
         ],

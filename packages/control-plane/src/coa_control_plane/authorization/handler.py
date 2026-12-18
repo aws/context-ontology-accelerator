@@ -614,9 +614,8 @@ _PATH_MAPPING: dict[str, dict[str, tuple[str, str]]] = {
         "POST": ("manageMetric", "Metric"),
     },
     # OSI export is a full dump of every metric definition (SQL expressions and
-    # source tables), and import-job status reports on authoring that names them;
-    # the OSSIE, COA-native and metric-records exports below dump definitions too.
-    # All of them need source-schema visibility, not just readMetric — a schema-blind
+    # source tables), and import-job status reports on authoring that names them.
+    # Both need source-schema visibility, not just readMetric — a schema-blind
     # data-analyst is denied them (ADR: decompose-viewnamespace-schema-visibility).
     "/namespaces/{namespaceId}/import-jobs/{jobId}": {
         "GET": ("viewSource", "Metric"),
@@ -743,12 +742,16 @@ _PATH_MAPPING: dict[str, dict[str, tuple[str, str]]] = {
     # ── Ontology designer checks, queries and questions ────────────────
     # Checks and queries only read, but what they read is the draft's ontology: the
     # query console is an ontology tool, so both are viewOntology, as is listing the
-    # competency questions. Saving, deleting and checking a question are manageOntology.
+    # competency questions. Saving, deleting, checking and suggesting questions are manageOntology:
+    # a check and a suggestion are assistant turns, as a message is.
     "/namespaces/{namespaceId}/proposals/{proposalId}/studio/checks": {"GET": ("viewOntology", "OntologyProposal")},
     "/namespaces/{namespaceId}/proposals/{proposalId}/studio/queries": {
         "POST": ("viewOntology", "OntologyProposal"),
     },
     "/namespaces/{namespaceId}/proposals/{proposalId}/studio/questions/{questionId}/check": {
+        "POST": ("manageOntology", "OntologyProposal"),
+    },
+    "/namespaces/{namespaceId}/proposals/{proposalId}/studio/question-suggestions": {
         "POST": ("manageOntology", "OntologyProposal"),
     },
     "/namespaces/{namespaceId}/studio/questions": {"GET": ("viewOntology", "Ontology")},

@@ -27,6 +27,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import boto3
 
+from coa_sources.database.progress import PhaseProgress
+
 from .dialects import (
     MAX_ENUM_DISTINCT,
     MIN_REPETITION_FACTOR,
@@ -176,7 +178,9 @@ class AthenaSampler:
             return {}
 
         out: dict[str, dict[str, list[str]]] = {}
+        sampled = 0
         workers = max_workers or ATHENA_SAMPLING_CONCURRENCY
+        progress = PhaseProgress(logger, "Enum sampling", len(tasks))
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {
                 pool.submit(self._sample_one_guarded, database, tname, col, max_distinct): (tname, col)
@@ -184,8 +188,11 @@ class AthenaSampler:
             }
             for future in as_completed(futures):
                 tname, col, values = future.result()
+                progress.advance()
                 if values:
+                    sampled += 1
                     out.setdefault(tname, {})[col] = values
+        logger.info("Enum sampling done: columns=%d sampled=%d elapsed_s=%s", len(tasks), sampled, progress.elapsed_s)
         return out
 
     def _sample_one_guarded(self, database: str, table: str, col: str, max_distinct: int) -> tuple[str, str, list[str]]:

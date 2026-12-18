@@ -285,6 +285,7 @@ class LLMClient(Protocol):
         guardrail_id: str | None = None,
         max_tokens: int = 4096,
         temperature: float | None = None,
+        top_p: float | None = None,
         guard_content: str | None = None,
         model_id: str | None = None,
         effort: str | None = None,
@@ -293,6 +294,10 @@ class LLMClient(Protocol):
         cache_prompt: bool = False,
     ) -> ConverseResult:
         """Call Bedrock Converse API. Returns ConverseResult with text and guardrail status.
+
+        ``top_p`` is an optional nucleus-sampling cutoff. A caller that needs the same answer for the same input
+        (the Tier 1 matcher) sends ``top_p=0`` with ``temperature=0``: where the model rejects ``temperature`` it is
+        dropped and ``top_p`` is the sampling constraint that is left. A model that rejects ``top_p`` runs without it.
 
         ``guard_content`` is the user-supplied text to tag for guardrail
         evaluation (prompt-injection scoping); when set, only that segment is

@@ -121,3 +121,11 @@
 .coa-query-text-invalid {
   border-color: var(--color-border-status-error-j8acpp, #db0000);
 }
+
+/* A line of the Checks tab (ChecksPanel): its status icon, the only coloured
+   part, then its text, which wraps beside the icon. The icon keeps the space
+   after it that Cloudscape gives it. */
+.coa-status-line {
+  display: flex;
+  align-items: flex-start;
+}

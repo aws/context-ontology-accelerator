@@ -40,7 +40,7 @@ pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("neptune")]
 SEGMENTS = "/namespaces/{namespaceId}/segments"
 BIG = "Orders over 100, by amount."
 TIERED = "Orders at or above the chosen floor."
-FANS = "Households with a streamflix app affinity."
+FANS = "Housemates with a streamflix app affinity."
 SQL_SEGMENTS = [
     {
         "kind": "segment",
@@ -83,7 +83,7 @@ GRAPH_SEGMENT = {
     "document": {
         "name": "streamflix_fans",
         "description": FANS,
-        "scope": {"entityId": "household"},
+        "scope": {"entityId": "housemate"},
         "absence": "no_row_or_edge",
         "body": {
             "sparql": {
@@ -220,19 +220,18 @@ def test_a_description_changes_no_sparql_executed_and_no_answer(tmp_path: Path) 
     files = {"metrics": "segments.yaml", "sources": "sources.json", "measures": "measures.json"}
     (folder / "manifest.json").write_text(json.dumps({"namespaces": {"N1": files}}))
     twin = _undescribed(GRAPH_SEGMENT, "streamflix_twin")
-    assert (
-        console._send(
-            "POST", "/namespaces/{namespaceId}/import-metrics?documentFormat=governed-documents", console.BODY
-        )[0]
-        == 200
-    )
+    # the console body's own segment reads like streamflix_fans, so only its dataset and entity are imported first
+    setup = {**console.BODY, "documents": [d for d in console.BODY["documents"] if d["kind"] != "segment"]}
+    governed_import = "/namespaces/{namespaceId}/import-metrics?documentFormat=governed-documents"
+    imported = console._send("POST", governed_import, setup)
+    assert imported[0] == 200, imported
     body = {"dataSourceId": console.SOURCE["sourceId"], "documents": [GRAPH_SEGMENT, twin], "loss": []}
     imported = console._send("POST", "/namespaces/{namespaceId}/import-metrics?documentFormat=governed-documents", body)
     assert imported[0] == 200, imported
     env = {"COA_LOCAL_DEMO": "1", "COA_DEMO_GRAPH_CATALOG": str(folder / "manifest.json")}
     answers = []
     for name in ("streamflix_fans", "streamflix_twin"):
-        request = {"entity": "household", "segments": [{"segment": name}], "read": "members", "maxMembers": 40}
+        request = {"entity": "housemate", "segments": [{"segment": name}], "read": "members", "maxMembers": 40}
         status, answer = console._send("POST", "/namespaces/{namespaceId}/evaluate-metrics", request, env)
         answers.append((status, answer))
     assert answers[0] == answers[1]

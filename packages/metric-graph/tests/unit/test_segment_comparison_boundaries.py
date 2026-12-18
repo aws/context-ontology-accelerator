@@ -3,7 +3,7 @@
 """A segment's declared comparison is honoured exactly at its boundaries.
 
 The affinity template's strict > excludes a score exactly at the threshold and a stored 0 under minScore 0; absence
-means no score edge, so a household with no score never qualifies; the >= segment includes the threshold itself.
+means no score edge, so a housemate with no score never qualifies; the >= segment includes the threshold itself.
 Fixture (measure_support FM): jazz scores C1 0.9 (i1) and 0.6 (i2), C2 0.8 (i3); added here: C3 jazz 0, C4 a jazz
 affinity with no score.
 """

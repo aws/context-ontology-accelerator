@@ -10,7 +10,7 @@ fallback (typos/plurals; confidence < 1.0) when exact matching misses.
 Loads metric definitions from Neptune at startup. Freshness comes from
 per-namespace reads: a namespace whose cache is older than LOOKUP_TTL_S is read
 again on its next question, and a miss reads it unless it was read within the
-TTL. The hourly full refresh (REFRESH_INTERVAL_S) re-reads every namespace and
+TTL. The full refresh (REFRESH_INTERVAL_S) re-reads every namespace and
 replaces its cached metrics, except a namespace whose newer read has already landed.
 """
 
@@ -39,7 +39,8 @@ from coa_common.governed_model.store import EnvelopeStore
 from coa_common.sql_safety import select_tier1_sql_expression
 
 from coa_serve.query_utils import get_graph_uri_template, is_unspaced_script_letter, iter_word_tokens
-from coa_serve.tier1._legacy_placeholders import live_placeholder_matches, replace_placeholder_matches
+from coa_serve.tier1._legacy_placeholders import PLACEHOLDER_RE, live_placeholder_matches, replace_placeholder_matches
+from coa_serve.tier1.metric_types import QUERY_LANGUAGE_SPARQL, QUERY_LANGUAGE_SQL
 from coa_serve.tier1.metric_types import (
     DeclinedMetricContext as DeclinedMetricContext,
 )
@@ -57,6 +58,8 @@ from coa_serve.tier1.metric_types import (
 )
 from coa_serve.tier1.stopwords import RESIDUAL_STOP_WORDS, SAFE_PARTICLE_RUNS
 
+from ..timeouts import METRIC_INLINE_READ_TIMEOUT_S
+
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
@@ -65,13 +68,11 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger(__name__)
 
-# Which definitions a caller may read: a match leaves out every other one, as if it did not exist.
+# Which definitions a caller may read (V1): a match leaves out every other one, as if it did not exist.
 Permitted = Callable[[MetricDefinition], bool]
 
 
-def _permitted_patterns(
-    entries: list[tuple[Any, MetricDefinition]], permitted: Permitted | None
-) -> list[tuple[Any, MetricDefinition]]:
+def _permitted_patterns(entries: list[tuple[Any, MetricDefinition]], permitted: Permitted | None) -> list:
     """The (pattern, definition) entries whose definition ``permitted`` accepts (all of them without one)."""
     return entries if permitted is None else [(p, d) for p, d in entries if permitted(d)]
 
@@ -102,7 +103,7 @@ _DEFAULT_LOOKUP_TTL_S = 300.0
 _LOOKUP_TTL_RANGE_S = (1.0, 3600.0)
 # A request waits at most this long for a namespace read; a slower read finishes in
 # the background and the request is answered from the cache.
-_INLINE_READ_TIMEOUT_S = 2.0
+_INLINE_READ_TIMEOUT_S = METRIC_INLINE_READ_TIMEOUT_S
 
 
 def _ignored_setting(name: str, raw: str, default: float) -> float:
@@ -186,6 +187,9 @@ REFRESH_INTERVAL_S = refresh_interval_s()
 _METRIC_QUERY_MAX_RESULTS = 5000
 """Max metrics fetched per Neptune refresh (MVP volume assumption)."""
 
+# Preserve the existing ASCII grammar import used by callers and its regression tests.
+_PLACEHOLDER_RE = PLACEHOLDER_RE
+
 
 def _fold(text: str) -> str:
     """NFKC-normalize and lowercase ``text`` for metric-index matching.
@@ -222,6 +226,13 @@ def _matching_spans(
     return [match.span() for match in pattern.finditer(query_lower)]
 
 
+def _sparql_expression(dialects: Any) -> str:
+    """A SPARQL metric's query: its one stored entry's text (the write path keeps exactly one), or ``""``."""
+    if not isinstance(dialects, list) or not dialects or not isinstance(dialects[0], dict):
+        return ""
+    return str(dialects[0].get("expression") or "")
+
+
 def _nonempty_metric_targets(defn: MetricDefinition) -> tuple[str, ...]:
     """Keep the existing name/synonym order while skipping empty targets."""
     return tuple(target for target in (defn.name, *defn.synonyms) if target)
@@ -229,6 +240,17 @@ def _nonempty_metric_targets(defn: MetricDefinition) -> tuple[str, ...]:
 
 def declared_dimensions(sql_template: str, declared: list[str] | None = None) -> list[str]:
     """Return a metric's declared dimensions, derived from its template placeholders.
+
+    ``substitute_dimensions`` only binds a placeholder whose name is in the
+    metric's declared ``dimensions`` — but nothing in the product populates that
+    list: the CreateMetric/UpdateMetric contract has no dimensions field, the
+    Neptune publisher writes none, and ``_bindings_to_seed`` never reads any. So
+    every API-authored parameterized template (``WHERE region = {region}``)
+    resolved with ``allowed == []`` and failed closed on BOTH branches — with no
+    value ("requires dimensions with no values") and with one ("not a declared
+    dimension") — making parameterized Tier-1 metrics unreachable, while the
+    orchestrator fell through to Tier-2/3 and answered the caller's filtered
+    question with the UNFILTERED figure.
 
     The placeholders ARE the declaration: a metric author who writes ``{region}``
     in the template has declared a ``region`` dimension. Derive the list from the
@@ -282,19 +304,45 @@ def _admit_metric_definition(item: MetricSeedItem) -> MetricDefinition | None:
         source_table=item.get("source_table", ""),
         fragment=item.get("fragment"),
         member_space=item.get("member_space"),
+        query_language=item.get("query_language", QUERY_LANGUAGE_SQL),
+        sparql_query=item.get("sparql_query", ""),
     )
 
 
 # ── Residual-qualifier detection ─────────────────────────────────────────────
 #
-# A closed stop-word list, not an LLM or POS tagger, keeps Tier-1 deterministic and
-# sub-millisecond. An unlisted harmless word only costs a fall-through to Tier 2.
-# The word lists live in coa_serve.tier1.stopwords (curation policy there).
+# A Tier-1 match is a whole-question substring search: a metric whose synonym is
+# a common noun ("revenue") matches ANY question containing that word, and the
+# metric's UNFILTERED SQL is then executed verbatim — nothing in Tier-1 parses a
+# filter, group-by, or time window out of the natural language. Without this
+# gate, "what is revenue?" and "what is revenue for the Gold tier?" returned
+# byte-identical rows at confidence 1.0, with no signal that the qualifier was
+# dropped.
+#
+# The gate: after a name/synonym hit, strip the matched span and a closed list of
+# question scaffolding. Anything LEFT OVER is a qualifier Tier-1 cannot honour, so
+# Tier-1 declines the question and the cascade falls through to Tier 2, which can
+# express predicates. Tier-1 keeps its deterministic-1.0 guarantee precisely
+# because it now only claims questions it fully consumes.
+#
+# Deliberately a CLOSED stop-word list, not an LLM or POS tagger: Tier-1's whole
+# value is being deterministic and sub-millisecond. The failure mode of an
+# unlisted-but-harmless word is a fall-through to Tier 2 (a slower, still-correct
+# answer), which is strictly safer than the silent wrong answer it replaces.
+# The word lists themselves live in per-language modules — see
+# coa_serve.tier1.stopwords for the curation policy (what must NEVER be
+# listed) and the guide for adding a language.
 _RESIDUAL_STOP_WORDS = RESIDUAL_STOP_WORDS
 
 # Tokenization for the residual gate is the shared script-run segmentation
-# (``iter_word_tokens``), so non-ASCII qualifiers stay visible to the gate and a
-# Japanese particle (hiragana) separates from the content word it follows.
+# (``iter_word_tokens``): Latin/digit runs keep hyphenated/possessive qualifiers
+# intact, and unsegmented scripts yield one run per script stretch, so a Japanese
+# particle (hiragana) separates from the content word (kanji/katakana) it
+# follows. Tokenizing on ``[a-z0-9_]`` alone made every non-ASCII qualifier
+# invisible: the gate saw an empty residual and Tier-1 answered the UNFILTERED
+# question at confidence 1.0 — the exact silent-wrong-answer this gate exists to
+# prevent, reintroduced for every non-English question (GitHub issue #95; the
+# Hangul-range widening that first fixed Korean is subsumed by the script runs).
 
 # The hiragana block (U+3041–U+309F). NOT the katakana prolonged-sound mark:
 # katakana runs are content words and must never enter the decomposition below.
@@ -386,9 +434,11 @@ _DEFAULT_GRAPH_URI_TEMPLATE = "https://ontology-workbench.local/{namespace}"
 
 # `@@PREFIX@@` = the static graph-URI prefix (everything before `{namespace}`).
 # The query returns the raw graph URI (?g) and the namespace is derived
-# client-side in `_namespace_from_graph_uri` (a regex BIND over every row was a
-# Neptune MemoryLimitExceededException sink). Placeholders are substituted via
-# str.replace (NOT str.format), so the SPARQL braces stay literal.
+# client-side in `_namespace_from_graph_uri` — a prior `BIND(REPLACE(STR(?g),
+# <regex>, "$1"))` ran an XPath regex over every matched graph on EVERY row and
+# was the dominant memory sink behind Neptune `MemoryLimitExceededException`
+# under concurrent refreshes. Single-brace, valid SPARQL — placeholders are
+# substituted via str.replace (NOT str.format), so the SPARQL braces stay literal.
 
 _METRIC_PATTERNS = """
     ?s a <http://www.w3.org/2002/07/owl#Class> .
@@ -399,26 +449,28 @@ _METRIC_PATTERNS = """
     OPTIONAL { ?s <urn:coa:vocab#expressionDialects> ?expressionDialects }
     OPTIONAL { ?s <urn:coa:vocab#dataSourceId> ?dataSourceId }
     OPTIONAL { ?s <urn:coa:vocab#sourceTable> ?sourceTable }
+    OPTIONAL { ?s <urn:coa:vocab#fragmentSpec> ?fragmentSpec }
+    OPTIONAL { ?s <urn:coa:vocab#queryBackend> ?queryBackend }
 """.replace("urn:coa:", f"urn:{_URN_PREFIX}:")
+_METRIC_SELECT = (
+    "SELECT ?name ?description ?aiContext ?expressionDialects ?dataSourceId ?sourceTable ?fragmentSpec "
+    "?queryBackend ?envelope ?g WHERE {"
+)
 # Only the governed-metrics graph ({prefix}{namespace}/{GovernedMetrics id}, metric-service's _named_graph) holds
 # governed metrics; any other graph under the namespace is an imported ontology, which may not add or shadow one.
-# The namespace template names exactly that graph; the prefix-filter template also requires the graph to end on it
-# (a second FILTER, so the prefix filter's text is unchanged).
 _GOVERNED_GRAPH_SEGMENT = quote(GOVERNED_METRICS_ONTOLOGY_ID, safe="")
-_METRIC_SELECT = (
-    "SELECT ?name ?description ?aiContext ?expressionDialects ?dataSourceId ?sourceTable ?envelope ?g WHERE {"
-)
 _LISTED_METRICS = (
-    f'  {{ GRAPH ?g {{{_METRIC_PATTERNS}  }}\n  FILTER(STRSTARTS(STR(?g), "@@PREFIX@@"))\n'
-    f'  FILTER(STRENDS(STR(?g), "/{_GOVERNED_GRAPH_SEGMENT}")) }}\n'
+    f"  GRAPH ?g {{{_METRIC_PATTERNS}  }}\n"
+    f'  FILTER(STRSTARTS(STR(?g), "@@PREFIX@@") && STRENDS(STR(?g), "/{_GOVERNED_GRAPH_SEGMENT}"))\n'
 )
 # One namespace's metrics live in one graph, named the way metric-service writes it
 # (``neptune_client._named_graph``); a constant GRAPH is answered from that graph's
 # index instead of a filter Neptune evaluates over every graph in the store.
-_NAMESPACE_METRICS = f"  {{ GRAPH <@@GRAPH@@> {{{_METRIC_PATTERNS}  }}\n  BIND(<@@GRAPH@@> AS ?g) }}\n"
-# A fragment metric is only its governed envelope, in the namespace's envelope graph (``governed_envelope_graph``),
-# which only metric-service writes. The same read, as a UNION, also returns those envelopes: a raw SQL metric's is
-# skipped by the CONTAINS filter, or after decoding, as Tier 1 serves it from its metric-store projection above.
+_NAMESPACE_METRICS = f"  GRAPH <@@GRAPH@@> {{{_METRIC_PATTERNS}  }}\n  BIND(<@@GRAPH@@> AS ?g)\n"
+# A fragment metric is its governed envelope, in the namespace's envelope graph (``governed_envelope_graph``),
+# which only metric-service writes. With the governed metric features on, the same read, as a UNION, also returns
+# those envelopes: a raw SQL metric's is skipped by the CONTAINS filter, or after decoding, as Tier 1 serves it from
+# its metric-store projection above.
 _ENVELOPE_PATTERNS = """
     ?s a <urn:coa:vocab#GovernedObject> .
     ?s <urn:coa:vocab#governedKind> "metric" .
@@ -538,16 +590,30 @@ def residual_tokens(folded_query: str, matched_spans: list[tuple[int, int]]) -> 
 def _metric_list_sparql(graph_uri_template: str = "", namespace: str = "") -> str:
     """Build the metric-list SPARQL for the configured graph-URI scheme.
 
-    Metrics live in `{base}/{namespace}/{ontology_id}`, where `{base}/{namespace}`
-    is the deployed `GRAPH_URI_TEMPLATE`. With ``namespace``, the query names that
-    namespace's one metric graph as a constant `GRAPH <iri>`, so Neptune reads only
-    that graph; a template with text after `{namespace}` keeps the `STRSTARTS`
-    filter on `{prefix}{namespace}/`. The full refresh passes no namespace and
-    filters every graph under the prefix.
+    metric-service publishes GovernedMetrics into `{base}/{namespace}/{ontology_id}`
+    (see metric-service `neptune_client._named_graph`); the `{base}/{namespace}`
+    prefix is exactly the deployed `GRAPH_URI_TEMPLATE`. The resolver matches any
+    graph under the template's static prefix; the namespace is the first path
+    segment after that prefix and is extracted client-side (see
+    `_namespace_from_graph_uri`) rather than with a per-row SPARQL `REPLACE()`
+    regex, which was the memory sink behind Neptune OOMs under concurrent
+    refreshes.
+
+    When ``namespace`` is given, the query names that namespace's one metric graph,
+    `{prefix}{namespace}/{ontology_id}`, as a constant `GRAPH <iri>` (with `?g`
+    bound to it), so Neptune reads only that graph. A template with text after
+    `{namespace}` doesn't fit that scheme and keeps the `STRSTARTS` filter on
+    `{prefix}{namespace}/`. The full periodic refresh passes no namespace and
+    filters every governed-metrics graph under the prefix, which Neptune evaluates store-wide.
+
+    This replaces the legacy hardcoded `urn:coa:{ns}:published` scheme, which no
+    writer uses — so the resolver previously loaded 0 metrics and Tier-1 never
+    matched API-published metrics.
     """
     if not graph_uri_template:
-        # The unset-template fallback host has no metrics; warn so a
-        # misconfiguration is distinguishable from an empty catalog.
+        # Review (Kun): the env-unset fallback hits a hostname no real deployment
+        # uses, so Neptune returns 0 bindings and the empty cache looks identical
+        # to "no metrics published yet". Warn so a misconfiguration is distinguishable.
         logger.warning("metric_resolver_graph_uri_template_unset_fallback", fallback=_DEFAULT_GRAPH_URI_TEMPLATE)
     template = graph_uri_template or _DEFAULT_GRAPH_URI_TEMPLATE
     prefix = template.split("{namespace}", 1)[0]
@@ -560,7 +626,7 @@ def _metric_list_sparql(graph_uri_template: str = "", namespace: str = "") -> st
         if namespace
         else _LISTED_ENVELOPES
     )
-    return f"{_METRIC_SELECT}\n{metrics}  UNION\n{envelopes}}}\n"
+    return f"{_METRIC_SELECT}\n  {{\n{metrics}  }}\n  UNION\n{envelopes}}}\n"
 
 
 def _fragment_envelope_item(row: Mapping[str, str]) -> MetricSeedItem | None:
@@ -600,7 +666,11 @@ def _fragment_envelope_item(row: Mapping[str, str]) -> MetricSeedItem | None:
 def _namespace_from_graph_uri(graph_uri: str, prefix: str) -> str:
     """Namespace = first path segment of ``graph_uri`` after the static ``prefix``.
 
-    Returns "" when the URI does not carry the prefix.
+    Mirrors the semantics of the old SPARQL ``REPLACE(STR(?g), "^<prefix>([^/]+).*$",
+    "$1")`` without running an XPath regex on Neptune for every result row. The
+    metric graph is ``{prefix}{namespace}/{ontology_id}``, so after stripping the
+    prefix the namespace is everything up to the next ``/``. Returns "" when the
+    URI does not carry the prefix (the FILTER should prevent this, but be safe).
     """
     if not graph_uri.startswith(prefix):
         return ""
@@ -611,7 +681,12 @@ def _namespace_from_graph_uri(graph_uri: str, prefix: str) -> str:
 def _best_fuzzy_target(
     candidates: list[MetricDefinition], score: Callable[[str], tuple[float, tuple[int, int]]], namespace: str
 ) -> tuple[float, MetricDefinition | None, str, tuple[int, int], int]:
-    """Count tied definitions only when the scored candidates include a composable namespace fragment."""
+    """The best fuzzy target among the legacy (stored-statement) definitions, and how many tie for it.
+
+    A governed fragment definition is matched exactly only, never by a near miss: it is no target here, so a
+    misspelt fragment name or synonym is a miss and the governed route (and its model fallback) decides it. A
+    composable namespace fragment still makes a tie between legacy definitions count (the caller declines it).
+    """
     best_ratio = 0.0
     best_defn = None
     best_target = ""
@@ -621,6 +696,8 @@ def _best_fuzzy_target(
     for defn in candidates:
         if defn.fragment is not None and defn.member_space is not None and defn.namespace.lower() == namespace:
             has_fragment = True
+        if defn.fragment is not None:
+            continue
         for target in _nonempty_metric_targets(defn):
             ratio, token_range = score(_fold(target))
             if ratio < _FUZZY_MATCH_THRESHOLD:
@@ -663,7 +740,7 @@ class MetricResolver:
         self._loaded = False
         self._neptune = neptune_client
         self._refresh_task: asyncio.Task | None = None
-        # All seed items by metric_id, retained so a lazy per-namespace lookup
+        # Master seed items by metric_id, retained so a lazy per-namespace lookup
         # can MERGE into the index (rebuild from the union) rather than replace it.
         self._seed_by_id: dict[str, MetricSeedItem] = {}
         # When each namespace was last read from Neptune on its own (clock time),
@@ -758,12 +835,12 @@ class MetricResolver:
 
     @staticmethod
     def _select_expression(dialects: list[dict[str, Any]]) -> str:
-        """Pick the SQL expression to execute from a metric's dialect list.
+        """Pick the SQL expression to execute from a metric's dialect list (#809).
 
         The direct-JDBC path re-transpiles metric SQL with sqlglot ``read="trino"``,
         so a TRINO-authored expression round-trips correctly regardless of the
         target engine. Prefer it when present; otherwise fall back to the first
-        listed expression so metrics with no TRINO variant
+        listed expression (the pre-#809 behavior) so metrics with no TRINO variant
         still resolve. ``dialect`` labels are compared case-insensitively.
 
         Always returns ``str``: an empty ``dialects`` list yields ``""`` (never an
@@ -797,6 +874,7 @@ class MetricResolver:
                 continue
             key = (namespace, name)
             if key not in grouped:
+                # Parse aiContext JSON for synonyms
                 synonyms: list[str] = []
                 ai_context_raw = row.get("aiContext", "")
                 if ai_context_raw:
@@ -809,13 +887,29 @@ class MetricResolver:
                     except (ValueError, TypeError) as exc:
                         logger.warning("metric_json_parse_failed", field="aiContext", name=name, error=str(exc))
 
-                # Prefer the TRINO expression (see select_tier1_sql_expression).
+                # Parse expressionDialects JSON for SQL. Select the TRINO
+                # expression when present rather than blindly taking index 0:
+                # the shared CompositeQueryExecutor re-transpiles every metric
+                # from Trino (``read="trino"``) before direct-JDBC execution, so
+                # a non-Trino ``dialects[0]`` (metrics may be authored in
+                # POSTGRESQL/REDSHIFT/SNOWFLAKE/… and the list is neither
+                # TRINO-required nor reordered at ingest) would be mis-parsed —
+                # silently wrong results or a spurious firewall reject (#809).
+                # Fall back to the first expression when no TRINO variant exists
+                # (preserves prior behavior for legacy/non-Trino-authored metrics).
+                # A SPARQL metric (queryBackend SPARQL; absent is SQL) carries its query in sparql_query, never
+                # in sql_template: nothing on the SQL path may read it as SQL.
                 sql_template = ""
+                sparql_backend = str(row.get("queryBackend") or "").strip().upper() == "SPARQL"
+                query_language = QUERY_LANGUAGE_SPARQL if sparql_backend else QUERY_LANGUAGE_SQL
+                sparql_query = ""
                 dialects_raw = row.get("expressionDialects", "")
                 if dialects_raw:
                     try:
                         dialects = _json.loads(dialects_raw)
-                        if dialects:
+                        if sparql_backend:
+                            sparql_query = _sparql_expression(dialects)
+                        elif dialects:
                             sql_template = MetricResolver._select_expression(dialects)
                     except (ValueError, TypeError) as exc:
                         logger.warning(
@@ -824,17 +918,27 @@ class MetricResolver:
 
                 metric_id = f"{namespace}:{name}" if namespace else name
 
+                # Parse the typed fragment body (parameterized metrics). Legacy
+                # full-statement metrics carry no fragmentSpec and parse to None.
+                # The member space (table/key/dimensions) is assembled from storage
+                # alongside the slim fragment — see member-space-design.md.
+                source_table = row.get("sourceTable", "")
+                parsed = fragment_from_json(name, source_table, row.get("fragmentSpec", ""))
+                member_space, fragment = parsed if parsed else (None, None)
+
                 grouped[key] = {
                     "metric_id": metric_id,
                     "name": name,
                     "description": row.get("description", ""),
                     "sql_template": sql_template,
                     "data_source_id": row.get("dataSourceId", ""),
-                    "source_table": row.get("sourceTable", ""),
-                    "fragment": None,
-                    "member_space": None,
+                    "source_table": source_table,
+                    "fragment": fragment,
+                    "member_space": member_space,
                     "namespace": namespace,
                     "synonyms": synonyms,
+                    "query_language": query_language,
+                    "sparql_query": sparql_query,
                 }
         # A fragment metric's envelope never shares a name with a metric-store metric (one writer); were it to, the
         # metric store's would win.
@@ -909,8 +1013,9 @@ class MetricResolver:
         # question may hit the same metric through several aliases ("total sales
         # revenue"); all of their spans count as consumed.
         matched_spans: dict[str, list[tuple[int, int]]] = {}
-        snapshot = self._readable_snapshot(namespace)
+        snapshot = self._snapshot
 
+        # Iterate over all pattern lists (each name may have metrics from multiple namespaces)
         for _name_lower, pattern_defn_list in snapshot.name_patterns.items():
             for pattern, defn in _permitted_patterns(pattern_defn_list, permitted):
                 spans = _matching_spans(pattern, defn, query_lower, ns_lower)
@@ -962,6 +1067,8 @@ class MetricResolver:
             match_count=len(matched_metrics),
             matched_text=matched_text,
             residual=" ".join(residual),
+            query_language=defn.query_language,
+            sparql_query=defn.sparql_query,
         )
 
     def fuzzy_match(
@@ -970,17 +1077,19 @@ class MetricResolver:
         """Fuzzy near-miss match for typos/plurals/abbreviations.
 
         Runs ONLY after an exact name/synonym match misses. Scores the query's
-        token windows against each metric's name + synonyms via
+        token windows against each legacy (stored-statement, SQL or SPARQL) metric's
+        name + synonyms via
         difflib.SequenceMatcher and returns the single best candidate whose
         ratio ≥ _FUZZY_MATCH_THRESHOLD, with ``match_confidence`` = that ratio
         (always < 1.0 — exact matches keep the deterministic 1.0). Returns
-        found=False if nothing clears the bar (→ Tier-2 fallthrough).
+        found=False if nothing clears the bar (→ Tier-2 fallthrough). A governed
+        fragment definition is never a fuzzy target: it is matched exactly only.
 
         This is a deterministic, LLM-free safety net; it deliberately does NOT
         attempt semantic matching (the downstream tiers' vector search owns that).
         """
         ns_lower = namespace.lower()
-        snapshot = self._readable_snapshot(namespace)
+        snapshot = self._snapshot
         q_tokens = list(iter_word_tokens(_fold(query)))
         if not q_tokens:
             return MetricMatch(found=False, match_count=0)
@@ -1058,56 +1167,13 @@ class MetricResolver:
             match_confidence=round(best_ratio, 3),
             matched_text=" ".join(q_tokens[best_range[0] : best_range[1]]),
             residual=" ".join(residual),
+            query_language=best_defn.query_language,
+            sparql_query=best_defn.sparql_query,
         )
 
     def lookup(self, metric_id: str) -> MetricDefinition | None:
         """Look up a metric definition by ID."""
         return self._snapshot.by_id.get(metric_id)
-
-    async def current_definitions(self, names: set[str], namespace: str) -> dict[str, MetricDefinition]:
-        """Read the current definitions of vector candidates without consulting the lookup TTL."""
-        if not names or not _SAFE_NAMESPACE_RE.fullmatch(namespace):
-            return {}
-        if self._neptune is None:  # A seeded resolver has no external store.
-            return {d.name: d for d in self._snapshot.by_id.values() if d.namespace == namespace and d.name in names}
-        values = "VALUES ?name { " + " ".join(json.dumps(n, ensure_ascii=False) for n in sorted(names)) + " }"
-        graph = f"{self._graph_uri_prefix}{namespace}/{_GOVERNED_GRAPH_SEGMENT}"
-        raw = f"{{ GRAPH <{graph}> {{ {values} {_METRIC_PATTERNS} }} BIND(<{graph}> AS ?g) }}"
-        envelopes = governed_envelope_graph(namespace)
-        raw += (
-            f" UNION {{ GRAPH <{envelopes}> {{ {values} ?s <urn:{_URN_PREFIX}:vocab#governedName> ?name . "
-            f"{_ENVELOPE_PATTERNS} }} BIND(<{envelopes}> AS ?g) }}"
-        )
-        async with asyncio.timeout(_INLINE_READ_TIMEOUT_S), self._read_slots:
-            rows = await self._neptune.query(f"{_METRIC_SELECT} {raw} }}", max_results=_METRIC_QUERY_MAX_RESULTS)
-        definitions = map(_admit_metric_definition, self._bindings_to_seed(rows))
-        return {d.name: d for d in definitions if d is not None and d.namespace == namespace and d.name in names}
-
-    async def definitions_named(self, name: str, namespace: str) -> list[MetricDefinition] | None:
-        """``namespace``'s definitions named ``name`` (case-insensitively), from data read within LOOKUP_TTL_S.
-
-        Like :meth:`match`, a stale namespace is read first and a miss reads it unless it was read within the
-        TTL. None when no read within the TTL has landed (the read failed or is still running), so a caller
-        never confirms a metric from older data.
-        """
-        if self.is_stale(namespace) or not self._named(name, namespace):
-            await self._lazy_namespace_lookup(namespace)
-        if self._neptune is not None and namespace and not self._landed_recently(namespace):
-            return None
-        return self._named(name, namespace)
-
-    def _named(self, name: str, namespace: str) -> list[MetricDefinition]:
-        return [d for d in self._snapshot.by_name.get(_fold(name), []) if d.namespace == namespace]
-
-    def _readable_snapshot(self, namespace: str) -> _IndexSnapshot:
-        """Keep the read-attempt backoff independent of how long a successful result may be served."""
-        if self._neptune is not None and not self._landed_recently(namespace):
-            return _IndexSnapshot({}, {}, {}, {})
-        return self._snapshot
-
-    def _landed_recently(self, namespace: str) -> bool:
-        landed_at = max(self._full_refresh_at, self._namespace_landed_at.get(namespace, -math.inf))
-        return self._clock() - landed_at < LOOKUP_TTL_S
 
     @staticmethod
     def substitute_dimensions(sql_template: str, dimensions: dict[str, Any], allowed: list[str]) -> str:
@@ -1118,8 +1184,8 @@ class MetricResolver:
         sqlglot to render each value as a properly-typed, quoted SQL LITERAL — NOT
         naive string interpolation. Building literals through sqlglot's AST means
         the value is escaped/quoted by the SQL engine's own rules (a string can't
-        break out into SQL), which gives parameterized binding on a path (Athena)
-        that has no native bind-parameter mechanism.
+        break out into SQL), which is the parameterized-binding guarantee the WI
+        requires on a path (Athena) that has no native bind-parameter mechanism.
 
         Only dimensions in ``allowed`` (the metric's declared dimensions) are
         substituted. A template with no placeholders and no supplied values is
@@ -1154,7 +1220,7 @@ class MetricResolver:
         # (a caller passing {"Region": ...} must satisfy placeholder :region).
         #
         # lower() is sufficient here — and agrees with the casefold() dedup in
-        # ``InvokeRequest._normalize_dimensions`` — only because PLACEHOLDER_RE
+        # ``InvokeRequest._normalize_dimensions`` — only because _PLACEHOLDER_RE
         # admits ASCII names exclusively, and no ASCII character has
         # lower() != casefold(). Widening that pattern to accept non-ASCII would
         # split the two paths: names distinct under lower() but equal under
@@ -1188,9 +1254,20 @@ class MetricResolver:
     def list_all(self, namespace: str) -> list[dict[str, Any]]:
         """Return compact summaries of all metrics for a namespace (for Tier 3 context)."""
         ns_lower = namespace.lower()
-        snapshot = self._readable_snapshot(namespace)
-        definitions = snapshot.by_namespace.get(ns_lower, []) + snapshot.by_namespace.get("", [])
+        definitions = self._snapshot.by_namespace.get(ns_lower, [])
+        # Include namespace-agnostic metrics (empty namespace matches all)
+        definitions = definitions + self._snapshot.by_namespace.get("", [])
         return [d.compact_summary for d in definitions]
+
+    async def list_loaded(self, namespace: str) -> list[dict[str, Any]]:
+        """:meth:`list_all` after the same loading a :meth:`match` does first.
+
+        On a fresh instance, or once the namespace's read is older than
+        ``LOOKUP_TTL_S``, the namespace is read before listing, so a caller never
+        sees an empty list only because the cache had not read it yet.
+        """
+        await self.ensure_namespace_loaded(namespace)
+        return self.list_all(namespace)
 
     def fragment_definitions(self, namespace: str) -> list[MetricDefinition]:
         """The namespace's parameterized (fragment) metrics — those the composer can build.
@@ -1201,26 +1278,58 @@ class MetricResolver:
         """
         # Namespace-owned only: a namespace-agnostic ("") fragment would otherwise be merged
         # into every namespace's registry and could even supply its member space.
-        defs = self._readable_snapshot(namespace).by_namespace.get(namespace.lower(), [])
+        defs = self._snapshot.by_namespace.get(namespace.lower(), [])
         return [d for d in defs if d.fragment is not None and d.member_space is not None]
+
+    async def current_definitions(self, names: set[str], namespace: str) -> dict[str, MetricDefinition]:
+        """The current definitions of vector candidates, read from the store without consulting the lookup TTL.
+
+        For the Tier 2 prompt: search supplies ranked names, and only a current definition of the namespace (a deleted
+        or just-published metric included) may supply prompt text. A namespace-agnostic definition never stands in
+        for one the namespace does not have, and a read that fails raises, so the caller leaves the metrics out.
+        """
+        if not names or not _SAFE_NAMESPACE_RE.fullmatch(namespace):
+            return {}
+        if self._neptune is None:  # A seeded resolver has no external store.
+            owned = self._snapshot.by_namespace.get(namespace.lower(), [])
+            return {d.name: d for d in owned if d.name in names}
+        values = "VALUES ?name { " + " ".join(json.dumps(n, ensure_ascii=False) for n in sorted(names)) + " }"
+        graph = f"{self._graph_uri_prefix}{namespace}/{_GOVERNED_GRAPH_SEGMENT}"
+        raw = f"{{ GRAPH <{graph}> {{ {values} {_METRIC_PATTERNS} }} BIND(<{graph}> AS ?g) }}"
+        envelopes = governed_envelope_graph(namespace)
+        raw += (
+            f" UNION {{ GRAPH <{envelopes}> {{ {values} ?s <urn:{_URN_PREFIX}:vocab#governedName> ?name . "
+            f"{_ENVELOPE_PATTERNS} }} BIND(<{envelopes}> AS ?g) }}"
+        )
+        async with asyncio.timeout(_INLINE_READ_TIMEOUT_S), self._read_slots:
+            rows = await self._neptune.query(f"{_METRIC_SELECT} {raw} }}", max_results=_METRIC_QUERY_MAX_RESULTS)
+        definitions = map(_admit_metric_definition, self._bindings_to_seed(rows))
+        return {d.name: d for d in definitions if d is not None and d.namespace == namespace and d.name in names}
+
+    async def definitions_named(self, name: str, namespace: str) -> list[MetricDefinition] | None:
+        """``namespace``'s definitions named ``name`` (case-insensitively), from data read within LOOKUP_TTL_S.
+
+        Like :meth:`match`, a stale namespace is read first and a miss reads it unless it was read within the
+        TTL. None when no read within the TTL has landed (the read failed or is still running), so a caller
+        never confirms a metric from older data.
+        """
+        if self.is_stale(namespace) or not self._named(name, namespace):
+            await self._lazy_namespace_lookup(namespace)
+        if self._neptune is not None and namespace and not self._landed_recently(namespace):
+            return None
+        return self._named(name, namespace)
+
+    def _named(self, name: str, namespace: str) -> list[MetricDefinition]:
+        return [d for d in self._snapshot.by_name.get(_fold(name), []) if d.namespace == namespace]
+
+    def _landed_recently(self, namespace: str) -> bool:
+        landed_at = max(self._full_refresh_at, self._namespace_landed_at.get(namespace, -math.inf))
+        return self._clock() - landed_at < LOOKUP_TTL_S
 
     def is_fragment(self, metric_id: str) -> bool:
         """Whether a loaded metric is a parameterized (fragment) metric."""
         d = self._snapshot.by_id.get(metric_id)
         return d is not None and d.fragment is not None
-
-    async def list_loaded(self, namespace: str) -> list[dict[str, Any]]:
-        """:meth:`list_all` after the same loading a :meth:`match` does first.
-
-        On a fresh instance, or once the namespace's read is older than
-        ``LOOKUP_TTL_S``, the namespace is read before listing, so a caller never
-        sees an empty list only because the cache had not read it yet.
-        """
-        if self._neptune is not None and not self._loaded:
-            await self._refresh_from_neptune()
-        if self.is_stale(namespace):
-            await self._lazy_namespace_lookup(namespace)
-        return self.list_all(namespace)
 
     async def match(
         self, query: str, namespace: str, permitted: Permitted | None = None, *, compose_fragments: bool = False
@@ -1231,11 +1340,19 @@ class MetricResolver:
         Only on an exact miss do we attempt a fuzzy near-miss (confidence < 1.0).
         A multi-metric exact match (match_count > 1) is returned as-is so the
         orchestrator can bypass Tier-1 — fuzzy is not attempted in that case.
-        ``permitted`` leaves out every definition it rejects, as if it did not exist.
+        ``permitted`` (V1) leaves out every definition it rejects, as if it did not exist.
         """
-        # Lazy-load guard: start() is fire-and-forget, so the first request can race
-        # the initial refresh. Keyed on ``_loaded``: an empty namespace sets it (no-op
-        # thereafter) while a failed refresh leaves it False and retries.
+        # Lazy-load guard: start() is kicked off fire-and-forget at init, so the
+        # first request(s) on a fresh instance can race ahead of the initial
+        # Neptune refresh and match against an EMPTY snapshot (Tier-1 false miss).
+        # Block on a one-shot refresh before matching when we haven't loaded yet.
+        # Keying on ``_loaded`` (not the index contents) is important: a namespace
+        # with legitimately ZERO metrics leaves the index empty but sets
+        # ``_loaded`` (see _refresh_from_neptune), so this no-ops thereafter
+        # instead of hitting Neptune on every request. A FAILED refresh leaves
+        # ``_loaded`` False, so it retries next time, until a full refresh or a
+        # namespace read has succeeded (``_read_namespace`` sets it). This first
+        # load is not bounded by ``_INLINE_READ_TIMEOUT_S``.
         if self._neptune is not None and not self._loaded:
             await self._refresh_from_neptune()
         read_before_match = self.is_stale(namespace)
@@ -1244,6 +1361,9 @@ class MetricResolver:
 
         exact = self.exact_name_synonym_match(query, namespace, permitted)
         if exact.found:
+            # Covers multi-metric too: match_count > 1 always has found=True.
+            # Returned as-is so the orchestrator can bypass Tier-1; fuzzy is
+            # not attempted.
             return exact
         fuzzy = self.fuzzy_match(query, namespace, permitted, compose_fragments=compose_fragments)
         if fuzzy.found:
@@ -1262,23 +1382,36 @@ class MetricResolver:
         return fuzzy
 
     async def ensure_namespace_loaded(self, namespace: str) -> None:
-        """Read ``namespace``'s metrics from Neptune unless a full refresh or a namespace read is within LOOKUP_TTL_S.
+        """Read ``namespace``'s metrics from Neptune when its cache is stale, before they are read.
 
         The fragment path reads the snapshot directly (no name match to miss on), so without
         this it composed against a stale snapshot until the legacy match's miss happened to
-        fill it — the first question after metrics were created declined. It reads like the
-        pre-match read in ``match`` does: only when the cache is stale (a full refresh counts),
-        waiting at most ``_INLINE_READ_TIMEOUT_S``, so the legacy match that follows reuses that read.
+        fill it — the first question after metrics were created declined. A no-op while the
+        namespace was read within LOOKUP_TTL_S (the same guard the lazy miss path uses).
         """
+        if self._neptune is not None and not self._loaded:
+            await self._refresh_from_neptune()
         if self.is_stale(namespace):
             await self._lazy_namespace_lookup(namespace)
+
+    def known_without_sparql_metrics(self, namespace: str) -> bool:
+        """Whether ``namespace`` is known, from a read within ``LOOKUP_TTL_S``, to hold no SPARQL metric.
+
+        In-memory only, never a read: True only when ``match`` would itself read nothing for the namespace (it was
+        read recently) and that read found no SPARQL metric, so a SPARQL-only match can be skipped unchanged.
+        """
+        if self._neptune is not None and not (
+            self._loaded and self._read_recently(namespace) and namespace not in self._lazy_reads
+        ):
+            return False  # match would read it (or a read is in flight): it may find a SPARQL metric
+        defns = self._snapshot.by_namespace.get(namespace.lower(), [])
+        return not any(d.query_language == QUERY_LANGUAGE_SPARQL for d in defns)
 
     def is_stale(self, namespace: str) -> bool:
         """True when neither a full refresh nor a namespace read is within LOOKUP_TTL_S.
 
-        Public so the Tier 1 preflight gate can tell an empty index that is fresh
-        (proof the namespace has no governed metrics -> SKIP) from one that is
-        stale (``match`` would re-read Neptune and could still answer -> ABSTAIN).
+        Public so the Tier 1 preflight gate can tell an empty index that is fresh (the namespace has no governed
+        metrics: SKIP) from one that is stale (``match`` would re-read the store and could still answer: ABSTAIN).
         """
         if self._neptune is None or not namespace:
             return False
@@ -1299,8 +1432,10 @@ class MetricResolver:
         because the read's graph is named by the exact spelling. A namespace that
         isn't safe to put in a graph IRI is never read.
 
-        Retry timing uses the start of the last attempt. A failed or slow read backs off for one TTL.
-        Serving uses the last successful read, so expired definitions stay unavailable until a read lands.
+        The read is stamped when it starts, on purpose: a failed or slow read keeps
+        serving the cache and is retried only after another TTL, so a struggling
+        Neptune isn't queried on every request. A metric created during a failed
+        read can therefore take up to two TTLs to appear.
         """
         if self._neptune is None or not _SAFE_NAMESPACE_RE.match(namespace):
             return False

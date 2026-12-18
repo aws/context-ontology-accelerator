@@ -9,9 +9,13 @@ from coa_common.constants import StructuredBackend
 
 from ...query_utils import (
     _MAX_INLINED_GRAPHS,
+    MAPPED_DOMAIN_IRI,
+    MAPPED_RANGE_IRI,
+    PHYSICAL_NAME_IRI,
     graph_scoped_body,
     object_property_parts,
     object_property_select,
+    placed_by_mapping,
     safe_graph_iris,
     unmapped_property_filter,
 )
@@ -88,13 +92,15 @@ def object_properties_sparql(
     with_comment: bool = False,
     graph_iris: list[str] | None = None,
     domain_iris: list[str] | None = None,
+    physical: bool = False,
     query_backend: StructuredBackend | None = None,
 ) -> str:
     """Fetch properties, class gates and labels across modules. A property's declaration must share one graph.
 
     DISTINCT removes repeated solutions across graphs. The limit counts label combinations. As in
     ``query_utils.object_properties_sparql``, an object property deploy marked unmapped is never returned, unless
-    `query_backend` is ``RDF_SPARQL``.
+    `query_backend` is ``RDF_SPARQL``, and `physical` places each edge where the mapping puts it and binds each end's
+    table name (``?domainName`` / ``?rangeName``).
     """
     comment_select, comment_pattern, domain_values = object_property_parts(with_comment, domain_iris)
     # Each term in its own module's graph: the property's triples, each end class's gates, and each end class's
@@ -105,15 +111,24 @@ def object_properties_sparql(
     unmapped = ""
     if query_backend != StructuredBackend.RDF_SPARQL:
         unmapped = f"\n            {unmapped_property_filter('?op')}"
+    edge_ends = "?op rdfs:domain ?domain .\n            ?op rdfs:range ?range ."
+    physical_select = ""
+    if physical:
+        edge_ends = (
+            placed_by_mapping("?op", "domain", MAPPED_DOMAIN_IRI, "?domain")
+            + "\n            "
+            + placed_by_mapping("?op", "range", MAPPED_RANGE_IRI, "?range")
+        )
+        physical_select = " ?domainName ?rangeName"
     property_part = (
-        f"            {domain_values}?op a owl:ObjectProperty .\n            ?op rdfs:domain ?domain .\n"
-        f"            ?op rdfs:range ?range .{unmapped}\n"
+        f"            {domain_values}?op a owl:ObjectProperty .\n            {edge_ends}{unmapped}\n"
         f"            OPTIONAL {{ ?op rdfs:label ?opLabel }}{comment_pattern}"
     )
     parts = [scope(property_part)]
     exclusions = []
     for end, anchor in (("domain", domain_values), ("range", "")):
-        parts.append(scope(f"            {anchor}?{end} rdfs:label ?{end}Label ."))
+        name = f"\n            OPTIONAL {{ ?{end} <{PHYSICAL_NAME_IRI}> ?{end}Name }}" if physical else ""
+        parts.append(scope(f"            {anchor}?{end} rdfs:label ?{end}Label .{name}"))
         gates = [f"?{end} <{mapped_gate_iri}> true ." if mapped_gate_iri else ""]
         if query_backend == StructuredBackend.RDF_SPARQL:
             gates.append(backend_gate(end, query_backend))
@@ -122,7 +137,7 @@ def object_properties_sparql(
         if any(gates):
             parts.append(scope("\n".join(f"            {g}" for g in gates if g)))
     body = "\n".join([*parts, scope.filters(), *exclusions])
-    return object_property_select(body, comment_select, limit, distinct=True)
+    return object_property_select(body, comment_select + physical_select, limit, distinct=True)
 
 
 def _class_gate(backend: StructuredBackend = StructuredBackend.SQL, scope: GraphScope | None = None) -> str:

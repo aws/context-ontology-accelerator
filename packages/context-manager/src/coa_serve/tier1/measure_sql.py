@@ -11,9 +11,11 @@ are projected so the decoder can detect a duplicate the declarations missed.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from zoneinfo import ZoneInfo
+
+from coa_common.governed_model.aggregates import TABLE, Aggregate
 
 from coa_serve.tier1.composer.sql.composer import (
     MAX_DECIMAL_PRECISION,
@@ -217,9 +219,29 @@ class _Joins:
         return [base, *(f"LEFT JOIN {self._source(t, a)} ON {on}" for t, a, on in self.joined)]
 
 
+def aggregate_row(agg: MeasureAgg) -> Aggregate:
+    """The aggregate table's row for a metric's aggregate."""
+    return TABLE[agg.name]
+
+
+def value_cell(row: Aggregate) -> str:
+    """The cell holding a summed or single aggregated value."""
+    return "sum_value" if row.summed else f"{row.name.lower()}_value"
+
+
+def aggregate_refusal(row: Aggregate, datatype: str | None, field: str | None) -> ComposeRefusal | None:
+    """An inexact aggregate, or arithmetic over an inexact type, is never answered as exact."""
+    if not row.exact:
+        return _refuse(RefusalReason.INEXACT_MEASURE_TYPE, f"{row.name.lower()} is approximate")
+    if row.arithmetic and datatype in INEXACT_DATATYPES:
+        return _refuse(RefusalReason.INEXACT_MEASURE_TYPE, f"{row.name.lower()} over {datatype} {field!r}")
+    return None
+
+
 def _measure_field(metric: MetricDefinitionRead, base: Dataset) -> DatasetField | None | ComposeRefusal:
-    """The aggregated field, which must sit on the base dataset; None for COUNT."""
-    if metric.agg is MeasureAgg.COUNT:
+    """The aggregated field, which must sit on the base dataset; None for an aggregate that counts facts."""
+    row = aggregate_row(metric.agg)
+    if row.counts_facts:
         return None
     if metric.field is None:
         return _refuse(RefusalReason.BAD_DEFINITION, f"{metric.name!r} needs a field for {metric.agg}")
@@ -229,24 +251,24 @@ def _measure_field(metric: MetricDefinitionRead, base: Dataset) -> DatasetField 
     declared = base.fields.get(column)
     if declared is None:
         return _refuse(RefusalReason.BAD_DEFINITION, f"{base.name!r} declares no field {column!r}")
-    if metric.agg in (MeasureAgg.SUM, MeasureAgg.AVG) and declared.datatype in INEXACT_DATATYPES:
-        return _refuse(RefusalReason.INEXACT_MEASURE_TYPE, f"{metric.agg} over {declared.datatype} {metric.field!r}")
-    return declared
+    return aggregate_refusal(row, declared.datatype, metric.field) or declared
 
 
-def _cells(agg: MeasureAgg, value: str, fact_key: str) -> str:
+def aggregate_cells(row: Aggregate, value: str, fact_key: str) -> str:
+    """The cells one aggregate projects: its value with the counts the decoder checks it by."""
     facts = f"COUNT(DISTINCT {fact_key}) AS fact_count"
-    if agg is MeasureAgg.COUNT:
+    if row.counts_facts:
         return facts
-    if agg is MeasureAgg.COUNT_DISTINCT:
+    if row.distinct:
         return f"COUNT(DISTINCT {value}) AS distinct_count, {facts}"
-    if agg in (MeasureAgg.MIN, MeasureAgg.MAX):
-        return f"{agg.upper()}({value}) AS {agg}_value, COUNT(*) AS row_count, {facts}"
-    return f"SUM({value}) AS sum_value, COUNT({value}) AS value_count, COUNT(*) AS row_count, {facts}"
+    if row.summed:
+        head = "SUM" if row.ratio else row.trino.upper()
+        return f"{head}({value}) AS sum_value, COUNT({value}) AS value_count, COUNT(*) AS row_count, {facts}"
+    return f"{row.trino.upper()}({value}) AS {value_cell(row)}, COUNT(*) AS row_count, {facts}"
 
 
 def _avg_scale(metric: MetricDefinitionRead, declared: DatasetField | None) -> int | None:
-    if metric.agg is not MeasureAgg.AVG:
+    if not aggregate_row(metric.agg).ratio:
         return None
     if metric.scale is not None:
         return metric.scale
@@ -307,20 +329,40 @@ def _list_term(
     return _filter_term(f"{alias}.{column}", QueryFilter(f.column, f.op, values), declared, dialect)
 
 
+def _stated(f: Filter, params: dict[str, object], operators: dict[str, str]) -> list[tuple[Filter, dict[str, object]]]:
+    """A segment condition as the caller states its comparison: one condition per bound, ``between`` being two."""
+    op = operators.get(f.param) if f.param else None
+    if f.param is None or op is None:
+        return [(f, params)]
+    value = params[f.param]
+    if op == "between" and isinstance(value, tuple):  # call_binding binds a stated between as (low, high)
+        low, high = value
+        bounds: tuple[tuple[Op, object], ...] = ((Op.GTE, low), (Op.LTE, high))
+    else:
+        bounds = ((Op(op), value),)
+    return [(replace(f, op=o), params | {f.param: v}) for o, v in bounds]
+
+
 def _segment_terms(
-    segment: SegmentDefinition, params: dict[str, object], alias: str, catalog: MeasureCatalog, dialect: SqlDialect
+    segment: SegmentDefinition,
+    params: dict[str, object],
+    alias: str,
+    catalog: MeasureCatalog,
+    dialect: SqlDialect,
+    operators: dict[str, str] | None = None,
 ) -> list[str] | ComposeRefusal:
     terms: list[str] = []
-    for f in segment.filters:
-        if isinstance(f.value, tuple):
-            rendered = _list_term(segment, f, alias, catalog, dialect)
-        elif dialect.typed_literals:
-            rendered = _typed_term(segment, f, params, alias, catalog, dialect)
-        else:
-            rendered = render_predicate(segment.parameters, f, params, {segment.dataset: alias})
-        if isinstance(rendered, ComposeRefusal):
-            return rendered
-        terms.append(rendered)
+    for declared in segment.filters:
+        for f, bound in _stated(declared, params, operators or {}):
+            if isinstance(f.value, tuple):
+                rendered = _list_term(segment, f, alias, catalog, dialect)
+            elif dialect.typed_literals:
+                rendered = _typed_term(segment, f, bound, alias, catalog, dialect)
+            else:
+                rendered = render_predicate(segment.parameters, f, bound, {segment.dataset: alias})
+            if isinstance(rendered, ComposeRefusal):
+                return rendered
+            terms.append(rendered)
     return terms
 
 
@@ -330,6 +372,7 @@ class _Occurrence:
     params: dict[str, object]
     caller: bool = True  # a caller's segment, not a metric's mandatory filter
     exclude: bool = False  # NOT EXISTS: the members the segment does not select
+    operators: dict[str, str] = field(default_factory=dict)  # parameter -> the caller's stated comparison
 
 
 def _occurrences(
@@ -345,14 +388,21 @@ def _occurrences(
             return _refuse(
                 RefusalReason.INCOMPATIBLE_MEMBER, f"{seg.name!r} selects {seg.entity!r}, not {read.entity!r}"
             )
-        found.append(_Occurrence(seg, dict(bound.params), exclude=bound.exclude))
+        found.append(_Occurrence(seg, dict(bound.params), exclude=bound.exclude, operators=bound.operators))
     for mandatory in mandatory_filters:
         seg = catalog.segments.get(mandatory.segment)
         if seg is None:
             return _refuse(RefusalReason.BAD_DEFINITION, f"mandatory filter on unknown {mandatory.segment!r}")
         if not _is_row_filter(seg, base):
             found.append(_Occurrence(seg, dict(mandatory.values), caller=False))
-    return sorted(found, key=lambda o: (o.segment.name, sorted((k, repr(v)) for k, v in o.params.items()), o.exclude))
+    return sorted(
+        found,
+        key=lambda o: (
+            o.segment.name,
+            [(k, repr(v), o.operators.get(k, "")) for k, v in sorted(o.params.items())],
+            o.exclude,
+        ),
+    )
 
 
 def _exists_terms(
@@ -378,7 +428,7 @@ def _exists_terms(
         mixed = same_dialect(base, catalog.datasets[occ.segment.dataset])
         if mixed is not None:
             return mixed
-        body = _segment_terms(occ.segment, occ.params, alias, catalog, dialect)
+        body = _segment_terms(occ.segment, occ.params, alias, catalog, dialect, occ.operators)
         if isinstance(body, ComposeRefusal):
             return body
         where = " AND ".join([f"{alias}.{own} = {FACT_ALIAS}.{fact_column}", *body])
@@ -837,14 +887,16 @@ def _compile_member_count(
 def compile_members(read: MetricRead, catalog: MeasureCatalog) -> CompiledRead | ComposeRefusal:
     """The members a member-count ``read`` counts, one row per member key."""
     if not read.segments and not read.segment_groups and not read.filters:  # never bound; refused here too
-        return _refuse(RefusalReason.UNSUPPORTED_COMPOSITION, "a members read names a cohort: a segment or a filter")
+        return _refuse(
+            RefusalReason.UNSUPPORTED_COMPOSITION, "a members read names its member set: a segment or a filter"
+        )
     return compile_read(read, catalog, members=True)
 
 
 def compile_read(read: MetricRead, catalog: MeasureCatalog, *, members: bool = False) -> CompiledRead | ComposeRefusal:
     """Compile ``read`` against ``catalog`` to one statement, or refuse with a typed reason."""
     if members and read.metric != MEMBER_COUNT:
-        return _refuse(RefusalReason.UNSUPPORTED_FEATURE, f"members are the cohort of a {MEMBER_COUNT} read")
+        return _refuse(RefusalReason.UNSUPPORTED_FEATURE, f"members are the member set of a {MEMBER_COUNT} read")
     try:
         compiled = _compile_member_count(read, catalog, members=True) if members else _compile(read, catalog)
     except KeyError as missing:
@@ -877,7 +929,7 @@ def _compile(read: MetricRead, catalog: MeasureCatalog) -> CompiledRead | Compos
     if isinstance(where, ComposeRefusal):
         return where
     value = "" if declared is None else f"{FACT_ALIAS}.{declared.name}"
-    cells = _cells(metric.agg, value, f"{FACT_ALIAS}.{base.primary_key[0]}")
+    cells = aggregate_cells(aggregate_row(metric.agg), value, f"{FACT_ALIAS}.{base.primary_key[0]}")
     if metric.time_semantics == "AS_OF":
         return _compile_as_of(read, metric, catalog, base, joins, cells, where, _avg_scale(metric, declared))
     group_key, grain = grouped if grouped else (None, None)

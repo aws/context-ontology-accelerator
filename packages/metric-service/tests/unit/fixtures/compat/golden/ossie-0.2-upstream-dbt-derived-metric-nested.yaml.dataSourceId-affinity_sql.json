@@ -1,0 +1,33 @@
+{
+ "answer": {
+  "code": "unsupported_syntax",
+  "losses": [
+   {
+    "message": "measure text 'SUM(orders.amount) - SUM(orders.cost_amount)' is outside the measure grammar",
+    "object": "metric:gross_profit",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   },
+   {
+    "message": "measure text '(SUM(orders.amount) - SUM(orders.cost_amount)) - SUM(orders.expense_amount)' is outside the measure grammar",
+    "object": "metric:net_profit",
+    "path": "expression",
+    "reason": "metric_not_stored"
+   }
+  ],
+  "message": "measure text 'SUM(orders.amount) - SUM(orders.cost_amount)' is outside the measure grammar"
+ },
+ "body": [
+  "content",
+  "dataSourceId"
+ ],
+ "dataSourceId": "affinity_sql",
+ "governed": {
+  "documents": [],
+  "loss": []
+ },
+ "input": "ossie-0.2-upstream-dbt-derived-metric-nested.yaml",
+ "legacy_metrics": [],
+ "route": "/namespaces/{namespaceId}/import-ossie",
+ "status": 400
+}

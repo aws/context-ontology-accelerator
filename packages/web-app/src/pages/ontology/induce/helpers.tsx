@@ -2,8 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Badge from "@cloudscape-design/components/badge";
-import StatusIndicator from "@cloudscape-design/components/status-indicator";
+import StatusIndicator, {
+  type StatusIndicatorProps,
+} from "@cloudscape-design/components/status-indicator";
 import { ProposalStatus } from "@coa/control-plane-client";
+import { ApiError } from "@components/ApiClientProvider";
+import type { AppMessage } from "../../../i18n/appMessages";
 import type { AppTranslate } from "../../../i18n/LocaleProvider";
 
 /**
@@ -16,6 +20,48 @@ import type { AppTranslate } from "../../../i18n/LocaleProvider";
  */
 export function shouldRehydratePaste(pasteEdited: boolean): boolean {
   return !pasteEdited;
+}
+
+/**
+ * The retry message to show when a validation request was refused with HTTP
+ * 429, or ``null`` for any other error. The ontology engine runs a bounded
+ * number of validations at once and sheds the rest with 429 + Retry-After;
+ * API Gateway throttling uses 429 too. Neither means the validation failed, so
+ * callers show this instead of a failure.
+ */
+export function validationBusyMessage(
+  e: unknown,
+  t?: AppTranslate,
+): string | null {
+  if (e instanceof ApiError && e.status === 429) {
+    return (
+      t?.(
+        "The validation service is busy right now. Wait a moment and run Validate again.",
+      ) ??
+      "The validation service is busy right now. Wait a moment and run Validate again."
+    );
+  }
+  return null;
+}
+
+/**
+ * What Validate shows when starting or polling a validation fails. A start the
+ * service refused (429 before the job started) is "busy, retry"; anything else
+ * is an error, shown as its message, or as text when the thrown value is not an
+ * Error.
+ */
+export type ValidationFailure =
+  | { busy: string; error: null }
+  | { busy: null; error: string };
+
+export function validationStartFailure(
+  e: unknown,
+  started: boolean,
+  t?: AppTranslate,
+): ValidationFailure {
+  const busy = started ? null : validationBusyMessage(e, t);
+  if (busy !== null) return { busy, error: null };
+  return { busy: null, error: e instanceof Error ? e.message : String(e) };
 }
 
 /**
@@ -201,71 +247,45 @@ export function proposalBlocksNewInduction(status: string): boolean {
   return PROPOSAL_BLOCKS_NEW_INDUCTION_STATUSES.has(status);
 }
 
+/** A proposal's status as its page and the Proposals list show it. */
+const PROPOSAL_STATUS: Readonly<
+  Record<string, { type: StatusIndicatorProps.Type; label: AppMessage }>
+> = {
+  inducing: { type: "in-progress", label: "Inducing…" },
+  pending: { type: "pending", label: "Pending" },
+  // Edited since it was induced, and waiting for review as a pending one is.
+  updated: { type: "pending", label: "Proposal updated" },
+  accepting: { type: "in-progress", label: "Accepting…" },
+  embeddings_sync: { type: "in-progress", label: "Syncing embeddings…" },
+  accepted: { type: "success", label: "Accepted" },
+  // An accept whose pipeline step exhausted its retries. The proposal is
+  // still re-acceptable; ``accept_error`` names the failing step.
+  accept_failed: { type: "error", label: "Accept failed" },
+  rejected: { type: "error", label: "Rejected" },
+  failed: { type: "error", label: "Failed" },
+  cancelled: { type: "stopped", label: "Cancelled" },
+};
+
+function knownStatus(status: string) {
+  return Object.prototype.hasOwnProperty.call(PROPOSAL_STATUS, status)
+    ? PROPOSAL_STATUS[status]
+    : undefined;
+}
+
+/** The words of a proposal's status, as `proposalStatusIndicator` shows it; an unknown one as it is. */
+export function proposalStatusLabel(status: string, t?: AppTranslate): string {
+  const known = knownStatus(status);
+  if (!known) return status;
+  return t ? t(known.label) : known.label;
+}
+
 export function proposalStatusIndicator(status: string, t?: AppTranslate) {
-  switch (status) {
-    case "inducing":
-      return (
-        <StatusIndicator type="in-progress">
-          {t?.("Inducing…") ?? "Inducing…"}
-        </StatusIndicator>
-      );
-    case "pending":
-      return (
-        <StatusIndicator type="pending">
-          {t?.("Pending") ?? "Pending"}
-        </StatusIndicator>
-      );
-    case "accepting":
-      return (
-        <StatusIndicator type="in-progress">
-          {t?.("Accepting…") ?? "Accepting…"}
-        </StatusIndicator>
-      );
-    case "embeddings_sync":
-      return (
-        <StatusIndicator type="in-progress">
-          {t?.("Syncing embeddings…") ?? "Syncing embeddings…"}
-        </StatusIndicator>
-      );
-    case "accepted":
-      return (
-        <StatusIndicator type="success">
-          {t?.("Accepted") ?? "Accepted"}
-        </StatusIndicator>
-      );
-    // An accept whose pipeline step exhausted its retries. The proposal is
-    // still re-acceptable; ``accept_error`` names the failing step.
-    case "accept_failed":
-      return (
-        <StatusIndicator type="error">
-          {t?.("Accept failed") ?? "Accept failed"}
-        </StatusIndicator>
-      );
-    case "rejected":
-      return (
-        <StatusIndicator type="error">
-          {t?.("Rejected") ?? "Rejected"}
-        </StatusIndicator>
-      );
-    case "failed":
-      return (
-        <StatusIndicator type="error">
-          {t?.("Failed") ?? "Failed"}
-        </StatusIndicator>
-      );
-    case "cancelled":
-      return (
-        <StatusIndicator type="stopped">
-          {t?.("Cancelled") ?? "Cancelled"}
-        </StatusIndicator>
-      );
-    case "updated":
-      return (
-        <StatusIndicator type="in-progress">
-          {t?.("Proposal updated") ?? "Updated"}
-        </StatusIndicator>
-      );
-    default:
-      return <Badge>{status}</Badge>;
-  }
+  const known = knownStatus(status);
+  return known ? (
+    <StatusIndicator type={known.type}>
+      {proposalStatusLabel(status, t)}
+    </StatusIndicator>
+  ) : (
+    <Badge>{status}</Badge>
+  );
 }

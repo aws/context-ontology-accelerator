@@ -30,7 +30,7 @@ from .test_governed_store import neptune  # noqa: F401  (the local SPARQL engine
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("neptune")]
 
 EXAMPLES = Path(__file__).resolve().parents[4] / "packages" / "metric-graph" / "examples"
-SOCCER_MOMS_INTO_JAZZ = {
+SOCCER_FANS_INTO_JAZZ = {
     "entity": "member",
     "segments": [
         {"segment": "soccer_demographic", "preset": "soccer_female"},
@@ -137,7 +137,7 @@ def _call(body: object, demo: Path | None) -> tuple[dict[str, Any], dict[str, An
 )
 def test_a_graph_count_is_answered_on_local_rdflib_with_its_compiled_query(tmp_path: Path) -> None:
     declare_examples()
-    response, body, executor = _call(SOCCER_MOMS_INTO_JAZZ, _demo(tmp_path))
+    response, body, executor = _call(SOCCER_FANS_INTO_JAZZ, _demo(tmp_path))
     assert response["statusCode"] == 200
     assert (body["status"], body["value"], body["answerExecutions"]) == ("ok", 2, 1)
     assert body["query"].startswith("SELECT (COUNT(DISTINCT ?member) AS ?count)")
@@ -148,7 +148,7 @@ def test_a_graph_count_is_answered_on_local_rdflib_with_its_compiled_query(tmp_p
 def test_a_catalog_without_a_member_class_is_refused_before_any_execution(tmp_path: Path) -> None:
     """A graph example without memberClass refuses with a typed answer and zero executions."""
     declare_examples()
-    _, body, executor = _call(SOCCER_MOMS_INTO_JAZZ, _demo(tmp_path))
+    _, body, executor = _call(SOCCER_FANS_INTO_JAZZ, _demo(tmp_path))
     assert (body["status"], body["code"], body["answerExecutions"]) == ("refused", "missing_declaration", 0)
     assert executor.calls == []
 
@@ -156,8 +156,8 @@ def test_a_catalog_without_a_member_class_is_refused_before_any_execution(tmp_pa
 @pytest.mark.parametrize(
     ("body", "code"),
     [
-        ({**SOCCER_MOMS_INTO_JAZZ, "segments": [{"segment": "nope"}]}, "unknown_metric"),
-        ({**SOCCER_MOMS_INTO_JAZZ, "bogus": 1}, "undeclared_field"),
+        ({**SOCCER_FANS_INTO_JAZZ, "segments": [{"segment": "nope"}]}, "unknown_metric"),
+        ({**SOCCER_FANS_INTO_JAZZ, "bogus": 1}, "undeclared_field"),
     ],
 )
 def test_a_graph_refusal_is_typed_with_no_execution(tmp_path: Path, body: dict[str, Any], code: str) -> None:
@@ -169,7 +169,7 @@ def test_a_graph_refusal_is_typed_with_no_execution(tmp_path: Path, body: dict[s
 
 def test_without_the_demo_seam_a_graph_source_is_refused_unsupported_kind() -> None:
     declare_member()
-    response, answer, executor = _call(SOCCER_MOMS_INTO_JAZZ, None)
+    response, answer, executor = _call(SOCCER_FANS_INTO_JAZZ, None)
     assert response["statusCode"] == 200
     assert (answer["status"], answer["code"], answer["answerExecutions"]) == ("refused", "unsupported_kind", 0)
     assert executor.calls == []
@@ -212,7 +212,7 @@ def test_the_tv_demo_ui_calls_answer_as_expected(tmp_path: Path, item: dict[str,
 def test_the_published_dma_example_is_what_the_handler_returns(tmp_path: Path) -> None:
     """metric-service-examples.smithy's first EvaluateMetrics example, on the TV demo."""
     call = {
-        "entity": "household",
+        "entity": "housemate",
         "segments": [
             {
                 "segment": "watched_genre",
@@ -220,7 +220,7 @@ def test_the_published_dma_example_is_what_the_handler_returns(tmp_path: Path) -
             }
         ],
         "metrics": ["total_minutes"],
-        "groupBy": [{"field": "households.dma"}],
+        "groupBy": [{"field": "housemates.dma"}],
     }
     _, body, _ = _call(call, _tv_manifest(tmp_path))
     body.pop("query")
@@ -233,7 +233,7 @@ def test_the_published_dma_example_is_what_the_handler_returns(tmp_path: Path) -
         ],
         "answerExecutions": 1,
         "columns": [
-            {"name": "households.dma", "role": "dimension", "datatype": "string"},
+            {"name": "housemates.dma", "role": "dimension", "datatype": "string"},
             {"name": "total_minutes", "role": "measure", "datatype": "decimal"},
         ],
         "rows": [["Chicago", "210"], ["Los Angeles", "105"], ["New York", "270"]],
@@ -269,7 +269,7 @@ def test_a_graph_call_must_name_an_entity_declared_on_the_graph(tmp_path: Path, 
     declare_member()
     _sql_entity_beside_the_graph()
     with patch("coa_metrics.api.graph_source._runtime", return_value=NEVER_RUNS):
-        response, answer, executor = _call({**SOCCER_MOMS_INTO_JAZZ, "entity": entity}, _demo(tmp_path))
+        response, answer, executor = _call({**SOCCER_FANS_INTO_JAZZ, "entity": entity}, _demo(tmp_path))
     assert response["statusCode"] == 200
     assert (answer["status"], answer["code"], answer["answerExecutions"]) == ("refused", "incompatible_member", 0)
     EvaluateMetricsResponseContent.model_validate(answer)

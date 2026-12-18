@@ -8,7 +8,7 @@ import json
 from unittest.mock import patch
 
 import pytest
-from coa_ontology import dynamo_store
+from coa_ontology import dynamo_store, governed_visibility
 from coa_ontology.studio import changes, changesets, messages
 from coa_ontology.studio import draft as store
 from coa_ontology.studio.ops import mentioned
@@ -297,6 +297,41 @@ def test_discard_and_list_by_status():
     assert [c["changeSetId"] for c in changesets.recent_change_sets(NS, P, changesets.PENDING)] == [
         second["changeSetId"]
     ]
+
+
+@pytest.mark.parametrize("marked", [False, None], ids=["a turn that showed them", "a row stored before the mark"])
+def test_a_request_that_hides_the_governed_metrics_reads_no_reason_a_turn_that_showed_them_wrote(marked):
+    """Not in the listing, the apply and discard answers or the history: the reason may name them. The reason of a
+    change set proposed in a turn that hid them reads as it was written, whoever applies it."""
+    shown, dropped = _propose([ADD_SUPPLIER], "Margin would break"), _propose([RELABEL], "Margin again")
+    if marked is None:
+        for cs in (shown, dropped):
+            key = changesets._key(NS, P, cs["changeSetId"])
+            dynamo_store._get_table().update_item(Key=key, UpdateExpression="REMOVE metrics_hidden")
+    with governed_visibility.marked(governed_visibility.HIDDEN):
+        hidden, discarded = _propose([RELABEL]), _propose([RELABEL])
+        listed = changesets.list_change_sets(NS, P, limit=20)["changeSets"]
+        applied = _apply(shown, 0)["changeSet"]
+        _apply(hidden, 1)
+        discarded = changesets.discard(NS, P, discarded["changeSetId"], author="carol")
+        dropped = changesets.discard(NS, P, dropped["changeSetId"], author="carol")
+    if marked is None:  # the revision an applied change set became before the mark, too
+        record = store.get_record(NS, P, 1)
+        del record["rationaleMetricsHidden"]
+        store._put(store.record_key(NS, P, 1), json.dumps(record), "application/json")
+        store.clear_cache()
+    with governed_visibility.marked(governed_visibility.HIDDEN):
+        entries = changes.history(NS, P)["entries"]
+    assert [(c["rationale"], c.get("rationaleWithheld")) for c in listed] == [
+        ("", True),
+        ("", True),
+        (WHY, None),
+        (WHY, None),
+    ]
+    assert (applied["rationale"], applied["rationaleWithheld"], discarded["rationale"]) == ("", True, WHY)
+    assert (dropped["rationale"], dropped["rationaleWithheld"]) == ("", True)
+    assert [(e["rationale"], e.get("rationaleWithheld")) for e in entries] == [(WHY, None), (None, True), (None, None)]
+    assert [e["rationale"] for e in changes.history(NS, P)["entries"]] == [WHY, "Margin would break", None]
 
 
 def test_the_listing_pages_oldest_first():

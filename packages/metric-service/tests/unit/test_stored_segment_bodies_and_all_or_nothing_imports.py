@@ -43,14 +43,14 @@ def _graph(catalog: Catalog) -> str:
     catalog.create_dataset(
         NS,
         {
-            "name": "households",
-            "source": {"dataSourceId": "G1", "graphClass": f"{S}Household"},
+            "name": "housemates",
+            "source": {"dataSourceId": "G1", "graphClass": f"{S}Housemate"},
             "primaryKey": ["member"],
             "fields": [{"name": "member", "datatype": "iri"}],
         },
     )
     entity = catalog.create_entity(
-        NS, {"name": "household", "identity": {"kind": "RDF_IRI", "class": f"{S}Household", "memberVariable": "member"}}
+        NS, {"name": "housemate", "identity": {"kind": "RDF_IRI", "class": f"{S}Housemate", "memberVariable": "member"}}
     )
     return entity.entity_id
 

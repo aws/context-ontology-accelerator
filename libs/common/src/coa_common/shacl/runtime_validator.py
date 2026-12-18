@@ -49,6 +49,7 @@ from rdflib import Graph, Namespace, URIRef
 from rdflib.term import Node
 
 from coa_common.shacl.row_to_rdf import ArtifactReadError, RowToRdf
+from coa_common.shacl.rule_identity import RuleRef, rule_sort_key
 from coa_common.shacl.safety import engine_guards_active
 from coa_common.shacl.shape_source import ParsedShapes, ShapeSource
 
@@ -189,10 +190,17 @@ class ConformanceWarning:
     # "your source data is bad" from "a rule inferred something that then failed a
     # check". Derived triples are validated then DISCARDED — never returned as data.
     derived: bool = False
+    # The name of the rule (as the steward wrote it) behind the violated shape, and its
+    # id. Empty for a shape published before shapes carried the rule's mark. Only the
+    # name is serialized: it is text written for people, unlike a shape IRI or message.
+    rule: str = ""
+    rule_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize the warning to a trace-safe dict (row, shape, message, component)."""
+        """Serialize the warning to a trace-safe dict (row, shape, message, component, rule)."""
         d: dict[str, Any] = {"row": self.row, "shape": self.shape, "message": self.message}
+        if self.rule:
+            d["rule"] = self.rule
         if self.component:
             d["component"] = self.component
         if self.focus:
@@ -230,6 +238,11 @@ class ValidationOutcome:
     # intentionally does not gate on constrained columns so the notion does not
     # apply there. Never merged into a claim of coverage.
     unvalidated_columns: list[str] = field(default_factory=list)
+    # The named rules this run evaluated, and the named rules it could not (a column a
+    # rule reads was not returned). A rule published before shapes carried its name is in
+    # neither list; the counts above still include it.
+    rules_evaluated: list[RuleRef] = field(default_factory=list)
+    rules_not_evaluated: list[RuleRef] = field(default_factory=list)
 
     @property
     def status(self) -> str:
@@ -395,16 +408,16 @@ class RuntimeShaclValidator:
 
     def _run_pyshacl(
         self, data_graph: Graph, shapes_graph: Graph, namespace: str, ontology_version: str
-    ) -> tuple[list[Graph], int]:
-        """Run pyshacl; return the results graphs and how many shapes could not run.
+    ) -> tuple[list[Graph], list[Graph]]:
+        """Run pyshacl; return the results graphs and the shape parts that could not run.
 
         When the whole run raises, each targeted shape is run on its own so one
         broken rule cannot switch off every other rule. Shapes that still raise
-        are counted, and the caller reports the outcome as partial. An empty list
-        means nothing could run.
+        are returned, and the caller reports the outcome as partial. An empty
+        results list means nothing could run.
         """
         try:
-            return [self._pyshacl(data_graph, shapes_graph)], 0
+            return [self._pyshacl(data_graph, shapes_graph)], []
         except Exception as e:  # service boundary: informational feature never breaks a query
             # Log the exception TYPE only, never str(e): a pyshacl/rdflib error can
             # embed a literal from the data graph (a PII risk) into CloudWatch.
@@ -419,14 +432,14 @@ class RuntimeShaclValidator:
             )
         parts = split_shapes_by_root(shapes_graph)
         if len(parts) <= 1:
-            return [], len(parts)
+            return [], parts
         results: list[Graph] = []
-        failed = 0
+        failed: list[Graph] = []
         for part in parts:
             try:
                 results.append(self._pyshacl(data_graph, part))
             except Exception as e:  # one shape failing must not hide the others
-                failed += 1
+                failed.append(part)
                 logger.warning(
                     "shacl_shape_validation_error",
                     namespace=namespace,
@@ -516,6 +529,10 @@ class RuntimeShaclValidator:
 
         rules_checked = shapes.rule_count if self._advanced else 0
         rules_unprojected = 0
+        # Start with every named rule as evaluated; advanced mode narrows by rule coverage below,
+        # constraints mode by the projected properties after validation.
+        rules_evaluated: list[RuleRef] = list(shapes.rules)
+        rules_not_evaluated: list[RuleRef] = []
         if self._advanced:
             # SHACL-AF rules can reference ANY mapped property (a rule's
             # antecedent may span columns beyond a single constrained path), so we
@@ -526,10 +543,12 @@ class RuntimeShaclValidator:
             if coverage is not None:
                 # A cross-field rule is checked only when every column it reads was
                 # returned; with none checked, the run checked nothing.
-                rules_checked, rules_unprojected, unvalidated = coverage
+                rules_checked, rules_unprojected, unvalidated, rules_evaluated, rules_not_evaluated = coverage
                 if rules_checked == 0:
                     skipped = ValidationOutcome.skip(SkipReason.NO_CONSTRAINED_COLUMN)
                     skipped.rules_skipped_unprojected = rules_unprojected
+                    # Named, so a result another plugin checked still lists these as not checked.
+                    skipped.rules_not_evaluated = rules_not_evaluated
                     return skipped
         else:
             # Constraints: no projected column maps to a constrained property →
@@ -564,7 +583,7 @@ class RuntimeShaclValidator:
         shapes_graph = shapes.graph
         if shapes_graph is None:  # checked above; restated for the type checker
             return ValidationOutcome.skip(SkipReason.NO_SHAPES)
-        results, failed = self._run_pyshacl(data_graph, shapes_graph, namespace, ontology_version)
+        results, failed_parts = self._run_pyshacl(data_graph, shapes_graph, namespace, ontology_version)
         if not results:
             return ValidationOutcome.skip(SkipReason.VALIDATOR_ERROR)
 
@@ -584,26 +603,37 @@ class RuntimeShaclValidator:
                 results_graph,
                 data_graph=data_graph if self._advanced else None,
                 projected_paths=projected_uris,
+                shape_rules=shapes.shape_rules,
             )
         ]
+        if not self._advanced:
+            # A constraints rule was checked on these rows only if a property it
+            # constrains was returned (the others cannot fail on this result).
+            rules_evaluated, rules_not_evaluated = _split_by_projection(shapes, projected_uris)
+        # A rule whose shape raised was not checked, whatever the other shapes found.
+        rules_evaluated, rules_not_evaluated = _drop_failed_rules(
+            rules_evaluated, rules_not_evaluated, failed_parts, shapes.shape_rules
+        )
         # Surface WHAT was checked. A rules plugin (advanced) reports rule_count;
         # a constraints plugin reports constraint_count. shapes_evaluated is the
         # node-shape tally either way. A shape that raised makes the run partial.
         return ValidationOutcome(
             skipped=False,
-            skip_reason=SkipReason.VALIDATOR_ERROR if failed else None,
+            skip_reason=SkipReason.VALIDATOR_ERROR if failed_parts else None,
             warnings=warnings,
             constraints_checked=0 if self._advanced else shapes.constraint_count,
             rules_checked=rules_checked,
             rules_skipped_unprojected=rules_unprojected,
             shapes_evaluated=shapes.shape_count,
             unvalidated_columns=unvalidated,
+            rules_evaluated=rules_evaluated,
+            rules_not_evaluated=rules_not_evaluated,
         )
 
     def _rule_coverage(
         self, shapes: ParsedShapes, columns: list[str], namespace: str, ontology_version: str
-    ) -> tuple[int, int, list[str]] | None:
-        """``(rules checked, rules skipped, unvalidated columns)`` for a result's columns.
+    ) -> tuple[int, int, list[str], list[RuleRef], list[RuleRef]] | None:
+        """``(rules checked, rules skipped, unvalidated columns, named rules checked, named rules skipped)``.
 
         A rule (each ``sh:sparql`` / ``sh:rule``) reads the mapped properties its
         query or shape names. It counts as checked only when all of them were
@@ -627,17 +657,32 @@ class RuntimeShaclValidator:
         projected = set().union(*column_props.values()) if column_props else set()
         checked = skipped = 0
         read: set[str] = set()
+        refs_checked: set[RuleRef] = set()
+        refs_skipped: set[RuleRef] = set()
         for owner, node in [*graph.subject_objects(SH.sparql), *graph.subject_objects(SH.rule)]:
             text = " ".join(str(o) for _p, o in graph.predicate_objects(node))
             text += " " + " ".join(str(o) for o in graph.objects(owner, SH.path))
             needs = {p for p in mapped if _names_property(text, p)}
+            ref = shapes.shape_rules.get(node) or shapes.shape_rules.get(owner)
             if needs <= projected and (needs or projected):
                 checked += 1
                 read |= needs
+                if ref is not None:
+                    refs_checked.add(ref)
             else:
                 skipped += 1
+                if ref is not None:
+                    refs_skipped.add(ref)
         unvalidated = [c for c in columns if not (column_props[c] & read)]
-        return checked, skipped, unvalidated
+        # A rule with a part that ran counts as checked: only a rule none of whose
+        # parts could run is reported as not checked.
+        return (
+            checked,
+            skipped,
+            unvalidated,
+            sorted(refs_checked, key=rule_sort_key),
+            sorted(refs_skipped - refs_checked, key=rule_sort_key),
+        )
 
     def validate_graph(
         self,
@@ -675,7 +720,7 @@ class RuntimeShaclValidator:
         if self._over_work_cap(len(set(data_graph.subjects())), shapes, namespace):
             return ValidationOutcome.skip(SkipReason.WORK_CAP)
 
-        results, failed = self._run_pyshacl(data_graph, shapes.graph, namespace, ontology_version)
+        results, failed_parts = self._run_pyshacl(data_graph, shapes.graph, namespace, ontology_version)
         if not results:
             return ValidationOutcome.skip(SkipReason.VALIDATOR_ERROR)
 
@@ -689,15 +734,21 @@ class RuntimeShaclValidator:
                 results_graph,
                 data_graph=data_graph if self._advanced else None,
                 projected_paths=None,
+                shape_rules=shapes.shape_rules,
             )
         ]
+        rules_evaluated, rules_not_evaluated = _drop_failed_rules(
+            list(shapes.rules), [], failed_parts, shapes.shape_rules
+        )
         return ValidationOutcome(
             skipped=False,
-            skip_reason=SkipReason.VALIDATOR_ERROR if failed else None,
+            skip_reason=SkipReason.VALIDATOR_ERROR if failed_parts else None,
             warnings=warnings,
             constraints_checked=0 if self._advanced else shapes.constraint_count,
             rules_checked=shapes.rule_count if self._advanced else 0,
             shapes_evaluated=shapes.shape_count,
+            rules_evaluated=rules_evaluated,
+            rules_not_evaluated=rules_not_evaluated,
         )
 
     @staticmethod
@@ -705,6 +756,7 @@ class RuntimeShaclValidator:
         results_graph: Graph,
         data_graph: Graph | None = None,
         projected_paths: frozenset[str] | None = None,
+        shape_rules: dict[Node, RuleRef] | None = None,
     ) -> list[ConformanceWarning]:
         """Map each ``sh:ValidationResult`` to a per-row ``ConformanceWarning``.
 
@@ -743,6 +795,7 @@ class RuntimeShaclValidator:
             source_shape = next(results_graph.objects(result, SH.sourceShape), None)
             path = next(results_graph.objects(result, SH.resultPath), None)
             component = next(results_graph.objects(result, SH.sourceConstraintComponent), None)
+            ref = _result_rule(results_graph, result, source_shape, shape_rules)
 
             row = _row_index(focus)
             focus_iri = ""
@@ -798,11 +851,85 @@ class RuntimeShaclValidator:
                     component=_local_name(component),
                     focus=focus_iri,
                     derived=derived,
+                    rule=ref.name if ref else "",
+                    rule_id=ref.rule_id if ref else "",
                 )
             )
 
         warnings.sort(key=lambda w: (w.row, w.shape))
         return warnings
+
+
+def _drop_failed_rules(
+    evaluated: list[RuleRef],
+    not_evaluated: list[RuleRef],
+    failed_parts: list[Graph],
+    shape_rules: dict[Node, RuleRef],
+) -> tuple[list[RuleRef], list[RuleRef]]:
+    """Move the rules whose shape raised out of ``evaluated``, so none of them is reported as passed.
+
+    The rules are found through the marks on the shapes of each failed part. When a part holds no
+    marked shape, which rule failed is unknown, so none of the evaluated rules counts as checked.
+    """
+    if not failed_parts:
+        return evaluated, not_evaluated
+    failed = {
+        shape_rules[n] for part in failed_parts for n in {*part.subjects(), *part.objects()} if n in shape_rules
+    } or set(evaluated)
+    kept = [r for r in evaluated if r not in failed]
+    dropped = [r for r in evaluated if r in failed]
+    return kept, sorted({*not_evaluated, *dropped}, key=rule_sort_key)
+
+
+def _result_rule(
+    results_graph: Graph, result: Node, source_shape: Node | None, shape_rules: dict[Node, RuleRef] | None
+) -> RuleRef | None:
+    """The rule behind a validation result: its source shape's, else its source constraint's."""
+    if not shape_rules:
+        return None
+    for node in (source_shape, next(results_graph.objects(result, SH.sourceConstraint), None)):
+        if node is not None and (ref := shape_rules.get(node)) is not None:
+            return ref
+    return None
+
+
+def _split_by_projection(shapes: ParsedShapes, projected: frozenset[str] | None) -> tuple[list[RuleRef], list[RuleRef]]:
+    """Split a constraints artifact's named rules into those a returned column let run and those not.
+
+    With no way to tell which properties were returned, every rule counts as evaluated.
+    """
+    evaluated: list[RuleRef] = []
+    skipped: list[RuleRef] = []
+    for ref in shapes.rules:
+        paths = shapes.rule_paths.get(ref)
+        if projected is None or not paths or paths & projected:
+            evaluated.append(ref)
+        else:
+            skipped.append(ref)
+    return evaluated, skipped
+
+
+# Most rules named on one trace step; ``rulesAppliedCount`` carries the true total.
+MAX_RULES_APPLIED = 50
+
+
+def rules_applied(outcome: ValidationOutcome) -> tuple[list[dict[str, str]], int]:
+    """The named rules a validation applied, each ``passed``, ``violated`` or ``not_checked``.
+
+    Returns ``(entries, total)``: ``entries`` sorted by name and capped at
+    :data:`MAX_RULES_APPLIED`, ``total`` the uncapped count. A rule is ``violated`` when a
+    warning names it, ``passed`` when it ran with no warning, and ``not_checked`` when no
+    part of it could run on this result.
+    """
+    violated = {w.rule_id for w in outcome.warnings if w.rule_id}
+    states: dict[RuleRef, str] = {}
+    for ref in outcome.rules_not_evaluated:
+        states[ref] = "violated" if ref.rule_id in violated else "not_checked"
+    for ref in outcome.rules_evaluated:
+        states[ref] = "violated" if ref.rule_id in violated else "passed"
+    ordered = sorted(states.items(), key=lambda item: rule_sort_key(item[0]))
+    entries = [{"name": ref.name, "result": result} for ref, result in ordered[:MAX_RULES_APPLIED]]
+    return entries, len(ordered)
 
 
 def _row_index(focus_node: Node | None) -> int | None:
@@ -826,23 +953,29 @@ MAX_UNVALIDATED_COLUMNS = 50
 
 
 def group_violations(warnings: list[ConformanceWarning]) -> list[dict[str, Any]]:
-    """Aggregate warnings by (shape, constraint component) with DISTINCT-row counts.
+    """Aggregate warnings by (shape, constraint component, rule) with DISTINCT-row counts.
 
-    Returns ``[{shape, component, rowCount}]`` sorted by descending row count then
-    shape, computed over the FULL warning set (so the grouped totals stay exact
+    Returns ``[{shape, component, rowCount, rule?}]`` sorted by descending row count, then
+    shape, then rule (``rule`` is present only when the warnings carried a rule name),
+    computed over the FULL warning set (so the grouped totals stay exact
     even when the raw per-row list is capped by ``MAX_SERIALIZED_WARNINGS``). A
     row that violates two constraints in the same group is counted once for that
     group. ``shape`` is the (still plugin-prefixed) id the warning carries; the UI
     shortens it for display.
     """
-    groups: dict[tuple[str, str], set[int]] = {}
+    groups: dict[tuple[str, str, str], set[int]] = {}
     for w in warnings:
-        key = (w.shape, w.component)
+        key = (w.shape, w.component, w.rule)
         groups.setdefault(key, set()).add(w.row)
     # Sort on the typed source values (count desc, shape asc) BEFORE projecting
     # to the dict, so mypy sees ints/strs rather than dict[str, object] values.
-    ordered = sorted(groups.items(), key=lambda item: (-len(item[1]), item[0][0]))
-    out = [{"shape": shape, "component": component, "rowCount": len(rows)} for (shape, component), rows in ordered]
+    ordered = sorted(groups.items(), key=lambda item: (-len(item[1]), item[0][0], item[0][2]))
+    out: list[dict[str, Any]] = []
+    for (shape, component, rule), rows in ordered:
+        group: dict[str, Any] = {"shape": shape, "component": component, "rowCount": len(rows)}
+        if rule:
+            group["rule"] = rule
+        out.append(group)
     return out
 
 
@@ -922,4 +1055,5 @@ __all__ = [
     "SkipReason",
     "ValidationOutcome",
     "group_violations",
+    "rules_applied",
 ]

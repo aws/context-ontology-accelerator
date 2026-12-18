@@ -5,7 +5,7 @@
 
 EvaluateMetrics binds a graph call against the namespace's stored catalog, and the prototype compiles it from its
 catalog file. Both must be the same segments: one created through governed-document ImportMetrics answers, and
-an edited body is the one executed. The bundled source policy (graph, allowed predicates,
+an edited body is the one executed. The bundled source policy (graph and
 predicate policy) and measures stay as they are. These run the real prototype on the local RDFLib dataset (the demo
 seam) and check what the deployed entry point is handed.
 """
@@ -74,7 +74,7 @@ def _import(documents: list[dict[str, Any]], replace: bool = False) -> None:
 def _segment(name: str, text: str, parameters: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     document = {
         "name": name,
-        "scope": {"entityId": "household"},
+        "scope": {"entityId": "housemate"},
         "parameters": parameters or [],
         "absence": "no_row_or_edge",
         "body": {"sparql": {"languageVersion": "1.1", "memberVariable": "member", "text": text}},
@@ -99,37 +99,37 @@ def demo_env(tmp_path: Path) -> dict[str, str]:
 
 def _members(env: dict[str, str], segment: str, params: dict[str, Any] | None = None) -> list[str]:
     condition: dict[str, Any] = {"segment": segment, **({"params": params} if params else {})}
-    request = {"entity": "household", "segments": [condition], "read": "members", "maxMembers": 40}
+    request = {"entity": "housemate", "segments": [condition], "read": "members", "maxMembers": 40}
     status, answer = _send("POST", EVALUATE_ROUTE, request, env)
     assert (status, answer.get("status")) == (200, "ok"), answer
     return sorted(m["value"] for m in answer["members"])
 
 
-def _households(keep: Any) -> list[str]:
+def _housemates(keep: Any) -> list[str]:
     return sorted(f"{ID}hh/{h}" for h, item in DATA.items() if keep(item))
 
 
 def test_a_bundled_segment_still_answers_as_before(demo_env: dict[str, str]) -> None:
-    expected = _households(lambda item: Decimal(item["scores"]["app"].get("youtube", "-1")) > Decimal("0.8"))
+    expected = _housemates(lambda item: Decimal(item["scores"]["app"].get("youtube", "-1")) > Decimal("0.8"))
     assert _members(demo_env, "appAffinity", {"app": YOUTUBE, "minScore": 0.8}) == expected
 
 
 def test_a_stored_segment_the_bundle_does_not_have_answers_from_its_stored_body(demo_env: dict[str, str]) -> None:
     text = f"?member <{SCHEMA}appAffinity> ?a . ?a <{SCHEMA}target> <{ID}app/streamflix> ."
     _import([_segment("streamflixFan", text)])
-    assert _members(demo_env, "streamflixFan") == _households(lambda item: "streamflix" in item["scores"]["app"])
+    assert _members(demo_env, "streamflixFan") == _housemates(lambda item: "streamflix" in item["scores"]["app"])
 
 
 def test_an_edited_body_is_the_one_executed(demo_env: dict[str, str]) -> None:
-    """appAffinity re-stored with >=: households scoring exactly 0.80 now qualify (the bundle says >)."""
+    """appAffinity re-stored with >=: housemates scoring exactly 0.80 now qualify (the bundle says >)."""
     text = (
         f"?member <{SCHEMA}appAffinity> ?a . ?a <{SCHEMA}target> ?app . ?a <{SCHEMA}score> ?score . "
         "FILTER (?score >= ?minScore)"
     )
     edited = _segment("appAffinity", text, [APP, {**MIN_SCORE, "operator": ">=", "operatorOverride": True}])
     _import([edited], replace=True)
-    at_least = _households(lambda item: Decimal(item["scores"]["app"].get("youtube", "-1")) >= Decimal("0.8"))
-    strictly = _households(lambda item: Decimal(item["scores"]["app"].get("youtube", "-1")) > Decimal("0.8"))
+    at_least = _housemates(lambda item: Decimal(item["scores"]["app"].get("youtube", "-1")) >= Decimal("0.8"))
+    strictly = _housemates(lambda item: Decimal(item["scores"]["app"].get("youtube", "-1")) > Decimal("0.8"))
     assert at_least != strictly, "the fixture must tell >= from >"
     assert _members(demo_env, "appAffinity", {"app": YOUTUBE, "minScore": 0.8}) == at_least
 
@@ -154,7 +154,7 @@ def test_an_entity_parameter_s_allowed_values_stay_on_the_governed_side(demo_env
             if p["type"] == "entity":
                 p["allowedValues"] = [YOUTUBE, ID + "app/streamflix"]
     _import(listed, replace=True)
-    expected = _households(lambda item: Decimal(item["scores"]["app"].get("youtube", "-1")) > Decimal("0.8"))
+    expected = _housemates(lambda item: Decimal(item["scores"]["app"].get("youtube", "-1")) > Decimal("0.8"))
     assert _members(demo_env, "appAffinity", {"app": YOUTUBE, "minScore": 0.8}) == expected
 
 
@@ -165,7 +165,7 @@ MIN_GENRE = {**MIN_SCORE, "name": "minGenreScore"}
 def test_the_accepted_example_evaluates_and_the_namespace_still_answers(demo_env: dict[str, str]) -> None:
     """The example every SPARQL refusal shows is stored, answers, and leaves the other segments answering."""
     _import([_segment("streamflixSportsFans", ACCEPTED_EXAMPLE, [MIN_APP, MIN_GENRE])])
-    expected = _households(
+    expected = _housemates(
         lambda item: (
             Decimal(item["scores"]["app"].get("streamflix", "-1")) > Decimal("0.5")
             and Decimal(item["scores"]["genre"].get("sports", "-1")) > Decimal("0.5")
@@ -181,7 +181,7 @@ COMPILABLE = {
     "example": (ACCEPTED_EXAMPLE, [MIN_APP, MIN_GENRE]),
     "plain-string-object": (f'?member <{SCHEMA}dma> "Metro West" .', []),
     "type-and-lists": (
-        S_PREFIX + "SELECT DISTINCT ?member WHERE { ?member a s:Household ; s:appAffinity ?a , ?b .\n"
+        S_PREFIX + "SELECT DISTINCT ?member WHERE { ?member a s:Housemate ; s:appAffinity ?a , ?b .\n"
         "?a s:target app:youtube ; s:score ?score . ?b s:target app:youtube_tv . FILTER ((?score > ?minScore)) }",
         [MIN_SCORE],
     ),

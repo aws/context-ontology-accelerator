@@ -31,8 +31,8 @@ describe("useCoaNativeExport", () => {
   it("reads the selected native export and keeps its governed definitions", async () => {
     const segment = {
       kind: "segment",
-      key: "households",
-      document: { name: "households", body: { sparql: {} } },
+      key: "housemates",
+      document: { name: "housemates", body: { sparql: {} } },
     };
     mockGet.mockResolvedValue({
       documentFormat: "coa-native",

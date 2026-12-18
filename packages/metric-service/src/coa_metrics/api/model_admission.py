@@ -22,11 +22,20 @@ from coa_control_plane_server.models.metric_document_format import (  # type: ig
 )
 
 from coa_metrics import export_report, governed_sides, metric_grant, ossie, readable_catalog, sql_contract
-from coa_metrics.api import create_metric, evaluate_metrics, governed_import, interchange, metric_records, metric_writer
+from coa_metrics.api import (
+    create_metric,
+    evaluate_metrics,
+    governed_import,
+    governed_tables,
+    interchange,
+    metric_records,
+    metric_writer,
+)
 from coa_metrics.api.import_s3_key import upload_owner
 from coa_metrics.api.model_transport import Refused, document_text, governed_body, governed_file
 from coa_metrics.governed_store import NeptuneEnvelopeStore
 from coa_metrics.neptune_client import MetricDefinition
+from coa_metrics.source_status import SourceValidationUnavailableError
 
 logger = structlog.get_logger(__name__)
 
@@ -194,6 +203,9 @@ def import_document(
         refused = Refused(*interchange._refusal(exc))
     except ossie.FragmentsNotWritten as exc:
         raise Refused(503, {"message": str(exc)}) from exc
+    except SourceValidationUnavailableError as exc:
+        logger.error("metric_import_source_validation_unavailable", namespace=namespace, error=type(exc).__name__)
+        raise Refused(503, {"message": "Data source validation is unavailable — try again later"}) from exc
     except Exception as exc:
         logger.warning("metric_import_unavailable", namespace=namespace, error=type(exc).__name__, exc_info=True)
         raise Refused(503, {"message": "the metric catalog is unavailable; retry later"}) from exc
@@ -226,13 +238,19 @@ def _import_document(
             else governed_file(document_text(namespace, body, document_format, upload_owner(event)), body)
         )
         grant = authorize_write_targets(grant, _document_targets(values["documents"]))
-        items = interchange._registered_items(namespace, {values["dataSourceId"]}, single=True)
+        items = interchange._registered_items(namespace, {values["dataSourceId"]}, single=True, approved=False)
         attempt = ImportAttempt(namespace, grant, items)
         exported = {"documents": values["documents"], "loss": values.get("loss", [])}
 
         def governed(catalog: Catalog, mode: Mode, outside: readable_catalog.Outside) -> dict[str, Any]:
             sql_contract.require_statements(exported["documents"])
-            return import_namespace(catalog, namespace, exported, principal, replace=values.get("replace", False))
+            report = import_namespace(catalog, namespace, exported, principal, replace=values.get("replace", False))
+            # The import's own checks first, then the metric create gate's (source approval, then each dataset's
+            # table): a refusal of either rolls the write back, and validation answers in the same order.
+            absent = governed_tables.write_refusal(namespace, items, exported["documents"], values["dataSourceId"])
+            if absent is not None:
+                raise absent
+            return report
 
         return attempt.execute(exported["documents"], governed, checking=checking)
     text = document_text(namespace, body, document_format, upload_owner(event))

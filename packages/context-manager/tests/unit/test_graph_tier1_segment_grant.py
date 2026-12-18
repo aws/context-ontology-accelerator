@@ -69,7 +69,7 @@ def test_a_segment_readable_only_as_part_of_a_metric_is_not_counted() -> None:
     """Its values name the metric's filter, but asking for its own count declines without naming the segment."""
     readable = readable_catalog(_catalog(filters=[{"segment": "appAffinity", "values": {}}]), _GRANT)
     labels = LabelIndex.from_rows(readable.segments, demo_rows(readable.segments))
-    decline = bind("How many households have YouTube above 0.8?", readable, labels)
+    decline = bind("How many housemates have YouTube above 0.8?", readable, labels)
     assert isinstance(decline, GraphDecline)
     assert decline.reason.startswith("no segment counts")
     assert decline.recognised == ()

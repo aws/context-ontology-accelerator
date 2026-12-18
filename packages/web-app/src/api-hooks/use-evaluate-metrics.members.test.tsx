@@ -14,7 +14,7 @@ import {
 const api = vi.hoisted(() => ({ post: vi.fn() }));
 vi.mock("@components/ApiClientProvider", () => ({ useApiClient: () => api }));
 const input: EvaluateMetricsInput = {
-  entity: "household",
+  entity: "housemate",
   read: "members",
   maxMembers: 40,
   segmentLogic: "AND",
@@ -62,7 +62,7 @@ describe("a members read above its listing bound", () => {
         [
           "/namespaces/namespace/evaluate-metrics",
           {
-            entity: "household",
+            entity: "housemate",
             metrics: ["member_count"],
             segmentLogic: "AND",
             segments: input.segments,
@@ -118,7 +118,7 @@ describe("a members read above its listing bound", () => {
   it("does not replace a measure's row-limit refusal with a member count", async () => {
     api.post.mockResolvedValue(refused);
     expect(
-      await evaluate({ entity: "household", metrics: ["revenue"] }),
+      await evaluate({ entity: "housemate", metrics: ["revenue"] }),
     ).toEqual(refused);
     expect(api.post).toHaveBeenCalledTimes(1);
   });

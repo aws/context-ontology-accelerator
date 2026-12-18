@@ -59,6 +59,7 @@ from coa_sources.database.errors import PermanentScanError, TransientScanError, 
 from coa_sources.database.glue_ownership import assert_namespace_may_catalog
 from coa_sources.database.metadata_writer import write_to_datazone
 from coa_sources.database.metrics import emit_metric
+from coa_sources.database.progress import remaining_s, set_remaining_time_source
 from coa_sources.database.rescan import (
     diff_tables,
     mark_for_enrichment_backfill,
@@ -72,7 +73,17 @@ from coa_sources.database.secret_binding import SecretNamespaceBindingError, req
 from coa_sources.database.sub_types import CONNECTOR_BACKED_SUB_TYPES
 
 logger = logging.getLogger(__name__)
-logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
+# The level is set on the package logger too, not only on this module's: the
+# connectors, the Athena sampler and the DataZone writer log from their own
+# modules, which otherwise inherit the Lambda root logger's WARNING and drop
+# every INFO line, so a scan that hit the 900 s timeout left no trace of which
+# phase used the time. Third-party loggers (boto3, urllib3) keep the root level.
+# A Lambda advanced-logging level (AWS_LAMBDA_LOG_LEVEL) wins over LOG_LEVEL; Python
+# has no TRACE, so it maps to DEBUG as the Lambda runtime does.
+_LOG_LEVEL = os.getenv("AWS_LAMBDA_LOG_LEVEL") or os.getenv("LOG_LEVEL") or "INFO"
+_LOG_LEVEL = "DEBUG" if _LOG_LEVEL == "TRACE" else _LOG_LEVEL
+logger.setLevel(_LOG_LEVEL)
+logging.getLogger("coa_sources").setLevel(_LOG_LEVEL)
 
 DATASOURCES_TABLE = os.environ["SOURCES_TABLE"]
 SCAN_JOBS_TABLE = os.environ["SOURCE_SCAN_JOBS_TABLE"]
@@ -187,6 +198,10 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
 
     source_id = datasource_id.removeprefix("DS#")
 
+    # Progress lines in the long phases report the invocation's remaining time.
+    get_remaining = getattr(context, "get_remaining_time_in_millis", None)
+    set_remaining_time_source(get_remaining if callable(get_remaining) else None)
+
     logger.info(
         "Discovery started: datasource=%s scan_job=%s type=%s",
         datasource_id,
@@ -284,6 +299,7 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             # un-approved edits made during an open review are intentionally NOT
             # preserved across a fresh re-scan.
             existing_backup = _read_existing_backup(source_id) if had_open_rescan else None
+            logger.info("Re-scan asset read starting: datasource=%s remaining_s=%s", datasource_id, remaining_s())
             live = read_assets_for_datasource(SMUS_DOMAIN_ID, project_id, datasource_id)
             accepted = reconstruct_approved_baseline(live, existing_backup, source_id=source_id)
             diff = diff_tables(accepted, metadata.tables)

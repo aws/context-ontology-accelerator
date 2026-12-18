@@ -12,6 +12,7 @@ import * as opensearchserverless from "aws-cdk-lib/aws-opensearchserverless";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import { DockerImageAsset, Platform } from "aws-cdk-lib/aws-ecr-assets";
 import { Construct, Node } from "constructs";
+import { addVpceOnlyRuntimePolicies } from "../../utils/agentcore-policy";
 import { graphSourceNeptuneClusterArns } from "../../utils/graph-source-clusters";
 import type { IAlarmActionStrategy } from "cdk-monitoring-constructs/lib/common/alarm/action";
 import {
@@ -20,8 +21,15 @@ import {
   DEFAULT_QUERY_INTEGRATION_TIMEOUT_S,
   resolveQueryIntegration,
   guardrailProfileResources,
+  prefixedLambdaArn,
   resolvePreferIpv4BuildArgs,
 } from "../../context";
+import { METRIC_API_FUNCTION_NAME } from "./metric-service-stack";
+import {
+  SERVE_ROUTE_DEFAULT_S,
+  serveResolveSeconds,
+  serveRouteSeconds,
+} from "../../utils/metric-timeouts";
 import {
   SERVE_MEMORY_ACTIONS,
   SERVE_MODEL_ACTIONS,
@@ -31,6 +39,10 @@ import {
 import { agentCoreSupportedSubnets } from "../../utils/agentcore-az";
 import { retainAgentCoreSecurityGroup } from "../../utils/agentcore-teardown";
 import { brandEnv } from "../../utils/brand-env";
+import {
+  GOVERNED_REFUSAL_POLICIES,
+  optionalContextEnv,
+} from "../../utils/context-env";
 import { parseEcrImageUri } from "../../utils/ecr-utils";
 import { bundlePython } from "../../utils/python-bundling";
 import { fromRoot, Paths } from "../../paths";
@@ -125,6 +137,12 @@ export interface ServeStackProps extends cdk.StackProps {
    * to AgentCore Runtime. Omit to pass all subnets through.
    */
   readonly agentCoreAzNames?: string[];
+  /**
+   * Private mode (#1769): the AgentCore VPC endpoint the runtime may be invoked
+   * through. When set, the runtime and its DEFAULT endpoint get resource
+   * policies that deny every other source.
+   */
+  readonly agentCoreVpcEndpointId?: string;
 
   /** Bedrock LLM model ID for query resolution (NL-to-SPARQL, synthesis).
    *  Defaults to DEFAULT_BEDROCK_LLM_MODEL_ID when omitted. */
@@ -314,27 +332,52 @@ export class ServeStack extends SCLStack {
     );
 
     const runtimeName = this.agentRuntimeName.replace(/-/g, "_");
-    const evaluateApiUrl = evaluateRoute(
-      this.node.tryGetContext("serve_evaluate_api_url"),
-      cdk.Token.isUnresolved(region) ? props.deployRegion : region,
+    // Structured requests and governed Tier 1 call EvaluateMetrics by invoking the metric API function directly, the
+    // one way serve reaches it (API Gateway's 29 s integration limit would cut a long count off). The function's ARN
+    // is built from its fixed name, as the MCP stack does, so serve takes no dependency on the metric-service stack
+    // (serve and mcp share one image asset). The setting and the grant below are unconditional. The retired context
+    // keys serve_evaluate_api_url and serve_metric_transport fail the synth (assertNoRetiredContextKeys).
+    const metricApiLambdaArn = prefixedLambdaArn(
+      this,
+      METRIC_API_FUNCTION_NAME,
     );
+    // The timeout chain (utils/metric-timeouts.ts): serve's request cap (200 s) over the one governed call (130 s),
+    // which the metric function's direct budget (140 s) bounds in turn.
+    const resolveTimeoutS = serveResolveSeconds(this.node);
+    const tier1RouteS = serveRouteSeconds(this.node);
     const tier1RefreshIntervalS = refreshInterval(
       this.node.tryGetContext("serve_tier1_refresh_interval_s"),
     );
     if (this.node.tryGetContext("tier1_matcher_mode") !== undefined) {
       throw new Error(
-        "tier1_matcher_mode is replaced by serve_tier1_llm_matcher: leave it unset (false) where you used spacy, " +
-          "and use -c serve_tier1_llm_matcher=true for the LLM matcher",
+        "tier1_matcher_mode is replaced by serve_tier1_llm_matcher: leave it unset (on, cascade) where you used " +
+          "cascade, and use -c serve_tier1_llm_matcher=false for spaCy only",
       );
     }
-    // On, the Tier 1 LLM matcher runs after spaCy declines ("cascade"); off, spaCy only, no model call.
+    // On (the default), the Tier 1 LLM matcher runs after spaCy declines ("cascade"); off, spaCy only, no model call.
     const tier1MatcherMode = contextFlag(
       this.node,
       "serve_tier1_llm_matcher",
-      false,
+      true,
     )
       ? "cascade"
       : "spacy";
+    // Governed Tier 1 settings, each passed only when its context key is set, so serve's defaults stay the source of
+    // truth: the refusal policy, the members bound (a larger read is refused) and the LLM-matcher confidence.
+    const governedEnv = optionalContextEnv(this.node, {
+      governed_refusal_policy: "COA_GOVERNED_REFUSAL_POLICY",
+      tier1_max_members: "TIER1_MAX_MEMBERS",
+      tier1_llm_match_confidence: "TIER1_LLM_MATCH_CONFIDENCE",
+    });
+    const refusalPolicy = governedEnv.COA_GOVERNED_REFUSAL_POLICY;
+    if (
+      refusalPolicy !== undefined &&
+      !GOVERNED_REFUSAL_POLICIES.includes(refusalPolicy.trim().toLowerCase())
+    ) {
+      throw new Error(
+        `governed_refusal_policy must be one of ${GOVERNED_REFUSAL_POLICIES.join(", ")} (got "${refusalPolicy}")`,
+      );
+    }
 
     // ── Security Group ──────────────────────────────────────────────────
 
@@ -698,6 +741,188 @@ export class ServeStack extends SCLStack {
       const { timeoutSeconds: metricTimeoutSeconds } = resolveQueryIntegration(
         this.node,
       );
+      // Serve's optional tuning settings: request and route budgets, timeouts, retrieval strategies, the SHACL and
+      // stop-signal switches and the governed Tier 1 settings. The runtime gets them as one SERVE_SETTINGS JSON object
+      // of strings, which coa_serve/settings_env.py expands into the environment before any serve module reads it (an
+      // explicit variable wins): AgentCore allows at most 50 environment variables. Identity, endpoints, tables,
+      // models and the feature and security switches stay plain variables. The "50 environment variables" tests in
+      // serve-stack.test.ts guard the count at synth with every optional setting on.
+      const serveSettings: Record<string, string> = {
+        // Serve reads the REST integration timeout only where it is extended past the default.
+        ...(metricTimeoutSeconds > DEFAULT_QUERY_INTEGRATION_TIMEOUT_S && {
+          QUERY_INTEGRATION_TIMEOUT_S: String(metricTimeoutSeconds),
+        }),
+        // Redshift Data API `Database` used for awsdatacatalog queries.
+        // Redshift Serverless namespaces default their DB to "dev"; override
+        // via the redshift_serve_database context if a namespace differs.
+        REDSHIFT_SERVE_DATABASE:
+          (this.node.tryGetContext("redshift_serve_database") as string) ??
+          "dev",
+        // Default engine for a request that does not set `options.mode`. Standard
+        // (not deep reasoning), because deep reasoning runs ~90s at p50 and the
+        // REST/MCP callers time out at 15-30s. This does NOT gate construction —
+        // the deep-reasoning retriever is always built, so an explicit
+        // `options.mode: "deep-reasoning"` still engages the loop.
+        //
+        // Within standard, the engine is "lexical-baseline" running topic_beam
+        // (LEXICAL_RETRIEVER_STRATEGY below). Override with TIER3_STRATEGY context to get
+        // back to "hand-rolled" (or "deep-reasoning") deployment-wide.
+        TIER3_STRATEGY:
+          (this.node.tryGetContext("tier3_strategy") as string) ??
+          "lexical-baseline",
+        // The graphrag strategy standard mode runs under lexical-baseline. Only
+        // consulted when TIER3_STRATEGY == "lexical-baseline"; a per-request
+        // options.retrieverStrategy still overrides it.
+        LEXICAL_RETRIEVER_STRATEGY:
+          (this.node.tryGetContext("lexical_retriever_strategy") as string) ??
+          "topic_beam",
+        // Query routing's rollback switch: `-c router_enabled=false` makes serve
+        // answer every request through the tier cascade, as before routing.
+        // Absent unless passed, so routing stays on by default.
+        ...(this.node.tryGetContext("router_enabled") !== undefined && {
+          ROUTER_ENABLED: String(this.node.tryGetContext("router_enabled")),
+        }),
+        // Tier-2 flat NL→SQL: append the tables one induced FK hop out from the
+        // retrieved ones. On in the code default, so this key exists to turn it
+        // OFF (`-c serve_nl2sql_graph_expand=false`) or to pin it explicitly —
+        // an operator should not need an image rebuild to disable a retrieval
+        // lever that misbehaves on their schema. Left absent, the runtime's own
+        // default applies and the variable is not set at all, so the code stays
+        // the single source of truth for what "default" means.
+        ...(this.node.tryGetContext("serve_nl2sql_graph_expand") !==
+          undefined && {
+          SERVE_NL2SQL_GRAPH_EXPAND: String(
+            this.node.tryGetContext("serve_nl2sql_graph_expand"),
+          ),
+        }),
+        // Deployment-wide switch for the recommended Deep Reasoning options that a
+        // request leaves unset. "off" puts every option back to off, for callers
+        // that cannot send per-request options (the REST Query contract carries
+        // none). Absent: the variable is not set and the recommended set applies.
+        ...(this.node.tryGetContext("serve_deep_reasoning_default_options") !==
+          undefined && {
+          DEEP_REASONING_DEFAULT_OPTIONS: String(
+            this.node.tryGetContext("serve_deep_reasoning_default_options"),
+          ),
+        }),
+        // Companion budget: how many walked tables may be appended (default 8 in
+        // code — the value the walk was benchmarked at). Raise when the missing
+        // join table is plausibly further down the FK ordering.
+        ...(this.node.tryGetContext("serve_nl2sql_graph_expand_max_tables") !==
+          undefined && {
+          SERVE_NL2SQL_GRAPH_EXPAND_MAX_TABLES: String(
+            this.node.tryGetContext("serve_nl2sql_graph_expand_max_tables"),
+          ),
+        }),
+        // Deep-reasoning Tier-3 budgets. The 30s code default squeezes later tools
+        // below their runtime (graphrag strategy calls take 10-40s); much above this
+        // the AgentCore endpoint returns an empty envelope. MUST stay under
+        // RESOLVE_TIMEOUT_S below (default 200 s, at most 300 s: utils/metric-timeouts.ts).
+        // Note the synthesis floor (retriever.py _MIN_SYNTHESIS_TIMEOUT_S) is 60s, so
+        // worst case is budget + 60, not budget + reserve.
+        DEEP_REASONING_TIME_BUDGET_S:
+          (this.node.tryGetContext("deep_reasoning_time_budget_s") as string) ??
+          "110",
+        DEEP_REASONING_PER_TOOL_TIMEOUT_S:
+          (this.node.tryGetContext(
+            "deep_reasoning_per_tool_timeout_s",
+          ) as string) ?? "45",
+        DEEP_REASONING_SYNTHESIS_RESERVE_S:
+          (this.node.tryGetContext(
+            "deep_reasoning_synthesis_reserve_s",
+          ) as string) ?? "25",
+        DEEP_REASONING_ONTOLOGY_TIMEOUT_S: String(ontologyTimeoutS),
+        NEPTUNE_TIMEOUT: String(neptuneTimeoutS),
+        // Deep-reasoning stop signals. serve parses all four once, in config.py
+        // load_config() at startup: a malformed or out-of-range value logs a
+        // warning and falls back to the code default (it is not clamped). Each is
+        // emitted only when its context key is set: the code defaults (0, 0, 2,
+        // false) are what an unset key means, and the runtime allows 50 variables.
+        // SUFFICIENCY_MIN_CONFIDENCE (float 0..1)
+        // holds back a "sufficient" stop whose confidence is below it;
+        // PROGRESS_SIMILARITY_THRESHOLD (float 0..1) stops once the working
+        // answer stays at or above this cosine similarity for STABILITY_STEPS
+        // (int 1..20) compared replies; STOP_TELEMETRY (bool) records per-reply
+        // stop_signals traces even when both thresholds are 0. String() keeps a
+        // JSON-number context value (e.g. from cdk.json) a string env var.
+        ...stopSignalEnv(this.node, {
+          DEEP_REASONING_SUFFICIENCY_MIN_CONFIDENCE:
+            "deep_reasoning_sufficiency_min_confidence",
+          DEEP_REASONING_PROGRESS_SIMILARITY_THRESHOLD:
+            "deep_reasoning_progress_similarity_threshold",
+          DEEP_REASONING_STABILITY_STEPS: "deep_reasoning_stability_steps",
+          DEEP_REASONING_STOP_TELEMETRY: "deep_reasoning_stop_telemetry",
+        }),
+        // Hard per-request cap inside serve (main.py RESOLVE_TIMEOUT_S, clamped
+        // 10..300). Must exceed DEEP_REASONING_TIME_BUDGET_S + SYNTHESIS_RESERVE_S
+        // or serve aborts a session the deep-reasoning budget still considers live.
+        RESOLVE_TIMEOUT_S: String(resolveTimeoutS),
+        // Tier-1 curated metrics execute synchronously. Keep their SQL budget
+        // explicit and operator-configurable instead of inheriting the
+        // CompositeQueryExecutor's 10-second method default.
+        TIER1_METRIC_TIMEOUT_S:
+          (this.node.tryGetContext("tier1_metric_timeout_s") as string) ?? "35",
+        // Whole-translation budget for the NL->SPARQL->SQL route (T-Box build, LLM
+        // call, validation and every validate-and-retry attempt), clamped 10..600 in
+        // nl_to_sparql. Unset => the shipped 60s, so no deployment moves. Raising it
+        // matters on wide namespaces, where 60s was the binding constraint rather than a backstop.
+        //
+        // Outer budgets bound this one and it cannot raise them: RESOLVE_TIMEOUT_S
+        // above, half of it if the request retries translation, 90s under
+        // strategy="best", and ~29s over REST. See
+        // nl_to_sparql._resolve_translation_timeout_s.
+        //
+        ...(this.node.tryGetContext("serve_vkg_translation_timeout_s") !==
+          undefined && {
+          SERVE_VKG_TRANSLATION_TIMEOUT_S: String(
+            this.node.tryGetContext("serve_vkg_translation_timeout_s"),
+          ),
+        }),
+        // The most one governed call may take, within the function's direct budget (METRIC_MCP_BUDGET_S). Serve's
+        // code default is the stack's (130 s), so a slot of the runtime's 50 variables is spent only to change it.
+        ...(tier1RouteS !== SERVE_ROUTE_DEFAULT_S && {
+          SERVE_TIER1_ROUTE_SECONDS: String(tier1RouteS),
+        }),
+        // The runtime refreshes Tier 1 metrics hourly unless told otherwise; coa-dev passes 60 so a
+        // console-created metric answers within a minute.
+        ...(tier1RefreshIntervalS && {
+          SERVE_TIER1_REFRESH_INTERVAL_S: tier1RefreshIntervalS,
+        }),
+        // The one Tier 1 LLM switch (`serve_tier1_llm_matcher`, on by default): "spacy" makes no model
+        // call; "cascade" runs spaCy first and the LLM matcher only when it declines.
+        TIER1_MATCHER_MODE: tier1MatcherMode,
+        ...(tier1MatcherMode === "cascade" && {
+          TIER1_MATCHER_MODEL_ID: queryModel,
+        }),
+        // Runtime SHACL switches. Each is emitted only when its context key is
+        // set, so a default deploy relies on the code defaults (validation,
+        // graph check and Deep Reasoning check on; blocking off) and stays
+        // inside the AgentCore runtime's 50-variable limit.
+        //   -c shacl_validation_enabled=false        kill switch (skip reason `disabled`)
+        //   -c shacl_blocking=true                   withhold rows that fail a rule
+        //   -c shacl_graph_validation_enabled=false  no namespace-graph check on Tier-3 answers
+        //   -c shacl_dr_validation_enabled=false     no row check on Deep Reasoning tool results
+        ...shaclSwitchEnv(this.node),
+        // Document-search relevance threshold. Always emitted so the
+        // effective value is visible in the template.
+        DOC_SIGNAL_MIN_SCORE: String(
+          docSignalMinScore(props.docSignalMinScore),
+        ),
+        // Document standout margin. Always emitted so the effective value is
+        // visible in the template.
+        DOC_SIGNAL_STANDOUT_MARGIN: String(
+          docSignalStandoutMargin(props.docSignalStandoutMargin),
+        ),
+        // Governed Tier 1 settings, each set only when its context key is: the refusal policy (fallthrough,
+        // answer), the members bound a read is refused above, and the confidence an LLM-matcher shaping needs to
+        // answer (0..1).
+        ...governedEnv,
+        // The Bedrock guardrail on the Tier 1 LLM matcher's call, off unless `-c tier1_matcher_guardrail=on`: the
+        // primary guardrail anonymizes names, and a name is what the matcher must read.
+        ...optionalContextEnv(this.node, {
+          tier1_matcher_guardrail: "TIER1_MATCHER_GUARDRAIL",
+        }),
+      };
       const runtime = new bedrockagentcore.Runtime(this, "AgentCoreRuntime", {
         runtimeName,
         agentRuntimeArtifact:
@@ -738,10 +963,6 @@ export class ServeStack extends SCLStack {
           ...brandEnv(this.node),
           ENVIRONMENT: (this.node.tryGetContext("env") as string) ?? "dev",
           SSM_PREFIX: ssmPrefix,
-          // Serve already defaults to INFO. Reuse the slot for an extended metric timeout.
-          ...(metricTimeoutSeconds > DEFAULT_QUERY_INTEGRATION_TIMEOUT_S
-            ? { QUERY_INTEGRATION_TIMEOUT_S: String(metricTimeoutSeconds) }
-            : { LOG_LEVEL: "INFO" }),
           AWS_REGION: region,
           NEPTUNE_ENDPOINT: props.neptuneEndpoint,
           VKG_ENDPOINT: props.vkgEndpoint,
@@ -755,33 +976,7 @@ export class ServeStack extends SCLStack {
           // prefix-scoped S3 read grant below already covers it.
           SOURCES_DATA_BUCKET: `${this.prefixed("sources-data")}-${account}`,
           ATHENA_WORKGROUP_PREFIX: `${this.prefixed("")}`,
-          // ATHENA_WORKGROUP_PREFIX is a fallback; primary resolution reads
-          // athenaWorkgroupName from the namespaces DDB table at runtime.
-          // Redshift Data API `Database` used for awsdatacatalog queries.
-          // Redshift Serverless namespaces default their DB to "dev"; override
-          // via the redshift_serve_database context if a namespace differs.
-          REDSHIFT_SERVE_DATABASE:
-            (this.node.tryGetContext("redshift_serve_database") as string) ??
-            "dev",
           OSS_ONTOLOGY_INDEX: opensearchCollectionName,
-          // Default engine for a request that does not set `options.mode`. Standard
-          // (not deep reasoning), because deep reasoning runs ~90s at p50 and the
-          // REST/MCP callers time out at 15-30s. This does NOT gate construction —
-          // the deep-reasoning retriever is always built, so an explicit
-          // `options.mode: "deep-reasoning"` still engages the loop.
-          //
-          // Within standard, the engine is "lexical-baseline" running topic_beam
-          // (LEXICAL_RETRIEVER_STRATEGY below). Override with TIER3_STRATEGY context to get
-          // back to "hand-rolled" (or "deep-reasoning") deployment-wide.
-          TIER3_STRATEGY:
-            (this.node.tryGetContext("tier3_strategy") as string) ??
-            "lexical-baseline",
-          // The graphrag strategy standard mode runs under lexical-baseline. Only
-          // consulted when TIER3_STRATEGY == "lexical-baseline"; a per-request
-          // options.retrieverStrategy still overrides it.
-          LEXICAL_RETRIEVER_STRATEGY:
-            (this.node.tryGetContext("lexical_retriever_strategy") as string) ??
-            "topic_beam",
           // Benchmark-only: `-c serve_guardrails_disabled=true` makes serve ignore
           // BOTH Bedrock guardrail ids from SSM. Needed because the primary
           // guardrail anonymizes PII on input, and a text-to-SQL question's
@@ -812,120 +1007,6 @@ export class ServeStack extends SCLStack {
               return raw;
             })(),
           }),
-          // Query routing's rollback switch: `-c router_enabled=false` makes serve
-          // answer every request through the tier cascade, as before routing.
-          // Absent unless passed, so routing stays on by default.
-          ...(this.node.tryGetContext("router_enabled") !== undefined && {
-            ROUTER_ENABLED: String(this.node.tryGetContext("router_enabled")),
-          }),
-          // Tier-2 flat NL→SQL: append the tables one induced FK hop out from the
-          // retrieved ones. On in the code default, so this key exists to turn it
-          // OFF (`-c serve_nl2sql_graph_expand=false`) or to pin it explicitly —
-          // an operator should not need an image rebuild to disable a retrieval
-          // lever that misbehaves on their schema. Left absent, the runtime's own
-          // default applies and the variable is not set at all, so the code stays
-          // the single source of truth for what "default" means.
-          ...(this.node.tryGetContext("serve_nl2sql_graph_expand") !==
-            undefined && {
-            SERVE_NL2SQL_GRAPH_EXPAND: String(
-              this.node.tryGetContext("serve_nl2sql_graph_expand"),
-            ),
-          }),
-          // Deployment-wide switch for the recommended Deep Reasoning options that a
-          // request leaves unset. "off" puts every option back to off, for callers
-          // that cannot send per-request options (the REST Query contract carries
-          // none). Absent: the variable is not set and the recommended set applies.
-          ...(this.node.tryGetContext(
-            "serve_deep_reasoning_default_options",
-          ) !== undefined && {
-            DEEP_REASONING_DEFAULT_OPTIONS: String(
-              this.node.tryGetContext("serve_deep_reasoning_default_options"),
-            ),
-          }),
-          // Companion budget: how many walked tables may be appended (default 8 in
-          // code — the value the walk was benchmarked at). Raise when the missing
-          // join table is plausibly further down the FK ordering.
-          ...(this.node.tryGetContext(
-            "serve_nl2sql_graph_expand_max_tables",
-          ) !== undefined && {
-            SERVE_NL2SQL_GRAPH_EXPAND_MAX_TABLES: String(
-              this.node.tryGetContext("serve_nl2sql_graph_expand_max_tables"),
-            ),
-          }),
-          // Deep-reasoning Tier-3 budgets. The 30s code default squeezes later tools
-          // below their runtime (graphrag strategy calls take 10-40s); much above this
-          // the AgentCore endpoint returns an empty envelope. MUST stay under
-          // RESOLVE_TIMEOUT_S below, which is itself under the ~180s AgentCore
-          // ceiling. Note the synthesis floor (retriever.py _MIN_SYNTHESIS_TIMEOUT_S)
-          // is 60s, so worst case is budget + 60, not budget + reserve.
-          DEEP_REASONING_TIME_BUDGET_S:
-            (this.node.tryGetContext(
-              "deep_reasoning_time_budget_s",
-            ) as string) ?? "110",
-          DEEP_REASONING_PER_TOOL_TIMEOUT_S:
-            (this.node.tryGetContext(
-              "deep_reasoning_per_tool_timeout_s",
-            ) as string) ?? "45",
-          DEEP_REASONING_SYNTHESIS_RESERVE_S:
-            (this.node.tryGetContext(
-              "deep_reasoning_synthesis_reserve_s",
-            ) as string) ?? "25",
-          DEEP_REASONING_ONTOLOGY_TIMEOUT_S: String(ontologyTimeoutS),
-          NEPTUNE_TIMEOUT: String(neptuneTimeoutS),
-          // Deep-reasoning stop signals. serve parses all four once, in config.py
-          // load_config() at startup: a malformed or out-of-range value logs a
-          // warning and falls back to the code default (it is not clamped). The
-          // defaults below match those code defaults, so a deploy changes nothing
-          // until an operator sets them. SUFFICIENCY_MIN_CONFIDENCE (float 0..1)
-          // holds back a "sufficient" stop whose confidence is below it;
-          // PROGRESS_SIMILARITY_THRESHOLD (float 0..1) stops once the working
-          // answer stays at or above this cosine similarity for STABILITY_STEPS
-          // (int 1..20) compared replies; STOP_TELEMETRY (bool) records per-reply
-          // stop_signals traces even when both thresholds are 0. String() keeps a
-          // JSON-number context value (e.g. from cdk.json) a string env var.
-          DEEP_REASONING_SUFFICIENCY_MIN_CONFIDENCE: String(
-            this.node.tryGetContext(
-              "deep_reasoning_sufficiency_min_confidence",
-            ) ?? "0",
-          ),
-          DEEP_REASONING_PROGRESS_SIMILARITY_THRESHOLD: String(
-            this.node.tryGetContext(
-              "deep_reasoning_progress_similarity_threshold",
-            ) ?? "0",
-          ),
-          DEEP_REASONING_STABILITY_STEPS: String(
-            this.node.tryGetContext("deep_reasoning_stability_steps") ?? "2",
-          ),
-          DEEP_REASONING_STOP_TELEMETRY: String(
-            this.node.tryGetContext("deep_reasoning_stop_telemetry") ?? "false",
-          ),
-          // Hard per-request cap inside serve (main.py RESOLVE_TIMEOUT_S, clamped
-          // 10..300). Must exceed DEEP_REASONING_TIME_BUDGET_S + SYNTHESIS_RESERVE_S
-          // or serve aborts a session the deep-reasoning budget still considers live.
-          RESOLVE_TIMEOUT_S:
-            (this.node.tryGetContext("resolve_timeout_s") as string) ?? "170",
-          // Tier-1 curated metrics execute synchronously. Keep their SQL budget
-          // explicit and operator-configurable instead of inheriting the
-          // CompositeQueryExecutor's 10-second method default.
-          TIER1_METRIC_TIMEOUT_S:
-            (this.node.tryGetContext("tier1_metric_timeout_s") as string) ??
-            "35",
-          // Whole-translation budget for the NL->SPARQL->SQL route (T-Box build, LLM
-          // call, validation and every validate-and-retry attempt), clamped 10..600 in
-          // nl_to_sparql. Unset => the shipped 60s, so no deployment moves. Raising it
-          // matters on wide namespaces, where 60s was the binding constraint rather than a backstop.
-          //
-          // Outer budgets bound this one and it cannot raise them: RESOLVE_TIMEOUT_S
-          // above, half of it if the request retries translation, 90s under
-          // strategy="best", and ~29s over REST. See
-          // nl_to_sparql._resolve_translation_timeout_s.
-          //
-          ...(this.node.tryGetContext("serve_vkg_translation_timeout_s") !==
-            undefined && {
-            SERVE_VKG_TRANSLATION_TIMEOUT_S: String(
-              this.node.tryGetContext("serve_vkg_translation_timeout_s"),
-            ),
-          }),
           ALLOW_NO_GUARDRAIL: this.envName !== "prod" ? "true" : "false",
           // Graph Tier 1 ships dark: set only when `-c serve_graph_tier1=<v>` is
           // given (the runtime treats absent as off).
@@ -934,22 +1015,10 @@ export class ServeStack extends SCLStack {
               this.node.tryGetContext("serve_graph_tier1"),
             ),
           }),
-          // The EvaluateMetrics route structured requests and graph Tier 1 call with the caller's
-          // own token. Without it structuredRequest is not read and graph Tier 1 stays off.
-          // A context key, because serve cannot reference the API stack (it depends on serve).
-          ...(evaluateApiUrl && { COA_EVALUATE_API_URL: evaluateApiUrl }),
-          // The runtime refreshes Tier 1 metrics hourly unless told otherwise; coa-dev passes 60 so a
-          // console-created metric answers within a minute.
-          ...(tier1RefreshIntervalS && {
-            SERVE_TIER1_REFRESH_INTERVAL_S: tier1RefreshIntervalS,
-          }),
-          // The one Tier 1 LLM switch (`serve_tier1_llm_matcher`, off by default): "spacy" makes no model
-          // call; "cascade" runs spaCy first and the LLM matcher only when it declines. The LLM matcher
-          // isn't in this release: "cascade" declines before any model call.
-          TIER1_MATCHER_MODE: tier1MatcherMode,
-          ...(tier1MatcherMode === "cascade" && {
-            TIER1_MATCHER_MODEL_ID: queryModel,
-          }),
+          // The metric API function structured requests and governed Tier 1 invoke with the caller's own identity
+          // (the setting the MCP server reads too). Without it structuredRequest is not read and governed Tier 1
+          // stays off. The role holds lambda:InvokeFunction on this one function, below.
+          METRIC_SERVICE_LAMBDA_ARN: metricApiLambdaArn,
           // Same base as the writers (metric-service NDB_GRAPH_URI_BASE,
           // ontology-engine neptune_db_graph). Serve reads these graphs, so a
           // reader-only override matches nothing — hence the guard above.
@@ -970,15 +1039,6 @@ export class ServeStack extends SCLStack {
           // Not ONTOLOGY_BUCKET: on serve that name also turns on the Tier-2
           // few-shot example loader.
           SHACL_ARTIFACTS_BUCKET: props.ontologyBucketName,
-          // Runtime SHACL switches. Each is emitted only when its context key is
-          // set, so a default deploy relies on the code defaults (validation,
-          // graph check and Deep Reasoning check on; blocking off) and stays
-          // inside the AgentCore runtime's 50-variable limit.
-          //   -c shacl_validation_enabled=false        kill switch (skip reason `disabled`)
-          //   -c shacl_blocking=true                   withhold rows that fail a rule
-          //   -c shacl_graph_validation_enabled=false  no namespace-graph check on Tier-3 answers
-          //   -c shacl_dr_validation_enabled=false     no row check on Deep Reasoning tool results
-          ...shaclSwitchEnv(this.node),
           SCL_CEDAR_FAIL_OPEN_NO_ROLES: (() => {
             const optIn =
               this.node.tryGetContext("cedar_fail_open_no_roles") === "true";
@@ -994,16 +1054,6 @@ export class ServeStack extends SCLStack {
           // The router's intent-classifier model, run before any tier. Always emitted
           // so the effective router model is visible in the template.
           ROUTER_MODEL_ID: routerModel,
-          // Document-search relevance threshold. Always emitted so the
-          // effective value is visible in the template.
-          DOC_SIGNAL_MIN_SCORE: String(
-            docSignalMinScore(props.docSignalMinScore),
-          ),
-          // Document standout margin. Always emitted so the effective value is
-          // visible in the template.
-          DOC_SIGNAL_STANDOUT_MARGIN: String(
-            docSignalStandoutMargin(props.docSignalStandoutMargin),
-          ),
           // Query embedding + graphrag lexical retriever MUST use the same model
           // doc-kg-build ingested with. Config-resolved so a non-US deploy
           // can set a region-appropriate model; shared ts-shared constant is the
@@ -1013,6 +1063,8 @@ export class ServeStack extends SCLStack {
           ...(overrideModels && {
             ALLOWED_OVERRIDE_MODELS: overrideModels.join(","),
           }),
+          // Serve's optional tuning settings, packed into one JSON object (serveSettings above).
+          SERVE_SETTINGS: packServeSettings(serveSettings),
         },
         description: "Context Manager orchestration service",
       });
@@ -1093,9 +1145,29 @@ export class ServeStack extends SCLStack {
       // full InvokeAgentRuntime URL at runtime using the ARN + region.
       this.queryEndpoint = runtime.agentRuntimeArn;
       this.runtimeRole = runtime.role;
+      if (props.agentCoreVpcEndpointId) {
+        addVpceOnlyRuntimePolicies(
+          this,
+          "AgentCoreRuntime",
+          runtime.agentRuntimeArn,
+          props.agentCoreVpcEndpointId,
+        );
+      }
       this.memoryArn = memory.memoryArn;
 
       // ── Add service-specific IAM policies to the L2's auto-created role ──
+
+      // Governed Tier 1 and structured requests invoke the metric API function, and only it. The caller's identity
+      // travels in the event serve builds from the validated token (never the request body), and the function
+      // applies the caller's own metric grant; this statement is the trust boundary for who may send such an event,
+      // so it names the function and nothing wider (no wildcard, no qualifier or alias beyond the ARN).
+      runtime.addToRolePolicy(
+        new iam.PolicyStatement({
+          sid: "InvokeMetricApiDirect",
+          actions: ["lambda:InvokeFunction"],
+          resources: [metricApiLambdaArn],
+        }),
+      );
 
       // ECR image pull
       runtime.addToRolePolicy(
@@ -1706,32 +1778,17 @@ export class ServeStack extends SCLStack {
   }
 }
 
-const EVALUATE_ROUTE =
-  /^https:\/\/[a-z0-9]+\.execute-api\.([a-z]{2}(?:-[a-z]+)+-\d)\.amazonaws\.com\/[A-Za-z0-9_-]+\/?$/;
-
-/**
- * The `serve_evaluate_api_url` context value, checked at synth: an https
- * execute-api URL in this stack's region with exactly one stage segment and no port, query or
- * credentials (serve itself accepts only an execute-api host). Absent means no route.
- */
-function evaluateRoute(
-  value: unknown,
-  region: string | undefined,
-): string | undefined {
-  if (value === undefined) return undefined;
-  const url = String(value);
-  const match = EVALUATE_ROUTE.exec(url);
-  if (!match) {
-    throw new Error(
-      `serve_evaluate_api_url must be https://<api-id>.execute-api.<region>.amazonaws.com/<stage>/; got ${url}`,
-    );
+/** The environment variables whose context key is set, as strings: a JSON-number context value stays a string. */
+function stopSignalEnv(
+  node: Node,
+  keys: Record<string, string>,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [variable, key] of Object.entries(keys)) {
+    const value: unknown = node.tryGetContext(key);
+    if (value !== undefined) env[variable] = String(value);
   }
-  if (!region || cdk.Token.isUnresolved(region) || match[1] !== region) {
-    throw new Error(
-      `serve_evaluate_api_url is in ${match[1]}, not this stack's region ${region}`,
-    );
-  }
-  return url;
+  return env;
 }
 
 /**
@@ -1751,4 +1808,25 @@ function refreshInterval(value: unknown): string | undefined {
     );
   }
   return seconds;
+}
+
+/**
+ * Serve's packed tuning settings as the one SERVE_SETTINGS value: a JSON object of strings. Every value must be a
+ * literal at synth (a token would leave the object unparseable until deploy), so a token fails the synth here.
+ */
+export function packServeSettings(settings: Record<string, string>): string {
+  const unresolved = Object.entries(settings)
+    .filter(([, value]) => cdk.Token.isUnresolved(value))
+    .map(([name]) => name);
+  if (unresolved.length > 0) {
+    throw new Error(
+      `SERVE_SETTINGS values must be known at synth; these are deploy-time tokens: ${unresolved.join(", ")}`,
+    );
+  }
+  // A context value may arrive as a number (cdk.json, cdk.context.json); serve requires strings.
+  return JSON.stringify(
+    Object.fromEntries(
+      Object.entries(settings).map(([name, value]) => [name, String(value)]),
+    ),
+  );
 }

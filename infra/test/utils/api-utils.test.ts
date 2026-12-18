@@ -1,10 +1,16 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+import { Paths } from "../../lib/paths";
 import {
+  addGatewayResponseParameters,
+  headerMappings,
+  injectLambdaProxyIntegrations,
   mergeOpenApiPaths,
+  readOpenApiSpec,
   stripOpenApiDescriptions,
   stripOpenApiExamples,
+  stripProxyResponseHeaders,
 } from "../../lib/utils/api-utils";
 
 describe("mergeOpenApiPaths", () => {
@@ -191,6 +197,189 @@ describe("stripOpenApiDescriptions", () => {
         parts: { type: "array", items: { type: "string" } },
         owner: { allOf: [{}] },
       },
+    });
+  });
+});
+
+/** The parts of an inlined definition the stripProxyResponseHeaders tests read. */
+interface InlinedOperation {
+  responses?: Record<string, { headers?: Record<string, unknown> }>;
+  "x-amazon-apigateway-integration"?: { type?: string };
+}
+interface InlinedSpec {
+  paths: Record<string, Record<string, InlinedOperation>>;
+}
+
+describe("stripProxyResponseHeaders", () => {
+  const proxy = {
+    type: "aws_proxy",
+    httpMethod: "POST",
+    uri: "arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/fn/invocations",
+  };
+  const mock = {
+    type: "mock",
+    responses: {
+      default: {
+        statusCode: "200",
+        responseParameters: {
+          "method.response.header.Access-Control-Allow-Origin": "'*'",
+        },
+      },
+    },
+  };
+  const header = { schema: { type: "string" } };
+
+  it("drops the response headers of a Lambda proxy method and keeps a mock's and an unintegrated one's", () => {
+    const spec = {
+      paths: {
+        "/things": {
+          get: {
+            responses: {
+              "200": {
+                description: "ListThings 200 response",
+                headers: { "X-Frame-Options": header },
+                content: { "application/json": { schema: { type: "object" } } },
+              },
+              "404": {
+                description: "NotFound",
+                headers: { "Cache-Control": header },
+              },
+            },
+            "x-amazon-apigateway-integration": proxy,
+          },
+          options: {
+            responses: {
+              "200": {
+                description: "Canned",
+                headers: { "Access-Control-Allow-Origin": header },
+              },
+            },
+            "x-amazon-apigateway-integration": mock,
+          },
+          put: {
+            responses: {
+              "200": {
+                description: "Put",
+                headers: { "X-Frame-Options": header },
+              },
+            },
+          },
+        },
+      },
+    };
+
+    stripProxyResponseHeaders(spec);
+
+    expect(spec.paths["/things"].get.responses).toEqual({
+      "200": {
+        description: "ListThings 200 response",
+        content: { "application/json": { schema: { type: "object" } } },
+      },
+      "404": { description: "NotFound" },
+    });
+    expect(spec.paths["/things"].options.responses["200"].headers).toEqual({
+      "Access-Control-Allow-Origin": header,
+    });
+    expect(spec.paths["/things"].put.responses["200"].headers).toEqual({
+      "X-Frame-Options": header,
+    });
+  });
+
+  it("keeps every integration and mock response of the generated control-plane definition, and only the proxy responses' headers go", () => {
+    // The generated definition with the stack's proxy integrations and a mock
+    // on GET /health. The stack test checks the full pipeline, the data layer
+    // and the real /health mock included.
+    const spec = readOpenApiSpec(Paths.controlPlaneOpenApiSpec, {
+      CorsOrigin: "https://example.com",
+    });
+    const fn = "arn:aws:lambda:us-east-1:123456789012:function:fn";
+    injectLambdaProxyIntegrations(spec, {
+      pathLambdaMap: Object.fromEntries(
+        Object.keys(spec.paths).map((path) => [path, fn]),
+      ),
+      region: "us-east-1",
+    });
+    spec.paths["/health"].get["x-amazon-apigateway-integration"] = mock;
+    const before: InlinedSpec = JSON.parse(JSON.stringify(spec));
+
+    stripProxyResponseHeaders(spec);
+
+    const after: InlinedSpec = { paths: spec.paths };
+    let proxies = 0;
+    let mocks = 0;
+    for (const [path, methods] of Object.entries(before.paths)) {
+      for (const [method, operation] of Object.entries(methods)) {
+        const stripped = after.paths[path][method];
+        const integration = operation["x-amazon-apigateway-integration"];
+        expect(stripped["x-amazon-apigateway-integration"]).toEqual(
+          integration,
+        );
+        if (integration?.type === "aws_proxy") {
+          proxies += 1;
+          const headerless = Object.fromEntries(
+            Object.entries(operation.responses ?? {}).map(
+              ([code, { headers: _headers, ...response }]) => [code, response],
+            ),
+          );
+          expect(stripped.responses ?? {}).toEqual(headerless);
+        } else {
+          mocks += 1;
+          expect(stripped.responses).toEqual(operation.responses);
+        }
+      }
+    }
+    expect(proxies).toBeGreaterThan(100);
+    expect(mocks).toBeGreaterThan(50);
+  });
+});
+
+describe("headerMappings", () => {
+  it("names each header under the prefix and quotes its value", () => {
+    expect(
+      headerMappings("method.response.header.", {
+        "X-Frame-Options": "DENY",
+        "Cache-Control": "no-store",
+      }),
+    ).toEqual({
+      "method.response.header.X-Frame-Options": "'DENY'",
+      "method.response.header.Cache-Control": "'no-store'",
+    });
+  });
+});
+
+describe("addGatewayResponseParameters", () => {
+  it("adds the parameters to DEFAULT_4XX and DEFAULT_5XX and keeps theirs and the other responses", () => {
+    const template = {
+      "application/json": '{"message":$context.error.messageString}',
+    };
+    const spec = {
+      "x-amazon-apigateway-gateway-responses": {
+        DEFAULT_4XX: {
+          responseTemplates: template,
+          responseParameters: {
+            "gatewayresponse.header.Access-Control-Allow-Origin": "'*'",
+          },
+        },
+        THROTTLED: { statusCode: 429 },
+      },
+    };
+    addGatewayResponseParameters(spec, {
+      "gatewayresponse.header.X-Content-Type-Options": "'nosniff'",
+    });
+    expect(spec["x-amazon-apigateway-gateway-responses"]).toEqual({
+      DEFAULT_4XX: {
+        responseTemplates: template,
+        responseParameters: {
+          "gatewayresponse.header.Access-Control-Allow-Origin": "'*'",
+          "gatewayresponse.header.X-Content-Type-Options": "'nosniff'",
+        },
+      },
+      DEFAULT_5XX: {
+        responseParameters: {
+          "gatewayresponse.header.X-Content-Type-Options": "'nosniff'",
+        },
+      },
+      THROTTLED: { statusCode: 429 },
     });
   });
 });

@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from measure_support import FLAG, MEASURES, PLACED, SCORE, SEGMENTS, TARGET, write_fixture
+from measure_support import MEASURES, PLACED, SCORE, SEGMENTS, TARGET, write_fixture
 
 from coa_metric_graph.admission import load_catalog
 from coa_metric_graph.measure_catalog import load_measure_catalog
@@ -42,10 +42,6 @@ def payload_edit(change: Callable[[dict[str, object]], None]) -> Callable[[Path]
     return apply
 
 
-def untrusted(payload: dict[str, object]) -> None:
-    payload["source"]["allowedPredicates"].remove(FLAG)  # type: ignore[index, union-attr]
-
-
 CASES = {
     "positive-triple": ({"body": "FILTER (?member >= 1)"}, None, "bad_definition", "/body",
                         "segment.body.positive-triple"),
@@ -53,8 +49,6 @@ CASES = {
     "member-bound": ({"body": f"?x <{PLACED}> ?y ."}, None, "bad_definition", "/body", "segment.body.member-bound"),
     "parameters-consumed": ({"body": f"?member <{PLACED}> ?x .", "parameters": {"t": ENTITY}}, None, "bad_definition",
                             "/body", "segment.body.parameters-consumed"),
-    "predicate-scope": ({"body": f"?member <{FLAG}> ?x ."}, payload_edit(untrusted), "predicate_scope", "/body",
-                        "segment.body.predicate-scope"),
     "parameter-subject": ({"body": f"?member <{PLACED}> ?x . ?t <{PLACED}> ?member .", "parameters": {"t": ENTITY}},
                           None, "unsupported_syntax", "/body", "segment.body.parameter-subject"),
     "filter-bound": ({"body": f"?member <{PLACED}> ?x . FILTER (?z >= 1)"}, None, "unbound_variable", "/body",

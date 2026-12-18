@@ -505,7 +505,7 @@ def _ossie_import(segment: str) -> dict[str, Any]:
     }
     sources = {"formatVersion": 1, "sources": [{"dataSourceId": "S1", "name": "S1", "sourceSubType": "JDBC_DATABASE"}]}
     content = {
-        "version": "0.2.0.dev0",
+        "version": "0.2.0",
         "name": NS,
         "datasets": [dataset],
         "relationships": [

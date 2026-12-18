@@ -289,6 +289,10 @@ class TestExploreGraph:
         (edges,) = [c for c in graph.calls if "owl:ObjectProperty" in c]
         assert backend_gate("domain", StructuredBackend.SQL) in edges
         assert backend_gate("range", StructuredBackend.SQL) in edges
+        # Each end is excluded when it carries the graph marker (the walk reads one graph per call).
+        for end in ("domain", "range"):
+            marker = backend_gate(end, StructuredBackend.RDF_SPARQL)
+            assert edges.count(f"FILTER NOT EXISTS {{ {marker} }}") == 1
 
     async def test_hops_and_limit_are_clamped(self):
         tool = _tool(catalog=_catalog({"orders": _iri("Shop_Orders")}))

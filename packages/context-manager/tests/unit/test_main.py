@@ -724,7 +724,9 @@ class TestStreamingSSEMode:
         main_mod._config = config
         mock_orch = MagicMock()
 
-        async def mock_resolve(request, trace=None, on_token=None, conversation_history=None, deadline=None):
+        async def mock_resolve(
+            request, trace=None, on_token=None, conversation_history=None, deadline=None, authorization=None
+        ):
             if trace:
                 trace.record(step="t2.sql", status="done", duration_ms=50)
             return InvokeResponse(
@@ -884,7 +886,9 @@ class TestRequestIdLogContext:
 
         seen: list[str | None] = []
 
-        async def resolve(request, trace=None, on_token=None, conversation_history=None, deadline=None):
+        async def resolve(
+            request, trace=None, on_token=None, conversation_history=None, deadline=None, authorization=None
+        ):
             # The value the deep_reasoning_stop_signals log line reads.
             seen.append(_request_id())
             return InvokeResponse(
@@ -1944,7 +1948,9 @@ class TestSchemaBlindEntrypointScrub:
         mock_init.return_value = None
         orch = self._orch(_sb_vis(full, full))
 
-        async def resolve(request, trace=None, on_token=None, conversation_history=None, deadline=None):
+        async def resolve(
+            request, trace=None, on_token=None, conversation_history=None, deadline=None, authorization=None
+        ):
             if trace:
                 trace.record(step="t2.sql.generate", status="success", duration_ms=5, detail={"tables": [_SB_TABLE]})
             return InvokeResponse(result=_sb_query_result(full))
@@ -2051,7 +2057,9 @@ class TestSchemaBlindEntrypointGuards:
         mock_init.return_value = None
         orch = self._orch(_sb_vis(*vis))
 
-        async def resolve(request, trace=None, on_token=None, conversation_history=None, deadline=None):
+        async def resolve(
+            request, trace=None, on_token=None, conversation_history=None, deadline=None, authorization=None
+        ):
             if on_token:
                 await on_token(f"see {_SB_CLASS}")
             return InvokeResponse(result=_sb_query_result())

@@ -280,18 +280,30 @@ class TestDeepReasoningBudgetConfig:
         assert config.deep_reasoning_synthesis_reserve_s == 20
 
     @pytest.mark.parametrize(
+        ("env", "guarded"),
+        [({}, False), ({"TIER1_MATCHER_GUARDRAIL": "off"}, False), ({"TIER1_MATCHER_GUARDRAIL": "on"}, True)],
+    )
+    @patch("coa_serve.config.boto3")
+    def test_tier1_matcher_guardrail_is_off_unless_turned_on(self, mock_boto3, env, guarded):
+        mock_boto3.client.return_value.get_parameter.return_value = {"Parameter": {"Value": "gr-test"}}
+        with patch.dict("os.environ", env) as environ:
+            if "TIER1_MATCHER_GUARDRAIL" not in env:
+                environ.pop("TIER1_MATCHER_GUARDRAIL", None)
+            assert load_config().tier1_matcher_guardrail is guarded
+
+    @pytest.mark.parametrize(
         "env,mode",
         [
-            ({}, "spacy"),
+            ({}, "cascade"),
             ({"TIER1_MATCHER_MODE": "spacy"}, "spacy"),
             ({"TIER1_MATCHER_MODE": "llm"}, "llm"),
             ({"TIER1_MATCHER_MODE": "cascade"}, "cascade"),
-            ({"TIER1_MATCHER_MODE": "gpt"}, "spacy"),
+            ({"TIER1_MATCHER_MODE": "gpt"}, "cascade"),
         ],
     )
     @patch("coa_serve.config.boto3")
     def test_tier1_matcher_mode(self, mock_boto3, env, mode):
-        """The one Tier 1 LLM switch: off ("spacy") by default, "cascade" turns it on; an unknown value falls
+        """The one Tier 1 LLM switch: on ("cascade") by default, "spacy" selects spaCy only; an unknown value falls
         back to the default rather than disabling Tier 1. "llm" is internal, not a deployment choice."""
         mock_boto3.client.return_value.get_parameter.return_value = {"Parameter": {"Value": "gr-test"}}
         with patch.dict("os.environ", env) as environ:
@@ -304,14 +316,21 @@ class TestDeepReasoningBudgetConfig:
         [
             ({}, "us.anthropic.claude-sonnet-5"),
             ({"TIER1_MATCHER_MODEL_ID": "us.anthropic.claude-sonnet-5-5"}, "us.anthropic.claude-sonnet-5-5"),
+            # Unset, it follows the deployment's (region-valid) query model rather than a us. profile.
+            ({"BEDROCK_MODEL_ID": "jp.anthropic.claude-sonnet-5"}, "jp.anthropic.claude-sonnet-5"),
+            (
+                {"BEDROCK_MODEL_ID": "jp.anthropic.claude-sonnet-5", "TIER1_MATCHER_MODEL_ID": ""},
+                "jp.anthropic.claude-sonnet-5",
+            ),
         ],
     )
     @patch("coa_serve.config.boto3")
     def test_tier1_matcher_model_defaults_to_sonnet(self, mock_boto3, env, model):
         mock_boto3.client.return_value.get_parameter.return_value = {"Parameter": {"Value": "gr-test"}}
         with patch.dict("os.environ", env) as environ:
-            if "TIER1_MATCHER_MODEL_ID" not in env:
-                environ.pop("TIER1_MATCHER_MODEL_ID", None)
+            for name in ("TIER1_MATCHER_MODEL_ID", "BEDROCK_MODEL_ID"):
+                if name not in env:
+                    environ.pop(name, None)
             assert load_config().tier1_matcher_model_id == model
 
     @patch.dict("os.environ", {"TIER3_STRATEGY": "agentic"})

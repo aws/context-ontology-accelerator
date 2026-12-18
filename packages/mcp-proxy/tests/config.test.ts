@@ -14,7 +14,7 @@ vi.mock("@aws-sdk/client-ssm", () => ({
   }),
 }));
 
-import { resolveConfig } from "../src/config.js";
+import { buildRuntimeUrl, resolveConfig } from "../src/config.js";
 
 const ENV_KEYS = [
   "AWS_REGION",
@@ -25,6 +25,7 @@ const ENV_KEYS = [
   "SCL_RUNTIME_ARN",
   "SCL_RUNTIME_URL",
   "SCL_SCOPE",
+  "SCL_AGENTCORE_BASE_URL",
 ];
 
 describe("resolveConfig", () => {
@@ -232,5 +233,43 @@ describe("resolveConfig", () => {
     const errSpy = vi.spyOn(process.stderr, "write").mockReturnValue(true);
     await expect(resolveConfig()).rejects.toThrow(/SCL_CLIENT_ID/);
     expect(errSpy).toHaveBeenCalledWith(expect.stringContaining("access denied"));
+  });
+});
+
+describe("buildRuntimeUrl (private deployment mode, #1769)", () => {
+  const ARN = "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/mcp-abc";
+  const PATH = `/runtimes/${encodeURIComponent(ARN)}/invocations?qualifier=DEFAULT`;
+
+  it("uses the public AgentCore host by default", () => {
+    expect(buildRuntimeUrl("us-east-1", ARN)).toBe(`https://bedrock-agentcore.us-east-1.amazonaws.com${PATH}`);
+  });
+
+  it("uses the private front door path when SCL_AGENTCORE_BASE_URL is set", () => {
+    expect(buildRuntimeUrl("us-east-1", ARN, "https://coa.corp.example.com/agentcore/")).toBe(
+      `https://coa.corp.example.com/agentcore${PATH}`,
+    );
+  });
+
+  it("rejects a non-https or query-carrying base", () => {
+    expect(() => buildRuntimeUrl("us-east-1", ARN, "http://coa.corp.example.com/agentcore")).toThrow(/https:\/\//);
+    expect(() => buildRuntimeUrl("us-east-1", ARN, "https://coa.corp.example.com/agentcore?x=1")).toThrow(/no query/);
+    expect(() => buildRuntimeUrl("us-east-1", ARN, "not a url")).toThrow(/not a URL/);
+  });
+
+  it("is used by resolveConfig when only the ARN is known", async () => {
+    process.env.SCL_CLIENT_ID = "cid";
+    process.env.SCL_ISSUER = "https://issuer.example";
+    process.env.SCL_RUNTIME_ARN = ARN;
+    process.env.SCL_SCOPE = "openid";
+    process.env.AWS_REGION = "us-east-1";
+    process.env.SCL_AGENTCORE_BASE_URL = "https://coa.corp.example.com/agentcore";
+    try {
+      const cfg = await resolveConfig();
+      expect(cfg.runtimeUrl).toBe(`https://coa.corp.example.com/agentcore${PATH}`);
+    } finally {
+      for (const k of ["SCL_CLIENT_ID", "SCL_ISSUER", "SCL_RUNTIME_ARN", "SCL_SCOPE", "AWS_REGION", "SCL_AGENTCORE_BASE_URL"]) {
+        delete process.env[k];
+      }
+    }
   });
 });

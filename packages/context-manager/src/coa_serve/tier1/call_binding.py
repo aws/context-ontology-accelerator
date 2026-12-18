@@ -23,7 +23,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from coa_common.filter_options import read_filter
-from coa_common.request_validation import validate_request
+from coa_common.request_validation import stated_operator, validate_request
 from coa_common.segment_options import polarity
 
 from coa_serve.tier1.composer.sql.composer import validate_value
@@ -242,15 +242,18 @@ def _bind_segment(entry: dict[str, Any], catalog: MeasureCatalog) -> BoundSegmen
     supplied = entry.get("params", {})
     if not isinstance(supplied, dict):
         return ComposeRefusal(RefusalReason.INVALID_SHAPE, "segment params must be an object")
-    params = _merge(segment, entry.get("preset"), supplied)
+    stated = {name: stated_operator(raw) for name, raw in supplied.items()}  # validated, so no shape is left to check
+    params = _merge(segment, entry.get("preset"), {n: v for n, (op, v) in stated.items() if op is None})
     if isinstance(params, ComposeRefusal):
         return params
+    operators = {n: op for n, (op, _) in stated.items() if op is not None}
+    params |= {n: tuple(v) if operators[n] == "between" else v for n, (_, v) in stated.items() if n in operators}
     for name, param in segment.parameters.items():
         if name not in params:
             if param.default is None:
                 return ComposeRefusal(RefusalReason.UNBOUND_PARAMETER, f"{segment.name!r} needs {name!r}")
             params[name] = _preset_value(param, param.default)
-    return BoundSegment(entry["segment"], params, exclude=_excludes(entry))
+    return BoundSegment(entry["segment"], params, exclude=_excludes(entry), operators=operators)
 
 
 def _query_filter(entry: dict[str, Any]) -> QueryFilter:

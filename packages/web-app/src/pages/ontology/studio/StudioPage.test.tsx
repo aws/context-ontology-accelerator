@@ -65,10 +65,12 @@ vi.mock("./StudioGraph", () => ({
     onHidePreview: () => void;
     frameKey?: string;
     readOnly?: boolean;
+    defaultFocus?: boolean;
   }) => (
     <div>
       <span>frame: {p.frameKey}</span>
       {p.readOnly && <span>read-only graph</span>}
+      {p.defaultFocus && <span>the engine's start class</span>}
       {p.preview && (
         <div>
           previewing {p.preview.nodes.map((n) => n.label).join(", ")}
@@ -130,6 +132,7 @@ const studio = vi.hoisted(() => ({
   sendStudioMessage: vi.fn(),
   getStudioChecks: vi.fn(),
   runStudioQuery: vi.fn(),
+  runSparqlQuery: vi.fn(),
   listStudioQuestions: vi.fn(),
   checkStudioQuestion: vi.fn(),
 }));
@@ -264,11 +267,11 @@ function lastOps(): unknown {
   return studio.applyStudioChanges.mock.lastCall?.[3];
 }
 
-/** The top bar's Accept (the accept dialog, rendered later, has its own). */
+/** The top bar's Accept (the accept dialog's own reads "Accept and publish …"). */
 function topBarAccept(): HTMLButtonElement {
-  return screen.getAllByRole("button", {
+  return screen.getByRole("button", {
     name: "Accept",
-  })[0] as HTMLButtonElement;
+  }) as HTMLButtonElement;
 }
 
 /** Off: disabled, or aria-disabled where the button says why. */
@@ -364,13 +367,18 @@ async function chooseInspectorAction(name: string) {
 
 /** Opens the accept dialog, waits for its preview and confirms. */
 async function acceptInDialog() {
-  await screen.findByText("Shipping");
+  await screen.findByText(TITLE);
   fireEvent.click(topBarAccept());
   const dialog = screen.getByRole("dialog", { name: /^Publish as / });
   await within(dialog).findByText(/^Accepting publishes/);
-  fireEvent.click(within(dialog).getByRole("button", { name: "Accept" }));
+  fireEvent.click(
+    within(dialog).getByRole("button", { name: /^Accept and publish/ }),
+  );
   return dialog;
 }
+
+/** The editable designer's title once the page has read the proposal "Shipping" (p-1). */
+const TITLE = "Ontology designer: Shipping (p-1)";
 
 describe("StudioPage", () => {
   beforeEach(() => {
@@ -420,7 +428,7 @@ describe("StudioPage", () => {
   it("reads the active version again with the draft, so the notice follows a rollback and a deploy made elsewhere", async () => {
     studio.getStudioTerm.mockResolvedValue(CUSTOMER_TERM);
     renderPage(); // v3 is both Latest and the active version
-    await screen.findByText("Shipping");
+    await screen.findByText(TITLE);
     await waitFor(() =>
       expect(listOntologyVersionsPage).toHaveBeenCalledTimes(1),
     );
@@ -488,7 +496,7 @@ describe("StudioPage", () => {
 
   it("says nothing about the active version when it is the newest one or cannot be read", async () => {
     const { unmount } = renderPage();
-    await screen.findByText("Shipping");
+    await screen.findByText(TITLE);
     await waitFor(() => expect(listOntologyVersionsPage).toHaveBeenCalled());
     expect(screen.queryByText(/^This draft starts from Latest/)).toBeNull();
     unmount();
@@ -496,7 +504,7 @@ describe("StudioPage", () => {
       new Error("Service Unavailable"),
     );
     renderPage();
-    await screen.findByText("Shipping");
+    await screen.findByText(TITLE);
     await waitFor(() =>
       expect(listOntologyVersionsPage).toHaveBeenCalledTimes(2),
     );
@@ -505,7 +513,13 @@ describe("StudioPage", () => {
 
   it("shows the draft's name, revision and base", async () => {
     renderPage();
-    expect(await screen.findByText("Shipping")).toBeTruthy();
+    // What the page is, then which proposal: its label and the start of its id.
+    expect(
+      await screen.findByRole("heading", {
+        level: 1,
+        name: "Ontology designer: Shipping (p-1)",
+      }),
+    ).toBeTruthy();
     expect(screen.getByText("Revision 2, built on v3, 2 classes")).toBeTruthy();
   });
 
@@ -516,7 +530,9 @@ describe("StudioPage", () => {
       metadata: { label: 7 },
     });
     renderPage();
-    expect(await screen.findByText("Proposal p-1")).toBeTruthy();
+    expect(
+      await screen.findByText("Ontology designer: Proposal p-1"),
+    ).toBeTruthy();
   });
 
   describe("context-menu actions", () => {
@@ -943,8 +959,13 @@ describe("StudioPage", () => {
   it("keeps the focus across reloads and leaves it on null", async () => {
     studio.undoStudioChange.mockResolvedValue(RESULT);
     renderPage();
+    // No class asked for: the graph starts on the engine's choice, and says so.
+    expect(await screen.findByText("the engine's start class")).toBeTruthy();
     fireEvent.click(await screen.findByText("focus Customer"));
     await waitFor(() => expect(studio.getStudioGraph).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(screen.queryByText("the engine's start class")).toBeNull(),
+    );
     expect(studio.getStudioGraph.mock.calls[0]).toStrictEqual([
       api,
       "ns",
@@ -975,6 +996,7 @@ describe("StudioPage", () => {
       "ns",
       "p-1",
     ]);
+    expect(await screen.findByText("the engine's start class")).toBeTruthy();
   });
 
   it("drops the focus on a class that is gone", async () => {
@@ -998,6 +1020,8 @@ describe("StudioPage", () => {
     ]);
     expect(screen.queryByText("Could not load the designer draft")).toBeNull();
     expect(screen.getByText("show all")).toBeTruthy();
+    // The graph without the class starts on the engine's choice again.
+    expect(await screen.findByText("the engine's start class")).toBeTruthy();
   });
 
   it("shows the draft read-only when a write finds the proposal left review", async () => {
@@ -1038,7 +1062,9 @@ describe("StudioPage", () => {
       renderPage();
       expect(await screen.findByText(LINE)).toBeTruthy();
       expect(
-        screen.getByText("Select a class in the graph to inspect and edit it."),
+        screen.getByText(
+          "Select a class in the graph, or find one below, to inspect and edit it.",
+        ),
       ).toBeTruthy();
       // A term that could not be read.
       fireEvent.click(screen.getByText("select Customer"));
@@ -1131,7 +1157,7 @@ describe("StudioPage", () => {
       fireEvent.click(screen.getByRole("button", { name: "Undo" }));
       expect(
         await screen.findByText(
-          "Select a class in the graph to inspect and edit it.",
+          "Select a class in the graph, or find one below, to inspect and edit it.",
         ),
       ).toBeTruthy();
       expect(screen.queryByText("not in the draft")).toBeNull();
@@ -1256,7 +1282,9 @@ describe("StudioPage", () => {
       ]);
       // The class left the draft, and so the Inspector.
       expect(
-        screen.getByText("Select a class in the graph to inspect and edit it."),
+        screen.getByText(
+          "Select a class in the graph, or find one below, to inspect and edit it.",
+        ),
       ).toBeTruthy();
     });
 
@@ -1314,7 +1342,7 @@ describe("StudioPage", () => {
           .click(within(dialog).getByRole("button", { name: "Delete" }));
         await waitFor(() =>
           expect(focusedInspectorSpot()).toHaveTextContent(
-            "Select a class in the graph to inspect and edit it.",
+            "Select a class in the graph, or find one below, to inspect and edit it.",
           ),
         );
       });
@@ -1773,7 +1801,7 @@ describe("StudioPage", () => {
         status: "accepting",
       });
       renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       fireEvent.click(topBarAccept());
       const dialog = screen.getByRole("dialog", { name: /^Publish as / });
       expect(
@@ -1800,7 +1828,9 @@ describe("StudioPage", () => {
         published_version: 4,
         metadata: { label: "Shipping" },
       });
-      fireEvent.click(within(dialog).getByRole("button", { name: "Accept" }));
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: /^Accept and publish/ }),
+      );
       await waitFor(() =>
         expect(acceptProposal).toHaveBeenCalledWith(api, "ns", "p-1", {
           deploy: true,
@@ -1829,7 +1859,7 @@ describe("StudioPage", () => {
         status: "accepting",
       });
       const view = renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       fireEvent.click(topBarAccept());
       const dialog = screen.getByRole("dialog", { name: /^Publish as / });
       await within(dialog).findByText("Classes removed (1)");
@@ -1849,7 +1879,9 @@ describe("StudioPage", () => {
         ...accepted,
         ...fresh[fresh.length - 1],
       });
-      fireEvent.click(within(dialog).getByRole("button", { name: "Accept" }));
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: /^Accept and publish/ }),
+      );
       await advance(2100);
       return view;
     }
@@ -2062,7 +2094,7 @@ describe("StudioPage", () => {
         breakingMetricsError: unchecked,
       });
       renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       fireEvent.click(topBarAccept());
       const dialog = screen.getByRole("dialog", { name: /^Publish as / });
       expect(await within(dialog).findByText(unchecked)).toBeTruthy();
@@ -2075,7 +2107,7 @@ describe("StudioPage", () => {
         headVersion: 4,
       });
       renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       expect(screen.queryByText("A newer version was published")).toBeNull();
       fireEvent.click(topBarAccept());
       const dialog = screen.getByRole("dialog", { name: /^Publish as / });
@@ -2100,7 +2132,7 @@ describe("StudioPage", () => {
         revision: 3,
       });
       renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       fireEvent.click(topBarAccept());
       expect(
         await screen.findByText("Revision 3, built on v3, 2 classes"),
@@ -2217,7 +2249,9 @@ describe("StudioPage", () => {
           ).toBeNull();
           // Read-only while that accept runs.
           expect(screen.getByText(READ_ONLY_WHILE_ACCEPTING)).toBeTruthy();
-          expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
+          expect(
+            screen.queryByRole("button", { name: /^Accept( and publish|$)/ }),
+          ).toBeNull();
 
           // It ends: the page reads it on its own, without a reload by the user.
           otherAcceptPublishes();
@@ -2517,12 +2551,28 @@ describe("StudioPage", () => {
       );
     });
 
+    it("names a proposal with no label by its id, read-only", async () => {
+      getProposal.mockResolvedValue({
+        proposal_id: "p-1",
+        status: "accepted",
+        published_version: 4,
+        metadata: {},
+      });
+      renderPage();
+      expect(
+        await screen.findByRole("heading", {
+          level: 1,
+          name: "Ontology designer (read-only): Proposal p-1",
+        }),
+      ).toBeTruthy();
+    });
+
     it("is a review view: says what the proposal was accepted as, and links that version", async () => {
       renderPage();
       expect(
         await screen.findByRole("heading", {
           level: 1,
-          name: "Ontology designer (read-only)",
+          name: "Ontology designer (read-only): Shipping (p-1)",
         }),
       ).toBeTruthy();
       expect(
@@ -2555,7 +2605,9 @@ describe("StudioPage", () => {
         ),
       ).toBeTruthy();
       expect(
-        screen.getByText("Select a class in the graph to inspect it."),
+        screen.getByText(
+          "Select a class in the graph, or find one below, to inspect it.",
+        ),
       ).toBeTruthy();
       // Several classes: nothing to delete or merge.
       fireEvent.click(screen.getByText("select all"));
@@ -2644,11 +2696,13 @@ describe("StudioPage", () => {
       expect(
         screen.getByRole("heading", {
           level: 1,
-          name: "Ontology designer (read-only)",
+          name: "Ontology designer (read-only): Shipping (p-1)",
         }),
       ).toBeTruthy();
       expect(screen.queryByRole("link", { name: /^View v/ })).toBeNull();
-      expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
+      expect(
+        screen.queryByRole("button", { name: /^Accept( and publish|$)/ }),
+      ).toBeNull();
       // Nor does its draft take a full validation.
       fireEvent.click(screen.getByRole("tab", { name: "Checks" }));
       fireEvent.click(await screen.findByText("Full validation"));
@@ -2737,7 +2791,7 @@ describe("StudioPage", () => {
     });
 
     async function openChat() {
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
       return screen.findByText("Suppliers appear in the contracts");
     }
@@ -2902,10 +2956,12 @@ describe("StudioPage", () => {
     it("sends the selected classes with a message", async () => {
       studio.sendStudioMessage.mockResolvedValue({ turnId: "t-2", seq: 3 });
       renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       fireEvent.click(screen.getByRole("button", { name: "select Customer" }));
       await openChat();
-      expect(screen.getByText("Sent with: Customer")).toBeTruthy();
+      expect(
+        screen.getByText("Context: Customer (selected in the graph)"),
+      ).toBeTruthy();
       fireEvent.change(screen.getByLabelText("Message to the assistant"), {
         target: { value: "Is this right?" },
       });
@@ -2959,7 +3015,7 @@ describe("StudioPage", () => {
 
     it("offers the six tabs in order", async () => {
       renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual([
         "Inspector",
         "Chat",
@@ -2972,7 +3028,7 @@ describe("StudioPage", () => {
 
     it("asks the assistant about the findings in the chat", async () => {
       renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       fireEvent.click(screen.getByRole("tab", { name: "Checks" }));
       await screen.findByText(FINDING);
       fireEvent.click(
@@ -3021,7 +3077,7 @@ describe("StudioPage", () => {
       );
       const draftTarget = screen
         .getAllByRole("option")
-        .find((o) => within(o).queryAllByText("Draft (SPARQL)").length > 0);
+        .find((o) => within(o).queryAllByText("This draft").length > 0);
       expect(draftTarget).toHaveAttribute("aria-disabled", "true");
       // In the list, and under the target too.
       expect(
@@ -3057,7 +3113,7 @@ describe("StudioPage", () => {
         );
         const option = screen
           .getAllByRole("option")
-          .find((o) => within(o).queryAllByText("Draft (SPARQL)").length > 0);
+          .find((o) => within(o).queryAllByText("This draft").length > 0);
         if (!option) throw new Error("No draft option");
         return option;
       }
@@ -3088,7 +3144,7 @@ describe("StudioPage", () => {
 
       it("keeps a draft query in the console but does not run it, and runs it again once the accept fails", async () => {
         renderPage();
-        await screen.findByText("Shipping");
+        await screen.findByText(TITLE);
         fireEvent.click(screen.getByRole("tab", { name: "Query" }));
         expect(isOff(runButton())).toBe(false);
         await startAccept();
@@ -3126,7 +3182,7 @@ describe("StudioPage", () => {
 
       it("starts a console first opened during the accept on the VKG, and says the proposal is accepted once it is", async () => {
         renderPage();
-        await screen.findByText("Shipping");
+        await screen.findByText(TITLE);
         await startAccept();
         fireEvent.click(screen.getByRole("tab", { name: "Query" }));
         expect(
@@ -3163,7 +3219,7 @@ describe("StudioPage", () => {
 
     it("keeps the query console's text after a visit to another tab", async () => {
       renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       fireEvent.click(screen.getByRole("tab", { name: "Query" }));
       const editor = screen.getByLabelText("Query text") as HTMLTextAreaElement;
       fireEvent.change(editor, { target: { value: "ASK { ?s ?p ?o }" } });
@@ -3195,7 +3251,7 @@ describe("StudioPage", () => {
 
     it("keeps a typed chat message after a visit to another tab", async () => {
       renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
       fireEvent.change(
         await screen.findByLabelText("Message to the assistant"),
@@ -3236,7 +3292,7 @@ describe("StudioPage", () => {
         ],
       });
       renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       fireEvent.click(screen.getByRole("tab", { name: "History" }));
       await screen.findByText("Opened the draft on v3");
       // The changes in effect leave out the undo and the change it took back.
@@ -3274,7 +3330,7 @@ describe("StudioPage", () => {
         },
       });
       renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       fireEvent.click(screen.getByRole("tab", { name: "Checks" }));
       await screen.findByText(FINDING);
       fireEvent.click(screen.getByText("Full validation"));
@@ -3309,7 +3365,7 @@ describe("StudioPage", () => {
       studio.listStudioQuestions.mockResolvedValue({ questions: [QUESTION] });
       studio.checkStudioQuestion.mockResolvedValue({ turnId: "t-1", seq: 1 });
       renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       fireEvent.click(screen.getByRole("tab", { name: "Questions" }));
       await screen.findByText("Which orders shipped late?");
       fireEvent.change(screen.getByLabelText("Question"), {
@@ -3342,7 +3398,7 @@ describe("StudioPage", () => {
       studio.listStudioQuestions.mockResolvedValue({ questions: [QUESTION] });
       studio.checkStudioQuestion.mockResolvedValue({ turnId: "t-1", seq: 1 });
       renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
       await screen.findByText(/^No messages yet\. Ask about the draft/);
       fireEvent.click(screen.getByRole("tab", { name: "Questions" }));
@@ -3405,12 +3461,124 @@ describe("StudioPage", () => {
         ],
       });
       fireEvent.click(screen.getByRole("tab", { name: "Questions" }));
-      expect(await screen.findByText("Answerable")).toBeTruthy();
+      expect(await screen.findByText("Can answer")).toBeTruthy();
+    });
+
+    it("runs a question's query on the database in the Query tab, and shows a suggested change set in the chat", async () => {
+      const QUERY = "SELECT ?c WHERE { ?c a <http://e/o#Customer> }";
+      const check = {
+        proposalId: "p-1",
+        revision: 2,
+        rowCount: 0,
+        sample: [],
+        explanation: null,
+        checkedAt: "",
+      };
+      const question = (id: string, text: string, lastCheck: object) => ({
+        questionId: id,
+        text,
+        expectation: null,
+        lastCheck: { ...check, ...lastCheck },
+        createdAt: "",
+        updatedAt: "",
+        updatedBy: "alice",
+      });
+      studio.listStudioQuestions.mockResolvedValue({
+        questions: [
+          question("q-1", "Which customers are Gold?", {
+            status: "expressible",
+            query: QUERY,
+          }),
+          question("q-2", "Which suppliers ship late?", {
+            status: "not_expressible",
+            query: null,
+            changeSetId: "cs-9",
+          }),
+        ],
+      });
+      studio.runSparqlQuery.mockResolvedValue({
+        columns: ["c"],
+        rows: [["Gold customer"]],
+        rowCount: 1,
+        truncated: false,
+        executedSql: null,
+      });
+      renderPage();
+      await screen.findByText(TITLE);
+      fireEvent.click(screen.getByRole("tab", { name: "Questions" }));
+      fireEvent.click(
+        await screen.findByRole("button", {
+          name: 'Run query of question "Which customers are Gold?" on the database',
+        }),
+      );
+      expect(
+        await screen.findByRole("tab", { name: "Query", selected: true }),
+      ).toBeTruthy();
+      expect(await screen.findByText("Gold customer")).toBeTruthy();
+      expect(studio.runSparqlQuery).toHaveBeenCalledWith(api, "ns", QUERY);
+
+      studio.listStudioEvents.mockResolvedValue({
+        events: [
+          {
+            seq: 1,
+            turnId: "t-1",
+            at: null,
+            type: "change_set",
+            changeSetId: "cs-9",
+            opSummaries: ["Added class Supplier"],
+          },
+        ],
+        lastSeq: 1,
+        more: false,
+        turn: null,
+      });
+      studio.listStudioChangeSets.mockResolvedValue({
+        revision: 2,
+        changeSets: [
+          {
+            changeSetId: "cs-9",
+            turnId: "t-1",
+            status: "pending",
+            createdAt: null,
+            createdRevision: 2,
+            createdBy: "alice",
+            rationale: "Contracts name suppliers",
+            ops: [{ op: "add_class", label: "Supplier" }],
+            summary: ["Added class Supplier"],
+            warnings: [],
+            diffCounts: null,
+            appliedRevision: null,
+            appliedOpIndexes: null,
+            appliedBy: null,
+            appliedAt: null,
+            discardedBy: null,
+            discardedAt: null,
+            stale: null,
+          },
+        ],
+      });
+      fireEvent.click(screen.getByRole("tab", { name: "Questions" }));
+      fireEvent.click(
+        await screen.findByRole("button", {
+          name: 'View the change suggested for question "Which suppliers ship late?"',
+        }),
+      );
+      expect(
+        await screen.findByRole("tab", { name: "Chat", selected: true }),
+      ).toBeTruthy();
+      await waitFor(() =>
+        expect(document.activeElement).toBe(
+          document.querySelector('[data-change-set="cs-9"]'),
+        ),
+      );
+      expect(document.activeElement?.textContent).toContain(
+        "Contracts name suppliers",
+      );
     });
 
     it("opens a finding's term in the Inspector", async () => {
       renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       fireEvent.click(screen.getByRole("tab", { name: "Checks" }));
       await screen.findByText(FINDING);
       fireEvent.click(screen.getByText("Order", { selector: "a, a *" }));
@@ -3558,7 +3726,7 @@ describe("StudioPage", () => {
         },
       });
       renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       fireEvent.click(screen.getByRole("tab", { name: "Checks" }));
       await screen.findByText(
         "The range of placed by is not a class of the draft",
@@ -3577,7 +3745,7 @@ describe("StudioPage", () => {
 
     it("turns off sending a message, and applying or discarding a change set", async () => {
       renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
       await screen.findByText("Suppliers appear in the contracts");
       const box = screen.getByLabelText("Message to the assistant");
@@ -3594,13 +3762,14 @@ describe("StudioPage", () => {
 
     it("turns off a full validation, and saving, deleting or checking a question", async () => {
       renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       fireEvent.click(screen.getByRole("tab", { name: "Checks" }));
       fireEvent.click(await screen.findByText("Full validation"));
       expectDenied(screen.getByRole("button", { name: "Run full validation" }));
       fireEvent.click(screen.getByRole("tab", { name: "Questions" }));
       await screen.findByText(QUESTION.text);
-      for (const action of ["Check", "Edit", "Delete"]) {
+      // Edit and Delete are in the ⋮ menu, which is off with the same reason.
+      for (const action of ["Check", "More actions for"]) {
         expectDenied(
           screen.getByRole("button", {
             name: `${action} question "${QUESTION.text}"`,
@@ -3639,7 +3808,7 @@ describe("StudioPage", () => {
       access.canManage = true;
       studio.getStudioTerm.mockResolvedValue(CUSTOMER_TERM);
       renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       expect(screen.queryByText(READ_ONLY)).toBeNull();
       expect(isOff(screen.getByRole("button", { name: "Undo" }))).toBe(false);
       expect(isOff(topBarAccept())).toBe(false);
@@ -3725,7 +3894,7 @@ describe("StudioPage", () => {
 
     it("registers its help as the page's own, under the help icon, so the app offers it in place of its own", async () => {
       renderInShell();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       const designer = drawers.find((d) => d.id !== "help")!;
       expect(isPageHelpDrawer(designer.id)).toBe(true);
       expect(designer.trigger).toEqual({ iconSvg: INFO_ICON });
@@ -3746,9 +3915,21 @@ describe("StudioPage", () => {
       ).toBe(document.activeElement);
     });
 
+    it("opens the help at the query targets from Info on the Query field", async () => {
+      renderInShell();
+      await screen.findByText(TITLE);
+      fireEvent.click(screen.getByRole("tab", { name: "Query" }));
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Info about query targets" }),
+      );
+      expect(
+        within(help()).getByRole("heading", { name: "Query targets" }),
+      ).toBe(document.activeElement);
+    });
+
     it("names its toolbar button, and goes with the page", async () => {
       const { closePage } = renderInShell();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       const button = screen.getByRole("button", {
         name: "Ontology designer help",
       });
@@ -3885,7 +4066,7 @@ describe("StudioPage", () => {
 
     it("groups Undo, Redo, Full screen and Hide side panel in the Designer actions toolbar, before Back to proposal and Accept", async () => {
       renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       const toolbar = screen.getByRole("toolbar", { name: "Designer actions" });
       expect(
         within(toolbar)
@@ -3918,7 +4099,7 @@ describe("StudioPage", () => {
         draft({ canUndo: false, canRedo: false }),
       );
       renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       const undo = screen.getByRole("button", { name: "Undo" });
       expect(undo).toHaveAttribute("aria-disabled", "true");
       expect(undo).not.toHaveAttribute("disabled");
@@ -3932,7 +4113,7 @@ describe("StudioPage", () => {
       const undone = deferred<typeof RESULT>();
       studio.undoStudioChange.mockReturnValue(undone.promise);
       renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       const undo = () => screen.getByRole("button", { name: "Undo" });
       expect(undo()).not.toHaveAttribute("aria-disabled");
       fireEvent.click(undo());
@@ -3957,7 +4138,7 @@ describe("StudioPage", () => {
     it("asks the shell to hide its chrome on Full screen, keeps the page as it is, and brings the chrome back on Exit full screen", async () => {
       const browser = fakeBrowserFullScreen();
       render(inShell());
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       fireEvent.click(screen.getByRole("tab", { name: "Query" }));
       const editor = screen.getByLabelText("Query text");
       fireEvent.change(editor, { target: { value: "ASK { ?s ?p ?o }" } });
@@ -4019,7 +4200,7 @@ describe("StudioPage", () => {
 
     it("hides the side panel, and Show side panel brings it back on the tab it had open", async () => {
       const { container } = renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       fireEvent.click(screen.getByRole("tab", { name: "History" }));
       // Not measured (happy-dom lays nothing out), so wide: side by side.
       expect(workspace(container).graph).not.toBeNull();
@@ -4058,7 +4239,7 @@ describe("StudioPage", () => {
         changeSets: [],
       });
       renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
       await waitFor(() =>
         expect(studio.listStudioEvents).toHaveBeenCalledTimes(1),
@@ -4072,7 +4253,7 @@ describe("StudioPage", () => {
 
     it("names the side panel's resize handle", async () => {
       renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       expect(
         screen.getByRole("slider", { name: "Resize the side panel" }),
       ).toBeTruthy();
@@ -4085,7 +4266,7 @@ describe("StudioPage", () => {
       );
       measureWidth(1200);
       const { container } = renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       const panel = () =>
         workspace(container).panel?.getElement().parentElement;
       await waitFor(() =>
@@ -4099,7 +4280,7 @@ describe("StudioPage", () => {
       );
       measureWidth(1200);
       const { container } = renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       const panel = () =>
         workspace(container).panel?.getElement().parentElement;
       // Home on the handle: the widest panel that leaves the graph 480 pixels.
@@ -4125,7 +4306,7 @@ describe("StudioPage", () => {
     it("in a layout too narrow for both, shows the graph first, and the side panel in its place", async () => {
       measureWidth(700);
       const { container } = renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       await waitFor(() => expect(workspace(container).panel).toBeNull());
       expect(workspace(container).graph).not.toBeNull();
       await toggleSidePanel("Show side panel");
@@ -4141,7 +4322,7 @@ describe("StudioPage", () => {
       const resize = observeResizes();
       measureWidth(1200);
       const { container } = renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       const layout = createWrapper(container).findPanelLayout()!.getElement();
       expect(screen.getByText("frame: page all")).toBeTruthy();
       // Each frame key the graph was given, as it changed.
@@ -4170,7 +4351,7 @@ describe("StudioPage", () => {
       const width = vi.spyOn(window, "innerWidth", "get").mockReturnValue(700);
       onTestFinished(() => width.mockRestore());
       const { container } = renderPage();
-      await screen.findByText("Shipping");
+      await screen.findByText(TITLE);
       expect(workspace(container).panel).toBeNull();
       expect(workspace(container).graph).not.toBeNull();
     });

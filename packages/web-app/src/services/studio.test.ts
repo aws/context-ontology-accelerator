@@ -12,6 +12,7 @@ import {
   putStudioQuestion,
   runSparqlQuery,
   runStudioQuery,
+  suggestStudioQuestions,
   applyStudioChangeSet,
   applyStudioChanges,
   discardStudioChangeSet,
@@ -443,6 +444,11 @@ describe("Ontology designer chat service functions", () => {
     await checkStudioQuestion(api, "ns 1", "p-1", "q-1");
     expect(api.post).toHaveBeenLastCalledWith(
       `${BASE}/questions/q-1/check`,
+      {},
+    );
+    await suggestStudioQuestions(api, "ns 1", "p-1");
+    expect(api.post).toHaveBeenLastCalledWith(
+      `${BASE}/question-suggestions`,
       {},
     );
     expect(newQuestionId()).toMatch(/^[0-9A-Za-z-]{1,64}$/);

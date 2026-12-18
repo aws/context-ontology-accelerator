@@ -631,7 +631,7 @@ export const GraphMetricForm: React.FC<{
           <FormField
             label={t("Member class IRI")}
             description={t(
-              "The rdf:type of the entity's members in the graph, for example https://example.test/affinity/schema/Household.",
+              "The rdf:type of the entity's members in the graph, for example https://example.test/affinity/schema/Housemate.",
             )}
             // A refusal of the class belongs to the IRI the user typed.
             errorText={fieldErrors.classIri}
@@ -655,7 +655,7 @@ export const GraphMetricForm: React.FC<{
           <FormField
             label={t("New entity name")}
             description={t(
-              "A name for the kind of member, for example household.",
+              "A name for the kind of member, for example housemate.",
             )}
             errorText={fieldErrors.entityName}
           >

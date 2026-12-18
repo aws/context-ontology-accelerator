@@ -3,14 +3,18 @@
   "implicitDependencies": ["common"],
   "targets": {
     "lint": {
-      "command": "uv run ruff check packages/context-manager && uv run ruff format --check packages/context-manager"
+      "command": "uv run --no-sync ruff check packages/context-manager && uv run --no-sync ruff format --check packages/context-manager"
     },
     "test": {
       "inputs": ["default", "^default", "smithyModels"],
-      "command": "COVERAGE_FILE=packages/context-manager/.coverage uv run pytest packages/context-manager/tests/unit -m unit --tb=short --cov=packages/context-manager --cov-report=term-missing --cov-report=xml:packages/context-manager/coverage.xml --cov-fail-under=85 --junitxml=packages/context-manager/junit.xml -n 2"
+      "command": "COVERAGE_FILE=packages/context-manager/.coverage uv run --no-sync pytest packages/context-manager/tests/unit -m unit --tb=short --cov=packages/context-manager --cov-report=term-missing --cov-report=xml:packages/context-manager/coverage.xml --cov-fail-under=85 --junitxml=packages/context-manager/junit.xml -n ${CM_PYTEST_WORKERS:-2}",
+      "options": { "env": { "CM_PYTEST_WORKERS": "2" } },
+      "configurations": {
+        "train": { "env": { "CM_PYTEST_WORKERS": "4" } }
+      }
     },
     "format": {
-      "command": "uv run ruff format packages/context-manager"
+      "command": "uv run --no-sync ruff format packages/context-manager"
     }
   }
 }

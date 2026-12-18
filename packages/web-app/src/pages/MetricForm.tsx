@@ -489,7 +489,9 @@ export const MetricForm: React.FC = () => {
       setGraphPrefill(undefined);
       setName(m.name);
       setDescription(m.description ?? "");
-      if (m.dataSourceId) setDataSourceId(m.dataSourceId);
+      // The export names the exporting namespace's source; keep it only when it is one the user can pick here.
+      if (usableSources.some((s) => s.sourceId === m.dataSourceId))
+        setDataSourceId(m.dataSourceId ?? "");
       setSourceTable(m.table);
       setPastedTable(m.table);
       setSqlDefinitionMode("aggregation");

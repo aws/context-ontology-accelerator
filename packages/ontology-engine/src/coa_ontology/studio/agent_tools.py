@@ -17,7 +17,8 @@ the model gets :data:`WITHHELD` instead; a result too large to screen is withhel
 ask for less (:data:`TOO_LARGE`).
 
 The tools never change the draft: ``propose_changes`` stores a pending change set for the steward.
-``run_query`` reads, and ``check_question`` stores a competency question's verdict.
+``run_query`` reads, ``check_question`` stores a competency question's verdict, and ``suggest_questions``
+shows the steward competency questions to add, saving none.
 """
 
 from __future__ import annotations
@@ -26,16 +27,18 @@ import json
 import logging
 import os
 import time
+import unicodedata
 from collections.abc import Callable
 from typing import Any
 
 import boto3
 from botocore.exceptions import ClientError
 from coa_common.config import resolve_region
-from coa_common.guardrail_metrics import emit_guardrail_decision
+from coa_common.guardrail_metrics import DECISION_ERROR, emit_guardrail_decision
 from coa_common.guardrail_screener import GuardrailScreener
 from pydantic import ValidationError
 
+from coa_ontology import governed_visibility
 from coa_ontology.catalog.ingest import schema_subjects
 from coa_ontology.studio import changes, changesets, checks, graph_view, iris, queries, questions
 from coa_ontology.studio import draft as store
@@ -71,7 +74,13 @@ RECENT_HISTORY = 5
 MAX_SUMMARY = 300
 MAX_TOOL_ROWS = 20
 MAX_TOOL_FINDINGS = 50
+# What run_checks tells the model of a turn that hides the governed metrics, for which it lists none of them. It
+# states a fact and asks nothing: the result goes through the content filter, whose prompt-attack filter can block
+# instruction-like text.
+HIDDEN_METRICS_NOTE = "Some governed metrics would break; the user may not see which or how many."
 MAX_EXPLANATION = 1000
+# suggest_questions takes at most this many questions, once a turn.
+MAX_SUGGESTIONS = 5
 TERM_KINDS = (CLASS, OBJECT_PROPERTY, DATATYPE_PROPERTY)
 # The content filter reads a text in windows of SCREEN_WINDOW characters, neighbours sharing SCREEN_OVERLAP,
 # as KG build screens documents: a span up to SCREEN_OVERLAP long lies whole in one window.
@@ -88,9 +97,6 @@ TOO_LARGE = (
     "Ask for less, such as fewer rows or columns, or a narrower query."
 )
 TOO_LARGE_SUMMARY = "withheld: too large to screen"
-# The Decision of GuardrailInvocations (COA/Guardrails) that a screen which failed open counts, next to
-# coa_common's ALLOW and BLOCK.
-DECISION_ERROR = "ERROR"
 # The tools name a term's kind as the console does (``ops.KIND_WORDS``), and take that word or the kind itself.
 _KINDS = {**{k: k for k in TERM_KINDS}, **{word: k for k, word in KIND_WORDS.items()}}
 _KIND_ERROR = f"kind must be one of {', '.join(KIND_WORDS[k] for k in TERM_KINDS)}"
@@ -230,6 +236,25 @@ def _withheld(payload: dict[str, Any], size: int | None = None) -> dict[str, Any
     return {"error": error, **{k: v for k, v in payload.items() if k == "opIndex"}}
 
 
+def question_key(text: str) -> str:
+    """A competency question's text as repeats compare: width (NFKC), case, spacing and a closing ``?`` aside."""
+    return " ".join(unicodedata.normalize("NFKC", text).casefold().split()).rstrip("? ")
+
+
+def _suggestion(index: int, item: Any) -> dict[str, str]:
+    """One suggested question as ``{text, expectation?}``, within a saved question's limits; ValueError otherwise."""
+    if not isinstance(item, dict) or not isinstance(item.get("text"), str):
+        raise ValueError(f'Question {index + 1} is not of the form {{"text": ..., "expectation"?: ...}}.')
+    expectation = item.get("expectation")
+    if expectation is not None and not isinstance(expectation, str):
+        raise ValueError(f"Question {index + 1}: its expectation is not text.")
+    try:
+        text, expectation = questions._clean(item["text"], expectation)
+    except questions.InvalidQuestion as e:
+        raise ValueError(f"Question {index + 1}: {e.message}") from None
+    return {"text": text} if expectation is None else {"text": text, "expectation": expectation}
+
+
 def _withheld_change_set(payload: dict[str, Any], size: int | None = None) -> dict[str, Any]:
     """A stored change set's result the model may not read: :data:`WITHHELD` replaces its lines, and its warnings go.
 
@@ -253,13 +278,14 @@ class TurnTools:
         author: str,
         on_change_set: Callable[[dict[str, Any]], None],
         on_query: Callable[[dict[str, Any]], None] = lambda q: None,
+        on_suggestions: Callable[[list[dict[str, str]]], None] = lambda s: None,
         question: dict[str, Any] | None = None,
         screen: Callable[[str], bool] = passes_all,
     ) -> None:
         """Tools for ``turn_id``; ``on_change_set`` gets each change set it stores, ``on_query`` each query it runs.
 
-        ``screen`` tells whether a result that holds text other people wrote, as JSON, may reach the model
-        (:func:`screen`).
+        ``on_suggestions`` gets the competency questions ``suggest_questions`` shows the steward. ``screen`` tells
+        whether a result that holds text other people wrote, as JSON, may reach the model (:func:`screen`).
         """
         self.namespace = namespace
         self.proposal_id = proposal_id
@@ -267,11 +293,19 @@ class TurnTools:
         self.author = author
         self.on_change_set = on_change_set
         self.on_query = on_query
+        self.on_suggestions = on_suggestions
         # The question a question-check turn is about, as the turn saw it.
         self.question = question
         self.screen = screen
         # The verdict check_question stored: a question-check turn must end with one.
         self.checked_status: str | None = None
+        # The question that verdict is on and when it was stored, and the change sets this turn proposed: a
+        # not_expressible verdict keeps the latest one as the change set it suggests, in whichever order they come.
+        self.checked_question: tuple[str, str] | None = None
+        self.proposed_ids: list[str] = []
+        # The questions suggest_questions showed: a suggestion turn must end with some, unless the namespace is full.
+        self.suggested: list[dict[str, str]] = []
+        self.full = False
         self.last_summary = ""
         # Whether the content filter withheld the latest call's result.
         self.last_withheld = False
@@ -284,6 +318,30 @@ class TurnTools:
     def _current(self) -> tuple[store.StudioState, store.Revision]:
         state = store.require_state(store.get_proposal(self.namespace, self.proposal_id), editable=False)
         return state, store.load_revision(self.namespace, self.proposal_id, state.revision)
+
+    def _link_change_set(self, change_set_id: str) -> None:
+        """Keep ``change_set_id`` on the question this turn found not expressible, as the change set it suggests."""
+        if self.checked_question is None:
+            return
+        question_id, checked_at = self.checked_question
+        try:
+            questions.link_change_set(
+                self.namespace,
+                question_id,
+                proposal_id=self.proposal_id,
+                checked_at=checked_at,
+                change_set_id=change_set_id,
+            )
+        except ClientError:
+            # The change set is stored and in the chat; only the question's way to it is missing.
+            _log.warning(
+                "studio[%s/%s]: change set %s was not linked to question %s",
+                self.namespace,
+                self.proposal_id,
+                change_set_id,
+                question_id,
+                exc_info=True,
+            )
 
     def _run(
         self,
@@ -355,6 +413,13 @@ class TurnTools:
                 ],
                 "pendingChangeSetCount": len(pending),
             }
+            if governed_visibility.hidden():
+                # A change's lines and a change set's rationale may come from a turn that showed the governed
+                # metrics, which the content filter cannot tell: a turn that hides them learns which there are.
+                payload["recentChanges"] = [{k: e[k] for k in ("revision", "kind", "source")} for e in history]
+                payload["pendingChangeSets"] = [
+                    {"changeSetId": c["changeSetId"]} for c in pending[-MAX_OVERVIEW_CHANGE_SETS:]
+                ]
             try:
                 payload["lexicalLabels"] = sorted(tenant_labels(queries._tenant(self.namespace)))
             except QueryRefused:
@@ -434,6 +499,8 @@ class TurnTools:
                 self.namespace, self.proposal_id, ops, rationale, turn_id=self.turn_id, author=self.author
             )
             self.on_change_set(cs)
+            self.proposed_ids.append(cs["changeSetId"])
+            self._link_change_set(cs["changeSetId"])
             payload = {
                 "changeSetId": cs["changeSetId"],
                 "status": cs["status"],
@@ -448,10 +515,11 @@ class TurnTools:
         return self._run(run, screened=True, withheld=_withheld_change_set)
 
     def run_checks(self) -> str:
-        """The structural findings of the current revision and its comparison with the data."""
+        """The structural findings of the current revision, its comparison with the data and with the Active rules."""
 
         def run() -> tuple[str, Any]:
             result = checks.checks(self.namespace, self.proposal_id)
+            counts = checks.line_counts(result)  # before the lists below are cut
             instant = result["instant"]
             findings = instant["findings"]
             instant["findings"] = findings[:MAX_TOOL_FINDINGS]
@@ -459,6 +527,9 @@ class TurnTools:
             for group in result["structured"].values():
                 if isinstance(group, dict):
                     group["terms"] = group["terms"][:MAX_TOOL_FINDINGS]  # ``count`` still counts them all
+            for group in (result.get("rules") or {}).values():
+                if isinstance(group, dict):
+                    group["rules"] = group["rules"][:MAX_TOOL_FINDINGS]
             # A data section lists each missing table and column and each breaking metric; ``truncated`` says
             # whether one of its lists was cut.
             for section in result["data"].values():
@@ -467,8 +538,10 @@ class TurnTools:
                     section["truncated"] = any(len(section[key]) > MAX_TOOL_FINDINGS for key in lists)
                     for key in lists:
                         section[key] = section[key][:MAX_TOOL_FINDINGS]
-            counts = instant["counts"]
-            summary = f"{_plural(counts['error'], 'error')}, {_plural(counts['warning'], 'warning')}"
+                if section.get("hidden"):
+                    section["note"] = HIDDEN_METRICS_NOTE
+            errors, warnings = _plural(counts["error"], "error"), _plural(counts["warning"], "warning")
+            summary = f"{errors}, {warnings}, {counts['info']} info"
             return summary, result
 
         return self._run(run, screened=True)
@@ -507,6 +580,7 @@ class TurnTools:
             current = questions.get_question(self.namespace, question_id)
             seen = self.question or current
             text = (query or "").strip() or None
+            truncated = False
             if status == "not_expressible":
                 state, _ = self._current()
                 revision, rows, row_count, stored, text = state.revision, [], 0, status, None
@@ -517,11 +591,16 @@ class TurnTools:
             else:
                 result = self._query("sparql", "draft", text)
                 revision, rows, row_count = result["revision"], result["rows"], result["rowCount"]
+                # More rows than a query returns: the row count is the cap, and the check says so.
+                truncated = bool(result.get("truncated"))
                 if result["form"] == "ASK":  # one row either way: the answer is its value
                     row_count = int(rows[0][0]["value"] == "true")
                 # The data decides between the two: rows answer the question, none do not yet.
                 stored = "answerable" if row_count else "expressible"
-            questions.record_check(
+            # A change set this turn proposed already is the one the verdict suggests; one it proposes later
+            # replaces it (propose_changes).
+            suggests = stored == "not_expressible"
+            checked = questions.record_check(
                 self.namespace,
                 question_id,
                 proposal_id=self.proposal_id,
@@ -531,13 +610,66 @@ class TurnTools:
                 row_count=row_count,
                 rows=rows,
                 explanation=explanation.strip()[:MAX_EXPLANATION] or None,
+                truncated=truncated,
+                change_set_id=self.proposed_ids[-1] if suggests and self.proposed_ids else None,
                 checked_text=str(seen["text"]),
             )
             self.checked_status = stored
+            self.checked_question = (question_id, checked["lastCheck"]["checkedAt"]) if suggests else None
             payload: dict[str, Any] = {"questionId": question_id, "stored": stored, "rowCount": row_count}
             if stored != status:
                 rows_seen = "returned rows" if row_count else "returned no rows"
                 payload["note"] = f"The query {rows_seen}, so the verdict is stored as {stored}."
             return f"{question_id}: {stored}", payload
+
+        return self._run(run)
+
+    def suggest_questions(self, suggested: list[Any]) -> str:
+        """Show the steward competency questions to add, once a turn; it saves none of them.
+
+        A question the namespace already has (by :func:`question_key`), or one given twice, is left out, and so
+        is any past the room the namespace has left. A namespace that has no room left sets ``full``. The
+        refusals state facts and ask nothing: they go through the content filter, whose prompt-attack filter can
+        block instruction-like text.
+        """
+
+        def run() -> tuple[str, Any]:
+            if self.suggested:
+                raise ValueError("The questions of this message were suggested already.")
+            if not isinstance(suggested, list) or not 1 <= len(suggested) <= MAX_SUGGESTIONS:
+                raise ValueError(f"suggest_questions takes 1 to {MAX_SUGGESTIONS} questions.")
+            cleaned = [_suggestion(i, item) for i, item in enumerate(suggested)]
+            held = questions.list_questions(self.namespace, limit=questions.MAX_QUESTIONS)["questions"]
+            room = questions.MAX_QUESTIONS - len(held)
+            if room <= 0:
+                self.full = True
+                raise ValueError(
+                    f"The namespace holds {questions.MAX_QUESTIONS} questions, the most it can, so none can be added."
+                )
+            seen = {question_key(q["text"]) for q in held}
+            kept: list[dict[str, str]] = []
+            repeated: list[str] = []
+            for item in cleaned:
+                key = question_key(item["text"])
+                if key in seen:
+                    repeated.append(item["text"])
+                else:
+                    seen.add(key)
+                    kept.append(item)
+            if not kept:
+                raise ValueError("Each of these questions is one the namespace has already.")
+            shown = kept[:room]
+            # Recorded once the event is written: a failed write leaves the call to be made again.
+            self.on_suggestions(shown)
+            self.suggested = shown
+            payload: dict[str, Any] = {
+                "suggested": len(self.suggested),
+                "note": "Shown to the user, who adds the ones they want; none is saved until they do.",
+            }
+            if repeated:
+                payload["leftOut"] = {"repeats": repeated}
+            if len(kept) > room:
+                payload["leftOut"] = {**payload.get("leftOut", {}), "noRoom": len(kept) - room}
+            return f"suggested {_plural(len(self.suggested), 'question')}", payload
 
         return self._run(run)

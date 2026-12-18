@@ -37,6 +37,8 @@ import boto3
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 
+from coa_ontology.stores.drop_deadline import check_drop_deadline
+
 NA_GRAPH_ID = os.getenv("NA_GRAPH_ID", "local")
 NA_ENDPOINT = os.getenv("NA_ENDPOINT", "")
 NA_REGION = os.getenv("NA_REGION", "us-east-1")
@@ -131,6 +133,7 @@ def _oc_query(query: str, params: dict | None = None) -> dict:
         kwargs["parameters"] = params
     client = _get_client()
     for attempt in range(NA_MAX_RETRIES):
+        check_drop_deadline()  # an ontology delete's deadline, if it set one; before each attempt
         try:
             r = client.execute_query(**kwargs)
             return json.loads(r["payload"].read())

@@ -6,9 +6,11 @@
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
 import pytest
+from botocore.exceptions import ClientError
 
 MODULE = "coa_control_plane.namespace.update_status_handler"
 
@@ -83,6 +85,27 @@ class TestUpdateNamespaceStatus:
         assert resp["statusCode"] == 409
         dao.update.assert_not_called()
 
+    def test_source_count_from_dynamodb_decimal_is_an_integer(self):
+        """DynamoDB returns the counter as a Decimal; the Smithy shape is Integer."""
+        from coa_control_plane.namespace.update_status_handler import handler
+
+        dao = MagicMock()
+        dao.get.side_effect = [_NS_ITEM, {**_NS_ITEM, "status": "ARCHIVED", "sourceCount": Decimal("3")}]
+        with patch(f"{MODULE}._get_ns_dao", return_value=dao):
+            resp = handler(
+                {
+                    "pathParameters": {"namespaceId": _NS_ITEM["namespaceId"]},
+                    "body": json.dumps({"status": "ARCHIVED"}),
+                    "httpMethod": "PATCH",
+                    "resource": "/namespaces/{namespaceId}/status",
+                },
+                None,
+            )
+
+        source_count = json.loads(resp["body"])["namespace"]["sourceCount"]
+        assert source_count == 3
+        assert type(source_count) is int
+
     def test_active_to_archived(self):
         with patch(f"{MODULE}._get_ns_dao") as mock:
             dao = MagicMock()
@@ -121,6 +144,68 @@ class TestUpdateNamespaceStatus:
             resp = handler(event, None)
 
         assert resp["statusCode"] == 200
+
+    def test_status_changed_since_read_returns_409(self):
+        """A concurrent DELETE moved the namespace to DELETING after the read: the guarded write loses."""
+        from coa_control_plane.namespace.update_status_handler import handler
+
+        dao = MagicMock()
+        dao.get.side_effect = [{**_NS_ITEM, "status": "ARCHIVED"}, {**_NS_ITEM, "status": "DELETING"}]
+        dao.update.side_effect = ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+        with patch(f"{MODULE}._get_ns_dao", return_value=dao):
+            resp = handler(
+                {
+                    "pathParameters": {"namespaceId": "11111111-1111-4111-8111-111111111111"},
+                    "body": json.dumps({"status": "ACTIVE"}),
+                    "httpMethod": "PATCH",
+                    "resource": "/namespaces/{namespaceId}/status",
+                },
+                None,
+            )
+
+        assert resp["statusCode"] == 409
+        kwargs = dao.update.call_args.kwargs
+        assert kwargs["condition"] == "#s = :expected"
+        assert kwargs["condition_values"] == {":expected": "ARCHIVED"}
+        assert dao.get.call_args.kwargs == {"consistent_read": True}
+
+    def test_duplicate_request_that_lost_the_write_returns_200(self):
+        """A retried PATCH whose first copy already archived the namespace gets the same answer, not a 409."""
+        from coa_control_plane.namespace.update_status_handler import handler
+
+        dao = MagicMock()
+        dao.get.side_effect = [_NS_ITEM, {**_NS_ITEM, "status": "ARCHIVED"}]
+        dao.update.side_effect = ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+        with patch(f"{MODULE}._get_ns_dao", return_value=dao):
+            resp = handler(
+                {
+                    "pathParameters": {"namespaceId": _NS_ITEM["namespaceId"]},
+                    "body": json.dumps({"status": "ARCHIVED"}),
+                    "httpMethod": "PATCH",
+                    "resource": "/namespaces/{namespaceId}/status",
+                },
+                None,
+            )
+
+        assert resp["statusCode"] == 200
+        assert json.loads(resp["body"])["namespace"]["status"] == "ARCHIVED"
+
+    def test_other_write_errors_are_raised(self):
+        from coa_control_plane.namespace.update_status_handler import handler
+
+        dao = MagicMock()
+        dao.get.return_value = _NS_ITEM
+        dao.update.side_effect = ClientError({"Error": {"Code": "InternalServerError"}}, "UpdateItem")
+        with patch(f"{MODULE}._get_ns_dao", return_value=dao), pytest.raises(ClientError):
+            handler(
+                {
+                    "pathParameters": {"namespaceId": _NS_ITEM["namespaceId"]},
+                    "body": json.dumps({"status": "ARCHIVED"}),
+                    "httpMethod": "PATCH",
+                    "resource": "/namespaces/{namespaceId}/status",
+                },
+                None,
+            )
 
     def test_invalid_transition_active_to_deleted(self):
         with patch(f"{MODULE}._get_ns_dao") as mock:

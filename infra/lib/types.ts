@@ -88,8 +88,13 @@ export interface CustomDomainConfig {
   readonly apiDomainName: string;
   /** ARN of the ACM certificate for {@link apiDomainName} (API region). */
   readonly apiCertificateArn: string;
-  /** Route53 hosted zone id for the domains; alias records are created here. */
-  readonly hostedZoneId: string;
+  /**
+   * Route53 hosted zone id for the domains; alias records are created here.
+   * Omit it when the zone is in another account: no records are created and the
+   * domains are pointed at CloudFront and API Gateway outside this deployment
+   * (the web and API stacks output each domain's DNS target).
+   */
+  readonly hostedZoneId?: string;
 }
 
 /**
@@ -199,9 +204,11 @@ export interface SsmConfig {
    *  (BEDROCK_RULE_MODEL_ID: the Checks "Generate" affordance and
    *  document-import body generation). Defaults to Opus 5.5
    *  (DEFAULT_BEDROCK_RULE_MODEL_ID) — comprehension-sensitive, so it uses the
-   *  strongest model rather than the cheaper chat default. Set a region-valid
-   *  profile here to override it on a non-US deploy (the default `us.` profile
-   *  is US-only). Accepts geo inference profiles and bare in-region IDs. */
+   *  strongest model rather than the cheaper chat default. The default `us.`
+   *  profile is US-only, so outside the US an unset value follows the
+   *  effective chat model (bedrockChatModelId, else its default); set an Opus
+   *  profile the region publishes (a `global.` or geography profile) to keep
+   *  Opus there. Accepts geo inference profiles and bare in-region IDs. */
   readonly bedrockRuleModelId?: string;
 
   /** Model IDs allowed for per-request override via options.modelId.

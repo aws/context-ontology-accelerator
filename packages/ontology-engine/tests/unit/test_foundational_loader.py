@@ -128,8 +128,8 @@ def test_worker_drives_job_to_completed_with_counts(patched_loader):
     patched_loader["ingest"].assert_called_once()
 
     dynamo = patched_loader["dynamo"]
+    dynamo.start_ingest_job.assert_called_once_with("job-1", namespace="ns-1")
     states = [c.args[1] for c in dynamo.update_ingest_job.call_args_list]
-    assert states[0] == IngestJobState.RUNNING
     assert states[-1] == IngestJobState.COMPLETED
     final = dynamo.update_ingest_job.call_args_list[-1]
     assert final.kwargs["result"]["class_count"] == 800
@@ -190,6 +190,22 @@ def test_worker_marks_job_failed_when_fetch_fails(patched_loader):
     patched_loader["ingest"].assert_not_called()
     states = [c.args[1] for c in patched_loader["dynamo"].update_ingest_job.call_args_list]
     assert IngestJobState.FAILED in states
+
+
+def test_run_foundational_load_whose_job_is_no_longer_pending_loads_nothing(patched_loader):
+    """The job was recorded failed for not starting in time: the worker, starting late, writes nothing."""
+    from coa_ontology.catalog.routers.foundational import (
+        _BY_KEY,
+        _run_foundational_load,
+    )
+
+    patched_loader["dynamo"].start_ingest_job.return_value = False
+
+    _run_foundational_load("job-late", _BY_KEY["schema-org"], namespace="ns-1")
+
+    patched_loader["fetch"].assert_not_called()
+    patched_loader["ingest"].assert_not_called()
+    patched_loader["dynamo"].update_ingest_job.assert_not_called()
 
 
 def test_load_foundational_unknown_key_raises_404():

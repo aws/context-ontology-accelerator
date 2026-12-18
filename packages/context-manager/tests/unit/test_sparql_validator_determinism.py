@@ -122,7 +122,14 @@ class TestProjectionAliasThroughFullValidate:
         assert result.valid, result.error
 
 
-# Plain COUNT over a typed entity inflates on 1-to-many data, so it must be DISTINCT.
+# ── Entity-count determinism (B1a): COUNT(?entity) must be DISTINCT ────────────
+# Measured live N=10 on the HAVING/GROUP-BY family: the SAME question produced
+# COUNT(?claim) on 8 runs and COUNT(DISTINCT ?claim) on 2, where ?claim was bound
+# via `?claim a ind:Claims`. The answer matched only because the test dataset had
+# no duplicate rows per group; on 1-to-many data the plain COUNT inflates and the
+# answer flips run-to-run. This is decidable from the parsed query alone (the check reads the algebra, so the
+# queries declare their prefixes, as every query reaching stage 4 has: stage 1 parsed it).
+_PREFIXES = "PREFIX : <http://x/> PREFIX ind: <http://x/ind#>\n"
 ENTITY_COUNT_FAILING = {
     # ?claim / ?c is a typed class instance -> plain COUNT must be DISTINCT.
     "grouped_entity_count": (
@@ -151,6 +158,9 @@ ENTITY_COUNT_PASSING = {
     "count_untyped_object": ("SELECT (COUNT(?order) AS ?orderCount) WHERE { ?c a :Customer ; :placed ?order }"),
     # COUNT(*) is not a variable count.
     "count_star": "SELECT (COUNT(*) AS ?rowCount) WHERE { ?c a :Claims }",
+    # Text that only looks like typing: a comment and a string literal are not triples.
+    "typing_in_a_comment": "SELECT (COUNT(?c) AS ?claimCount) WHERE { # ?c a :Claims\n ?c :status ?s }",
+    "typing_in_a_literal": 'SELECT (COUNT(?c) AS ?claimCount) WHERE { ?c :note "?c a :Claims" }',
 }
 
 
@@ -160,18 +170,18 @@ class TestEntityCountDeterminism:
 
     @pytest.mark.parametrize("name", list(ENTITY_COUNT_FAILING))
     def test_rejects_plain_count_of_typed_entity(self, validator, name):
-        result = validator._validate_projection_aliases(ENTITY_COUNT_FAILING[name])
+        result = validator._validate_projection_aliases(_PREFIXES + ENTITY_COUNT_FAILING[name])
         assert not result.valid, f"{name} should FAIL (plain COUNT of typed entity)"
         assert "DISTINCT" in (result.error or ""), "message must steer to COUNT(DISTINCT ...)"
 
     @pytest.mark.parametrize("name", list(ENTITY_COUNT_PASSING))
     def test_passes_distinct_or_non_entity_count(self, validator, name):
-        result = validator._validate_projection_aliases(ENTITY_COUNT_PASSING[name])
+        result = validator._validate_projection_aliases(_PREFIXES + ENTITY_COUNT_PASSING[name])
         assert result.valid, f"{name} should PASS but failed: {result.error}"
 
     async def test_rejects_entity_count_end_to_end(self, validator):
         # Reached through the public validate() pipeline, not just the private call.
-        validator._graph.query = AsyncMock(return_value=[{"found": "1"}])
+        validator._graph.query = AsyncMock(return_value=[{"found": "2"}])  # ind:Claims and ind:status
         validator._graph.ask = AsyncMock(return_value=True)
         sparql = (
             "PREFIX ind: <http://example.org/ont#> "
@@ -187,7 +197,12 @@ class TestEntityCountDeterminism:
         # proving the rejection is driven by the entity-typing signal, not by the
         # mere presence of COUNT. (If this failed, the rule would be over-blocking.)
         sparql = "SELECT ?status (COUNT(?claim) AS ?claimCount) WHERE { ?claim ind:hasStatus ?status } GROUP BY ?status"
-        assert validator._validate_projection_aliases(sparql).valid
+        assert validator._validate_projection_aliases(_PREFIXES + sparql).valid
+
+    def test_the_native_translator_leaves_counts_to_its_query_rules(self):
+        # There R5 checks every entity count and may waive it on the last attempt; this check would override that.
+        relaxed = SPARQLValidator(graph_client=AsyncMock(), entity_counts=False)
+        assert relaxed._validate_projection_aliases(_PREFIXES + ENTITY_COUNT_FAILING["typed_via_iri"]).valid
 
 
 class TestTopLevelParenGroups:
@@ -265,7 +280,7 @@ class TestTypedBlankNodeSubject:
     """Entity-count-DISTINCT must also catch typed blank-node subjects."""
 
     def test_typed_blank_node_count_rejected(self, validator):
-        sparql = "SELECT (COUNT(?claim) AS ?claimCount) WHERE { ?claim a :Claim . _:b1 a :Claim }"
+        sparql = _PREFIXES + "SELECT (COUNT(?claim) AS ?claimCount) WHERE { ?claim a :Claim . _:b1 a :Claim }"
         # ?claim is typed → plain COUNT rejected regardless; ensure blank-node
         # typing is also recognized as an entity typing.
         assert not validator._validate_entity_count_distinct(sparql).valid
@@ -274,6 +289,6 @@ class TestTypedBlankNodeSubject:
         # Only a blank node is typed; a plain COUNT over a var bound to it via the
         # blank node label is unusual, but the regex must at least SEE the typing
         # without crashing and without corrupting the var set.
-        sparql = "SELECT (COUNT(DISTINCT ?x) AS ?xCount) WHERE { _:b1 a :Thing }"
+        sparql = _PREFIXES + "SELECT (COUNT(DISTINCT ?x) AS ?xCount) WHERE { _:b1 a :Thing }"
         # COUNT is DISTINCT → passes; the point is no crash on blank-node typing.
         assert validator._validate_entity_count_distinct(sparql).valid

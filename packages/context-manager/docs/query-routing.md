@@ -62,7 +62,7 @@ an answer, only which tiers run. Similarity score is not used to pick a tier.
 ## Tier 1
 
 Graph Tier 1 (`_run_graph_tier1`, `tier1/graph/`) runs first, on a namespace with an `RDF_SPARQL` source and only
-when `SERVE_GRAPH_TIER1` is on and `COA_EVALUATE_API_URL` names the EvaluateMetrics route: it binds the question to one EvaluateMetrics call over the graph catalog, with the caller's
+when `SERVE_GRAPH_TIER1` is on and `METRIC_SERVICE_LAMBDA_ARN` names the metric API function that answers EvaluateMetrics: it binds the question to one EvaluateMetrics call over the graph catalog, with the caller's
 token and grant, and only an answer from the route claims the question. A decline falls through to the SQL steps (a
 graph-only namespace has none) and to Tier 2. It reads English labels only (`tier1/graph/lexicon_en.py`), and is
 skipped, with the reason in `t1.graph_match`, when the request carries no caller token, the namespace's preferred label
@@ -72,7 +72,7 @@ language is not English, or the evaluate catalog can't be read (`GraphTier1.reso
 
 1. **The fragment path, deterministic** (`_run_tier1_fragment`). Over the namespace's fragment metrics the caller's grant permits, the spaCy matcher (`tier1/matcher/spacy/`) reads the question into a `ResolvedCall` (values, conditions, negation, numbers and ranges, a count or grouping), and the composer (`tier1/fragment_serve.py`, `tier1/composer/`) turns it into SQL. A fragment metric is read from its governed envelope, in the namespace's envelope graph (`urn:coa:{ns}:governed`), by the same `MetricResolver` read that loads the raw-SQL metrics. The matcher reads only the closed-class word lists in `tier1/lexicon/en/`, and declines a word it can't read rather than skipping it: an adverb, auxiliary, adposition, interjection or indefinite pronoun no list names ("hardly", "might", "nobody"). Two lists are read only to decline: `negating_words` (28 words, such as "none": a stored value that is one of them declines) and `unread_wording` (92 entries that change a fact in a way no condition expresses, such as "hardly"). It is skipped when the request carries `options.dimensions`, or when the question exactly names a raw-SQL metric.
 2. **The raw-SQL path** (`_run_tier1_metric`): the single-metric match below.
-3. **The fragment path, LLM matcher** (`CascadeMatcher.fallback`, wrapped in `GroundedMatcher`), only when both missed and every deterministic stage declined non-finally (`_CoreDeclines`). In this release `GroundedMatcher` declines every question before any model call (`tier1/matcher/llm/validation.py`, logged `tier1_llm_call_refused`): nothing checks a model's reading yet, so `cascade` answers only what spaCy answers.
+3. **The fragment path, LLM matcher** (`CascadeMatcher.fallback`), only when both missed and every deterministic stage declined non-finally (`_CoreDeclines`). The model proposes an intent and the grounder (`tier1/matcher/llm/grounder.py`) confirms it against the catalog and the value index; anything it cannot confirm declines.
 
 The fragment path (steps 1 and 3), and with it the value index it reads, is skipped when the namespace's preferred label
 language has no lexicon (only English has one): it logs `tier1_fragment_language_unsupported`, and the question goes
@@ -81,7 +81,7 @@ on to the single-metric match.
 When graph Tier 1 declined but recognised segments, the deterministic declines are closed (`core.close`), so step 3,
 the LLM matcher, does not run, even in `cascade` mode.
 
-A decline at every step falls through to Tier 2, then Tier 3. The matcher mode is `TIER1_MATCHER_MODE`: `spacy` by default, a Tier 1 with no model call, or `cascade` (spaCy, then the LLM matcher). The serve stack sets it from the `serve_tier1_llm_matcher` context value.
+A decline at every step falls through to Tier 2, then Tier 3. The matcher mode is `TIER1_MATCHER_MODE`: `cascade` by default (spaCy, then the LLM matcher for what spaCy declines), or `spacy`, a Tier 1 with no model call. The serve stack sets it from the `serve_tier1_llm_matcher` context value (on by default).
 
 ## Metric Resolver (Tier 1, raw-SQL path)
 
@@ -278,7 +278,8 @@ Both fail **open** — any uncertainty runs the tier.
 | `tierOverride` | Request `options` field | Force routing to a specific tier (1, 2, or 3); disables pruning |
 | `strategy` | Request `options` field | Pin a Tier-2 strategy (`best`/`ontop`/`nl_to_sql`/`ontop_first`/`nl_to_sql_first` default/`deep-reasoning`); disables per-query pruning. `deep-reasoning` is opt-in only — a Strands tool-use agent, never part of an automatic or fallback chain; `agentic` is the deprecated pre-rename spelling and is still accepted. Distinct from `options.mode="deep-reasoning"`, which replaces the whole tier cascade with the Tier-3 loop. See the strategy table in [../README.md](../README.md#query-routing). |
 | `SERVE_GRAPH_TIER1` | Environment variable | Graph Tier 1: on for `1`, `true`, `on` or `yes` (case-insensitive); anything else, or unset, keeps it off. Set from the `serve_graph_tier1` context value |
-| `COA_EVALUATE_API_URL` | Environment variable | The EvaluateMetrics route (an HTTPS execute-api URL) for structured requests and graph Tier 1. Unset: structured requests answer `503` and graph Tier 1 stays off (it logs `graph_tier1_unavailable`). Set from `serve_evaluate_api_url` |
+| `METRIC_SERVICE_LAMBDA_ARN` | Environment variable | The metric API function serve invokes directly, with the caller's own identity, for structured requests and governed and graph Tier 1 (its EvaluateMetrics, CompileMetrics and catalog routes). Unset: structured requests are not read and graph Tier 1 stays off (it logs `graph_tier1_unavailable`). Serve builds the call's authorizer context from the validated token and checks `readMetric` itself; with `SCL_DISABLE_CEDAR` the client is not built. Set by the CDK and Terraform deploys |
+| `SERVE_TIER1_ROUTE_SECONDS` | Environment variable | The most one governed Tier 1 call may take (default `130`, within the function's `METRIC_MCP_BUDGET_S`); the request's remaining time shortens it |
 | `SERVE_TIER2_SKIP_MODE` | Environment variable | `aoss` (default, on for mixed namespaces) or `off` to disable unmapped-classes pruning |
 | `TIER3_STRATEGY` | Environment variable | Tier 3 retrieval strategy: `lexical-baseline` (**default**), `hand-rolled`, or `deep-reasoning` (the multi-step reasoning loop as the deployment default). `agentic` is the deprecated spelling of `deep-reasoning` and is still accepted with a warning. |
 | `LEXICAL_RETRIEVER_STRATEGY` | Environment variable | Deployment-default graphrag retriever strategy, applied only under `TIER3_STRATEGY=lexical-baseline`: `topic_beam` (**default**), `chunk_based_semantic`, or `traversal`. Invalid values log `invalid_lexical_retriever_strategy` and fall back to `chunk_based_semantic`. |

@@ -60,7 +60,7 @@ class GraphTier1:
 
     def __init__(
         self,
-        client: structured_request.EvaluateMetricsClient,
+        client: structured_request.MetricClient,
         catalog: GraphCatalogReader,
         labels: GraphLabelReader,
     ) -> None:
@@ -85,7 +85,7 @@ class GraphTier1:
             return _skipped(trace, started, "no caller token")
         if language != LANGUAGE:
             return _skipped(trace, started, f"namespace language {language}")
-        catalog = await self._catalog.read(request.namespace, authorization, deadline)
+        catalog = await self._catalog.read(request.namespace, authorization, deadline, request.profile)
         if catalog is None:
             return _skipped(trace, started, "catalog unavailable")
         catalog = readable_catalog(catalog, request.profile)
@@ -101,21 +101,14 @@ class GraphTier1:
         examples = member_examples(request.query, language) or _singular_example(request.query, catalog)
         if examples and not examples.valid:
             return _declined(
-                trace, started, GraphDecline("examples require a positive quantity and a cohort"), request.namespace
+                trace, started, GraphDecline("examples require a positive quantity and a member set"), request.namespace
             )
         result = bind(f"list {examples.cohort}" if examples else request.query, catalog, labels)
         if isinstance(result, GraphDecline) and labels.unread:  # no value was read; say why, not "unrecognised"
             result = replace(result, reason=labels.unread)
         if isinstance(result, GraphDecline):
             return _declined(trace, started, result, request.namespace)
-        example_limit = None
-        if examples:
-            example_limit = min(examples.limit(capped_max_rows(request.options)), MAX_MEMBERS)
-            result = replace(
-                result,
-                call={key: value for key, value in result.call.items() if key != "entity"}
-                | {"maxMembers": example_limit},
-            )
+        example_limit = min(examples.limit(capped_max_rows(request.options)), MAX_MEMBERS) if examples else None
         _bound(trace, started, result, request.namespace)
         budget = None if deadline is None else deadline.remaining_s()
         response = await structured_request.resolve(  # graph_aggregate: an average answers with its avg
@@ -131,12 +124,12 @@ class GraphTier1:
             allow_preview=preview,
         )
         if example_limit is not None and response.result.result_rows is not None:
-            # The engine applies the deterministic sample bound. Keep this slice
-            # as a compatibility guard for an older route that returns more.
+            # maxMembers bounds the complete set (more is row_limit); the examples are its first sorted members.
             rows = response.result.result_rows
             if len(rows) > example_limit:
                 response.result.result_rows = rows[:example_limit]
                 response.result.synthesized_answer = f"{example_limit} rows."
+                response.result.partial = True
         return GraphOutcome(response=response)
 
 

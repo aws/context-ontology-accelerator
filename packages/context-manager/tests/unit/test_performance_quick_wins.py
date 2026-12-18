@@ -1,7 +1,15 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for retrieval filters, fallback logging, SPARQL prompt and validation, and T-Box FK paths."""
+"""Unit tests for performance quick wins — items #2, #4, #6, #7, #9.
+
+Tests cover:
+- #2: entity_type filter in OpenSearch search and SQL generator
+- #4: tier2_sparql + failure_reason in fallback log
+- #6: SELECT variable specificity in NL→SPARQL prompt
+- #7: rdfs:range validation in SPARQL validator
+- #9: ObjectProperty (FK join paths) in T-Box context
+"""
 
 from __future__ import annotations
 
@@ -14,11 +22,16 @@ from coa_serve.models import InvokeRequest
 from coa_serve.orchestrator import Orchestrator
 from coa_serve.tier1.metric_resolver import MetricMatch
 from coa_serve.tier2.nl_to_sql.sql_generator import SQLGenerator
+from coa_serve.tier2.ontop.nl_to_sparql import TranslationResult
 from coa_serve.tier2.ontop.sparql_validator import SPARQLValidator
 from coa_serve.tier2.ontop.tbox_context import TBoxContext, TBoxContextBuilder
 from coa_serve.tier2.ontop.vkg_translator import Tier2Result
 from coa_serve.tier2.strategy import StrategyOption, StrategyResult, StructuredQueryTier
 from coa_serve.tier3.knowledge_retriever import Tier3Result
+
+# ═══════════════════════════════════════════════════════════════════════
+# Item #2: entity_type filter in retrieval
+# ═══════════════════════════════════════════════════════════════════════
 
 
 @pytest.mark.unit
@@ -70,6 +83,17 @@ class TestEntityTypeFilter:
         call_kwargs = mock_vector.search.call_args.kwargs
         assert call_kwargs["entity_type"] == "class"
 
+    def test_opensearch_search_accepts_entity_type(self):
+        """The search method exposes the entity_type parameter (server-side filter)."""
+        from coa_serve.clients.opensearch import OpenSearchVectorClient
+
+        client = OpenSearchVectorClient(endpoint="test.aoss.amazonaws.com")
+
+        import inspect
+
+        sig = inspect.signature(client.search)
+        assert "entity_type" in sig.parameters
+
     @pytest.mark.asyncio
     async def test_opensearch_search_without_entity_type_no_filter(self):
         """Without entity_type, the shared client is called with no filters."""
@@ -98,6 +122,11 @@ class TestEntityTypeFilter:
         assert [h.id for h in hits] == ["a"]
 
 
+# ═══════════════════════════════════════════════════════════════════════
+# Item #4: tier2_sparql + failure_reason in fallback log
+# ═══════════════════════════════════════════════════════════════════════
+
+
 @pytest.mark.unit
 class TestFallbackLogging:
     """Verify that tier2_fallback_decision log includes tier2_sparql and failure_reason."""
@@ -111,6 +140,7 @@ class TestFallbackLogging:
         mock_strategy.name = StrategyOption.ONTOP
 
         if tier2_result is not None and tier2_result.query_result is not None:
+            # Convert old Tier2Result to new StrategyResult for success case
             mock_strategy.resolve = AsyncMock(
                 return_value=StrategyResult(
                     sql=tier2_result.vkg_result.sql if tier2_result.vkg_result else "",
@@ -150,6 +180,16 @@ class TestFallbackLogging:
             structured_query_tier=structured_query_tier,
             bedrock_client=bedrock,
         )
+        # Preserve references for test assertions
+        orch._nl_to_sparql = AsyncMock()
+        orch._nl_to_sparql.translate = AsyncMock(
+            return_value=TranslationResult(
+                sparql=sparql_text if sparql_valid else None,
+                confidence=0.85 if sparql_valid else 0.0,
+                valid=sparql_valid,
+                trace_steps=[],
+            )
+        )
         return orch
 
     @pytest.mark.asyncio
@@ -161,6 +201,19 @@ class TestFallbackLogging:
         with patch("coa_serve.orchestrator.logger") as mock_logger:
             await orch.resolve(request)
             # Find the tier2_fallback_decision log call
+            fallback_calls = [c for c in mock_logger.info.call_args_list if c.args[0] == "tier2_fallback_decision"]
+            assert len(fallback_calls) == 1
+            kwargs = fallback_calls[0].kwargs
+            assert kwargs["failure_reason"] == "all_strategies_failed"
+
+    @pytest.mark.asyncio
+    async def test_logs_failure_reason_when_sparql_invalid(self):
+        """When strategy fails (sparql invalid path), fallback log is emitted."""
+        orch = self._make_orchestrator(sparql_valid=False)
+        request = InvokeRequest(query="test", namespace="demo")
+
+        with patch("coa_serve.orchestrator.logger") as mock_logger:
+            await orch.resolve(request)
             fallback_calls = [c for c in mock_logger.info.call_args_list if c.args[0] == "tier2_fallback_decision"]
             assert len(fallback_calls) == 1
             kwargs = fallback_calls[0].kwargs
@@ -202,6 +255,11 @@ class TestFallbackLogging:
             assert kwargs["namespace"] == "demo"
 
 
+# ═══════════════════════════════════════════════════════════════════════
+# Item #6: SELECT variable specificity in system prompt
+# ═══════════════════════════════════════════════════════════════════════
+
+
 @pytest.mark.unit
 class TestSelectVariablePrompt:
     """Verify that the NL→SPARQL system prompt includes SELECT specificity rules."""
@@ -227,6 +285,11 @@ class TestSelectVariablePrompt:
         assert select_pos > example_pos
 
 
+# ═══════════════════════════════════════════════════════════════════════
+# Item #7: rdfs:range validation in SPARQL validator
+# ═══════════════════════════════════════════════════════════════════════
+
+
 @pytest.mark.unit
 class TestRangeValidation:
     """Verify that sparql_validator checks rdfs:range for typed literals."""
@@ -239,12 +302,10 @@ class TestRangeValidation:
         XSD subtype loop finds no match.
         """
         client = AsyncMock()
-        client.query.return_value = [{"found": "1"}]
-        # Domain: pass (no domain declared)
+        client.query.return_value = [{"found": "2"}]  # ind:Product and its property
+        # Domain: pass (the batched domain query finds no declared domain)
         # Range: exact match fails, has_range=True, no XSD subtype matches
         client.ask.side_effect = [
-            False,  # _is_domain_compatible: compat check
-            False,  # _is_domain_compatible: has_domain check -> None (pass)
             False,  # _is_range_compatible: exact match check
             True,  # _is_range_compatible: has_range check -> range IS declared
             # XSD subtype loop: xsd:string is not in any _XSD_SUBTYPES values,
@@ -267,12 +328,10 @@ class TestRangeValidation:
     async def test_range_compatible_passes(self):
         """A typed literal matching the declared range should pass."""
         client = AsyncMock()
-        client.query.return_value = [{"found": "1"}]
+        client.query.return_value = [{"found": "2"}]  # ind:Product and its property
         # Domain: pass (no domain)
         # Range: compatible (first ask=True)
         client.ask.side_effect = [
-            False,  # domain compat
-            False,  # has domain -> None (pass)
             True,  # range compat -> True (pass)
         ]
         validator = SPARQLValidator(client, graph_uri_template="https://test.local/{namespace}")
@@ -291,12 +350,10 @@ class TestRangeValidation:
     async def test_no_range_declared_passes(self):
         """When no rdfs:range is declared, the check passes (fail-open)."""
         client = AsyncMock()
-        client.query.return_value = [{"found": "1"}]
+        client.query.return_value = [{"found": "2"}]  # ind:Product and its property
         # Domain: pass (no domain)
         # Range: exact match fails, has_range=False -> None (pass)
         client.ask.side_effect = [
-            False,  # domain compat
-            False,  # has domain -> None
             False,  # range exact match
             False,  # has range -> None (pass, no range declared)
         ]
@@ -316,12 +373,10 @@ class TestRangeValidation:
     async def test_range_check_error_is_failopen(self):
         """Neptune errors during range check should pass (fail-open)."""
         client = AsyncMock()
-        client.query.return_value = [{"found": "1"}]
+        client.query.return_value = [{"found": "2"}]  # ind:Product and its property
         # Domain: pass
         # Range: Neptune error
         client.ask.side_effect = [
-            False,  # domain compat
-            False,  # has domain
             RuntimeError("Neptune timeout"),  # range check throws
         ]
         validator = SPARQLValidator(client, graph_uri_template="https://test.local/{namespace}")
@@ -340,7 +395,7 @@ class TestRangeValidation:
     async def test_no_typed_literals_skips_range_check(self):
         """Queries without typed literals should skip range validation entirely."""
         client = AsyncMock()
-        client.query.return_value = [{"found": "1"}]
+        client.query.return_value = [{"found": "2"}]  # ind:Product and its property
         client.ask.return_value = False  # No domain declared -> pass domain check
         validator = SPARQLValidator(client, graph_uri_template="https://test.local/{namespace}")
 
@@ -436,13 +491,11 @@ class TestRangeValidation:
     async def test_xsd_integer_compatible_with_range_decimal(self):
         """xsd:integer literal should be compatible with rdfs:range xsd:decimal (subtype)."""
         client = AsyncMock()
-        client.query.return_value = [{"found": "1"}]
+        client.query.return_value = [{"found": "2"}]  # ind:Product and its property
         # Domain: pass (no domain)
         # Range: exact match for xsd:integer fails, has_range=True,
         # then XSD subtype loop checks xsd:decimal (supertype) → True
         client.ask.side_effect = [
-            False,  # domain compat
-            False,  # has domain -> None
             False,  # range exact match (xsd:integer != declared range)
             True,  # has range -> True (range IS declared)
             True,  # XSD subtype check: prop has range xsd:decimal? Yes → compatible
@@ -470,6 +523,11 @@ class TestRangeValidation:
         assert validator._resolve_uri_token("xsd:integer", prefixes) == "http://www.w3.org/2001/XMLSchema#integer"
         assert validator._resolve_uri_token("unknown:Bar", prefixes) is None
         assert validator._resolve_uri_token("nocolon", prefixes) is None
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Item #9: ObjectProperty (FK join paths) in T-Box context
+# ═══════════════════════════════════════════════════════════════════════
 
 
 @pytest.mark.unit
@@ -647,6 +705,8 @@ class TestObjectPropertyContext:
             # _fetch_by_entities datatype-property query (split out so property-row
             # volume cannot evict a matched class)
             [],
+            # _fetch_by_entities matched-variant query (trace only)
+            [],
             # Object properties
             [
                 {
@@ -689,7 +749,7 @@ class TestObjectPropertyContext:
             ],
             # aiContext (vector hit has URI)
             [],
-            # steward annotations for the selected class
+            # steward annotations for the selected class (#1167)
             [],
         ]
         hit = RVectorHit(type="ontology_class", score=0.9, entity_id="e1", uri="http://ex.org/ont#Order")

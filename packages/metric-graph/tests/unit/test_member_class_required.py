@@ -42,7 +42,7 @@ def universe(tmp_path: Path, member_class: str | None) -> tuple[Path, Path, Path
     measures = copy.deepcopy(MEASURES)
     measures["filterable"] = {"region": {"predicate": REGION, "subject": "member",
                                          "datatype": "http://www.w3.org/2001/XMLSchema#string"}}  # fmt: skip
-    paths = write_fixture(tmp_path, measures=measures, extra_predicates=(RDF_TYPE,), member_class=member_class)
+    paths = write_fixture(tmp_path, measures=measures, member_class=member_class)
     trig = Path(paths[1].read_text().split('"dataset_path": "')[1].split('"')[0])
     trig.write_text(trig.read_text().replace(f"<{GRAPH}> {{", f"<{GRAPH}> {{\n{TYPED}\n{S1}\n", 1))
     return paths

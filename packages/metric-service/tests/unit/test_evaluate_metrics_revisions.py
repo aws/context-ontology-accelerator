@@ -26,6 +26,7 @@ from coa_metrics.api import evaluate_metrics
 from coa_serve.tier2.cedar_authorizer import NullCedarAuthorizer
 from coa_serve.tier2.sql_firewall import SQLFirewall
 
+from .refusal_words import ANY_REASON
 from .test_evaluate_metrics_handler import CALL, CELLS, PG_ITEM, ROUTE, _Executor, _governed, _Sources
 from .test_governed_store import neptune  # noqa: F401  (the local SPARQL engine fixture)
 
@@ -93,6 +94,9 @@ def test_a_publication_during_the_request_changes_nothing_it_uses() -> None:
     _governed()
 
     class _PublishingSources(_Sources):
+        async def lookup_source(self, namespace: str, data_source_id: str) -> dict[str, Any]:
+            return await self.get_source(namespace, data_source_id)
+
         async def get_source(self, namespace: str, data_source_id: str) -> dict[str, Any]:
             _publish_real("is_test = TRUE")  # lands between the catalog read and the compilation
             return await super().get_source(namespace, data_source_id)
@@ -114,5 +118,6 @@ def test_revision_shape_rejects_a_fractional_pin_before_comparison(location: str
     assert evaluate_metrics._shape_refusal(call) == {
         "status": "refused",
         "code": "invalid_shape",
+        "message": ANY_REASON,  # every refusal of EvaluateMetrics carries its plain-language reason
         "answerExecutions": 0,
     }

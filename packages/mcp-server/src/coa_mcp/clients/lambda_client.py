@@ -23,7 +23,9 @@ from botocore.exceptions import BotoCoreError, ClientError
 logger = structlog.get_logger(__name__)
 
 _LAMBDA_INVOKE_TIMEOUT_S = int(os.environ.get("LAMBDA_INVOKE_TIMEOUT_S", "30"))
-_METRIC_LAMBDA_INVOKE_TIMEOUT_S = int(os.environ.get("METRIC_LAMBDA_INVOKE_TIMEOUT_S", "125"))
+# Above the metric API's longest direct call (its 150 s Lambda timeout): a backend Lambda ends at its own timeout,
+# so a read timeout longer than that never makes a call wait longer, while a shorter one would cut an answer off.
+_METRIC_LAMBDA_INVOKE_TIMEOUT_S = int(os.environ.get("METRIC_LAMBDA_INVOKE_TIMEOUT_S", "155"))
 _EVALUATE_METRICS_RESOURCE = "/namespaces/{namespaceId}/evaluate-metrics"
 
 
@@ -48,7 +50,7 @@ class LambdaClient:
         """Initialize two boto3 Lambda clients that differ only in read timeout.
 
         The default client serves every call; the second, with the longer metric read timeout, serves
-        POST evaluate-metrics when the evaluate API is on.
+        POST evaluate-metrics.
         """
         self._lambda_client = self._make_client(region, _LAMBDA_INVOKE_TIMEOUT_S)
         self._metric_lambda_client = self._make_client(region, _METRIC_LAMBDA_INVOKE_TIMEOUT_S)

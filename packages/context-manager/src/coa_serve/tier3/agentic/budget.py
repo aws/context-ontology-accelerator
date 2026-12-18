@@ -20,7 +20,11 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ...deadline import Deadline
 
 # Smallest timeout ``tool_deadline_s`` ever hands to ``asyncio.wait_for``. Kept
 # tiny (not a full second) so an explicitly-small per-tool cap in tests/config is
@@ -153,3 +157,23 @@ class BudgetClock:
     def branches_opened(self) -> int:
         """Number of Sub_Questions/Exploration_Branches opened so far this session."""
         return self._branches
+
+
+# Kept back from the request's remaining time for what runs after the session: the SHACL check of the answer and
+# assembling the response.
+DEADLINE_MARGIN_S = 5.0
+
+
+def within_deadline(config: AgenticBudgetConfig, deadline: Deadline | None) -> AgenticBudgetConfig:
+    """``config`` with its time budget cut to what the request has left, less :data:`DEADLINE_MARGIN_S`.
+
+    Deep reasoning often runs after Tier 1 and Tier 2 have spent part of the request, so its configured budget alone
+    can outlast the request's timeout, which then ends the whole request with no answer. Cut to the time left, the
+    session stops in time and answers with what it gathered. The budget never grows, and stays at least 1 s.
+    """
+    if deadline is None:
+        return config
+    left = max(1.0, deadline.remaining_s() - DEADLINE_MARGIN_S)
+    if left >= config.time_budget_s:
+        return config
+    return replace(config, time_budget_s=left)

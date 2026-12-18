@@ -11,7 +11,7 @@
 #     -p 127.0.0.1:8000:8000 coa-workflow-agents
 # Same base, digest pin and lock-constrained installs as packages/context-manager/Dockerfile;
 # see the comments there for why each step is shaped the way it is.
-FROM --platform=linux/arm64 public.ecr.aws/amazonlinux/amazonlinux:2023-minimal@sha256:fe18d1ee02440b6480eb4a045be052e9aeaf9bf5029368f09d3425ddab2bfa0a
+FROM --platform=linux/arm64 public.ecr.aws/amazonlinux/amazonlinux:2023-minimal@sha256:8593714071eb75a20fc307c831d4330a4270ebb3b6a9eb0f0f3d0b4ed4f51166
 
 WORKDIR /app
 

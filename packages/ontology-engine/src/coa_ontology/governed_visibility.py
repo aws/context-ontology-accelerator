@@ -33,6 +33,15 @@ def visible_metrics[T](metrics: list[T]) -> tuple[list[T], bool]:
     return ([], bool(metrics)) if hidden() else (metrics, False)
 
 
+def withheld(written_hidden: object) -> bool:
+    """Whether this request may not read what a designer assistant turn wrote, by that turn's mark.
+
+    A request that hides the governed metrics reads only what a turn that hid them too wrote (``written_hidden`` is
+    True); anything else may name them, a record from before turns were marked included.
+    """
+    return hidden() and written_hidden is not True
+
+
 @contextmanager
 def marked(value: str | None) -> Iterator[None]:
     """Hide the governed metrics while the block runs when ``value`` is the hidden mark."""

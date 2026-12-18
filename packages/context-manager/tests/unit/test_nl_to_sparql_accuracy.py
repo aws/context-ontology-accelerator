@@ -1,7 +1,13 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""NL-to-SPARQL glossary injection, validation hardening and confidence calibration."""
+"""NL-to-SPARQL accuracy enhancements.
+
+Covers the three MVP code sub-tasks:
+- :aiContext glossary injection (tbox_context)
+- SPARQL validation hardening — domain/range + GovernedMetric URI pattern
+- confidence calibration (the NL-to-SQL fallback trigger)
+"""
 
 from __future__ import annotations
 
@@ -17,6 +23,9 @@ from coa_serve.tier2.ontop.types import VectorHit
 
 def _hit(uri: str, score: float = 0.9) -> VectorHit:
     return VectorHit(type="ontology_class", score=score, entity_id="e1", uri=uri)
+
+
+# ── :aiContext glossary injection ───────────────────────────────────────────
 
 
 @pytest.mark.unit
@@ -95,6 +104,9 @@ class TestAiContextGlossary:
         assert "use net rate" in text
 
 
+# ── SPARQL validation hardening ──────────────────────────────────────────────
+
+
 @pytest.mark.unit
 class TestGovernedMetricUriPattern:
     def test_recognizes_metric_urn(self):
@@ -126,11 +138,14 @@ class TestGovernedMetricUriPattern:
 
 @pytest.mark.unit
 class TestDomainRangeValidation:
-    def _validator(self, ask_results):
+    _DOMAIN_POLICY = [{"p": "http://ex.org/o#policyNumber", "d": "http://ex.org/o#Policy"}]
+    _DOMAIN_CLAIM = [{"p": "http://ex.org/o#policyNumber", "d": "http://ex.org/o#Claim"}]
+
+    def _validator(self, domain_rows, super_rows=()):
         client = AsyncMock()
-        client.ask.side_effect = ask_results
-        # query() (URI-existence stage) — no domain-specific URIs to check here.
-        client.query.return_value = [{"found": "0"}]
+        # The domain stage's two batched queries: declared domains, then the classes' superclasses.
+        client.query.side_effect = [domain_rows, list(super_rows)]
+        client.ask.return_value = False  # no typed literals here, so no range ASK
         return SPARQLValidator(client, graph_uri_template="https://test.local/{namespace}")
 
     def _typed_sparql(self):
@@ -149,39 +164,42 @@ class TestDomainRangeValidation:
         assert ("http://ex.org/o#Claim", "http://ex.org/o#policyNumber") in pairs
 
     async def test_prefixed_name_domain_mismatch_fails(self):
-        """End-to-end: a prefixed-name domain mismatch is caught."""
-        client = AsyncMock()
-        client.ask.side_effect = [False, True]  # not-compatible, but declares a domain → mismatch
-        client.query.return_value = [{"found": "0"}]
-        v = SPARQLValidator(client, graph_uri_template="https://test.local/{namespace}")
+        """End-to-end: a prefixed-name domain mismatch is now caught (was bypassed before)."""
+        v = self._validator(self._DOMAIN_POLICY)
         sparql = "PREFIX ind: <http://ex.org/o#>\nSELECT ?c ?n WHERE { ?c a ind:Claim . ?c ind:policyNumber ?n . }"
         result = await v._validate_domain_range(sparql, "ns")
         assert result.valid is False
 
     async def test_clear_mismatch_fails(self):
-        # ask #1 (compatible domain?) -> False; ask #2 (declares any domain?) -> True => mismatch
-        v = self._validator([False, True])
+        v = self._validator(self._DOMAIN_POLICY)
         result = await v._validate_domain_range(self._typed_sparql(), "ns")
         assert result.valid is False
 
     async def test_compatible_domain_passes(self):
-        # ask #1 (compatible domain?) -> True
-        v = self._validator([True])
+        v = self._validator(self._DOMAIN_CLAIM)
+        result = await v._validate_domain_range(self._typed_sparql(), "ns")
+        assert result.valid is True
+
+    async def test_a_superclass_domain_passes(self):
+        v = self._validator(self._DOMAIN_POLICY, [{"c": "http://ex.org/o#Claim", "sup": "http://ex.org/o#Policy"}])
         result = await v._validate_domain_range(self._typed_sparql(), "ns")
         assert result.valid is True
 
     async def test_no_declared_domain_fails_open(self):
-        # ask #1 -> False, ask #2 -> False (no declared domain) => None => pass
-        v = self._validator([False, False])
+        v = self._validator([])
         result = await v._validate_domain_range(self._typed_sparql(), "ns")
         assert result.valid is True
 
     async def test_neptune_error_fails_open(self):
         client = AsyncMock()
+        client.query.side_effect = RuntimeError("neptune down")
         client.ask.side_effect = RuntimeError("neptune down")
         v = SPARQLValidator(client, graph_uri_template="https://test.local/{namespace}")
         result = await v._validate_domain_range(self._typed_sparql(), "ns")
         assert result.valid is True
+
+
+# ── Confidence calibration (NL-to-SQL trigger) ────────────────────────────────
 
 
 @pytest.mark.unit

@@ -27,13 +27,13 @@ pytestmark = pytest.mark.unit
 @pytest.mark.parametrize(
     ("entry", "expected"),
     [
-        ({"dimension": "households.dma", "operator": "equals", "values": ["Lakeside"]}, ("equals", ("Lakeside",))),
-        ({"dimension": "households.dma", "operator": "equals", "values": ["A", "B"]}, ("equals", ("A", "B"))),
-        ({"dimension": "households.dma", "operator": "notEquals", "values": ["A", "B"]}, ("notEquals", ("A", "B"))),
+        ({"dimension": "housemates.dma", "operator": "equals", "values": ["Lakeside"]}, ("equals", ("Lakeside",))),
+        ({"dimension": "housemates.dma", "operator": "equals", "values": ["A", "B"]}, ("equals", ("A", "B"))),
+        ({"dimension": "housemates.dma", "operator": "notEquals", "values": ["A", "B"]}, ("notEquals", ("A", "B"))),
         ({"dimension": "t.n", "operator": "gte", "values": [Decimal("0.5")]}, ("gte", (Decimal("0.5"),))),
         ({"dimension": "t.n", "operator": "lt", "values": [3]}, ("lt", (3,))),
-        ({"field": "households.dma", "op": "eq", "value": "A"}, ("equals", ("A",))),
-        ({"field": "households.dma", "op": "ne", "value": "A"}, ("notEquals", ("A",))),
+        ({"field": "housemates.dma", "op": "eq", "value": "A"}, ("equals", ("A",))),
+        ({"field": "housemates.dma", "op": "ne", "value": "A"}, ("notEquals", ("A",))),
         ({"field": "t.n", "op": "gt", "value": 2}, ("gt", (2,))),
     ],
 )
@@ -81,7 +81,7 @@ def test_the_value_cap_counts_values_as_submitted() -> None:
         ({"field": "d.f", "op": "equals", "value": "A"}, "not_in_enum"),
         ({"field": "d.f", "op": "eq", "value": ["A", "B"]}, "invalid_shape"),
         ({"field": "d.f", "op": "eq"}, "invalid_shape"),
-        ("households.dma = A", "invalid_shape"),
+        ("housemates.dma = A", "invalid_shape"),
     ],
     ids=[
         "empty",
@@ -447,3 +447,10 @@ def test_the_fields_type_governs_a_number(
     field = Field("n", datatype, "n", filterable=True, precision=precision, scale=scale)
     refusal = filter_options.validate([{"dimension": "t.n", "operator": "gt", "values": [value]}], {"t.n": field})
     assert (refusal and refusal.code) == code
+
+
+def test_the_members_ceiling_is_the_most_rows_a_source_registers() -> None:
+    from coa_common import request_validation
+    from coa_common.governed_model.sources import MAX_ROWS
+
+    assert request_validation.MAX_MEMBERS == MAX_ROWS

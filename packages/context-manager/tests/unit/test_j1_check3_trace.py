@@ -26,6 +26,8 @@ from coa_serve.models import InvokeRequest
 from coa_serve.step_ids import StepId
 from coa_serve.trace import TraceCollector
 
+from .metric_route_stub import route_client
+
 pytestmark = pytest.mark.unit
 
 API = "https://api.example.test/prod/"
@@ -56,9 +58,9 @@ async def _resolve(
     include_sparql: bool = False,
 ):
     route = _Route(status, REPLIES[name]["body"] if body is None else body)
-    client = structured_request.EvaluateMetricsClient(API, transport=httpx.MockTransport(route))
+    client = route_client(route, API)
     request = InvokeRequest(
-        query="How many households have a YouTube affinity above 0.8?",
+        query="How many housemates have a YouTube affinity above 0.8?",
         namespace=NAMESPACE,
         profile=PROFILE,
         options=options or {"mode": "standard"},
@@ -132,7 +134,7 @@ async def _graph_tier1_result() -> dict:
 
     replies = (ROUTE_REPLIES["graph_single"], ROUTE_REPLIES["graph_grouped"])
     route = GT1Route(answers={json.dumps(r["call"], sort_keys=True): (200, r["body"]) for r in replies})
-    client = structured_request.EvaluateMetricsClient(GT1_API, transport=httpx.MockTransport(route))
+    client = route_client(route, GT1_API)
     graph = GraphTier1(
         client, GraphCatalogReader(client), GraphLabelReader(registry(), client_cache=client_cache(FakeEndpoint()))
     )

@@ -87,7 +87,7 @@ def test_each_graph_object_is_a_graph_source_loss_of_the_ossie_export() -> None:
     _mixed()
     _, body = _send("GET", EXPORT_OSSIE, "N1")
     graph_losses = {loss["object"] for loss in body["losses"] if loss["reason"] == "graph_source"}
-    assert "dataset:households" in graph_losses
+    assert "dataset:housemates" in graph_losses
     assert {f"segment:{name}" for name in ("appAffinity", "brandAffinity")} <= graph_losses, graph_losses
 
 
