@@ -1,9 +1,10 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Measure result cells are decoded by kind and datatype (graph measure side): an engine cell records its
-literal datatype, and a count cell is accepted only as xsd:integer or a datatype derived from it (Neptune
-1.4.8.1 returns SUM over no rows as "0"^^xsd:int); any other recorded datatype is a malformed result
-(malformed_result). A cell constructed in-process without a recorded datatype keeps the lexical integer rule."""
+literal datatype, and a count cell is accepted only as xsd:integer or a datatype derived from it (Neptune returns
+xsd:int for an empty SUM, N-1); any other recorded datatype is a malformed result (malformed_result). A cell constructed
+in-process
+without a recorded datatype keeps the lexical integer rule."""
 
 from __future__ import annotations
 
@@ -41,7 +42,7 @@ def answer(tmp_path: Path, count_datatype: str | None) -> object:
     ("count_datatype", "expected"),
     [
         (str(XSD.integer), "180.00"),
-        (str(XSD.int), "180.00"),  # Neptune 1.4.8.1: SUM over no rows is "0"^^xsd:int
+        (str(XSD.int), "180.00"),  # Neptune: SUM over an empty input is "0"^^xsd:int (NEPTUNE_RUN_20261020 N-1)
         (str(XSD.long), "180.00"),
         (str(XSD.nonNegativeInteger), "180.00"),
         (None, "180.00"),

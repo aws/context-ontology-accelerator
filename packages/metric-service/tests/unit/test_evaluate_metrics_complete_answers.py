@@ -102,7 +102,7 @@ def _members(call: dict[str, Any], engine_type: type = _SqliteAthena, **engine_a
     report = import_namespace(catalog, NAMESPACE, module.catalog(data, SOURCE["sourceId"]), principal="test")
     assert not report.get("refused"), report
     engine = engine_type(module.tables(data), **engine_args)
-    body = json.dumps({"entity": "household", "read": "members", "maxMembers": 40, **call})
+    body = json.dumps({"entity": "housemate", "read": "members", "maxMembers": 40, **call})
     event = {"httpMethod": "POST", "resource": ROUTE, "pathParameters": {"namespaceId": NAMESPACE}, "body": body}
     with (
         patch.object(evaluate_metrics, "_sources_registry", return_value=_Sources({SOURCE["sourceId"]: SOURCE})),
@@ -120,8 +120,8 @@ def test_a_members_read_with_segment_groups_and_no_filters_keeps_its_groups() ->
     assert expected and expected != youtube, "the group narrows the cohort"
     body, engine = _members(GROUPED)
     assert (body["status"], len(engine.statements)) == ("ok", 1), body
-    households = {m["value"].rsplit("/", 1)[-1] for m in body["members"]}
-    assert households == expected, sorted(households ^ expected)
+    housemates = {m["value"].rsplit("/", 1)[-1] for m in body["members"]}
+    assert housemates == expected, sorted(housemates ^ expected)
 
 
 class _TruncatingAthena(_SqliteAthena):

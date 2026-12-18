@@ -162,3 +162,73 @@ describe("TracePanel", () => {
     expect(screen.queryByText(/rule warning/)).not.toBeInTheDocument();
   });
 });
+
+describe("TracePanel — rule names", () => {
+  const shacl = (detail: Record<string, unknown>): TraceStep[] => [
+    {
+      step: "shacl_validate",
+      status: "success",
+      durationMs: 20,
+      toolUsed: "pyshacl",
+      detail,
+    },
+  ];
+
+  it("names the rules checked on a clean run", () => {
+    render(
+      <TracePanel
+        steps={shacl({
+          rowsValidated: 5,
+          violationCount: 0,
+          rulesApplied: [
+            { name: "Amount is positive", result: "passed" },
+            { name: "Region is set", result: "not_checked" },
+          ],
+        })}
+        isLive={false}
+      />,
+    );
+    fireEvent.click(screen.getByText("Rule validation"));
+    expect(screen.getByText("Rules checked:")).toBeInTheDocument();
+    expect(screen.getByText("Amount is positive — passed")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Region is set — not checked (a column it reads was not returned)",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("labels a violation by its rule and keeps the warning heading", () => {
+    render(
+      <TracePanel
+        steps={shacl({
+          instancesValidated: 28,
+          source: "tier3-graph",
+          violationCount: 1,
+          violationsByGroup: [
+            {
+              shape: "shacl_rules:cross-field rule",
+              component: "SPARQLConstraintComponent",
+              rowCount: 1,
+              rule: "Permitted use must match trust tuition permission",
+            },
+          ],
+          rulesApplied: [
+            {
+              name: "Permitted use must match trust tuition permission",
+              result: "violated",
+            },
+          ],
+        })}
+        isLive={false}
+      />,
+    );
+    fireEvent.click(screen.getByText("Rule validation"));
+    expect(
+      screen.getByText(
+        "Permitted use must match trust tuition permission: 1 instance — breaks a cross-field rule",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Rule warnings/)).toBeInTheDocument();
+  });
+});

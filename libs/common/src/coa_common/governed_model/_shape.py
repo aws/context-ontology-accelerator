@@ -33,7 +33,7 @@ def members(doc: Mapping[str, Any], where: str, required: Collection[str], optio
     """Refuse an unknown member (``undeclared_field``) or a missing required one."""
     unknown = sorted(set(doc) - set(required) - set(optional))
     if unknown:
-        raise ModelError(UNDECLARED_FIELD, f"{where} does not declare {listing(unknown)}")
+        raise ModelError(UNDECLARED_FIELD, f"{where} does not declare {unknown}")
     missing = sorted(set(required) - set(doc))
     if missing:
         raise ModelError(SCHEMA_VALIDATION, f"{where} is missing {missing}")
@@ -44,25 +44,14 @@ _RULES = {
     _IDENT: _NAME_RULE,
     _QUALIFIED: f"{_NAME_RULE}, optionally qualified once as schema.table",
     _TABLE: f"{_NAME_RULE}, optionally qualified as schema.table or catalog.schema.table",
-    _IRI: "must be a full IRI such as https://example.test/schema/Household",
+    _IRI: "must be a full IRI such as https://example.test/schema/Housemate",
 }
 _SHOWN = 60
-_LISTED = 5
 
 
-def preview(value: Any) -> str:
-    """``repr(value)``, cut to at most 60 characters so a refusal never repeats a large value."""
-    try:
-        shown = repr(value)
-    except (RecursionError, ValueError):  # nested too deep, or an int of more digits than Python writes out
-        return f"a {type(value).__name__}"
+def _got(value: Any) -> str:
+    shown = repr(value)
     return f"{shown[: _SHOWN - 2]}…{shown[-1]}" if len(shown) > _SHOWN else shown
-
-
-def listing(values: Sequence[Any]) -> str:
-    """``values`` as a list literal of at most five previews, then how many more there are."""
-    shown = f"[{', '.join(preview(v) for v in values[:_LISTED])}]"
-    return f"{shown} and {len(values) - _LISTED} more" if len(values) > _LISTED else shown
 
 
 def text(value: Any, where: str, pattern: re.Pattern[str] | None = None) -> str:
@@ -70,10 +59,10 @@ def text(value: Any, where: str, pattern: re.Pattern[str] | None = None) -> str:
     if value is None or value == "":
         raise ModelError(SCHEMA_VALIDATION, f"{where} is required")
     if not isinstance(value, str):
-        raise ModelError(SCHEMA_VALIDATION, f"{where} must be text (got {preview(value)})")
+        raise ModelError(SCHEMA_VALIDATION, f"{where} must be text (got {_got(value)})")
     if pattern is not None and not pattern.fullmatch(value):
         rule = _RULES.get(pattern, "is not in the expected form")
-        raise ModelError(SCHEMA_VALIDATION, f"{where} {rule} (got {preview(value)})")
+        raise ModelError(SCHEMA_VALIDATION, f"{where} {rule} (got {_got(value)})")
     return value
 
 
@@ -90,11 +79,6 @@ def qualified(value: Any, where: str) -> str:
 def table(value: Any, where: str) -> str:
     """Return a table name of 1 to 3 identifiers (``table``, ``schema.table``, ``catalog.schema.table``)."""
     return text(value, where, _TABLE)
-
-
-def is_table(value: Any) -> bool:
-    """Whether ``value`` is a table name of 1 to 3 identifiers."""
-    return isinstance(value, str) and _TABLE.fullmatch(value) is not None
 
 
 def iri(value: Any, where: str) -> str:
@@ -142,3 +126,26 @@ def unique(names: list[str], where: str) -> None:
         if name in seen:
             raise ModelError(DUPLICATE_NAME, f"{where} repeats {name!r}")
         seen.add(name)
+
+
+_LISTED = 5
+
+
+def preview(value: Any) -> str:
+    """``repr(value)``, cut to at most 60 characters so a refusal never repeats a large value."""
+    try:
+        shown = repr(value)
+    except (RecursionError, ValueError):  # nested too deep, or an int of more digits than Python writes out
+        return f"a {type(value).__name__}"
+    return f"{shown[: _SHOWN - 2]}…{shown[-1]}" if len(shown) > _SHOWN else shown
+
+
+def listing(values: Sequence[Any]) -> str:
+    """``values`` as a list literal of at most five previews, then how many more there are."""
+    shown = f"[{', '.join(preview(v) for v in values[:_LISTED])}]"
+    return f"{shown} and {len(values) - _LISTED} more" if len(values) > _LISTED else shown
+
+
+def is_table(value: Any) -> bool:
+    """Whether ``value`` is a table name of 1 to 3 identifiers."""
+    return isinstance(value, str) and _TABLE.fullmatch(value) is not None

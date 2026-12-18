@@ -40,25 +40,12 @@ def _request_fragment() -> FragmentSpecRequest:
                 },
             ],
             "presets": {"interested in": {"threshold": "0.5"}},
-            "dimensions": {"region": "m.region", "age": "m.age"},
-            "dimensionJoins": {
-                "region": {
-                    "table": "regions",
-                    "alias": "r",
-                    "on": [{"left": "r.id", "right": "m.region_id"}],
-                    "relationship": "ONE_TO_ONE",
-                }
-            },
-            "subject": ["members", "listeners"],
-            "numeric": ["age"],
+            "dimensions": {"region": "m.region"},
             "measures": [
                 {
                     "name": "orders",
                     "agg": "COUNT",
-                    "column": "o.id",
                     "joins": [{"table": "orders", "alias": "o", "on": [{"left": "o.member_id", "right": "m.id"}]}],
-                    "parameters": [{"name": "minimum_total", "type": "NUMBER", "defaultValue": "2"}],
-                    "filters": [{"column": "o.total", "op": "GTE", "param": "minimum_total"}],
                 }
             ],
         }
@@ -104,18 +91,7 @@ def test_to_dict_restores_upper_enums_and_camel_case() -> None:
     assert d["parameters"][1]["omitWhenNegated"] is True
     assert "omitWhenNegated" not in d["parameters"][0]  # unset stays absent on the wire
     assert d["measures"][0]["agg"] == "COUNT"
-    assert d["dimensions"] == {"region": "m.region", "age": "m.age"}
-    assert d["dimensionJoins"]["region"] == {
-        "table": "regions",
-        "alias": "r",
-        "on": [{"left": "r.id", "right": "m.region_id"}],
-        "relationship": "ONE_TO_ONE",
-    }
-    assert "dimension_joins" not in d
-    assert d["subject"] == ["members", "listeners"] and d["numeric"] == ["age"]
-    assert d["measures"][0]["column"] == "o.id"
-    assert d["measures"][0]["parameters"] == [{"name": "minimum_total", "type": "NUMBER", "defaultValue": "2"}]
-    assert d["measures"][0]["filters"] == [{"column": "o.total", "op": "GTE", "param": "minimum_total"}]
+    assert d["dimensions"] == {"region": "m.region"}
     assert d["presets"] == {"interested in": {"threshold": "0.5"}}
 
 

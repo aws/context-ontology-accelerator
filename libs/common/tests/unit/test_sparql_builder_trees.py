@@ -41,7 +41,7 @@ def test_the_text_parses_to_the_builders_tree(case: dict[str, Any]) -> None:
 def test_a_segment_with_the_builders_tree_is_stored_unchanged(case: dict[str, Any]) -> None:
     doc = {
         "name": "built",
-        "scope": {"entityId": "household"},
+        "scope": {"entityId": "housemate"},
         "parameters": case["parameters"],
         "absence": "no_row_or_edge",
         "body": {"sparql": case["tree"]},
@@ -54,7 +54,7 @@ def test_the_write_time_check_admits_every_tree_but_the_stored_typed_literal_one
     """A case marked refusedAtSave is a typed-literal tree an earlier release stored: still read, refused at save."""
     doc = {
         "name": "built",
-        "scope": {"entityId": "household"},
+        "scope": {"entityId": "housemate"},
         "parameters": case["parameters"],
         "absence": "no_row_or_edge",
         "body": {"sparql": case["tree"]},

@@ -14,6 +14,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ProposalDetailPage } from "./ProposalDetail";
 import { ApiError, type ApiClient } from "@components/ApiClientProvider";
+import { formatCloudscapeDate } from "@utils/timestamps";
 import {
   APP_HELP_DRAWER_ID,
   INFO_ICON,
@@ -308,6 +309,17 @@ describe("ProposalDetail header", () => {
   });
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("titles the page with the proposal's kind, id and the day it was made", async () => {
+    renderPage();
+    expect(
+      await screen.findByRole("heading", {
+        level: 1,
+        // The day as the viewer's clock has it.
+        name: `Orders induction · p-1 · ${formatCloudscapeDate("2026-01-01T00:00:00Z", "en")}`,
+      }),
+    ).toBeTruthy();
   });
 
   describe("the actions", () => {

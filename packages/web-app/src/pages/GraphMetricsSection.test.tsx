@@ -33,19 +33,19 @@ const renderSection = () =>
 describe("GraphMetricsSection", () => {
   it("lists the namespace's graph (SPARQL) segments with their entity and parameters", () => {
     mockCatalog = {
-      entities: [{ entityId: "household", name: "household" }],
+      entities: [{ entityId: "housemate", name: "housemate" }],
       segments: [
         {
           segmentId: "s1",
           name: "streamflixFan",
-          scope: { entityId: "household" },
+          scope: { entityId: "housemate" },
           parameters: [{ name: "minScore", type: "number" }],
           body: { sparql: { text: "?member ?p ?o ." } },
         },
         {
           segmentId: "s2",
           name: "bigSpenders",
-          scope: { entityId: "household" },
+          scope: { entityId: "housemate" },
           body: { sql: { predicate: "amount > 10" } },
         },
       ],
@@ -55,7 +55,7 @@ describe("GraphMetricsSection", () => {
     expect(screen.getByText("Graph metrics")).toBeInTheDocument();
     expect(screen.getByText("(1)")).toBeInTheDocument();
     expect(screen.getByText("streamflixFan")).toBeInTheDocument();
-    expect(screen.getByText("household")).toBeInTheDocument();
+    expect(screen.getByText("housemate")).toBeInTheDocument();
     expect(screen.getByText("minScore")).toBeInTheDocument();
     expect(screen.queryByText("bigSpenders")).not.toBeInTheDocument();
   });
@@ -67,7 +67,7 @@ describe("GraphMetricsSection", () => {
         {
           segmentId: "app Affinity",
           name: "appAffinity",
-          scope: { entityId: "household" },
+          scope: { entityId: "housemate" },
           body: { sparql: { text: "?member ?p ?o ." } },
         },
       ],
@@ -102,12 +102,12 @@ describe("GraphMetricsSection", () => {
 describe("GraphMetricsSection, withheld bodies and authoring", () => {
   it("lists a graph segment whose body was withheld for the role, and says its definition is hidden", () => {
     mockCatalog = {
-      entities: [{ entityId: "household", name: "household" }],
+      entities: [{ entityId: "housemate", name: "housemate" }],
       segments: [
         {
           segmentId: "s1",
           name: "streamflixFan",
-          scope: { entityId: "household" },
+          scope: { entityId: "housemate" },
           parameters: [{ name: "minScore", type: "number" }],
           bodyKind: "sparql",
         },
@@ -124,12 +124,12 @@ describe("GraphMetricsSection, withheld bodies and authoring", () => {
   it("offers no delete or selection to a caller who may not author metrics", () => {
     mockMayAuthor = false;
     mockCatalog = {
-      entities: [{ entityId: "household", name: "household" }],
+      entities: [{ entityId: "housemate", name: "housemate" }],
       segments: [
         {
           segmentId: "s1",
           name: "streamflixFan",
-          scope: { entityId: "household" },
+          scope: { entityId: "housemate" },
           bodyKind: "sparql",
         },
       ],

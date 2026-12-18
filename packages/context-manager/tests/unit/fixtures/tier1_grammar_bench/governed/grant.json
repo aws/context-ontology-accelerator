@@ -1,0 +1,34 @@
+{
+  "allowedMetrics": [
+    "aged",
+    "avg_order_value",
+    "big_spenders",
+    "category_buyers",
+    "channel_users",
+    "distinct_buyers",
+    "largest_order",
+    "loyalty_members",
+    "order_count",
+    "refund_total",
+    "returners",
+    "smallest_order",
+    "total_revenue",
+    "units_sold"
+  ],
+  "allowedTables": [
+    "customer_order_totals",
+    "customers",
+    "order_items",
+    "orders",
+    "products",
+    "regions",
+    "returns",
+    "stores"
+  ],
+  "deniedMetrics": [
+    "supplier_margin"
+  ],
+  "deniedTables": [
+    "supplier_costs"
+  ]
+}

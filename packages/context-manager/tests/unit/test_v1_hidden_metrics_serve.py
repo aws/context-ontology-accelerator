@@ -16,16 +16,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import httpx
 import pytest
-from coa_serve import structured_request
 from coa_serve.exceptions import AccessDeniedError
 from coa_serve.models import InvokeRequest
 from coa_serve.tier1.graph.catalog import GraphCatalogReader
 from coa_serve.tier1.graph.labels import GraphLabelReader
 from coa_serve.tier1.graph.route import GraphTier1
 from coa_serve.tier1.matcher import MatchDecline
-from coa_serve.tier1.matcher.llm.validation import GroundedMatcher
 from coa_serve.tier1.metric_resolver import MetricMatch, MetricResolver
 from coa_serve.tier1.metric_types import (
     Condition,
@@ -45,6 +42,7 @@ from coa_serve.trace import TraceCollector
 
 from .conftest import SEED_METRICS_ALL
 from .graph_tier1_fakes import API, CATALOG_BODY, NAMESPACE, TOKEN, FakeEndpoint, Route, client_cache, registry
+from .metric_route_stub import route_client
 from .test_graph_tier1_route import _answers
 from .test_orchestrator_fragment import _DEF, _SPACE, _fragment_orch
 
@@ -98,10 +96,10 @@ async def _fragment(definitions: tuple[MetricDefinition, ...], question: str, pr
     return response, context, _steps(trace)
 
 
-_SOCCER = FragmentMetric(name="soccermoms", filters=(Filter("m.kind", Op.EQ, value="soccer"),))
+_SOCCER = FragmentMetric(name="soccerfans", filters=(Filter("m.kind", Op.EQ, value="soccer"),))
 _SOCCER_DEF = MetricDefinition(
-    metric_id="demo:soccermoms",
-    name="soccermoms",
+    metric_id="demo:soccerfans",
+    name="soccerfans",
     namespace="demo",
     data_source_id="ds-music",
     source_table="members",
@@ -124,7 +122,7 @@ class _RecordingLLM:
 async def _run_fragment(definitions, question: str, profile: dict, llm=None) -> object:
     """The fragment path's outcome and trace, or "403"; with ``llm``, the LLM fallback's run."""
     orch = _fragment_orch(definitions)
-    orch._llm_fallback = GroundedMatcher(llm) if llm is not None else None
+    orch._llm_fallback = llm
     trace = MagicMock()
     try:
         response, context = await orch._run_tier1_fragment(
@@ -153,7 +151,7 @@ class TestV1_1OnlyReadableDefinitionsAreShown:
     async def test_an_llm_call_on_a_denied_valueless_metric_reads_as_a_missing_one(self):
         """Not a 403: the model's call names a metric the caller's group does not have, as if it were made up."""
         call = ResolvedCall(space=_SPACE, conditions=(Condition(_SOCCER),), read=Read.COUNT)
-        question = "how many soccermoms are there"
+        question = "how many soccerfans are there"
         denied = await _run_fragment((_DEF, _SOCCER_DEF), question, GRANT, _RecordingLLM(call))
         absent = await _run_fragment((_DEF,), question, GRANT, _RecordingLLM(call))
         assert denied == absent != "403"
@@ -213,7 +211,7 @@ def _catalog_without(*names: str) -> dict:
 
 async def _graph(body: dict, question: str, profile: dict, answers: dict | None = None) -> tuple[object, ...]:
     route = Route(catalog=body, answers=_answers() if answers is None else answers)
-    client = structured_request.EvaluateMetricsClient(API, transport=httpx.MockTransport(route))
+    client = route_client(route, API)
     labels = GraphLabelReader(registry(), client_cache=client_cache(FakeEndpoint()))
     graph = GraphTier1(client, GraphCatalogReader(client), labels)
     trace = TraceCollector()
@@ -233,9 +231,9 @@ class TestT6TheGraphCatalogIsTheReadableOne:
     @pytest.mark.parametrize(
         "question",
         [
-            "How many households have a YouTube app affinity above 0.8?",
-            "How many households have a TikTok app affinity above 0.8?",
-            "How many households have a sports genre affinity above 0.5?",
+            "How many housemates have a YouTube app affinity above 0.8?",
+            "How many housemates have a TikTok app affinity above 0.8?",
+            "How many housemates have a sports genre affinity above 0.5?",
         ],
         ids=["binds-a-denied-segment", "declines-on-a-denied-segment", "a-readable-segment"],
     )
@@ -264,7 +262,7 @@ class TestT6TheGraphCatalogIsTheReadableOne:
         metric = next(
             m["name"] for m in CATALOG_AND_CALLS["catalog"]["metrics"] if m["name"].startswith("app_affinity")
         )
-        question = "How many households have a YouTube app affinity above 0.8?"
+        question = "How many housemates have a YouTube app affinity above 0.8?"
         answered, _, status, detail, posted = await _graph(
             CATALOG_AND_CALLS["catalog"], question, {"allowedMetrics": [metric]}
         )
@@ -272,7 +270,7 @@ class TestT6TheGraphCatalogIsTheReadableOne:
         assert "appAffinity" not in json.dumps(detail)
 
     async def test_without_a_grant_the_catalog_is_whole(self):
-        whole = await _graph(CATALOG_BODY, "How many households have a YouTube app affinity above 0.8?", {})
+        whole = await _graph(CATALOG_BODY, "How many housemates have a YouTube app affinity above 0.8?", {})
         assert whole[0] is False  # answered
 
 

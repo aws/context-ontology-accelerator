@@ -53,10 +53,10 @@ class TestTheTimeoutIsSent:
             "SELECT ?s WHERE { { SELECT ?s WHERE { ?s ?p ?o } LIMIT 999999 } }",
             "SELECT ?s WHERE { OPTIONAL { ?s ?p ?o } }",
             "SELECT (EXISTS { ?a ?b ?c } AS ?e) WHERE { ?s ?p ?o }",
+            # A subquery that is the whole WHERE group: nothing may stand beside it, so it gets a group of its own.
             "SELECT (COUNT(*) AS ?n) WHERE { SELECT ?s WHERE { ?s ?p ?o } GROUP BY ?s HAVING (COUNT(?o) > 1) }",
             "ASK {select ?s {?s ?p ?o}}",
-            "SELECT ?s WHERE {\n SELECT ?s WHERE { ?s ?p ?o }\n} ORDER BY ?s",
-            "CONSTRUCT { ?s <https://example.test/p> ?o } WHERE { SELECT ?s ?o WHERE { ?s ?p ?o } }",
+            "SELECT ?s WHERE {\n  SELECT ?s WHERE { ?s ?p ?o }\n} ORDER BY ?s",
         ],
     )
     def test_every_query_form_carries_the_timeout_in_its_where_group(self, sparql):

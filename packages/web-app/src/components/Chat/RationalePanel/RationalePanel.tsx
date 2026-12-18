@@ -4,6 +4,7 @@
 import React, { useEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import {
+  Alert,
   Badge,
   Box,
   ExpandableSection,
@@ -14,13 +15,20 @@ import {
   Steps,
 } from "@cloudscape-design/components";
 import type { StepsProps } from "@cloudscape-design/components/steps";
-import type { TraceStep, ChatMessage, QueryResult } from "@app-types";
+import type {
+  TraceStep,
+  ChatMessage,
+  DroppedResultView,
+  QueryResult,
+} from "@app-types";
 import { formatStepDetail } from "./format-step-detail";
 import { confidenceBand, type ConfidenceBand } from "../confidence";
 import {
   countText,
   getShaclSummary,
   groupLineText,
+  ruleLineText,
+  rulesHeadingText,
 } from "@components/Chat/shacl-summary";
 import {
   CEDAR_STEP_IDS,
@@ -113,8 +121,8 @@ function resolutionLabel(
   return label ? t(label) : t("Tier {tier}", { tier: result.tier });
 }
 
-function formatStepName(t: AppTranslate, name: string): string {
-  return localizeDisplayStep(t, name);
+function formatStepName(t: AppTranslate, step: TraceStep): string {
+  return localizeDisplayStep(t, step.step, step.status);
 }
 
 function formatDuration(ms: number): string {
@@ -142,6 +150,7 @@ const STATUS_LABELS: Readonly<Record<string, AppMessage>> = {
   error: "Error",
   denied: "Denied",
   failed: "Failed",
+  deferred: "Deferred",
   retry: "Retried",
   retrying: "Retrying",
   timeout: "Timed out",
@@ -151,7 +160,7 @@ const STATUS_LABELS: Readonly<Record<string, AppMessage>> = {
 };
 
 function getStepDetail(t: AppTranslate, step: TraceStep): React.ReactNode {
-  const detail = formatStepDetail(step.step, step.detail, t);
+  const detail = formatStepDetail(step, t);
   const statusMessage = STATUS_LABELS[step.status];
   const statusLabel = statusMessage ? t(statusMessage) : step.status;
   // Parallel-group wrappers (e.g. t3.retrieve) carry their elapsed time in
@@ -167,7 +176,10 @@ function getStepDetail(t: AppTranslate, step: TraceStep): React.ReactNode {
   const shaclSummary =
     step.step === "shacl_validate" ? getShaclSummary([step]) : null;
   const groups = shaclSummary?.groups ?? [];
+  const rules = shaclSummary?.rules ?? [];
+  const rulesTotal = shaclSummary?.rulesTotal ?? 0;
   const MAX_GROUPS = 8;
+  const MAX_RULES = 8;
 
   return (
     <Box variant="small" color="text-body-secondary">
@@ -198,7 +210,98 @@ function getStepDetail(t: AppTranslate, step: TraceStep): React.ReactNode {
           )}
         </ul>
       )}
+      {rules.length > 0 && (
+        <>
+          <Box
+            variant="small"
+            color="text-body-secondary"
+            margin={{ top: "xs" }}
+          >
+            {rulesHeadingText(Math.min(rules.length, MAX_RULES), rulesTotal, t)}
+          </Box>
+          <ul className="shacl-warning-list">
+            {rules.slice(0, MAX_RULES).map((rule, i) => (
+              <li key={`${rule.name}-${i}`}>
+                <Box variant="small" color="text-body-secondary">
+                  {ruleLineText(rule, shaclSummary?.unit ?? "row", groups, t)}
+                </Box>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
     </Box>
+  );
+}
+
+/** A confidence or threshold as short text: two decimals at most (0.15, 0.3). */
+function formatScore(value: number): string {
+  return String(Math.round(value * 100) / 100);
+}
+
+/** One line on the Tier-2 result that was not used, from `droppedResult` alone. */
+function droppedResultSummary(
+  t: AppTranslate,
+  dropped: DroppedResultView | undefined,
+): string {
+  const { rowCount, confidence, threshold, truncated } = dropped ?? {};
+  if (
+    rowCount === undefined ||
+    confidence === undefined ||
+    threshold === undefined
+  ) {
+    return t("A Tier 2 result was not used because its confidence was low.");
+  }
+  const values = {
+    rows: countText(rowCount, "row", t),
+    confidence: formatScore(confidence),
+    threshold: formatScore(threshold),
+  };
+  return truncated
+    ? t(
+        "Tier 2 result not used: {rows} (capped) at confidence {confidence}, below the {threshold} threshold",
+        values,
+      )
+    : t(
+        "Tier 2 result not used: {rows} at confidence {confidence}, below the {threshold} threshold",
+        values,
+      );
+}
+
+/**
+ * The message of the last gate-drop step, which serve completes with what
+ * produced the answer. `droppedResult` describes the last drop, so this matches.
+ */
+function lastDropMessage(trace: readonly TraceStep[]): string | undefined {
+  for (let i = trace.length - 1; i >= 0; i--) {
+    const { step, message } = trace[i];
+    if (step === "t2.dropped" && message) return message;
+  }
+  return undefined;
+}
+
+/**
+ * Banner for an answer produced after a Tier-2 result was dropped. It reads
+ * only `droppedResult` and the step message, never `detail`, so a caller who
+ * cannot see the schema gets the same banner.
+ */
+function FallbackBanner({
+  result,
+  trace,
+}: {
+  result: QueryResult;
+  trace: readonly TraceStep[];
+}) {
+  const { t } = useAppI18n();
+  const message = lastDropMessage(trace);
+  return (
+    <Alert
+      type="info"
+      header={droppedResultSummary(t, result.droppedResult)}
+      data-testid="rationale-fallback-banner"
+    >
+      {message}
+    </Alert>
   );
 }
 
@@ -245,6 +348,7 @@ export const RationalePanel: React.FC<RationalePanelProps> = ({
 
   return (
     <SpaceBetween size="l">
+      {result.fallback && <FallbackBanner result={result} trace={trace} />}
       <KeyValuePairs
         columns={2}
         items={[
@@ -405,6 +509,12 @@ export const RationalePanel: React.FC<RationalePanelProps> = ({
                     </Box>
                   </SpaceBetween>
                 ))}
+                {section.trailingSteps && section.trailingSteps.length > 0 && (
+                  <Steps
+                    ariaLabel={section.title}
+                    steps={section.trailingSteps}
+                  />
+                )}
               </SpaceBetween>
             ))}
             <Link
@@ -438,7 +548,13 @@ interface TierSection {
   // When set, the section's strategy-specific steps are split into labeled
   // subgroups (e.g. NL→SQL vs VKG) so each maps to a name in the title.
   subgroups?: StrategySubgroup[];
+  // Steps shown after the subgroups: the gate drop, which belongs to no strategy.
+  trailingSteps?: StepsProps.Step[];
 }
+
+// Tier-2 steps outside every strategy family that must still show when the
+// section is split into subgroups.
+const TIER2_TRAILING_STEP_IDS = new Set(["t2.dropped"]);
 
 const SECTION_TITLES: Readonly<Record<string, AppMessage>> = {
   routing: "Routing",
@@ -506,7 +622,7 @@ function buildTierSections(t: AppTranslate, trace: TraceStep[]): TierSection[] {
       : mapTraceStatus(step.status);
     return {
       status,
-      header: formatStepName(t, step.step),
+      header: formatStepName(t, step),
       details: children
         ? getGroupDetail(t, step, children)
         : getStepDetail(t, step),
@@ -543,6 +659,11 @@ function buildTierSections(t: AppTranslate, trace: TraceStep[]): TierSection[] {
             .filter((s) => !s.parallelGroup && s.step.startsWith(f.prefix))
             .map(toRow),
         })),
+        trailingSteps: trace
+          .filter(
+            (s) => !s.parallelGroup && TIER2_TRAILING_STEP_IDS.has(s.step),
+          )
+          .map(toRow),
       };
     }
     return {
@@ -580,7 +701,7 @@ function getGroupDetail(
       </Box>
       <SpaceBetween size="xxs">
         {children.map((child, i) => {
-          const childDetail = formatStepDetail(child.step, child.detail, t);
+          const childDetail = formatStepDetail(child, t);
           return (
             <Box
               key={`${child.step}-${i}`}
@@ -588,7 +709,7 @@ function getGroupDetail(
               padding={{ left: "l" }}
             >
               <StatusIndicator type={mapTraceStatus(child.status)}>
-                {formatStepName(t, child.step)}
+                {formatStepName(t, child)}
               </StatusIndicator>
               <Box
                 variant="small"

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """A stored value that is itself a negating word ("None") never shields a negation on the deterministic path: the
-cascade's first matcher declines "households in none where none of the members use Netflix" as the model path
+cascade's first matcher declines "housemates in none where none of the members use Netflix" as the model path
 does, rather than reading state = None and Netflix included."""
 
 from __future__ import annotations
@@ -29,11 +29,11 @@ def _match(question: str) -> object:
 
 
 def test_a_value_that_is_a_negating_word_never_shields_a_negation() -> None:
-    assert isinstance(_match("households in none where none of the members use Netflix"), MatchDecline)
+    assert isinstance(_match("housemates in none where none of the members use Netflix"), MatchDecline)
 
 
 def test_a_question_without_such_a_value_still_answers() -> None:
-    assert isinstance(_match("households in Georgia that use Netflix"), ResolvedCall)
+    assert isinstance(_match("housemates in Georgia that use Netflix"), ResolvedCall)
 
 
 _COMPOUND_VALUES = {"streaming_app": {"Netflix", "Hulu"}, "state": {"Anti-Aging", "Georgia"}}
@@ -45,11 +45,11 @@ def _match_compound(question: str) -> object:
 
 def test_a_hyphen_compound_on_another_value_is_never_read_as_its_first_part() -> None:
     """ "anti-Netflix" is no "Anti-Aging": reading the part before the hyphen would drop the value after it."""
-    assert isinstance(_match_compound("anti-Netflix households that use Hulu"), MatchDecline)
+    assert isinstance(_match_compound("anti-Netflix housemates that use Hulu"), MatchDecline)
 
 
 def test_a_compound_value_and_a_plain_one_still_answer() -> None:
-    assert isinstance(_match_compound("Anti-Aging households that use Hulu"), ResolvedCall)
+    assert isinstance(_match_compound("Anti-Aging housemates that use Hulu"), ResolvedCall)
 
 
 def _planned_defs() -> list:
@@ -62,8 +62,8 @@ _PLAN_VALUES = {"streaming_app": {"Netflix", "Hulu"}, "plan": {"Plan 2", "Basic"
 
 
 def test_a_number_inside_a_stored_value_is_never_compared_on_that_values_dimension() -> None:
-    """ "more than 2 people on Plan 2": the 2 of "Plan 2" names the plan; plan > 2 would drop the household size."""
-    question = "households with more than 2 people on Plan 2 that use Netflix"
+    """ "more than 2 people on Plan 2": the 2 of "Plan 2" names the plan; plan > 2 would drop the housemate size."""
+    question = "housemates with more than 2 people on Plan 2 that use Netflix"
     result = asyncio.run(SpacyMatcher().match(question, _planned_defs(), build_resolver(_PLAN_VALUES), "en"))
     compared = [
         f
@@ -77,11 +77,11 @@ def test_a_number_inside_a_stored_value_is_never_compared_on_that_values_dimensi
 @pytest.mark.parametrize(
     "question",
     [
-        "households with exactly 2 people on Plan 2 that use Netflix",
-        "households with more than 2 people on Plan 2 that use Netflix",
-        "households with 2-4 people that use Netflix",
-        "households with between 2 and 4 people that use Netflix",
-        "households with 2 people that use Netflix",
+        "housemates with exactly 2 people on Plan 2 that use Netflix",
+        "housemates with more than 2 people on Plan 2 that use Netflix",
+        "housemates with 2-4 people that use Netflix",
+        "housemates with between 2 and 4 people that use Netflix",
+        "housemates with 2 people that use Netflix",
     ],
 )
 def test_numeric_qualifiers_never_become_partial_stored_names(question: str) -> None:
@@ -92,7 +92,7 @@ def test_numeric_qualifiers_never_become_partial_stored_names(question: str) -> 
 def test_an_explicit_full_plan_name_still_binds() -> None:
     result = asyncio.run(
         SpacyMatcher().match(
-            "households on Plan 2 that use Netflix", _planned_defs(), build_resolver(_PLAN_VALUES), "en"
+            "housemates on Plan 2 that use Netflix", _planned_defs(), build_resolver(_PLAN_VALUES), "en"
         )
     )
     assert isinstance(result, ResolvedCall), result
@@ -102,14 +102,14 @@ def test_an_explicit_full_plan_name_still_binds() -> None:
 @pytest.mark.parametrize(
     "question",
     [
-        "households with exactly 2 people on Plan 2 that use Netflix",
-        "households with 2-4 people that use Netflix",
-        "2-person households that use Netflix",
-        "2-member households that use Netflix",
+        "housemates with exactly 2 people on Plan 2 that use Netflix",
+        "housemates with 2-4 people that use Netflix",
+        "2-person housemates that use Netflix",
+        "2-member housemates that use Netflix",
     ],
 )
-def test_a_numeric_household_qualifier_never_binds_the_number_in_a_plan_name(question: str) -> None:
-    """An unsupported household size declines rather than becoming plan = 'Plan 2'."""
+def test_a_numeric_housemate_qualifier_never_binds_the_number_in_a_plan_name(question: str) -> None:
+    """An unsupported housemate size declines rather than becoming plan = 'Plan 2'."""
     result = asyncio.run(SpacyMatcher().match(question, _planned_defs(), build_resolver(_PLAN_VALUES), "en"))
     assert isinstance(result, MatchDecline), result
 
@@ -162,7 +162,7 @@ def test_a_compact_range_with_amount_forms_never_returns_its_lower_bound(token: 
 
 def test_a_compact_range_with_a_scale_suffix_declines_rather_than_binding_its_lower_bound() -> None:
     values = {**_PLAN_VALUES, "plan": {"20", "30", "40"}}
-    question = "households with 20-30k people that use Netflix"
+    question = "housemates with 20-30k people that use Netflix"
     result = asyncio.run(SpacyMatcher().match(question, _planned_defs(), build_resolver(values), "en"))
     assert isinstance(result, MatchDecline), result
 
@@ -186,10 +186,10 @@ def test_an_amount_still_binds_the_value_stored_as_written(token: str, stored: s
 @pytest.mark.parametrize(
     ("question", "plans"),
     [
-        ("households with 20k people that use Netflix", {"Plan 20k", "Basic"}),
-        ("households with 2,000 people that use Netflix", {"Plan 2,000", "Basic"}),
-        ("households with $20 people that use Netflix", {"Plan $20", "Basic"}),
-        ("households with 2- people that use Netflix", {"Plan 2", "Basic"}),
+        ("housemates with 20k people that use Netflix", {"Plan 20k", "Basic"}),
+        ("housemates with 2,000 people that use Netflix", {"Plan 2,000", "Basic"}),
+        ("housemates with $20 people that use Netflix", {"Plan $20", "Basic"}),
+        ("housemates with 2- people that use Netflix", {"Plan 2", "Basic"}),
     ],
 )
 def test_an_amount_beside_a_unit_never_answers_as_a_longer_plan_name(question: str, plans: set[str]) -> None:
@@ -201,8 +201,9 @@ def test_an_amount_beside_a_unit_never_answers_as_a_longer_plan_name(question: s
 @pytest.mark.parametrize(
     ("token", "stored"), [(["4K"], "Ultra HD (4K)"), (["4k"], "Ultra HD (4K)"), (["10K"], "TV (10K)")]
 )
-def test_a_stored_values_bracketed_alias_still_binds_when_it_reads_as_an_amount(token: list[str], stored: str) -> None:
-    """ "4K" is the alias the stored value declares in brackets: a complete name, not the number 4000."""
+def test_a_stored_values_bracketed_alias_is_never_read_as_an_amount(token: list[str], stored: str) -> None:
+    """The bracketed part of a stored name is no surface of its own (the value index drops it): a short name is a
+    label on the node in the graph. So "4K" never binds "Ultra HD (4K)" from the stored name alone, and is never read
+    as the number 4000 either."""
     registry = MetricRegistry(_planned_defs()[0].member_space, build_resolver({"plan": {stored}}))
-    result = _resolve_at(registry, token)
-    assert result is not None and result.value == stored, result
+    assert _resolve_at(registry, token) is None

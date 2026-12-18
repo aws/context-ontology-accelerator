@@ -40,6 +40,8 @@ import {
   groupLineText,
   pickWorstShaclStep,
   plural,
+  ruleLineText,
+  rulesHeadingText,
   shaclRulesLabel,
   shortShapeName,
   skipReasonText,
@@ -404,6 +406,7 @@ export function TraceDetail() {
  * itself capped with a "+N more" line so a large violation set stays readable.
  */
 const MAX_SHOWN_GROUPS = 10;
+const MAX_SHOWN_RULES = 10;
 
 export function ShaclConformanceSection({ trace }: { trace: TraceStep[] }) {
   const { t } = useAppI18n();
@@ -448,11 +451,15 @@ export function ShaclConformanceSection({ trace }: { trace: TraceStep[] }) {
     );
   }
 
-  if (summary.violationCount === 0 && !summary.partial) {
+  // Show section when: violations exist, partial run, or rules were checked (even if all passed)
+  const hasViolations = summary.violationCount > 0;
+  const hasRules = summary.rules.length > 0;
+  if (!hasViolations && !summary.partial && !hasRules) {
     return null;
   }
   const shown = summary.groups.slice(0, MAX_SHOWN_GROUPS);
   const hiddenGroups = summary.groups.length - shown.length;
+  const shownRules = summary.rules.slice(0, MAX_SHOWN_RULES);
 
   return (
     <Container
@@ -460,13 +467,15 @@ export function ShaclConformanceSection({ trace }: { trace: TraceStep[] }) {
         <Header
           variant="h2"
           description={
-            summary.source === "tier3-graph"
-              ? t(
-                  "Rules that some namespace instances did not satisfy. Informational — the answer was still returned.",
-                )
-              : t(
-                  "Rules that some returned rows did not satisfy. Informational — the rows were still returned in the answer.",
-                )
+            !hasViolations && !summary.partial
+              ? t("The rules checked on this result.")
+              : summary.source === "tier3-graph"
+                ? t(
+                    "Rules that some namespace instances did not satisfy. Informational — the answer was still returned.",
+                  )
+                : t(
+                    "Rules that some returned rows did not satisfy. Informational — the rows were still returned in the answer.",
+                  )
           }
         >
           {t("Rule conformance")}
@@ -496,19 +505,44 @@ export function ShaclConformanceSection({ trace }: { trace: TraceStep[] }) {
             )}
           </Box>
         )}
-        <SpaceBetween size="xxs">
-          {shown.map((g, i) => (
-            <Box key={`${g.label}-${g.component}-${i}`} variant="small">
-              <StatusIndicator type="warning" />{" "}
-              {groupLineText(g, summary.unit, t)}
+        {hasViolations && (
+          <SpaceBetween size="xxs">
+            {shown.map((g, i) => (
+              <Box key={`${g.label}-${g.component}-${i}`} variant="small">
+                <StatusIndicator type="warning" />{" "}
+                {groupLineText(g, summary.unit, t)}
+              </Box>
+            ))}
+            {hiddenGroups > 0 && (
+              <Box variant="small" color="text-body-secondary">
+                +{countText(hiddenGroups, "more rule group", t)}
+              </Box>
+            )}
+          </SpaceBetween>
+        )}
+        {hasRules && (
+          <>
+            <Box variant="small" color="text-body-secondary" fontWeight="bold">
+              {rulesHeadingText(shownRules.length, summary.rulesTotal, t)}
             </Box>
-          ))}
-          {hiddenGroups > 0 && (
-            <Box variant="small" color="text-body-secondary">
-              +{countText(hiddenGroups, "more rule group", t)}
-            </Box>
-          )}
-        </SpaceBetween>
+            <SpaceBetween size="xxs">
+              {shownRules.map((rule, i) => {
+                const statusType =
+                  rule.result === "passed"
+                    ? "success"
+                    : rule.result === "violated"
+                      ? "warning"
+                      : "info";
+                return (
+                  <Box key={`${rule.name}-${i}`} variant="small">
+                    <StatusIndicator type={statusType} />{" "}
+                    {ruleLineText(rule, summary.unit, summary.groups, t)}
+                  </Box>
+                );
+              })}
+            </SpaceBetween>
+          </>
+        )}
       </SpaceBetween>
     </Container>
   );
@@ -631,7 +665,7 @@ export function RuleWarningsSection({ trace }: { trace: TraceStep[] }) {
             header: "Rule",
             cell: (item: IndexedWarning) => (
               <Box variant="span" fontSize="body-s">
-                {shortShapeName(item.shape)}
+                {item.rule || shortShapeName(item.shape)}
                 {item.derived && (
                   <>
                     {" "}
@@ -712,7 +746,8 @@ function TraceTable({ trace }: { trace: TraceStep[] }) {
         {
           id: "stage",
           header: t("Stage"),
-          cell: (item: IndexedTraceStep) => localizeTraceStep(t, item.step),
+          cell: (item: IndexedTraceStep) =>
+            localizeTraceStep(t, item.step, item.status),
         },
         {
           id: "status",
@@ -743,7 +778,7 @@ function TraceTable({ trace }: { trace: TraceStep[] }) {
             // reads "N rule warnings across M rows"; the actionable
             // per-row list is rendered in its own section below the table.
             item.step === "shacl_validate"
-              ? formatStepDetail(item.step, item.detail, t)
+              ? formatStepDetail(item, t)
               : formatDetail(item.detail),
         },
       ]}

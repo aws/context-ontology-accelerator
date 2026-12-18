@@ -36,7 +36,7 @@ READS = [{"metrics": ["revenue"]}, {"metrics": ["revenue"], "groupBy": [{"field"
 
 def paths(tmp_path: Path, joins: list[object]) -> tuple[Path, Path, Path]:
     catalog = {**copy.deepcopy(CATALOG), "relationships": joins}
-    return write_fixture(tmp_path, measures=catalog, extra_predicates=(STORE, MANAGER), policy=dict(POLICY))
+    return write_fixture(tmp_path, measures=catalog, policy=dict(POLICY))
 
 
 @pytest.mark.parametrize("read", READS, ids=["sum", "grouped-sum"])

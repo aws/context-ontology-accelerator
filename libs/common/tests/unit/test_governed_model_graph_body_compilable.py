@@ -16,11 +16,12 @@ from typing import Any
 
 import pytest
 from coa_common.governed_model import refusals
+from coa_common.governed_model.bodies import decode_body, encode_body
 from coa_common.governed_model.catalog import Catalog
 from coa_common.governed_model.compilable import MAX_GRAPH_TRIPLES
 from coa_common.governed_model.refusals import ModelError
 from coa_common.governed_model.sources import Source
-from coa_common.governed_model.sparql_text import ACCEPTED_EXAMPLE
+from coa_common.governed_model.sparql_text import ACCEPTED_EXAMPLE, parse_sparql, render_sparql
 
 pytestmark = pytest.mark.unit
 
@@ -136,3 +137,46 @@ def test_member_must_anchor_outgoing_edges_but_helpers_can_have_incoming_edges()
     assert "member" in _refused(_with(SCORE + incoming + "FILTER (?score > ?minScore)"))
     helper = f"?related <{S}region> ?a .\n"
     _catalog().create_segment("N1", _with(SCORE + helper + "FILTER (?score > ?minScore)"))
+
+
+COUNTED = (
+    f"{{ SELECT ?member WHERE {{ ?member <{S}appAffinity> ?a }} GROUP BY ?member "
+    "HAVING (COUNT(DISTINCT ?a) > ?minApps) }"
+)
+
+
+def test_a_count_body_whose_threshold_is_its_only_parameter_is_stored_and_renders_back() -> None:
+    catalog = _catalog()
+    stored = catalog.create_segment("N1", _with(COUNTED, [{"name": "minApps", **NUMBER}]))
+    body = catalog.get_segment("N1", stored.segment_id).body
+    assert body.count is not None and body.count.param == "minApps"
+    assert parse_sparql(render_sparql(body), "member", {"minApps"}) == encode_body(body)["sparql"]
+
+
+def test_a_count_body_still_parses_and_renders_back_to_its_tree() -> None:
+    tree = parse_sparql(COUNTED, "member", {"minApps"})
+    body = decode_body({"sparql": tree})
+    assert body.count is not None and body.count.param == "minApps"
+    assert parse_sparql(render_sparql(body), "member", {"minApps"}) == encode_body(body)["sparql"]
+
+
+def test_a_count_threshold_that_is_not_a_number_is_refused() -> None:
+    enum = {"name": "minApps", "type": "enum", "allowedValues": ["a", "b"], "operator": ">"}
+    assert "?minApps" in _refused(_with(COUNTED, [enum]))
+
+
+def test_a_count_body_on_a_sql_dataset_is_refused_at_write() -> None:
+    catalog = Catalog()
+    catalog.register_source("N1", Source("S1", "sql", "POSTGRESQL"))
+    catalog.create_dataset(
+        "N1",
+        {
+            "name": "customers",
+            "source": {"dataSourceId": "S1", "table": "shop.customers"},
+            "primaryKey": ["customer_id"],
+            "fields": [{"name": "customer_id", "datatype": "string"}],
+        },
+    )
+    doc = _with(COUNTED, [{"name": "minApps", **NUMBER}]) | {"scope": {"dataset": "customers"}}
+    with pytest.raises(ModelError, match="body language does not match"):
+        catalog.create_segment("N1", doc)

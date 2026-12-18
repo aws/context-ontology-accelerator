@@ -24,6 +24,12 @@ import pytest
 pytestmark = pytest.mark.unit
 
 
+def _started(transitions: list[str]) -> bool:
+    """The worker's start, recorded as the running transition it writes."""
+    transitions.append("running")
+    return True
+
+
 def _run(monkeypatch, *, wait_spy):
     """Drive the worker with all I/O collaborators mocked; return the ordered
     list of ingest-job states the worker wrote."""
@@ -37,6 +43,7 @@ def _run(monkeypatch, *, wait_spy):
         transitions.append(getattr(state, "value", state))
 
     monkeypatch.setattr(mod.dynamo_store, "update_ingest_job", _update_ingest_job)
+    monkeypatch.setattr(mod.dynamo_store, "start_ingest_job", lambda job_id, namespace=None: _started(transitions))
     monkeypatch.setattr(
         mod.dynamo_store,
         "get_ontology_registry",
@@ -72,6 +79,7 @@ def _run(monkeypatch, *, wait_spy):
         title="My Ontology",
         ontology_type="user_created",
         namespace="ns-a",
+        stub_owner="j-1",
     )
     return transitions
 
@@ -106,6 +114,7 @@ def test_worker_enters_wait_only_after_embeddings_sync(monkeypatch):
 
     with (
         patch.object(mod.dynamo_store, "update_ingest_job", _update_ingest_job),
+        patch.object(mod.dynamo_store, "start_ingest_job", lambda job_id, namespace=None: _started(transitions)),
         patch.object(mod.dynamo_store, "get_ontology_registry", lambda ns, oid: {}),
         patch("boto3.client", lambda *a, **k: s3),
         patch.object(mod, "_stores", lambda ns: (MagicMock(), MagicMock())),
@@ -124,6 +133,7 @@ def test_worker_enters_wait_only_after_embeddings_sync(monkeypatch):
             title="My Ontology",
             ontology_type="user_created",
             namespace="ns-a",
+            stub_owner="j-1",
         )
 
     # At the instant the wait fired, the last recorded state was embeddings_sync
@@ -151,7 +161,8 @@ def test_worker_reports_validation_failures_to_the_author(monkeypatch):
     s3.get_object.return_value = {"ContentLength": 8, "Body": MagicMock(read=lambda: b"@prefix ex: <http://ex/> .")}
     with (
         patch.object(mod.dynamo_store, "update_ingest_job", _update_ingest_job),
-        patch.object(mod, "_fail_ingest_stub", lambda ns, oid, msg: stub_failures.append(msg)),
+        patch.object(mod.dynamo_store, "start_ingest_job", lambda job_id, namespace=None: True),
+        patch.object(mod, "_fail_ingest_stub", lambda ns, oid, msg, owner: stub_failures.append(msg)),
         patch("boto3.client", lambda *a, **k: s3),
         patch.object(mod, "_stores", lambda ns: (MagicMock(), MagicMock())),
         patch.object(ingest_mod, "ingest_ontology", _reject),
@@ -164,6 +175,7 @@ def test_worker_reports_validation_failures_to_the_author(monkeypatch):
             title="My Ontology",
             ontology_type="user_created",
             namespace="ns-a",
+            stub_owner="j-1",
         )
     assert errors == ['Validation failed: Class http://ex/A: No data source named "g"']
     assert stub_failures == errors

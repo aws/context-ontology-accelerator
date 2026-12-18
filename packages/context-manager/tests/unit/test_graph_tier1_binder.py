@@ -81,24 +81,24 @@ class TestParaphrases:
     @pytest.mark.parametrize(
         "question",
         [
-            "Count households whose YouTube app affinity score is greater than 0.8",
-            "households with youtube over 0.8, how many",
-            "How many households have a YouTube affinity more than 0.8?",
+            "Count housemates whose YouTube app affinity score is greater than 0.8",
+            "housemates with youtube over 0.8, how many",
+            "How many housemates have a YouTube affinity more than 0.8?",
         ],
     )
     def test_a_paraphrase_binds_to_the_same_call(self, question):
         assert _wire(_bound(question).call) == SINGLE
 
     def test_at_least_binds_the_segment_that_declares_at_least(self):
-        call = _bound("How many households have YouTube at least 0.8?").call
+        call = _bound("How many housemates have YouTube at least 0.8?").call
         assert call["segments"] == [
             {"segment": "appAffinityAtLeast", "params": {"app": ID + "app/youtube", "minScore": 0.8}}
         ]
 
-    def test_which_households_is_a_members_read(self):
-        call = _bound("Which households have YouTube above 0.8?").call
+    def test_which_housemates_is_a_members_read(self):
+        call = _bound("Which housemates have YouTube above 0.8?").call
         assert _wire(call) == {
-            "entity": "household",
+            "entity": "housemate",
             "segments": SINGLE["segments"],
             "read": "members",
             "maxMembers": 100,
@@ -106,9 +106,9 @@ class TestParaphrases:
 
     def test_a_members_question_asks_for_a_bounded_member_list(self):
         """A members read without maxMembers is always refused by the route's shape check."""
-        call = _wire(_bound("Which households have a YouTube app affinity above 0.8?").call)
+        call = _wire(_bound("Which housemates have a YouTube app affinity above 0.8?").call)
         assert call == {
-            "entity": "household",
+            "entity": "housemate",
             "segments": [_condition("app", "youtube", 0.8)],
             "read": "members",
             "maxMembers": 100,
@@ -116,57 +116,57 @@ class TestParaphrases:
 
     def test_a_leading_decimal_threshold_keeps_its_point(self):
         """'above .8' is 0.8, not 8."""
-        assert _wire(_bound("How many households have a YouTube app affinity above .8?").call) == SINGLE
+        assert _wire(_bound("How many housemates have a YouTube app affinity above .8?").call) == SINGLE
 
     def test_a_repeated_dimension_declines(self):
         """groupBy [dma, dma] is a call the route refuses."""
-        _declined("By DMA, by DMA, how many households have YouTube above 0.5?")
+        _declined("By DMA, by DMA, how many housemates have YouTube above 0.5?")
 
     def test_nine_typed_conditions_bind_and_are_left_to_the_routes_typed_refusal(self):
-        question = "How many households have " + " and ".join(f"YouTube above 0.{n}" for n in range(1, 10)) + "?"
+        question = "How many housemates have " + " and ".join(f"YouTube above 0.{n}" for n in range(1, 10)) + "?"
         call = _bound(question).call
         assert len(call["segments"]) == 9
 
     def test_a_graph_label_binds_like_the_local_name(self):
         index = LabelIndex.from_rows(CATALOG.segments, {"appAffinity": [(ID + "app/yt", "YouTube")]})
-        call = _bound("How many households have YouTube above 0.8?", index).call
+        call = _bound("How many housemates have YouTube above 0.8?", index).call
         assert call["segments"][0]["params"]["app"] == ID + "app/yt"
 
 
 class TestDeclines:
     def test_an_unknown_value_declines_with_the_segments_its_class_word_names(self):
-        decline = _declined("How many households have a TikTok app affinity above 0.8?")
+        decline = _declined("How many housemates have a TikTok app affinity above 0.8?")
         assert "tiktok" in decline.reason
         assert {s.name for s in decline.recognised} == {"appAffinity", "appAffinityAtLeast"}
 
     def test_a_value_two_classes_claim_declines_without_a_class_word(self):
         rows = {**ROWS, "networkAffinity": [*ROWS["networkAffinity"], (ID + "network/sports", None)]}
         index = LabelIndex.from_rows(CATALOG.segments, rows)
-        decline = _declined("How many households have sports above 0.5?", index)
+        decline = _declined("How many housemates have sports above 0.5?", index)
         assert "ambiguous" in decline.reason
         assert {s.name for s in decline.recognised} == {"genreAffinity", "networkAffinity"}
-        call = _bound("How many households have a sports genre affinity above 0.5?", index).call
+        call = _bound("How many housemates have a sports genre affinity above 0.5?", index).call
         assert call["segments"] == [_condition("genre", "sports", 0.5)]
 
     def test_a_comparison_the_segment_does_not_declare_declines(self):
-        decline = _declined("How many households have a ChatGPT ad affinity at least 0.5?")
+        decline = _declined("How many housemates have a ChatGPT ad affinity at least 0.5?")
         assert "'>='" in decline.reason and "brandAffinity" in decline.reason
         assert [s.name for s in decline.recognised] == ["brandAffinity"]
 
     @pytest.mark.parametrize("threshold", ["1.5", "-0.2", "80"])
     def test_a_threshold_outside_the_declared_bounds_declines(self, threshold):
-        decline = _declined(f"How many households have YouTube above {threshold}?")
+        decline = _declined(f"How many housemates have YouTube above {threshold}?")
         assert "outside" in decline.reason and threshold in decline.reason
 
     def test_mixed_and_or_declines(self):
         decline = _declined(
-            "How many households have YouTube above 0.8 and YouTube TV above 0.8 or a sports genre affinity above 0.9?"
+            "How many housemates have YouTube above 0.8 and YouTube TV above 0.8 or a sports genre affinity above 0.9?"
         )
         assert "AND and OR" in decline.reason
 
     @pytest.mark.parametrize(
         "question",
-        ["How many households without YouTube above 0.8?", "How many households have not YouTube above 0.8?"],
+        ["How many housemates without YouTube above 0.8?", "How many housemates have not YouTube above 0.8?"],
     )
     def test_an_exclusion_without_an_included_segment_declines(self, question):
         assert "exclusion" in _declined(question).reason
@@ -176,21 +176,21 @@ class TestDeclines:
         [
             pytest.param(
                 "exclusion",
-                "How many households have YouTube above 0.8 or not YouTube TV above 0.8?",
+                "How many housemates have YouTube above 0.8 or not YouTube TV above 0.8?",
                 id="an_exclusion_under_or_declines",
             ),
             # A bare value takes its segment's default (test_graph_tier1_bare_value_default), except with 'or'.
             pytest.param(
                 "threshold",
-                "How many households have YouTube or sports?",
+                "How many housemates have YouTube or sports?",
                 id="a_value_without_a_threshold_declines_under_or",
             ),
             pytest.param(
-                "0.8", "How many households have YouTube 0.8?", id="a_threshold_without_a_comparison_declines"
+                "0.8", "How many housemates have YouTube 0.8?", id="a_threshold_without_a_comparison_declines"
             ),
             pytest.param(
                 "intent",
-                "Households with YouTube above 0.8",
+                "Housemates with YouTube above 0.8",
                 id="a_question_without_a_count_or_members_intent_declines",
             ),
         ],
@@ -199,12 +199,12 @@ class TestDeclines:
         assert expected_text in _declined(expected).reason
 
     def test_an_unknown_dimension_declines(self):
-        decline = _declined("By region, how many households have YouTube above 0.8?")
+        decline = _declined("By region, how many housemates have YouTube above 0.8?")
         assert "region" in decline.reason
         assert "appAffinity" in [s.name for s in decline.recognised]
 
     @pytest.mark.parametrize(
-        "question", ["How many households have YouTube above 0.8%?", "How many households (YouTube above 0.8)?"]
+        "question", ["How many housemates have YouTube above 0.8%?", "How many housemates (YouTube above 0.8)?"]
     )
     def test_an_unread_symbol_declines(self, question):
         assert _declined(question).reason

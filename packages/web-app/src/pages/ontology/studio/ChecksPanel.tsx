@@ -5,22 +5,21 @@
  * The Checks tab of the Ontology designer: the structural findings of
  * the revision on screen, grouped by kind with the errors first, what
  * structured queries cannot answer in it, and its comparison with the data
- * outside the draft, fetched again for every revision. Each is a section that
- * says how many findings it holds. **Run full validation** starts the
+ * outside the draft, fetched again for every revision. A line under the
+ * heading counts the lines of all of them by severity, and each is a section
+ * whose header counts its own. **Run full validation** starts the
  * proposal's validate job, which reads the draft too, and polls it.
  */
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import Alert from "@cloudscape-design/components/alert";
-import Badge from "@cloudscape-design/components/badge";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import ExpandableSection from "@cloudscape-design/components/expandable-section";
 import Link from "@cloudscape-design/components/link";
+import Popover from "@cloudscape-design/components/popover";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import Spinner from "@cloudscape-design/components/spinner";
-import StatusIndicator, {
-  type StatusIndicatorProps,
-} from "@cloudscape-design/components/status-indicator";
+import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import type { ApiClient } from "@components/ApiClientProvider";
 import type { AppMessage } from "../../../i18n/appMessages";
 import {
@@ -34,18 +33,24 @@ import {
   type StudioDataChecks,
   type StudioFinding,
   type StudioFindingSeverity,
+  type StudioRuleFinding,
+  type StudioRuleGroup,
+  type StudioRulesCheck,
   type StudioStructuredCheck,
   type StudioStructuredGroup,
   type StudioStructuredTerm,
 } from "../../../services/studio";
 import { useAppI18n, type AppTranslate } from "../../../i18n/LocaleProvider";
 import { hiddenMetricsText } from "../versions/versions-helpers";
+import { validationStartFailure } from "../induce/helpers";
 import { errorMessage, iriTail } from "./studio-helpers";
+import { StructuredQueriesInfo } from "./StructuredQueriesInfo";
 import {
   errorSentence,
   findingMessage,
   studioMessageText,
 } from "./studio-messages";
+import "./studio.css";
 
 /** How often a running validation job is polled. */
 export const VALIDATION_POLL_MS = 2000;
@@ -59,24 +64,32 @@ const ASKED_FINDINGS = 10;
 /** The terms each structured-query finding links to. */
 const SHOWN_TERMS = 20;
 
-const STATUS: Record<StudioFindingSeverity, StatusIndicatorProps.Type> = {
-  error: "error",
-  warning: "warning",
-  info: "info",
+/** What a line of the panel says, shown by the colour of its icon. */
+type LineType = StudioFindingSeverity | "success";
+
+/** The name of each line's icon, for a screen reader: only the icon is coloured. */
+const LINE_TYPE_NAMES: Record<LineType, AppMessage> = {
+  error: "Error",
+  warning: "Warning",
+  info: "Info",
+  success: "Success",
 };
 
-/** The section of each kind of finding (the engine's `code`), with its count. */
+/** How many lines of each severity the panel, or one of its sections, shows. */
+export type SeverityCounts = Record<StudioFindingSeverity, number>;
+
+/** The section of each kind of finding (the engine's `code`), with its counts by severity. */
 const GROUP_TITLES: Readonly<Record<string, AppMessage>> = {
-  DANGLING_DOMAIN: "Unknown domains ({count})",
-  DANGLING_RANGE: "Unknown ranges ({count})",
-  DATATYPE_RANGE_NOT_DATATYPE: "Classes used as datatypes ({count})",
-  SUBCLASS_CYCLE: "Subclass cycles ({count})",
-  MISSING_LABEL: "Missing labels ({count})",
-  DUPLICATE_LABEL: "Shared labels ({count})",
-  ISOLATED_CLASS: "Unconnected classes ({count})",
+  DANGLING_DOMAIN: "Unknown domains ({findings})",
+  DANGLING_RANGE: "Unknown ranges ({findings})",
+  DATATYPE_RANGE_NOT_DATATYPE: "Classes used as datatypes ({findings})",
+  SUBCLASS_CYCLE: "Subclass cycles ({findings})",
+  MISSING_LABEL: "Missing labels ({findings})",
+  DUPLICATE_LABEL: "Shared labels ({findings})",
+  ISOLATED_CLASS: "Unconnected classes ({findings})",
 };
 /** A kind of finding this panel does not know. */
-const OTHER_FINDINGS: AppMessage = "Other findings ({count})";
+const OTHER_FINDINGS: AppMessage = "Other findings ({findings})";
 
 /** The findings of one kind, worst first. */
 export interface FindingGroup {
@@ -107,32 +120,94 @@ export function groupFindings(findings: StudioFinding[]): FindingGroup[] {
   return [...all.filter((g) => g.hasError), ...all.filter((g) => !g.hasError)];
 }
 
-/** A group's section title, with its count. */
+function sumCounts(parts: SeverityCounts[]): SeverityCounts {
+  return parts.reduce(
+    (sum, part) => ({
+      error: sum.error + part.error,
+      warning: sum.warning + part.warning,
+      info: sum.info + part.info,
+    }),
+    { error: 0, warning: 0, info: 0 },
+  );
+}
+
+/** One severity's count: "1 error", "2 warnings", "3 info". */
+function severityCount(
+  severity: StudioFindingSeverity,
+  count: number,
+  t: AppTranslate,
+): string {
+  switch (severity) {
+    case "error":
+      return t(count === 1 ? "{count} error" : "{count} errors", { count });
+    case "warning":
+      return t(count === 1 ? "{count} warning" : "{count} warnings", {
+        count,
+      });
+    default:
+      return t("{count} info", { count });
+  }
+}
+
+/**
+ * The counts as a list, errors first: every severity ("0 errors, 3 warnings,
+ * 2 info"), or with `nonZero` only those a section holds ("1 warning, 2
+ * info"), empty when it holds none.
+ */
+function countsText(
+  counts: SeverityCounts,
+  t: AppTranslate,
+  nonZero = false,
+): string {
+  const severities: StudioFindingSeverity[] = ["error", "warning", "info"];
+  return joinList(
+    severities
+      .filter((s) => !nonZero || counts[s] > 0)
+      .map((s) => severityCount(s, counts[s], t)),
+    t,
+  );
+}
+
+/** A list joined as the reader's language joins it, empty when it has no item. */
+function joinList(items: string[], t: AppTranslate): string {
+  const [first = "", ...rest] = items;
+  return rest.reduce((joined, item) => joinItem(joined, item, t), first);
+}
+
+/** Two items of a list joined as the reader's language joins them. */
+function joinItem(items: string, item: string, t: AppTranslate): string {
+  return t("{items}, {item}", { items, item });
+}
+
+/** A group's section title, with its counts by severity. */
 function groupTitle(group: FindingGroup, t: AppTranslate): string {
+  const counts: SeverityCounts = { error: 0, warning: 0, info: 0 };
+  for (const f of group.findings) counts[f.severity]++;
   return t(GROUP_TITLES[group.code] ?? OTHER_FINDINGS, {
-    count: group.findings.length,
+    findings: countsText(counts, t, true),
   });
 }
 
 /**
- * A line of the panel, after its status icon. StatusIndicator lets its text
- * break between any two letters (`word-break: break-all`), so a sentence
- * wrapped inside its words; this text wraps between words, and breaks a word
- * only when it is longer than the line (a long IRI).
+ * A line of the panel: its status icon, the only coloured part, then its
+ * text. The text wraps between words, and breaks a word only when it is
+ * longer than the line (a long IRI).
  */
 function StatusLine({
   type,
   children,
 }: {
-  type: StatusIndicatorProps.Type;
+  type: LineType;
   children: React.ReactNode;
 }) {
+  const { t } = useAppI18n();
   return (
-    <StatusIndicator type={type}>
+    <div className="coa-status-line">
+      <StatusIndicator type={type} iconAriaLabel={t(LINE_TYPE_NAMES[type])} />
       <span style={{ wordBreak: "normal", overflowWrap: "anywhere" }}>
         {children}
       </span>
-    </StatusIndicator>
+    </div>
   );
 }
 
@@ -178,7 +253,7 @@ function Finding({
   const { t } = useAppI18n();
   return (
     <SpaceBetween size="xxs">
-      <StatusLine type={STATUS[finding.severity]}>
+      <StatusLine type={finding.severity}>
         {studioMessageText(t, findingMessage(finding), finding.message)}
       </StatusLine>
       <SpaceBetween direction="horizontal" size="xs">
@@ -217,7 +292,7 @@ function StructuredFinding({
   detail,
   onOpenTerm,
 }: {
-  type: StatusIndicatorProps.Type;
+  type: LineType;
   text: string;
   group: StudioStructuredGroup;
   /** What to show after a term's label, such as its table name. */
@@ -265,21 +340,89 @@ function StructuredFinding({
   );
 }
 
-/** How many findings the structured-query section lists, as its title counts them. */
-export function structuredFindingCount(
+/**
+ * The lines the structured-query section lists, by severity, as its icons
+ * show them: the version the draft was built on could not be read, the draft
+ * maps no table, and each kind of term it lists.
+ */
+export function structuredCounts(
   structured: StudioStructuredCheck,
-): number {
-  const groups = [
-    structured.removedMappedClasses ?? NO_TERMS,
-    structured.removedMappedProperties ?? NO_TERMS,
-    structured.unmappedProperties,
-    structured.multiTableClasses,
-    structured.unmappedClasses,
-    structured.labelDiffers,
+): SeverityCounts {
+  const warnings = [
+    structured.error,
+    structured.mapsNoTable,
+    (structured.removedMappedClasses ?? NO_TERMS).count,
+    (structured.removedMappedProperties ?? NO_TERMS).count,
+    structured.unmappedProperties.count,
+    structured.multiTableClasses.count,
   ];
-  return (
-    (structured.mapsNoTable ? 1 : 0) + groups.filter((g) => g.count > 0).length
-  );
+  const info = [
+    structured.unmappedClasses.count,
+    structured.labelDiffers.count,
+  ];
+  return {
+    error: 0,
+    warning: warnings.filter(Boolean).length,
+    info: info.filter(Boolean).length,
+  };
+}
+
+/**
+ * The lines the data sections list, by severity, as their icons show them:
+ * each problem line is an error (the missing tables, the missing columns,
+ * and the governed metrics that would break, one line however many and
+ * whether or not the caller may see them), and a section that could not be
+ * checked is a warning.
+ */
+export function dataCounts({
+  tables,
+  metrics,
+}: StudioDataChecks): SeverityCounts {
+  const missing = [tables.missing?.length, tables.missingColumns?.length];
+  const breaking =
+    (metrics.breaking ?? []).length > 0 || metrics.hidden ? 1 : 0;
+  return {
+    error:
+      (tables.error ? 0 : missing.filter(Boolean).length) +
+      (metrics.error ? 0 : breaking),
+    warning: [tables.error, metrics.error].filter(Boolean).length,
+    info: 0,
+  };
+}
+
+/**
+ * The lines the rules section lists, by severity, as its icons show them: a
+ * warning for each kind of rule it lists, however many rules, or for the
+ * section when the rules could not be checked.
+ */
+export function rulesCounts(rules: StudioRulesCheck): SeverityCounts {
+  const groups = [rules.removed, rules.renamed, rules.datatypes];
+  return {
+    error: 0,
+    warning: rules.error ? 1 : groups.filter((g) => (g?.count ?? 0) > 0).length,
+    info: 0,
+  };
+}
+
+/** The lines of every section of the checks, by severity; the full validation is not one of them. */
+function checkCounts(checks: StudioChecks): SeverityCounts {
+  return sumCounts([
+    checks.instant.counts,
+    dataCounts(checks.data),
+    ...(checks.structured ? [structuredCounts(checks.structured)] : []),
+    ...(checks.rules ? [rulesCounts(checks.rules)] : []),
+  ]);
+}
+
+/** A section's header: its title, with its counts by severity when it holds a finding. */
+function sectionTitle(
+  title: AppMessage,
+  withFindings: AppMessage,
+  counts: SeverityCounts,
+  t: AppTranslate,
+): string {
+  const findings = countsText(counts, t, true);
+  return findings ? t(withFindings, { findings }) : t(title);
 }
 
 /** What structured queries (Ontop and NL-to-SQL) cannot answer in the draft. */
@@ -474,16 +617,154 @@ function DataSections({ data }: { data: StudioDataChecks }) {
         ) : breaking.length === 0 ? (
           <StatusLine type="error">{hiddenMetricsText(t)}</StatusLine>
         ) : (
-          breaking.map((m) => (
-            <StatusLine key={m.metricId} type="error">
-              {t("{metric} needs {class}", {
-                metric: m.name || m.metricId,
-                class: iriTail(m.missingClassIri),
-              })}
-            </StatusLine>
-          ))
+          // One line, as for a caller who may not see them: the counts of
+          // the tab then read the same to everyone.
+          <StatusLine type="error">
+            {t("These governed metrics would break: {metrics}", {
+              metrics: joinList(
+                breaking.map((m) =>
+                  t("{metric} (needs {class})", {
+                    metric: m.name || m.metricId,
+                    class: iriTail(m.missingClassIri),
+                  }),
+                ),
+                t,
+              ),
+            })}
+          </StatusLine>
         )}
       </SpaceBetween>
+    </SpaceBetween>
+  );
+}
+
+const NO_RULES: StudioRuleGroup = { count: 0, rules: [] };
+
+/** One kind of rule the draft no longer matches: its sentence, then its first rules with what each names. */
+function RuleFinding({
+  text,
+  group,
+  detail,
+}: {
+  text: string;
+  group: StudioRuleGroup;
+  detail: (rule: StudioRuleFinding) => string;
+}) {
+  const { t } = useAppI18n();
+  const shown = group.rules.slice(0, SHOWN_TERMS);
+  return (
+    <SpaceBetween size="xxs">
+      <StatusLine type="warning">{text}</StatusLine>
+      <SpaceBetween direction="horizontal" size="xs">
+        {shown.map((rule) => (
+          <Box key={rule.ruleId} variant="small">
+            {t("{label} ({name})", { label: rule.name, name: detail(rule) })}
+          </Box>
+        ))}
+        {group.count > shown.length && (
+          <Box variant="small" color="text-body-secondary">
+            {t("and {count} more", { count: group.count - shown.length })}
+          </Box>
+        )}
+      </SpaceBetween>
+    </SpaceBetween>
+  );
+}
+
+/** The Active rules of Governance > Rules that the draft no longer matches. */
+function RulesSection({ rules }: { rules: StudioRulesCheck }) {
+  const { t } = useAppI18n();
+  if (rules.error)
+    return (
+      <SectionError
+        error={studioMessageText(
+          t,
+          errorSentence(rules.errorCode),
+          rules.error,
+        )}
+      />
+    );
+  const removed = rules.removed ?? NO_RULES;
+  const renamed = rules.renamed ?? NO_RULES;
+  const datatypes = rules.datatypes ?? NO_RULES;
+  if (!rules.active)
+    return (
+      <Box color="text-body-secondary">
+        {t("No rule is Active in this namespace.")}
+      </Box>
+    );
+  if (removed.count + renamed.count + datatypes.count === 0)
+    return (
+      <StatusLine type="success">
+        {t(
+          "The Active rules name only terms this draft keeps, with their datatypes.",
+        )}
+      </StatusLine>
+    );
+  return (
+    <SpaceBetween size="s">
+      {removed.count > 0 && (
+        <RuleFinding
+          text={t(
+            removed.count === 1
+              ? "{count} rule names terms this draft removed"
+              : "{count} rules name terms this draft removed",
+            { count: removed.count },
+          )}
+          group={removed}
+          detail={(rule) =>
+            joinList(
+              (rule.terms ?? []).map((term) => term.label || iriTail(term.iri)),
+              t,
+            )
+          }
+        />
+      )}
+      {renamed.count > 0 && (
+        <RuleFinding
+          text={t(
+            renamed.count === 1
+              ? "{count} rule names terms this draft renamed or merged"
+              : "{count} rules name terms this draft renamed or merged",
+            { count: renamed.count },
+          )}
+          group={renamed}
+          detail={(rule) =>
+            joinList(
+              (rule.terms ?? []).map((term) =>
+                t("{old} is now {new}", {
+                  old: iriTail(term.iri),
+                  new: iriTail(term.newIri ?? ""),
+                }),
+              ),
+              t,
+            )
+          }
+        />
+      )}
+      {datatypes.count > 0 && (
+        <RuleFinding
+          text={t(
+            datatypes.count === 1
+              ? "{count} rule checks a datatype other than its attribute's range"
+              : "{count} rules check a datatype other than their attribute's range",
+            { count: datatypes.count },
+          )}
+          group={datatypes}
+          detail={(rule) =>
+            joinList(
+              (rule.attributes ?? []).map((attribute) =>
+                t("{attribute} is {range}, the rule checks {datatype}", {
+                  attribute: attribute.label || iriTail(attribute.iri),
+                  range: iriTail(attribute.range),
+                  datatype: iriTail(attribute.datatype),
+                }),
+              ),
+              t,
+            )
+          }
+        />
+      )}
     </SpaceBetween>
   );
 }
@@ -511,6 +792,7 @@ function FullValidation({
   const [startedAt, setStartedAt] = useState<number | null>(null);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
   const [failedPolls, setFailedPolls] = useState(0);
   const mounted = useRef(true);
   useEffect(() => {
@@ -554,6 +836,7 @@ function FullValidation({
   async function start() {
     setStarting(true);
     setError(null);
+    setBusy(null);
     // The new run replaces the last one: a job given up on is not read again.
     setJob(null);
     setFailedPolls(0);
@@ -564,7 +847,12 @@ function FullValidation({
         setStartedAt(revision);
       }
     } catch (e) {
-      if (mounted.current) setError(errorMessage(e, t));
+      if (mounted.current) {
+        // A start the service refused (429) is "try again", not a failure.
+        const failure = validationStartFailure(e, false, t);
+        if (failure.busy !== null) setBusy(failure.busy);
+        else setError(errorMessage(e, t));
+      }
     } finally {
       if (mounted.current) setStarting(false);
     }
@@ -576,14 +864,44 @@ function FullValidation({
   const disabledReason = closedReason ?? deniedReason;
   return (
     <SpaceBetween size="xs">
-      <Button
-        loading={starting || polling}
-        disabled={starting || polling || disabledReason !== undefined}
-        disabledReason={disabledReason}
-        onClick={() => void start()}
-      >
-        {t("Run full validation")}
-      </Button>
+      <SpaceBetween direction="horizontal" size="xs" alignItems="center">
+        <Button
+          loading={starting || polling}
+          disabled={starting || polling || disabledReason !== undefined}
+          disabledReason={disabledReason}
+          onClick={() => void start()}
+        >
+          {t("Run full validation")}
+        </Button>
+        <Popover
+          triggerType="custom"
+          size="large"
+          dismissButton={false}
+          content={
+            <Box variant="p">
+              {t(
+                "Checks logical consistency (HermiT), subclass cycles, disconnected classes and missing labels, among other things. It reports problems but doesn't block Accept. Takes a few seconds. The OoPS! scan runs only when an endpoint is configured, and then sends the draft to that service.",
+              )}
+            </Box>
+          }
+        >
+          <Button
+            variant="inline-icon"
+            iconName="status-info"
+            ariaLabel={t("About full validation")}
+          />
+        </Popover>
+      </SpaceBetween>
+      {busy && (
+        <Alert
+          type="warning"
+          header={t("Validation not started")}
+          dismissible
+          onDismiss={() => setBusy(null)}
+        >
+          {busy}
+        </Alert>
+      )}
       {error && (
         <Alert
           type="error"
@@ -614,10 +932,17 @@ function FullValidation({
               : t("The validation found problems.")}
           </StatusLine>
           {findings.map((f, n) => (
-            <StatusLine key={n} type={STATUS[f.severity]}>
+            <StatusLine key={n} type={f.severity}>
               <code>{f.code}</code> {f.message}
             </StatusLine>
           ))}
+          {/* The designer sends no shapes, and without shapes the engine runs
+              no SHACL check at all; given some, it checks the draft. */}
+          {!findings.some((f) => f.validator === "shacl") && (
+            <StatusLine type="info">
+              {t("SHACL rules: not checked (no rules were given to this run)")}
+            </StatusLine>
+          )}
         </SpaceBetween>
       )}
     </SpaceBetween>
@@ -684,7 +1009,6 @@ export function ChecksPanel({
   );
 
   const findings = checks?.instant.findings ?? [];
-  const counts = checks?.instant.counts;
   return (
     <SpaceBetween size="m">
       <Box color="text-body-secondary">
@@ -713,24 +1037,9 @@ export function ChecksPanel({
       </SpaceBetween>
       {error && <Alert type="error">{error}</Alert>}
       {!checks && loading && <Spinner />}
-      {checks && counts && (
+      {checks && (
         <SpaceBetween size="m">
-          <SpaceBetween direction="horizontal" size="xs">
-            <Badge color={counts.error ? "red" : "grey"}>
-              {t(counts.error === 1 ? "{count} error" : "{count} errors", {
-                count: counts.error,
-              })}
-            </Badge>
-            <Badge color={counts.warning ? "blue" : "grey"}>
-              {t(
-                counts.warning === 1 ? "{count} warning" : "{count} warnings",
-                { count: counts.warning },
-              )}
-            </Badge>
-            <Badge color="grey">
-              {t("{count} info", { count: counts.info })}
-            </Badge>
-          </SpaceBetween>
+          <Box>{countsText(checkCounts(checks), t)}</Box>
           {findings.length === 0 ? (
             <StatusLine type="success">
               {t("No structural problem found.")}
@@ -786,9 +1095,13 @@ export function ChecksPanel({
           )}
           {checks.structured && (
             <ExpandableSection
-              headerText={t("Structured queries ({count})", {
-                count: structuredFindingCount(checks.structured),
-              })}
+              headerText={sectionTitle(
+                "Structured queries",
+                "Structured queries ({findings})",
+                structuredCounts(checks.structured),
+                t,
+              )}
+              headerActions={<StructuredQueriesInfo />}
               defaultExpanded
             >
               <StructuredSection
@@ -798,11 +1111,29 @@ export function ChecksPanel({
             </ExpandableSection>
           )}
           <ExpandableSection
-            headerText={t("Compared with the data")}
+            headerText={sectionTitle(
+              "Compared with the data",
+              "Compared with the data ({findings})",
+              dataCounts(checks.data),
+              t,
+            )}
             defaultExpanded
           >
             <DataSections data={checks.data} />
           </ExpandableSection>
+          {checks.rules && (
+            <ExpandableSection
+              headerText={sectionTitle(
+                "Rules",
+                "Rules ({findings})",
+                rulesCounts(checks.rules),
+                t,
+              )}
+              defaultExpanded
+            >
+              <RulesSection rules={checks.rules} />
+            </ExpandableSection>
+          )}
         </SpaceBetween>
       )}
       <ExpandableSection headerText={t("Full validation")}>

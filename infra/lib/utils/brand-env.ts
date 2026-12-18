@@ -8,6 +8,13 @@ import { IConstruct } from "constructs";
 
 import { resolveContext } from "../context";
 
+const SKIP_BRAND_ENV_METADATA = "scl:skip-brand-env";
+
+/** Exclude a Lambda that cannot accept environment variables, such as Lambda@Edge. */
+export function excludeFromBrandEnv(fn: lambda.IFunction): void {
+  fn.node.addMetadata(SKIP_BRAND_ENV_METADATA, true);
+}
+
 /**
  * Data-plane brand tokens for the runtime. They are static by design (see the
  * BRAND block in libs/ts-shared/src/constants.ts). Injecting them lets the
@@ -33,14 +40,24 @@ export function brandEnv(node: IConstruct["node"]): Record<string, string> {
  */
 export class BrandEnvAspect implements IAspect {
   public visit(construct: IConstruct): void {
-    const target =
-      construct instanceof lambda.Function ||
-      construct instanceof ecs.ContainerDefinition
-        ? construct
-        : undefined;
-    if (!target) return;
-    for (const [k, v] of Object.entries(brandEnv(target.node))) {
-      target.addEnvironment(k, v);
+    if (construct instanceof lambda.Function) {
+      if (
+        construct.node.metadata.some(
+          ({ type, data }) =>
+            type === SKIP_BRAND_ENV_METADATA && data === true,
+        )
+      ) {
+        return;
+      }
+      for (const [k, v] of Object.entries(brandEnv(construct.node))) {
+        construct.addEnvironment(k, v);
+      }
+      return;
+    }
+    if (construct instanceof ecs.ContainerDefinition) {
+      for (const [k, v] of Object.entries(brandEnv(construct.node))) {
+        construct.addEnvironment(k, v);
+      }
     }
   }
 }

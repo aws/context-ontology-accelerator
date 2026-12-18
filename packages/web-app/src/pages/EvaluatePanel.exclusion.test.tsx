@@ -74,7 +74,7 @@ const exclude = (wrapper: ReturnType<typeof createWrapper>, testId: string) => {
   box.findNativeInput().click();
 };
 
-/** Sports interest (H1, H2), then households watching since 2026-03-01 (H1, H3, H4). */
+/** Sports interest (H1, H2), then housemates watching since 2026-03-01 (H1, H3, H4). */
 async function interestAndSince(wrapper: ReturnType<typeof createWrapper>) {
   select(wrapper, "evaluate-segment", "interested_in");
   await userEvent.click(screen.getByRole("button", { name: "Add condition" }));

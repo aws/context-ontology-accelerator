@@ -526,7 +526,9 @@ def commit(
         if also_ops:
             _transact([("Update", update), *also_ops])
         else:
-            dynamo_store._get_table().update_item(**update)
+            # A first designer message checks this row in a transaction (``chat_store``), which refuses a plain
+            # write to it meanwhile: the update is sent again, with its condition.
+            dynamo_store._retry_conflicts(dynamo_store._get_table().update_item, **update)
     except (ClientError, _TransactionRejected) as e:
         if isinstance(e, ClientError) and not _conditional_failed(e):
             raise
@@ -672,7 +674,9 @@ def _open_once(namespace: str, proposal_id: str, opened_by: str) -> StudioState 
         same_turtle = "#rid = :rid"
         values[":rid"] = item["revision_id"]
     try:
-        dynamo_store._get_table().update_item(
+        # Sent again while a transaction holds the row (a proposal's deletion deletes it in one).
+        dynamo_store._retry_conflicts(
+            dynamo_store._get_table().update_item,
             Key=_key(namespace, proposal_id),
             UpdateExpression="SET #st = :studio, #u = :now",
             ConditionExpression=f"attribute_not_exists(#st) AND #s IN (:p, :up, :af) AND {same_turtle}",

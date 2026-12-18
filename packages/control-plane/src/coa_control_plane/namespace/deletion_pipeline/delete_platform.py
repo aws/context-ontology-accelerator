@@ -18,7 +18,6 @@ from typing import Any
 
 import structlog
 from coa_common.dao import DynamoDBDAO
-from coa_control_plane_server.models.namespace_status import NamespaceStatus
 
 from coa_control_plane.namespace.cleanup import (
     delete_athena_workgroup,
@@ -27,6 +26,7 @@ from coa_control_plane.namespace.cleanup import (
     delete_smu_project,
     teardown_vkg_service,
 )
+from coa_control_plane.namespace.deletion_pipeline.ownership import owned_deleting_record
 
 logger = structlog.get_logger(__name__)
 
@@ -44,17 +44,15 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     """Step Functions task: platform-level namespace cleanup.
 
     Input: {"namespaceId": str}. The workgroup and DataZone project ids come
-    from the namespace record, which must be DELETING; ids in the input are ignored.
+    from the namespace record, which must be DELETING for this execution; ids in the
+    input are ignored.
     Output: {"namespaceId": str}
     """
     namespace_id = event["namespaceId"]
-    record = _get_ns_dao().get({"PK": f"NS#{namespace_id}", "SK": "METADATA"}, consistent_read=True)
+    record = owned_deleting_record(_get_ns_dao(), event)
     if record is None:
         logger.info("namespace_platform_cleanup_skipped_no_record", namespace_id=namespace_id)
         return {"namespaceId": namespace_id}
-    if record.get("status") != NamespaceStatus.DELETING:
-        # The delete API starts the execution just before it writes DELETING; the step's retry covers that window.
-        raise RuntimeError(f"namespace {namespace_id} is {record.get('status')}, not DELETING")
 
     teardown_vkg_service(namespace_id)
     delete_athena_workgroup(record.get("athenaWorkgroupName"))

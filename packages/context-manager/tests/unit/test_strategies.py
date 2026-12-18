@@ -326,6 +326,7 @@ class TestTopicBeamStrategy:
         assert kw["use_same_chunk_neighbors"] is True
         assert kw["use_entity_neighbors"] is True
         assert kw["use_adjacent_chunk_neighbors"] is True
+        assert kw["max_entities_per_topic"] == 6
 
     def test_filter_config_reaches_the_retriever_the_engine_and_the_seed_query(self):
         """TopicBeamSearch is passed as an instance, so the filter must reach it directly, and

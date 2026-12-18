@@ -66,8 +66,8 @@ from coa_metrics.osi_parser import yaml_error_message
 logger = structlog.get_logger(__name__)
 
 SCHEMA_PATH = Path(__file__).parent / "schemas/ossie-0.2.pinned.json"
-SCHEMA_SHA256 = "e1a1d9ad1cf2b33bc6b05a0d0d3a91b213e7ca034828a0bb76766bdb2e0b5ce1"
-VERSION = "0.2.0.dev0"
+SCHEMA_SHA256 = "3524706a740ee3f030eea27803ba7cbcd971d1b12c538fd66b55da0040e1f542"
+VERSION = "0.2.0"
 """The version the export writes and the pinned schema names."""
 IMPORTED_VERSIONS = "0.2.x"
 _IMPORTED_VERSION = re.compile(r"0\.2\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z][0-9A-Za-z.-]*|\.?[A-Za-z][0-9A-Za-z.]*)?")

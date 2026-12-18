@@ -233,7 +233,7 @@ def test_legacy_1_0_dialect_table_is_unchanged_on_purpose() -> None:
         for m in doc["metrics"]
         for d in m["expression"]["dialects"]
     )
-    assert Decimal("0") == Decimal(0) and FOREIGN["version"] == "0.2.0.dev0" and report["losses"]
+    assert Decimal("0") == Decimal(0) and FOREIGN["version"] == "0.2.0" and report["losses"]
 
 
 def test_a_dataset_written_for_a_fragment_table_must_not_repeat_a_name() -> None:

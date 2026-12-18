@@ -10,7 +10,8 @@ agent only proposes. Applying runs the selected ops again on the current revisio
 and writes a revision with ``source = "agent"``. The same DynamoDB transaction flips the row from
 ``pending`` to ``applied`` (``draft.commit``), so a change set is applied at most once and never after
 a discard. The row's ``summary`` and ``warnings`` lines also come as codes (``summary_messages`` and
-``warning_messages``), except in a row stored before the codes.
+``warning_messages``), except in a row stored before the codes. ``metrics_hidden`` says that the turn that
+proposed it hid the governed metrics; a request that hides them reads the rationale of no other (:func:`view`).
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from typing import Any
 
 from botocore.exceptions import ClientError
 
-from coa_ontology import dynamo_store
+from coa_ontology import dynamo_store, governed_visibility
 from coa_ontology.studio import changes, chat_store, graph_view
 from coa_ontology.studio import draft as store
 from coa_ontology.studio.iris import check_iri
@@ -89,8 +90,8 @@ def _now() -> str:
 
 
 def view(item: dict[str, Any]) -> dict[str, Any]:
-    """A change set row as the API shows it."""
-    return {
+    """A change set row as the API shows it, without the rationale when this request may not read it."""
+    shown = {
         "changeSetId": item["change_set_id"],
         "turnId": item.get("turn_id"),
         "status": item["status"],
@@ -112,6 +113,9 @@ def view(item: dict[str, Any]) -> dict[str, Any]:
         "discardedAt": item.get("discarded_at"),
         "stale": item.get("stale"),
     }
+    if governed_visibility.withheld(item.get("metrics_hidden")):
+        shown.update(rationale="", rationaleWithheld=True)
+    return shown
 
 
 def _item(namespace: str, proposal_id: str, change_set_id: str) -> dict[str, Any]:
@@ -168,6 +172,7 @@ def propose(
         "created_revision": state.revision,
         "created_by": author,
         "rationale": text,
+        "metrics_hidden": governed_visibility.hidden(),  # proposed on the turn's thread, which keeps its mark
         # Resolved like a revision's record: later ops may name an IRI an add op minted, and apply runs
         # the ops again on the current revision, where minting anew could pick another IRI.
         "ops": changes._resolved(ops, ctx.created),
@@ -412,7 +417,11 @@ def apply(
             warnings=list(ctx.warnings),
             summary_messages=list(ctx.summary_messages),
             warning_messages=list(ctx.warning_messages),
-            extra={"changeSetId": change_set_id, "opIndexes": indexes},
+            extra={
+                "changeSetId": change_set_id,
+                "opIndexes": indexes,
+                "rationaleMetricsHidden": item.get("metrics_hidden") is True,
+            },
             source="agent",
             rationale=item.get("rationale"),
             also=flip,

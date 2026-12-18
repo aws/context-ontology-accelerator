@@ -14,6 +14,8 @@ import pytest
 from coa_common.governed_model.entities import RdfIriIdentity
 from coa_metrics.api import evaluate_metrics
 
+from .refusal_words import ANY_REASON
+
 pytestmark = pytest.mark.unit
 
 A = {"segment": "credit_at_least", "params": {"floor": 5}, "expectedRevision": 3}
@@ -41,6 +43,7 @@ def test_with_neither_route_serving_groups_a_grouped_shape_is_refused() -> None:
         assert evaluate_metrics._shape_refusal(GROUPED) == {
             "status": "refused",
             "code": "unsupported_feature",
+            "message": ANY_REASON,
             "answerExecutions": 0,
         }
 
@@ -106,7 +109,7 @@ def test_a_sql_entity_keeps_r0_while_only_the_graph_route_serves_groups() -> Non
     assert (status, body["status"], body["code"], seen) == (200, "refused", "unsupported_feature", [])
 
 
-GRAPH_CLASS = "https://example.test/affinity/schema/Household"
+GRAPH_CLASS = "https://example.test/affinity/schema/Housemate"
 
 
 class _Catalog:
@@ -122,8 +125,8 @@ class _Catalog:
         return self._datasets
 
 
-RDF = SimpleNamespace(name="household", entity_id="E1", identity=RdfIriIdentity(GRAPH_CLASS, "member"))
-SQL_TWIN = SimpleNamespace(name="household", entity_id="E2", identity=SimpleNamespace(dataset="households"))
+RDF = SimpleNamespace(name="housemate", entity_id="E1", identity=RdfIriIdentity(GRAPH_CLASS, "member"))
+SQL_TWIN = SimpleNamespace(name="housemate", entity_id="E2", identity=SimpleNamespace(dataset="housemates"))
 GRAPH_DATASET = SimpleNamespace(source=SimpleNamespace(graph_class=GRAPH_CLASS, data_source_id="affinity_graph"))
 
 
@@ -137,10 +140,12 @@ GRAPH_DATASET = SimpleNamespace(source=SimpleNamespace(graph_class=GRAPH_CLASS, 
     ],
     ids=["registered-graph-route", "rdf-without-graph-dataset", "rdf-outside-a-lambda", "name-shared-with-sql"],
 )
-def test_the_groups_flag_follows_the_router_s_own_route(catalog: _Catalog, in_lambda: bool, graph_route: bool) -> None:
+def test_i1_the_groups_flag_follows_the_router_s_own_route(
+    catalog: _Catalog, in_lambda: bool, graph_route: bool
+) -> None:
     """Step 1 reads the route through the router's lookup, so they cannot disagree."""
     env = {"AWS_LAMBDA_FUNCTION_NAME": "metric-api"} if in_lambda else {}
-    request = {**GROUPED, "entity": "household"}
+    request = {**GROUPED, "entity": "housemate"}
     with (
         patch.dict("os.environ", env, clear=False),
         patch.object(evaluate_metrics, "GRAPH_SERVES_SEGMENT_GROUPS", True),
@@ -163,7 +168,7 @@ class _Counting(_Catalog):
         return super().datasets(namespace)
 
 
-def test_no_route_lookup_while_neither_route_serves_groups() -> None:
+def test_i1_nit_no_route_lookup_while_neither_route_serves_groups() -> None:
     """With both flags off, step 1 reads no datasets() before the shape check."""
     catalog = _Counting()
     with (  # D874G-1: both compilers now serve groups, so "neither route serves" is pinned, not assumed
@@ -171,8 +176,8 @@ def test_no_route_lookup_while_neither_route_serves_groups() -> None:
         patch.object(evaluate_metrics, "SQL_SERVES_SEGMENT_GROUPS", False),
         patch.object(evaluate_metrics, "GRAPH_SERVES_SEGMENT_GROUPS", False),
     ):
-        assert evaluate_metrics._route_serves_groups(catalog, "N1", {**GROUPED, "entity": "household"}, None) is False
+        assert evaluate_metrics._route_serves_groups(catalog, "N1", {**GROUPED, "entity": "housemate"}, None) is False
         assert catalog.dataset_reads == 0
         with patch.object(evaluate_metrics, "GRAPH_SERVES_SEGMENT_GROUPS", True):
-            assert evaluate_metrics._route_serves_groups(catalog, "N1", {**GROUPED, "entity": "household"}, None)
+            assert evaluate_metrics._route_serves_groups(catalog, "N1", {**GROUPED, "entity": "housemate"}, None)
         assert catalog.dataset_reads == 1

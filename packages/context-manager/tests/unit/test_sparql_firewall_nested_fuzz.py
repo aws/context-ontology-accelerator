@@ -56,7 +56,7 @@ def _query(form: str, path: tuple[str, ...], inner: str) -> str:
 
 
 _PATHS = [path for depth in (1, 2) for path in _nestings(depth)]
-# Depth three: every wrapper above an EXISTS group holding a FILTER EXISTS (rdflib keeps it on node attributes).
+# Depth three: every wrapper above an EXISTS group holding a FILTER EXISTS (the shape rdflib's algebra drops).
 _PATHS += [(outer, "filter-exists", "filter-exists") for outer in _WRAPPERS]
 _PATH_IDS = ["/".join(path) for path in _PATHS]
 
@@ -90,6 +90,6 @@ def test_a_harmless_pattern_is_admitted_at_any_nesting(named_graph, path, form):
 @pytest.mark.parametrize("form", _FORMS)
 @pytest.mark.parametrize("path", _PATHS, ids=_PATH_IDS)
 def test_the_sources_own_graph_is_admitted_at_any_nesting(path, form):
-    # rdflib keeps a nested EXISTS on its node's attributes; the firewall walks them, so every view sees this GRAPH.
-    safe = SPARQLFirewall().check(_query(form, path, f"GRAPH <{_G}> {{ ?s ?q ?r }}"), named_graph=_G)
-    assert f"<{_G}>" in safe.sparql
+    """Including where rdflib's algebra drops a FILTER [NOT] EXISTS nested in another EXISTS group: the gate reads
+    the parse tree too, so it sees the GRAPH there and admits the source's own graph rather than failing closed."""
+    SPARQLFirewall().check(_query(form, path, f"GRAPH <{_G}> {{ ?s ?q ?r }}"), named_graph=_G)

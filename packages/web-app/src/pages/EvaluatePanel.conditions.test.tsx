@@ -74,7 +74,7 @@ const run = () => userEvent.click(screen.getByRole("button", { name: "Run" }));
 const sent = (post: ReturnType<typeof vi.spyOn>, call = 0) =>
   JSON.parse(exactJsonStringify(post.mock.calls[call][1]) ?? "{}");
 
-/** Two conditions: sports fans (preset fans) and households watching since 2026-03-01. */
+/** Two conditions: sports fans (preset fans) and housemates watching since 2026-03-01. */
 async function twoConditions(wrapper: ReturnType<typeof createWrapper>) {
   select(wrapper, "evaluate-segment", "interested_in");
   select(wrapper, "evaluate-preset", "fans");
@@ -116,7 +116,7 @@ describe("EvaluatePanel conditions", () => {
     await run();
     await screen.findByTestId("evaluate-value");
     expect(sent(post)).toEqual({
-      entity: "household",
+      entity: "housemate",
       segments: [
         {
           segment: "interested_in",
@@ -141,7 +141,7 @@ describe("EvaluatePanel conditions", () => {
     await run();
     await screen.findByTestId("evaluate-value");
     expect(exactJsonStringify(post.mock.calls[0][1])).toBe(
-      '{"entity":"household","segments":[{"segment":"interested_in","params":' +
+      '{"entity":"housemate","segments":[{"segment":"interested_in","params":' +
         '{"topic":"sports","threshold":0.5,"evidence":"observed"}}],"metrics":["watch_minutes"]}',
     );
   });
@@ -174,11 +174,11 @@ describe("EvaluatePanel conditions", () => {
     await ready();
     select(wrapper, "evaluate-segment", "interested_in");
     select(wrapper, "evaluate-metric", "member_count");
-    select(wrapper, "evaluate-group-by", "households.region");
+    select(wrapper, "evaluate-group-by", "housemates.region");
     await run();
     const table = await screen.findByTestId("evaluate-groups");
     const body = sent(post) as Sent;
-    expect(body.groupBy).toEqual([{ field: "households.region" }]);
+    expect(body.groupBy).toEqual([{ field: "housemates.region" }]);
     for (const g of answer(body).groups ?? [])
       expect(table).toHaveTextContent(String(g.key));
   });

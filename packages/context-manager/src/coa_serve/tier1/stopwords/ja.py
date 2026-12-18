@@ -56,8 +56,7 @@ GROUPS: tuple[str, ...] = (
     "は が を に で の と も か です ます だ ですか ますか でしょうか ください さい"
     " お ご 教 えて いくら いくつ おいくら おいくつ どれくらい どのくらい"
     " 何台 何件 何名 何社",
-    # Aggregate restaters (kanji runs), greetings, and units:
+    # Aggregate restaters (kanji runs) and greetings. Currencies and パーセント are absent, as in en.py:
     "合計 総計 総額 総数 件数 金額 数 総"
-    " こんにちは こんばんは おはよう ありがとう ありがとうございます よろしく どうも すみません"
-    " 円 ドル ユーロ パーセント",
+    " こんにちは こんばんは おはよう ありがとう ありがとうございます よろしく どうも すみません",
 )

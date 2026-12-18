@@ -168,11 +168,11 @@ describe("MetricForm in graph mode", () => {
       screen.getByPlaceholderText(
         "Total revenue from all orders in a calendar month",
       ),
-      "households that stream",
+      "housemates that stream",
     );
     await chooseSource("affinity graph");
     expect(
-      screen.getByText(/described households that stream/),
+      screen.getByText(/described housemates that stream/),
     ).toBeInTheDocument();
   });
 });

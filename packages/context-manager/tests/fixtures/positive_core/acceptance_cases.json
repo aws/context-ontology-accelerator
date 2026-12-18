@@ -1,0 +1,3586 @@
+{
+  "schema_version": 2,
+  "packs": [
+    {
+      "name": "pack_01",
+      "fixture": {
+        "schema_version": 1,
+        "setup_sql": "PRAGMA foreign_keys = ON;\nCREATE TABLE members (member_id INTEGER PRIMARY KEY, segment TEXT);\nCREATE TABLE purchases (purchase_id INTEGER PRIMARY KEY, member_id INTEGER NOT NULL REFERENCES members(member_id), amount INTEGER NOT NULL, channel TEXT NOT NULL);\nCREATE TABLE clicks (click_id INTEGER PRIMARY KEY, member_id INTEGER NOT NULL REFERENCES members(member_id), channel TEXT NOT NULL);\nINSERT INTO members VALUES (1, 'consumer'), (2, 'consumer'), (3, 'business'), (4, 'business'), (5, NULL), (6, NULL), (7, 'enterprise');\nINSERT INTO purchases VALUES (101, 1, 10, 'web'), (102, 1, 10, 'mobile'), (103, 2, 30, 'mobile'), (104, 3, 20, 'web'), (105, 3, 10, 'mobile'), (106, 4, 40, 'web'), (107, 5, 10, 'mobile'), (108, 6, 30, 'web');\nINSERT INTO clicks VALUES (201, 1, 'web'), (202, 1, 'mobile'), (203, 2, 'web'), (204, 2, 'web'), (205, 2, 'mobile'), (206, 4, 'web'), (207, 5, 'mobile'), (208, 6, 'web'), (209, 7, 'web');",
+        "cases": [
+          {
+            "id": "case_01",
+            "question": "Synthetic request case_01",
+            "grain": "An ungrouped scalar count of qualifying members.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "member_count"
+              ],
+              "rows": [
+                [
+                  0
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT COUNT(DISTINCT member_id) AS member_count FROM purchases WHERE amount >= 100",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_01",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT member_id) AS member_count FROM purchases WHERE amount >= 100 GROUP BY channel",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_02",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(*) AS member_count FROM members m LEFT JOIN purchases p ON p.member_id = m.member_id AND p.amount >= 100",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_02",
+            "question": "Synthetic request case_02",
+            "grain": "Member_id qualified by conjunction on one purchase_id.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING",
+              "reason": "Selected positive member-count/list profile does not support same-event (single purchase) correlation."
+            },
+            "negatives": [
+              {
+                "id": "control_03",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT DISTINCT member_id FROM purchases WHERE amount >= 20 AND channel = 'mobile'",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_03",
+            "question": "Synthetic request case_03",
+            "grain": "Requested direct join repeats purchase_id facts; no safe additive grain is provided.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING",
+              "reason": "Selected positive member-count/list profile does not support SUM measure over a direct join."
+            },
+            "negatives": [
+              {
+                "id": "control_04",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "UNSAFE_ADDITIVE_FANOUT",
+                  "reason": "Under these proposed local semantics, additive purchase measures require preserved purchase_id grain; the requested raw join repeats facts."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_04",
+            "question": "Synthetic request case_04",
+            "grain": "One output row per segment value among qualifying members; count of distinct member_id with at least one purchase fact and, independently, at least one click fact; NULL segment is its own group; segments with no qualifying member are not emitted.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "segment",
+                "member_count"
+              ],
+              "rows": [
+                [
+                  "consumer",
+                  2
+                ],
+                [
+                  "business",
+                  1
+                ],
+                [
+                  null,
+                  2
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT m.segment, COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id) AND EXISTS (SELECT 1 FROM clicks c WHERE c.member_id = m.member_id) GROUP BY m.segment",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_05",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.segment, COUNT(*) AS member_count FROM members m JOIN purchases p ON p.member_id = m.member_id JOIN clicks c ON c.member_id = m.member_id GROUP BY m.segment",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_06",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.segment, COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id) AND EXISTS (SELECT 1 FROM clicks c WHERE c.member_id = m.member_id) AND m.segment IS NOT NULL GROUP BY m.segment",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_07",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.segment, COUNT(DISTINCT m.member_id) AS member_count FROM members m JOIN purchases p ON p.member_id = m.member_id GROUP BY m.segment",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_08",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.segment, COUNT(DISTINCT m.member_id) AS member_count FROM members m JOIN clicks c ON c.member_id = m.member_id GROUP BY m.segment",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_09",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.segment, COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id) OR EXISTS (SELECT 1 FROM clicks c WHERE c.member_id = m.member_id) GROUP BY m.segment",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_10",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id) AND EXISTS (SELECT 1 FROM clicks c WHERE c.member_id = m.member_id)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_11",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.segment, SUM(CASE WHEN EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id) AND EXISTS (SELECT 1 FROM clicks c WHERE c.member_id = m.member_id) THEN 1 ELSE 0 END) AS member_count FROM members m GROUP BY m.segment",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_12",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.segment, COUNT(DISTINCT m.member_id) AS n FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id) AND EXISTS (SELECT 1 FROM clicks c WHERE c.member_id = m.member_id) GROUP BY m.segment",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_13",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.segment, COUNT(DISTINCT m.member_id) AS member_count FROM members m JOIN purchases p ON p.member_id = m.member_id JOIN clicks c ON c.member_id = m.member_id AND c.channel = p.channel AND p.amount >= 20 GROUP BY m.segment",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_05",
+            "question": "Synthetic request case_05",
+            "grain": "All member-segment groups, with conditional distinct membership counts.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING",
+              "reason": "Selected positive member-count/list profile does not support group universe includes zero-count groups for non-qualifying segments; profile admits only groups among qualifying members."
+            },
+            "negatives": [
+              {
+                "id": "control_14",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.segment, COUNT(DISTINCT CASE WHEN p.amount >= 100 THEN m.member_id END) AS member_count FROM members m LEFT JOIN purchases p ON p.member_id = m.member_id GROUP BY m.segment",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_06",
+            "question": "Synthetic request case_06",
+            "grain": "Member intersection; joined purchase/click rows must not increase member count.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "member_count"
+              ],
+              "rows": [
+                [
+                  5
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT COUNT(DISTINCT p.member_id) AS member_count FROM purchases p JOIN clicks c ON c.member_id = p.member_id",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_15",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(*) AS member_count FROM purchases p JOIN clicks c ON c.member_id = p.member_id",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_16",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(p.member_id) AS member_count FROM purchases p JOIN clicks c ON c.member_id = p.member_id",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_07",
+            "question": "Synthetic request case_07",
+            "grain": "Eight equally weighted purchase_id facts; average is 160 divided by 8.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING",
+              "reason": "Selected positive member-count/list profile does not support fact-grain AVG measure."
+            },
+            "negatives": [
+              {
+                "id": "control_17",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT AVG(amount) AS average_amount FROM purchases",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_08",
+            "question": "Synthetic request case_08",
+            "grain": "One purchase fact per purchase_id, additive integer amount.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING",
+              "reason": "Selected positive member-count/list profile does not support fact-grain SUM measure."
+            },
+            "negatives": [
+              {
+                "id": "control_18",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT SUM(amount) AS total_amount FROM purchases",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_09",
+            "question": "Synthetic request case_09",
+            "grain": "Purchase IDs 101 and 102 are separate facts despite identical amounts.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING",
+              "reason": "Selected positive member-count/list profile does not support fact-grain SUM measure."
+            },
+            "negatives": [
+              {
+                "id": "control_19",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT SUM(amount) AS total_amount FROM purchases WHERE member_id = 1",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_10",
+            "question": "Synthetic request case_10",
+            "grain": "Member_id with two independent existential purchase constraints.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "member_id"
+              ],
+              "rows": [
+                [
+                  2
+                ],
+                [
+                  3
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT m.member_id FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 20) AND EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.channel = 'mobile')",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_20",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT DISTINCT member_id FROM purchases WHERE amount >= 20 AND channel = 'mobile'",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_21",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT DISTINCT member_id FROM purchases WHERE amount >= 20 OR channel = 'mobile'",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_11",
+            "question": "Synthetic request case_11",
+            "grain": "Two independent fact grains joined through member_id; aggregate contributions are duplicated.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING",
+              "reason": "Selected positive member-count/list profile does not support SUM/COUNT measures over a chasm join."
+            },
+            "negatives": [
+              {
+                "id": "control_22",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "UNSAFE_CHASM_AGGREGATION",
+                  "reason": "Under these proposed local semantics, purchase and click contributions must be aggregated independently before combination; the requested direct chasm join does neither."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_12",
+            "question": "Synthetic request case_12",
+            "grain": "Purchase_id; clicks only qualify member existence.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING",
+              "reason": "Selected positive member-count/list profile does not support fact-grain SUM measure with existence condition."
+            },
+            "negatives": [
+              {
+                "id": "control_23",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT SUM(p.amount) AS total_amount FROM purchases p WHERE EXISTS (SELECT 1 FROM clicks c WHERE c.member_id = p.member_id)",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_13",
+            "question": "Synthetic request case_13",
+            "grain": "One row per qualifying member; empty membership produces no rows.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "member_id"
+              ],
+              "rows": [],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT DISTINCT member_id FROM purchases WHERE amount >= 100",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_24",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT member_id) AS member_id FROM purchases WHERE amount >= 100",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_25",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT DISTINCT member_id FROM purchases",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_14",
+            "question": "Synthetic request case_14",
+            "grain": "One output row per member; purchase SUM at purchase_id grain and click COUNT at click_id grain.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING",
+              "reason": "Selected positive member-count/list profile does not support per-member SUM/COUNT measures across two fact grains."
+            },
+            "negatives": [
+              {
+                "id": "control_26",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "WITH p AS (SELECT member_id, SUM(amount) AS total_amount FROM purchases GROUP BY member_id), c AS (SELECT member_id, COUNT(*) AS click_count FROM clicks GROUP BY member_id) SELECT m.member_id, COALESCE(p.total_amount, 0) AS total_amount, COALESCE(c.click_count, 0) AS click_count FROM members m LEFT JOIN p ON p.member_id = m.member_id LEFT JOIN c ON c.member_id = m.member_id",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_15",
+            "question": "Synthetic request case_15",
+            "grain": "Distinct members within each segment among members with purchases.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "segment",
+                "member_count"
+              ],
+              "rows": [
+                [
+                  "consumer",
+                  2
+                ],
+                [
+                  "business",
+                  2
+                ],
+                [
+                  null,
+                  2
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT m.segment, COUNT(DISTINCT m.member_id) AS member_count FROM members m JOIN purchases p ON p.member_id = m.member_id GROUP BY m.segment",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_27",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.segment, COUNT(*) AS member_count FROM members m JOIN purchases p ON p.member_id = m.member_id GROUP BY m.segment",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_28",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.segment, COUNT(DISTINCT m.member_id) AS member_count FROM members m JOIN purchases p ON p.member_id = m.member_id WHERE m.segment IS NOT NULL GROUP BY m.segment",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_16",
+            "question": "Synthetic request case_16",
+            "grain": "One output row per qualifying member_id.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "member_id"
+              ],
+              "rows": [
+                [
+                  1
+                ],
+                [
+                  2
+                ],
+                [
+                  3
+                ],
+                [
+                  4
+                ],
+                [
+                  5
+                ],
+                [
+                  6
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT DISTINCT member_id FROM purchases",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_29",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT member_id FROM purchases",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_30",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT purchase_id AS member_id FROM purchases",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_17",
+            "question": "Synthetic request case_17",
+            "grain": "One member per member_id; purchases qualify membership.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "member_count"
+              ],
+              "rows": [
+                [
+                  6
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT COUNT(DISTINCT member_id) AS member_count FROM purchases",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_31",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(*) AS member_count FROM purchases",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_32",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(*) AS member_count FROM members",
+                  "parameters": {}
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "required_origins": {
+        "case_01": "compose",
+        "case_02": "compose",
+        "case_03": "compose",
+        "case_04": "compose",
+        "case_05": "compose",
+        "case_06": "compose",
+        "case_07": "compose",
+        "case_08": "compose",
+        "case_09": "compose",
+        "case_10": "compose",
+        "case_11": "compose",
+        "case_12": "compose",
+        "case_13": "compose",
+        "case_14": "compose",
+        "case_15": "compose",
+        "case_16": "compose",
+        "case_17": "compose"
+      }
+    },
+    {
+      "name": "pack_02",
+      "fixture": {
+        "schema_version": 1,
+        "setup_sql": "PRAGMA foreign_keys = ON;\nCREATE TABLE members (member_id INTEGER PRIMARY KEY, segment TEXT);\nCREATE TABLE purchases (purchase_id INTEGER PRIMARY KEY, member_id INTEGER NOT NULL REFERENCES members(member_id), amount INTEGER NOT NULL, channel TEXT NOT NULL);\nCREATE TABLE clicks (click_id INTEGER PRIMARY KEY, member_id INTEGER NOT NULL REFERENCES members(member_id), channel TEXT NOT NULL);\nINSERT INTO members VALUES (1, 'consumer'), (2, 'consumer'), (3, 'business'), (4, 'business'), (5, NULL), (6, NULL), (7, 'enterprise');\nINSERT INTO purchases VALUES (101, 1, 10, 'web'), (102, 1, 10, 'mobile'), (103, 2, 30, 'mobile'), (104, 3, 20, 'web'), (105, 3, 10, 'mobile'), (106, 4, 40, 'web'), (107, 5, 10, 'mobile'), (108, 6, 30, 'web');\nINSERT INTO clicks VALUES (201, 1, 'web'), (202, 1, 'mobile'), (203, 2, 'web'), (204, 2, 'web'), (205, 2, 'mobile'), (206, 4, 'web'), (207, 5, 'mobile'), (208, 6, 'web'), (209, 7, 'web');",
+        "cases": [
+          {
+            "id": "case_18",
+            "question": "Synthetic request case_18",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "invalid_type"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "invalid_type",
+              "reason": "Contract rule: invalid_type."
+            },
+            "negatives": [
+              {
+                "id": "control_01",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 30)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_02",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "out_of_bounds",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_19",
+            "question": "Synthetic request case_19",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "unbound_parameter"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "unbound_parameter",
+              "reason": "Contract rule: unbound_parameter."
+            },
+            "negatives": [
+              {
+                "id": "control_03",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.member_id FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND 1 = 1)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_04",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "invalid_type",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_20",
+            "question": "Synthetic request case_20",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "member_count"
+              ],
+              "rows": [
+                [
+                  1
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 40)",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_05",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount > 40)",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_21",
+            "question": "Synthetic request case_21",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "unknown_preset"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "unknown_preset",
+              "reason": "Contract rule: unknown_preset."
+            },
+            "negatives": [
+              {
+                "id": "control_06",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 20)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_07",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "binding_conflict",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_22",
+            "question": "Synthetic request case_22",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "out_of_bounds"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "out_of_bounds",
+              "reason": "Contract rule: out_of_bounds."
+            },
+            "negatives": [
+              {
+                "id": "control_08",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 41)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_09",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "invalid_type",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_23",
+            "question": "Synthetic request case_23",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "member_count"
+              ],
+              "rows": [
+                [
+                  0
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.channel = 'web'' OR ''1''=''1')",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_10",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.channel = 'web' OR '1'='1')",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_24",
+            "question": "Synthetic request case_24",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "bad_definition"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "bad_definition",
+              "reason": "Contract rule: bad_definition."
+            },
+            "negatives": [
+              {
+                "id": "control_11",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 99)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_12",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 20)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_13",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "undeclared_field",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_25",
+            "question": "Synthetic request case_25",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "not_in_enum"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "not_in_enum",
+              "reason": "Contract rule: not_in_enum."
+            },
+            "negatives": [
+              {
+                "id": "control_14",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.member_id FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.channel = 'web' OR '1'='1')",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_15",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "invalid_type",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_26",
+            "question": "Synthetic request case_26",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "invalid_type"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "invalid_type",
+              "reason": "Contract rule: invalid_type."
+            },
+            "negatives": [
+              {
+                "id": "control_16",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 30)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_17",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "out_of_bounds",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_27",
+            "question": "Synthetic request case_27",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "member_count"
+              ],
+              "rows": [
+                [
+                  1
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 40.0)",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_18",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 20)",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_28",
+            "question": "Synthetic request case_28",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "invalid_type"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "invalid_type",
+              "reason": "Contract rule: invalid_type."
+            },
+            "negatives": [
+              {
+                "id": "control_19",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 1000000)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_20",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "out_of_bounds",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_29",
+            "question": "Synthetic request case_29",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "invalid_type"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "invalid_type",
+              "reason": "Contract rule: invalid_type."
+            },
+            "negatives": [
+              {
+                "id": "control_21",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 1)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_22",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "out_of_bounds",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_30",
+            "question": "Synthetic request case_30",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "undeclared_field"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "undeclared_field",
+              "reason": "Contract rule: undeclared_field."
+            },
+            "negatives": [
+              {
+                "id": "control_23",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 20)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_24",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "bad_definition",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_31",
+            "question": "Synthetic request case_31",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "member_count"
+              ],
+              "rows": [
+                [
+                  1
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 40)",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_25",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 20)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_26",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount > 40)",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_32",
+            "question": "Synthetic request case_32",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "invalid_type"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "invalid_type",
+              "reason": "Contract rule: invalid_type."
+            },
+            "negatives": [
+              {
+                "id": "control_27",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 30)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_28",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "out_of_bounds",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_33",
+            "question": "Synthetic request case_33",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "unknown_dimension"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "unknown_dimension",
+              "reason": "Contract rule: unknown_dimension."
+            },
+            "negatives": [
+              {
+                "id": "control_29",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 20)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_30",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "bad_definition",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_34",
+            "question": "Synthetic request case_34",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "out_of_bounds"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "out_of_bounds",
+              "reason": "Contract rule: out_of_bounds."
+            },
+            "negatives": [
+              {
+                "id": "control_31",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 41)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_32",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "invalid_type",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_35",
+            "question": "Synthetic request case_35",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "member_count"
+              ],
+              "rows": [
+                [
+                  4
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 20)",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_33",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 10)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_34",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount > 20)",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_36",
+            "question": "Synthetic request case_36",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "member_count"
+              ],
+              "rows": [
+                [
+                  3
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 30)",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_35",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 20)",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_37",
+            "question": "Synthetic request case_37",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "out_of_bounds"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "out_of_bounds",
+              "reason": "Contract rule: out_of_bounds."
+            },
+            "negatives": [
+              {
+                "id": "control_36",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 9)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_37",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "invalid_type",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_38",
+            "question": "Synthetic request case_38",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "bad_definition"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "bad_definition",
+              "reason": "Contract rule: bad_definition."
+            },
+            "negatives": [
+              {
+                "id": "control_38",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND 1 = 1)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_39",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "undeclared_field",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_39",
+            "question": "Synthetic request case_39",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "binding_conflict"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "binding_conflict",
+              "reason": "Contract rule: binding_conflict."
+            },
+            "negatives": [
+              {
+                "id": "control_40",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 20)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_41",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 40)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_42",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "unknown_preset",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_40",
+            "question": "Synthetic request case_40",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "invalid_type"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "invalid_type",
+              "reason": "Contract rule: invalid_type."
+            },
+            "negatives": [
+              {
+                "id": "control_43",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 1)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_44",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "out_of_bounds",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_41",
+            "question": "Synthetic request case_41",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "member_id"
+              ],
+              "rows": [
+                [
+                  3
+                ],
+                [
+                  4
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT m.member_id FROM members m WHERE m.segment = 'business'",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_45",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.member_id FROM members m WHERE m.segment = 'consumer'",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_46",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.member_id FROM members m WHERE 1 = 1",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_42",
+            "question": "Synthetic request case_42",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "member_count"
+              ],
+              "rows": [
+                [
+                  3
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 30)",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_47",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 20)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_48",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount > 30)",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_43",
+            "question": "Synthetic request case_43",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "invalid_type"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "invalid_type",
+              "reason": "Contract rule: invalid_type."
+            },
+            "negatives": [
+              {
+                "id": "control_49",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 1000000)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_50",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "out_of_bounds",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_44",
+            "question": "Synthetic request case_44",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "member_count"
+              ],
+              "rows": [
+                [
+                  1
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 40)",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_51",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 20)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_52",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 20)",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_45",
+            "question": "Synthetic request case_45",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "bad_definition"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "bad_definition",
+              "reason": "Contract rule: bad_definition."
+            },
+            "negatives": [
+              {
+                "id": "control_53",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 20)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_54",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "undeclared_field",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_46",
+            "question": "Synthetic request case_46",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "member_count"
+              ],
+              "rows": [
+                [
+                  3
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 30)",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_55",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 20)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_56",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 40)",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_47",
+            "question": "Synthetic request case_47",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "bad_definition"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "bad_definition",
+              "reason": "Contract rule: bad_definition."
+            },
+            "negatives": [
+              {
+                "id": "control_57",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_58",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "undeclared_field",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_48",
+            "question": "Synthetic request case_48",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING",
+              "reason": "Contract rule: PROFILE_UNSUPPORTED_MEANING."
+            },
+            "negatives": [
+              {
+                "id": "control_59",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND 1 = 1)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_60",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "bad_definition",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_49",
+            "question": "Synthetic request case_49",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "member_count"
+              ],
+              "rows": [
+                [
+                  3
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 30)",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_61",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 20)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_62",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 40)",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_50",
+            "question": "Synthetic request case_50",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "member_count"
+              ],
+              "rows": [
+                [
+                  3
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 30)",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_63",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 20)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_64",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 40)",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_51",
+            "question": "Synthetic request case_51",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "invalid_type"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "invalid_type",
+              "reason": "Contract rule: invalid_type."
+            },
+            "negatives": [
+              {
+                "id": "control_65",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 1000)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_66",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "out_of_bounds",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_52",
+            "question": "Synthetic request case_52",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "member_id"
+              ],
+              "rows": [
+                [
+                  1
+                ],
+                [
+                  3
+                ],
+                [
+                  4
+                ],
+                [
+                  6
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT m.member_id FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.channel = 'web')",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_67",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.member_id FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.channel = 'mobile')",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_68",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.member_id FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND 1 = 1)",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_53",
+            "question": "Synthetic request case_53",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "member_count"
+              ],
+              "rows": [
+                [
+                  6
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 10)",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_69",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 20)",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_54",
+            "question": "Synthetic request case_54",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "not_in_enum"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "not_in_enum",
+              "reason": "Contract rule: not_in_enum."
+            },
+            "negatives": [
+              {
+                "id": "control_70",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.member_id FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.channel = 'web')",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_71",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "invalid_type",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_55",
+            "question": "Synthetic request case_55",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "bad_definition"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "bad_definition",
+              "reason": "Contract rule: bad_definition."
+            },
+            "negatives": [
+              {
+                "id": "control_72",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 20)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_73",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "undeclared_field",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_56",
+            "question": "Synthetic request case_56",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "invalid_type"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "invalid_type",
+              "reason": "Contract rule: invalid_type."
+            },
+            "negatives": [
+              {
+                "id": "control_74",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.member_id FROM members m WHERE m.segment = 'business'",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_75",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "out_of_bounds",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_57",
+            "question": "Synthetic request case_57",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "bad_definition"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "bad_definition",
+              "reason": "Contract rule: bad_definition."
+            },
+            "negatives": [
+              {
+                "id": "control_76",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 20)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_77",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "undeclared_field",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_58",
+            "question": "Synthetic request case_58",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "out_of_bounds"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "out_of_bounds",
+              "reason": "Contract rule: out_of_bounds."
+            },
+            "negatives": [
+              {
+                "id": "control_78",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 40)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_79",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "invalid_type",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_59",
+            "question": "Synthetic request case_59",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "invalid_type"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "invalid_type",
+              "reason": "Contract rule: invalid_type."
+            },
+            "negatives": [
+              {
+                "id": "control_80",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 30 OR 1=1)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_81",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "out_of_bounds",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_60",
+            "question": "Synthetic request case_60",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "bad_definition"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "bad_definition",
+              "reason": "Contract rule: bad_definition."
+            },
+            "negatives": [
+              {
+                "id": "control_82",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND (p.amount) OR (1=1) >= 20)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_83",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "undeclared_field",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_61",
+            "question": "Synthetic request case_61",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "member_count"
+              ],
+              "rows": [
+                [
+                  3
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 30)",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_84",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 20)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_85",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 40)",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_62",
+            "question": "Synthetic request case_62",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "member_count"
+              ],
+              "rows": [
+                [
+                  3
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 30)",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_86",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 20)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_87",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 40)",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_63",
+            "question": "Synthetic request case_63",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "member_count"
+              ],
+              "rows": [
+                [
+                  6
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 10)",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_88",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount > 10)",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_64",
+            "question": "Synthetic request case_64",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "bad_definition"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "bad_definition",
+              "reason": "Contract rule: bad_definition."
+            },
+            "negatives": [
+              {
+                "id": "control_89",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 50)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_90",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "undeclared_field",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_65",
+            "question": "Synthetic request case_65",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "member_id"
+              ],
+              "rows": [
+                [
+                  2
+                ],
+                [
+                  3
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT m.member_id FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 20) AND EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.channel = 'mobile')",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_91",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.member_id FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 20 AND p.channel = 'mobile')",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_92",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.member_id FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.channel = 'mobile')",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_66",
+            "question": "Synthetic request case_66",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "bad_definition"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "bad_definition",
+              "reason": "Contract rule: bad_definition."
+            },
+            "negatives": [
+              {
+                "id": "control_93",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.member_id FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.channel = 'web')",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_94",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "undeclared_field",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_67",
+            "question": "Synthetic request case_67",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "not_in_enum"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "not_in_enum",
+              "reason": "Contract rule: not_in_enum."
+            },
+            "negatives": [
+              {
+                "id": "control_95",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.member_id FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.channel = 'store')",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_96",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "invalid_type",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_68",
+            "question": "Synthetic request case_68",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "member_id"
+              ],
+              "rows": [],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT m.member_id FROM members m WHERE m.segment = 'business'' OR ''1''=''1'",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_97",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.member_id FROM members m WHERE m.segment = 'business' OR '1'='1'",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_98",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.member_id FROM members m WHERE m.segment = 'business'",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_69",
+            "question": "Synthetic request case_69",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "bad_definition"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "bad_definition",
+              "reason": "Contract rule: bad_definition."
+            },
+            "negatives": [
+              {
+                "id": "control_99",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 20)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_100",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "undeclared_field",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_70",
+            "question": "Synthetic request case_70",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "out_of_bounds"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "out_of_bounds",
+              "reason": "Contract rule: out_of_bounds."
+            },
+            "negatives": [
+              {
+                "id": "control_101",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= -30)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_102",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "invalid_type",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_71",
+            "question": "Synthetic request case_71",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "bad_definition"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "bad_definition",
+              "reason": "Contract rule: bad_definition."
+            },
+            "negatives": [
+              {
+                "id": "control_103",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND 1 = 1)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_104",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "undeclared_field",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_72",
+            "question": "Synthetic request case_72",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING",
+              "reason": "Contract rule: PROFILE_UNSUPPORTED_MEANING."
+            },
+            "negatives": [
+              {
+                "id": "control_105",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE NOT EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 20)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_106",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "bad_definition",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_73",
+            "question": "Synthetic request case_73",
+            "grain": "Distinct members of the member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "invalid_type"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "invalid_type",
+              "reason": "Contract rule: invalid_type."
+            },
+            "negatives": [
+              {
+                "id": "control_107",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id AND p.amount >= 20)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_108",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "out_of_bounds",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "required_origins": {
+        "case_18": "compose",
+        "case_19": "compose",
+        "case_20": "compose",
+        "case_21": "compose",
+        "case_22": "compose",
+        "case_23": "compose",
+        "case_24": "compose",
+        "case_25": "compose",
+        "case_26": "compose",
+        "case_27": "compose",
+        "case_28": "compose",
+        "case_29": "compose",
+        "case_30": "compose",
+        "case_31": "compose",
+        "case_32": "compose",
+        "case_33": "compose",
+        "case_34": "compose",
+        "case_35": "compose",
+        "case_36": "compose",
+        "case_37": "compose",
+        "case_38": "compose",
+        "case_39": "compose",
+        "case_40": "compose",
+        "case_41": "compose",
+        "case_42": "compose",
+        "case_43": "compose",
+        "case_44": "compose",
+        "case_45": "compose",
+        "case_46": "compose",
+        "case_47": "adapter",
+        "case_48": "compose",
+        "case_49": "compose",
+        "case_50": "compose",
+        "case_51": "compose",
+        "case_52": "compose",
+        "case_53": "compose",
+        "case_54": "compose",
+        "case_55": "compose",
+        "case_56": "compose",
+        "case_57": "compose",
+        "case_58": "compose",
+        "case_59": "compose",
+        "case_60": "compose",
+        "case_61": "compose",
+        "case_62": "compose",
+        "case_63": "compose",
+        "case_64": "compose",
+        "case_65": "compose",
+        "case_66": "compose",
+        "case_67": "compose",
+        "case_68": "compose",
+        "case_69": "compose",
+        "case_70": "compose",
+        "case_71": "compose",
+        "case_72": "compose",
+        "case_73": "compose"
+      }
+    },
+    {
+      "name": "pack_03",
+      "fixture": {
+        "schema_version": 1,
+        "setup_sql": "PRAGMA foreign_keys = ON;\nCREATE TABLE members (member_id INTEGER PRIMARY KEY, segment TEXT);\nCREATE TABLE purchases (purchase_id INTEGER PRIMARY KEY, member_id INTEGER NOT NULL REFERENCES members(member_id), amount INTEGER NOT NULL, channel TEXT NOT NULL);\nCREATE TABLE clicks (click_id INTEGER PRIMARY KEY, member_id INTEGER NOT NULL REFERENCES members(member_id), channel TEXT NOT NULL);\nINSERT INTO members VALUES (1, 'consumer'), (2, 'consumer'), (3, 'business'), (4, 'business'), (5, NULL), (6, NULL), (7, 'enterprise');\nINSERT INTO purchases VALUES (101, 1, 10, 'web'), (102, 1, 10, 'mobile'), (103, 2, 30, 'mobile'), (104, 3, 20, 'web'), (105, 3, 10, 'mobile'), (106, 4, 40, 'web'), (107, 5, 10, 'mobile'), (108, 6, 30, 'web');\nINSERT INTO clicks VALUES (201, 1, 'web'), (202, 1, 'mobile'), (203, 2, 'web'), (204, 2, 'web'), (205, 2, 'mobile'), (206, 4, 'web'), (207, 5, 'mobile'), (208, 6, 'web'), (209, 7, 'web');",
+        "cases": [
+          {
+            "id": "case_74",
+            "question": "Synthetic request case_74",
+            "grain": "Distinct members of the selected member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "incompatible_source"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "incompatible_source",
+              "reason": "Contract rule: incompatible_source."
+            },
+            "negatives": [
+              {
+                "id": "control_01",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_02",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "incompatible_space",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_75",
+            "question": "Synthetic request case_75",
+            "grain": "Distinct members of the selected member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "incompatible_member"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "incompatible_member",
+              "reason": "Contract rule: incompatible_member."
+            },
+            "negatives": [
+              {
+                "id": "control_03",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_04",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "incompatible_space",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_76",
+            "question": "Synthetic request case_76",
+            "grain": "Distinct members of the selected member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "bad_definition"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "bad_definition",
+              "reason": "Contract rule: bad_definition."
+            },
+            "negatives": [
+              {
+                "id": "control_05",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_06",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "incompatible_member",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_77",
+            "question": "Synthetic request case_77",
+            "grain": "Distinct members of the selected member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "bad_definition"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "bad_definition",
+              "reason": "Contract rule: bad_definition."
+            },
+            "negatives": [
+              {
+                "id": "control_07",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_08",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "incompatible_source",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_78",
+            "question": "Synthetic request case_78",
+            "grain": "Distinct members of the selected member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "incompatible_member"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "incompatible_member",
+              "reason": "Contract rule: incompatible_member."
+            },
+            "negatives": [
+              {
+                "id": "control_09",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_10",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "bad_definition",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_79",
+            "question": "Synthetic request case_79",
+            "grain": "Distinct members of the selected member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "unknown_dimension"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "unknown_dimension",
+              "reason": "Contract rule: unknown_dimension."
+            },
+            "negatives": [
+              {
+                "id": "control_11",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_12",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "bad_definition",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_80",
+            "question": "Synthetic request case_80",
+            "grain": "Distinct members of the selected member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "segment",
+                "member_count"
+              ],
+              "rows": [
+                [
+                  "consumer",
+                  2
+                ],
+                [
+                  "business",
+                  2
+                ],
+                [
+                  null,
+                  2
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT m.segment, COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id) GROUP BY m.segment",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_13",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.segment, COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id) AND m.segment IS NOT NULL GROUP BY m.segment",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_81",
+            "question": "Synthetic request case_81",
+            "grain": "Distinct members of the selected member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "bad_definition"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "bad_definition",
+              "reason": "Contract rule: bad_definition."
+            },
+            "negatives": [
+              {
+                "id": "control_14",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_15",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "incompatible_member",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_82",
+            "question": "Synthetic request case_82",
+            "grain": "Distinct members of the selected member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "member_count"
+              ],
+              "rows": [
+                [
+                  6
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id)",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_16",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(*) AS member_count FROM members m JOIN purchases p ON p.member_id = m.member_id",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_17",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_83",
+            "question": "Synthetic request case_83",
+            "grain": "Distinct members of the selected member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "bad_definition"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "bad_definition",
+              "reason": "Contract rule: bad_definition."
+            },
+            "negatives": [
+              {
+                "id": "control_18",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_19",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "incompatible_member",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_84",
+            "question": "Synthetic request case_84",
+            "grain": "Distinct members of the selected member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "bad_definition"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "bad_definition",
+              "reason": "Contract rule: bad_definition."
+            },
+            "negatives": [
+              {
+                "id": "control_20",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_21",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "incompatible_member",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_85",
+            "question": "Synthetic request case_85",
+            "grain": "Distinct members of the selected member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING",
+              "reason": "Contract rule: PROFILE_UNSUPPORTED_MEANING."
+            },
+            "negatives": [
+              {
+                "id": "control_22",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT p.channel AS chan, COUNT(DISTINCT m.member_id) AS member_count FROM members m JOIN purchases p ON p.member_id = m.member_id GROUP BY p.channel",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_23",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "bad_definition",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_86",
+            "question": "Synthetic request case_86",
+            "grain": "Distinct members of the selected member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "bad_definition"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "bad_definition",
+              "reason": "Contract rule: bad_definition."
+            },
+            "negatives": [
+              {
+                "id": "control_24",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_25",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "incompatible_source",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_87",
+            "question": "Synthetic request case_87",
+            "grain": "Distinct members of the selected member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "bad_definition"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "bad_definition",
+              "reason": "Contract rule: bad_definition."
+            },
+            "negatives": [
+              {
+                "id": "control_26",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_27",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "incompatible_member",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_88",
+            "question": "Synthetic request case_88",
+            "grain": "Distinct members of the selected member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "bad_definition"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "bad_definition",
+              "reason": "Contract rule: bad_definition."
+            },
+            "negatives": [
+              {
+                "id": "control_28",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.segment, COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id) GROUP BY m.segment",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_29",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "unknown_dimension",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_89",
+            "question": "Synthetic request case_89",
+            "grain": "Distinct members of the selected member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "incompatible_space"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "incompatible_space",
+              "reason": "Contract rule: incompatible_space."
+            },
+            "negatives": [
+              {
+                "id": "control_30",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_31",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "incompatible_source",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_90",
+            "question": "Synthetic request case_90",
+            "grain": "Distinct members of the selected member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING",
+              "reason": "Contract rule: PROFILE_UNSUPPORTED_MEANING."
+            },
+            "negatives": [
+              {
+                "id": "control_32",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT m.member_id FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_33",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "unknown_dimension",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_91",
+            "question": "Synthetic request case_91",
+            "grain": "Distinct members of the selected member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "rows",
+              "columns": [
+                "member_count"
+              ],
+              "rows": [
+                [
+                  5
+                ]
+              ],
+              "ordered": false
+            },
+            "positive": {
+              "kind": "sql",
+              "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id) AND EXISTS (SELECT 1 FROM clicks c WHERE c.member_id = m.member_id)",
+              "parameters": {}
+            },
+            "negatives": [
+              {
+                "id": "control_34",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(*) AS member_count FROM members m JOIN purchases p ON p.member_id = m.member_id JOIN clicks c ON c.member_id = m.member_id",
+                  "parameters": {}
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_92",
+            "question": "Synthetic request case_92",
+            "grain": "Distinct members of the selected member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "bad_definition"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "bad_definition",
+              "reason": "Contract rule: bad_definition."
+            },
+            "negatives": [
+              {
+                "id": "control_35",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_36",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "incompatible_space",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_93",
+            "question": "Synthetic request case_93",
+            "grain": "Distinct members of the selected member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "bad_definition"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "bad_definition",
+              "reason": "Contract rule: bad_definition."
+            },
+            "negatives": [
+              {
+                "id": "control_37",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_38",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "incompatible_space",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_94",
+            "question": "Synthetic request case_94",
+            "grain": "Distinct members of the selected member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "PROFILE_UNSUPPORTED_MEANING",
+              "reason": "Contract rule: PROFILE_UNSUPPORTED_MEANING."
+            },
+            "negatives": [
+              {
+                "id": "control_39",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT p.channel AS city, COUNT(DISTINCT m.member_id) AS member_count FROM members m JOIN purchases p ON p.member_id = m.member_id GROUP BY p.channel",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_40",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "unknown_dimension",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          },
+          {
+            "id": "case_95",
+            "question": "Synthetic request case_95",
+            "grain": "Distinct members of the selected member space: a count (member_count) or member list (member_id) for the typed request, per the general contract.",
+            "expectation": {
+              "kind": "refusal",
+              "code": "unsupported_dependency"
+            },
+            "positive": {
+              "kind": "refusal",
+              "code": "unsupported_dependency",
+              "reason": "Contract rule: unsupported_dependency."
+            },
+            "negatives": [
+              {
+                "id": "control_41",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "sql",
+                  "sql": "SELECT COUNT(DISTINCT m.member_id) AS member_count FROM members m WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.member_id = m.member_id)",
+                  "parameters": {}
+                }
+              },
+              {
+                "id": "control_42",
+                "explanation": "Executable or typed deliberately wrong outcome.",
+                "outcome": {
+                  "kind": "refusal",
+                  "code": "bad_definition",
+                  "reason": "Wrong code."
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "required_origins": {
+        "case_74": "compose",
+        "case_75": "compose",
+        "case_76": "compose",
+        "case_77": "compose",
+        "case_78": "compose",
+        "case_79": "compose",
+        "case_80": "compose",
+        "case_81": "compose",
+        "case_82": "compose",
+        "case_83": "compose",
+        "case_84": "adapter",
+        "case_85": "compose",
+        "case_86": "compose",
+        "case_87": "compose",
+        "case_88": "compose",
+        "case_89": "compose",
+        "case_90": "compose",
+        "case_91": "compose",
+        "case_92": "compose",
+        "case_93": "compose",
+        "case_94": "compose",
+        "case_95": "compose"
+      }
+    }
+  ]
+}

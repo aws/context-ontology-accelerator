@@ -25,6 +25,7 @@ import { importDrainGuard } from "../../utils/metric-grant-upgrade";
 import { Construct } from "constructs";
 import { metricApiGraphNeptuneEndpoint } from "../../utils/metric-graph-endpoint";
 import { graphSourceNeptuneClusters } from "../../utils/graph-source-clusters";
+import { optionalContextEnv } from "../../utils/context-env";
 import { SCLStack } from "../../constructs/scl-stack";
 import { AccessLogsBucket, SclMonitoring } from "../../constructs";
 import { Paths, fromRoot } from "../../paths";
@@ -44,6 +45,12 @@ import {
   PythonBundlingOptions,
 } from "../../utils/python-bundling";
 import { grantIdempotencyTable } from "../../utils/idempotency";
+import {
+  metricApiMemoryMb,
+  metricApiTimeoutSeconds,
+  metricDirectBudgetSeconds,
+  secondsContext,
+} from "../../utils/metric-timeouts";
 import { bedrockModelArn } from "../../utils/bedrock-utils";
 
 /**
@@ -129,7 +136,6 @@ export function metricApiGlueDatabases(scope: Construct): string[] {
 
 /** Name (without the `{prefix}-{env}-` prefix) of the metric API Lambda. */
 export const METRIC_API_FUNCTION_NAME = "metric-api";
-export const METRIC_EVALUATION_TIMEOUT_SECONDS = 120;
 
 /** The metric Lambdas' code: the sources and requirements bundled into one asset. */
 export const METRIC_LAMBDA_BUNDLE: PythonBundlingOptions = {
@@ -151,6 +157,12 @@ export interface MetricServiceStackProps extends cdk.StackProps {
 
   /** Shared Lambda security group (from network stack). */
   readonly lambdaSecurityGroup: ec2.ISecurityGroup;
+
+  /**
+   * Graph source SPARQL egress group (from network stack). The metric API reaches a graph source's own cluster, in
+   * this VPC or a peered network, through it.
+   */
+  readonly sparqlSourceEgressSecurityGroup: ec2.ISecurityGroup;
 
   /** AOSS VPC endpoint security group — needs ingress rule for Lambda access. */
   readonly aossSecurityGroup: ec2.ISecurityGroup;
@@ -201,6 +213,11 @@ export class MetricServiceStack extends SCLStack {
       (id) =>
         `arn:${cdk.Aws.PARTITION}:neptune-db:${this.region}:${this.account}:${id}/*`,
     );
+
+    const metricApiSecurityGroups: ec2.ISecurityGroup[] = [
+      props.lambdaSecurityGroup,
+      props.sparqlSourceEgressSecurityGroup,
+    ];
 
     const { ssmPrefix } = resolveContext(this.node);
     const { timeoutSeconds } = resolveQueryIntegration(this.node);
@@ -288,21 +305,40 @@ export class MetricServiceStack extends SCLStack {
     });
 
     // ── Metric API Lambda ──────────────────────────────────────────
+    const metricApiTimeoutS = metricApiTimeoutSeconds(this.node);
+    const metricDirectBudgetS = metricDirectBudgetSeconds(this.node);
+    if (metricApiTimeoutS < timeoutSeconds + 1) {
+      throw new Error(
+        `metric_api_timeout_s=${metricApiTimeoutS} must leave a second after the REST integration (query_integration_timeout_s=${timeoutSeconds}) to return`,
+      );
+    }
     this.metricApiFn = new lambda.Function(this, "MetricApiFn", {
       functionName: this.prefixed(METRIC_API_FUNCTION_NAME),
       runtime: lambda.Runtime.PYTHON_3_12,
       handler: "coa_metrics.api.metric_api_handler.handler",
       code: lambdaCode,
-      // Direct MCP evaluations have a separate work budget. Leave time after the REST integration to exit.
-      timeout: cdk.Duration.seconds(
-        Math.max(METRIC_EVALUATION_TIMEOUT_SECONDS, timeoutSeconds + 1),
-      ),
-      memorySize: 512,
+      // REST calls stay bounded by API Gateway's 29 s. A direct invocation (serve's governed Tier 1, or the MCP
+      // server) may take up to METRIC_MCP_BUDGET_S, which this timeout leaves room to return in: timeout 150 s
+      // (metric_api_timeout_s), budget 140 s (metric_mcp_budget_s), graph source ceiling budget + 5 s.
+      timeout: cdk.Duration.seconds(metricApiTimeoutS),
+      memorySize: metricApiMemoryMb(this.node), // CPU-bound graph route: Lambda CPU scales with memory
       vpc: props.vpc,
       vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
-      securityGroups: [props.lambdaSecurityGroup],
+      securityGroups: metricApiSecurityGroups,
       environment: {
         QUERY_INTEGRATION_TIMEOUT_S: String(timeoutSeconds),
+        // The longest a direct invocation may take (the caller's timeoutMs can only narrow it), and the graph
+        // source's own ceiling above it, so the call's deadline, not the ceiling, ends a long count.
+        METRIC_MCP_BUDGET_S: String(metricDirectBudgetS),
+        METRIC_GRAPH_SOURCE_TIMEOUT_S: String(
+          secondsContext(
+            this.node,
+            "metric_graph_source_timeout_s",
+            metricDirectBudgetS + 5,
+            1,
+            metricApiTimeoutS,
+          ),
+        ),
         NEPTUNE_ENDPOINT: `https://${props.neptuneEndpoint}:8182`,
         NDB_GRAPH_URI_BASE: DEFAULT_GRAPH_URI_BASE,
         OPENSEARCH_ENDPOINT: opensearchEndpoint,
@@ -329,6 +365,15 @@ export class MetricServiceStack extends SCLStack {
         ...(reportUntil && { METRIC_GRANT_REPORT_UNTIL: reportUntil }),
         // A namespace with no recorded workgroup queries in `{prefix}-{env}-{namespace}`, as namespace creation names it.
         ATHENA_WORKGROUP_PREFIX: this.prefixed(""),
+        // The graph metric planner's settings, each set only when its context key is, so the code's defaults stay
+        // the source of truth: the members bound (a larger read is refused) and the plan shapes it may choose.
+        ...optionalContextEnv(this.node, {
+          metric_graph_max_members: "METRIC_GRAPH_MAX_MEMBERS",
+          metric_graph_anchor_segments: "METRIC_GRAPH_ANCHOR_SEGMENTS",
+          metric_graph_join_order: "METRIC_GRAPH_JOIN_ORDER",
+          metric_graph_flat_reads: "METRIC_GRAPH_FLAT_READS",
+          metric_graph_simple_reads: "METRIC_GRAPH_SIMPLE_READS",
+        }),
       },
     });
 

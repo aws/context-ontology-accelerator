@@ -1,6 +1,6 @@
 [project]
 name = "coa-ontology"
-version = "0.4.0"
+version = "0.4.1"
 description = "Ontology Engine — induction of OWL 2 ontologies from relational schemas and documents"
 requires-python = ">=3.12"
 
@@ -14,7 +14,7 @@ dependencies = [
     "rdflib>=7.0",
     "owlready2>=0.46",
     "pyshacl==0.40.2",
-    "pypdf>=7.1.1",
+    "pypdf>=7.2.0",
     "pydantic>=2.14.2",
     "python-multipart>=0.0.32",
     "pyyaml>=6.0",
@@ -43,6 +43,8 @@ demo = [
 dev = [
     "rich>=13.7",
     "python-dotenv>=1.0",
+    # tests/integ/conftest.py provisions the credential-free local AWS lane (COA_AWS_TARGET=local)
+    "coa-local-aws",
 ]
 
 [build-system]
@@ -80,4 +82,5 @@ omit = [
 
 [tool.uv.sources]
 coa-common = { workspace = true }
+coa-local-aws = { workspace = true }
 coa-control-plane-server = { workspace = true }

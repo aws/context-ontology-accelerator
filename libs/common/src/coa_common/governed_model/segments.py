@@ -49,6 +49,20 @@ class Parameter:
     entity_class: str | None = None
     operator: str | None = None
     operator_override: bool = False
+    # Other words for a value, as the question may say it: alias -> the allowed value (enum) or member IRI (entity).
+    value_synonyms: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class SegmentMatching:
+    """The words a question uses for a segment, read by the Tier 1 matcher on SQL and graph segments alike.
+
+    ``triggers`` are the phrases that introduce the segment's value ("bought", "fans of"); ``synonyms`` are other
+    names for the segment itself.
+    """
+
+    triggers: tuple[str, ...] = ()
+    synonyms: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -73,6 +87,7 @@ class Segment:
     governance: Governance = Governance()
     absence: str | None = None
     description: str | None = None
+    matching: SegmentMatching = SegmentMatching()
 
 
 def check_value(parameter: Parameter, value: Any, where: str) -> Decimal | str:
@@ -99,7 +114,16 @@ def _parameter(value: Any) -> Parameter:
         doc,
         "parameters[]",
         ("name", "type"),
-        ("minimum", "maximum", "default", "allowedValues", "entityClass", "operator", "operatorOverride"),
+        (
+            "minimum",
+            "maximum",
+            "default",
+            "allowedValues",
+            "entityClass",
+            "operator",
+            "operatorOverride",
+            "valueSynonyms",
+        ),
     )
     name = _shape.ident(doc["name"], "parameter.name")
     kind = _shape.choice(doc["type"], PARAMETER_TYPES, f"parameter {name}.type")
@@ -120,6 +144,8 @@ def _parameter(value: Any) -> Parameter:
     declared = Parameter(
         name, kind, bounds.get("minimum"), bounds.get("maximum"), None, allowed, entity_class, operator, override
     )
+    if "valueSynonyms" in doc:
+        declared = replace(declared, value_synonyms=_value_synonyms(declared, doc["valueSynonyms"]))
     if "default" not in doc:
         return declared
     default = check_value(declared, doc["default"], f"parameter {name}.default")
@@ -197,7 +223,10 @@ def decode_segment(value: Any, segment_id: str, revision: int = 1) -> Segment:
     """Admit a segment document (lookup-free checks only), or raise ``ModelError``."""
     doc = _shape.mapping(value, "segment")
     _shape.members(
-        doc, "segment", ("name", "scope", "body"), ("parameters", "presets", "governance", "absence", "description")
+        doc,
+        "segment",
+        ("name", "scope", "body"),
+        ("parameters", "presets", "governance", "absence", "description", "matching"),
     )
     parameters = tuple(_parameter(p) for p in _shape.listed(doc.get("parameters", []), "parameters", True))
     _shape.unique([p.name for p in parameters], "segment.parameters")
@@ -223,7 +252,45 @@ def decode_segment(value: Any, segment_id: str, revision: int = 1) -> Segment:
         governance=decode_governance(doc.get("governance", {}), "segment.governance"),
         absence=absence,
         description=description,
+        matching=_matching(doc.get("matching", {})),
     )
+
+
+MATCHING_WORDS_MAX = 64
+"""At most this many triggers, synonyms or value synonyms per segment or parameter."""
+
+
+def _words(value: Any, where: str) -> tuple[str, ...]:
+    """Non-blank phrases, each unique ignoring case and surrounding space, at most ``MATCHING_WORDS_MAX``."""
+    words = tuple(_shape.text(v, f"{where}[]").strip() for v in _shape.listed(value, where, allow_empty=True))
+    if any(not w for w in words):
+        raise ModelError(SCHEMA_VALIDATION, f"{where} must not contain a blank phrase")
+    if len(words) > MATCHING_WORDS_MAX:
+        raise ModelError(SCHEMA_VALIDATION, f"{where} has more than {MATCHING_WORDS_MAX} phrases")
+    _shape.unique([w.casefold() for w in words], where)
+    return words
+
+
+def _matching(value: Any) -> SegmentMatching:
+    doc = _shape.mapping(value, "segment.matching")
+    _shape.members(doc, "segment.matching", (), ("triggers", "synonyms"))
+    return SegmentMatching(
+        triggers=_words(doc.get("triggers", []), "segment.matching.triggers"),
+        synonyms=_words(doc.get("synonyms", []), "segment.matching.synonyms"),
+    )
+
+
+def _value_synonyms(parameter: Parameter, value: Any) -> dict[str, str]:
+    """``alias -> value`` for an enum or entity parameter; each value must be one the parameter accepts."""
+    where = f"parameter {parameter.name}.valueSynonyms"
+    if parameter.type == "number":
+        raise ModelError(SCHEMA_VALIDATION, f"{where} applies to enum and entity parameters only")
+    doc = _shape.mapping(value, where)
+    aliases = _words(list(doc), where)
+    out: dict[str, str] = {}
+    for alias, raw in zip(aliases, doc.values(), strict=True):
+        out[alias] = str(check_value(parameter, raw, f"{where}[{alias!r}]"))
+    return out
 
 
 DESCRIPTION_MAX = 2048
@@ -254,6 +321,8 @@ def _encode_parameter(p: Parameter) -> dict[str, Any]:
         out["operator"] = p.operator
     if p.operator_override:
         out["operatorOverride"] = True
+    if p.value_synonyms:
+        out["valueSynonyms"] = dict(p.value_synonyms)
     return out
 
 
@@ -271,5 +340,10 @@ def encode_segment(segment: Segment) -> dict[str, Any]:
         out["absence"] = segment.absence
     if segment.description is not None:
         out["description"] = segment.description
+    matching = {
+        k: list(v) for k, v in (("triggers", segment.matching.triggers), ("synonyms", segment.matching.synonyms)) if v
+    }
+    if matching:
+        out["matching"] = matching
     governance = encode_governance(segment.governance)
     return {**out, "governance": governance} if governance else out

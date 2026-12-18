@@ -382,7 +382,12 @@ def test_worker_rechecks_current_grant_before_token_cleanup(
     store.release_token = release
 
     def create_then_revoke(
-        namespace: str, definition: MetricDefinition, _neptune: Any, token: str, _writer: Any
+        namespace: str,
+        definition: MetricDefinition,
+        _neptune: Any,
+        token: str,
+        _writer: Any,
+        _expected_digest: str | None = None,
     ) -> bool:
         store.create_metric(namespace, definition, keep_token=True, token=token)
         if definition.name == "cost":

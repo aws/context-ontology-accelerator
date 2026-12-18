@@ -54,20 +54,20 @@ function call(
   segments: EvaluateSegment[],
   extra: Partial<EvaluateCall> = {},
 ): EvaluateCall {
-  return { entity: "household", metrics: ["member_count"], segments, ...extra };
+  return { entity: "housemate", metrics: ["member_count"], segments, ...extra };
 }
 
 /** The seven flow questions of the affinity demo, as the Evaluate panel sends them. */
 const AFFINITY_FLOW: readonly StructuredSample[] = [
   {
     label: "Single condition",
-    question: "How many households have a YouTube app affinity above 0.8?",
+    question: "How many housemates have a YouTube app affinity above 0.8?",
     request: call([condition("app", "youtube", 0.8)]),
   },
   {
     label: "AND",
     question:
-      "How many households have YouTube above 0.8, a ChatGPT ad affinity above 0, and YouTube TV above 0.8?",
+      "How many housemates have YouTube above 0.8, a ChatGPT ad affinity above 0, and YouTube TV above 0.8?",
     request: call([
       condition("app", "youtube", 0.8),
       condition("brand", "chatgpt_ad", 0.0),
@@ -77,7 +77,7 @@ const AFFINITY_FLOW: readonly StructuredSample[] = [
   {
     label: "OR",
     question:
-      "How many households have a SportsNet network affinity above 0.7 or a sports genre affinity above 0.9?",
+      "How many housemates have a SportsNet network affinity above 0.7 or a sports genre affinity above 0.9?",
     request: call(
       [
         condition("network", "sportsnet", 0.7),
@@ -89,7 +89,7 @@ const AFFINITY_FLOW: readonly StructuredSample[] = [
   {
     label: "NOT (exclusion)",
     question:
-      "How many households have YouTube above 0.8 but not YouTube TV above 0.8?",
+      "How many housemates have YouTube above 0.8 but not YouTube TV above 0.8?",
     request: call([
       condition("app", "youtube", 0.8),
       condition("app", "youtube_tv", 0.8, true),
@@ -97,22 +97,22 @@ const AFFINITY_FLOW: readonly StructuredSample[] = [
   },
   {
     label: "Threshold change",
-    question: "How many households have a YouTube app affinity above 0.5?",
+    question: "How many housemates have a YouTube app affinity above 0.5?",
     request: call([condition("app", "youtube", 0.5)]),
   },
   {
     label: "Group by DMA",
     question:
-      "By DMA, how many households have YouTube above 0.5 and a sports genre affinity above 0.5?",
+      "By DMA, how many housemates have YouTube above 0.5 and a sports genre affinity above 0.5?",
     request: call(
       [condition("app", "youtube", 0.5), condition("genre", "sports", 0.5)],
-      { groupBy: [{ field: "households.dma" }] },
+      { groupBy: [{ field: "housemates.dma" }] },
     ),
   },
   {
     label: "Typed refusal",
     question:
-      "How many households match nine YouTube conditions at once? (beyond the engine's composition limit)",
+      "How many housemates match nine YouTube conditions at once? (beyond the engine's composition limit)",
     request: call(
       Array.from({ length: 9 }, () => condition("app", "youtube", 0.8)),
     ),

@@ -9,7 +9,7 @@ import type { ConformanceWarning, TraceStep } from "@app-types";
 import { formatEnglishMessage, type AppMessage } from "../../i18n/appMessages";
 import type { AppTranslate } from "../../i18n/LocaleProvider";
 
-/** One violation group: a (shape, constraint-component) pairing with a row count. */
+/** One violation group: a (shape, constraint-component, rule) pairing with a row count. */
 export interface ShaclGroup {
   /** Short "ShapeName.path" label (plugin prefix + namespace stripped). */
   label: string;
@@ -17,6 +17,17 @@ export interface ShaclGroup {
   component: string;
   /** Distinct result rows that hit this (shape, component) pairing. */
   rowCount: number;
+  /** Name of the steward-authored rule behind the group (free text). */
+  rule?: string;
+}
+
+/** Result of checking one rule (passed, violated, or not_checked). */
+export type ShaclRuleResult = "passed" | "violated" | "not_checked";
+
+/** One rule that was checked or could not be checked. */
+export interface ShaclRule {
+  name: string;
+  result: ShaclRuleResult;
 }
 
 /** Summary extracted from the shacl_validate trace step. */
@@ -75,6 +86,13 @@ export interface ShaclSummary {
     rationale?: string;
     contradictingEntities?: string[];
   };
+  /**
+   * Rules applied, merged across all counted steps by name (worst result wins:
+   * violated > not_checked > passed), including rules that could not be checked.
+   */
+  rules: ShaclRule[];
+  /** True total count of rules (above the capped list length). */
+  rulesTotal: number;
 }
 
 /** Shorten a shape/property URI to its local name (drops scheme + namespace). */
@@ -106,28 +124,33 @@ function numberOr(value: unknown, fallback: number): number {
 }
 
 /**
- * Client-side grouping of raw per-row warnings by (shape, component), counting
+ * Client-side grouping of raw per-row warnings by (shape, component, rule), counting
  * DISTINCT rows. Fallback for traces recorded before the backend emitted the
  * `violationsByGroup` aggregate; prefer the backend aggregate when present since
  * the raw list can be capped.
  */
 export function groupViolations(warnings: ConformanceWarning[]): ShaclGroup[] {
-  const groups = new Map<string, { component: string; rows: Set<number> }>();
+  const groups = new Map<
+    string,
+    { shape: string; component: string; rule?: string; rows: Set<number> }
+  >();
   for (const w of warnings) {
     const component = w.component ?? "";
-    const key = `${w.shape}\u0000${component}`;
+    const rule = w.rule;
+    const key = `${w.shape}\u0000${component}\u0000${rule ?? ""}`;
     let g = groups.get(key);
     if (!g) {
-      g = { component, rows: new Set<number>() };
+      g = { shape: w.shape, component, rule, rows: new Set<number>() };
       groups.set(key, g);
     }
     g.rows.add(w.row);
   }
   const out: ShaclGroup[] = [];
-  for (const [key, g] of groups) {
+  for (const g of groups.values()) {
     out.push({
-      label: shortShapeName(key.split("\u0000")[0]),
+      label: shortShapeName(g.shape),
       component: g.component,
+      rule: g.rule,
       rowCount: g.rows.size,
     });
   }
@@ -202,18 +225,19 @@ function stepGroups(step: TraceStep): ShaclGroup[] {
         return {
           label: shortShapeName(typeof rec.shape === "string" ? rec.shape : ""),
           component: typeof rec.component === "string" ? rec.component : "",
+          rule: typeof rec.rule === "string" ? rec.rule : undefined,
           rowCount: numberOr(rec.rowCount, 0),
         };
       })
     : groupViolations(step.conformanceWarnings ?? []);
 }
 
-/** Add up the groups of several steps by (label, component). */
+/** Add up the groups of several steps by (label, component, rule). */
 function mergeGroups(lists: ShaclGroup[][]): ShaclGroup[] {
   const merged = new Map<string, ShaclGroup>();
   for (const list of lists) {
     for (const g of list) {
-      const key = `${g.label}\u0000${g.component}`;
+      const key = `${g.label}\u0000${g.component}\u0000${g.rule ?? ""}`;
       const prior = merged.get(key);
       merged.set(
         key,
@@ -254,7 +278,7 @@ export function getShaclSummary(trace: TraceStep[]): ShaclSummary | null {
   // sub-result, and the summary is their total, not one of them.
   const validateSteps = trace.filter((s) => s.step === "shacl_validate");
   const ranSteps = validateSteps.filter((s) => s.status !== "skipped");
-  const counted = ranSteps.length > 0 ? ranSteps : [step];
+  const counted = dedupeGraphSteps(ranSteps.length > 0 ? ranSteps : [step]);
   const groups = mergeGroups(counted.map(stepGroups));
   const partialReason = counted
     .map(stepPartialReason)
@@ -335,6 +359,8 @@ export function getShaclSummary(trace: TraceStep[]): ShaclSummary | null {
     }
   }
 
+  const { rules, rulesTotal } = mergeRules(counted);
+
   return {
     ran: step.status !== "skipped",
     skipReason: typeof d.skipReason === "string" ? d.skipReason : undefined,
@@ -357,6 +383,85 @@ export function getShaclSummary(trace: TraceStep[]): ShaclSummary | null {
     faithfulness,
     partial: partialReason !== undefined,
     partialReason,
+    rules,
+    rulesTotal,
+  };
+}
+
+/** True for the check of the namespace graph (Tier 3), which has instances rather than result rows. */
+function isGraphStep(step: TraceStep): boolean {
+  const d: Record<string, unknown> = isRecord(step.detail) ? step.detail : {};
+  return d.source === "tier3-graph" || d.instancesValidated !== undefined;
+}
+
+/**
+ * A namespace-graph check reads the same instances every time it runs, so the standard pass and a
+ * Deep Reasoning pass in one trace would count one flagged instance twice. Keep the check that
+ * found the most; result-row checks cover different results and all stay.
+ */
+function dedupeGraphSteps(steps: TraceStep[]): TraceStep[] {
+  const graph = steps.filter(isGraphStep);
+  if (graph.length < 2) return steps;
+  const worst = graph.reduce((best, s) =>
+    stepViolationCount(s) > stepViolationCount(best) ? s : best,
+  );
+  return steps.filter((s) => !isGraphStep(s) || s === worst);
+}
+
+/** Most rules the backend names on one step (`MAX_RULES_APPLIED`); the merged list is cut at the same number. */
+const MAX_RULES_LISTED = 50;
+
+/**
+ * The rules the counted steps applied, merged by name (worst result wins), with the true
+ * total. A rule a violation group names counts as violated even when `rulesApplied` is
+ * absent. Each step's cap hides rules from its list, so the total adds what every step
+ * counted but did not list.
+ */
+function mergeRules(steps: TraceStep[]): {
+  rules: ShaclRule[];
+  rulesTotal: number;
+} {
+  const byName = new Map<string, ShaclRuleResult>();
+  const note = (name: string, result: ShaclRuleResult) => {
+    const prior = byName.get(name);
+    byName.set(name, prior ? worstRuleResult(result, prior) : result);
+  };
+  let notListed = 0;
+  for (const s of steps) {
+    const sd: Record<string, unknown> = isRecord(s.detail) ? s.detail : {};
+    let listed = 0;
+    const rawRules: unknown = sd.rulesApplied;
+    for (const r of Array.isArray(rawRules) ? rawRules : []) {
+      const rec: Record<string, unknown> = isRecord(r) ? r : {};
+      const result = rec.result;
+      if (
+        typeof rec.name === "string" &&
+        rec.name.length > 0 &&
+        (result === "passed" ||
+          result === "violated" ||
+          result === "not_checked")
+      ) {
+        note(rec.name, result);
+        listed += 1;
+      }
+    }
+    const rawGroups: unknown = sd.violationsByGroup;
+    for (const g of Array.isArray(rawGroups) ? rawGroups : []) {
+      const rec: Record<string, unknown> = isRecord(g) ? g : {};
+      if (typeof rec.rule === "string" && rec.rule.length > 0) {
+        note(rec.rule, "violated");
+      }
+    }
+    if (typeof sd.rulesAppliedCount === "number") {
+      notListed += Math.max(0, sd.rulesAppliedCount - listed);
+    }
+  }
+  const all = [...byName]
+    .map(([name, result]) => ({ name, result }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  return {
+    rules: all.slice(0, MAX_RULES_LISTED),
+    rulesTotal: all.length + notListed,
   };
 }
 
@@ -366,6 +471,16 @@ function maxOf(steps: TraceStep[], field: string): number {
     0,
     ...steps.map((s) => numberOr(isRecord(s.detail) ? s.detail[field] : 0, 0)),
   );
+}
+
+/** Compare two rule results: violated > not_checked > passed. */
+function worstRuleResult(
+  a: ShaclRuleResult,
+  b: ShaclRuleResult,
+): ShaclRuleResult {
+  if (a === "violated" || b === "violated") return "violated";
+  if (a === "not_checked" || b === "not_checked") return "not_checked";
+  return "passed";
 }
 
 /** Pluralize a count with its noun ("1 row" / "3 rows"). English only — UI copy uses {@link countText}. */
@@ -447,6 +562,7 @@ export function componentPhrase(
  * Display label for a violation group: the property name, or a plain
  * "cross-field rule" for a rule with no property. A bare shape name (no
  * property, from an older trace) is never shown; it reads as a cross-field rule.
+ * A group that carries its rule's name is labelled by {@link groupLineText}.
  */
 export function groupLabel(
   rawLabel: string,
@@ -467,17 +583,66 @@ export function groupLabel(
   return /Shape$/.test(label) || label === "" ? t("cross-field rule") : label;
 }
 
-/** One group line: "orders_status: 7 rows — not an allowed value". */
+/** One group line: "orders_status: 7 rows — not an allowed value" or "Rule name: 7 rows — not an allowed value". */
 export function groupLineText(
   g: ShaclGroup,
   unit: string,
   t: AppTranslate = formatEnglishMessage,
 ): string {
   return t("{label}: {count} — {problem}", {
-    label: groupLabel(g.label, t),
+    label: g.rule || groupLabel(g.label, t),
     count: countText(g.rowCount, unitNoun(unit), t),
     problem: componentPhrase(g.component, t),
   });
+}
+
+/** Heading of the per-rule list: "Rules checked:", with how many more rules are not shown. */
+export function rulesHeadingText(
+  shown: number,
+  total: number,
+  t: AppTranslate = formatEnglishMessage,
+): string {
+  return total > shown
+    ? t("Rules checked (+{count} more):", {
+        count: (total - shown).toLocaleString(),
+      })
+    : t("Rules checked:");
+}
+
+/**
+ * One rule line: "<name> — passed", "<name> — 7 instances flagged", or
+ * "<name> — not checked (a column it reads was not returned)".
+ */
+export function ruleLineText(
+  rule: ShaclRule,
+  unit: string,
+  groups: ShaclGroup[] | undefined,
+  t: AppTranslate = formatEnglishMessage,
+): string {
+  if (rule.result === "passed") {
+    return t("{name} — passed", { name: rule.name });
+  }
+  if (rule.result === "not_checked") {
+    return t("{name} — not checked (a column it reads was not returned)", {
+      name: rule.name,
+    });
+  }
+  // violated: show flagged count when available from groups
+  let rowCount = 0;
+  if (groups) {
+    for (const g of groups) {
+      if (g.rule === rule.name) {
+        rowCount += g.rowCount;
+      }
+    }
+  }
+  if (rowCount > 0) {
+    return t("{name} — {count} flagged", {
+      name: rule.name,
+      count: countText(rowCount, unitNoun(unit), t),
+    });
+  }
+  return t("{name} — flagged", { name: rule.name });
 }
 
 /**

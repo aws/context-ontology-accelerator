@@ -15,6 +15,7 @@ from fastapi import APIRouter, HTTPException, Request
 from rdflib import Graph
 
 from coa_ontology import dynamo_store
+from coa_ontology.validation.job_slots import JobSlots
 from coa_ontology.validation.schemas import (
     JobResponse,
     JobStatus,
@@ -22,6 +23,7 @@ from coa_ontology.validation.schemas import (
     ValidationReport,
     ValidationRequest,
     ValidationTier,
+    dedupe_preserving_order,
 )
 from coa_ontology.validation.validators import OntologyValidator
 from coa_ontology.validation.validators.tier1 import (
@@ -44,6 +46,16 @@ _log = logging.getLogger(__name__)
 
 _jobs: dict[str, JobResponse] = {}
 _job_namespaces: dict[str, str] = {}  # job_id → namespace
+
+# Each request used to start its own daemon thread with no upper bound, so a
+# burst of requests grew CPU, memory and thread count in the task until it
+# slowed down or was killed. Cap the in-flight jobs per process and shed extra
+# requests with a 429 instead of queueing them invisibly.
+MAX_CONCURRENT_VALIDATION_JOBS = 4
+_job_slots = JobSlots(MAX_CONCURRENT_VALIDATION_JOBS)
+
+# Sent as ``Retry-After`` on the 429. A typical job finishes well inside this.
+RETRY_AFTER_SECONDS = 30
 
 
 def _persist(job: JobResponse, namespace: str) -> None:
@@ -137,8 +149,11 @@ def _run_validation(job_id: str, body: ValidationRequest, namespace: str, config
 
         all_findings = []
         metrics_out: dict[str, Any] = {}
+        # The schema already de-duplicates; this also covers a body built with
+        # model_construct, so each tier's validators run once per job.
+        tiers = dedupe_preserving_order(list(body.tiers))
 
-        for tier in body.tiers:
+        for tier in tiers:
             for v in _VALIDATORS.get(tier, []):
                 all_findings.extend(
                     v.validate(
@@ -157,7 +172,7 @@ def _run_validation(job_id: str, body: ValidationRequest, namespace: str, config
             passed=passed,
             findings=all_findings,
             metrics=StructuralMetrics(**metrics_out) if metrics_out else None,
-            tiers_run=body.tiers,
+            tiers_run=tiers,
             created_at=datetime.utcnow(),
         )
         job.status = JobStatus.COMPLETED
@@ -167,19 +182,58 @@ def _run_validation(job_id: str, body: ValidationRequest, namespace: str, config
     _persist(job, namespace)
 
 
+def _run_validation_guarded(
+    slots: JobSlots, job_id: str, body: ValidationRequest, namespace: str, config: dict
+) -> None:
+    """Run one job and always return its concurrency slot, even if the job raises.
+
+    Args:
+        slots: The pool the request took the job's slot from; released exactly once here.
+        job_id: Identifier of the job to run; it holds the slot.
+        body: The validation request.
+        namespace: The namespace the job belongs to.
+        config: App config (ontology-catalog URL).
+    """
+    try:
+        _run_validation(job_id, body, namespace, config)
+    finally:
+        slots.release(job_id)
+
+
 @router.post("/", response_model=JobResponse, status_code=202)
 def start_validation(body: ValidationRequest, request: Request, namespace: str):
-    """Create a pending validation job and run it on a background thread."""
+    """Create a pending validation job and run it on a background thread, or refuse with 429 when the pool is full."""
+    # Take a slot before creating the job, without blocking, so a shed request
+    # leaves no job row and no thread behind.
+    slots = _job_slots
     job_id = str(uuid.uuid4())
-    _jobs[job_id] = JobResponse(
-        job_id=job_id,
-        status=JobStatus.PENDING,
-        created_at=datetime.utcnow(),
-    )
-    _job_namespaces[job_id] = namespace
-    _persist(_jobs[job_id], namespace)
-    config = request.app.state.config
-    Thread(target=_run_validation, args=(job_id, body, namespace, config), daemon=True).start()
+    if not slots.try_acquire(job_id):
+        # The oldest job's age tells a busy pool from one held by a job that is
+        # not finishing; the reasoner and OoPS! calls have their own timeouts.
+        _log.warning(
+            "validation_job_rejected reason=concurrency_limit limit=%d oldest_job_age_s=%.0f",
+            MAX_CONCURRENT_VALIDATION_JOBS,
+            slots.oldest_age_seconds(),
+        )
+        raise HTTPException(
+            429,
+            f"At most {MAX_CONCURRENT_VALIDATION_JOBS} validation jobs run at once; retry shortly",
+            headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
+        )
+    try:
+        _jobs[job_id] = JobResponse(
+            job_id=job_id,
+            status=JobStatus.PENDING,
+            created_at=datetime.utcnow(),
+        )
+        _job_namespaces[job_id] = namespace
+        _persist(_jobs[job_id], namespace)
+        config = request.app.state.config
+        Thread(target=_run_validation_guarded, args=(slots, job_id, body, namespace, config), daemon=True).start()
+    except BaseException:
+        # The worker never started, so it cannot release the slot itself.
+        slots.release(job_id)
+        raise
     return _jobs[job_id]
 
 

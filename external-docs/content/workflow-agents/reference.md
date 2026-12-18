@@ -658,19 +658,19 @@ Pages through ALL proposals (not capped at the first page), so the result is com
 
 Run consistency/quality checks on a proposal BEFORE accepting it.
 
-Runs SHACL constraint checking, HermiT reasoning, OoPS! pitfall detection and an LLM review over the proposal's Turtle, or over its draft's current revision when it is open in the Ontology designer (all three tiers unless `tiers` narrows them). It starts a job that takes time and is not a free read, but it does not change the proposal.
+Runs HermiT reasoning, subclass cycle, connectivity, datatype token and SHACL checks, structural metrics and review checks (OoPS! pitfall detection when the deployment configures it, missing labels and comments, ambiguous matches) over the proposal's Turtle, or over its draft's current revision when it is open in the Ontology designer (all three tiers unless `tiers` narrows them). No LLM reviews it. It starts a job that takes time and is not a free read, but it does not change the proposal.
 
 **Arguments**
 
 - `proposal_id` (string, required): The proposal to validate.
 - `timeout_seconds` (integer, optional): Give up and raise after this long (default 600s).
 - `shacl_shapes_turtle` (string, optional): SHACL shapes to check the ontology against — the `shapes_turtle` from `compile_constraints`. Without it the SHACL tier runs with no shapes.
-- `tiers` (array, optional): Which tiers to run: `tier1_blocking` (findings block acceptance: SHACL, reasoning), `tier2_scoring` (quality score) and/or `tier3_review` (LLM review). Omit for all three; `["tier1_blocking"]` is the quick pre-accept check.
-- `competency_questions` (array, optional): Questions the ontology should be able to answer (each 1-4096 characters), for the tier-3 LLM review.
+- `tiers` (array, optional): Which tiers to run: `tier1_blocking` (the core checks: reasoning, subclass cycles, connectivity, datatype tokens and SHACL; despite the name, their findings do not block acceptance), `tier2_scoring` (quality score) and/or `tier3_review` (the review checks above). Omit for all three; `["tier1_blocking"]` is the quick pre-accept check.
+- `competency_questions` (array, optional): Questions the ontology should be able to answer (each 1-4096 characters). Tier 3 only lists each one back as not yet evaluated (`CQ_NOT_EVALUATED`); nothing checks them.
 
 **Returns**
 
-The terminal validation job (`status == "completed"`), whose `report` carries `passed` (no blocking findings), `findings` (each with `tier`, `severity`, `code`, `message` and `details`), `tiersRun` and `createdAt`. A `report.passed` of `false` is still returned normally — read the verdict; only a job that fails to RUN raises.
+The terminal validation job (`status == "completed"`), whose `report` carries `passed` (no error findings), `findings` (each with `tier`, `severity`, `code`, `message` and `details`), `tiersRun` and `createdAt`. A `report.passed` of `false` is still returned normally — read the verdict; only a job that fails to RUN raises.
 
 #### `accept_proposal`
 
@@ -1018,6 +1018,7 @@ The terminal `IngestJob` (`status == "completed"`) plus `ontologyId`.
 **Raises**
 
 - RuntimeError: the ingest job failed (its `error` says why) or the poll timed out.
+- CoaApiError: COA refused the upload, e.g. 409 while an ontology delete runs in the namespace (nothing was started; retry once it has ended), while another upload of the same ontology runs (retry once it has finished; one that stopped reads as failed after six hours, and the ontology must then be deleted before it is uploaded again), or while a delete of this ontology has not finished (delete it again first; when list_ontologies does not show it, COA runs that delete again itself: upload once it has finished).
 
 #### `fetch_ontology`
 
@@ -1066,7 +1067,7 @@ PERMANENT and wide: COA drops the ontology's graph triples and vector embeddings
 Guards, checked before anything is deleted:
 - `ontology_id` must match, exactly, the `ontologyId` of an ontology `list_ontologies` currently returns (copy it from there; a guessed or near-miss IRI is refused).
 - Only INDUCED, USER_UPLOADED and USER_CREATED ontologies can be deleted (e.g. to undo a mistaken `upload_ontology`). Foundational and untyped ontologies are refused: they are COA's grounding catalog.
-- A USER_UPLOADED or USER_CREATED ontology is refused while the namespace holds any INDUCED ontology, whether or not it was grounded against this one (COA answers 409). The refusal names the induced ontologies; delete those first. Once none is left, deleting an uploaded ontology also deletes any proposals grounded against it (listed in the preview).
+- A USER_UPLOADED or USER_CREATED ontology is refused while the namespace holds any INDUCED ontology, whether or not it was grounded against this one (COA answers 409). The refusal names the induced ontologies; delete those first. Once none is left, deleting an uploaded ontology also deletes any proposals grounded against it (listed in the preview). One already `deleting` is not refused here: COA finishes a delete that has dropped the ontology's graph, and answers 409 to one that had not.
 
 With `apply=True` this calls `DeleteOntology` and polls until the ontology is no longer listed (COA keeps it listed as `deleting` until its background teardown finishes). An ontology already `deleting` rejoins that delete; a stuck delete (`deleteError` set) is re-sent. COA sets `deleteError` on a delete whose teardown died once it has made no progress for 30 minutes, and answers a DELETE sent again while this ontology's teardown still runs without starting a second one. If a previous `apply=True` timed out with the ontology still `deleting` and no `deleteError`, run a fresh dry run and pass `resend=True` to send the delete again. Use `resend` ONLY then. The tool refuses `resend` while the row was updated less than 30 minutes ago, whatever `timeout_seconds` says; a row whose `updatedAt` cannot be read counts as old. COA refuses the DELETE (409) while a deployment, another ontology's delete or a version publish runs in the namespace; nothing is deleted then.
 
@@ -1080,7 +1081,7 @@ With `apply=True` this calls `DeleteOntology` and polls until the ontology is no
 
 **Returns**
 
-Dry run: `{dryRun: True, ontology: {...}, proposalsToDelete: [...], datasourceIds: [...], confirmationCode, note}`. Applied: `{dryRun: False, deleted: True, ontologyId, proposalsToDelete}` (the proposals COA was asked to remove with it; its proposal cleanup is best-effort). Refused: `{error: "not_found" (plus `knownOntologyIds`) | "refused" (plus `inducedOntologyIds` when induced ontologies block it) | "confirmation", errors: [...]}` with nothing deleted.
+Dry run: `{dryRun: True, ontology: {...}, proposalsToDelete: [...], datasourceIds: [...], confirmationCode, note}`. Applied: `{dryRun: False, deleted: True, ontologyId, proposalsToDelete}` (the proposals COA was asked to remove with it; one of them it could not delete ends the delete with a `deleteError` once the graph and embeddings are gone, and applying again finishes it, see Raises). Refused: `{error: "not_found" (plus `knownOntologyIds`) | "refused" (plus `inducedOntologyIds` when induced ontologies block it) | "confirmation", errors: [...]}` with nothing deleted.
 
 **Raises**
 
@@ -1193,7 +1194,7 @@ Takes the same arguments as `create_metric`. Problems come back as findings, not
 - `unit` (string, optional): E.g. `USD`.
 - `return_type` (string, optional): E.g. `decimal`.
 - `ai_context` (object, optional): `{"synonyms": [...], "instructions": "...", "examples": [...]}`.
-- `ontology_concepts` (array, optional): Ontology class labels or URIs it relates to.
+- `ontology_concepts` (array, optional): Ontology class labels, synonyms (skos:altLabel, skos:prefLabel) or URIs it relates to.
 
 **Returns**
 
@@ -1217,7 +1218,7 @@ The data source must be `APPROVED`. COA rejects SQL that is not a complete read-
 - `unit` (string, optional): E.g. `USD`.
 - `return_type` (string, optional): E.g. `decimal`.
 - `ai_context` (object, optional): `{"synonyms": [...], "instructions": "...", "examples": [...]}`.
-- `ontology_concepts` (array, optional): Ontology class labels or URIs it relates to.
+- `ontology_concepts` (array, optional): Ontology class labels, synonyms (skos:altLabel, skos:prefLabel) or URIs it relates to.
 
 **Returns**
 

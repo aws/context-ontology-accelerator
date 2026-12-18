@@ -82,3 +82,13 @@ async def test_shutdown_without_the_strategy_is_a_no_op():
     with patch.object(main, "_sparql_client_cache", None):
         async with main._lifespan(main.app):
             pass
+
+
+async def test_shutdown_stops_the_catalog_refresher_before_the_clients_close():
+    order: list[str] = []
+    strategy = MagicMock(stop_refresher=AsyncMock(side_effect=lambda: order.append("refresher")))
+    cache = MagicMock(aclose=AsyncMock(side_effect=lambda: order.append("clients")))
+    with patch.object(main, "_sparql_strategy", strategy), patch.object(main, "_sparql_client_cache", cache):
+        async with main._lifespan(main.app):
+            pass
+    assert order == ["refresher", "clients"]

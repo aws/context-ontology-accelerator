@@ -100,14 +100,13 @@ def test_accepts_valid_namespace_scoped_key(monkeypatch):
         lambda job_id, ontology_id, status, namespace="default": created.update({"job_id": job_id, "ns": namespace}),
     )
     # No pre-existing registry row → the handler writes an "ingesting" stub so
-    # the ontology shows in the list immediately. Mock both the lookup and the
-    # stub write (they hit DynamoDB, absent in unit tests) and capture the stub.
-    monkeypatch.setattr(mod.dynamo_store, "get_ontology_registry", lambda ns, oid: None)
+    # the ontology shows in the list immediately. Mock the stub write (it hits
+    # DynamoDB, absent in unit tests) and capture the stub.
     stub: dict = {}
     monkeypatch.setattr(
-        mod.dynamo_store,
-        "update_ontology_registry",
-        lambda ns, oid, **fields: stub.update({"ns": ns, "oid": oid, **fields}),
+        mod.version_registry,
+        "put_ingest_stub",
+        lambda ns, oid, fields: stub.update({"ns": ns, "oid": oid, **fields}) or True,
     )
 
     # Don't actually run the background ingest.
@@ -118,7 +117,7 @@ def test_accepts_valid_namespace_scoped_key(monkeypatch):
         def start(self):
             pass
 
-    monkeypatch.setattr("threading.Thread", _NoopThread)
+    monkeypatch.setattr(mod, "Thread", _NoopThread)
 
     out = ingest_ontology_from_s3(
         ontology_id="https://example.org/o",
@@ -143,9 +142,8 @@ def test_contract_enums_reach_the_ingest_as_plain_strings(fmt, ontology_type, mo
     import coa_ontology.catalog.routers.ontologies as mod
 
     monkeypatch.setattr(mod.dynamo_store, "put_ingest_job", lambda *a, **k: None)
-    monkeypatch.setattr(mod.dynamo_store, "get_ontology_registry", lambda ns, oid: None)
     stub: dict = {}
-    monkeypatch.setattr(mod.dynamo_store, "update_ontology_registry", lambda ns, oid, **fields: stub.update(fields))
+    monkeypatch.setattr(mod.version_registry, "put_ingest_stub", lambda ns, oid, fields: stub.update(fields) or True)
     started: dict = {}
 
     class _CapturingThread:
@@ -155,14 +153,14 @@ def test_contract_enums_reach_the_ingest_as_plain_strings(fmt, ontology_type, mo
         def start(self):
             pass
 
-    monkeypatch.setattr("threading.Thread", _CapturingThread)
+    monkeypatch.setattr(mod, "Thread", _CapturingThread)
 
     body = IngestFromS3Request.model_validate(
         {"s3_key": "ontology-uploads/ns-a/u1/my.ttl", "format": fmt, "ontology_type": ontology_type}
     )
     ingest_ontology_from_s3(ontology_id="https://example.org/o", body=body, namespace="ns-a")
 
-    _job, _oid, _key, sent_fmt, _title, sent_type, _ns = started["args"]
+    _job, _oid, _key, sent_fmt, _title, sent_type, _ns, _stub_owner = started["args"]
     assert type(sent_fmt) is str and sent_fmt == (fmt or "turtle")
     assert type(sent_type) is str and sent_type == (ontology_type or "user_created")
     assert type(stub["format"]) is str and type(stub["ontology_type"]) is str

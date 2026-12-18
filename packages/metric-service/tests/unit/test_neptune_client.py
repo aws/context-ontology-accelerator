@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -84,6 +85,29 @@ class TestHelpers:
 
     def test_metric_uri(self) -> None:
         assert _metric_uri("my-ns", "revenue") == f"urn:{URN_PREFIX}:my-ns:metric:revenue"
+
+    def test_non_ascii_text_in_a_query_is_stored_unchanged_and_without_an_8_digit_escape(self) -> None:
+        """The literal decodes to the non-ASCII text, and holds no 8-digit escape (Neptune refuses one)."""
+        import json  # noqa: PLC0415
+
+        import pyoxigraph  # noqa: PLC0415
+
+        query = 'SELECT ?x WHERE { BIND("caf\u00e9 \U0001f600 \\u00e9" AS ?x) }'
+        metric = MetricDefinition(
+            name="cafe_count",
+            description="d",
+            expression_dialects=[MetricDialect(dialect="", expression=query)],
+            data_source_id="ds",
+            source_table="",
+            ai_context=MetricAiContext(synonyms=["caf\u00e9"], instructions="", examples=[]),
+        )
+        triples = MetricNeptuneClient()._build_triples("test-ns", metric)
+        assert not any("\\U" in triple for triple in triples)
+        store = pyoxigraph.Store()
+        store.update("INSERT DATA { " + "\n".join(triples) + " }")
+        stored = {str(q.predicate.value): q.object.value for q in store}
+        assert json.loads(stored[f"{COA_VOCAB}expressionDialects"]) == [{"dialect": "", "expression": query}]
+        assert json.loads(stored[f"{COA_VOCAB}aiContext"])["synonyms"] == ["caf\u00e9"]
 
 
 class TestCreateMetric:
@@ -477,8 +501,29 @@ class TestResolveClassUris:
 
         assert raised.value.__class__ is ValueError
 
+    @pytest.fixture
+    def rdf_dataset(self, monkeypatch: pytest.MonkeyPatch):
+        """An in-memory RDF dataset that answers the resolver's SPARQL, with the ``ns`` and ``other-ns`` graphs."""
+        import json
+
+        from rdflib import Dataset, URIRef
+
+        monkeypatch.delenv("NDB_GRAPH_URI_BASE", raising=False)
+        monkeypatch.delenv("NDB_GRAPH_URI", raising=False)
+        base = "https://ontology-workbench.local"
+        dataset = Dataset()
+        graphs = SimpleNamespace(
+            own=dataset.graph(URIRef(f"{base}/ns/ontology")), other=dataset.graph(URIRef(f"{base}/other-ns/ontology"))
+        )
+
+        def run(query: str) -> dict:
+            return json.loads(dataset.query(query).serialize(format="json"))
+
+        with patch("coa_metrics.neptune_client._sparql_query", side_effect=run):
+            yield graphs
+
     def test_resolve_matches_language_tagged_labels_by_lexical_form(
-        self, client: MetricNeptuneClient, monkeypatch: pytest.MonkeyPatch
+        self, client: MetricNeptuneClient, rdf_dataset: SimpleNamespace
     ) -> None:
         """A plain concept name resolves a class whose label is language-tagged.
 
@@ -487,16 +532,9 @@ class TestResolveClassUris:
         plain ``"空調設備"`` are different RDF terms and only compare equal by
         ``STR()``. A label in another namespace's graph still does not match.
         """
-        import json
+        from rdflib import OWL, RDF, RDFS, Literal, URIRef
 
-        from rdflib import OWL, RDF, RDFS, Dataset, Literal, URIRef
-
-        monkeypatch.delenv("NDB_GRAPH_URI_BASE", raising=False)
-        monkeypatch.delenv("NDB_GRAPH_URI", raising=False)
-        base = "https://ontology-workbench.local"
-        dataset = Dataset()
-        own = dataset.graph(URIRef(f"{base}/ns/ontology"))
-        other = dataset.graph(URIRef(f"{base}/other-ns/ontology"))
+        own, other = rdf_dataset.own, rdf_dataset.other
         tagged = URIRef("http://example.org/AirConditioner")
         plain = URIRef("http://example.org/Order")
         foreign = URIRef("http://example.org/Foreign")
@@ -507,13 +545,78 @@ class TestResolveClassUris:
         other.add((foreign, RDF.type, OWL.Class))
         other.add((foreign, RDFS.label, Literal("Foreign", lang="ja")))
 
-        def run(query: str) -> dict:
-            return json.loads(dataset.query(query).serialize(format="json"))
-
-        with patch("coa_metrics.neptune_client._sparql_query", side_effect=run):
-            result = client.resolve_class_uris("ns", ["空調設備", "Order", "Foreign"])
+        result = client.resolve_class_uris("ns", ["空調設備", "Order", "Foreign"])
 
         assert result == [str(tagged), str(plain)]
+
+    def test_resolve_matches_synonyms_and_prefers_rdfs_label(
+        self, client: MetricNeptuneClient, rdf_dataset: SimpleNamespace
+    ) -> None:
+        """A metric's ontology concept may name a class by a synonym.
+
+        ``skos:altLabel`` and ``skos:prefLabel`` resolve like ``rdfs:label``. When one
+        word is the ``rdfs:label`` of one class and a synonym of another, the
+        ``rdfs:label`` class wins, whatever the URIs sort like.
+        """
+        from rdflib import OWL, RDF, RDFS, SKOS, Literal, URIRef
+
+        own, other = rdf_dataset.own, rdf_dataset.other
+        customer = URIRef("http://example.org/Customer")
+        pref = URIRef("http://example.org/Partner")
+        # The synonym holder sorts first by URI; the label holder must still win.
+        synonym_holder = URIRef("http://example.org/A_Account")
+        label_holder = URIRef("http://example.org/Z_Client")
+        foreign = URIRef("http://example.org/Foreign")
+        for cls in (customer, pref, synonym_holder, label_holder):
+            own.add((cls, RDF.type, OWL.Class))
+        own.add((customer, RDFS.label, Literal("Customer")))
+        own.add((customer, SKOS.altLabel, Literal("顧客", lang="ja")))
+        own.add((pref, SKOS.prefLabel, Literal("Partner")))
+        own.add((synonym_holder, RDFS.label, Literal("Account")))
+        own.add((synonym_holder, SKOS.altLabel, Literal("Client")))
+        own.add((label_holder, RDFS.label, Literal("Client")))
+        other.add((foreign, RDF.type, OWL.Class))
+        other.add((foreign, SKOS.altLabel, Literal("Outsider")))
+
+        result = client.resolve_class_uris("ns", ["顧客", "Partner", "Client", "Outsider"])
+
+        assert result == [str(customer), str(pref), str(label_holder)]
+
+    def test_resolve_prefers_pref_label_over_alt_label(
+        self, client: MetricNeptuneClient, rdf_dataset: SimpleNamespace
+    ) -> None:
+        from rdflib import OWL, RDF, SKOS, Literal, URIRef
+
+        alt_holder = URIRef("http://example.org/A_Alt")  # sorts first, so only the rank can make the other win
+        pref_holder = URIRef("http://example.org/Z_Pref")
+        for cls in (alt_holder, pref_holder):
+            rdf_dataset.own.add((cls, RDF.type, OWL.Class))
+        rdf_dataset.own.add((alt_holder, SKOS.altLabel, Literal("Buyer")))
+        rdf_dataset.own.add((pref_holder, SKOS.prefLabel, Literal("Buyer")))
+
+        assert client.resolve_class_uris("ns", ["Buyer"]) == [str(pref_holder)]
+
+    def test_resolve_warns_when_a_name_matches_several_classes_at_the_same_rank(
+        self, client: MetricNeptuneClient, rdf_dataset: SimpleNamespace
+    ) -> None:
+        from rdflib import OWL, RDF, SKOS, Literal, URIRef
+
+        first, second = URIRef("http://example.org/A_One"), URIRef("http://example.org/B_Two")
+        for cls in (first, second):
+            rdf_dataset.own.add((cls, RDF.type, OWL.Class))
+            rdf_dataset.own.add((cls, SKOS.altLabel, Literal("Shared")))
+
+        with patch.object(neptune_client.logger, "warning") as warning:
+            result = client.resolve_class_uris("ns", ["Shared"])
+
+        assert result == [str(first)]
+        warning.assert_called_once_with(
+            "ontology_concept_ambiguous",
+            concept="Shared",
+            chosen=str(first),
+            candidates=[str(first), str(second)],
+            namespace="ns",
+        )
 
     @patch("coa_metrics.neptune_client._sparql_query")
     def test_resolve_drops_unresolvable(self, mock_query: patch, client: MetricNeptuneClient) -> None:

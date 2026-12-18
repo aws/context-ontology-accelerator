@@ -63,7 +63,7 @@ async function manualClass(container: HTMLElement) {
   classes.selectOptionByValue("__other__");
   await userEvent.type(
     screen.getByRole("textbox", { name: "Member class IRI" }),
-    "https://example.test/Household",
+    "https://example.test/Housemate",
   );
 }
 
@@ -98,11 +98,11 @@ describe("graph builder vocabulary failures", () => {
     await userEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(retry).toHaveBeenCalledTimes(1);
     readError = null;
-    classes = [{ uri: "https://example.test/Household", label: "Household" }];
+    classes = [{ uri: "https://example.test/Housemate", label: "Housemate" }];
     view.rerender(form());
     select(view.container, "graph-member-class").openDropdown();
     await waitFor(() =>
-      expect(screen.getByText("Household")).toBeInTheDocument(),
+      expect(screen.getByText("Housemate")).toBeInTheDocument(),
     );
     expect(
       screen.queryByText(/The ontology could not be loaded/),

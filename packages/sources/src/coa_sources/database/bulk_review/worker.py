@@ -64,6 +64,10 @@ _REVIEW_QUEUE_URL: str = os.environ.get("REVIEW_QUEUE_URL", "")
 # state on reject. Only the re-scan approve/reject paths use it.
 _BUCKET_NAME: str = os.environ.get("BUCKET_NAME", "")
 
+# The queue's maxReceiveCount (sources-stack.ts). On that delivery a ClientError marks the source failed
+# before it is re-raised: SQS then dead-letters the message, and only an alarm reads that DLQ.
+_MAX_RECEIVE_COUNT = int(os.environ.get("BULK_REVIEW_MAX_RECEIVE_COUNT", "3"))
+
 _sqs = None
 
 
@@ -256,6 +260,8 @@ def _enqueue_continuation(msg: BulkReviewMessage, next_token: str, tables_approv
                 "decision": msg.decision,
                 "nextToken": next_token,
                 "tablesApprovedSoFar": tables_approved,
+                # Without this the last page runs as a plain approve and skips the re-scan removals and backup cleanup.
+                "isRescan": msg.is_rescan,
             }
         ),
     )
@@ -910,6 +916,13 @@ def _mark_failed(namespace_id: str, source_id: str, decision: str | None) -> Non
         )
 
 
+def _receive_count(record: dict[str, Any]) -> int:
+    try:
+        return int(record.get("attributes", {}).get("ApproximateReceiveCount", 1))
+    except (TypeError, ValueError):
+        return 1
+
+
 def handler(event: dict[str, Any], context: object) -> None:
     """Lambda entry point — process one SQS record per invocation (batchSize=1)."""
     for record in event.get("Records", []):
@@ -953,10 +966,28 @@ def handler(event: dict[str, Any], context: object) -> None:
                 },
             )
         except ClientError:
+            receive_count = _receive_count(record)
             logger.exception(
                 "bulk_review_transient_error",
-                extra={"namespace_id": msg.namespace_id, "source_id": msg.source_id},
+                extra={
+                    "namespace_id": msg.namespace_id,
+                    "source_id": msg.source_id,
+                    "message_id": message_id,
+                    "receive_count": receive_count,
+                },
             )
+            # Retried by SQS, so the source stays transient until the last allowed delivery.
+            if receive_count >= _MAX_RECEIVE_COUNT:
+                logger.error(
+                    "bulk_review_retries_exhausted",
+                    extra={
+                        "namespace_id": msg.namespace_id,
+                        "source_id": msg.source_id,
+                        "decision": msg.decision,
+                        "message_id": message_id,
+                    },
+                )
+                _mark_failed(msg.namespace_id, msg.source_id, msg.decision)
             raise
         except Exception:
             logger.exception(

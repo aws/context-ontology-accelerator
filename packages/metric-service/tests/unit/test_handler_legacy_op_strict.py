@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 
+from .refusal_words import ANY_REASON
 from .test_evaluate_metrics_filters import _graph_members_with_fields
 from .test_evaluate_metrics_operators_and_numbers import _governed
 from .test_evaluate_metrics_segment_logic import _graph, _sql
@@ -23,7 +24,7 @@ from .test_governed_store import neptune  # noqa: F401  (the local SPARQL engine
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("neptune")]
 
 SEAM_OPS = ["EQ", "NE", "GT", "GTE", "LT", "LTE"]
-REFUSED = {"status": "refused", "code": "not_in_enum", "answerExecutions": 0}
+REFUSED = {"status": "refused", "code": "not_in_enum", "message": ANY_REASON, "answerExecutions": 0}
 
 
 @pytest.mark.parametrize("op", SEAM_OPS)

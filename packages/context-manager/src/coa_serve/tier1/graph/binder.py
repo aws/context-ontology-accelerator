@@ -453,7 +453,7 @@ def _word(tokens: Sequence[str], i: int, vocab: _Vocabulary, labels: LabelIndex,
     if tokens[i] in SUBJECT_WORDS:
         reading.extend_subject(i, 1)
     if tokens[i] in SCOPE_WORDS and reading.aggregates:
-        return 1  # "of any household": only an aggregate question has a scope
+        return 1  # "of any housemate": only an aggregate question has a scope
     return 1 if tokens[i] in vocab.schema_words or tokens[i] in FILLER else 0
 
 
@@ -628,7 +628,7 @@ def _asks_the_value(tokens: list[str], metric: GraphMetric, span: str, entities:
     """The value allow rule (lexicon_en.VALUE_OPENERS): the question asks for this metric's value of ``span`` only.
 
     The value words may only be the value's own, its class's and the metric's name words, so "min score" or
-    "households" in them declines.
+    "housemates" in them declines.
     """
     rest = _after_opener(tokens)
     if not rest or (rest[0],) not in AGGREGATES:

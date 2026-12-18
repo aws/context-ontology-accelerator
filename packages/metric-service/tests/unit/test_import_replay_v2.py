@@ -195,8 +195,8 @@ def test_plan_payload_rejects_an_unknown_schema_version() -> None:
     from coa_metrics.api.import_plan_payload import canonical_plan_payload_bytes, parse_plan_payload
 
     raw = json.loads(canonical_plan_payload_bytes(_payload()))
-    raw["schemaVersion"] = 5  # v4 is the fragment schema (test_osi_fragment_roundtrip.py)
-    with pytest.raises(ValueError, match="schema version 5"):
+    raw["schemaVersion"] = 99  # past the newest (5, a guarded UPDATE)
+    with pytest.raises(ValueError, match="schema version 99"):
         parse_plan_payload(json.dumps(raw).encode())
 
 
@@ -696,3 +696,13 @@ def test_the_worker_refuses_an_oversized_source_from_its_size_before_reading_it(
     with patch("coa_metrics.api.import_worker._get_s3", return_value=s3), pytest.raises(InvalidImportSourceError):
         _load_source_document({"s3VersionId": "v1"}, "ns-1/imports/jobs/source.yaml", metrics_total=1)
     body.read.assert_not_called()
+
+
+def test_definition_digest_ignores_a_repeated_concept() -> None:
+    from coa_metrics.api.import_plan_payload import definition_digest
+
+    iri = "https://example.com/onto#Revenue"
+    # the store keeps one triple per distinct IRI, so a repeated concept must digest like the stored metric
+    assert definition_digest(_definition("m", concepts=[iri, iri])) == definition_digest(
+        _definition("m", concepts=[iri])
+    )

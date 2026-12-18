@@ -471,6 +471,7 @@ class TestDiscoveryHandler:
         mock_read_accepted,
         mock_s3_client,
         mock_upload,
+        caplog,
     ):
         """A re-scan (isRescan=True) merges the fresh scan onto the accepted
         assets — preserving curated metadata, resetting only changed items to
@@ -516,19 +517,21 @@ class TestDiscoveryHandler:
         )
         mock_get_connector.return_value = connector
 
-        handler(
-            {
-                "datasourceId": "DS#ds-1",
-                "scanJobId": "SCAN#s",
-                "namespaceId": "ns-1",
-                "scanType": "full",
-                "isRescan": True,
-            },
-            None,
-        )
+        with caplog.at_level(logging.INFO, logger=MODULE):
+            handler(
+                {
+                    "datasourceId": "DS#ds-1",
+                    "scanJobId": "SCAN#s",
+                    "namespaceId": "ns-1",
+                    "scanType": "full",
+                    "isRescan": True,
+                },
+                None,
+            )
 
-        # Accepted assets were read to compute the diff.
+        # Accepted assets were read to compute the diff, after a start line.
         mock_read_accepted.assert_called_once()
+        assert "Re-scan asset read starting: datasource=DS#ds-1 remaining_s=" in caplog.text
 
         # The write received the MERGED table: fresh type, preserved steward
         # description, review reset to PENDING_REVIEW.

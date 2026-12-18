@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """A source whose engine stores xsd:dateTime as UTC instants refuses local wall-clock time queries.
 
-Neptune 1.4.8.1 reads a stored "2026-04-01T00:30:00" back as "2026-04-01T00:30:00.000Z", so a
+Neptune 1.4.8.1 reads a stored "2026-04-01T00:30:00" back as "2026-04-01T00:30:00.000Z" (NEPTUNE_RUN_20261020), so a
 localValues field's wall-clock times cannot be told from UTC instants. A source declaring datetime_storage "utc"
 refuses ranges and grains over such fields with query_semantics/time_not_queryable before execution; fields whose
 values carry an offset still answer, and the default ("lexical", as RDFLib keeps them) is unchanged.

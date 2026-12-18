@@ -40,6 +40,7 @@ use com.amazon.semanticcontext.graphstudio#RedoStudioChange
 use com.amazon.semanticcontext.graphstudio#RunStudioQuery
 use com.amazon.semanticcontext.graphstudio#SearchStudioTerms
 use com.amazon.semanticcontext.graphstudio#SendStudioMessage
+use com.amazon.semanticcontext.graphstudio#SuggestStudioQuestions
 use com.amazon.semanticcontext.graphstudio#UndoStudioChange
 use com.amazon.semanticcontext.metric#BulkDeleteMetrics
 use com.amazon.semanticcontext.metric#CompileMetrics
@@ -327,6 +328,7 @@ service ControlPlaneService {
         PutStudioQuestion
         DeleteStudioQuestion
         CheckStudioQuestion
+        SuggestStudioQuestions
     ]
     errors: [
         ValidationError

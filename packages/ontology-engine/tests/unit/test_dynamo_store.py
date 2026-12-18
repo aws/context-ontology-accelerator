@@ -6,9 +6,11 @@
 from __future__ import annotations
 
 import re
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from botocore.exceptions import ClientError
 from coa_common.constants import RESOURCE_PREFIX
 
 pytestmark = pytest.mark.unit
@@ -45,6 +47,9 @@ class _FakeDynamoTable:
         # Every ``scan`` call's kwargs, so tests can count reads and check what
         # was sent (e.g. no per-call ``Limit``).
         self.scan_calls: list[dict] = []
+        # ``delete_proposal`` deletes a proposal's META and its deletion marker in one transaction.
+        self.name = "ontology-engine"
+        self.meta = SimpleNamespace(client=SimpleNamespace(transact_write_items=self._transact_write_items))
 
     def put_item(self, Item):
         self.items[(Item["PK"], Item["SK"])] = dict(Item)
@@ -75,11 +80,27 @@ class _FakeDynamoTable:
 
         return _Batch()
 
-    def get_item(self, Key, ConsistentRead=False):
+    def get_item(self, Key, ConsistentRead=False, ProjectionExpression=None):
         item = self.items.get((Key["PK"], Key["SK"]))
         return {"Item": dict(item)} if item is not None else {}
 
+    def _transact_write_items(self, TransactItems):
+        # Only the unconditional deletes ``delete_proposal`` sends.
+        assert all(set(op) == {"Delete"} and "ConditionExpression" not in op["Delete"] for op in TransactItems)
+        for op in TransactItems:
+            self.delete_item(Key=op["Delete"]["Key"])
+        return {}
+
     def update_item(self, Key, UpdateExpression, **kwargs):
+        # Other conditions are not modelled, but an update that needs its row (``update_proposal``'s
+        # ``attribute_exists(PK)``) fails on a missing one, as DynamoDB's does.
+        if str(kwargs.get("ConditionExpression", "")).startswith("attribute_exists(PK)") and (
+            (Key["PK"], Key["SK"]) not in self.items
+        ):
+            raise ClientError(
+                {"Error": {"Code": "ConditionalCheckFailedException", "Message": "The conditional request failed"}},
+                "UpdateItem",
+            )
         item = dict(self.items.get((Key["PK"], Key["SK"]), {**Key}))
         values = kwargs.get("ExpressionAttributeValues", {})
         names = kwargs.get("ExpressionAttributeNames", {}) or {}
@@ -513,6 +534,7 @@ class TestProposalMatchesS3Offload:
         from coa_ontology import dynamo_store as ds
 
         ns, pid = "ns-big", "p-big"
+        fake_dynamo.put_item(Item={"PK": f"{ns}#PROPOSAL#{pid}", "SK": "META", "proposal_id": pid, "status": "pending"})
         # A matches blob large enough to blow the 400 KB inline limit.
         big_matches = [{"source_table": f"t{i}", "candidates": ["x" * 500 for _ in range(20)]} for i in range(60)]
         matches_key = ds.put_proposal_matches_s3(pid, big_matches, namespace=ns)

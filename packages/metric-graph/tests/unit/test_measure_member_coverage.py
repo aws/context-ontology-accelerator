@@ -24,14 +24,21 @@ def test_jazz_member_count_by_region(tmp_path: Path) -> None:
     assert counts(tmp_path) == ("ok", [("East", 1), ("West", 1)])
 
 
+def test_groups_that_count_a_member_twice_refuse_incomplete_dimension(tmp_path: Path) -> None:
+    assert counts(tmp_path, "MULTI_REGION", interest()) == ("refused", "execution", "incomplete_dimension")
+
+
 @pytest.mark.parametrize(
-    ("variant", "segment"),
-    [("MISSING_REGION", interest()), ("MULTI_REGION", interest()), ("ALL_MISSING", interest(BLUES))],
+    ("variant", "segment", "groups"),
+    [
+        ("MISSING_REGION", interest(), [("East", 1), ("West", 1), (None, 1)]),
+        ("ALL_MISSING", interest(BLUES), [(None, 1)]),
+    ],
 )
-def test_groups_that_do_not_cover_the_cohort_refuse_incomplete_dimension(
-    tmp_path: Path, variant: str, segment: dict[str, object]
+def test_members_without_a_value_are_the_null_group(
+    tmp_path: Path, variant: str, segment: dict[str, object], groups: list[tuple[object, int]]
 ) -> None:
-    assert counts(tmp_path, variant, segment) == ("refused", "execution", "incomplete_dimension")
+    assert counts(tmp_path, variant, segment) == ("ok", groups)
 
 
 def test_an_empty_cohort_has_no_groups(tmp_path: Path) -> None:
@@ -59,3 +66,10 @@ def test_member_count_needs_a_segment(tmp_path: Path) -> None:
     no_segments = {"segments": [], "metrics": ["member_count"], "groupBy": [{"field": "region"}]}
     result = execute_measure(metrics, sources, catalog, no_segments)
     assert (result["status"], result["code"]) == ("refused", "unsupported_composition")
+
+
+@pytest.mark.parametrize(("max_groups", "expected"), [(2, "refused"), (3, "ok")])
+def test_members_without_a_value_count_against_max_groups_as_on_sql(
+    tmp_path: Path, max_groups: int, expected: str
+) -> None:
+    assert counts(tmp_path, "MISSING_REGION", interest(), max_groups=max_groups)[0] == expected

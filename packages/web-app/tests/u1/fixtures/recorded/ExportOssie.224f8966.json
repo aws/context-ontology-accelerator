@@ -1,0 +1,18 @@
+{
+  "operationId": "ExportOssie",
+  "pathTemplate": "/namespaces/{namespaceId}/export-ossie",
+  "method": "GET",
+  "path": "/namespaces/224f8966-246c-4d6f-beba-d601478660ee/export-ossie",
+  "query": {},
+  "status": 400,
+  "contentType": "application/json",
+  "body": {
+    "code": "graph_only_namespace",
+    "message": "a graph-only namespace has no relational dataset Ossie can hold; nothing is exported. Use the COA-native export (format coa-native-governed-model, coa_metrics.coa_native)."
+  },
+  "provenance": {
+    "source": "coa-dev, read-only GET as the demo user",
+    "deployedHead": "c493211f1",
+    "recordedAt": "20261025T051854Z"
+  }
+}

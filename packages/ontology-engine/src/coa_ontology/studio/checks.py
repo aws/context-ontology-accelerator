@@ -18,13 +18,14 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable
+from itertools import chain
 from typing import Any
 
 from rdflib import OWL, RDF, RDFS, Graph, URIRef
-from rdflib.namespace import SKOS
+from rdflib.namespace import SH, SKOS
 from rdflib.term import Node
 
-from coa_ontology import governed_visibility
+from coa_ontology import governed_visibility, rules_store
 from coa_ontology.catalog.ingest import _mapped_predicates_from_r2rml, schema_subjects
 from coa_ontology.datasource_ids import bare_datasource_id
 from coa_ontology.studio import draft as store
@@ -58,6 +59,7 @@ _DUPLICATE_LABEL = {
 TABLES_ERROR = "The source catalog could not be read."
 METRICS_ERROR = "Breaking metrics could not be checked; the graph database may be unreachable."
 BASE_MAPPING_ERROR = "The table mappings of the version the draft was built on could not be read."
+RULES_ERROR = "The rules could not be checked."
 # The model's bounds: ``StudioStructuredTermList`` and ``StudioStructuredTerm.tables``.
 MAX_STRUCTURED_TERMS = 100
 MAX_TERM_TABLES = 20
@@ -490,6 +492,7 @@ ERROR_CODES = {
     TABLES_ERROR: "TABLES_UNREADABLE",
     METRICS_ERROR: "METRICS_UNCHECKED",
     BASE_MAPPING_ERROR: "BASE_MAPPING_UNREADABLE",
+    RULES_ERROR: "RULES_UNCHECKED",
 }
 
 
@@ -517,6 +520,105 @@ def data_checks(namespace: str, item: dict[str, Any], state: store.StudioState, 
     }
 
 
+# ── Governance rules ────────────────────────────────────────────────────────
+
+
+def _rule_refs(rule: rules_store.Rule) -> tuple[set[URIRef], set[tuple[URIRef, URIRef]]]:
+    """The classes and properties ``rule`` names, and each (property, datatype) it checks values against.
+
+    Its own SHACL names them as ``sh:targetClass``, ``sh:targetSubjectsOf``, ``sh:targetObjectsOf``, ``sh:class``,
+    ``sh:path`` and the properties a value is compared with (``sh:lessThan``, ``sh:lessThanOrEquals``, ``sh:equals``,
+    ``sh:disjoint``), with ``sh:datatype``; a rule defined by its spec, as its class, ``property_path`` and the
+    ``target_class``, ``other_property``, ``other_subject_path`` (the property a cross-node rule hops through) and
+    ``xsd_type`` parameters. The SPARQL of a rule is not read.
+    """
+    names = {URIRef(rule.class_uri)} if rule.class_uri else set()
+    if rule.turtle and rule.turtle.strip():
+        g = Graph().parse(data=rule.turtle, format="turtle")
+        targets = (SH.targetClass, SH.targetSubjectsOf, SH.targetObjectsOf, SH["class"], SH.path)
+        compared = (SH.lessThan, SH.lessThanOrEquals, SH.equals, SH.disjoint)
+        names |= {o for p in chain(targets, compared) for o in g.objects(None, p) if isinstance(o, URIRef)}
+        paths = [(shape, path) for shape, path in g.subject_objects(SH.path) if isinstance(path, URIRef)]
+        datatypes = {(path, t) for shape, path in paths for t in g.objects(shape, SH.datatype) if isinstance(t, URIRef)}
+        return names, datatypes
+    spec = rule.spec or {}
+    params = spec.get("params") or {}
+    path, datatype = spec.get("property_path"), params.get("xsd_type")
+    named_params = (params.get(k) for k in ("target_class", "other_property", "other_subject_path"))
+    names |= {URIRef(v) for v in (path, *named_params) if v and isinstance(v, str)}
+    if spec.get("constraint_type") == "datatype" and path and datatype and isinstance(path, str):
+        return names, {(URIRef(path), URIRef(str(datatype)))}
+    return names, set()
+
+
+# The rules section's groups: the rules that name terms the draft removed, renamed, or check another datatype.
+_RULE_GROUPS = ("removed", "renamed", "datatypes")
+
+
+def _rule_group(rules: list[dict[str, Any]]) -> dict[str, Any]:
+    """At most ``MAX_STRUCTURED_TERMS`` rules; ``count`` counts them all."""
+    return {"count": len(rules), "rules": rules[:MAX_STRUCTURED_TERMS]}
+
+
+def rules_check(namespace: str, proposal_id: str, state: store.StudioState, d: Draft) -> dict[str, Any]:
+    """The Active rules of Governance > Rules that name terms the draft removed or renamed, or check another datatype.
+
+    A term is removed or renamed only when it is in the draft's IRI space and the version the draft was built on has
+    it, so a rule about the terms of another ontology of the namespace is not listed; renamed is where the change sets
+    in effect moved its IRI, merges included (``draft.renames``). That version is read only when a rule names such a
+    term the draft lacks. A
+    datatype is compared with the attribute's ``rdfs:range`` in the draft. A rule whose own SHACL does not parse is
+    left out, as publishing it reports. Each group lists the rules by name, at most ``MAX_STRUCTURED_TERMS``.
+    """
+    active = sorted(
+        rules_store.list_rules(namespace, status=rules_store.STATUS_ACTIVE),
+        key=lambda r: (r.name.casefold(), r.rule_id),
+    )
+    present = {str(t) for t in chain(*schema_subjects(d.tbox))}
+    scheme = store.scheme(namespace, state)
+    base: Graph | None = None
+    base_terms: set[str] = set()
+    moved: dict[str, str] = {}
+    removed: list[dict[str, Any]] = []
+    renamed: list[dict[str, Any]] = []
+    datatypes: list[dict[str, Any]] = []
+    for rule in active:
+        try:
+            names, checked = _rule_refs(rule)
+        except Exception:  # noqa: BLE001 - rdflib raises several kinds on a bad rule
+            _log.warning("studio checks: rule %s could not be read", rule.rule_id, exc_info=True)
+            continue
+        # A draft removes and renames terms of its own IRI space only (``ops``).
+        missing = sorted(str(n) for n in names if str(n) not in present and scheme.in_space(str(n)))
+        if missing and state.base_version is not None and base is None:
+            ontology = storage.require_version_file(namespace, state.base_version, "ontology.ttl")
+            base = snapshot.parse_turtle(ontology, what="ontology")
+            base_terms = {str(t) for t in chain(*schema_subjects(base))}
+            moved = {r["fromIri"]: r["toIri"] for r in store.renames(namespace, proposal_id, state)}
+        gone = [iri for iri in missing if iri in base_terms]
+        moves = [{"iri": iri, "newIri": moved[iri]} for iri in gone if moved.get(iri) in present]
+        dropped = [iri for iri in gone if moved.get(iri) not in present]
+        entry = {"ruleId": rule.rule_id, "name": rule.name}
+        if dropped and base is not None:
+            removed.append({**entry, "terms": [{"iri": iri, "label": label_of(base, URIRef(iri))} for iri in dropped]})
+        if moves:
+            renamed.append({**entry, "terms": moves})
+        attributes = []
+        for path, datatype in sorted(checked):
+            ranges = sorted(str(r) for r in d.tbox.objects(path, RDFS.range) if isinstance(r, URIRef))
+            if kind_of(d.tbox, path) == DATATYPE_PROPERTY and ranges and str(datatype) not in ranges:
+                label = label_of(d.tbox, path)
+                attributes.append({"iri": str(path), "label": label, "datatype": str(datatype), "range": ranges[0]})
+        if attributes:
+            datatypes.append({**entry, "attributes": attributes})
+    return {
+        "active": len(active),
+        "removed": _rule_group(removed),
+        "renamed": _rule_group(renamed),
+        "datatypes": _rule_group(datatypes),
+    }
+
+
 def checks(namespace: str, proposal_id: str) -> dict[str, Any]:
     """Every check of the draft's current revision (``GET .../studio/checks``)."""
     item = store.get_proposal(namespace, proposal_id)
@@ -527,4 +629,48 @@ def checks(namespace: str, proposal_id: str) -> dict[str, Any]:
         "instant": instant_checks(rev.draft, store.scheme(namespace, state)),
         "structured": with_error_code(structured(namespace, state, rev.draft)),
         "data": data_checks(namespace, item, state, rev),
+        "rules": _section("rules", RULES_ERROR, lambda: rules_check(namespace, proposal_id, state, rev.draft)),
     }
+
+
+# The severity of each structured-query group's line in the web app's Checks tab.
+_STRUCTURED_SEVERITY = {
+    "removedMappedClasses": WARNING,
+    "removedMappedProperties": WARNING,
+    "unmappedProperties": WARNING,
+    "multiTableClasses": WARNING,
+    "unmappedClasses": INFO,
+    "labelDiffers": INFO,
+}
+
+
+def line_counts(result: dict[str, Any]) -> dict[str, int]:
+    """How many lines of each severity the Checks tab shows for ``result``, a :func:`checks` result.
+
+    It counts what the web app's tab draws: every structural finding; a line for each non-empty
+    structured-query group, for ``mapsNoTable`` and for its ``error``; and in the data sections an error
+    for the missing tables, one for the missing columns and one for the governed metrics that would break,
+    however many and whether or not the caller may see them, and a warning for a section that could not
+    be checked; and in the rules section a warning for each kind of rule it lists, whatever their number, or
+    for the section when it could not be checked. Read it before the lists are cut.
+    """
+    counts = {s: result["instant"]["counts"].get(s, 0) for s in (ERROR, WARNING, INFO)}
+    structured = result.get("structured") or {}
+    lines = [WARNING for key in ("mapsNoTable", "error") if structured.get(key)]
+    lines += [s for key, s in _STRUCTURED_SEVERITY.items() if (structured.get(key) or {}).get("count")]
+    data = result.get("data") or {}
+    tables, metrics = data.get("tables") or {}, data.get("metrics") or {}
+    for section in (tables, metrics):
+        if section.get("error"):
+            lines.append(WARNING)
+    if not tables.get("error"):
+        lines += [ERROR for key in ("missing", "missingColumns") if tables.get(key)]
+    if not metrics.get("error") and (metrics.get("breaking") or metrics.get("hidden")):
+        lines.append(ERROR)
+    rules = result.get("rules") or {}
+    lines += [WARNING for key in _RULE_GROUPS if (rules.get(key) or {}).get("count")]
+    if rules.get("error"):
+        lines.append(WARNING)
+    for severity in lines:
+        counts[severity] += 1
+    return counts

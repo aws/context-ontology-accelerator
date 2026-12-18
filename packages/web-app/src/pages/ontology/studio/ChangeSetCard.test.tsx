@@ -99,6 +99,27 @@ describe("ChangeSetCard", () => {
     await waitFor(() => expect(props.onApply).toHaveBeenCalledWith(null));
   });
 
+  it("lists the changes before the rationale", () => {
+    renderCard();
+    const change = screen.getByText("Added class Supplier");
+    const rationale = screen.getByText("Contracts name suppliers of items");
+    expect(
+      change.compareDocumentPosition(rationale) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it("says why it shows no rationale the caller's grant may not read", () => {
+    renderCard({
+      changeSet: { ...CS, rationale: "", rationaleWithheld: true },
+    });
+    expect(
+      screen.getByText(
+        "Hidden because it may name governed metrics that your role cannot see.",
+      ),
+    ).toBeTruthy();
+  });
+
   it("applies only the checked ops", async () => {
     const { props } = renderCard();
     fireEvent.click(screen.getAllByRole("checkbox")[1]);
@@ -255,7 +276,7 @@ describe("ChangeSetCard", () => {
 
   it("offers nothing on a read-only draft, not even a preview", () => {
     renderCard({ editable: false, readOnly: true });
-    expect(status()).toEqual({ text: "Pending", type: "pending" });
+    expect(status()).toEqual({ text: "Not applied", type: "stopped" });
     expect(screen.getByText("Added class Supplier")).toBeTruthy();
     expect(screen.queryAllByRole("checkbox")).toEqual([]);
     expect(screen.queryAllByRole("button")).toEqual([]);

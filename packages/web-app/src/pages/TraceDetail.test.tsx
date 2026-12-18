@@ -368,6 +368,45 @@ describe("TraceDetail — RuleWarningsSection", () => {
     );
   });
 
+  it("names the rule that flagged each entity or row, and falls back to the shape without a name", () => {
+    const trace: TraceStep[] = [
+      {
+        step: "shacl_validate",
+        status: "success",
+        durationMs: 5,
+        detail: {
+          instancesValidated: 28,
+          source: "tier3-graph",
+          violationCount: 2,
+        },
+        conformanceWarnings: [
+          {
+            row: 0,
+            shape: "shacl_rules:cross-field rule",
+            message: "breaks a cross-field rule",
+            focusNode: "https://example.org/coa/trust#req-TR-1002-bad",
+            rule: "Permitted use must match trust tuition permission",
+          },
+          {
+            row: 1,
+            shape: "shacl_rules:cross-field rule",
+            message: "breaks a cross-field rule",
+            focusNode: "https://example.org/coa/trust#req-TR-1003",
+          },
+        ],
+      },
+    ];
+    render(<RuleWarningsSection trace={trace} />);
+    expect(screen.getByText("req-TR-1002-bad")).toBeInTheDocument();
+    expect(
+      screen.getByText("Permitted use must match trust tuition permission"),
+    ).toBeInTheDocument();
+    // The unnamed warning keeps the label it always had.
+    expect(
+      screen.getByText("shacl_rules:cross-field rule"),
+    ).toBeInTheDocument();
+  });
+
   it("renders the WORST shacl step's violations when an earlier step was clean", () => {
     // A trace can carry multiple shacl_validate steps. The detail
     // table used trace.find (FIRST step), so a clean first step hid a later
@@ -874,5 +913,93 @@ describe("TraceDetail — tier-0 Tier outcome (not 'Tier 0')", () => {
     renderWith(traceData({ tier: 0, trace: [] }));
     expect(screen.queryByText("Tier 0 — knowledge")).not.toBeInTheDocument();
     expect(screen.queryByText(/Tier 0/)).not.toBeInTheDocument();
+  });
+});
+
+describe("TraceDetail — ShaclConformanceSection names the rules", () => {
+  const TUITION = "Permitted use must match trust tuition permission";
+  const STATUS = "Order status is a known value";
+  const step = (detail: Record<string, unknown>): TraceStep[] => [
+    { step: "shacl_validate", status: "success", durationMs: 3, detail },
+  ];
+
+  it("lists each rule with its result, and labels the violation by its rule", () => {
+    render(
+      <ShaclConformanceSection
+        trace={step({
+          instancesValidated: 28,
+          violationCount: 1,
+          source: "tier3-graph",
+          violationsByGroup: [
+            {
+              shape: "shacl_rules:cross-field rule",
+              component: "SPARQLConstraintComponent",
+              rowCount: 1,
+              rule: TUITION,
+            },
+          ],
+          rulesApplied: [
+            { name: STATUS, result: "passed" },
+            { name: TUITION, result: "violated" },
+          ],
+          rulesAppliedCount: 2,
+        })}
+      />,
+    );
+    expect(screen.getByText("Rules checked:")).toBeInTheDocument();
+    expect(
+      screen.getByText(new RegExp(`${STATUS} — passed`)),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(new RegExp(`${TUITION} — 1 instance flagged`)),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        new RegExp(`${TUITION}: 1 instance — breaks a cross-field rule`),
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/^cross-field rule:/)).not.toBeInTheDocument();
+  });
+
+  it("shows the section for a run where every rule passed", () => {
+    render(
+      <ShaclConformanceSection
+        trace={step({
+          rowsValidated: 5,
+          violationCount: 0,
+          rulesApplied: [{ name: STATUS, result: "passed" }],
+        })}
+      />,
+    );
+    expect(
+      screen.getByText("The rules checked on this result."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(new RegExp(`${STATUS} — passed`)),
+    ).toBeInTheDocument();
+  });
+
+  it("still renders nothing for an all-passed run that names no rules", () => {
+    const { container } = render(
+      <ShaclConformanceSection
+        trace={step({ rowsValidated: 5, violationCount: 0 })}
+      />,
+    );
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it("renders a rule name as text, never as markup", () => {
+    const hostile = "<img src=x onerror=alert(1)> rule";
+    const { container } = render(
+      <ShaclConformanceSection
+        trace={step({
+          rowsValidated: 1,
+          violationCount: 0,
+          rulesApplied: [{ name: hostile, result: "passed" }],
+        })}
+      />,
+    );
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.textContent).toContain(hostile);
   });
 });

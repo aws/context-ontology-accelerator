@@ -9,15 +9,20 @@ import {
   fireEvent,
   waitFor,
 } from "@testing-library/react";
+import createWrapper from "@cloudscape-design/components/test-utils/dom";
 import { afterEach, describe, it, expect, vi, beforeEach } from "vitest";
-import type { ApiClient } from "@components/ApiClientProvider";
-import type { ProposalValidationJob } from "../../../services/ontology-engine";
+import { ApiError, type ApiClient } from "@components/ApiClientProvider";
+import type {
+  ProposalValidationFinding,
+  ProposalValidationJob,
+} from "../../../services/ontology-engine";
 import type {
   StudioChecks,
   StudioStructuredCheck,
   StudioStructuredGroup,
 } from "../../../services/studio";
 import { formatAppMessage } from "../../../i18n/appMessages";
+import summaryCases from "@test-fixtures/studio-checks-summary.json";
 import {
   LocaleProvider,
   type AppTranslate,
@@ -27,8 +32,9 @@ import {
   MAX_FAILED_POLLS,
   VALIDATION_POLL_MS,
   askAboutFindings,
+  dataCounts,
   groupFindings,
-  structuredFindingCount,
+  structuredCounts,
 } from "./ChecksPanel";
 
 const english: AppTranslate = (message, values) =>
@@ -134,6 +140,66 @@ const PASSED: ProposalValidationJob = {
   },
 };
 
+/** What the full validation says when its run was given no SHACL rules to check. */
+const SHACL_NOT_CHECKED =
+  "SHACL rules: not checked (no rules were given to this run)";
+const OTHER_VALIDATORS: ProposalValidationFinding[] = [
+  {
+    validator: "consistency",
+    tier: "tier1_blocking",
+    severity: "info",
+    code: "CONSISTENT",
+    message: "The ontology is consistent",
+  },
+  {
+    validator: "label_completeness",
+    tier: "tier3_review",
+    severity: "info",
+    code: "MISSING_COMMENT",
+    message: "Item has no rdfs:comment",
+  },
+  {
+    validator: "structural_metrics",
+    tier: "tier2_scoring",
+    severity: "info",
+    code: "LOW_ATTRIBUTE_RICHNESS",
+    message: "Few attributes per class",
+  },
+];
+const CONSISTENCY_ERROR: ProposalValidationFinding = {
+  validator: "consistency",
+  tier: "tier1_blocking",
+  severity: "error",
+  code: "INCONSISTENT",
+  message: "The ontology is inconsistent",
+};
+const SHACL_PASS: ProposalValidationFinding = {
+  validator: "shacl",
+  tier: "tier1_blocking",
+  severity: "info",
+  code: "SHACL_PASS",
+  message: "All SHACL shape constraints satisfied",
+};
+
+/** A completed validation with `findings`. */
+function completed(
+  findings: ProposalValidationFinding[],
+  passed = true,
+): ProposalValidationJob {
+  return {
+    ...RUNNING,
+    status: "completed",
+    report: {
+      job_id: "j-1",
+      proposal_id: "p-1",
+      passed,
+      findings,
+      tiers_run: ["1"],
+      created_at: "",
+    },
+  };
+}
+
 /** Advance fake timers inside act, so the state updates of the polls they fire are flushed. */
 async function advance(ms: number) {
   await act(async () => {
@@ -185,9 +251,141 @@ describe("ChecksPanel", () => {
       await screen.findByText(/which is not a class of the draft/),
     ).toBeTruthy();
     expect(screen.getByText("Checks of revision 4")).toBeTruthy();
-    expect(screen.getByText("1 error")).toBeTruthy();
+    // The structural error and info, and the missing table.
+    expect(screen.getByText("2 errors, 0 warnings, 1 info")).toBeTruthy();
     expect(screen.getByText(/Not in the source catalog: orders/)).toBeTruthy();
     expect(screen.getByText("No metric would break.")).toBeTruthy();
+  });
+
+  it("sums the lines of every section in one line, with no badge", async () => {
+    studio.getStudioChecks.mockResolvedValue({
+      revision: 4,
+      instant: {
+        findings: [
+          {
+            code: "DUPLICATE_LABEL",
+            severity: "warning",
+            message: "2 classes share the label 'Order'",
+            iris: [ORDER, "http://e/o#Order2"],
+          },
+          {
+            code: "MISSING_LABEL",
+            severity: "warning",
+            message: "Item has no label",
+            iris: ["http://e/o#Item"],
+          },
+        ],
+        counts: { error: 0, warning: 2, info: 0 },
+        truncated: false,
+      },
+      structured: {
+        ...CLEAR,
+        unmappedProperties: { count: 1, terms: [] },
+        unmappedClasses: { count: 2, terms: [] },
+        labelDiffers: { count: 1, terms: [] },
+      },
+      data: {
+        tables: { checked: true, missing: [], error: null },
+        metrics: { breaking: [], error: null },
+      },
+    });
+    const { container } = renderPanel();
+    // Badges of the structural findings alone read 0 errors, 2 warnings, 0 info.
+    expect(
+      await screen.findByText("0 errors, 3 warnings, 2 info"),
+    ).toBeTruthy();
+    expect(createWrapper(container).findAllBadges()).toHaveLength(0);
+  });
+
+  it.each(summaryCases.cases)(
+    "writes the line the assistant's run_checks writes too: $name",
+    async ({ checks, summary }) => {
+      studio.getStudioChecks.mockResolvedValue(checks);
+      renderPanel();
+      expect(await screen.findByText(summary)).toBeTruthy();
+    },
+  );
+
+  it("counts each problem line the data sections show as an error, and a section that could not be checked as a warning", async () => {
+    studio.getStudioChecks.mockResolvedValue({
+      ...CHECKS,
+      data: {
+        tables: {
+          checked: true,
+          missing: ["orders"],
+          missingColumns: [{ table: "visit", column: "store_id", iris: [] }],
+          error: null,
+        },
+        metrics: {
+          breaking: [
+            { metricId: "m-1", name: "Revenue", missingClassIri: ORDER },
+            { metricId: "m-2", name: "Order count", missingClassIri: ORDER },
+          ],
+          error: null,
+        },
+      },
+    });
+    const { props, rerender } = renderPanel();
+    // The structural error and info, the missing tables, the missing columns
+    // and the metrics that would break, all of them on one line.
+    expect(
+      await screen.findByText("4 errors, 0 warnings, 1 info"),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "Compared with the data (3 errors)" }),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(
+        "These governed metrics would break: Revenue (needs Order), Order count (needs Order)",
+      ),
+    ).toBeTruthy();
+    studio.getStudioChecks.mockResolvedValue({
+      ...withStructured({
+        ...CLEAR,
+        error:
+          "The table mappings of the version the draft was built on could not be read.",
+      }),
+      data: {
+        tables: { error: "The source catalog could not be read." },
+        metrics: {
+          error:
+            "Breaking metrics could not be checked; the graph database may be unreachable.",
+        },
+      },
+    });
+    rerender(<ChecksPanel {...props} revision={5} />);
+    expect(await screen.findByText("1 error, 3 warnings, 1 info")).toBeTruthy();
+  });
+
+  it("names no severity in the header of a section that has nothing to report", async () => {
+    studio.getStudioChecks.mockResolvedValue({
+      ...withStructured(CLEAR),
+      data: {
+        tables: { checked: true, missing: [], error: null },
+        metrics: { breaking: [], error: null },
+      },
+    });
+    renderPanel();
+    expect(
+      await screen.findByRole("button", { name: "Structured queries" }),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "Compared with the data" }),
+    ).toBeTruthy();
+  });
+
+  it("colours only the icon of a line, which names its severity, and leaves its text outside the status indicator", async () => {
+    const { container } = renderPanel();
+    const line = await screen.findByText(
+      "The range of placed by is Ghost, which is not a class of the draft",
+    );
+    const indicators = createWrapper(container).findAllStatusIndicators();
+    expect(indicators.length).toBeGreaterThan(0);
+    for (const indicator of indicators) {
+      expect(indicator.getElement().textContent).toBe("");
+      expect(indicator.getElement().contains(line)).toBe(false);
+    }
+    expect(screen.getAllByRole("img", { name: "Error" }).length).toBe(2);
   });
 
   /** The checks with `tables` as their source tables section. */
@@ -320,12 +518,16 @@ describe("ChecksPanel", () => {
       }),
     );
     const { props } = renderPanel();
-    // Its title counts its findings, and it opens at first.
+    // Its title counts its findings by severity, and it opens at first.
     expect(
       await screen.findByRole("button", {
-        name: "Structured queries (4)",
+        name: "Structured queries (2 warnings, 2 info)",
         expanded: true,
       }),
+    ).toBeTruthy();
+    // Beside it, the info icon that says what structured queries are.
+    expect(
+      screen.getByRole("button", { name: "What structured queries are" }),
     ).toBeTruthy();
     expect(
       screen.getByText(
@@ -493,6 +695,127 @@ describe("ChecksPanel", () => {
     renderPanel();
     await screen.findByText("Checks of revision 4");
     expect(screen.queryByText(/^Structured queries/)).toBeNull();
+    expect(screen.queryByText(/^Rules/)).toBeNull();
+  });
+
+  it("lists the Active rules that name terms the draft removed or renamed, or check another datatype", async () => {
+    const XSD = "http://www.w3.org/2001/XMLSchema#";
+    const email = { iri: "http://e/o#customer_email", label: "email" };
+    studio.getStudioChecks.mockResolvedValue({
+      ...CHECKS,
+      rules: {
+        active: 4,
+        removed: {
+          count: 2,
+          rules: [
+            { ruleId: "r-1", name: "Email required", terms: [email] },
+            { ruleId: "r-2", name: "Email format", terms: [email] },
+          ],
+        },
+        renamed: {
+          count: 1,
+          rules: [
+            {
+              ruleId: "r-3",
+              name: "Total positive",
+              terms: [{ iri: ORDER, newIri: "http://e/o#Purchase" }],
+            },
+          ],
+        },
+        datatypes: {
+          count: 1,
+          rules: [
+            {
+              ruleId: "r-4",
+              name: "Amounts are integers",
+              attributes: [
+                {
+                  iri: "http://e/o#order_total",
+                  label: "total",
+                  datatype: `${XSD}integer`,
+                  range: `${XSD}decimal`,
+                },
+                {
+                  iri: "http://e/o#order_tax",
+                  label: "",
+                  datatype: `${XSD}integer`,
+                  range: `${XSD}decimal`,
+                },
+              ],
+            },
+          ],
+        },
+        error: null,
+      },
+    });
+    renderPanel();
+    expect(await screen.findByText("Rules (3 warnings)")).toBeTruthy();
+    expect(
+      screen.getByText("2 rules name terms this draft removed"),
+    ).toBeTruthy();
+    expect(screen.getByText("Email required (email)")).toBeTruthy();
+    expect(screen.getByText("Email format (email)")).toBeTruthy();
+    expect(
+      screen.getByText("1 rule names terms this draft renamed or merged"),
+    ).toBeTruthy();
+    expect(
+      screen.getByText("Total positive (Order is now Purchase)"),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(
+        "1 rule checks a datatype other than its attribute's range",
+      ),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(
+        "Amounts are integers (total is decimal, the rule checks integer, order_tax is decimal, the rule checks integer)",
+      ),
+    ).toBeTruthy();
+    // The structural error and info, the missing table and the three kinds of rule.
+    expect(screen.getByText("2 errors, 3 warnings, 1 info")).toBeTruthy();
+  });
+
+  it("says when the Active rules match the draft, when no rule is Active, and when the rules could not be checked", async () => {
+    const none = { count: 0, rules: [] };
+    const clear = {
+      removed: none,
+      renamed: none,
+      datatypes: none,
+      error: null,
+    };
+    studio.getStudioChecks.mockResolvedValue({
+      ...CHECKS,
+      rules: { ...clear, active: 2 },
+    });
+    const view = renderPanel();
+    expect(
+      await screen.findByText(
+        "The Active rules name only terms this draft keeps, with their datatypes.",
+      ),
+    ).toBeTruthy();
+    expect(screen.getByText("Rules")).toBeTruthy();
+    view.unmount();
+    studio.getStudioChecks.mockResolvedValue({
+      ...CHECKS,
+      rules: { ...clear, active: 0 },
+    });
+    const next = renderPanel();
+    expect(
+      await screen.findByText("No rule is Active in this namespace."),
+    ).toBeTruthy();
+    next.unmount();
+    studio.getStudioChecks.mockResolvedValue({
+      ...CHECKS,
+      rules: {
+        error: "The rules could not be checked.",
+        errorCode: "RULES_UNCHECKED",
+      },
+    });
+    renderPanel();
+    expect(
+      await screen.findByText("The rules could not be checked."),
+    ).toBeTruthy();
+    expect(screen.getByText("Rules (1 warning)")).toBeTruthy();
   });
 
   it("opens a finding's term and asks the assistant about the problems", async () => {
@@ -545,7 +868,7 @@ describe("ChecksPanel", () => {
     expect(engine.validateProposal).not.toHaveBeenCalled();
   });
 
-  it("groups the findings by kind with their counts, the kinds with an error first and open", async () => {
+  it("groups the findings by kind with their counts by severity, the kinds with an error first and open", async () => {
     studio.getStudioChecks.mockResolvedValue({
       ...CHECKS,
       instant: {
@@ -571,23 +894,25 @@ describe("ChecksPanel", () => {
     });
     renderPanel();
     const unknown = await screen.findByRole("button", {
-      name: "Unknown ranges (1)",
+      name: "Unknown ranges (1 error)",
     });
-    const shared = screen.getByRole("button", { name: "Shared labels (2)" });
+    const shared = screen.getByRole("button", {
+      name: "Shared labels (2 warnings)",
+    });
     const unconnected = screen.getByRole("button", {
-      name: "Unconnected classes (1)",
+      name: "Unconnected classes (1 info)",
     });
     expect(unknown).toHaveAttribute("aria-expanded", "true");
     expect(shared).toHaveAttribute("aria-expanded", "false");
     expect(unconnected).toHaveAttribute("aria-expanded", "false");
     // The kind with an error comes first, then the others in the engine's order.
     const sections = screen
-      .getAllByRole("button", { name: /\(\d+\)$/ })
+      .getAllByRole("button", { name: /\(\d+ (errors?|warnings?|info)\)$/ })
       .map((b) => b.textContent);
     expect(sections.slice(0, 3)).toEqual([
-      "Unknown ranges (1)",
-      "Shared labels (2)",
-      "Unconnected classes (1)",
+      "Unknown ranges (1 error)",
+      "Shared labels (2 warnings)",
+      "Unconnected classes (1 info)",
     ]);
     // A section shows its findings once opened.
     fireEvent.click(shared);
@@ -669,6 +994,8 @@ describe("ChecksPanel", () => {
     expect(
       await screen.findByText("Order needs a total", {}, { timeout: 4000 }),
     ).toBeTruthy();
+    // A report with a SHACL finding checked the rules.
+    expect(screen.queryByText(SHACL_NOT_CHECKED)).toBeNull();
     expect(engine.validateProposal).toHaveBeenCalledWith(api, "ns", "p-1");
     expect(engine.getProposalValidationJob).toHaveBeenCalledWith(
       api,
@@ -676,6 +1003,20 @@ describe("ChecksPanel", () => {
       "p-1",
       "j-1",
     );
+  });
+
+  it("answers a refused full validation (429) with the retry prompt, not an error", async () => {
+    engine.validateProposal.mockRejectedValue(
+      new ApiError(429, "Busy", "Too many validations"),
+    );
+    renderPanel();
+    await screen.findByText("Checks of revision 4");
+    fireEvent.click(screen.getByText("Full validation"));
+    await clickRun();
+    expect(await screen.findByText("Validation not started")).toBeTruthy();
+    expect(screen.queryByText("Too many validations")).toBeNull();
+    // Nothing started: the button is free to try again.
+    expect(isDisabled(runButton())).toBe(false);
   });
 
   it("keeps polling the full validation through a failed read", async () => {
@@ -699,6 +1040,60 @@ describe("ChecksPanel", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it.each<[string, ProposalValidationFinding[], boolean, boolean]>([
+    ["no finding", [], true, true],
+    ["the other validators' findings only", OTHER_VALIDATORS, true, true],
+    ["a consistency error alone", [CONSISTENCY_ERROR], false, true],
+    [
+      "a SHACL result among the others",
+      [...OTHER_VALIDATORS, SHACL_PASS],
+      true,
+      false,
+    ],
+  ])(
+    "says that the SHACL rules were not checked, after a report with %s, only when it has no SHACL result",
+    async (_report, findings, passed, said) => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        engine.validateProposal.mockResolvedValue(RUNNING);
+        engine.getProposalValidationJob.mockResolvedValue(
+          completed(findings, passed),
+        );
+        renderPanel();
+        await runFullValidation();
+        expect(screen.queryByText(SHACL_NOT_CHECKED)).toBeNull(); // not while it runs
+        await advance(VALIDATION_POLL_MS);
+        expect(
+          screen.getByText(
+            passed
+              ? "The validation passed."
+              : "The validation found problems.",
+          ),
+        ).toBeTruthy();
+        expect(screen.queryByText(SHACL_NOT_CHECKED) !== null).toBe(said);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("says what the full validation checks, in a popover beside its button", async () => {
+    renderPanel();
+    await screen.findByText("Checks of revision 4");
+    fireEvent.click(screen.getByText("Full validation"));
+    fireEvent.click(
+      screen.getByRole("button", { name: "About full validation" }),
+    );
+    expect(await screen.findByText(/HermiT/)).toBeTruthy();
+    expect(screen.getByText(/OoPS!/)).toBeTruthy();
+    // Some of its checks, and that accepting the proposal does not wait for them.
+    expect(
+      screen.getByText(
+        /missing labels, among other things\. It reports problems but doesn't block Accept\./,
+      ),
+    ).toBeTruthy();
   });
 
   it("gives a job up after failed reads in a row, so another one can start", async () => {
@@ -900,6 +1295,77 @@ describe("ChecksPanel", () => {
       });
     });
 
+    it("sums the lines and names a section's severities in Japanese", async () => {
+      window.localStorage.setItem("scl.locale", "ja");
+      studio.getStudioChecks.mockResolvedValue(
+        withStructured({
+          ...CLEAR,
+          unmappedProperties: { count: 1, terms: [] },
+          unmappedClasses: { count: 1, terms: [] },
+        }),
+      );
+      render(
+        <LocaleProvider>
+          <ChecksPanel
+            apiClient={api}
+            namespace="ns"
+            proposalId="p-1"
+            revision={4}
+            editable
+            onOpenTerm={vi.fn()}
+            onAsk={vi.fn()}
+          />
+        </LocaleProvider>,
+      );
+      // The structural error and info, the missing table, and the
+      // structured-query warning and info.
+      expect(
+        await screen.findByText("エラー 2 件、警告 1 件、情報 2 件"),
+      ).toBeTruthy();
+      expect(
+        screen.getByRole("button", {
+          name: "構造化クエリ（警告 1 件、情報 1 件）",
+        }),
+      ).toBeTruthy();
+    });
+
+    it("says in Japanese that the SHACL rules were not checked", async () => {
+      window.localStorage.setItem("scl.locale", "ja");
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        engine.validateProposal.mockResolvedValue(RUNNING);
+        engine.getProposalValidationJob.mockResolvedValue(PASSED);
+        render(
+          <LocaleProvider>
+            <ChecksPanel
+              apiClient={api}
+              namespace="ns"
+              proposalId="p-1"
+              revision={4}
+              editable
+              onOpenTerm={vi.fn()}
+              onAsk={vi.fn()}
+            />
+          </LocaleProvider>,
+        );
+        await screen.findByText("リビジョン 4 のチェック");
+        fireEvent.click(screen.getByText("完全な検証"));
+        await act(async () => {
+          fireEvent.click(
+            screen.getByRole("button", { name: "完全な検証を実行" }),
+          );
+        });
+        await advance(VALIDATION_POLL_MS);
+        expect(
+          screen.getByText(
+            "SHACL ルール: チェックしていません（この実行には SHACL ルールが渡されていません）",
+          ),
+        ).toBeTruthy();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("lists the missing columns in Japanese, and says in Japanese when none is missing", async () => {
       window.localStorage.setItem("scl.locale", "ja");
       studio.getStudioChecks.mockResolvedValue({
@@ -1015,16 +1481,92 @@ describe("ChecksPanel", () => {
     expect(groupFindings([])).toEqual([]);
   });
 
-  it("counts the structured-query findings its section lists", () => {
-    expect(structuredFindingCount(CLEAR)).toBe(0);
+  it("counts the lines the structured-query section lists, by severity", () => {
+    expect(structuredCounts(CLEAR)).toEqual({ error: 0, warning: 0, info: 0 });
     expect(
-      structuredFindingCount({
+      structuredCounts({
         ...CLEAR,
         mapsNoTable: true,
         unmappedClasses: { count: 3, terms: [] },
         removedMappedProperties: { count: 1, terms: [] },
       }),
-    ).toBe(3);
+    ).toEqual({ error: 0, warning: 2, info: 1 });
+    // The version it was built on could not be read: a warning line.
+    expect(structuredCounts({ ...CLEAR, error: "could not be read" })).toEqual({
+      error: 0,
+      warning: 1,
+      info: 0,
+    });
+  });
+
+  it("counts breaking metrics the caller cannot see as one error line", () => {
+    expect(
+      dataCounts({
+        tables: { checked: false, missing: [], error: null },
+        metrics: { breaking: [], hidden: true, error: null },
+      }),
+    ).toEqual({ error: 1, warning: 0, info: 0 });
+  });
+
+  it("counts the missing tables as one line and the missing columns as another, however many there are", () => {
+    expect(
+      dataCounts({
+        tables: {
+          checked: true,
+          missing: ["orders", "returns"],
+          missingColumns: [
+            { table: "visit", column: "store_id", iris: [] },
+            { table: "visit", column: "visited_at", iris: [] },
+          ],
+          error: null,
+        },
+        metrics: { breaking: [], error: null },
+      }),
+    ).toEqual({ error: 2, warning: 0, info: 0 });
+  });
+
+  it("counts the metrics that would break as one line, beside a source catalog that could not be read", () => {
+    expect(
+      dataCounts({
+        tables: { error: "The source catalog could not be read." },
+        metrics: {
+          breaking: [
+            { metricId: "m-1", name: "Revenue", missingClassIri: ORDER },
+            { metricId: "m-2", name: "Order count", missingClassIri: ORDER },
+          ],
+          error: null,
+        },
+      }),
+    ).toEqual({ error: 1, warning: 1, info: 0 });
+  });
+
+  it("counts the metrics that would break as the one line it shows to a caller who may not see them", () => {
+    const visible = dataCounts({
+      tables: { checked: false, missing: [], error: null },
+      metrics: {
+        breaking: [
+          { metricId: "m-1", name: "Revenue", missingClassIri: ORDER },
+          { metricId: "m-2", name: "Order count", missingClassIri: ORDER },
+          { metricId: "m-3", name: "Margin", missingClassIri: ORDER },
+        ],
+        error: null,
+      },
+    });
+    const hidden = dataCounts({
+      tables: { checked: false, missing: [], error: null },
+      metrics: { breaking: [], hidden: true, error: null },
+    });
+    expect(visible).toEqual({ error: 1, warning: 0, info: 0 });
+    expect(hidden).toEqual(visible);
+  });
+
+  it("counts the deleted mapped classes as one warning line, however many there are", () => {
+    expect(
+      structuredCounts({
+        ...CLEAR,
+        removedMappedClasses: { count: 2, terms: [] },
+      }),
+    ).toEqual({ error: 0, warning: 1, info: 0 });
   });
 
   it("names at most ten findings in a message", () => {

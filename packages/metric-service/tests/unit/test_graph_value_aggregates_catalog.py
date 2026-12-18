@@ -149,20 +149,20 @@ def test_the_catalog_lists_each_graph_metric_s_filter_field_with_its_entity_and_
     """The typed filter fields and canonical binding hints leave stored metric definitions unchanged."""
     _import(FEAT1C["documents"])
     body = _send("GET", CATALOG)[1]
-    household = next(e["entityId"] for e in body["entities"] if e["name"] == "household")
+    housemate = next(e["entityId"] for e in body["entities"] if e["name"] == "housemate")
     metric_ids = {m["name"]: m["metricId"] for m in body["metrics"]}
     entries = {e["metricId"]: e for e in body["metricFilterFields"]}
     assert len(body["metricFilterFields"]) == len(entries) == 12
     assert entries[metric_ids["app_affinity_score_avg"]] == {
         "metricId": metric_ids["app_affinity_score_avg"],
-        "entityId": household,
+        "entityId": housemate,
         "field": "app_affinity_records.target",
         "entityClass": "https://example.test/affinity/schema/App",
     }
     assert metric_ids["app_affinity_total"] not in entries  # a metric with no filter field
     stored = {d["key"]: d["document"] for d in CONTRACT["documents"] + FEAT1C["documents"] if d["kind"] == "metric"}
     for metric in body["metrics"]:
-        assert metric["entities"] == ["household"], metric["name"]
+        assert metric["entities"] == ["housemate"], metric["name"]
         assert {k: v for k, v in metric.items() if k not in {"metricId", "entities"}} == stored[metric["metricId"]], (
             metric["name"]
         )

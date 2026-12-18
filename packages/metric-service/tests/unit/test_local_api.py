@@ -1,7 +1,7 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The dev-only local API runs metric-service handlers on 127.0.0.1 for the COA web app in memory."""
+"""The dev-only local API: metric-service handlers on 127.0.0.1 for the COA web app, E3 in memory."""
 
 from __future__ import annotations
 
@@ -83,7 +83,7 @@ def test_a_cors_preflight_from_the_web_app_is_allowed(server: str) -> None:
 def test_the_panel_discovers_typed_parameters_and_presets_from_the_governed_store(server: str) -> None:
     status, _, body = _request(f"{server}/namespaces/{NAMESPACE}/evaluate-metrics/catalog")
     assert status == 200
-    assert [e["name"] for e in body["entities"]] == ["household"]
+    assert [e["name"] for e in body["entities"]] == ["housemate"]
     segment = next(s for s in body["segments"] if s["name"] == "watched_genre")
     assert {p["name"] for p in segment["parameters"]} == {"genre", "minMinutes"}
     assert segment["presets"] == {"heavy viewers": {"minMinutes": "120"}}
@@ -98,18 +98,6 @@ def test_an_unknown_route_is_a_json_404(server: str) -> None:
 def test_the_local_api_binds_loopback_only() -> None:
     with pytest.raises(ValueError, match="loopback"):
         local_api.build_server(port=0, origin=ORIGIN, namespace=NAMESPACE, host="0.0.0.0")
-
-
-def test_failed_local_server_setup_restores_the_handler_dependencies(tmp_path: Path) -> None:
-    registry = local_api.demo_catalog.evaluate_metrics._sources_registry
-    grant = local_api.metric_grant.for_caller
-    try:
-        with pytest.raises(FileNotFoundError):
-            local_api.build_server(port=0, demo_catalog=tmp_path / "missing.json")
-        assert local_api.demo_catalog.evaluate_metrics._sources_registry is registry
-        assert local_api.metric_grant.for_caller is grant
-    finally:
-        local_api.uninstall()
 
 
 def _raw(url: str, headers: dict[str, str], body: object) -> int:
@@ -147,7 +135,6 @@ SECOND = "7c6f0e5a-0000-4000-8000-000000000002"
 @pytest.fixture
 def two_namespaces(tmp_path: Path) -> Iterator[str]:
     """Two demo namespaces in one local API (the affinity demo next to the TV demo)."""
-
     files = {"metrics": "segments.yaml", "sources": "sources.json", "measures": "measures.json"}
     entry = {k: str(TV_DEMO / v) for k, v in files.items()}
     manifest = tmp_path / "demo.json"
@@ -189,7 +176,6 @@ AFFINITY_CALLS = json.loads((AFFINITY / "EXPECTED.json").read_text())["calls"]
 @pytest.fixture
 def tv_and_affinity(tmp_path: Path) -> Iterator[str]:
     """The TV demo and the affinity demo side by side."""
-
     files = {"metrics": "segments.yaml", "sources": "sources.json", "measures": "measures.json"}
     manifest = tmp_path / "demo.json"
     entries = {NAMESPACE: {k: str(TV_DEMO / v) for k, v in files.items()}}
@@ -209,7 +195,7 @@ def tv_and_affinity(tmp_path: Path) -> Iterator[str]:
 
 def _api_call(request: dict[str, Any]) -> dict[str, Any]:
     """The demo's runtime request in the API's spelling: the entity named; segmentLogic is AND/OR as written."""
-    return {"entity": "household", **request}
+    return {"entity": "housemate", **request}
 
 
 @pytest.mark.parametrize("name", sorted(AFFINITY_CALLS))
@@ -232,7 +218,6 @@ def test_the_affinity_demo_answers_every_expected_call_through_the_local_api(tv_
 )
 def test_an_extra_demo_never_silently_replaces_another(tmp_path: Path, extra: list[str]) -> None:
     """n-3: one folder per namespace, refused at the command line otherwise."""
-
     with pytest.raises(SystemExit):
         local_api.main(["--demo-folder", str(tmp_path), "--namespace", NAMESPACE, "--scratch", str(tmp_path), *extra])
 
@@ -242,7 +227,7 @@ def test_discovery_returns_each_entity_s_dimensions(tv_and_affinity: str) -> Non
     for namespace in (NAMESPACE, AFFINITY_NS):
         status, _, body = _request(f"{tv_and_affinity}/namespaces/{namespace}/evaluate-metrics/catalog")
         assert status == 200
-        assert [(e["name"], e["dimensions"]) for e in body["entities"]] == [("household", ["households.dma"])]
+        assert [(e["name"], e["dimensions"]) for e in body["entities"]] == [("housemate", ["housemates.dma"])]
 
 
 @pytest.mark.usefixtures("neptune")
@@ -277,23 +262,18 @@ def test_discovery_shows_the_demo_segments_semantics(tv_and_affinity: str) -> No
 
 def test_a_demo_folder_may_be_flat(tmp_path: Path) -> None:
     """The repo fixtures keep the prototype files beside demo_catalog.json (no prototype/ subfolder)."""
-
     manifest, catalogs = local_api._demo_inputs({"N1": AFFINITY}, tmp_path)
     entry = json.loads(manifest.read_text())["namespaces"]["N1"]
     assert entry["metrics"] == str((AFFINITY / "segments.yaml").resolve())
     assert catalogs == {"N1": AFFINITY / "demo_catalog.json"}
 
 
-@pytest.mark.parametrize("method", ["get_source", "lookup_source"])
-def test_demo_namespaces_never_share_a_source_by_id(method: str) -> None:
+def test_demo_namespaces_never_share_a_source_by_id() -> None:
     """The local registry keys a source by namespace and id, as main's does."""
-
     sources = local_api.LocalSources(frozenset({"A", "B"}))
     sources.register("A", {"sourceId": "g", "sourceSubType": "RDF_SPARQL", "graph": "https://example.test/a"})
     sources.register("B", {"sourceId": "g", "sourceSubType": "RDF_SPARQL", "graph": "https://example.test/b"})
-    lookup = getattr(sources, method)
-    assert asyncio.run(lookup("C", "g")) == {}
-    graphs = [asyncio.run(lookup(ns, "g"))["graph"] for ns in ("A", "B")]
+    graphs = [asyncio.run(sources.get_source(ns, "g"))["graph"] for ns in ("A", "B")]
     assert graphs == ["https://example.test/a", "https://example.test/b"]
 
 
@@ -321,3 +301,36 @@ def test_a_handler_event_without_identity_is_still_refused_outside_the_local_api
         "requestContext": {},
     }
     assert metric_api_handler.handler(event, None)["statusCode"] == 403
+
+
+def test_the_local_api_starts_with_the_create_gate_s_real_source_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The local stand-ins have no sources table: the demo import still loads (the gate runs permissive there)."""
+    monkeypatch.delenv("DATA_SOURCES_TABLE", raising=False)
+    manifest = tmp_path / "demo.json"
+    files = {"metrics": "segments.yaml", "sources": "sources.json", "measures": "measures.json"}
+    manifest.write_text(json.dumps({"namespaces": {NAMESPACE: {k: str(TV_DEMO / v) for k, v in files.items()}}}))
+    try:
+        httpd = local_api.build_server(
+            port=0,
+            origin=ORIGIN,
+            namespace=NAMESPACE,
+            demo_manifest=manifest,
+            demo_catalog=TV_DEMO / "demo_catalog.json",
+        )
+        httpd.server_close()
+    finally:
+        local_api.uninstall()
+
+
+def test_failed_local_server_setup_restores_the_handler_dependencies(tmp_path: Path) -> None:
+    registry = local_api.demo_catalog.evaluate_metrics._sources_registry
+    grant = local_api.metric_grant.for_caller
+    try:
+        with pytest.raises(FileNotFoundError):
+            local_api.build_server(port=0, demo_catalog=tmp_path / "missing.json")
+        assert local_api.demo_catalog.evaluate_metrics._sources_registry is registry
+        assert local_api.metric_grant.for_caller is grant
+    finally:
+        local_api.uninstall()

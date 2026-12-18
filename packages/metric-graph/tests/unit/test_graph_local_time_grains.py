@@ -2,11 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Local-field grains and UTC-equivalent zones.
 
-A localValues field stored in UTC, grouped by a time grain, answers as it did before UTC-stored sources refused
-local time ranges: its bucket bounds and its stored value are compared in the same typed form (UTC instants),
-whether the value is offset-less (the lexical form RDFLib keeps) or carries Z (Neptune's read-back form), with or
-without a range. A source declaring datetime_storage "utc" still refuses grains over local fields.
-And every UTC-equivalent zone the catalog accepts
+A localValues field stored in UTC, grouped by a time grain, answers as it did before the N-2 fix: its bucket
+bounds and its stored value are compared in the same typed form (UTC instants), whether the value is offset-less (the
+lexical form RDFLib keeps) or carries Z (Neptune's read-back form), with or without a range. A source declaring
+datetime_storage "utc" still refuses grains over local fields. And every UTC-equivalent zone the catalog accepts
 (UTC and the Etc/ aliases of UTC and GMT) is a stored-UTC zone. Local times: O1 2026-04-01T00:30, O2 2026-04-15T12:00
 (C1, 150.00 together), O3 2026-05-02 (30.00), O4 2026-02-10 (20.00).
 """

@@ -109,7 +109,7 @@ _IRI_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:[^\s<>\"{}|\\^`]+$")
 
 
 class PredicateDeclaration(BaseModel):
-    """A source owner's declaration about one allowed predicate (the graph route's predicate policy)."""
+    """A source owner's declaration about one predicate (the graph route's predicate policy)."""
 
     model_config = ConfigDict(frozen=True, populate_by_name=True, extra="forbid")
 
@@ -140,18 +140,17 @@ class SparqlSourceConfig(BaseModel):
     data_named_graph: str | None = Field(default=None, alias="dataNamedGraph")
     auth_mode: SparqlAuthMode = Field(default=SparqlAuthMode.SIGV4, alias="authMode")
     credential_secret_arn: str | None = Field(default=None, alias="credentialSecretArn")
-    allowed_predicates: tuple[str, ...] | None = Field(default=None, alias="allowedPredicates")
+    # A row stored before predicate allowlists were removed may still carry ``allowedPredicates``: it is ignored
+    # (extra="ignore") and never written back by ``to_record``.
     predicate_policy: dict[str, PredicateDeclaration] | None = Field(default=None, alias="predicatePolicy")
 
-    @field_validator("allowed_predicates")
+    @field_validator("predicate_policy")
     @classmethod
-    def _check_allowed_predicates(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
-        if value is None:
-            return value
-        if not value or not all(_IRI_RE.fullmatch(item) for item in value):
-            raise ValueError("allowedPredicates must be a nonempty list of absolute IRIs")
-        if len(set(value)) != len(value):
-            raise ValueError("allowedPredicates must be unique")
+    def _check_policy_keys(
+        cls, value: dict[str, PredicateDeclaration] | None
+    ) -> dict[str, PredicateDeclaration] | None:
+        if value is not None and not all(_IRI_RE.fullmatch(item) for item in value):
+            raise ValueError("predicatePolicy keys must be absolute IRIs")
         return value
 
     @field_validator("data_endpoint")
@@ -182,17 +181,6 @@ class SparqlSourceConfig(BaseModel):
         if value is not None and not _SECRET_ARN_RE.fullmatch(value):
             raise ValueError("credentialSecretArn must be a Secrets Manager secret ARN")
         return value
-
-    @model_validator(mode="after")
-    def _check_policy_scope(self) -> SparqlSourceConfig:
-        if self.predicate_policy is None:
-            return self
-        if self.allowed_predicates is None:
-            raise ValueError("predicatePolicy needs allowedPredicates")
-        outside = sorted(set(self.predicate_policy) - set(self.allowed_predicates))
-        if outside:
-            raise ValueError(f"predicatePolicy names predicates outside allowedPredicates: {outside}")
-        return self
 
     @model_validator(mode="after")
     def _check_store_rules(self) -> SparqlSourceConfig:
@@ -248,7 +236,7 @@ class SparqlSourceConfig(BaseModel):
 
     @property
     def query_url(self) -> str:
-        """Canonical SPARQL query endpoint used to compare immutable source connections."""
+        """The SPARQL query endpoint the A-Box is read through."""
         path = _split_endpoint(self.data_endpoint).path
         if not path or path == "/":
             path = self.spec.default_query_path

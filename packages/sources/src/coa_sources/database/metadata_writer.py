@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
@@ -32,6 +33,7 @@ from coa_common.metadata_store import SMUSClient
 from coa_common.metadata_store.exceptions import MetadataStoreError
 
 from coa_sources.database.metrics import emit_metric
+from coa_sources.database.progress import PhaseProgress, remaining_s
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +115,8 @@ def write_to_datazone(
     if not tables:
         return {"assets_created": 0, "assets_revised": 0}
 
+    logger.info("DataZone search starting: datasource=%s remaining_s=%s", data_source_id, remaining_s())
+    search_start = time.monotonic()
     # One paginated read instead of a per-table search. On a fresh
     # source this returns an empty map and every table is a create.
     try:
@@ -132,10 +136,10 @@ def write_to_datazone(
             ) from exc
         raise
     logger.info(
-        "DataZone write starting: tables=%d existing_assets=%d datasource=%s",
-        len(tables),
+        "DataZone search done: existing_assets=%d datasource=%s search_s=%s",
         len(existing),
         data_source_id,
+        round(time.monotonic() - search_start, 1),
     )
 
     def _write_one(table: Any) -> tuple[str, str | None]:
@@ -169,10 +173,12 @@ def write_to_datazone(
     assets_revised = 0
     failures: list[str] = []
 
+    progress = PhaseProgress(logger, "DataZone write", len(tables))
     with ThreadPoolExecutor(max_workers=_write_parallelism()) as pool:
         futures = [pool.submit(_write_one, t) for t in tables]
         for future in as_completed(futures):
             outcome, failed_name = future.result()
+            progress.advance()
             if outcome == "created":
                 assets_created += 1
             elif outcome == "revised":
@@ -181,11 +187,12 @@ def write_to_datazone(
                 failures.append(failed_name)
 
     logger.info(
-        "DataZone write: created=%d revised=%d failures=%d for datasource=%s",
+        "DataZone write: created=%d revised=%d failures=%d for datasource=%s elapsed_s=%s",
         assets_created,
         assets_revised,
         len(failures),
         data_source_id,
+        progress.elapsed_s,
     )
 
     # Aggregate counts, emitted once per discovery — NOT per asset. A 1k-table

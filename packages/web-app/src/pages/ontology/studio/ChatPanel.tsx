@@ -5,7 +5,8 @@
  * The Chat tab of the Ontology designer: the conversation with the assistant
  * about the draft. A message starts a turn on the server. While it runs, the panel polls
  * its events every second and shows the assistant's steps, the change sets it
- * proposes (as cards the user previews, applies or discards) and its answer.
+ * proposes (as cards the user previews, applies or discards), the competency
+ * questions it suggests (as cards whose questions the user adds) and its answer.
  *
  * The page owns writes to the draft: applying a change set goes through its
  * `onApply`, so revisions, conflicts and reloads work as for direct edits. A
@@ -26,7 +27,9 @@ import Button from "@cloudscape-design/components/button";
 import ExpandableSection from "@cloudscape-design/components/expandable-section";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
-import Textarea from "@cloudscape-design/components/textarea";
+import Textarea, {
+  type TextareaProps,
+} from "@cloudscape-design/components/textarea";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { ChatAvatar } from "@components/Chat/ChatAvatar";
@@ -46,6 +49,7 @@ import {
 import { useAppI18n } from "../../../i18n/LocaleProvider";
 import type { ConsoleQuery } from "./QueryConsole";
 import { ChangeSetCard } from "./ChangeSetCard";
+import { SuggestedQuestionsCard } from "./SuggestedQuestionsCard";
 import {
   errorMessage,
   MAX_REQUEST_BYTES,
@@ -55,6 +59,7 @@ import {
   errorSentence,
   studioMessageLines,
   studioMessageText,
+  WITHHELD,
 } from "./studio-messages";
 import "./studio.css";
 
@@ -91,7 +96,10 @@ export interface ChatPanelProps {
   busy: boolean;
   /** The draft's revision; a new one reloads the change sets. */
   revision: number;
-  /** The terms selected in the graph, sent with a message. */
+  /**
+   * The terms selected in the graph, sent with a message unless the steward
+   * left them out with the ✕ on the Context line, until the selection changes.
+   */
   selection: { iri: string; label: string }[];
   /** The change set whose preview is on the graph. */
   previewId: string | null;
@@ -110,6 +118,13 @@ export interface ChatPanelProps {
   onPrefillTaken?: () => void;
   /** Open a query the assistant ran in the query console. */
   onOpenQuery?: (query: ConsoleQuery) => void;
+  /**
+   * A change set to bring into view and focus (a question's View suggested
+   * change); taken once the conversation is on screen, then
+   * `onChangeSetShown` is called.
+   */
+  shownChangeSet?: string | null;
+  onChangeSetShown?: () => void;
   /**
    * The panel is on screen. It stays mounted while another tab is, and reads
    * what happened meanwhile when it is shown again: a question check starts a
@@ -153,18 +168,28 @@ function queryStart(query: string): string {
 }
 
 function Step({ event }: { event: StudioChatEvent }) {
+  const { t } = useAppI18n();
   switch (event.type) {
     case "thinking":
       return (
         <Box variant="small" color="text-body-secondary">
-          <i>{event.text}</i>
+          <i>{event.withheld ? t(WITHHELD) : event.text}</i>
         </Box>
       );
     case "tool_call":
       return (
         <Box variant="small">
           <code>{event.tool}</code>
-          {event.input ? ` ${event.input}` : ""}
+          {event.withheld ? (
+            <>
+              {" "}
+              <span>{t(WITHHELD)}</span>
+            </>
+          ) : event.input ? (
+            ` ${event.input}`
+          ) : (
+            ""
+          )}
         </Box>
       );
     case "tool_result":
@@ -173,7 +198,7 @@ function Step({ event }: { event: StudioChatEvent }) {
           type={event.status === "success" ? "success" : "warning"}
         >
           <Box variant="small" display="inline">
-            {event.summary}
+            {event.withheld ? t(WITHHELD) : event.summary}
           </Box>
         </StatusIndicator>
       );
@@ -201,6 +226,8 @@ export function ChatPanel({
   prefill = null,
   onPrefillTaken,
   onOpenQuery,
+  shownChangeSet = null,
+  onChangeSetShown,
   active = true,
 }: ChatPanelProps) {
   const { t } = useAppI18n();
@@ -232,6 +259,7 @@ export function ChatPanel({
   const reading = useRef<Promise<unknown>>(Promise.resolve());
   const mounted = useRef(true);
   const scroller = useRef<HTMLDivElement>(null);
+  const box = useRef<TextareaProps.Ref>(null);
 
   useEffect(() => {
     if (prefill === null) return;
@@ -363,6 +391,20 @@ export function ChatPanel({
     if (el) el.scrollTop = el.scrollHeight;
   }, [events, running, active]);
 
+  // After the scroll to the newest events: the change set asked for is
+  // brought into view and focused once the conversation is on screen.
+  useEffect(() => {
+    if (shownChangeSet === null || !active || !loaded) return;
+    const wanted = [
+      ...(scroller.current?.querySelectorAll<HTMLElement>(
+        "[data-change-set]",
+      ) ?? []),
+    ].find((el) => el.dataset.changeSet === shownChangeSet);
+    wanted?.scrollIntoView?.({ block: "nearest" });
+    wanted?.focus();
+    onChangeSetShown?.();
+  }, [shownChangeSet, active, loaded, onChangeSetShown]);
+
   async function send() {
     const message = text.trim();
     if (
@@ -423,7 +465,13 @@ export function ChatPanel({
 
   const turns = useMemo(() => byTurn(events), [events]);
   const tooLong = text.length > MAX_MESSAGE;
-  const sent = selection.slice(0, MAX_SELECTION);
+  // The steward can leave the graph's selection out of the message; another
+  // selection brings the context back, a return to the one left out too.
+  const selectionKey = selection.map((s) => s.iri).join("\n");
+  const [contextRemoved, setContextRemoved] = useState<string | null>(null);
+  useEffect(() => setContextRemoved(null), [selectionKey]);
+  const withContext = selection.length > 0 && contextRemoved !== selectionKey;
+  const sent = withContext ? selection.slice(0, MAX_SELECTION) : [];
   // Measured as sendStudioMessage sends it: past MAX_REQUEST_BYTES the WAF
   // would answer a bare 403.
   const tooLarge =
@@ -441,26 +489,28 @@ export function ChatPanel({
     );
   }, [events, changeSets]);
 
+  // Focusable, so that a question's View suggested change can move focus to it.
   function card(cs: StudioChangeSet, key: React.Key) {
     return (
-      <ChangeSetCard
-        key={key}
-        changeSet={cs}
-        editable={editable}
-        readOnly={readOnly}
-        deniedReason={deniedReason}
-        busy={busy}
-        previewing={previewId === cs.changeSetId}
-        onPreview={(ops) => onPreview(cs, ops)}
-        onHidePreview={onHidePreview}
-        onApply={async (ops) => {
-          const refusal = await onApply(cs, ops);
-          // A refusal can have marked the change set stale.
-          if (refusal) await loadChangeSets().catch(() => undefined);
-          return refusal;
-        }}
-        onDiscard={() => discard(cs)}
-      />
+      <div key={key} data-change-set={cs.changeSetId} tabIndex={-1}>
+        <ChangeSetCard
+          changeSet={cs}
+          editable={editable}
+          readOnly={readOnly}
+          deniedReason={deniedReason}
+          busy={busy}
+          previewing={previewId === cs.changeSetId}
+          onPreview={(ops) => onPreview(cs, ops)}
+          onHidePreview={onHidePreview}
+          onApply={async (ops) => {
+            const refusal = await onApply(cs, ops);
+            // A refusal can have marked the change set stale.
+            if (refusal) await loadChangeSets().catch(() => undefined);
+            return refusal;
+          }}
+          onDiscard={() => discard(cs)}
+        />
+      </div>
     );
   }
 
@@ -522,7 +572,11 @@ export function ChatPanel({
                         <ChatAvatar role="user" initials={initials(e.author)} />
                       }
                     >
-                      <div style={{ whiteSpace: "pre-wrap" }}>{e.text}</div>
+                      {e.withheld ? (
+                        <Box color="text-body-secondary">{t(WITHHELD)}</Box>
+                      ) : (
+                        <div style={{ whiteSpace: "pre-wrap" }}>{e.text}</div>
+                      )}
                       {e.selection.length > 0 && (
                         <SpaceBetween direction="horizontal" size="xxs">
                           {e.selection.map((s) => (
@@ -567,7 +621,7 @@ export function ChatPanel({
                             },
                           )}
                         </Box>
-                        {onOpenQuery && (
+                        {onOpenQuery && !e.withheld && (
                           <Button
                             variant="inline-link"
                             onClick={() =>
@@ -584,11 +638,13 @@ export function ChatPanel({
                       </SpaceBetween>
                       {/* Which query it was, on a line of its own. A long
                           IRI has no space to wrap at. */}
-                      <div style={{ overflowWrap: "anywhere" }}>
-                        <Box variant="code" color="text-body-secondary">
-                          {queryStart(e.query)}
-                        </Box>
-                      </div>
+                      {!e.withheld && (
+                        <div style={{ overflowWrap: "anywhere" }}>
+                          <Box variant="code" color="text-body-secondary">
+                            {queryStart(e.query)}
+                          </Box>
+                        </div>
+                      )}
                     </div>
                   ) : null,
                 )}
@@ -610,6 +666,21 @@ export function ChatPanel({
                   );
                 })}
                 {tv.events.map((e) =>
+                  e.type === "question_suggestions" ? (
+                    <SuggestedQuestionsCard
+                      key={e.seq}
+                      apiClient={apiClient}
+                      namespace={namespace}
+                      turnId={e.turnId}
+                      questions={e.questions}
+                      withheld={e.withheld}
+                      readOnly={readOnly}
+                      editable={editable}
+                      deniedReason={deniedReason}
+                    />
+                  ) : null,
+                )}
+                {tv.events.map((e) =>
                   e.type === "answer" ? (
                     <CloudscapeChatBubble
                       key={e.seq}
@@ -617,7 +688,13 @@ export function ChatPanel({
                       ariaLabel={t("Answer from the assistant")}
                       avatar={<ChatAvatar role="assistant" />}
                     >
-                      <Markdown remarkPlugins={[remarkGfm]}>{e.text}</Markdown>
+                      {e.withheld ? (
+                        <Box color="text-body-secondary">{t(WITHHELD)}</Box>
+                      ) : (
+                        <Markdown remarkPlugins={[remarkGfm]}>
+                          {e.text}
+                        </Markdown>
+                      )}
                     </CloudscapeChatBubble>
                   ) : e.type === "turn_ended" && e.status !== "completed" ? (
                     <StatusIndicator
@@ -665,6 +742,7 @@ export function ChatPanel({
             </Alert>
           )}
           <Textarea
+            ref={box}
             value={text}
             rows={3}
             ariaLabel={t("Message to the assistant")}
@@ -705,21 +783,39 @@ export function ChatPanel({
             >
               {t("Send")}
             </Button>
-            {selection.length > 0 && (
-              <Box variant="small" color="text-body-secondary">
-                {selection.length > MAX_SELECTION
-                  ? t(
-                      "Sent with: {labels} (the first {max} of {count} selected)",
-                      {
+            {withContext && (
+              <SpaceBetween
+                direction="horizontal"
+                size="xxs"
+                alignItems="center"
+              >
+                <Box variant="small" color="text-body-secondary">
+                  {selection.length > MAX_SELECTION
+                    ? t(
+                        "Context: {labels} (the first {max} of {count} selected in the graph)",
+                        {
+                          labels: sent.map((s) => s.label).join(", "),
+                          max: MAX_SELECTION,
+                          count: selection.length,
+                        },
+                      )
+                    : t("Context: {labels} (selected in the graph)", {
                         labels: sent.map((s) => s.label).join(", "),
-                        max: MAX_SELECTION,
-                        count: selection.length,
-                      },
-                    )
-                  : t("Sent with: {labels}", {
-                      labels: sent.map((s) => s.label).join(", "),
-                    })}
-              </Box>
+                      })}
+                </Box>
+                {/* It takes itself away, so focus goes on to the box. */}
+                <Button
+                  variant="icon"
+                  iconName="close"
+                  ariaLabel={t("Remove the selected terms from the message")}
+                  disabled={!editable}
+                  disabledReason={deniedReason}
+                  onClick={() => {
+                    setContextRemoved(selectionKey);
+                    box.current?.focus();
+                  }}
+                />
+              </SpaceBetween>
             )}
             {tooLong && (
               <Box variant="small" color="text-status-error">

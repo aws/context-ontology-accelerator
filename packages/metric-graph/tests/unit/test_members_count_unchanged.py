@@ -1,6 +1,6 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Members/count compile text stays byte-identical when graph measure reads are added."""
+"""Members/count compile text is byte-identical to the base commit; measure reads never touch that path."""
 
 from __future__ import annotations
 

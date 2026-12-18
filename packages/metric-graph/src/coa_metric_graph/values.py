@@ -14,6 +14,7 @@ from rdflib import URIRef
 from rdflib.namespace import XSD
 
 from coa_metric_graph.models import AdmissionError, Condition, Metric, Parameter, Scalar
+from coa_metric_graph.shared_options import request_validation
 
 MAX_DECIMAL_CHARACTERS = 1024
 _SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
@@ -107,6 +108,9 @@ def unicode_string(value: object, *, stage: str = "binding") -> str:
     return value
 
 
+STATED_OPERATORS = frozenset({"eq", "gt", "gte", "lt", "lte", "between"})
+
+
 def bind(metric: Metric, supplied: dict[str, object], preset_name: str | None) -> Condition:
     """Combine explicit, preset and default values without silent overwrite."""
     parameters = {parameter.name: parameter for parameter in metric.parameters}
@@ -117,7 +121,16 @@ def bind(metric: Metric, supplied: dict[str, object], preset_name: str | None) -
         raise AdmissionError("binding", "unknown_preset", "The selected preset is not declared")
     preset = presets.get(preset_name or "", {})
     values: list[tuple[str, Scalar]] = []
+    stated: list[tuple[str, str, tuple[Scalar, ...]]] = []
     for name, parameter in parameters.items():
+        operator, raw = request_validation.stated_operator(supplied[name]) if name in supplied else (None, None)
+        if operator is not None:
+            if name in preset:
+                raise AdmissionError("binding", "binding_conflict", f"{name} conflicts with the selected preset")
+            bounds = stated_bounds(parameter, operator, raw)
+            values.append((name, bounds[0]))
+            stated.append((name, str(operator), bounds))
+            continue
         candidates = [normalize(parameter, source[name]) for source in (supplied, preset) if name in source]
         if len(candidates) == 2 and candidates[0] != candidates[1]:
             raise AdmissionError("binding", "binding_conflict", f"{name} conflicts with the selected preset")
@@ -128,7 +141,19 @@ def bind(metric: Metric, supplied: dict[str, object], preset_name: str | None) -
         else:
             raise AdmissionError("binding", "unbound_parameter", f"{name} has no supplied value or default")
         values.append((name, value))
-    return Condition(metric=metric, values=tuple(values))
+    return Condition(metric=metric, values=tuple(values), stated=tuple(stated))
+
+
+def stated_bounds(parameter: Parameter, operator: object, raw: object) -> tuple[Scalar, ...]:
+    """A number compared by a stated operator: one value, or for ``between`` a low and a high, each within bounds."""
+    if parameter.type != "number" or operator not in STATED_OPERATORS:
+        raise AdmissionError("binding", "not_in_enum", f"{parameter.name} is not compared by {operator!r}")
+    given = raw if operator == "between" else [raw]
+    if not isinstance(given, list) or len(given) != (2 if operator == "between" else 1):
+        raise AdmissionError(
+            "binding", "invalid_shape", f"{operator} takes {'two values' if operator == 'between' else 'one value'}"
+        )
+    return tuple(normalize(parameter, value) for value in given)
 
 
 def rdf_value(parameter: Parameter, value: Scalar) -> str:

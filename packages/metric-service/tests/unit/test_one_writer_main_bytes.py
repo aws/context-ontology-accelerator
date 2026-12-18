@@ -388,9 +388,9 @@ def test_an_old_form_edit_never_overwrites_a_concurrent_main_update(world: dict[
 
 GRAPH_AGGREGATE = {
     "metricId": "01J00000000000000000000AGG",
-    "name": "households",
+    "name": "housemates",
     "kind": "aggregate",
-    "aggregate": {"dataset": "household", "measure": {"agg": "COUNT", "field": "household.id"}},
+    "aggregate": {"dataset": "housemate", "measure": {"agg": "COUNT", "field": "housemate.id"}},
 }
 
 
@@ -526,16 +526,16 @@ def test_an_old_form_edit_whose_evidence_is_not_released_still_answers_its_succe
 def test_a_graph_aggregate_is_read_as_one(world: dict[str, Any]) -> None:
     """The graph-dataset wiring: an aggregate over a graph dataset reads with ``graph`` set, a SQL one without."""
     store = NeptuneEnvelopeStore([NS])
-    graph_dataset = {"name": "household", "source": {"dataSourceId": "g", "graphClass": "https://example.test/H"}}
+    graph_dataset = {"name": "housemate", "source": {"dataSourceId": "g", "graphClass": "https://example.test/H"}}
     sql_dataset = {"name": "orders", "source": {"dataSourceId": "s", "table": "orders"}}
-    for key, document in (("household", graph_dataset), ("orders", sql_dataset)):
+    for key, document in (("housemate", graph_dataset), ("orders", sql_dataset)):
         store.put((NS, "dataset", key), document, 1, {})
-    for key, dataset in (("01J0000000000000000000GRPH", "household"), ("01J00000000000000000000SQL", "orders")):
+    for key, dataset in (("01J0000000000000000000GRPH", "housemate"), ("01J00000000000000000000SQL", "orders")):
         measure = {"agg": "COUNT", "field": f"{dataset}.id"}
         store.put((NS, "metric", key), {"name": f"{dataset}_count", "dataset": dataset, "measure": measure}, 1, {})
     store.flush()
     read = {m.name: m.graph for m in metric_reader.read_all(NS)}
-    assert read == {"household_count": True, "orders_count": False}
+    assert read == {"housemate_count": True, "orders_count": False}
 
 
 def test_a_name_another_envelope_holds_is_refused_before_any_update_is_sent(world: dict[str, Any]) -> None:

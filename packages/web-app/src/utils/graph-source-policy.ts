@@ -33,10 +33,7 @@ function declaration(value: unknown): value is PredicatePolicy[string] {
 }
 
 /** Parse an owner's declarations in the generated create/update API shape; never infer a constraint. */
-export function graphPredicatePolicy(
-  text: string,
-  allowed: readonly string[] | undefined,
-): PolicyResult {
+export function graphPredicatePolicy(text: string): PolicyResult {
   if (!text.trim()) return { status: "ok", policy: undefined };
   let value: unknown;
   try {
@@ -44,11 +41,10 @@ export function graphPredicatePolicy(
   } catch {
     return { status: "invalid" };
   }
-  if (!record(value) || !allowed?.length) return { status: "invalid" };
-  const predicates = new Set(allowed);
+  if (!record(value)) return { status: "invalid" };
   const policy: PredicatePolicy = {};
   for (const [iri, entry] of Object.entries(value)) {
-    if (!ABSOLUTE_IRI.test(iri) || !predicates.has(iri) || !declaration(entry))
+    if (!ABSOLUTE_IRI.test(iri) || !declaration(entry))
       return { status: "invalid" };
     policy[iri] = entry;
   }

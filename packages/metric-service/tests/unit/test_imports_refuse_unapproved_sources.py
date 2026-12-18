@@ -5,7 +5,8 @@
 
 A metric author without manageSource must not be able to bind metrics to a source the steward rejected or has not
 reviewed. The governed imports are all or nothing, so an unapproved source refuses the whole import with a 400 that
-names the source and its status, and nothing is written.
+names the source and its status, and nothing is written. A dry run answers the same refusal as a finding, 200
+``{valid: false, code: invalid_dataset}``, and writes nothing either.
 """
 
 from __future__ import annotations
@@ -62,7 +63,7 @@ def _native() -> dict[str, Any]:
 
 
 def _ossie() -> dict[str, Any]:
-    document = {"version": "0.2.0.dev0", "name": "N1", "datasets": [{"name": "d", "source": "s.t"}]}
+    document = {"version": "0.2.0", "name": "N1", "datasets": [{"name": "d", "source": "s.t"}]}
     return {"content": json.dumps(document), "dataSourceId": SOURCE["sourceId"]}
 
 
@@ -91,9 +92,13 @@ def test_an_unapproved_source_refuses_the_import_and_writes_nothing(route: str, 
 
 @pytest.mark.parametrize("status", UNAPPROVED)
 def test_validation_says_the_import_would_be_refused(status: str | None) -> None:
+    before = _stored()
     code, answer = _send(VALIDATE_ROUTE, _governed(), status)
-    assert code == 400, answer
+    assert code == 200, answer
+    assert answer["valid"] is False and answer["code"] == "invalid_dataset", answer
     assert SOURCE["sourceId"] in answer["message"]
+    assert (status or "UNKNOWN") in answer["message"]
+    assert _stored() == before
 
 
 @pytest.mark.parametrize("status", ["APPROVED", "COMPLETED"])

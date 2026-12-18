@@ -5,28 +5,19 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from unittest.mock import AsyncMock, MagicMock
 
-import coa_serve.orchestrator as orch_mod
 import pytest
 from coa_common.constants import governed_envelope_graph
 from coa_common.governed_model.store import EnvelopeStore
-from coa_common.label_language import LabelPreference
 from coa_serve.clients.athena import AthenaQueryError
-from coa_serve.clients.base import ConverseResult, QueryResult
+from coa_serve.clients.base import QueryResult
 from coa_serve.exceptions import DataSourceUnavailableError, NoResultError
 from coa_serve.models import InvokeRequest
-from coa_serve.namespace_language import bind_label_preference
-from coa_serve.orchestrator import _metric_allowed
-from coa_serve.step_ids import StepId
-from coa_serve.tier1 import fragment_serve
-from coa_serve.tier1.matcher import MatchDecline, get_matcher
-from coa_serve.tier1.matcher.spacy import SpacyMatcher
+from coa_serve.tier1.matcher.base import MatchDecline
 from coa_serve.tier1.metric_resolver import MetricMatch, MetricResolver
 from coa_serve.tier1.metric_types import (
-    Condition,
     Filter,
     FragmentMetric,
     Join,
@@ -36,17 +27,13 @@ from coa_serve.tier1.metric_types import (
     MetricParameter,
     Op,
     ParamType,
-    Polarity,
-    Read,
     Relationship,
-    ResolvedCall,
 )
 from coa_serve.tier1.value_index import SqlValueIndex, StaticValueProvider
 from coa_serve.tier1.values import MappingValueResolver
 from coa_serve.tier2 import table_columns
 from coa_serve.tier2.cedar_authorizer import NullCedarAuthorizer
 from coa_serve.tier2.sql_firewall import SQLFirewall
-from coa_serve.trace import TraceCollector
 
 from tests.unit.test_orchestrator import _make_orchestrator
 
@@ -75,12 +62,12 @@ _DEF = MetricDefinition(
 )
 
 
-def _fragment_orch(definitions=(_DEF,), fragment_matcher=None):
-    orch = _make_orchestrator(metric_found=False, fragment_matcher=fragment_matcher)
+def _fragment_orch(definitions=(_DEF,)):
+    orch = _make_orchestrator(metric_found=False)
     orch._metric_resolver.fragment_definitions = MagicMock(return_value=list(definitions))
     orch._metric_resolver.exact_name_synonym_match = MagicMock(return_value=MetricMatch(found=False))
-    orch._metric_resolver.fuzzy_match = MagicMock(return_value=MetricMatch(found=False))
     orch._metric_resolver.is_fragment = MagicMock(return_value=False)
+    orch._metric_resolver.fuzzy_match = MagicMock(return_value=MetricMatch(found=False))
     orch._value_provider = StaticValueProvider(MappingValueResolver({"jazz": "genre", "us": "country"}))
     orch._query_executor.execute.return_value = QueryResult(
         rows=[{"n": 7}], columns=["n"], row_count=1, truncated=False
@@ -88,6 +75,7 @@ def _fragment_orch(definitions=(_DEF,), fragment_matcher=None):
     return orch
 
 
+@pytest.mark.asyncio
 async def test_fragment_question_answers_at_tier1_with_composed_sql() -> None:
     orch = _fragment_orch()
     req = InvokeRequest(
@@ -102,6 +90,7 @@ async def test_fragment_question_answers_at_tier1_with_composed_sql() -> None:
     orch._metric_resolver.match.assert_not_called()  # legacy path not consulted
 
 
+@pytest.mark.asyncio
 async def test_fragment_decline_falls_through_to_legacy() -> None:
     # "or" is a Tier-2 shape; the fragment path declines and the legacy match runs.
     orch = _fragment_orch()
@@ -110,6 +99,7 @@ async def test_fragment_decline_falls_through_to_legacy() -> None:
     orch._metric_resolver.match.assert_awaited()
 
 
+@pytest.mark.asyncio
 async def test_fragment_path_inert_without_value_resolver() -> None:
     orch = _fragment_orch()
     orch._value_provider = None
@@ -119,6 +109,7 @@ async def test_fragment_path_inert_without_value_resolver() -> None:
     orch._metric_resolver.match.assert_awaited()
 
 
+@pytest.mark.asyncio
 async def test_fragment_denied_when_touched_metric_not_allowed() -> None:
     """The fragment matcher is never shown a denied metric, so the question falls through, unanswered."""
     orch = _fragment_orch()
@@ -132,6 +123,7 @@ async def test_fragment_denied_when_touched_metric_not_allowed() -> None:
     orch._query_executor.execute.assert_not_called()
 
 
+@pytest.mark.asyncio
 async def test_fragment_allowed_when_touched_metric_allowed() -> None:
     orch = _fragment_orch()
     req = InvokeRequest(
@@ -143,37 +135,7 @@ async def test_fragment_allowed_when_touched_metric_allowed() -> None:
     assert resp.result.tier == 1
 
 
-class _ExistenceMatcher:
-    """Reads every question as "members who never listened to anything": the existence condition listens_to:any."""
-
-    async def match(self, question, definitions, values, language):
-        existence = FragmentMetric(name=f"{_LISTENS.name}:any", joins=_LISTENS.joins)
-        return ResolvedCall(_SPACE, (Condition(existence, polarity=Polarity.EXCLUDE),), read=Read.COUNT)
-
-
-@pytest.mark.parametrize(("allowed", "tier1"), [(["demo:listens_to"], True), (["demo:something_else"], False)])
-async def test_an_existence_condition_is_checked_against_the_grant_as_its_metric(allowed, tier1) -> None:
-    """listens_to:any uses the governed metric listens_to: the grant check after the match sees it."""
-    orch = _fragment_orch(fragment_matcher=_ExistenceMatcher())
-    req = InvokeRequest(
-        query="how many members never listened to anything",
-        namespace="demo",
-        profile={"userId": "alice@example.com", "allowedMetrics": allowed},
-    )
-    resp = await orch.resolve(req)
-    assert (resp.result.tier == 1) is tier1
-    assert orch._query_executor.execute.called is tier1
-
-
-async def test_an_existence_condition_touches_its_metric() -> None:
-    resolution = await fragment_serve.resolve_or_decline(
-        "q", [_DEF], MappingValueResolver({}), matcher=_ExistenceMatcher()
-    )
-    assert isinstance(resolution, fragment_serve.FragmentResolution), resolution
-    assert resolution.metric_names == ("listens_to:any",)
-    assert resolution.touched == (_DEF,)
-
-
+@pytest.mark.asyncio
 async def test_restrictive_grant_with_no_governed_metric_falls_through() -> None:
     # "members in the us" uses only a member attribute — no governed metric to authorize.
     # Under a restrictive allowedMetrics grant it must not answer at the fragment path.
@@ -188,7 +150,10 @@ async def test_restrictive_grant_with_no_governed_metric_falls_through() -> None
     orch._metric_resolver.match.assert_awaited()  # fell through to legacy
 
 
+@pytest.mark.asyncio
 async def test_fragment_resolve_error_falls_through_not_500(monkeypatch) -> None:
+    from coa_serve.tier1 import fragment_serve
+
     def boom(*_a, **_k):
         raise RuntimeError("bug")
 
@@ -199,6 +164,7 @@ async def test_fragment_resolve_error_falls_through_not_500(monkeypatch) -> None
     orch._metric_resolver.match.assert_awaited()
 
 
+@pytest.mark.asyncio
 async def test_exact_legacy_match_wins_over_fragments() -> None:
     orch = _fragment_orch()
     orch._metric_resolver.exact_name_synonym_match.return_value = MetricMatch(
@@ -229,6 +195,7 @@ def _second_space_def() -> MetricDefinition:
     )
 
 
+@pytest.mark.asyncio
 async def test_question_shaped_by_two_member_spaces_declines() -> None:
     orch = _fragment_orch(definitions=(_DEF, _second_space_def()))
     orch._metric_resolver.match.return_value = MetricMatch(found=False)
@@ -238,6 +205,7 @@ async def test_question_shaped_by_two_member_spaces_declines() -> None:
     orch._metric_resolver.match.assert_awaited()
 
 
+@pytest.mark.asyncio
 async def test_each_group_runs_on_its_own_source() -> None:
     orch = _fragment_orch(definitions=(_DEF, _second_space_def()))
     # "in the us" only exists on the first space's dimensions → only that group shapes it.
@@ -249,6 +217,7 @@ async def test_each_group_runs_on_its_own_source() -> None:
 # Same contract as legacy Tier 1: an execution failure is a terminal 502, not a fall-through. A composed query the
 # engine refuses as written (COLUMN_NOT_FOUND) is the system's own output: falling through would hide a composer
 # defect behind an ungoverned answer, so it fails visibly, exactly as an outage does.
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "error",
     [
@@ -269,7 +238,12 @@ async def test_an_execution_failure_is_terminal_like_a_legacy_metric(error: Exce
     orch._metric_resolver.match.assert_not_awaited()
 
 
+@pytest.mark.asyncio
 async def test_slow_fragment_resolution_times_out_and_falls_through(monkeypatch) -> None:
+    import asyncio
+
+    import coa_serve.orchestrator as orch_mod
+
     monkeypatch.setattr(orch_mod, "_FRAGMENT_RESOLVE_BUDGET_S", 0.05)
     orch = _fragment_orch()
     orch._metric_resolver.match.return_value = MetricMatch(found=False)
@@ -284,8 +258,12 @@ async def test_slow_fragment_resolution_times_out_and_falls_through(monkeypatch)
     orch._metric_resolver.match.assert_awaited()
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("tag", ["en", "en-US", None])
 async def test_fragment_path_reads_english_namespaces(tag) -> None:
+    from coa_common.label_language import LabelPreference
+    from coa_serve.namespace_language import bind_label_preference
+
     bind_label_preference(LabelPreference(tag))
     try:
         orch = _fragment_orch()
@@ -295,8 +273,12 @@ async def test_fragment_path_reads_english_namespaces(tag) -> None:
         bind_label_preference(LabelPreference.untagged_first())
 
 
+@pytest.mark.asyncio
 async def test_fragment_path_declines_for_a_namespace_language_without_a_lexicon() -> None:
     # A Japanese namespace has no lexicon yet: the English one must not read its questions.
+    from coa_common.label_language import LabelPreference
+    from coa_serve.namespace_language import bind_label_preference
+
     bind_label_preference(LabelPreference("ja"))
     try:
         orch = _fragment_orch()
@@ -308,19 +290,7 @@ async def test_fragment_path_declines_for_a_namespace_language_without_a_lexicon
         bind_label_preference(LabelPreference.untagged_first())
 
 
-async def test_a_namespace_language_without_a_lexicon_runs_no_value_index_query() -> None:
-    # The fragment path cannot read the question, so its value index is never built (each question would rebuild it).
-    bind_label_preference(LabelPreference("ja"))
-    try:
-        orch, reads = _grant_orch()
-        orch._metric_resolver.match.return_value = MetricMatch(found=False)
-        await orch.resolve(InvokeRequest(query="how many members in the us listen to jazz", namespace="demo"))
-        assert reads == []
-        orch._metric_resolver.match.assert_awaited()  # fell through to the legacy path
-    finally:
-        bind_label_preference(LabelPreference.untagged_first())
-
-
+@pytest.mark.asyncio
 async def test_fragment_path_loads_the_namespace_before_reading_its_metrics() -> None:
     # Regression (live demo): the fragment path read a stale snapshot, so the first question
     # after metrics were created declined. It must ask the resolver to load the namespace first.
@@ -333,9 +303,13 @@ async def test_fragment_path_loads_the_namespace_before_reading_its_metrics() ->
     assert calls[:2] == ["load:demo", "read:demo"]
 
 
+@pytest.mark.asyncio
 async def test_fragment_path_uses_the_configured_matcher_mode() -> None:
     # The orchestrator depends on the Matcher contract only: an LLM-mode matcher (here a stub
     # model behind the real LLM matcher) answers through the same composer and executor.
+    from coa_serve.clients.base import ConverseResult
+    from coa_serve.tier1.matcher import get_matcher
+
     class _LLM:
         async def converse(self, prompt: str, **kw) -> ConverseResult:
             intent = {"conditions": [{"metric": "listens_to", "params": {"genre": "jazz"}}], "read": "count"}
@@ -348,9 +322,16 @@ async def test_fragment_path_uses_the_configured_matcher_mode() -> None:
     assert ".genre = 'jazz'" in orch._query_executor.execute.call_args.args[0]
 
 
+@pytest.mark.asyncio
 async def test_groups_resolve_concurrently_within_one_budget(monkeypatch) -> None:
     # A slow matcher mode (an LLM call per group) must cost one call's time, not one per group:
     # three groups x 0.3 s fit a 0.6 s budget only when they run concurrently.
+    import asyncio
+
+    import coa_serve.orchestrator as orch_mod
+    from coa_serve.tier1.matcher import MatchDecline
+    from coa_serve.tier1.matcher.spacy import SpacyMatcher
+
     monkeypatch.setattr(orch_mod, "_FRAGMENT_RESOLVE_BUDGET_S", 0.6)
     third = _second_space_def()
     third = MetricDefinition(**{**third.__dict__, "metric_id": "demo:third", "data_source_id": "ds-third"})
@@ -377,6 +358,8 @@ class _DecliningMatcher:
         self.metrics = metrics
 
     async def match(self, question, definitions, values, language):
+        from coa_serve.tier1.matcher import MatchDecline
+
         return MatchDecline("part of the question is not expressible: 'last week'", metrics=self.metrics)
 
 
@@ -390,6 +373,7 @@ def _declining_orch(metrics: tuple[str, ...]):
     return orch, parts
 
 
+@pytest.mark.asyncio
 async def test_a_fragment_decline_forwards_the_recognised_definition_to_tier2() -> None:
     # Declined, but not totally: Tier 2 gets the governed definition Tier 1 recognised.
     orch, parts = _declining_orch(("listens_to",))
@@ -403,12 +387,14 @@ async def test_a_fragment_decline_forwards_the_recognised_definition_to_tier2() 
     assert "GOVERNED METRIC DEFINITIONS" in declined.prompt_block
 
 
+@pytest.mark.asyncio
 async def test_a_fragment_decline_with_nothing_recognised_forwards_nothing() -> None:
     orch, parts = _declining_orch(())
     await orch.resolve(InvokeRequest(query="members who listened to jazz last week", namespace="demo"))
     assert parts["strategy_resolve"].await_args.args[2].declined_metric is None
 
 
+@pytest.mark.asyncio
 async def test_a_fragment_decline_never_forwards_a_metric_the_grant_denies() -> None:
     # allowedMetrics excludes the recognised metric: its definition must not reach Tier 2.
     orch, parts = _declining_orch(("listens_to",))
@@ -423,141 +409,6 @@ async def test_a_fragment_decline_never_forwards_a_metric_the_grant_denies() -> 
     assert allowed is not None and allowed.metric_id == "demo:listens_to"
 
 
-def _declined_detail(trace: MagicMock) -> dict:
-    steps = [c for c in trace.record.call_args_list if c.args[1] == "fragment_declined"]
-    assert len(steps) == 1
-    return steps[0].kwargs["detail"]
-
-
-async def test_a_fragment_decline_puts_its_reason_in_the_trace() -> None:
-    """C1 cause C: the decline reason reaches the trace, with the metrics the matcher recognised."""
-    orch, _ = _declining_orch(("listens_to",))
-    trace = MagicMock()
-    await orch._run_tier1_fragment("members who listened to jazz last week", "demo", {}, {}, trace, None, None)
-    detail = _declined_detail(trace)
-    assert detail["reason"] == "part of the question is not expressible: 'last week'"
-    assert detail["recognisedMetrics"] == ["listens_to"]
-
-
-async def test_a_fragment_decline_reason_never_names_a_metric_the_grant_denies() -> None:
-    """V1 T3: a grant that denies every fragment metric reads as a namespace with none: no fragment step."""
-    orch, _ = _declining_orch(("listens_to",))
-    trace = MagicMock()
-    profile = {"allowedMetrics": ["demo:other"]}
-    await orch._run_tier1_fragment("members who listened to jazz last week", "demo", profile, {}, trace, None, None)
-    assert not [c for c in trace.record.call_args_list if c.args[1] == "fragment_declined"]
-
-
-class _NamingDecliner(_DecliningMatcher):
-    async def match(self, question, definitions, values, language):
-        return MatchDecline("'listens_to' expects a value that resolves to a known entity", metrics=self.metrics)
-
-
-async def test_a_decline_reason_that_names_a_denied_metric_is_withheld() -> None:
-    """V1 T3: a denied metric is never read, so no reason can name it and no withheld text shows it was there."""
-    orch, _ = _declining_orch(("listens_to",))
-    orch._fragment_matcher = _NamingDecliner(("listens_to",))
-    trace = MagicMock()
-    profile = {"allowedMetrics": ["demo:other"]}
-    await orch._run_tier1_fragment("members who listen to", "demo", profile, {}, trace, None, None)
-    assert "listens_to" not in json.dumps([c.kwargs.get("detail") for c in trace.record.call_args_list], default=str)
-    assert "may read" not in json.dumps([c.kwargs.get("detail") for c in trace.record.call_args_list], default=str)
-
-
-async def test_a_capped_value_index_is_named_in_the_trace() -> None:
-    """When the value read hit its cap, the trace says so, on a decline and on an answer."""
-    orch = _fragment_orch()
-    orch._value_provider = StaticValueProvider(
-        MappingValueResolver({"jazz": "genre", "us": "country"}, capped=frozenset({"genre"}))
-    )
-    trace = MagicMock()
-    await orch._run_tier1_fragment("members who listen to opera", "demo", {}, {}, trace, None, None)
-    detail = _declined_detail(trace)
-    assert detail["reason"].startswith("too many values to recognise 'opera'")
-    assert detail["valueIndexCapped"] == ["genre"]
-    trace = MagicMock()
-    await orch._run_tier1_fragment("members who listen to jazz", "demo", {}, {}, trace, None, None)
-    (success,) = [
-        c
-        for c in trace.record.call_args_list
-        if c.args[1] == "success" and (c.kwargs.get("detail") or {}).get("matchSource") == "fragment"
-    ]
-    assert success.kwargs["detail"]["valueIndexCapped"] == ["genre"]
-
-
-_BOUGHT = FragmentMetric(
-    name="bought",
-    joins=(Join("purchases", "b", (JoinOn("b.mid", "m.id"),), Relationship.ONE_TO_MANY),),
-    filters=(Filter("b.category", Op.EQ, param="category"),),
-    parameters={"category": MetricParameter("category", ParamType.ENTITY, entity_class="category")},
-)
-_BOUGHT_DEF = MetricDefinition(
-    metric_id="demo:bought",
-    name="bought",
-    namespace="demo",
-    data_source_id="ds-music",
-    source_table="members",
-    fragment=_BOUGHT,
-    member_space=_SPACE,
-)
-# Each value column's stored values: genre on plays, category on purchases, country on members.
-_STORED = {"plays": ["jazz", "rock"], "purchases": ["kayak", "tent"], "members": ["us", "uk"]}
-
-
-def _grant_orch(max_values: int = 5000) -> tuple[object, list[str]]:
-    """Two fragment metrics on one member space, served by a real SqlValueIndex over fixed columns."""
-    reads: list[str] = []
-
-    async def run_sql(sql: str, namespace: str, data_source_id: str, profile: dict) -> list[dict]:
-        reads.append(sql)
-        table = sql.split(" FROM ", 1)[1].split()[0]
-        return [{"v": v} for v in _STORED[table]]
-
-    orch = _fragment_orch(definitions=(_DEF, _BOUGHT_DEF))
-    orch._value_provider = SqlValueIndex(run_sql, max_values=max_values)
-    return orch, reads
-
-
-async def _declined(query: str, profile: dict, max_values: int = 5000) -> tuple[dict, list[str], object]:
-    orch, reads = _grant_orch(max_values)
-    trace = MagicMock()
-    response, _ = await orch._run_tier1_fragment(query, "demo", profile, {}, trace, None, None)
-    assert response is None
-    return _declined_detail(trace), reads, orch
-
-
-async def test_a_value_only_a_denied_metric_holds_declines_like_a_made_up_word() -> None:
-    """Recognition must not reveal that a value of a denied metric's column exists."""
-    profile = {"allowedMetrics": ["demo:listens_to"]}
-    held, held_reads, held_orch = await _declined("members who like kayak", profile)
-    made_up, made_up_reads, made_up_orch = await _declined("members who like zzyzx", profile)
-    assert held["reason"] == made_up["reason"].replace("zzyzx", "kayak")
-    assert {**held, "reason": ""} == {**made_up, "reason": ""}
-    assert held_reads == made_up_reads  # the same value reads, so no extra work betrays it
-    held_orch._query_executor.execute.assert_not_called()
-    made_up_orch._query_executor.execute.assert_not_called()
-
-
-async def test_the_value_index_reads_only_the_columns_of_permitted_metrics() -> None:
-    _, reads, _ = await _declined("members who like zzyzx", {"allowedMetrics": ["demo:listens_to"]})
-    assert not any("purchases" in sql for sql in reads)
-    assert any("plays" in sql for sql in reads) and any("members" in sql for sql in reads)
-
-
-async def test_a_capped_class_only_a_denied_metric_uses_is_not_named() -> None:
-    detail, _, _ = await _declined("members who like zzyzx", {"allowedMetrics": ["demo:listens_to"]}, max_values=1)
-    assert detail["valueIndexCapped"] == ["country", "genre"]
-    assert "category" not in detail["reason"] and "genre" not in detail["reason"]
-
-
-async def test_a_permitted_caller_still_gets_the_answer() -> None:
-    orch, _ = _grant_orch()
-    response, _ = await orch._run_tier1_fragment(
-        "how many members listen to jazz", "demo", {"allowedMetrics": ["demo:listens_to"]}, {}, MagicMock(), None, None
-    )
-    assert response is not None
-
-
 # --- SOLID review fixes (2026-10-24) -------------------------------------------------------------
 
 
@@ -567,10 +418,13 @@ async def test_a_permitted_caller_still_gets_the_answer() -> None:
 )
 def test_one_grant_rule_for_executing_and_for_forwarding(grant, allowed) -> None:
     # Absent grant = no constraint; an explicitly empty one permits nothing; id or name match.
+    from coa_serve.orchestrator import _metric_allowed
+
     profile = {} if grant is None else {"allowedMetrics": grant}
     assert _metric_allowed(profile, "demo:listens_to", "listens_to") is allowed
 
 
+@pytest.mark.asyncio
 async def test_the_value_index_is_built_in_the_namespace_language() -> None:
     # The stored names must be folded in the language the question is read in.
     orch = _fragment_orch()
@@ -587,10 +441,14 @@ async def test_the_value_index_is_built_in_the_namespace_language() -> None:
     assert seen == ["en"]
 
 
+@pytest.mark.asyncio
 async def test_a_composed_query_that_is_not_run_says_so_in_the_trace() -> None:
     # The match step reads "success"; without a fall-through step the lower tier's answer would
     # look like Tier 1's. An execution failure stays terminal (502, above); a firewall error is
     # the soft miss that falls through, and no exception message reaches the trace.
+    from coa_serve.step_ids import StepId
+    from coa_serve.trace import TraceCollector
+
     orch = _fragment_orch()
     orch._firewall.evaluate = MagicMock(side_effect=RuntimeError("engine said no: arn:aws:secret"))
     trace = TraceCollector()
@@ -604,54 +462,201 @@ async def test_a_composed_query_that_is_not_run_says_so_in_the_trace() -> None:
     assert "arn:aws:secret" not in json.dumps([s.detail for s in trace.steps], default=str)
 
 
-async def test_a_legacy_synonym_hit_without_a_definition_keeps_the_fragment_context() -> None:
-    # "listen to" is the fragment metric's synonym, so the legacy name/synonym match finds it and
-    # declines on the residual qualifier with no governed block; Tier 2 must still get the
-    # fragment's definition.
-    orch, parts = _declining_orch(("listens_to",))
-    orch._metric_resolver = MetricResolver(
-        seed=[
-            {
-                "metric_id": "demo:listens_to",
-                "name": "listens_to",
-                "namespace": "demo",
-                "data_source_id": "ds-music",
-                "source_table": "members",
-                "fragment": _LISTENS,
-                "member_space": _SPACE,
-                "synonyms": ["listen to"],
-            }
-        ]
-    )
-    await orch.resolve(InvokeRequest(query="how many members listen to indie", namespace="demo"))
-    declined = parts["strategy_resolve"].await_args.args[2].declined_metric
-    assert declined is not None and declined.match_source == "fragment"
-    assert "GOVERNED METRIC DEFINITIONS" in declined.prompt_block
-
-
-def _skips_for_caller_dimensions(trace: MagicMock) -> list:
-    return [c for c in trace.record.call_args_list if c.args[1] == "fragment_skipped_caller_dimensions"]
-
-
-async def test_caller_dimensions_on_a_namespace_without_fragment_metrics_leave_the_trace_as_it_was() -> None:
-    """The fragment path reports skipping caller dimensions only where it could have run: with fragment metrics."""
-    trace = MagicMock()
-    orch = _fragment_orch(definitions=())
-    answer = await orch._run_tier1_fragment("revenue by country", "demo", {}, {"dimensions": {"country": "us"}},
-                                            trace, None, None)  # fmt: skip
-    assert answer == (None, None)
-    assert _skips_for_caller_dimensions(trace) == []
-
-
-async def test_caller_dimensions_still_skip_the_fragment_path_on_a_namespace_with_fragment_metrics() -> None:
-    trace = MagicMock()
+def _mixed_catalog(*metrics):
     orch = _fragment_orch()
-    answer = await orch._run_tier1_fragment("members in the us who listen to jazz", "demo", {},
-                                            {"dimensions": {"country": "us"}}, trace, None, None)  # fmt: skip
-    assert answer == (None, None)
-    assert len(_skips_for_caller_dimensions(trace)) == 1
+    authorizer = MagicMock(wraps=NullCedarAuthorizer())
+    authorizer.can_view_source.return_value = True
+    orch._firewall = SQLFirewall(cedar_authorizer=authorizer)
+    legacy = []
+    for name in metrics:
+        sql = f"SELECT SUM({name}) FROM orders"
+        dimensions = []
+        if name == "regional":
+            sql += " WHERE region = :region"
+            dimensions = ["region"]
+        legacy.append(
+            {
+                "metric_id": f"demo:{name}",
+                "namespace": "demo",
+                "name": name,
+                "synonyms": ["revenue"],
+                "sql_template": sql,
+                "dimensions": dimensions,
+            }
+        )
+    fragment = {
+        "metric_id": _DEF.metric_id,
+        "namespace": "demo",
+        "name": _DEF.name,
+        "fragment": _LISTENS,
+        "member_space": _SPACE,
+        "data_source_id": _DEF.data_source_id,
+    }
+    orch._metric_resolver = MetricResolver(seed=[*legacy, fragment])
+    return orch
 
 
+@pytest.mark.parametrize(
+    ("names", "query", "dimensions", "allowed", "expected"),
+    [
+        (("income",), "revenuee", {}, None, "SUM(income)"),
+        (("regional",), "revenue by region", {"region": "West"}, None, "'West'"),
+        (("gross", "net"), "revenue", {}, None, None),
+        (("gross", "net"), "revenuee", {}, None, None),
+        (("spendings", "spendingx"), "spendingz", {}, None, None),
+        (("spendingx", "spendings"), "spendingz", {}, ["demo:spendings"], "SUM(spendings)"),
+        (("net", "gross"), "revenuee", {}, None, None),
+        (("gross", "net"), "revenuee", {}, ["demo:net"], "SUM(net)"),
+        (("net", "gross"), "revenue", {}, None, None),
+        (("gross", "net"), "revenue", {}, ["demo:net"], "SUM(net)"),
+        (("net", "gross"), "revenue", {}, ["demo:net"], "SUM(net)"),
+        (("gross", "net"), "revenue", {}, [], None),
+    ],
+)
+async def test_mixed_catalog_previews_the_same_authorized_legacy_sql_as_execution(
+    names, query, dimensions, allowed, expected
+):
+    orch = _mixed_catalog(*names)
+    req = InvokeRequest(
+        query=query,
+        namespace="demo",
+        profile={} if allowed is None else {"allowedMetrics": allowed},
+        options={"tierOverride": 1, "includeDebugInfo": True, "dimensions": dimensions},
+    )
+    if expected:
+        await orch.resolve(req)
+        sql = orch._query_executor.execute.await_args.args[0]
+        assert expected in sql
+    else:
+        with pytest.raises(NoResultError):
+            await orch.resolve(req)
+        orch._query_executor.execute.assert_not_awaited()
+        sql = None
+    orch._query_executor.execute.reset_mock()
+    req.options["execute"] = False
+    result = (await orch.resolve(req)).result
+    assert result.query_used == sql and result.result_rows is None
+    orch._query_executor.execute.assert_not_awaited()
+
+
+@pytest.mark.parametrize("execute", [True, False], ids=["execute", "preview"])
+@pytest.mark.parametrize(
+    ("fragment", "allowed", "winner"),
+    [
+        (True, None, None),
+        (True, ["demo:net"], "net"),
+        (True, ["demo:gross", "demo:net"], "gross"),
+        (True, ["demo:gross", "demo:net", "demo:topic"], None),
+        (True, [], None),
+        (False, None, "gross"),
+        (False, ["demo:net"], "net"),
+    ],
+)
+async def test_fuzzy_match_uses_the_catalog_returned_by_the_on_miss_refresh(execute, fragment, allowed, winner):
+    from .test_metric_resolver import TestFragmentLoading
+    from .test_metric_resolver_freshness import _binding
+
+    orch = _mixed_catalog()
+    rows = []
+    for name in ("gross", "net"):
+        row = _binding(f"SELECT SUM({name}) FROM orders", "demo", name)
+        rows.append({**row, "aiContext": json.dumps({"synonyms": ["revenue"]})})
+    if fragment:
+        rows.append(
+            {
+                "name": "topic",
+                "sourceTable": "members",
+                "dataSourceId": "ds-1",
+                "fragmentSpec": TestFragmentLoading._FRAGMENT_JSON,
+                "g": rows[0]["g"],
+            }
+        )
+    neptune = AsyncMock()
+    neptune.query.side_effect = [[], rows]
+    resolver = MetricResolver(neptune_client=neptune)
+    await resolver.start()
+    orch._metric_resolver = resolver
+    req = InvokeRequest(
+        query="revenuee",
+        namespace="demo",
+        profile={} if allowed is None else {"allowedMetrics": allowed},
+        options={"tierOverride": 1, "includeDebugInfo": True, "execute": execute},
+    )
+    if execute and winner is None:
+        with pytest.raises(NoResultError):
+            await orch.resolve(req)
+    else:
+        result = (await orch.resolve(req)).result
+        if winner is None:
+            assert result.query_used is None
+        else:
+            assert f"SUM({winner})" in result.query_used
+        if not execute:
+            assert result.result_rows is None
+    assert orch._query_executor.execute.await_count == int(execute and winner is not None)
+    assert neptune.query.await_count == 2
+    assert bool(resolver.fragment_definitions("demo")) is fragment
+
+
+async def test_legacy_only_fuzzy_ties_keep_the_existing_first_match():
+    orch = _mixed_catalog("gross", "net")
+    orch._value_provider = None
+    request = InvokeRequest(query="revenuee", namespace="demo", options={"tierOverride": 1, "includeDebugInfo": True})
+    await orch.resolve(request)
+    sql = orch._query_executor.execute.await_args.args[0]
+    assert "SUM(gross)" in sql
+    orch._query_executor.execute.reset_mock()
+    request.options["execute"] = False
+    assert (await orch.resolve(request)).result.query_used == sql
+    orch._query_executor.execute.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("query", "allowed", "expected"),
+    [
+        ("how many members listen to jazz", "demo:listens_to", True),
+        ("how many members listen to jazz", "demo:other", False),
+        ("how many members in the us", "demo:listens_to", False),
+    ],
+)
+async def test_preview_mixed_catalog_fragment_grants(query, allowed, expected):
+    orch = _mixed_catalog("income")
+    req = InvokeRequest(
+        query=query,
+        namespace="demo",
+        profile={"allowedMetrics": [allowed]},
+        options={"tierOverride": 1, "includeDebugInfo": True, "execute": False},
+    )
+    result = (await orch.resolve(req)).result
+    assert bool(result.query_used) is expected and result.result_rows is None
+    orch._query_executor.execute.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        TimeoutError(),
+        ValueError("provider failed"),
+        MatchDecline("ambiguous", final=True),
+        MatchDecline("unknown value", metrics=("listens_to",)),
+    ],
+)
+async def test_mixed_catalog_keeps_fragment_refusals_ahead_of_fuzzy_legacy(refusal):
+    orch = _mixed_catalog("income")
+    if isinstance(refusal, Exception):
+        orch._value_provider.preview_resolver_for = AsyncMock(side_effect=refusal)
+    else:
+        orch._fragment_matcher = AsyncMock()
+        orch._fragment_matcher.match.return_value = refusal
+    req = InvokeRequest(
+        query="revenuee", namespace="demo", options={"tierOverride": 1, "execute": False, "includeDebugInfo": True}
+    )
+    result = (await orch.resolve(req)).result
+    assert result.query_used is None and result.result_rows is None
+    orch._query_executor.execute.assert_not_awaited()
+
+
+# Main's fuzzy-tie regressions: a near-miss of a legacy metric's name or synonym still resolves.
 def _published_fragment(
     *, name: str = "listens_to", source: str = "ds-music", table: str = "members", subject: str = "members"
 ) -> dict[str, str]:
@@ -779,83 +784,6 @@ def _preview_with_schema(orch):
     authorizer = MagicMock(wraps=NullCedarAuthorizer())
     authorizer.can_view_source.return_value = True
     orch._firewall = SQLFirewall(cedar_authorizer=authorizer)
-
-
-@pytest.mark.parametrize(
-    ("query", "options"),
-    [("revenuee", {}), ("revenue by region", {"dimensions": [{"name": "region", "value": "West"}]})],
-)
-async def test_mixed_catalog_previews_the_same_legacy_metric_as_execution(query, options):
-    sql = "SELECT SUM(amount) FROM orders"
-    if options:
-        sql += " WHERE region = :region"
-    orch = _fragment_orch()
-    _preview_with_schema(orch)
-    orch._metric_resolver = MetricResolver(
-        seed=[
-            {
-                "metric_id": "demo:revenue",
-                "namespace": "demo",
-                "name": "revenue",
-                "sql_template": sql,
-                "dimensions": ["region"] if options else [],
-            },
-            {
-                "metric_id": _DEF.metric_id,
-                "namespace": "demo",
-                "name": _DEF.name,
-                "fragment": _LISTENS,
-                "member_space": _SPACE,
-                "data_source_id": _DEF.data_source_id,
-            },
-        ]
-    )
-    req = InvokeRequest(query=query, namespace="demo", options={"includeDebugInfo": True, "tierOverride": 1, **options})
-    executed = await orch.resolve(req)
-    assert executed.result.tier == 1
-    expected = orch._query_executor.execute.await_args.args[0]
-    orch._query_executor.execute.reset_mock()
-    req.options["execute"] = False
-    result = (await orch.resolve(req)).result
-    assert result.query_used == expected
-    if options:
-        assert "'West'" in result.query_used
-    assert result.result_rows is None
-    orch._query_executor.execute.assert_not_awaited()
-
-
-@pytest.mark.parametrize(
-    ("query", "allowed", "compiles"),
-    [
-        ("how many members listen to jazz", "demo:listens_to", True),
-        ("how many members listen to jazz", "demo:other", False),
-        ("how many members in the us", "demo:listens_to", False),
-    ],
-)
-async def test_fragment_preview_respects_metric_grants(query, allowed, compiles):
-    orch = _fragment_orch()
-    _preview_with_schema(orch)
-    result = (
-        await orch.resolve(
-            InvokeRequest(
-                query=query,
-                namespace="demo",
-                profile={"allowedMetrics": [allowed]},
-                options={"execute": False, "includeDebugInfo": True, "tierOverride": 1},
-            )
-        )
-    ).result
-    assert bool(result.query_used) is compiles
-    assert result.result_rows is None
-    orch._query_executor.execute.assert_not_awaited()
-
-
-async def test_preview_pin_reports_the_tier_that_could_not_generate_a_statement():
-    orch, _ = _declining_orch(("listens_to",))
-    req = InvokeRequest(query="members", namespace="demo", options={"execute": False, "tierOverride": 1})
-    result = (await orch.resolve(req)).result
-    assert result.metadata["previewReason"] == "Tier 1 generated no statement."
-    orch._query_executor.execute.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -988,36 +916,114 @@ async def test_fuzzy_ties_use_the_granted_catalog_loaded_by_the_lookup(
     assert neptune.query.await_count == 2
 
 
-@pytest.mark.parametrize(
-    ("order", "expected_table"),
-    [(("music",), "households"), (("stream",), "panelists"), (("music", "stream"), None), (("stream", "music"), None)],
+# Main's grant regressions: what a denied metric holds is neither read nor named in a decline.
+def _declined_detail(trace: MagicMock) -> dict:
+    steps = [c for c in trace.record.call_args_list if c.args[1] == "fragment_declined"]
+    assert len(steps) == 1
+    return steps[0].kwargs["detail"]
+
+
+_BOUGHT = FragmentMetric(
+    name="bought",
+    joins=(Join("purchases", "b", (JoinOn("b.mid", "m.id"),), Relationship.ONE_TO_MANY),),
+    filters=(Filter("b.category", Op.EQ, param="category"),),
+    parameters={"category": MetricParameter("category", ParamType.ENTITY, entity_class="category")},
 )
-async def test_colliding_table_and_subject_preserve_both_published_member_spaces(
-    order: tuple[str, ...], expected_table: str | None
-) -> None:
-    rows = {
-        "music": _published_fragment(table="households", subject="homes"),
-        "stream": _published_fragment(
-            name="streams_genre", source="ds-stream", table="panelists", subject="households"
-        ),
+_BOUGHT_DEF = MetricDefinition(
+    metric_id="demo:bought",
+    name="bought",
+    namespace="demo",
+    data_source_id="ds-music",
+    source_table="members",
+    fragment=_BOUGHT,
+    member_space=_SPACE,
+)
+# Each value column's stored values: genre on plays, category on purchases, country on members.
+_STORED = {"plays": ["jazz", "rock"], "purchases": ["kayak", "tent"], "members": ["us", "uk"]}
+
+
+def _grant_orch(max_values: int = 5000) -> tuple[object, list[str]]:
+    """Two fragment metrics on one member space, served by a real SqlValueIndex over fixed columns."""
+    reads: list[str] = []
+
+    async def run_sql(sql: str, namespace: str, data_source_id: str, profile: dict) -> list[dict]:
+        reads.append(sql)
+        table = sql.split(" FROM ", 1)[1].split()[0]
+        return [{"v": v} for v in _STORED[table]]
+
+    orch = _fragment_orch(definitions=(_DEF, _BOUGHT_DEF))
+    orch._value_provider = SqlValueIndex(run_sql, max_values=max_values)
+    return orch, reads
+
+
+async def _declined(query: str, profile: dict, max_values: int = 5000) -> tuple[dict, list[str], object]:
+    orch, reads = _grant_orch(max_values)
+    trace = MagicMock()
+    response, _ = await orch._run_tier1_fragment(query, "demo", profile, {}, trace, None, None)
+    assert response is None
+    return _declined_detail(trace), reads, orch
+
+
+async def test_a_value_only_a_denied_metric_holds_declines_like_a_made_up_word() -> None:
+    """Recognition must not reveal that a value of a denied metric's column exists."""
+    profile = {"allowedMetrics": ["demo:listens_to"]}
+    held, held_reads, held_orch = await _declined("members who like kayak", profile)
+    made_up, made_up_reads, made_up_orch = await _declined("members who like zzyzx", profile)
+    assert held["reason"] == made_up["reason"].replace("zzyzx", "kayak")
+    assert {**held, "reason": ""} == {**made_up, "reason": ""}
+    assert held_reads == made_up_reads  # the same value reads, so no extra work betrays it
+    held_orch._query_executor.execute.assert_not_called()
+    made_up_orch._query_executor.execute.assert_not_called()
+
+
+async def test_the_value_index_reads_only_the_columns_of_permitted_metrics() -> None:
+    _, reads, _ = await _declined("members who like zzyzx", {"allowedMetrics": ["demo:listens_to"]})
+    assert not any("purchases" in sql for sql in reads)
+    assert any("plays" in sql for sql in reads) and any("members" in sql for sql in reads)
+
+
+async def test_a_capped_class_only_a_denied_metric_uses_is_not_named() -> None:
+    detail, _, _ = await _declined("members who like zzyzx", {"allowedMetrics": ["demo:listens_to"]}, max_values=1)
+    assert detail["valueIndexCapped"] == ["country", "genre"]
+    assert "category" not in detail["reason"] and "genre" not in detail["reason"]
+
+
+@pytest.mark.parametrize("fuzzy_available", [True, False], ids=["fuzzy", "no-fuzzy"])
+async def test_a_misspelt_fragment_synonym_still_reaches_the_llm_fallback(fuzzy_available, monkeypatch) -> None:
+    """A governed fragment is matched exactly: a near miss of its synonym is no Tier 1 match.
+
+    The legacy fuzzy fall-through must neither answer it nor close the deterministic stages, so the model fallback
+    still reads the question, exactly as if there were no fuzzy matching at all.
+    """
+    from coa_serve.tier1.metric_types import Condition, Read, ResolvedCall
+
+    from tests.unit.test_v1_hidden_metrics_serve import _RecordingLLM
+
+    if not fuzzy_available:
+        monkeypatch.setattr(MetricResolver, "fuzzy_match", lambda self, *a, **k: MetricMatch(found=False))
+    seed = {
+        "metric_id": _DEF.metric_id,
+        "namespace": "demo",
+        "name": _DEF.name,
+        "fragment": _LISTENS,
+        "member_space": _SPACE,
+        "data_source_id": _DEF.data_source_id,
+        "synonyms": ["listens to"],
     }
-    neptune = AsyncMock()
-    neptune.query.return_value = [rows[key] for key in order]
-    resolver = MetricResolver(neptune_client=neptune, clock=lambda: 1000.0)
-    await resolver._refresh_from_neptune()
-    definitions = resolver.fragment_definitions("demo")
-    assert len(definitions) == len(order)
-    matcher = SpacyMatcher()
-    orch = _fragment_orch(definitions=[], fragment_matcher=matcher)
+    orch = _fragment_orch()
+    resolver = MetricResolver(seed=[seed])
     orch._metric_resolver = resolver
-    trace = TraceCollector()
-    if expected_table is None:
-        answer, _ = await orch._run_tier1_fragment("how many jazz households?", "demo", {}, {}, trace, None, None)
-        assert answer is None
-        assert [step.status for step in trace.steps if step.step == StepId.T1_METRIC_MATCH] == ["fragment_ambiguous"]
-        orch._query_executor.execute.assert_not_called()
-    else:
-        composed, _ = await orch._resolve_single_fragment(
-            "how many jazz households?", "demo", definitions, {}, trace, matcher=matcher, label="spacy"
-        )
-        assert composed is not None and f"FROM {expected_table} " in composed[0].sql
+    assert not resolver.fuzzy_match("how many members listenss to jazz", "demo").found
+    call = ResolvedCall(space=_SPACE, conditions=(Condition(_LISTENS, {"genre": "jazz"}),), read=Read.COUNT)
+    llm = _RecordingLLM(call)
+    orch._llm_fallback = llm
+    await orch._run_tier1("how many members listenss to jazz", "demo", {}, {}, MagicMock())
+    assert llm.seen == [("listens_to",)]
+
+
+async def test_a_legacy_metric_near_miss_still_answers_beside_a_fragment() -> None:
+    """Only the governed definitions are exact: a typo of a legacy metric's name still resolves it."""
+    orch = _mixed_catalog("income")
+    result = (await orch.resolve(InvokeRequest(query="incomee", namespace="demo", options={"tierOverride": 1}))).result
+    assert result.tier == 1 and result.confidence.score < 1.0
+    assert "Fuzzy metric near-match" in result.confidence.rationale

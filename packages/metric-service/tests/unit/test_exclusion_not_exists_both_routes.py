@@ -52,8 +52,8 @@ def test_the_sql_not_exists_is_correlated_only_on_the_entity_key() -> None:
     query = _sql(json.dumps(CALL))[1]["query"]
     inner = re.search(r"NOT EXISTS \((SELECT 1 FROM \w+ (\w+) WHERE .*?)\)\s*$", query, re.S)
     assert inner is not None, query
-    assert re.findall(r"\bf\.(\w+)", inner.group(1)) == ["household_id"], inner.group(1)
-    assert f"{inner.group(2)}.household_id = f.household_id" in inner.group(1)
+    assert re.findall(r"\bf\.(\w+)", inner.group(1)) == ["housemate_id"], inner.group(1)
+    assert f"{inner.group(2)}.housemate_id = f.housemate_id" in inner.group(1)
 
 
 def test_the_sparql_filter_not_exists_shares_only_the_member(tmp_path: Path) -> None:

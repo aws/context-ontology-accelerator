@@ -21,16 +21,14 @@ from unittest.mock import patch
 import pytest
 
 from .test_evaluate_metrics_demo_seam import _handle
-from .test_evaluate_metrics_graph import SOCCER_MOMS_INTO_JAZZ, declare_member
+from .test_evaluate_metrics_graph import SOCCER_FANS_INTO_JAZZ, declare_member
 from .test_governed_store import neptune  # noqa: F401  (the local SPARQL engine fixture)
 
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("neptune")]
 CATALOG_FILES = ("segments.yaml", "sources.json", "measures.json")
 AFFINITY_PROTOTYPE = (
-    Path(__file__).resolve().parents[4] / "packages" / "metric-graph" / "tests" / "fixtures" / "affinity" / "prototype"
+    Path(__file__).resolve().parents[4] / "packages" / "metric-graph" / "demo" / "affinity" / "prototype"
 )
-if not AFFINITY_PROTOTYPE.exists():
-    pytest.skip(f"{AFFINITY_PROTOTYPE} is not in the public mirror", allow_module_level=True)
 ANSWER = {"status": "ok", "metric": "member_count", "value": 2, "query": "SELECT (COUNT(DISTINCT ?member) AS ?n) {}"}
 
 
@@ -71,7 +69,7 @@ def _deployed_call(env: dict[str, str], answer: dict[str, Any] | Exception) -> t
     declare_member()
     module, calls = _entry_point(answer)
     with patch.dict("sys.modules", {"coa_metric_graph.deployed": module}):
-        response, body, executor = _handle(SOCCER_MOMS_INTO_JAZZ, env)
+        response, body, executor = _handle(SOCCER_FANS_INTO_JAZZ, env)
     assert executor.calls == [], "a graph call never reaches the SQL executor"
     return {"statusCode": response["statusCode"], **body}, calls
 

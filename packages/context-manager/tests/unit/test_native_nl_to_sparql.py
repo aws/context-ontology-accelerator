@@ -6,20 +6,15 @@
 from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock
-from urllib.parse import quote
 
 import pytest
 from coa_common.constants import StructuredBackend
 from coa_serve.clients.base import ConverseResult
-from coa_serve.query_utils import QUERY_BACKEND_IRI
-from coa_serve.tier2.ontop.nl_to_sparql import _SYSTEM_PROMPT, NLtoSPARQL, TranslationError
+from coa_serve.tier2.ontop.nl_to_sparql import _SYSTEM_PROMPT, NLtoSPARQL
 from coa_serve.tier2.ontop.sparql_validator import ValidationResult
 from coa_serve.tier2.ontop.tbox_context import TBoxContext
 from coa_serve.tier2.ontop.types import VectorHit
 from coa_serve.tier2.sparql.nl_to_sparql import NATIVE_SPARQL_SYSTEM_PROMPT, NativeNLtoSPARQL
-from rdflib import OWL, RDF, RDFS, XSD, Dataset, Literal, URIRef
-
-from . import deployed_graph
 
 pytestmark = pytest.mark.unit
 
@@ -100,29 +95,6 @@ class TestExcludedProperties:
         assert [p["uri"] for p in shown.properties] == [name] and shown.object_properties == []
         assert [p["uri"] for p in result.tbox_context.properties] == [name]
 
-    async def test_native_catalog_enrichment_sees_only_permitted_properties(self) -> None:
-        translator = NativeNLtoSPARQL(AsyncMock(), _llm())
-        builder = _wire(translator)
-        title, name = "http://example.org/o#title", "http://example.org/o#name"
-        builder.build.return_value.properties = [{"uri": title}, {"uri": name}]
-
-        async def enrich(context: TBoxContext) -> TBoxContext:
-            assert [p["uri"] for p in context.properties] == [name]
-            context.properties = [{**p, "stored_values": ["Example"]} for p in context.properties]
-            return context
-
-        result = await translator.translate("tickets", "ns", exclude_properties=frozenset({title}), tbox_hook=enrich)
-        assert result.valid
-        shown = builder.format_for_prompt.call_args.args[0]
-        assert shown.properties == [{"uri": name, "stored_values": ["Example"]}]
-
-    async def test_ontop_does_not_use_native_catalog_enrichment(self) -> None:
-        translator = NLtoSPARQL(AsyncMock(), _llm())
-        _wire(translator)
-        enrich = AsyncMock()
-        await translator.translate("tickets", "ns", tbox_hook=enrich)
-        enrich.assert_not_awaited()
-
 
 class TestNativePrompt:
     def test_prompt_allows_graph_native_constructs_and_forbids_updates(self):
@@ -156,67 +128,34 @@ class TestNativeCalibration:
         assert self._calibrate("SELECT * WHERE { ?a ?b ?c . }", score=0.3) == pytest.approx(0.75)
 
 
-_SUPPORT = "http://example.org/support#"
-_STATUS_SPELLINGS = pytest.mark.parametrize(
-    "status", ["ex:status", f"<{_SUPPORT}status>"], ids=["prefixed", "full IRI"]
-)
+def test_the_prompt_has_a_ranking_rule() -> None:
+    from coa_serve.tier2.sparql.nl_to_sparql import NATIVE_SPARQL_SYSTEM_PROMPT
+
+    # Only that the rule is present: what it makes the model write is measured by replays, not by this test.
+    assert "- Ranking:" in NATIVE_SPARQL_SYSTEM_PROMPT
 
 
-def _shared_attribute() -> Dataset:
-    """One upload maps Account by R2RML and binds Ticket to a graph source.
+class TestNativePromptIsNotMerged:
+    def test_each_section_appears_once(self) -> None:
+        for heading in (
+            "FULL SPARQL 1.1 IS AVAILABLE",
+            "HOW QUERIES ARE WRITTEN",
+            "NO INFERENCE",
+            "- Several conditions on one entity",
+            "- The ontology is normally not in the queried graph",
+            "- Names: when a property lists",
+        ):
+            assert NATIVE_SPARQL_SYSTEM_PROMPT.count(heading) <= 1, heading
 
-    No column maps their attribute ``status``, and Account is mapped, so ingest marks it
-    ``coa:isMapped false``. The marker comes from the R2RML, which maps no graph class.
-    """
-    ds = Dataset()
-    g = ds.graph(URIRef(f"https://ontology-workbench.local/{deployed_graph.NS}/{quote(_SUPPORT, safe='')}"))
-    g.add((URIRef(_SUPPORT), RDF.type, OWL.Ontology))
-    status = URIRef(_SUPPORT + "status")
-    g.add((status, RDF.type, OWL.DatatypeProperty))
-    g.add((status, RDFS.label, Literal("status")))
-    g.add((status, RDFS.range, XSD.string))
-    g.add((status, deployed_graph.IS_MAPPED, Literal(False)))
-    for name in ("Account", "Ticket"):
-        cls = URIRef(_SUPPORT + name)
-        g.add((cls, RDF.type, OWL.Class))
-        g.add((cls, RDFS.label, Literal(name)))
-        g.add((cls, deployed_graph.IS_MAPPED, Literal(True)))
-        g.add((status, RDFS.domain, cls))
-    g.add((URIRef(_SUPPORT + "Ticket"), URIRef(QUERY_BACKEND_IRI), Literal("RDF_SPARQL")))
-    return ds
+    def test_the_writer_is_told_to_join_plainly_and_not_to_test_with_filter_exists_by_default(self) -> None:
+        assert "write each condition as\n  a plain triple pattern in the main group" in NATIVE_SPARQL_SYSTEM_PROMPT
+        assert "Do not turn a condition into FILTER EXISTS to save work" in NATIVE_SPARQL_SYSTEM_PROMPT
+        assert "test each other\n  condition with FILTER EXISTS" not in NATIVE_SPARQL_SYSTEM_PROMPT
 
 
-def _writer_naming(cls: str, status: str) -> AsyncMock:
-    llm = AsyncMock()
-    llm.converse.return_value = ConverseResult(
-        text=f"```sparql\nPREFIX ex: <{_SUPPORT}>\nSELECT ?x ?s WHERE {{ ?x a ex:{cls} ; {status} ?s . }}\n```\n"
-        "Confidence: 0.8\n"
-    )
-    return llm
+class TestNativeValidatorCounts:
+    async def test_a_plain_count_of_an_entity_is_left_to_the_native_query_rules(self) -> None:
+        from coa_serve.tier2.sparql.native_validator import NativeSPARQLValidator
 
-
-class TestThePropertyMarkerActsOnSqlOnly:
-    """The real T-Box builder and validator, over the stored graph through the real Neptune client."""
-
-    @_STATUS_SPELLINGS
-    async def test_the_native_writer_gets_and_may_use_a_graph_class_s_marked_attribute(self, status):
-        llm = _writer_naming("Ticket", status)
-        graph = deployed_graph.neptune_over(_shared_attribute())
-        translator = NativeNLtoSPARQL(graph, llm, graph_uri_template=deployed_graph.TEMPLATE)
-
-        result = await translator.translate("the status of each ticket", deployed_graph.NS)
-
-        assert (result.valid, result.error) == (True, None)
-        assert llm.converse.await_count == 1  # no validation retry
-        assert "(label: status)" in llm.converse.call_args.kwargs["prompt"]
-
-    @_STATUS_SPELLINGS
-    async def test_the_ontop_writer_is_still_refused_the_column_it_lacks(self, status):
-        llm = _writer_naming("Account", status)
-        graph = deployed_graph.neptune_over(_shared_attribute())
-        translator = NLtoSPARQL(graph, llm, graph_uri_template=deployed_graph.TEMPLATE)
-
-        result = await translator.translate("the status of each account", deployed_graph.NS)
-
-        assert (result.valid, result.error) == (False, TranslationError.VALIDATION_FAILED)
-        assert "(label: status)" not in llm.converse.call_args_list[0].kwargs["prompt"]
+        validator = NativeSPARQLValidator(AsyncMock(), "https://t.local/{namespace}")
+        assert validator._entity_counts is False

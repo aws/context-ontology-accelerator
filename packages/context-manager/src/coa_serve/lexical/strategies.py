@@ -65,7 +65,7 @@ class RetrieverStrategy(StrEnum):
     ENTITY_NETWORK = "entity_network"
     TOPIC_BASED = "topic_based"
     TRAVERSAL = "traversal"
-    # TopicGraphRAG (graphrag-lexical-graph PR #318, introduced 3.18.7; pinned 3.21.0).
+    # TopicGraphRAG (graphrag-lexical-graph PR #318, introduced 3.18.7).
     # Unlike the seven above it is constructed as the engine's retriever directly
     # (engine_family="direct"), and it REQUIRES a populated ``topic`` vector index;
     # a graph ingested without topic vectors seeds empty.
@@ -129,7 +129,7 @@ class StrategySpec:
 # silently move a default. Generation-time knobs (max_context_tokens) are not set:
 # we build with ``post_processors=[]`` and do our own synthesis, so they are inert.
 #
-# Deviations from the installed 3.21.0 defaults: ``max_search_results`` (5 → 10,
+# Deviations from the toolkit's defaults: ``max_search_results`` (5 → 10,
 # per the benchmark config) and ``vss_top_k`` (10 → 20, a deliberate recall-widening
 # override that surfaces more seed chunks to the beam / statement expansion).
 _BENCHMARK_PROCESSOR_ARGS: dict = {
@@ -372,7 +372,7 @@ def _build_traversal_engine(graph_store, vector_store, *, tenant_id, filter_conf
 
 
 def _build_topic_beam_engine(graph_store, vector_store, *, tenant_id, filter_config=None):
-    """``topic_beam``: TopicGraphRAG via TopicBeamSearch (graphrag PR #318, introduced 3.18.7; pinned at 3.21.0).
+    """``topic_beam``: TopicGraphRAG via TopicBeamSearch (graphrag PR #318, introduced 3.18.7).
 
     Constructed as the engine's retriever directly (``LexicalGraphQueryEngine(...,
     retriever=...)``), matching how the graphrag-toolkit benchmark builds it
@@ -380,9 +380,10 @@ def _build_topic_beam_engine(graph_store, vector_store, *, tenant_id, filter_con
     ``TraversalBasedBaseRetriever``, NOT ``SemanticGuidedRetriever``.
 
     Params are the graphrag-toolkit benchmark's best SEC-10-Q config, restricted to
-    the kwargs 3.21.0's ``TopicBeamSearch.__init__`` actually accepts (extra kwargs
+    the kwargs the installed toolkit's ``TopicBeamSearch.__init__`` actually accepts (extra kwargs
     would be silently swallowed by ``**kwargs``): beam_width=100, max_depth=6,
-    top_k=50, scoring_mode="path_weighted", all three neighbour strategies on.
+    top_k=50, scoring_mode="path_weighted", all three neighbour strategies on,
+    max_entities_per_topic=6.
 
     REQUIRES a populated ``topic`` vector index (kg-build EMBEDDING_INDEXES must
     include ``topic``); against a graph built before that change it seeds empty.
@@ -445,6 +446,9 @@ def _build_topic_beam_engine(graph_store, vector_store, *, tenant_id, filter_con
         use_entity_neighbors=True,
         use_same_chunk_neighbors=True,
         use_adjacent_chunk_neighbors=True,
+        # Pinned EXPLICITLY, matching the toolkit's own default, so a future
+        # toolkit bump can't silently widen it.
+        max_entities_per_topic=6,
         # Cap once, in the processor above — not twice.
         max_statements_per_topic=9999,
     )

@@ -8,7 +8,12 @@ import { Template, Match } from "aws-cdk-lib/assertions";
 import { expectIdempotencyWiring } from "../utils/idempotency-assertions";
 import { OntologyStack } from "../../lib/stacks/services/ontology-stack";
 import { NetworkStack } from "../../lib/stacks/foundation/network-stack";
-import { DEFAULT_RESOURCE_PREFIX, DEFAULT_ENV } from "../../lib/constants";
+import {
+  DEFAULT_RESOURCE_PREFIX,
+  DEFAULT_ENV,
+  DEFAULT_BEDROCK_RULE_MODEL_ID,
+} from "../../lib/constants";
+import { effectiveRuleModelId } from "../../lib/utils/model-region";
 import {
   LONG_PREFIX_CONTEXT,
   expectValidAossNames,
@@ -88,6 +93,49 @@ function envValue(t: Template, name: string): unknown {
   return containerEnv(t).find((e) => e.Name === name)?.Value;
 }
 
+/**
+ * USD that the induction dashboard's "Est. cost (USD)" MathExpression reports
+ * for the given token count per series id (si/so, hi/ho, gi/go, ei). A series
+ * left out counts as 0 tokens. Evaluating the expression keeps the assertions
+ * about prices instead of about how the expression is spelled.
+ */
+function estimatedRunCost(t: Template, tokens: Record<string, number>): number {
+  const dashboard = Object.values(
+    t.findResources("AWS::CloudWatch::Dashboard"),
+  ).find((d) =>
+    JSON.stringify(d.Properties.DashboardName).includes("ontology-induction"),
+  );
+  const raw = dashboard!.Properties.DashboardBody;
+  // DashboardBody is a string or an Fn::Join over string fragments and tokens;
+  // the tokens only appear inside JSON string values, so a placeholder keeps
+  // the joined text parseable.
+  const text =
+    typeof raw === "string"
+      ? raw
+      : (raw["Fn::Join"][1] as unknown[])
+          .map((f) => (typeof f === "string" ? f : "TOKEN"))
+          .join("");
+  const found: string[] = [];
+  const walk = (node: unknown): void => {
+    if (Array.isArray(node)) node.forEach(walk);
+    else if (node && typeof node === "object") {
+      const o = node as Record<string, unknown>;
+      if (o.label === "Est. cost (USD)" && typeof o.expression === "string") {
+        found.push(o.expression);
+      }
+      Object.values(o).forEach(walk);
+    }
+  };
+  walk(JSON.parse(text));
+  expect(found).toHaveLength(1);
+  return found[0].split("+").reduce((sum, rawTerm) => {
+    const term = rawTerm.trim();
+    const m = term.match(/^(\w+)\*([0-9.]+)\/([0-9]+)$/);
+    if (!m) throw new Error(`unexpected cost term: ${term}`);
+    return sum + ((tokens[m[1]] ?? 0) * Number(m[2])) / Number(m[3]);
+  }, 0);
+}
+
 describe("OntologyStack model IDs from deploy config", () => {
   test("configured model IDs reach the container environment", () => {
     const t = renderOntology(
@@ -149,6 +197,45 @@ describe("OntologyStack model IDs from deploy config", () => {
     );
   });
 
+  test("NL->rule model: the value app.ts computes reaches the container", () => {
+    // app.ts passes effectiveRuleModelId(config, deployRegion) to the stack.
+    const chat = "jp.anthropic.claude-haiku-4-5-20251001-v1:0";
+    const jp = renderOntology(
+      {
+        bedrockChatModelId: chat,
+        bedrockRuleModelId: effectiveRuleModelId(
+          { bedrockChatModelId: chat },
+          "ap-northeast-1",
+        ),
+      },
+      "RuleJpOntology",
+    );
+    expect(envValue(jp, "BEDROCK_RULE_MODEL_ID")).toBe(chat);
+
+    // Chat unset too: the rule model is the chat default the stack deploys.
+    const jpDefault = renderOntology(
+      { bedrockRuleModelId: effectiveRuleModelId({}, "ap-northeast-1") },
+      "RuleJpDefaultOntology",
+    );
+    expect(envValue(jpDefault, "BEDROCK_RULE_MODEL_ID")).toBe(
+      envValue(jpDefault, "BEDROCK_CHAT_MODEL_ID"),
+    );
+
+    const us = renderOntology(
+      {
+        bedrockChatModelId: chat,
+        bedrockRuleModelId: effectiveRuleModelId(
+          { bedrockChatModelId: chat },
+          "us-east-1",
+        ),
+      },
+      "RuleUsOntology",
+    );
+    expect(envValue(us, "BEDROCK_RULE_MODEL_ID")).toBe(
+      DEFAULT_BEDROCK_RULE_MODEL_ID,
+    );
+  });
+
   test("grounding model defaults to the chat model, independently overridable (GH #236)", () => {
     // Unset: grounding follows the chat (Haiku) model, not the induction model.
     const def = renderOntology({}, "GroundDefaultOntology");
@@ -203,22 +290,12 @@ describe("OntologyStack model IDs from deploy config", () => {
   test("cost estimate never prices one ModelId as two terms", () => {
     // Default deploy: grounding == chat, so the cost MathExpression must NOT carry a
     // grounding (gi/go) term, or the chat tokens would be counted twice.
+    const M = 1_000_000;
     const def = renderOntology({}, "CostDefaultOntology");
-    const defBody = JSON.stringify(
-      Object.values(def.findResources("AWS::CloudWatch::Dashboard")),
-    );
-    const costExpr = (body: string): string => {
-      // The est-cost MathExpression is the only one multiplying by a Sonnet price.
-      const m = body.match(/si\*0\.003[^"]*/);
-      return m ? m[0] : "";
-    };
-    const defExpr = costExpr(defBody);
-    expect(defExpr).not.toBe("");
-    // si/so (induction, Sonnet) and hi/ho (chat, Haiku) present; no gi/go by default.
-    expect(defExpr).toContain("si*0.003");
-    expect(defExpr).toContain("hi*0.001");
-    expect(defExpr).not.toContain("gi*");
-    expect(defExpr).not.toContain("go*");
+    // si/so (induction, Sonnet) and hi/ho (chat, Haiku) priced; no gi/go by default.
+    expect(estimatedRunCost(def, { si: M })).toBeGreaterThan(0);
+    expect(estimatedRunCost(def, { hi: M })).toBeGreaterThan(0);
+    expect(estimatedRunCost(def, { gi: M, go: M })).toBe(0);
 
     // Grounding distinct from chat: a separate Haiku-priced gi/go term appears,
     // so grounding tokens are priced once at Haiku rates (not folded into si/so
@@ -231,13 +308,69 @@ describe("OntologyStack model IDs from deploy config", () => {
       },
       "CostGroundingOntology",
     );
-    const ovrExpr = costExpr(
-      JSON.stringify(
-        Object.values(ovr.findResources("AWS::CloudWatch::Dashboard")),
-      ),
+    // Claude Haiku 4.5, Standard: $1.10 in + $5.50 out per 1M tokens.
+    expect(estimatedRunCost(ovr, { gi: M, go: M })).toBeCloseTo(6.6, 6);
+  });
+});
+
+// Expected USD per 1M tokens, read from the AWS Price List API (service
+// AmazonBedrockFoundationModels, on-demand) on 2026-11-05: Claude rates are
+// effective 2026-09-01, Cohere Embed v4 2026-07-01, and each is the same in
+// us-east-1, us-west-2, ap-northeast-1 and eu-west-1. Geographic inference
+// profiles (us./jp./...) bill at the "Standard" usage type and global.
+// profiles at "Standard, Global".
+describe("OntologyStack estimated run cost uses AWS Price List rates (#1506)", () => {
+  const M = 1_000_000;
+
+  test("default us. profiles are priced at the Standard usage type", () => {
+    const t = renderOntology({}, "PriceDefaultOntology");
+    // Claude Sonnet 5, Standard: $2.20 in / $11.00 out.
+    expect(estimatedRunCost(t, { si: M })).toBeCloseTo(2.2, 6);
+    expect(estimatedRunCost(t, { so: M })).toBeCloseTo(11.0, 6);
+    // Claude Haiku 4.5, Standard: $1.10 in / $5.50 out.
+    expect(estimatedRunCost(t, { hi: M })).toBeCloseTo(1.1, 6);
+    expect(estimatedRunCost(t, { ho: M })).toBeCloseTo(5.5, 6);
+    // Cohere Embed v4: $0.12 in.
+    expect(estimatedRunCost(t, { ei: M })).toBeCloseTo(0.12, 6);
+  });
+
+  test("global. profiles are priced at the Standard, Global usage type", () => {
+    const t = renderOntology(
+      {
+        bedrockInductionLlmModelId: "global.anthropic.claude-sonnet-5",
+        bedrockChatModelId: "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+      },
+      "PriceGlobalOntology",
     );
-    expect(ovrExpr).toContain("gi*0.001"); // grounding priced at Haiku input
-    expect(ovrExpr).toContain("go*0.005"); // grounding priced at Haiku output
+    expect(estimatedRunCost(t, { si: M })).toBeCloseTo(2.0, 6);
+    expect(estimatedRunCost(t, { so: M })).toBeCloseTo(10.0, 6);
+    expect(estimatedRunCost(t, { hi: M })).toBeCloseTo(1.0, 6);
+    expect(estimatedRunCost(t, { ho: M })).toBeCloseTo(5.0, 6);
+  });
+
+  test("jp. profiles are priced at the Standard usage type", () => {
+    const t = renderOntology(
+      {
+        bedrockInductionLlmModelId: "jp.anthropic.claude-sonnet-5",
+        bedrockChatModelId: "jp.anthropic.claude-haiku-4-5-20251001-v1:0",
+      },
+      "PriceJpOntology",
+    );
+    expect(estimatedRunCost(t, { si: M, so: M })).toBeCloseTo(13.2, 6);
+    expect(estimatedRunCost(t, { hi: M, ho: M })).toBeCloseTo(6.6, 6);
+  });
+
+  test("a distinct grounding model is priced by its own profile", () => {
+    const t = renderOntology(
+      {
+        bedrockChatModelId: "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        bedrockGroundingLlmModelId:
+          "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+      },
+      "PriceGroundingOntology",
+    );
+    expect(estimatedRunCost(t, { hi: M, ho: M })).toBeCloseTo(6.6, 6);
+    expect(estimatedRunCost(t, { gi: M, go: M })).toBeCloseTo(6.0, 6);
   });
 });
 

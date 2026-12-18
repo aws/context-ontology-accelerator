@@ -21,6 +21,14 @@ class StepId(StrEnum):
     T1_EXECUTE = "t1.execute"
     # Tier 1 — a structured request answered by the EvaluateMetrics route
     T1_EVALUATE = "t1.evaluate"
+    # Tier 1 — a question shaped by the shared matcher over the governed catalog (SQL or graph segments)
+    T1_GOVERNED_MATCH = "t1.governed_match"
+    # The parts of t1.governed_match (which stays the total), each with its own measured time: the catalog read and
+    # the matcher views built from it, one match per entity tried (spaCy, and the model when it was asked), and the
+    # choice between entities that each shaped the question.
+    T1_CATALOG = "t1.catalog"
+    T1_MATCH = "t1.match"
+    T1_CHOOSE = "t1.choose"
     # Tier 1 — a typed question bound to an EvaluateMetrics call over the graph catalog
     T1_GRAPH_MATCH = "t1.graph_match"
 
@@ -60,6 +68,9 @@ class StepId(StrEnum):
 
     # Tier 2 — strategy selection (parallel mode)
     T2_STRATEGY_SELECTED = "t2.strategy_selected"
+
+    # Tier 2 — a result found but not used (confidence below the threshold)
+    T2_DROPPED = "t2.dropped"
 
     # Tier 3 — knowledge retrieval
     T3_RETRIEVE = "t3.retrieve"

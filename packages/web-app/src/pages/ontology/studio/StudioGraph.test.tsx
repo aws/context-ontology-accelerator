@@ -391,6 +391,38 @@ describe("StudioGraph", () => {
     expect(p.onFocus).toHaveBeenCalledWith(CUSTOMER);
   });
 
+  it("says why a large draft shows one class and its neighbours, and why it starts where it does", () => {
+    const large = graph({
+      mode: "focus",
+      focus: CUSTOMER,
+      totalClasses: FULL_GRAPH_LIMIT + 1,
+    });
+    const why =
+      "This draft has more than 150 classes, so the graph shows one class and its neighbours. Use Find a class to move around.";
+    const start = /It starts on the class linked to the most other classes\./;
+    const { rerender } = render(
+      <StudioGraph graph={large} {...props()} defaultFocus />,
+    );
+    expect(screen.getByText(why)).toBeTruthy();
+    expect(screen.getByText(start)).toBeTruthy();
+    // A class the user focused on needs no reason.
+    rerender(<StudioGraph graph={large} {...props()} />);
+    expect(screen.getByText(why)).toBeTruthy();
+    expect(screen.queryByText(start)).toBeNull();
+    // At the limit or under, the focus view is the user's choice.
+    rerender(
+      <StudioGraph
+        graph={graph({
+          mode: "focus",
+          focus: CUSTOMER,
+          totalClasses: FULL_GRAPH_LIMIT,
+        })}
+        {...props()}
+      />,
+    );
+    expect(screen.queryByText(why)).toBeNull();
+  });
+
   it("names the focus class by its IRI tail when the graph does not carry it", () => {
     render(
       <StudioGraph

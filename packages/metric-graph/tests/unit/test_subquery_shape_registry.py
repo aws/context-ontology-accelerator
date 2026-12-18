@@ -5,9 +5,10 @@
 A query's signature counts those constructs by nesting depth in the parse tree. VALUES blocks are inline parameter
 data, not subqueries, and are not counted. Each registered shape names its authority. The registry registers two SPARQL
 shapes: the grouped/ungrouped subquery pair, and FILTER EXISTS for measure reads. The others come from adopted
-requirements and decisions: member coverage, the OR cohort union, and the exclusion and check-order
-notEquals anti-joins. The members/count reads use none. The guards refuse any other shape: the measure guard's
-negative cases are the negatives.
+requirements and decisions: member coverage, the OR cohort union, the exclusion and check-order
+notEquals anti-joins, the OPTIONAL dimension of a grouped side (a NULL group key is a group of its own), and a count
+threshold's OPTIONAL helper subquery (zero related facts included). The
+members/count reads use none. The guards refuse any other shape: the measure guard's negative cases are the negatives.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from pathlib import Path
 
 import pytest
 import test_measure_as_of as as_of
+import test_measure_count_threshold as counts
 import test_measure_filters as filters
 import test_measure_time as times
 from measure_support import ID, OPERA, interest, write_fixture
@@ -31,7 +33,7 @@ from coa_metric_graph.measure_runtime import compile_measure
 Signature = Counter[tuple[str, int]]
 CONSTRUCTS = {"SubSelect": "subquery", "Builtin_EXISTS": "exists", "Builtin_NOTEXISTS": "not_exists",
               "MinusGraphPattern": "minus", "OptionalGraphPattern": "optional"}  # fmt: skip
-PAIR = {("union", 0), ("subquery", 1), ("exists", 2), ("not_exists", 2)}
+PAIR = {("union", 0), ("subquery", 1), ("exists", 2), ("not_exists", 2), ("optional", 2)}  # optional: a NULL group
 REGISTRY: dict[str, Callable[[Signature], bool]] = {
     "members/count: no subquery": lambda s: not s,
     "FILTER EXISTS semi-join": lambda s: set(s) == {("exists", 0)},
@@ -43,6 +45,8 @@ REGISTRY: dict[str, Callable[[Signature], bool]] = {
         s[("union", 0)] == 1 and s[("subquery", 1)] == 3 and ("exists", 2) in s and set(s) <= PAIR
     ),
     "member coverage": lambda s: s == Counter({("union", 0): 1, ("subquery", 1): 3}),
+    "count threshold: OPTIONAL helper subquery": lambda s: s[("optional", 0)] == s[("subquery", 1)] > 0 and set(s) <= {
+        ("optional", 0), ("subquery", 1), ("exists", 0), ("not_exists", 0)},
 }  # fmt: skip
 
 
@@ -108,6 +112,7 @@ FIXTURE_READS = {
         {"dimension": "region", "operator": "equals", "values": WEST}])),
     "filter-grouped": (filters.fixture, filters.read("sum_amount", group_by="channel", filters=[
         {"dimension": "region", "operator": "notEquals", "values": WEST}])),
+    "count-threshold": (counts.paths, {"segments": [interest(), counts.placed("lt", 2)], "metrics": ["sum_amount"]}),
 }  # fmt: skip
 
 

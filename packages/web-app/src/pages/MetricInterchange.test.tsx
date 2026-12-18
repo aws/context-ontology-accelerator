@@ -71,7 +71,7 @@ vi.mock("@cloudscape-design/components/file-upload", () => ({
 }));
 
 const NS = "ns-1";
-const OSSIE = JSON.stringify({ version: "0.2.0.dev0", name: "m" });
+const OSSIE = JSON.stringify({ version: "0.2.0", name: "m" });
 const NATIVE = JSON.stringify({ format: "coa-native-governed-model" });
 const OSI = "osi_spec_version: '1.0'\nmetrics: []\n";
 

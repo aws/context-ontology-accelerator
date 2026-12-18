@@ -101,7 +101,7 @@ FLOW: dict[str, tuple[dict[str, Any], Any]] = {
 BY_DMA = {
     "segments": [_condition("app", "youtube", "0.5"), _condition("genre", "sports", "0.5")],
     "segmentLogic": "AND",
-    "groupBy": [{"field": "households.dma"}],
+    "groupBy": [{"field": "housemates.dma"}],
 }
 
 
@@ -157,7 +157,7 @@ def _answer(call: dict[str, Any], *, compile_only: bool = False) -> tuple[dict[s
     report = import_namespace(catalog, NAMESPACE, module.catalog(data, SOURCE["sourceId"]), principal="test")
     assert not report.get("refused"), report
     engine = _SqliteAthena(module.tables(data))
-    request = {"entity": "household", **call}
+    request = {"entity": "housemate", **call}
     if "read" not in request:
         request.setdefault("metrics", ["member_count"])  # the Evaluate panel's shape
     body = json.dumps(request)
@@ -175,7 +175,7 @@ def _answer(call: dict[str, Any], *, compile_only: bool = False) -> tuple[dict[s
 
 def test_the_tables_hold_every_row_of_the_declared_data() -> None:
     tables = _module().tables(_module().load_data(DATA_JSON))
-    assert len(tables["households"]) - 1 == len(DATA) == 40
+    assert len(tables["housemates"]) - 1 == len(DATA) == 40
     for kind in ("app", "brand", "genre", "network"):
         expected = sum(len(row["scores"].get(kind, {})) for row in DATA.values())
         assert len(tables[f"{kind}_scores"]) - 1 == expected

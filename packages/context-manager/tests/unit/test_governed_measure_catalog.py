@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import pytest
 import structlog
+from coa_common.governed_model import datasets
 from coa_common.governed_model.catalog import Catalog, ProbeResult
 from coa_common.governed_model.refusals import REGISTRATION_PROBE_FAILED, ModelError
 from coa_common.governed_model.sources import Source
@@ -337,16 +338,28 @@ def test_time_fields_and_the_metric_time_dimension_are_projected() -> None:
     assert (metric.time_dimension, metric.default_time_grain) == ("orders.order_date", "DAY")
 
 
-# A metric with no timezone declaration refuses a time read, never assumes UTC; the store admits any zone name the
-# runtime knows, but Postgres would read CET as a fixed offset.
-@pytest.mark.parametrize(
-    "declared",
-    [pytest.param({}, id="without-a-timezone"), pytest.param({"timezone": "CET", "timeSemantics": "EVENT"}, id="cet")],
-)
-def test_a_stored_metric_without_a_usable_timezone_is_never_served_by_time(declared: dict) -> None:
-    projected = measure_catalog(_governed_time(**declared), "N1")
+# A metric with no timezone declaration refuses a time read, never assumes UTC.
+def test_a_stored_metric_without_a_timezone_is_never_served_by_time() -> None:
+    projected = measure_catalog(_governed_time(), "N1")
     refused = _read(projected, "revenue", timeRange={"start": "2026-04-01", "end": "2026-05-01"})
     assert isinstance(refused, ComposeRefusal) and refused.reason is RefusalReason.BAD_DEFINITION
+
+
+# The store admits any zone name the runtime knows, but Postgres would read CET as a fixed offset, so a time read
+# refuses it. Whether a host's tz database has CET varies (GitHub's runners do not), so the test supplies a zone list
+# that has it instead of depending on the host.
+def test_a_stored_metric_with_a_zone_postgres_reads_as_an_offset_is_never_served_by_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(datasets, "_zones", lambda: frozenset({"UTC", "CET", "Europe/Paris"}))
+    projected = measure_catalog(_governed_time(timezone="CET", timeSemantics="EVENT"), "N1")
+    refused = _read(projected, "revenue", timeRange={"start": "2026-04-01", "end": "2026-05-01"})
+    assert isinstance(refused, ComposeRefusal) and refused.reason is RefusalReason.BAD_DEFINITION
+
+
+def test_a_metric_with_a_zone_that_is_not_iana_is_refused_at_registration() -> None:
+    with pytest.raises(ModelError, match="is not an IANA zone"):
+        _governed_time(timezone="Not/AZone", timeSemantics="EVENT")
 
 
 # --- registration probe failures ------------------
@@ -445,3 +458,32 @@ def test_the_projection_carries_the_deployments_segment_limit() -> None:
     assert raised.max_segments == 12
     request = _jazz(metrics=["avg_order"]) | {"segments": _jazz()["segments"] * 12}
     assert not isinstance(bind_metric_request(request, raised), ComposeRefusal)
+
+
+_COUNTED = (
+    "{ SELECT ?member WHERE { ?member <https://example.test/s#placed> ?o } GROUP BY ?member "
+    "HAVING (COUNT(DISTINCT ?o) >= ?min_orders) }"
+)
+
+
+def test_a_count_threshold_segment_is_refused_by_name_on_a_sql_source() -> None:
+    catalog, _ = _governed()
+    catalog.register_source("N1", Source("G1", "sparql", "1.1"))
+    catalog.create_dataset(
+        "N1",
+        {
+            "name": "shoppers",
+            "source": {"dataSourceId": "G1", "graphClass": "https://example.test/s#Shopper"},
+            "primaryKey": ["member"],
+            "fields": [{"name": "member", "datatype": "iri"}],
+        },
+    )
+    parameter = {"name": "min_orders", "type": "number", "operator": ">=", "operatorOverride": True}
+    doc = {"name": "buyers", "scope": {"dataset": "shoppers"}, "parameters": [parameter], "body": {"sparql": _COUNTED}}
+    stored = catalog.create_segment("N1", doc)
+    projected = measure_catalog(catalog, "N1")
+    assert "buyers" not in projected.segments and stored.segment_id not in projected.segments
+    call = {"entity": "customer", "segments": [{"segment": "buyers", "params": {"min_orders": 2}}], "read": "count"}
+    refused = bind_metric_request(call, projected)
+    assert isinstance(refused, ComposeRefusal), refused
+    assert refused.reason is RefusalReason.UNKNOWN_METRIC and "buyers" in refused.detail

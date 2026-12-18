@@ -162,6 +162,57 @@ tf() {
   terraform -chdir="${REPO_ROOT}/terraform/${root}" "$@"
 }
 
+# Lambda creates a function's log group itself on first invocation, so a group a root manages can
+# already exist outside that root's state, and `terraform apply` then fails the create with
+# ResourceAlreadyExistsException on every run. terraform/README.md ("Upgrading an existing
+# deployment") documents importing each one by hand before the first apply; do it here instead, so
+# a deployment nobody imported by hand — and every future one — adopts the group rather than
+# deadlocking. Guarded on the state, so it is a no-op once the group is managed, and tolerant of a
+# group that does not exist yet (a fresh deployment, where the apply creates it).
+# Only a group that does not exist yet is tolerated. Any other import failure — a state lock, bad
+# or expired credentials, a renamed address — is this function's own problem and must stop the
+# deploy: letting it through would print a note blaming a missing group and then fail the apply with
+# the very ResourceAlreadyExistsException this exists to prevent, pointing at the wrong cause.
+tf_adopt_log_group() {
+  local root="$1" address="$2" group="$3" managed out
+  # The whole state, matched exactly: `state list <address>` exits 1 ("Unknown resource instance")
+  # for a for_each key that is absent while a sibling key is in state, which is not a failed read.
+  if ! managed=$(tf "$root" state list 2>&1); then
+    echo "ERROR: could not read the ${root} state for ${address}: ${managed}" >&2
+    return 1
+  fi
+  if grep -Fxq -- "$address" <<<"$managed"; then
+    return 0
+  fi
+  echo "=== adopt ${root} ${address} <- ${group} ==="
+  if ! out=$(tf "$root" import -input=false -lock-timeout=10m -var-file="$TFVARS" "$address" "$group" 2>&1); then
+    case "$out" in
+      *"non-existent remote object"* | *"Cannot import non-existent"* | *ResourceNotFoundException*)
+        echo "NOTE: ${group} does not exist yet; the apply will create it" >&2
+        ;;
+      *)
+        echo "$out" >&2
+        echo "ERROR: importing ${group} into ${address} failed for a reason other than it not existing" >&2
+        return 1
+        ;;
+    esac
+  fi
+}
+
+# The sources root's groups: the claim-release metric filters need the graph verify, sources API and
+# delete worker groups, and the slot-reconciliation filter the ingestion trigger's. The sources API
+# and delete worker ran long before `graph_sources` stopped being a switch and their groups became
+# this root's to manage, so those two are the ones Lambda always got to first (#1832).
+tf_adopt_sources_log_groups() {
+  local fn
+  for fn in GraphVerify:graph-verify SourcesApi:api SourceDeleteWorker:delete-worker; do
+    tf_adopt_log_group sources "aws_cloudwatch_log_group.claim_release[\"${fn%%:*}\"]" \
+      "/aws/lambda/${PREFIX}-${ENV}-sources-${fn##*:}"
+  done
+  tf_adopt_log_group sources aws_cloudwatch_log_group.doc_ingestion_trigger \
+    "/aws/lambda/${PREFIX}-${ENV}-sources-doc-ingestion-trigger"
+}
+
 for root in "${ROOTS[@]}"; do
   echo "=== apply ${root} ==="
   tf "$root" init -input=false -lockfile=readonly \
@@ -170,6 +221,9 @@ for root in "${ROOTS[@]}"; do
     -backend-config="region=${REGION}" \
     -backend-config="encrypt=true" \
     -backend-config="use_lockfile=true"
+  if [ "$root" = "sources" ]; then
+    tf_adopt_sources_log_groups
+  fi
   tf "$root" apply -input=false -auto-approve -lock-timeout=10m -var-file="$TFVARS"
   if [ "$root" = "api" ]; then
     # Written as soon as the API exists, so the test jobs get it even if a later root fails.

@@ -1,0 +1,63 @@
+{
+  "operationId": "ListPrincipalGrants",
+  "pathTemplate": "/principals/{principalId}/grants",
+  "method": "GET",
+  "path": "/principals/me/grants",
+  "query": {},
+  "status": 200,
+  "contentType": "application/json",
+  "body": {
+    "grants": [
+      {
+        "grantId": "TmFtZXNwYWNlOjoyMjRmODk2Ni0yNDZjLTRkNmYtYmViYS1kNjAxNDc4NjYwZWUjVXNlcjo6Y29hLWRlbW9AZXhhbXBsZS5jb218Uk9MRSNuYW1lc3BhY2Utb3duZXI",
+        "namespaceId": "224f8966-246c-4d6f-beba-d601478660ee",
+        "principalType": "User",
+        "principalId": "coa-demo@example.com",
+        "role": "namespace-owner",
+        "grantedBy": "coa-demo@example.com",
+        "grantedAt": "2026-10-21T10:14:01.931735+00:00"
+      },
+      {
+        "grantId": "TmFtZXNwYWNlOjozM2VkNTQyZi03MTdlLTQ2MWItYjJhMC1jM2VjY2FmYzYzNjIjVXNlcjo6Y29hLWRlbW9AZXhhbXBsZS5jb218Uk9MRSNuYW1lc3BhY2Utb3duZXI",
+        "namespaceId": "33ed542f-717e-461b-b2a0-c3eccafc6362",
+        "principalType": "User",
+        "principalId": "coa-demo@example.com",
+        "role": "namespace-owner",
+        "grantedBy": "coa-demo@example.com",
+        "grantedAt": "2026-10-23T13:41:41.929954+00:00"
+      },
+      {
+        "grantId": "TmFtZXNwYWNlOjo1NWIwZDVmMy03MmFhLTRjMDItODUwZi05MDFjY2IyMTQwYjAjVXNlcjo6Y29hLWRlbW9AZXhhbXBsZS5jb218Uk9MRSNuYW1lc3BhY2Utb3duZXI",
+        "namespaceId": "55b0d5f3-72aa-4c02-850f-901ccb2140b0",
+        "principalType": "User",
+        "principalId": "coa-demo@example.com",
+        "role": "namespace-owner",
+        "grantedBy": "coa-demo@example.com",
+        "grantedAt": "2026-10-21T09:09:22.062037+00:00"
+      },
+      {
+        "grantId": "TmFtZXNwYWNlOjpjZDRmMTc5Yi02ZDYxLTRjOTItOWViMy05Y2I2NzExMjEwMGEjVXNlcjo6Y29hLWRlbW9AZXhhbXBsZS5jb218Uk9MRSNuYW1lc3BhY2Utb3duZXI",
+        "namespaceId": "cd4f179b-6d61-4c92-9eb3-9cb67112100a",
+        "principalType": "User",
+        "principalId": "coa-demo@example.com",
+        "role": "namespace-owner",
+        "grantedBy": "coa-demo@example.com",
+        "grantedAt": "2026-10-22T19:33:48.590135+00:00"
+      },
+      {
+        "grantId": "UGxhdGZvcm06OkdMT0JBTCNHcm91cDo6QWRtaW58Uk9MRSNwbGF0Zm9ybS1hZG1pbg",
+        "namespaceId": "GLOBAL",
+        "principalType": "Group",
+        "principalId": "Admin",
+        "role": "platform-admin",
+        "grantedBy": "system",
+        "grantedAt": "2026-10-23T07:36:45.499Z"
+      }
+    ]
+  },
+  "provenance": {
+    "source": "coa-dev, read-only GET as the demo user",
+    "deployedHead": "c493211f1",
+    "recordedAt": "20261025T051609Z"
+  }
+}

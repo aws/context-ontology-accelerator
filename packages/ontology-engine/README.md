@@ -224,7 +224,7 @@ start-up:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `STUDIO_GRAPH_MAX_CLASSES` | `150` | Above this many classes the graph API serves a focus view. The web app's **Show all classes** button assumes 150 |
+| `STUDIO_GRAPH_MAX_CLASSES` | `150` | Above this many classes the graph API serves a focus view. The web app's **Show all classes** button and its note on large drafts ("This draft has more than 150 classes") assume 150 |
 | `STUDIO_GRAPH_MAX_FOCUS_NODES` | `150` | Classes in one focus view |
 | `STUDIO_AGENT_MODEL_ID` | `LLM_MODEL_ID`, else `us.anthropic.claude-sonnet-5` | The assistant's Bedrock model (also its conversation summaries) |
 | `STUDIO_AGENT_MAX_TOOL_CALLS` | `25` | Tool calls in one turn; further calls are cancelled so the assistant answers |

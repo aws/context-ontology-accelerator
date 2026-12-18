@@ -315,12 +315,20 @@ apply GetProposalValidationJob @examples([
                 passed: false
                 findings: [
                     {
-                        validator: "hermit"
+                        validator: "consistency"
                         tier: "tier1_blocking"
-                        severity: "warning"
-                        code: "UNSAT_CLASS_RISK"
-                        message: "Class Order has a disjointness that may cause unsatisfiability"
+                        severity: "error"
+                        code: "UNSATISFIABLE_CLASS"
+                        message: "Class is unsatisfiable (contradictory axioms)"
                         subject: "https://ontology.example.com/sales/Order"
+                    }
+                    {
+                        validator: "competency_questions"
+                        tier: "tier3_review"
+                        severity: "info"
+                        code: "CQ_NOT_EVALUATED"
+                        message: "Competency question not yet evaluable: Which customers placed orders in Q3?"
+                        details: { question: "Which customers placed orders in Q3?" }
                     }
                 ]
                 tiersRun: ["tier1_blocking", "tier2_scoring", "tier3_review"]

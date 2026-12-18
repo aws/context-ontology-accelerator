@@ -123,7 +123,9 @@ def _refusal_row(text: str) -> StrategyResult:
 
 
 def _reader(ds: Dataset) -> UnmappedTermsReader:
-    return UnmappedTermsReader(neptune_over(ds), graph_uri_template=TEMPLATE)
+    # A real SPARQL read over the in-memory graph: 3.3 s on a shared CI runner, past the 3 s production timeout,
+    # which turns the read into a failure and the decline into an error. The timeout is not what these tests check.
+    return UnmappedTermsReader(neptune_over(ds), graph_uri_template=TEMPLATE, timeout_s=60.0)
 
 
 def _llm(*replies: str) -> AsyncMock:

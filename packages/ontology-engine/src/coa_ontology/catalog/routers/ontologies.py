@@ -32,6 +32,7 @@ import contextlib
 import hashlib
 import ipaddress
 import logging
+import math
 import os
 import re
 import socket
@@ -39,7 +40,7 @@ import urllib.parse
 import uuid
 from datetime import UTC, datetime
 from threading import Thread
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 # Request/response bodies come from the Smithy-generated control-plane models
 # (single source of truth for the wire contract) rather than hand-rolled
@@ -96,6 +97,7 @@ from coa_ontology.catalog.schemas import (
 from coa_ontology.catalog.turtle_export import format_grouped_turtle, turtle_has_triples
 from coa_ontology.pagination import InvalidNextToken, decode_next_token, page_body
 from coa_ontology.query_params import require_enum_value
+from coa_ontology.stores import drop_deadline
 from coa_ontology.stores.base import GraphStore, VectorStore
 from coa_ontology.studio import queries as studio_queries
 from coa_ontology.versions import deploy as version_deploy
@@ -388,6 +390,7 @@ def get_ingest_status(ontology_id: str, job_id: str, namespace: str = "default")
     job = dynamo_store.get_ingest_job(job_id, namespace=namespace)
     if not job or job.get("ontology_id") != ontology_id:
         raise HTTPException(404, "Ingest job not found")
+    job = dynamo_store.sweep_stale_ingest_job(job, namespace)
     # Build the typed IngestJob from the snake_case DDB item (populate_by_name)
     # and let FastAPI serialize it camelCase to match the Smithy wire contract.
     return GetIngestStatusResponseContent(result=IngestJob.model_validate(job))
@@ -474,16 +477,70 @@ def update_ontology(ontology_id: str, body: OntologyUpdate, namespace: str = "de
     refuse_reserved(ontology_id)
     graph = _graph(namespace)
     existed_in_graph = bool(graph.get_ontology(ontology_id))
-    existed_in_registry = bool(dynamo_store.get_ontology_registry(namespace, ontology_id))
+    registry_before = dynamo_store.get_ontology_registry(namespace, ontology_id)
+    existed_in_registry = bool(registry_before)
     if not existed_in_graph and not existed_in_registry:
         raise HTTPException(404, "Ontology not found")
     updates = body.model_dump(exclude_unset=True)
-    graph_row = graph.update_ontology(ontology_id, updates) if existed_in_graph else None
-    reg_row = dynamo_store.update_ontology_registry(namespace, ontology_id, **updates) if existed_in_registry else None
+    # The registry row first: one gone since it was read (an upload took its stub back) leaves the graph as it was.
+    reg_row = (
+        dynamo_store.update_ontology_registry(namespace, ontology_id, must_exist=True, **updates)
+        if existed_in_registry
+        else None
+    )
+    if existed_in_registry and reg_row is None:
+        raise HTTPException(409, "The ontology changed while it was being edited; retry.")
+    try:
+        graph_row = graph.update_ontology(ontology_id, updates) if existed_in_graph else None
+    except Exception:
+        if existed_in_registry:  # the edit is all or nothing: the registry fields it changed go back
+            _restore_registry_fields(namespace, ontology_id, registry_before or {}, updates, reg_row or {})
+        raise
     merged = _merge_registry_and_graph(reg_row, graph_row)
     if not merged:
         raise HTTPException(404, "Ontology not found after update")
     return _to_response(merged)
+
+
+def _restore_registry_fields(namespace: str, ontology_id: str, before: dict, updates: dict, written: dict) -> None:
+    """Put back the registry fields an edit wrote before its graph update failed; log when they cannot go back.
+
+    Called while that failure is handled, which the caller then raises: a restore that fails, or finds the row
+    changed by another write since, is logged rather than raised, so the graph's error is the one returned.
+    """
+    try:
+        restored = dynamo_store.restore_ontology_registry(
+            namespace, ontology_id, before, list(updates), written_at=written.get("updated_at") or ""
+        )
+    except Exception:
+        log.error(
+            "Could not restore the registry fields %s of ontology %s in %s after its graph update failed; "
+            "the registry and the graph now differ",
+            sorted(updates),
+            ontology_id,
+            namespace,
+            exc_info=True,
+        )
+        return
+    if not restored:
+        log.warning(
+            "Left the registry fields %s of ontology %s in %s as they are after its graph update failed: "
+            "the row was deleted or changed by another write since the edit",
+            sorted(updates),
+            ontology_id,
+            namespace,
+        )
+
+
+def _refuse_without_row(namespace: str, ontology_id: str, registry_row: dict | None, error: Exception) -> None:
+    """Refuse the delete of a graph-only ontology whose proposals could not be listed.
+
+    It has no ``source_proposals`` to fall back on, and once a delete has dropped its graph and finished no DELETE
+    finds it again, so its proposals would be left behind for good.
+    """
+    if not registry_row:
+        log.error("Proposal scan failed for graph-only ontology %s in %s — delete refused", ontology_id, namespace)
+        raise HTTPException(500, "Could not list the ontology's proposals; please retry") from error
 
 
 def _proposal_ids_to_delete_with_ontology(namespace: str, ontology_id: str, registry_row: dict | None) -> list[str]:
@@ -511,7 +568,8 @@ def _proposal_ids_to_delete_with_ontology(namespace: str, ontology_id: str, regi
             pid = prop.get("proposal_id")
             if pid:
                 ids.add(pid)
-    except Exception:
+    except Exception as e:
+        _refuse_without_row(namespace, ontology_id, registry_row, e)
         # Scan failure means we fall back to the registry's source_proposals
         # list only — log so a partial collection (and any resulting orphaned
         # proposal rows) is visible to ops rather than silently swallowed.
@@ -533,7 +591,8 @@ def _proposal_ids_to_delete_with_ontology(namespace: str, ontology_id: str, regi
                 pid = prop.get("proposal_id")
                 if pid:
                     ids.add(pid)
-    except Exception:
+    except Exception as e:
+        _refuse_without_row(namespace, ontology_id, registry_row, e)
         log.warning(
             "Grounded-proposal scan failed for ontology %s in %s — grounded proposals may be left behind",
             ontology_id,
@@ -738,6 +797,116 @@ def _heartbeat_delete_lock(namespace: str, lock_id: str | None) -> None:
         log.warning("Delete lost deploy lock %s in %s to another holder; finishing the teardown", lock_id, namespace)
 
 
+def _delete_proposals(namespace: str, ontology_id: str, proposal_ids: list[str] | None) -> list[str]:
+    """Delete each proposal tied to an ontology (DDB rows + S3 artifacts); return the exception type of each failure.
+
+    Both the proposals that produced the ontology AND the ones grounded against it, so they don't linger in the
+    proposals catalog pointing at a graph that no longer exists. Each is tried, whatever failed before it.
+    """
+    failed: list[str] = []
+    for pid in proposal_ids or []:
+        try:
+            # A proposal open in the Ontology designer has draft graphs in Neptune, named only in its STUDIOGRAPH
+            # row. That row stays while it still names one (a DROP failed), for the namespace purge.
+            dropped = studio_queries.drop_draft_graph(namespace, pid)
+            dynamo_store.delete_proposal(namespace, pid, keep=() if dropped else (studio_queries.GRAPH_SK,))
+        except Exception as e:
+            log.error("Proposal delete failed for %s (ontology %s in %s)", pid, ontology_id, namespace, exc_info=True)
+            failed.append(type(e).__name__)
+    return failed
+
+
+# A graph drop is sent (each attempt of it) only this long after the lock refresh before it (stores.drop_deadline),
+# and the lock can be taken over only ``version_registry.STALE_SECONDS`` (30 minutes by default) after a refresh: a
+# delete that stopped and lost its lock can no longer drop a graph made after the delete that took it over. A sixth of
+# the stale threshold, capped at 5 minutes, so the drop's own sends and the graph's query timeout (Neptune's default
+# is 2 minutes) fit in the rest; a stale threshold too short to hold both leaves no time, and the drop is not sent.
+_GRAPH_QUERY_TIMEOUT_SECONDS = 120
+_DROP_DEADLINE_SECONDS = max(
+    0, min(300, version_registry.STALE_SECONDS // 6, version_registry.STALE_SECONDS - 2 * _GRAPH_QUERY_TIMEOUT_SECONDS)
+)
+# Refreshes of the lock, each with a new deadline, for a drop whose sends outlast one (a large ontology's).
+_DROP_ATTEMPTS = 3
+
+
+def _refresh_delete_lock(namespace: str, lock_id: str | None) -> None:
+    """Refresh the deploy lock the delete holds; :class:`DeployLockLostError` when it no longer holds it."""
+    if lock_id is not None and not version_registry.heartbeat_deploy_lock(namespace, lock_id):
+        raise version_registry.DeployLockLostError(lock_id)
+
+
+def _still_deleting(namespace: str, ontology_id: str, lock_id: str | None) -> float | None:
+    """Refresh the delete's deploy lock (:func:`_refresh_delete_lock`); the deadline of a graph drop it sends.
+
+    A refresh, not only a check of the holder: the lock can be taken over only ``STALE_SECONDS`` after it, which is
+    what the deadline counts on. None, logged, when the lock is lost or the refresh failed.
+    """
+    refreshed = drop_deadline.drop_clock()
+    try:
+        version_deploy._retry(
+            f"delete[{namespace}] refresh the deploy lock", lambda: _refresh_delete_lock(namespace, lock_id)
+        )
+    except version_registry.DeployLockLostError:
+        log.error("Delete of ontology %s in %s no longer holds the deploy lock; it stops here", ontology_id, namespace)
+        return None
+    except Exception:
+        log.error(
+            "Delete of ontology %s in %s could not confirm it holds the deploy lock; it stops here",
+            ontology_id,
+            namespace,
+            exc_info=True,
+        )
+        return None
+    return refreshed + _DROP_DEADLINE_SECONDS if lock_id is not None else math.inf
+
+
+def _drop_graph(namespace: str, ontology_id: str, graph_store: GraphStore, lock_id: str | None) -> bool:
+    """Hard gate: the Neptune named-graph DROP; False when it failed (``delete_error`` stamped) or did not run.
+
+    If this fails, the teardown stops so the registry row is NOT removed —
+    otherwise the ontology disappears from the UI while its triples linger
+    (silent data corruption / orphaned quads). It runs only once the delete has
+    refreshed its lock, and each of its sends goes only before the deadline that
+    sets: a delete whose lock went stale and was taken over, the URI perhaps
+    made again since, drops nothing. A drop that outlasts its deadline (a large
+    ontology's) refreshes the lock and runs again, a few times.
+    """
+    error: Exception | None = None
+    for attempt in range(1, _DROP_ATTEMPTS + 1):
+        deadline = _still_deleting(namespace, ontology_id, lock_id)
+        if deadline is None:
+            return False
+        try:
+            with drop_deadline.drop_deadline(deadline):
+                graph_store.delete_ontology(ontology_id)
+        except drop_deadline.DropDeadlinePassed as e:
+            error = e
+            if attempt < _DROP_ATTEMPTS:
+                log.warning(
+                    "Graph drop of ontology %s in %s outlasted its deadline; refreshing the lock",
+                    ontology_id,
+                    namespace,
+                )
+                continue
+        except Exception as e:
+            error = e
+        else:
+            _heartbeat_delete_lock(namespace, lock_id)
+            return True
+        break
+    log.error(
+        "Neptune graph delete failed for ontology %s in %s — leaving row in 'deleting' "
+        "for retry (registry row NOT removed to avoid orphaned triples)",
+        ontology_id,
+        namespace,
+        exc_info=error,
+    )
+    # deleteError is returned by ListOntologies: the exception type only, the
+    # message (graph endpoint, query detail) stays in the log line above.
+    _mark_delete_error(namespace, ontology_id, f"Graph delete failed: {type(error).__name__}", lock_id)
+    return False
+
+
 def _delete_ontology_backend(
     namespace: str,
     ontology_id: str,
@@ -745,6 +914,7 @@ def _delete_ontology_backend(
     *,
     version_reset: VersionReset | None = None,
     lock_id: str | None = None,
+    has_row: bool = True,
 ) -> None:
     """Run :func:`_tear_down_ontology`, then release the namespace deploy lock ``lock_id``.
 
@@ -753,7 +923,7 @@ def _delete_ontology_backend(
     the hard-gate early returns.
     """
     try:
-        _tear_down_ontology(namespace, ontology_id, proposal_ids, version_reset, lock_id)
+        _tear_down_ontology(namespace, ontology_id, proposal_ids, version_reset, lock_id, has_row=has_row)
     finally:
         if lock_id:
             version_deploy.release_lock(namespace, lock_id)
@@ -765,6 +935,8 @@ def _tear_down_ontology(
     proposal_ids: list[str] | None,
     version_reset: VersionReset | None,
     lock_id: str | None,
+    *,
+    has_row: bool = True,
 ) -> None:
     """Tear down an ontology asynchronously, then remove its registry row.
 
@@ -775,16 +947,27 @@ def _tear_down_ontology(
     embedding teardown (wait until the deleted vectors are no longer
     searchable), then proposal cleanup, and **delete the registry row last**, so the
     ontology only disappears from the catalog once its graph + embeddings are
-    actually gone. This also avoids the API Gateway 29s timeout (504) on large
-    ontologies.
+    actually gone. A graph-only ontology drops its graph after the proposal
+    cleanup instead (see below). This also avoids the API Gateway 29s timeout
+    (504) on large ontologies.
 
     Failure handling — the registry row is the recovery anchor. The graph DROP,
-    the version reset and the embedding teardown are **hard gates**: if one
-    raises (Neptune/AOSS/S3/EventBridge throttling, IAM, connectivity), we log
-    and RETURN WITHOUT deleting the registry row, so the ontology stays in
-    ``status="deleting"`` rather than vanishing from the catalog while orphaned
-    triples/vectors remain or VKG still serves it. A re-issued DELETE is
-    idempotent and retries the teardown from the top.
+    the version reset, the embedding teardown and the proposal cleanup are **hard
+    gates**: if one raises (Neptune/AOSS/S3/EventBridge throttling, IAM,
+    connectivity), we log and RETURN WITHOUT deleting the registry row, so the
+    ontology stays in ``status="deleting"`` rather than vanishing from the catalog
+    while orphaned triples/vectors/proposals remain or VKG still serves it. The
+    proposal cleanup tries every proposal first. A re-issued DELETE is idempotent
+    and retries the teardown from the top.
+
+    A graph-only ontology (``has_row`` False: a first deployment that failed
+    between its swap and its registry step) has no row to anchor a retry; a
+    re-issued DELETE finds it by its graph. So its graph is dropped last, after
+    the proposal cleanup, and a failure in any step before it leaves the graph
+    for that DELETE. The graph goes only while this delete still holds the
+    deploy lock and no registry row has appeared at the URI, and no registry row
+    is deleted: the ontology began with none, so one there now is another
+    ontology's.
 
     ECS restart caveat: this runs in a daemon thread, so a task restart (normal
     during a deploy) mid-teardown kills it before the registry row is removed —
@@ -792,32 +975,17 @@ def _tear_down_ontology(
     and a re-issued DELETE recovers it. (Per the accepted design; a durable
     job queue would remove even this window but isn't warranted here.)
 
-    Versions: the deploy lock ``lock_id`` is heartbeated after the graph DROP and
-    after the embedding teardown, since together they can outlast the lock's stale
-    threshold. With ``version_reset`` (the route found it is served, see
-    :func:`_version_reset_for_delete`) it stops being served right after the DROP
+    Versions: the deploy lock ``lock_id`` is heartbeated after the graph DROP,
+    after the embedding teardown and after the proposal cleanup, since together
+    they can outlast the lock's stale threshold. With ``version_reset`` (the route
+    found it is served, see :func:`_version_reset_for_delete`) it stops being served
+    right after the DROP, or for a graph-only ontology before it
     (:func:`_reset_versions_after_delete`).
     """
     graph_store, vector_store = _stores(namespace)
 
-    # Hard gate 1: Neptune named-graph DROP. If this fails, abort so the
-    # registry row is NOT removed — otherwise the ontology disappears from the
-    # UI while its triples linger (silent data corruption / orphaned quads).
-    try:
-        graph_store.delete_ontology(ontology_id)
-    except Exception as e:
-        log.error(
-            "Neptune graph delete failed for ontology %s in %s — leaving row in 'deleting' "
-            "for retry (registry row NOT removed to avoid orphaned triples)",
-            ontology_id,
-            namespace,
-            exc_info=True,
-        )
-        # deleteError is returned by ListOntologies: the exception type only, the
-        # message (graph endpoint, query detail) stays in the log line above.
-        _mark_delete_error(namespace, ontology_id, f"Graph delete failed: {type(e).__name__}", lock_id)
+    if has_row and not _drop_graph(namespace, ontology_id, graph_store, lock_id):
         return
-    _heartbeat_delete_lock(namespace, lock_id)
 
     # Hard gate (domain ontology only): stop serving it right after the DROP, so VKG
     # does not keep serving a dropped graph through the slow embedding teardown. On
@@ -874,34 +1042,71 @@ def _tear_down_ontology(
         return
     _heartbeat_delete_lock(namespace, lock_id)
 
-    # Delete the proposals (DDB rows + S3 artifacts) tied to this ontology —
-    # both the ones that produced it AND the ones grounded against it — so they
-    # don't linger in the proposals catalog pointing at a graph that no longer
-    # exists. Non-fatal: a leftover proposal row is a minor inconsistency (not
-    # orphaned graph data), so log and continue to removing the registry row
-    # rather than blocking the whole delete on it.
-    for pid in proposal_ids or []:
+    # Delete the proposals tied to this ontology. A hard gate like the graph and
+    # embeddings: a proposal's rows hold its Ontology designer conversation, and
+    # only this delete reaches them, so after a failure the registry row stays in
+    # 'deleting' (a graph-only ontology keeps its graph) for a re-issued DELETE.
+    failed = _delete_proposals(namespace, ontology_id, proposal_ids)
+    _heartbeat_delete_lock(namespace, lock_id)
+    if failed:
+        _mark_delete_error(namespace, ontology_id, f"Proposal delete failed: {failed[0]}", lock_id)
+        return
+
+    if not has_row:
+        # The graph there may no longer be this delete's to drop: one whose proposals outlasted the lock's stale
+        # threshold may have been taken over and finished, and the URI made again since; and a writer other than an
+        # upload may register the URI meanwhile (``put_ingest_stub`` refuses an upload while this delete's mark is
+        # there).
         try:
-            # A proposal open in the Ontology designer has draft graphs in Neptune, named only in its STUDIOGRAPH
-            # row. That row stays while it still names one (a DROP failed), for the namespace purge. If the
-            # deletion below fails, the proposal keeps a closed row and its draft can no longer be queried,
-            # which is acceptable for a proposal of a deleted ontology.
-            dropped = studio_queries.drop_draft_graph(namespace, pid)
-            dynamo_store.delete_proposal(namespace, pid, keep=() if dropped else (studio_queries.GRAPH_SK,))
+            made_again = dynamo_store.get_ontology_registry(namespace, ontology_id, consistent=True) is not None
         except Exception:
-            log.warning(
-                "Proposal delete failed for %s (ontology %s in %s) — continuing",
-                pid,
+            log.error(
+                "Delete of graph-only ontology %s in %s could not confirm that its graph is still its own; it is kept",
                 ontology_id,
                 namespace,
                 exc_info=True,
             )
+            return
+        if made_again:
+            log.error(
+                "Ontology %s in %s was created again while its graph-only delete ran; its graph is kept",
+                ontology_id,
+                namespace,
+            )
+            return
+        if not _drop_graph(namespace, ontology_id, graph_store, lock_id):
+            return
+        if lock_id is not None:
+            try:
+                if not version_registry.finish_delete_mark(namespace, ontology_id, lock_id):
+                    log.info(
+                        "Delete %s of ontology %s in %s was taken over after its drop", lock_id, ontology_id, namespace
+                    )
+            except Exception:
+                log.error(
+                    "Could not record that the delete of ontology %s in %s finished; an upload of it runs the delete "
+                    "again",
+                    ontology_id,
+                    namespace,
+                    exc_info=True,
+                )
+        _clear_rules_if_no_ontology_left(namespace, lock_id)
+        return
 
-    # Graph + embeddings are gone — now drop the registry row so the ontology
-    # disappears from the catalog. On failure the row stays in 'deleting'
-    # (recoverable by re-issuing DELETE); log so it's visible to ops.
+    # Graph, embeddings and proposals are gone — now drop the registry row so the
+    # ontology disappears from the catalog, and the delete's mark, in one
+    # transaction: a delete never leaves a mark no listed row leads to, nor a row
+    # without its mark. On failure the row stays in 'deleting' (recoverable by
+    # re-issuing DELETE); log so it's visible to ops.
     try:
-        dynamo_store.delete_ontology_registry(namespace, ontology_id)
+        if lock_id is None:
+            dynamo_store.delete_ontology_registry(namespace, ontology_id)
+        elif not version_registry.finish_registered_delete(namespace, ontology_id, lock_id):
+            log.error(
+                "Delete of ontology %s in %s was taken over; the delete that took it over removes its row",
+                ontology_id,
+                namespace,
+            )
     except Exception as e:
         log.error(
             "Registry row delete failed for ontology %s in %s — row stuck in 'deleting'; re-issue DELETE to recover",
@@ -961,7 +1166,7 @@ def delete_ontologies(
     the client-visible status), then the slower Neptune graph DROP + AOSS
     embedding teardown + accepted-proposal cleanup run in a background thread,
     which **removes the registry row last**. The ontology therefore stays
-    visible until its graph + embeddings are actually clean. This mirrors the
+    visible until its graph, embeddings and proposals are actually clean. This mirrors the
     async accept flow and avoids the API Gateway 29s timeout (504) on large
     ontologies. The id is a full IRI carrying ``#``, so it comes in as a query
     param — API Gateway can't route an encoded ``#`` in a path segment. Clients
@@ -1007,14 +1212,17 @@ def delete_ontologies(
     if ontology_id:
         registry_row = dynamo_store.get_ontology_registry(namespace, ontology_id)
         graph_exists = graph_store.get_ontology_by_uri(ontology_id) is not None
-        if not registry_row and not graph_exists:
+        # A delete whose worker stopped after its drop may have no graph or row left, yet it is not done.
+        if not registry_row and not graph_exists and version_registry.delete_mark(namespace, ontology_id) is None:
             raise HTTPException(404, "Ontology not found")
         # Hold the namespace deploy lock for the whole delete: a running deployment
         # refuses it (409) and no deployment starts until the worker releases the
-        # lock. A refusal below, before the worker starts, releases it here.
+        # lock. A refusal below, before the worker starts, releases it here. The
+        # same write marks the ontology, so from then until the delete is done an
+        # upload of it is refused, even once the lock has gone stale.
         delete_id = f"{version_registry.DELETE_LOCK_PREFIX}{uuid.uuid4().hex[:8]}"
         try:
-            version_registry.acquire_deploy_lock(namespace, delete_id)
+            version_registry.acquire_delete_lock(namespace, delete_id, ontology_id)
         except version_registry.DeployLockHeldError as e:
             holder = e.deployment_id
             if not holder:  # released before its holder could be read
@@ -1034,16 +1242,33 @@ def delete_ontologies(
             raise HTTPException(409, "Another ontology delete is in progress in this namespace; retry shortly.") from e
         try:
             # Read again under the lock: a deployment that held it until now may have rewritten the row.
-            registry_row = dynamo_store.get_ontology_registry(namespace, ontology_id)
+            registry_row = dynamo_store.get_ontology_registry(namespace, ontology_id, consistent=True)
+            # The delete mark only stops an upload that has not written its stub. One whose stub is there may be
+            # writing the graph, and its last registry write would bring the row back, so it is waited for: refused
+            # while it runs or may still start, as another upload of the ontology is.
+            if (registry_row or {}).get("status") == ONTOLOGY_STATUS_INGESTING and (
+                _ingest_has_ended(namespace, registry_row or {}) is False
+            ):
+                raise HTTPException(
+                    409, "An upload of this ontology is in progress; retry the delete once it finishes."
+                )
             # Guard: while any induced ontology exists, refuse to delete a NON-induced
             # (user-loaded / foundational) ontology — an induced ontology is derived
             # from and grounded against those, so removing one out from under it would
             # leave the induced ontology dangling. Deleting an induced ontology itself
             # stays allowed (it excludes itself from the check), otherwise induced
             # ontologies could never be removed. Enforces the rule for direct API
-            # callers regardless of the UI.
+            # callers regardless of the UI. A delete run again after one that passed
+            # its checks (pass_delete_checks) and may have begun the teardown is not
+            # checked, so it finishes that teardown: a graph-only ontology's, which
+            # drops the graph last, and a listed ontology's once its graph is gone
+            # (it drops the graph first; until then nothing was deleted).
             ontology_type = (registry_row or {}).get("ontology_type")
-            if ontology_type != _INDUCED_ONTOLOGY_TYPE:
+            mark = version_registry.delete_mark(namespace, ontology_id) or {}
+            resuming = bool(mark.get("passed_by")) and (
+                not registry_row or graph_store.get_ontology_by_uri(ontology_id) is None
+            )
+            if ontology_type != _INDUCED_ONTOLOGY_TYPE and not resuming:
                 induced = _induced_ontologies_present(namespace, exclude_ontology_id=ontology_id)
                 if induced:
                     induced_ids = sorted({r.get("ontology_id", "") for r in induced if r.get("ontology_id")})
@@ -1082,9 +1307,12 @@ def delete_ontologies(
                     # Clear any delete_error from a prior failed attempt so a
                     # re-issued DELETE reads as "in progress", not "stuck"; record
                     # the lock holder so a re-issue can recognise this delete.
-                    dynamo_store.update_ontology_registry(
+                    # Only on the row read above: an upload whose job could not
+                    # start takes its stub row back without the lock.
+                    flipped = dynamo_store.update_ontology_registry(
                         namespace,
                         ontology_id,
+                        must_exist=True,
                         status=ONTOLOGY_STATUS_DELETING,
                         delete_error="",
                         delete_lock_id=delete_id,
@@ -1097,13 +1325,24 @@ def delete_ontologies(
                         exc_info=True,
                     )
                     raise HTTPException(500, "Failed to mark ontology for deletion; please retry") from e
+                if flipped is None:
+                    raise HTTPException(409, "The ontology changed while its delete was starting; retry the delete.")
+            # Only while this delete still holds the lock: one whose lock went stale and was taken over starts nothing.
+            if not version_registry.pass_delete_checks(namespace, ontology_id, delete_id):
+                raise HTTPException(
+                    409, "Another deployment or delete is in progress in this namespace; retry shortly."
+                )
             Thread(
                 target=_delete_ontology_backend,
                 args=(namespace, ontology_id, proposal_ids),
-                kwargs={"version_reset": version_reset, "lock_id": delete_id},
+                kwargs={"version_reset": version_reset, "lock_id": delete_id, "has_row": bool(registry_row)},
                 daemon=True,
             ).start()
         except Exception:
+            try:
+                version_registry.withdraw_delete_mark(namespace, ontology_id, delete_id)
+            except Exception:  # noqa: BLE001 (the refusal is what the caller must see)
+                log.warning("Could not withdraw the delete mark of %s in %s", ontology_id, namespace, exc_info=True)
             version_deploy.release_lock(namespace, delete_id)
             raise
         return Response(status_code=202)
@@ -1311,6 +1550,7 @@ def upload_ontology_file(
 
 _FETCH_ALLOWED_SCHEMES = {"https"}
 _FETCH_MAX_RESPONSE_BYTES = 64 * 1024 * 1024  # 64 MB cap on remote ontology size
+_FETCH_PARSE_ERROR_LOG_CHARS = 500  # cap on the parse error text /fetch logs
 _FETCH_TIMEOUT_SECS = 60
 
 
@@ -1615,9 +1855,17 @@ def fetch_ontology_from_source(
 
     except RemoteJsonLdContextError:
         log.warning("ontology_fetch_jsonld_remote_context_refused: namespace=%s id=%s", namespace, ontology_id)
-    except Exception:  # noqa: BLE001 — we want any parse failure recorded, not crashed
+    except Exception as e:  # noqa: BLE001 — we want any parse failure recorded, not crashed
         # parse_status already 'parse_error'; leave counts as None
-        pass
+        # The error text can quote the fetched document (rdflib's BadSyntax repr holds all
+        # of it), so log a bounded slice of str(e), with %r escaping its newlines.
+        log.warning(
+            "ontology_fetch_parse_failed: id=%r format=%s error_type=%s error=%r",
+            ontology_id,
+            rdflib_fmt,
+            type(e).__name__,
+            str(e)[:_FETCH_PARSE_ERROR_LOG_CHARS],
+        )
 
     updates["parse_status"] = parse_status
     graph.update_ontology(ontology_id, updates)
@@ -1853,35 +2101,141 @@ def _infer_rdf_format(filename: str) -> str:
     return "turtle"
 
 
-def _fail_ingest_stub(namespace: str, ontology_id: str, error: str) -> None:
+def _fail_ingest_stub(namespace: str, ontology_id: str, error: str, stub_owner: str | None) -> None:
     """Flip an "ingesting" stub row to failed when its background ingest errors.
 
-    Only touches the row while it's still the stub we wrote at trigger time
-    (status == ``ingesting``) — a real, previously-ingested row is never
-    clobbered. Best-effort: a DDB hiccup here must not mask the original error.
-    Without this, a failed async upload would leave the row spinning on
-    "Ingesting" forever.
+    Only touches the row while it's still the stub job ``stub_owner``'s request
+    wrote (status == ``ingesting``, ``ingest_job_id`` that job, none for ""),
+    in one conditional write — a real, previously-ingested row, a row a delete
+    removed or one another upload wrote since is never clobbered. With
+    ``stub_owner`` None there is no stub to flip. Best-effort: a DDB hiccup
+    here must not mask the original error. Without this, a failed async
+    upload would leave the row spinning on "Ingesting" forever.
     """
+    if stub_owner is None:
+        return
     with contextlib.suppress(Exception):
-        row = dynamo_store.get_ontology_registry(namespace, ontology_id)
-        if row and row.get("status") == ONTOLOGY_STATUS_INGESTING:
-            dynamo_store.update_ontology_registry(
-                namespace, ontology_id, status="failed", parse_status="parse_error", ingest_error=error[:1000]
-            )
+        dynamo_store.fail_ingest_stub(namespace, ontology_id, stub_owner, error)
+
+
+# Writes of a job's failure when its worker could not start, before the request gives up on it.
+_START_FAILURE_ATTEMPTS = 3
+
+
+def _ingest_has_ended(namespace: str, row: dict[str, Any]) -> bool | None:
+    """Whether the upload an ingesting stub row belongs to has ended: True, False while it runs or may still start.
+
+    None when it has not started and never will: its job is pending, or not recorded, ``INGEST_START_SECONDS`` after
+    the stub was written, so taking the stub over records it failed (``version_registry.take_over_ingest_stub``).
+    A job whose worker stopped with its task is recorded failed first (``dynamo_store.sweep_stale_ingest_job``).
+    """
+    owner = str(row.get("ingest_job_id") or "")
+    job = dynamo_store.get_ingest_job(owner, namespace, consistent=True) if owner else None
+    if job is not None:
+        job = dynamo_store.sweep_stale_ingest_job(job, namespace)
+    status = (job or {}).get("status")
+    if status in (IngestJobState.COMPLETED, IngestJobState.FAILED):
+        return True
+    if status not in (None, IngestJobState.PENDING):
+        return False
+    try:
+        written = datetime.fromisoformat(str(row.get("created_at")))
+        age = (datetime.now(UTC) - written).total_seconds()
+    except (ValueError, TypeError):
+        age = math.inf  # a stub from before stubs were dated
+    return None if age >= dynamo_store.INGEST_START_SECONDS else False
+
+
+def _claim_ingest_stub(namespace: str, ontology_id: str, job_id: str, fields: dict[str, Any]) -> str | None:
+    """Write this upload's stub row, or take over one an earlier upload left; the job the stub belongs to then.
+
+    None when a real row is there: the ingest reports the conflict. An earlier upload's stub is taken over only once
+    that upload ended, or has not started for ``INGEST_START_SECONDS`` and is recorded failed with the takeover;
+    while it runs, or may still start, this upload is refused with a 409. Raises what
+    ``version_registry.put_ingest_stub`` raises, and a 409 when the row keeps changing.
+    """
+    for _ in range(dynamo_store.CONFLICT_ATTEMPTS):
+        if version_registry.put_ingest_stub(namespace, ontology_id, fields):
+            return job_id
+        row = dynamo_store.get_ontology_registry(namespace, ontology_id, consistent=True)
+        if row is None:
+            continue  # taken back meanwhile: write one of its own
+        if row.get("status") != ONTOLOGY_STATUS_INGESTING:
+            return None
+        ended = _ingest_has_ended(namespace, row)
+        if ended is False:
+            raise HTTPException(409, "Another upload of this ontology is in progress; retry once it finishes.")
+        previous = str(row.get("ingest_job_id") or "")
+        if version_registry.take_over_ingest_stub(namespace, ontology_id, fields, previous, unstarted=ended is None):
+            return job_id
+    raise HTTPException(409, "Another upload of this ontology is starting; retry shortly.")
+
+
+_DELETE_UNFINISHED = "A delete of this ontology did not finish; delete it again, then upload."
+
+
+def _run_unlisted_delete_again(namespace: str, ontology_id: str) -> str:
+    """Run again the unfinished delete an upload of ``ontology_id`` met, if nothing lists it; the upload's refusal.
+
+    A delete that stopped with no registry row left (a graph-only ontology has none) leaves the ontology unlisted, so
+    neither the ontology list nor the assistant's delete tool offers to delete it again. The upload then runs it again,
+    as ``DeleteOntology`` sent again does, with the same permission, and the caller uploads once it has finished. A
+    listed ontology says its delete failed and offers it again, so the upload only says so.
+    """
+    try:
+        if dynamo_store.get_ontology_registry(namespace, ontology_id, consistent=True) is not None:
+            return _DELETE_UNFINISHED
+        delete_ontologies(namespace=namespace, ontology_id=ontology_id)
+    except HTTPException as e:
+        log.info("Unfinished delete of %s in %s not run again for an upload: %s", ontology_id, namespace, e.detail)
+        return f"A delete of this ontology did not finish and cannot run again now ({e.detail}); retry the upload."
+    except Exception:  # noqa: BLE001 (the refusal is what the caller must see)
+        log.warning("Could not run the unfinished delete of %s in %s again", ontology_id, namespace, exc_info=True)
+        return _DELETE_UNFINISHED
+    return "A delete of this ontology did not finish; it runs again now. Upload the ontology once it has finished."
+
+
+def _give_back_ingest_stub(namespace: str, ontology_id: str, job_id: str, owner: str | None) -> None:
+    """Take back the stub row of an upload whose job never started, while it is still that upload's.
+
+    Best-effort, like :func:`_fail_ingest_stub`: the error that stopped the upload is what the caller sees.
+    """
+    if owner != job_id:
+        return
+    try:
+        if not dynamo_store.take_back_ingest_stub(namespace, ontology_id, job_id):
+            log.info("Stub row of ontology %s in %s is no longer this upload's; left as it is", ontology_id, namespace)
+    except Exception:
+        log.exception(
+            "Could not take back the stub row of ontology %s in %s after its upload failed", ontology_id, namespace
+        )
 
 
 def _run_ingest_from_s3(
-    job_id: str, ontology_id: str, s3_key: str, fmt: str, title: str, ontology_type: str, namespace: str
+    job_id: str,
+    ontology_id: str,
+    s3_key: str,
+    fmt: str,
+    title: str,
+    ontology_type: str,
+    namespace: str,
+    stub_owner: str | None,
 ):
     """Background worker for ontology ingestion.
 
     Status is persisted to DynamoDB (not an in-process dict) so the poll
     endpoint can read it even after an ECS task restart or across task
-    instances.
+    instances. A failure flips the stub row ``stub_owner``'s request wrote
+    (:func:`_fail_ingest_stub`). A worker that starts after its job was
+    recorded failed for not starting in time writes nothing.
     """
     import boto3 as _boto3
 
-    dynamo_store.update_ingest_job(job_id, IngestJobState.RUNNING, namespace=namespace)
+    if not dynamo_store.start_ingest_job(job_id, namespace=namespace):
+        log.warning(
+            "Ingest job %s in %s was recorded failed before its worker started; nothing is ingested", job_id, namespace
+        )
+        return
     try:
         s3 = _boto3.client("s3", region_name=os.getenv("AWS_REGION", "us-east-1"))
         resp = s3.get_object(Bucket=_ONTOLOGY_BUCKET, Key=s3_key)
@@ -1932,14 +2286,14 @@ def _run_ingest_from_s3(
             },
         )
     except IngestParseError as e:
-        _fail_ingest_stub(namespace, ontology_id, f"Parse error: {e}")
+        _fail_ingest_stub(namespace, ontology_id, f"Parse error: {e}", stub_owner)
         dynamo_store.update_ingest_job(job_id, IngestJobState.FAILED, namespace=namespace, error=f"Parse error: {e}")
     except IngestValidationError as e:
         # The author's payload was rejected (Tier-1 findings, or graph source bindings
         # that do not resolve). The message is built from the payload and the
         # namespace's own source names, so it is safe and — unlike the generic arm
         # below — tells the author which class to fix.
-        _fail_ingest_stub(namespace, ontology_id, f"Validation failed: {e}")
+        _fail_ingest_stub(namespace, ontology_id, f"Validation failed: {e}", stub_owner)
         dynamo_store.update_ingest_job(
             job_id, IngestJobState.FAILED, namespace=namespace, error=f"Validation failed: {e}"
         )
@@ -1953,7 +2307,7 @@ def _run_ingest_from_s3(
         # the client — str(e) on S3/boto failures can leak bucket names, key
         # paths, and account IDs (in ARNs). Mirrors proposals.py's validation path.
         log.exception("ingest-from-s3 job %s failed", job_id)
-        _fail_ingest_stub(namespace, ontology_id, f"Ingest failed: {type(e).__name__}")
+        _fail_ingest_stub(namespace, ontology_id, f"Ingest failed: {type(e).__name__}", stub_owner)
         dynamo_store.update_ingest_job(
             job_id, IngestJobState.FAILED, namespace=namespace, error=f"Ingest failed: {type(e).__name__}"
         )
@@ -1979,7 +2333,6 @@ def ingest_ontology_from_s3(
     """
     refuse_reserved(ontology_id)
     import uuid as _uuid
-    from threading import Thread
 
     # SECURITY: the caller-supplied s3_key must point inside THIS namespace's
     # upload prefix. The artifacts bucket is multi-tenant — without this check a
@@ -2000,7 +2353,6 @@ def ingest_ontology_from_s3(
     ontology_type = _enum_value(body.ontology_type) or "user_created"
 
     job_id = str(_uuid.uuid4())
-    dynamo_store.put_ingest_job(job_id, ontology_id, IngestJobState.PENDING, namespace=namespace)
 
     # Write an "ingesting" STUB registry row up-front so the ontology shows in
     # the ontologies list immediately — with a name + in-progress indicator —
@@ -2009,27 +2361,57 @@ def ingest_ontology_from_s3(
     # passes ``overwrite_stub=True`` so the real ingest replaces this row. Only
     # write the stub when nothing is registered yet: a real existing row means a
     # genuine 409 the background ingest will surface, and we must not clobber it.
-    if not dynamo_store.get_ontology_registry(namespace, ontology_id):
-        dynamo_store.update_ontology_registry(
-            namespace,
-            ontology_id,
-            uri=ontology_id,
-            title=body.title or ontology_id,
-            ontology_type=ontology_type,
-            format=fmt,
-            status=ONTOLOGY_STATUS_INGESTING,
-            parse_status="pending",
-            class_count=0,
-            property_count=0,
-            axiom_count=0,
-            embedding_count=0,
-        )
-
-    Thread(
-        target=_run_ingest_from_s3,
-        args=(job_id, ontology_id, s3_key, fmt, body.title or "", ontology_type, namespace),
-        daemon=True,
-    ).start()
+    # The stub is refused while an ontology delete holds the namespace's deploy
+    # lock, or a delete of this ontology has not finished (``put_ingest_stub``),
+    # and then no job is recorded or started; an unfinished delete that left
+    # nothing listed runs again (_run_unlisted_delete_again). It names this request's job
+    # (``ingest_job_id``), so only this request's failures take it back; a stub
+    # an earlier upload left is taken over only once that upload ended or never
+    # started (_claim_ingest_stub).
+    stub = {
+        "ingest_job_id": job_id,
+        "uri": ontology_id,
+        "title": body.title or ontology_id,
+        "ontology_type": ontology_type,
+        "format": fmt,
+        "status": ONTOLOGY_STATUS_INGESTING,
+        "parse_status": "pending",
+        "class_count": 0,
+        "property_count": 0,
+        "axiom_count": 0,
+        "embedding_count": 0,
+    }
+    try:
+        owner = _claim_ingest_stub(namespace, ontology_id, job_id, stub)
+    except version_registry.OntologyDeleteUnfinished as e:
+        raise HTTPException(409, _run_unlisted_delete_again(namespace, ontology_id)) from e
+    except version_registry.OntologyDeleteInProgress as e:
+        raise HTTPException(409, "An ontology delete is in progress in this namespace; retry shortly.") from e
+    # An upload that starts no worker gives its stub back as it found it, so the same upload can be sent again.
+    try:
+        dynamo_store.put_ingest_job(job_id, ontology_id, IngestJobState.PENDING, namespace=namespace)
+    except Exception:
+        _give_back_ingest_stub(namespace, ontology_id, job_id, owner)
+        raise
+    try:
+        Thread(
+            target=_run_ingest_from_s3,
+            args=(job_id, ontology_id, s3_key, fmt, body.title or "", ontology_type, namespace, owner),
+            daemon=True,
+        ).start()
+    except Exception:
+        # Tried a few times, without waiting on the request; a job still pending reads as failed once its
+        # worker would have started (dynamo_store.sweep_stale_ingest_job).
+        for _ in range(_START_FAILURE_ATTEMPTS):
+            try:
+                dynamo_store.update_ingest_job(
+                    job_id, IngestJobState.FAILED, namespace=namespace, error="Ingest failed to start"
+                )
+                break
+            except Exception:  # noqa: BLE001 (the start failure is what the caller sees)
+                log.warning("Could not record ingest job %s in %s failed", job_id, namespace, exc_info=True)
+        _give_back_ingest_stub(namespace, ontology_id, job_id, owner)
+        raise
 
     # Return the typed IngestJob handle (camelCase on the wire via aliases).
     return IngestOntologyFromS3ResponseContent(

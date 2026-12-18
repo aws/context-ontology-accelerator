@@ -22,7 +22,7 @@ vi.mock("@auth", () => ({
 
 const NS_ID = "550e8400-e29b-41d4-a716-446655440000";
 const OSSIE = JSON.stringify({
-  version: "0.2.0.dev0",
+  version: "0.2.0",
   name: NS_ID,
   datasets: [{ name: "orders", source: "sales.orders" }],
 });

@@ -334,6 +334,12 @@ Upload an existing ontology file:
 2. Select your file (formats: Turtle `.ttl`, RDF/XML `.xml`, OWL/XML, JSON-LD)
 3. The ontology is ingested into the knowledge graph
 
+A JSON-LD file must carry its `@context` inline, as an object. A `@context`
+given by reference (a URL with any scheme, such as `https://` or `file://`, or
+a file path) and any `@import` are not loaded, and the file is refused as a
+parse error. This also applies to a foundational ontology whose source serves
+JSON-LD.
+
 To have a class answered by a graph source, see the graph-backed classes in
 [Mapped classes and Tier-2 answerability](#mapped-classes-and-tier-2-answerability).
 
@@ -722,7 +728,9 @@ the Ontology designer, and the dialogs use these terms:
       it overwrote before you accept it.
 
 1. **Accept** a reviewed proposal: choose **Accept proposal** on its page,
-   then **Accept** in the dialog. The dialog names the version the accept
+   then **Accept** in the dialog (**Accept and publish as v7** for a proposal
+   opened in the Ontology designer, which gets the designer's dialog; see
+   "Accepting" below). The dialog names the version the accept
    publishes, for example "Accepting publishes v7: Latest (v6) plus this
    proposal's changes. This is true even if an older version is active."
    While the namespace has no Latest version, it says "Accepting publishes
@@ -853,7 +861,10 @@ rolling back change, and each deployment step. Two tabs show the rest:
   compared with its base. The table's header names the base, as a link to its
   page, and counts the terms, as in **Changes from v4 (27)**. Each term shows
   its kind (class, relationship or attribute), its name (the last part of its
-  IRI) and its IRI; find terms by text, or filter by change and by kind. For a
+  IRI) and its IRI. A long IRI shows its last two parts, as in
+  `…/class/Premium-customer`, with the whole IRI as its tooltip and **Copy IRI**
+  to copy it. Find terms by text, whole IRIs included, or filter by change and
+  by kind. For a
   version with no base, the header reads **First version: every term is
   added**.
 - **Deployment** shows **Recent deployments**: "Up to three recent
@@ -1089,6 +1100,10 @@ reads **View in Ontology designer** once the proposal is being accepted,
 accepted, rejected or cancelled, and for a role that can only read the draft.
 A proposal out of review that was never opened in the designer has no
 designer button.
+The proposal page's title tells proposals apart: their kind, the start of
+their id and the day they were made, as in **Unstructured Induction · bc829899 ·
+November 19, 2026**. The designer's title names the same proposal, as in
+**Ontology designer: Unstructured Induction (bc829899)**.
 The designer's address is
 `/namespaces/<namespace-id>/ontology/proposals/<proposal-id>/designer`; a link
 to the address it had before, which ends in `/studio`, opens the same page.
@@ -1118,13 +1133,15 @@ panel** reads **Show side panel**. The **History** tab is in the side panel.
 help panel: what the draft is and what **Accept** does, the terms of a
 version's lifecycle (see "Ontology versions" above), editing, the
 **Inspector**, **Undo**, **Redo** and **History**, the other tabs of the side
-panel and what each result of a competency question means, what to do when a
+panel, what structured queries are and what each result of a competency
+question means, what to do when a
 newer version is published, and full screen. While the designer is shown, the
 **Ontology designer help** button in the toolbar opens it too.
 
 Once the proposal is accepted, rejected or cancelled, its draft is read-only,
 and the designer is a view of it: its title reads **Ontology designer
-(read-only)**. For an accepted proposal it says "This proposal was accepted as
+(read-only)**, as in **Ontology designer (read-only): Unstructured Induction
+(bc829899)**. For an accepted proposal it says "This proposal was accepted as
 v5. The draft can't be changed.", with **View v5**, which opens the version's
 page; for a rejected or cancelled one, that its draft is read-only. The
 controls that only edit are hidden: **Undo**, **Redo** and **Accept**, the
@@ -1136,8 +1153,10 @@ assistant** on the **Query** tab, and **Check**, **Edit** and **Delete** on the
 validation** on the **Checks** tab is off, as **Validate** is on the proposal
 page, and says why, for example "This proposal was accepted as v5."
 
-Drag the handle between the graph and the side panel to resize the panel, or
-focus the handle and use the arrow keys; this browser keeps the width. **Hide
+In a window wide enough, the side panel first opens wide enough for its six
+tabs' names. Drag the handle between the graph and the side panel to resize the
+panel, or focus the handle and use the arrow keys; this browser keeps the width,
+and the panel opens at that width from then on. **Hide
 side panel** gives the graph the whole width, and **Show side panel** brings the
 panel back on the tab you had open. When the page is narrower than about 800
 pixels (a narrow window, or the side navigation open in a small one), the graph
@@ -1275,7 +1294,9 @@ namespace's ontology.** The API refuses it the reads behind them (403).
 
 ### The Inspector
 
-The **Inspector** tab edits the class you click in the graph. Its header shows
+The **Inspector** tab edits the class you click in the graph. With no class
+selected, **Find a class to inspect** finds one by name, which helps in a large
+draft whose graph shows only part of it. Its header shows
 the class's name and IRI, with a button that copies the IRI, and an **Actions**
 menu with **Change IRI** and **Delete class**. The rest is in sections. Each one
 says what it holds while it is closed (a count, or a line such as **Not mapped
@@ -1292,7 +1313,9 @@ to a table**), and the sections you open stay open as you select other classes:
   attribute**, at the end of the list, opens a dialog for the label and the
   datatype, and **Add relationship** opens one for the label and the target
   class.
-- **Grounding**: the reference-ontology class the class stands for.
+- **Grounding**: the reference-ontology class the class stands for. An exact
+  match is the same concept, a close match a similar one, and the graph's
+  legend tells **Grounded class** from **Not grounded**.
 - **Mappings**: the class's table mappings. They cannot be edited: table
   mappings come from induction.
 
@@ -1307,7 +1330,8 @@ an attribute) and its **Mappings**. **Mappings** lists a term's own maps when
 it has them. A class with no map of its own reads "Structured queries can use
 this term only through a mapped class below it or equivalent to it." when
 structured queries still answer it that way, and "Structured queries cannot
-use this term." when they do not. A parent, a domain or a range is a link
+use this term." when they do not, with an info icon that says what structured
+queries are, as the designer's help defines them. A parent, a domain or a range is a link
 only when the draft declares it. One that comes from a reference ontology, an
 XSD datatype range or an anonymous class is shown as plain text, because there
 is nothing to open. Where a term cannot change (for a role that may only read
@@ -1320,7 +1344,9 @@ The **Chat** tab talks with an assistant about the draft. Ask it to review a
 part of the ontology or to make a change, for example "person needs an attribute
 for the preferred language", and send it with **Send** or Ctrl+Enter (⌘+Enter on
 a Mac). The classes selected in the graph go with your message, so "this class"
-means them. The assistant reads the draft (classes, properties and mappings) and
+means them; the line under the box names them, as in "Context: Person (selected
+in the graph)", and its ✕ leaves them out of your messages until the selection
+changes. The assistant reads the draft (classes, properties and mappings) and
 answers. Expand **Steps** to see what it
 looked at.
 
@@ -1347,7 +1373,7 @@ and when the filter cannot be reached, the text goes to the assistant
 unscreened.
 
 The assistant never changes the draft itself. It **proposes change sets**,
-shown as cards in the chat with the reason and one line per change:
+shown as cards in the chat with one line per change, then the reason:
 
 - **Show on graph** draws the draft as the change set would leave it: added
   classes and edges in green, changed ones in orange and removed ones in red
@@ -1371,8 +1397,27 @@ no longer fits, the card says **The draft changed** and nothing is applied.
 
 One message is answered at a time per proposal. The assistant answers with what
 it has after 25 tool calls or 5 minutes. It remembers the last few exchanges and a
-summary of earlier ones. A read-only draft (accepted, rejected or cancelled)
-takes no messages.
+summary of earlier ones. If your metric grant hides the governed metrics, it
+remembers only the messages written in turns that hid them too, reads the summary
+only when it was folded from such turns' messages alone, and learns which recent
+change sets and changes there are, not their lines or reasons. A read-only draft
+(accepted, rejected or cancelled) takes no messages, and a change set it left
+pending reads **Not applied**.
+
+The conversation, the change sets and the questions' checks are shared by
+everyone who opens the draft. If your metric grant hides the governed metrics,
+what was written in a turn that showed them, or in a turn from before the
+designer recorded this, may name them, so it is not shown to you. The message,
+the assistant's text while it worked, its tools' inputs and results and its
+answer, a change set's reason (on its card and in **History**) and a check's
+explanation on the **Questions** tab each say "Hidden because it may name
+governed metrics that your role cannot see." in its place. The queries the
+assistant ran, and a check's query and the rows it returned, are left out. A
+change set's changes, and their lines on its card, in the conversation and in
+its preview, are shown as the assistant wrote them, also while the change set
+waits to be applied: a label or comment in them can name a governed metric, and
+applying the change set writes them into the draft, which you read anyway. A
+check's verdict and row count are still shown.
 
 The assistant answers in the namespace's language. The lines the console adds
 follow the console's language, among them the line under a turn that ended
@@ -1382,10 +1427,15 @@ unexpectedly. Send your message again.", or one of the content filter's lines.
 
 ### Checking the draft
 
-The **Checks** tab checks the revision on screen, again after every change:
+The **Checks** tab checks the revision on screen, again after every change.
+Each finding is a line whose icon, the only coloured part, shows its severity:
+an error, a warning or info.
 
-- First come the counts of errors, warnings and info, then the structural
-  problems, grouped by kind in sections that show their counts, errors first:
+- First comes one line that counts the lines of the sections below by
+  severity, such as "0 errors, 3 warnings, 2 info"; the findings of a full
+  validation are not in it. Then come the structural problems, grouped by kind
+  in sections whose headers count their lines by severity, such as **Unknown
+  ranges (1 error)**, errors first:
   a domain or range that is not a class of the draft (**Unknown domains** and
   **Unknown ranges**), a subclass cycle (**Subclass cycles**), a class used as
   an attribute's datatype (**Classes used as datatypes**), a missing or shared
@@ -1395,7 +1445,7 @@ The **Checks** tab checks the revision on screen, again after every change:
   **Ask the assistant** to have the problems explained and fixes proposed.
   **Ask the assistant** names these structural problems in a message for you to
   send; the assistant reads the structured-query and data checks below itself.
-- **Structured queries (*n*)** lists what the structured query path (SQL over the
+- **Structured queries** lists what the structured query path (SQL over the
   mapped tables) cannot answer once the draft is deployed: classes with no
   table mapping (a class is left out when structured queries answer it through
   a mapped class: when a mapped class reaches it by going up `rdfs:subClassOf`
@@ -1412,7 +1462,11 @@ The **Checks** tab checks the revision on screen, again after every change:
   longer answer from those classes' tables, or use those columns and joins. Each
   deleted class is shown with its tables and each deleted attribute with its
   column. A class you rename or merge, or an attribute or relationship you
-  rename, keeps its table mapping and is not listed.
+  rename, keeps its table mapping and is not listed. The header counts the
+  section's lines by severity, such as **Structured queries (1 warning, 2
+  info)**: classes with no table mapping and mapped terms whose label is not
+  their table or column name are info, the other lines warnings. The info
+  icon at the right of the section's header says what structured queries are.
   Click a term to open it in the Inspector; a deleted one is shown as text.
 - **Compared with the data** says which mapped tables and columns the approved
   source catalog does not have ("Columns not in the source catalog:
@@ -1420,23 +1474,53 @@ The **Checks** tab checks the revision on screen, again after every change:
   would break. A column is compared without its SQL quotes and regardless of
   case. The catalog holds only approved sources and approved columns, so a column
   rejected in review reads as missing, and so does every table of a source whose
-  re-scan waits for review. Each part is checked on its own; one that cannot be
-  checked says so.
+  re-scan waits for review. The missing tables are one error line, the missing
+  columns another, and the governed metrics that would break a third, which
+  names them all; for a caller who may not see them it says only that some
+  would break. The header counts these lines, such as **Compared with the data
+  (2 errors)**. Each part is checked on its own; one that cannot be checked
+  says so, as a warning.
+- **Rules** compares the draft with the Active rules of **Governance** ›
+  **Rules**, which serve checks query results against once they are published.
+  It lists, a warning line for each kind, the rules that name a class or
+  property the draft removed ("2 rules name terms this draft removed", then
+  each rule with the terms), the rules that name one the draft renamed or
+  merged, which still name its old IRI, and the rules that check an
+  attribute's values against a datatype other than its range in the draft.
+  A term the version the draft was built on did not have is not listed, so
+  rules about another ontology of the namespace stay out. A rule is read by
+  its class, the classes and properties its SHACL or its settings name and the
+  datatypes it checks; the SPARQL of a rule is not read. Edit or disable the
+  listed rules in **Governance** › **Rules**, then publish them again.
 - **Full validation**, a section that starts collapsed, holds **Run full
   validation**. It runs the proposal's validation (the same as **Actions** ›
-  **Validate** on the proposal page) on the draft and lists its findings.
+  **Validate** on the proposal page) on the draft and lists its findings. The
+  info icon beside the button names some of what it checks: logical
+  consistency (HermiT), subclass cycles, disconnected classes and missing
+  labels. It reports problems but doesn't block **Accept**. The OoPS!
+  pitfall scan runs only when an endpoint is configured, and then sends the
+  draft to that service. The button gives the validation no SHACL rules,
+  and without rules it checks none, so the result says "SHACL rules: not
+  checked (no rules were given to this run)".
 
 ![The Checks tab for revision 4 with 0 errors, 9 warnings and 0 info: the Shared labels section (9) is closed, the Structured queries section says that 12 classes have no table mapping and links each of them, and Compared with the data says that every mapped table is in the source catalog and that no governed metric would break](images/ontologies/designer-checks.png)
 
 ### Querying
 
-The **Query** tab runs read-only queries, at most 1,000 rows within 20 seconds:
+The **Query** tab runs read-only queries, at most 1,000 rows within 20 seconds.
+Not sure how to write one? **Insert sample** puts a query that returns rows in
+the box, and **Ask the assistant** asks for help with the one in it. Each
+target says what it reads, with its query language as a tag: **This draft**
+reads "Classes, attributes and relationships, no data rows.", **Documents**
+"Entities and facts extracted from the documents.", and **Database** "Live rows
+through active v6, not this draft." with the active version's number. **Info**
+next to the field opens the help at **Query targets**.
 
-- **Draft (SPARQL)** reads the draft's classes and properties. Write the query
+- **This draft** (SPARQL) reads the draft's classes and properties. Write the query
   without `FROM`, `FROM NAMED`, `GRAPH` or `SERVICE`, query hints or `\u`
   escapes; the console chooses the graphs and the timeout. A `LIMIT` above
   1,000 is refused.
-- **Lexical graph (Cypher)** reads the documents' entities, facts and chunks.
+- **Documents** (Cypher) reads the documents' entities, facts and chunks.
   Every node pattern needs one of the namespace's labels, such as
   `` `__Entity__<tenant>__` ``; **Insert sample** writes one for you. After a
   `WITH`, label the nodes again. Write one query that starts with `MATCH`,
@@ -1451,7 +1535,7 @@ The **Query** tab runs read-only queries, at most 1,000 rows within 20 seconds:
   ingestion runs, and from documents removed from a source since, can still
   appear, while answers read only each source's committed run (see
   [Ingestion Runs](sources.md#ingestion-runs)).
-- **Database via VKG (SPARQL)** runs `SELECT` or `ASK` on the source databases
+- **Database** (SPARQL) runs `SELECT` or `ASK` on the source databases
   through the namespace's virtual knowledge graph, with your own table grants.
   It follows the deployed version's mappings, not the draft's. Right after a
   deploy, until the VKG has loaded that version, a query is refused with a message
@@ -1486,9 +1570,9 @@ each an instance and its class. The database sample leaves out the documents'
 topics, which an unstructured induction adds to the ontology as SKOS concepts;
 the VKG could otherwise answer from them alone. **Insert sample** puts it in
 the box; it is off while the box already holds the sample. Once the proposal is
-accepted, rejected or cancelled, the console starts on **Database via VKG
-(SPARQL)**, and the reason **Draft (SPARQL)** is off shows under the target, for
-example "This proposal is accepted, so its draft can no longer be queried."
+accepted, rejected or cancelled, the console starts on **Database**, and the
+reason **This draft** is off shows under the target, for example "This proposal
+is accepted, so its draft can no longer be queried."
 
 IRIs in the results open the term in the Inspector. A query the assistant ran
 shows in the chat with **Open in Query console** and the query's first 80
@@ -1502,25 +1586,49 @@ shares them. **Check** asks the assistant to test a question against this draft:
 it writes a SPARQL query, runs it, and records its verdict on the question,
 which you follow in the Chat tab:
 
-- **Answerable**: the query returns rows.
-- **Expressible, no data**: the draft can express the question, but no data
-  answers it yet. A verdict of answerable whose query returns nothing is stored
-  as this.
-- **Not expressible**: classes or relationships the question needs are missing;
-  the assistant may propose a change set that adds them.
+- **Can answer**: the query returns rows.
+- **Can express, no data**: the draft can express the question, but its query
+  returns no rows, as a draft holds no data rows. A verdict of answerable whose
+  query returns nothing is stored as this. **Run on database** runs the query on
+  the database's rows.
+- **Can't express yet**: classes or relationships the question needs are
+  missing; the assistant also proposes a change set that adds them, which
+  **View suggested change** opens in the Chat tab.
 - **Not checked**: no check has run since the question was written or its
   text changed.
+- **Not checked on this draft**: the latest check ran on another proposal's
+  draft, and its result shows in parentheses, as in "Not checked on this draft
+  (last result on another draft: Can answer)".
 
-Below a checked question, a line says where its check ran, as in "Checked on
-revision 12: 5 rows", or "Checked on another draft: 0 rows" when it ran on
-another proposal's draft. **Open query** opens the query of the latest
-check in the Query tab. Changing a question's text clears its verdict.
+Below a question checked on this draft, one sentence says what the revision its
+check ran on can do with it, as in "Revision 12 of this draft can answer it: the
+query returns 5 rows.". A query that matched more rows than a query returns
+reads "the query returns more than 1000 rows". **Show reasoning** opens the
+assistant's explanation.
+**Check** is the question's main button. **Open query** opens the query of the
+latest check in the Query tab, and **Run on database** opens it there on
+**Database** and runs it. **Edit** and **Delete** are in its ⋮ menu.
+Changing a question's text clears its verdict.
 
 The content filter (see "Asking the assistant" above) screens a question's id,
 text and expected answer before the check. A question it blocks is not checked:
 the chat says "The content filter blocked this competency question, so the
 assistant did not check it. Change the question and choose Check again.", and
 no verdict is recorded.
+
+**Suggest questions** asks the assistant for 3 to 5 questions, which helps when
+the tab is still empty. It reads the draft's classes, relationships, attributes
+and table mappings, and the documents when the namespace has them; it does not
+read the database's rows. It also gets the namespace's 20 newest questions so
+that it suggests others, and a suggestion that repeats a question the namespace
+has is left out. Follow its work in the Chat tab, where the questions show on a
+card. None is saved until you choose **Add** next to it, or **Add all**; added
+questions appear in the Questions tab. A suggestion you added, or one whose
+text a question of the namespace already has, is not saved again, so an edit
+you made to it since stays. The assistant suggests with the governed metrics
+hidden, whoever asks, so its questions name none and everyone who can read the
+namespace's questions can read them. A namespace holds at most 200 questions, so
+a namespace that has 200 gets no suggestions.
 
 ### Undo, Redo and History
 
@@ -1531,8 +1639,11 @@ changed, then its revision, who made it and when. At first it shows the
 **Changes in effect**, without the undo and redo entries and the changes an
 undo took back; **All entries** shows every revision. A redo stays in the
 **Changes in effect** while the change it redid is on an older page, not loaded
-yet. A change that was undone is dimmed and reads "Undone in revision n", and
-**Undone** marks the ones **Redo** can still restore. A long change set shows
+yet. An undo reads "Undid revision n", and a redo "Redid revision n" above
+what that revision changed. A change that was undone is dimmed and reads
+"Undone in revision n.", with "Redo can restore it." while **Redo** can. Only
+a change set the assistant proposed has a badge, **Assistant**. A long change
+set shows
 its first lines and **Show n more**. **Load older revisions** reads the next
 50.
 
@@ -1541,8 +1652,11 @@ its first lines and **Show n more**. **Load older revisions** reads the next
 ### Large ontologies
 
 Above 150 classes the graph shows one class and its neighbours up to two steps
-away, starting with the most connected class. Use **Find a class**, or
-double-click a class, to move around. For an ontology of 150 classes or fewer,
+away, starting with the most connected class, and says so above the graph:
+"This draft has more than 150 classes, so the graph shows one class and its
+neighbours. Use Find a class to move around.", and, until you focus on another
+class, "It starts on the class linked to the most other classes." Use
+**Find a class**, or double-click a class, to move around. For an ontology of 150 classes or fewer,
 **Show all classes** goes back to the whole graph.
 
 The graph keeps class names readable: as you zoom out, classes are drawn
@@ -1598,10 +1712,23 @@ Accepting from the Ontology designer does not run this check.
 
 **Accept** opens **Publish as v7**, named after the version the accept
 publishes (**Publish as the next version** while the console has not read the
-newest version yet), with the draft's revision below it. The dialog says
+newest version yet), with the draft's revision below it. Its button says the same:
+**Accept and publish as v7**, or **Accept and publish** while the number is
+unknown. The button reads the newest version again before it starts the
+accept. When another accept took the number meanwhile, the dialog reads its
+preview again: if that accept published the version, it asks you to update the
+draft first; if it only reserved the number, the dialog names the next one, says
+so, and waits for you to choose the button again. An accept that takes the
+number after that read, before yours starts, still makes yours publish the next
+number. "Deploy immediately" is fixed while the accept starts. The dialog says
 "Accepting publishes v7: Latest (v6) plus this proposal's changes. This is
 true even if an older version is active.", and counts the terms added, changed
-and removed compared with the version the draft was built on. Below that, the
+and removed compared with the version the draft was built on. When the
+namespace has competency questions, it also counts those this draft answers,
+as in "2 of 3 competency questions answerable": a question counts when its
+latest check on this draft can answer or express it (**Can answer** or **Can
+express, no data**, as a draft holds no data rows), and a line below gives each
+result's count, questions not checked on this draft included. Below that, the
 most serious consequence comes first: the governed metrics that link to removed
 classes (**Governed metrics this version breaks**; an automatic deploy is held
 until you deploy the version from its page and acknowledge them); the mapped
@@ -1614,6 +1741,8 @@ structured queries**), with any class an edit to another term leaves unanswered
 relationship that the version the draft was built on maps and the draft no
 longer does, which the diff does not name (one whose column a re-induction after
 a re-scan no longer maps, for example).
+Both structured-query headings have the info icon that says what structured
+queries are.
 The next version is the draft exactly as shown, so
 deleted and renamed terms are gone from it,
 and the version's diff lists them. Accepting a proposal that was never opened in
@@ -1738,12 +1867,13 @@ See **OpenStudioDraft**, **GetStudioDraft**, **GetStudioGraph**,
 **ListStudioEvents**, **ListStudioChangeSets**, **PreviewStudioChangeSet**,
 **ApplyStudioChangeSet** and **DiscardStudioChangeSet**, and for checks and
 queries **GetStudioChecks**, **RunStudioQuery**, **ListStudioQuestions**,
-**PutStudioQuestion**, **DeleteStudioQuestion**, **CheckStudioQuestion** and the
-data layer's **RunSparqlQuery**. Reading, checking and running a query need
-`viewOntology` (**RunSparqlQuery** needs `query` too, and returns the SQL it ran,
-`executedSql`, only to a caller who also holds `viewSource`); opening, every
-change, sending a message, applying or discarding a change set, and saving,
-deleting or checking a question need `manageOntology`. Every change names the
+**PutStudioQuestion**, **DeleteStudioQuestion**, **CheckStudioQuestion**,
+**SuggestStudioQuestions** and the data layer's **RunSparqlQuery**. Reading,
+checking and running a query need `viewOntology` (**RunSparqlQuery** needs
+`query` too, and returns the SQL it ran, `executedSql`, only to a caller who also
+holds `viewSource`); opening, every change, sending a message, applying or
+discarding a change set, and saving, deleting, checking or suggesting questions
+need `manageOntology`. Every change names the
 revision it was made against (`expectedRevision`) and answers with the new one;
 accepting a proposal open in the Ontology designer, and repairing its datatypes,
 also need `expectedRevision`. A proposal that is no longer in review refuses
@@ -1815,12 +1945,25 @@ Poll the job returned by **StartInduction** to see its current status; on failur
 Deleting an ontology removes its named graph triples from Neptune, its vector
 embeddings from the search index, and its registry entry. The delete runs
 asynchronously: the ontology stays listed as **Delete in progress** until the
-graph and embeddings are actually clean, then the row disappears. Deleting an
+graph, the embeddings and the proposals tied to it are actually clean, then the
+row disappears. Deleting an
 ontology also removes the proposals tied to it (those that fed into it and those
 grounded against it), with their Ontology designer drafts. Deleting the
 induced ontology also stops serving it and retires its versions (see "Ontology
 versions" above). If a delete fails, the
-row says so and **Delete** stays available, so you can retry it.
+row says so and **Delete** stays available, so you can retry it. While a delete
+runs, uploading an ontology file to the namespace is refused; upload it again
+once the delete has finished. If a delete stopped before it finished, uploads
+of other ontologies wait up to 30 minutes, and an upload of that ontology does
+not go through until you delete it again. When the stopped delete left the
+ontology unlisted, so there is no **Delete** to choose, the upload runs that
+delete again itself; upload the ontology again once it has finished. A failed
+delete of a reference ontology can be retried while an induced ontology exists:
+it finishes when it had already removed the ontology's graph, and is refused
+when it had not. An upload of an ontology that another
+upload of it is still loading is refused too; upload it again once that one has
+finished. An upload that stopped unexpectedly is reported failed after six
+hours; delete the ontology, then upload it again.
 
 For the namespace's versions, deleting the induced ontology means:
 
@@ -1876,6 +2019,10 @@ with `409 Conflict`, and the UI disables the **Delete** action on those rows
 **induced** ontology itself is always allowed (it excludes itself from the
 check). To resolve a blocked delete: first delete the induced ontology (or
 ontologies) that depend on the reference, then delete the reference.
+
+**Upload in progress.** While an upload of the ontology is running, or may
+still start, its delete is refused with `409 Conflict`; delete it once the
+upload has finished.
 
 **Where each Delete lives in the web app:**
 

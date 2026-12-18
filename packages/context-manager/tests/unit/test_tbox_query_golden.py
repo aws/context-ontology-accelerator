@@ -90,19 +90,21 @@ async def _transcript(builder_cls: type[TBoxContextBuilder], backend: Structured
     return json.dumps([client.transcript, results], sort_keys=True, default=str)
 
 
+# The "two" digests follow the current prompt: a term whose label only restates its own name is listed without
+# ``(label: ...)``. Queries and the rest of the prompt are as before.
 _GOLDEN = {
-    "TBoxContextBuilder/SQL/none": "2f0dc93805f57627",
-    "TBoxContextBuilder/SQL/one": "b1c9c52a3f1b44be",
-    "TBoxContextBuilder/SQL/two": "48455e335d2e6327",
-    "TBoxContextBuilder/RDF_SPARQL/none": "485508312ccac096",
+    "TBoxContextBuilder/SQL/none": "db38f16bb96950f2",
+    "TBoxContextBuilder/SQL/one": "9ead46fcdade2c04",
+    "TBoxContextBuilder/SQL/two": "a41a0e88f2f3a70f",
+    "TBoxContextBuilder/RDF_SPARQL/none": "2c87c25ec033f251",
     "TBoxContextBuilder/RDF_SPARQL/one": "4f7b616d23ab7963",
-    "TBoxContextBuilder/RDF_SPARQL/two": "fc10508d8f2d977e",
-    "NativeTBoxContextBuilder/SQL/none": "aa1dd8af277a0da5",
-    "NativeTBoxContextBuilder/SQL/one": "2a9c87690b6d83cd",
-    "NativeTBoxContextBuilder/SQL/two": "26d3dc3b5d2307c5",
-    "NativeTBoxContextBuilder/RDF_SPARQL/none": "085acf87e5195217",
+    "TBoxContextBuilder/RDF_SPARQL/two": "67e8124a814e2c1d",
+    "NativeTBoxContextBuilder/SQL/none": "706703f55c221944",
+    "NativeTBoxContextBuilder/SQL/one": "5518f360aefce803",
+    "NativeTBoxContextBuilder/SQL/two": "5beb0ed701485340",
+    "NativeTBoxContextBuilder/RDF_SPARQL/none": "365878959b2e8071",
     "NativeTBoxContextBuilder/RDF_SPARQL/one": "2eba145a6c97d1d1",
-    "NativeTBoxContextBuilder/RDF_SPARQL/two": "cb39afbcaed0cb66",
+    "NativeTBoxContextBuilder/RDF_SPARQL/two": "1ede31ef5ebc22fa",
 }
 
 

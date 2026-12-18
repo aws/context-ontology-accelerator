@@ -93,6 +93,7 @@ All optional (auto-discovered from SSM if not set):
 | `SCL_ISSUER` | Override Cognito issuer URL | from SSM |
 | `SCL_RUNTIME_ARN` | Override runtime ARN | from SSM |
 | `SCL_RUNTIME_URL` | Override full invocations URL | built from ARN |
+| `SCL_AGENTCORE_BASE_URL` | Private deployment mode: the internal ALB's AgentCore path, e.g. `https://coa.corp.example.com/agentcore`. The proxy then calls COA through the private front door instead of the public AgentCore host | public AgentCore host |
 | `SCL_SCOPE` | Override the space-delimited OAuth scopes requested at sign-in. The deploy's `oidcSettings.extraScopes` are picked up automatically via SSM; set this only to override them locally | from SSM (`authentication-scopes`), else `openid email profile` |
 
 ### First Run

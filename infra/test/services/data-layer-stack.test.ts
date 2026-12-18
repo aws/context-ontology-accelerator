@@ -119,3 +119,41 @@ describe("DataLayerStack", () => {
     );
   });
 });
+
+describe("DataLayerStack runtime configuration", () => {
+  const apiFunctions = (context: Record<string, unknown>) => {
+    const app = new cdk.App({ context: { ...TEST_CONTEXT, ...context } });
+    const depStack = new cdk.Stack(app, "DepStack", {
+      env: { account: "123456789012", region: "us-east-1" },
+    });
+    const vpc = new ec2.Vpc(depStack, "Vpc", { maxAzs: 2 });
+    const stack = new DataLayerStack(app, "TestDataLayer", {
+      env: { account: "123456789012", region: "us-east-1" },
+      vpc,
+      lambdaSecurityGroup: new ec2.SecurityGroup(depStack, "LambdaSg", { vpc }),
+    });
+    const fns = Template.fromStack(stack).findResources(
+      "AWS::Lambda::Function",
+    );
+    return Object.values(fns).map((f) => f.Properties);
+  };
+
+  it.each([
+    [{}, 29],
+    [
+      { api_endpoint_type: "REGIONAL", query_integration_timeout_s: "120" },
+      120,
+    ],
+  ] as const)(
+    "gives the query Lambda response time beyond its %j integration",
+    (context, seconds) => {
+      const api = apiFunctions(context).find(
+        (fn) => fn.Handler === "coa_data_layer.handler.handler",
+      );
+      expect(api?.Timeout).toBe(seconds + 1);
+      expect(api?.Environment.Variables.QUERY_INTEGRATION_TIMEOUT_S).toBe(
+        String(seconds),
+      );
+    },
+  );
+});

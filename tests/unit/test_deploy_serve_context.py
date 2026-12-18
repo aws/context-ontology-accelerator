@@ -122,6 +122,7 @@ def test_scl_settings_reach_the_serve_deploy(tmp_path: Path) -> None:
         SCL_DEEP_REASONING_ONTOLOGY_TIMEOUT_SECONDS="20",
         SCL_NEPTUNE_TIMEOUT_SECONDS="25",
         SCL_NL2SQL_GRAPH_EXPAND="false",
+        SCL_DEEP_REASONING_DEFAULT_OPTIONS="off",
     )
     assert argv[argv.index("deploy") + 1] == "acme-dev-serve"
     assert "--exclusively" in argv
@@ -135,6 +136,7 @@ def test_scl_settings_reach_the_serve_deploy(tmp_path: Path) -> None:
     assert "deep_reasoning_ontology_timeout_s=20" in context
     assert "neptune_timeout_s=25" in context
     assert "serve_nl2sql_graph_expand=false" in context
+    assert "serve_deep_reasoning_default_options=off" in context
 
 
 def test_unset_settings_add_no_context_beyond_env_and_image(tmp_path: Path) -> None:

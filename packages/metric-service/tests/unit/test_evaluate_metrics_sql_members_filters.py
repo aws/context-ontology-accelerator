@@ -31,24 +31,24 @@ pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("neptune")]
 
 
 def _catalog() -> None:
-    """The affinity data on SQL, with households.dma a declared dimension of the household entity."""
+    """The affinity data on SQL, with housemates.dma a declared dimension of the housemate entity."""
     catalog = Catalog(store=governed_store.NeptuneEnvelopeStore(["N1"]))
     catalog.register_source("N1", Source("S1", "sql", "POSTGRESQL"))
-    households = [
-        {"name": "household_id", "datatype": "string"},
+    housemates = [
+        {"name": "housemate_id", "datatype": "string"},
         {"name": "dma", "datatype": "string", "dimension": True, "filterable": True},
     ]
-    source = {"dataSourceId": "S1", "table": "households"}
+    source = {"dataSourceId": "S1", "table": "housemates"}
     catalog.create_dataset(
-        "N1", {"name": "households", "source": source, "primaryKey": ["household_id"], "fields": households}
+        "N1", {"name": "housemates", "source": source, "primaryKey": ["housemate_id"], "fields": housemates}
     )
     scores = [
-        {"name": "household_id", "datatype": "string"},
+        {"name": "housemate_id", "datatype": "string"},
         {"name": "kind", "datatype": "string"},
         {"name": "target", "datatype": "string"},
         {"name": "score", "datatype": "decimal"},
     ]
-    key = ["household_id", "kind", "target"]
+    key = ["housemate_id", "kind", "target"]
     catalog.create_dataset(
         "N1",
         {"name": "scores", "source": {"dataSourceId": "S1", "table": "scores"}, "primaryKey": key, "fields": scores},
@@ -56,16 +56,16 @@ def _catalog() -> None:
     catalog.create_relationship(
         "N1",
         {
-            "name": "scores_to_households",
+            "name": "scores_to_housemates",
             "from": "scores",
-            "to": "households",
+            "to": "housemates",
             "cardinality": "MANY_TO_ONE",
-            "fromColumns": ["household_id"],
-            "toColumns": ["household_id"],
+            "fromColumns": ["housemate_id"],
+            "toColumns": ["housemate_id"],
         },
     )
-    identity = {"kind": "SQL_KEY", "dataset": "households", "key": ["household_id"]}
-    catalog.create_entity("N1", {"name": "household", "identity": identity, "dimensions": ["households.dma"]})
+    identity = {"kind": "SQL_KEY", "dataset": "housemates", "key": ["housemate_id"]}
+    catalog.create_entity("N1", {"name": "housemate", "identity": identity, "dimensions": ["housemates.dma"]})
     targets = sorted({f"{ID}app/{t}" for h in DATA.values() for t in h["scores"].get("app", {})})
     catalog.create_segment(
         "N1",
@@ -104,7 +104,7 @@ def _expected(dma: str, app: str | None = None, threshold: str = "0.5") -> list[
     return sorted(f"{ID}hh/{h}" for h, row in DATA.items() if selected(row))
 
 
-DMA = {"dimension": "households.dma", "operator": "equals", "values": ["Lakeside"]}
+DMA = {"dimension": "housemates.dma", "operator": "equals", "values": ["Lakeside"]}
 YOUTUBE = {"segment": "appAffinity", "params": {"app": f"{ID}app/youtube", "minScore": 0.5}}
 
 
@@ -113,7 +113,7 @@ YOUTUBE = {"segment": "appAffinity", "params": {"app": f"{ID}app/youtube", "minS
 )
 def test_a_members_read_with_filters_is_answered_from_the_compiled_read(segments: list[Any], app: str | None) -> None:
     _catalog()
-    call = {"entity": "household", "segments": segments, "filters": [DMA], "read": "members", "maxMembers": 40}
+    call = {"entity": "housemate", "segments": segments, "filters": [DMA], "read": "members", "maxMembers": 40}
     body, executor = _handle(call)
     expected = _expected("Lakeside", app)
     assert (body["status"], [m["value"] for m in body.get("members", [])]) == ("ok", expected), body
@@ -125,7 +125,7 @@ def test_a_members_read_with_filters_is_answered_from_the_compiled_read(segments
 def test_a_filtered_members_read_beyond_max_members_is_row_limit() -> None:
     _catalog()
     expected = _expected("Lakeside")
-    body, _ = _handle({"entity": "household", "filters": [DMA], "read": "members", "maxMembers": len(expected) - 1})
+    body, _ = _handle({"entity": "housemate", "filters": [DMA], "read": "members", "maxMembers": len(expected) - 1})
     assert (body["status"], body["code"], body["answerExecutions"]) == ("refused", "row_limit", 1), body
 
 
@@ -133,9 +133,9 @@ def test_a_filtered_members_read_beyond_max_members_is_row_limit() -> None:
 def test_a_null_key_does_not_consume_the_overflow_row(bound: int) -> None:
     _catalog()
     executor = _SqliteExecutor()
-    executor.db.execute("DELETE FROM households")
-    executor.db.executemany("INSERT INTO households VALUES (?, 'Lakeside')", [(None,), ("A",), ("B",)])
-    call = {"entity": "household", "filters": [DMA], "read": "members", "maxMembers": bound}
+    executor.db.execute("DELETE FROM housemates")
+    executor.db.executemany("INSERT INTO housemates VALUES (?, 'Lakeside')", [(None,), ("A",), ("B",)])
+    call = {"entity": "housemate", "filters": [DMA], "read": "members", "maxMembers": bound}
     body, _ = _handle(call, executor)
     if bound == 1:
         assert (body["status"], body.get("code")) == ("refused", "row_limit"), body

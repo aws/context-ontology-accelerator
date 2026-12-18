@@ -1,0 +1,32 @@
+{
+  "operationId": "GetMetric",
+  "pathTemplate": "/namespaces/{namespaceId}/metrics/{name}",
+  "method": "GET",
+  "path": "/namespaces/55b0d5f3-72aa-4c02-850f-901ccb2140b0/metrics/demo_housemates_0936",
+  "query": {},
+  "status": 200,
+  "contentType": "application/json",
+  "body": {
+    "metric": {
+      "name": "demo_housemates_0936",
+      "description": "Distinct housemates in the affinity demo",
+      "dataSourceId": "db80f0f1-61a6-45a6-89d5-1b6071b55449",
+      "sourceTable": "housemates",
+      "expression": {
+        "dialects": [
+          {
+            "dialect": "TRINO",
+            "expression": "SELECT COUNT(DISTINCT housemate_id) AS housemates FROM housemates"
+          }
+        ]
+      },
+      "definedBy": "coa-demo@example.com",
+      "effectiveFrom": "2026-10-23"
+    }
+  },
+  "provenance": {
+    "source": "coa-dev, read-only GET as the demo user",
+    "deployedHead": "c493211f1",
+    "recordedAt": "20261025T051609Z"
+  }
+}

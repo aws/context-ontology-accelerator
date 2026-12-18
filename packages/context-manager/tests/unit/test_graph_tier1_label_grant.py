@@ -14,9 +14,7 @@ from __future__ import annotations
 import json
 from unittest.mock import AsyncMock
 
-import httpx
 import pytest
-from coa_serve import structured_request
 from coa_serve.models import InvokeRequest
 from coa_serve.tier1.graph.catalog import GraphCatalogReader, parse_catalog
 from coa_serve.tier1.graph.labels import GRANT_RESTRICTED, NO_NAMED_GRAPH, SOURCE_UNREADABLE, GraphLabelReader
@@ -35,6 +33,7 @@ from .graph_tier1_fakes import (
     graph_source,
     registry,
 )
+from .metric_route_stub import route_client
 
 pytestmark = pytest.mark.unit
 
@@ -124,7 +123,7 @@ async def test_a_source_with_an_invalid_configuration_reads_no_values() -> None:
 
 async def test_the_route_reads_the_values_under_the_callers_grant() -> None:
     route = Route(answers={})
-    client = structured_request.EvaluateMetricsClient(API, transport=httpx.MockTransport(route))
+    client = route_client(route, API)
     endpoint = FakeEndpoint()
     graph = GraphTier1(client, GraphCatalogReader(client), _reader(endpoint))
     request = InvokeRequest(query=SAMPLES[0]["question"], namespace=NAMESPACE, profile={"tableAllowlist": ["orders"]})

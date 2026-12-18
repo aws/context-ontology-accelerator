@@ -28,6 +28,7 @@ import {
   linksToChanges,
   listNames,
   publishedHead,
+  shortIris,
   versionChanges,
   versionNumberOf,
   versionPageTab,
@@ -1018,5 +1019,48 @@ describe("listNames", () => {
     expect(listNames(names, ja)).toBe(
       "t0, t1, t2, t3, t4, t5, t6, t7, t8, t9、ほか 2 件",
     );
+  });
+});
+
+describe("shortIris", () => {
+  const NS = "https://coa.example.com/ns/1234/ontology/unstructured";
+  const one = (iri: string) => shortIris([iri]).get(iri);
+
+  it("keeps a short IRI whole", () => {
+    expect(one("https://e/o#Legacy")).toBe("https://e/o#Legacy");
+  });
+
+  it("shows a long one by its last two segments after an ellipsis", () => {
+    expect(one(`${NS}/class/Premium-customer`)).toBe(
+      "…/class/Premium-customer",
+    );
+    expect(one("https://coa.example.com/ns/1234/ontology/core#Customer")).toBe(
+      "…/core#Customer",
+    );
+    // A trailing separator ends no segment.
+    expect(one(`${NS}/class/Premium-customer/`)).toBe(
+      "…/class/Premium-customer/",
+    );
+  });
+
+  it("takes as many more segments as it needs to tell IRIs apart", () => {
+    const company = `${NS}/Company/DatatypeProperty/name`;
+    const person = `${NS}/Person/DatatypeProperty/name`;
+    const other = `${NS}/Person/DatatypeProperty/age`;
+    const shown = shortIris([company, person, other, company]);
+    expect(shown.get(company)).toBe("…/Company/DatatypeProperty/name");
+    expect(shown.get(person)).toBe("…/Person/DatatypeProperty/name");
+    expect(shown.get(other)).toBe("…/DatatypeProperty/age");
+  });
+
+  it("keeps the end of a long IRI with no separator, by whole characters", () => {
+    const iri = `urn:x-coa:${"𠮷".repeat(50)}`;
+    // 39 whole characters, none of them cut in half.
+    expect(one(iri)).toBe(`…${"𠮷".repeat(39)}`);
+    // Two that end alike show whole, and the search still ends.
+    const a = `urn:a:${"x".repeat(60)}`;
+    const b = `urn:b:${"x".repeat(60)}`;
+    const both = shortIris([a, b]);
+    expect([both.get(a), both.get(b)]).toEqual([a, b]);
   });
 });

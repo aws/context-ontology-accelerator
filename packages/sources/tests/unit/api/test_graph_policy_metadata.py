@@ -35,7 +35,6 @@ CONFIG = {
     "region": "us-east-1",
     "authMode": "sigv4",
     "dataNamedGraph": "https://example.test/data",
-    "allowedPredicates": [PREDICATE],
 }
 POLICY = {PREDICATE: {"functional": True}}
 
@@ -137,10 +136,9 @@ def test_policy_update_persists_declarations_and_requires_reverification(
 @pytest.mark.parametrize(
     "patch",
     [
-        {"predicatePolicy": {"https://example.test/not-allowed": {"functional": True}}},
+        {"predicatePolicy": {"not an iri": {"functional": True}}},
         {"predicatePolicy": {PREDICATE: {"functional": "definitely"}}},
         {"predicatePolicy": {PREDICATE: {"datatypes": ["not-an-iri"]}}},
-        {"allowedPredicates": [PREDICATE, PREDICATE]},
         {"region": "us-west-2"},
         {"dataEndpoint": "different.cluster-test.us-east-1.neptune.amazonaws.com"},
         {"dataNamedGraph": "https://example.test/other-data"},
@@ -237,3 +235,43 @@ def test_enqueue_failure_cannot_roll_back_a_completed_verification(registry: Reg
     assert current["status"] == "APPROVED"
     assert current["queryable"] is True
     assert json.loads(current["configuration"])["predicatePolicy"] == POLICY
+
+
+def test_an_update_from_an_older_client_with_allowed_predicates_is_accepted_and_the_list_is_not_stored(
+    registry: Registry,
+) -> None:
+    """Graph sources have no predicate allowlist: an older client's ``allowedPredicates`` is accepted and ignored.
+
+    Its predicate policy need not lie inside the list, and the stored configuration never carries it.
+    """
+    other = "https://example.test/schema/other"
+    code, result = registry.update({**CONFIG, "allowedPredicates": [other], "predicatePolicy": POLICY})
+    assert code == 200, result
+    stored = json.loads(registry.sources.get(KEY)["configuration"])
+    assert "allowedPredicates" not in stored
+    assert stored["predicatePolicy"] == POLICY
+
+
+def test_a_record_stored_with_allowed_predicates_is_updated_without_writing_the_list_back(
+    registry: Registry,
+) -> None:
+    registry.sources.update(KEY, {"configuration": json.dumps({**CONFIG, "allowedPredicates": [PREDICATE]})})
+    code, result = registry.update({**CONFIG, "predicatePolicy": POLICY})
+    assert code == 200, result
+    stored = json.loads(registry.sources.get(KEY)["configuration"])
+    assert "allowedPredicates" not in stored
+    assert stored["predicatePolicy"] == POLICY
+
+
+def test_echoing_a_stored_allowlist_with_the_current_policy_does_not_enqueue_another_verify(
+    registry: Registry,
+) -> None:
+    """An older client echoing what it read (allowlist included) changes nothing: no re-verification."""
+    registry.sources.update(
+        KEY, {"configuration": json.dumps({**CONFIG, "allowedPredicates": [PREDICATE], "predicatePolicy": POLICY})}
+    )
+    code, result = registry.update({**CONFIG, "allowedPredicates": [PREDICATE], "predicatePolicy": POLICY})
+    assert code == 200, result
+    registry.queue.send_message.assert_not_called()
+    source = registry.sources.get(KEY)
+    assert (source["status"], source["queryable"]) == ("APPROVED", True)

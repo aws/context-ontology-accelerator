@@ -147,6 +147,16 @@ class TestCorsHeaders:
         assert result["headers"]["Access-Control-Allow-Origin"] == "https://app.example.com"
         assert result["headers"]["Content-Type"] == "application/json"
 
+    def test_handler_any_answer_carries_security_headers(self) -> None:
+        """API Gateway sends this proxy response as written: the handler writes them."""
+        event = _api_event("POST", "/namespaces/{namespaceId}/query", body={"query": ""})
+        headers = handler(event, None)["headers"]
+        assert headers["Strict-Transport-Security"] == "max-age=63072000; includeSubDomains; preload"
+        assert headers["X-Content-Type-Options"] == "nosniff"
+        assert headers["X-Frame-Options"] == "DENY"
+        assert headers["Referrer-Policy"] == "strict-origin-when-cross-origin"
+        assert headers["Cache-Control"] == "no-store"
+
     def test_missing_allowed_origin_defaults_to_empty(self):
         """Missing ALLOWED_ORIGIN defaults to empty string (doesn't crash at import)."""
         env = {

@@ -30,6 +30,16 @@ export interface WafWebAclProps {
    * (e.g. when the caller brings a WebACL that already rate-limits).
    */
   readonly rateLimit?: number;
+  /**
+   * Rules of `AWSManagedRulesCommonRuleSet` to exclude (count only).
+   * @default - none
+   */
+  readonly excludedCommonRules?: readonly string[];
+  /**
+   * Optional URI path prefix that limits which requests count toward the
+   * rate-based rule. Omit for the normal all-request production behavior.
+   */
+  readonly rateLimitUriPathPrefix?: string;
 }
 
 /**
@@ -60,6 +70,11 @@ export class WafWebAcl extends SCLConstruct {
           managedRuleGroupStatement: {
             vendorName: "AWS",
             name: "AWSManagedRulesCommonRuleSet",
+            ...(props.excludedCommonRules?.length && {
+              excludedRules: props.excludedCommonRules.map((name) => ({
+                name,
+              })),
+            }),
           },
         },
         // Managed rule groups define their own actions; the WebACL must not
@@ -83,6 +98,16 @@ export class WafWebAcl extends SCLConstruct {
           rateBasedStatement: {
             limit: rateLimit,
             aggregateKeyType: "IP",
+            ...(props.rateLimitUriPathPrefix && {
+              scopeDownStatement: {
+                byteMatchStatement: {
+                  fieldToMatch: { uriPath: {} },
+                  positionalConstraint: "STARTS_WITH",
+                  searchString: props.rateLimitUriPathPrefix,
+                  textTransformations: [{ priority: 0, type: "NONE" }],
+                },
+              },
+            }),
           },
         },
         action: { block: {} },

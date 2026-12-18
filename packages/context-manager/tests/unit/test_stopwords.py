@@ -71,6 +71,13 @@ class TestCurationPolicy:
     def test_japanese_qualifier_words_are_absent(self, word):
         assert word not in stopwords.RESIDUAL_STOP_WORDS
 
+    @pytest.mark.parametrize(
+        "word", ["usd", "dollars", "yen", "percent", "percentage", "円", "ドル", "ユーロ", "パーセント"]
+    )
+    def test_currency_and_percent_words_are_absent(self, word):
+        # "revenue in yen" asks for a conversion and "what percentage" for a ratio; neither is padding.
+        assert word not in stopwords.RESIDUAL_STOP_WORDS
+
     @pytest.mark.parametrize("run", sorted(ja.SAFE_PARTICLE_RUNS))
     def test_safe_particle_run_is_a_pair_of_listed_particles(self, run):
         # Every entry is two hiragana scalars, each a listed stop word, and the

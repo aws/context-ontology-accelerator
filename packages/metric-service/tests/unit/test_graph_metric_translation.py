@@ -27,6 +27,7 @@ from coa_common.governed_model.metrics import MetricFilter
 from coa_common.governed_model.refusals import ModelError
 from coa_common.governed_model.sources import Source
 from coa_metric_graph.measure_catalog import load_measure_catalog
+from coa_metric_graph.measure_models import Hop
 from coa_metrics.api import graph_source
 
 pytestmark = pytest.mark.unit
@@ -139,7 +140,8 @@ def test_t6_the_translated_measures_are_admitted_by_the_prototype(tmp_path: Path
         "COUNT_FACTS",
         "COUNT_DISTINCT",
     }
-    assert by_name["m_sum"].fact == S + "placed" and by_name["m_sum"].value == S + "amount"
+    assert by_name["m_sum"].fact_path == (Hop(predicate=S + "placed"),)
+    assert by_name["m_sum"].value == S + "amount"
 
 
 def test_c2_avg_without_a_declared_scale_is_refused_missing_declaration() -> None:

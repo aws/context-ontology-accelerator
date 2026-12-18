@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 from unittest.mock import MagicMock, patch
 
@@ -2395,7 +2396,9 @@ class TestImportWorker:
         mock_claim.return_value = OffsetClaim(OffsetClaimState.ACQUIRED, "claim-token")
         metric_definition = self._mock_metric_definition("simple_count")
         mock_to_def.return_value = metric_definition
-        mock_neptune.return_value.get_metric.return_value = MagicMock(defined_by="steward@example.com", label=None)
+        mock_neptune.return_value.get_metric.return_value = dataclasses.replace(
+            self._mock_metric_definition("simple_count"), defined_by="steward@example.com"
+        )
 
         _process_chunk(self._msg())
 
@@ -3571,7 +3574,9 @@ def test_import_worker_replays_durable_plan_and_accounts_once(moto_import_jobs_t
     neptune = MagicMock()
     physical_metrics: dict[str, object] = {}
     if initially_present:
-        physical_metrics["metric_0"] = MagicMock(defined_by="original steward", label=None)
+        physical_metrics["metric_0"] = dataclasses.replace(
+            TestImportWorker._mock_metric_definition("metric_0"), defined_by="original steward"
+        )
 
     tokens: dict[str, str] = {}  # the write token each stored metric still holds, as the store keeps it
 
@@ -3579,13 +3584,13 @@ def test_import_worker_replays_durable_plan_and_accounts_once(moto_import_jobs_t
         return physical_metrics.get(name)
 
     def create_metric(_namespace, definition, keep_token=False, token=None):
-        physical_metrics[definition.name] = MagicMock(defined_by="import-worker", label=None)
+        physical_metrics[definition.name] = definition
         if keep_token and token:
             tokens[definition.name] = token
         return token
 
-    def update_metric(_namespace, name, _definition):
-        physical_metrics[name] = MagicMock(defined_by="import-worker", label=None)
+    def update_metric(_namespace, name, definition):
+        physical_metrics[name] = definition
         tokens.pop(name, None)
 
     neptune.get_metric.side_effect = get_metric
@@ -3686,11 +3691,13 @@ def test_import_worker_replays_durable_plan_and_accounts_once(moto_import_jobs_t
     assert "claimOffset" not in completed
     assert "claimToken" not in completed
     assert "claimLeaseExpiresAt" not in completed
-    assert neptune.get_metric.call_count == 3
+    # a guarded UPDATE reads the stored metric once more before its write, on each apply
+    assert neptune.get_metric.call_count == (4 if initially_present else 3)
     assert neptune.resolve_class_uris.call_count == 1
     assert neptune.create_metric.call_count == (0 if initially_present else 1)
-    # a replayed create knows its own earlier write by the plan's token and writes nothing again
-    assert neptune.update_metric.call_count == (2 if initially_present else 0)
+    # a replayed create knows its own earlier write by the plan's token and writes nothing again; a replayed update
+    # finds the stored metric is already the planned definition and writes nothing again
+    assert neptune.update_metric.call_count == (1 if initially_present else 0)
     assert neptune.holds_token.call_count == (0 if initially_present else 1)
     assert tokens == {}  # once the chunk is accounted, its create's write token is released
     mock_sqs.assert_not_called()

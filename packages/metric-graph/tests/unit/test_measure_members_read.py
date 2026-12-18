@@ -4,7 +4,8 @@
 
 Unserved members (polarity, groupBy, timeRange, filters, metrics) refuse request_shape/unsupported_feature before
 compilation; maxMembers is required and range-checked against the source's
-max_rows; a non-IRI member wins over the bound; members carry their identity kind.
+max_rows (a bound above it is refused out_of_bounds); a non-IRI member wins over the bound; members carry their
+identity kind.
 The members/count compiler itself is unchanged.
 """
 
@@ -61,9 +62,9 @@ def test_unserved_members_of_a_members_read_refuse_before_compilation(
 @pytest.mark.parametrize(
     ("bound", "code"),
     [(None, "undeclared_field"), (True, "invalid_type"), (1.5, "invalid_type"), ("10", "invalid_type"),
-     (0, "out_of_bounds"), (101, "out_of_bounds")],
+     (0, "out_of_bounds")],
 )  # fmt: skip
-def test_max_members_is_required_and_bounded_by_max_rows(
+def test_max_members_is_a_required_positive_integer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bound: object, code: str
 ) -> None:
     members = {"maxMembers": bound} if bound is not None else {}
@@ -82,9 +83,21 @@ def test_a_members_read_returns_typed_member_identity(
     assert (result["status"], result["read"], result["members"], executions) == ("ok", "members", expected, 1)
 
 
-def test_more_members_than_max_members_refuses_row_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_more_members_than_max_members_are_refused_row_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     result, executions = read(tmp_path, monkeypatch, maxMembers=1)
-    assert (outcome(result), executions) == (("refused", "execution", "row_limit"), 1)
+    assert (result["status"], result["code"], executions) == ("refused", "row_limit", 1)
+    assert "members" not in result
+
+
+def test_a_complete_members_read_is_not_partial(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    result, _ = read(tmp_path, monkeypatch, maxMembers=2)
+    assert "partial" not in result
+
+
+def test_max_members_above_max_rows_is_refused_out_of_bounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    result, executions = read(tmp_path, monkeypatch, maxMembers=101)  # the fixture's max_rows is 100
+    assert (outcome(result), executions) == (("refused", "request_shape", "out_of_bounds"), 0)
+    assert "members" not in result
 
 
 def test_a_non_iri_member_wins_over_max_members(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

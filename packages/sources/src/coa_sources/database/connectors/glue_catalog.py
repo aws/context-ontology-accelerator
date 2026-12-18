@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 
 import boto3
 from coa_common.domain_models import (
@@ -30,6 +31,7 @@ from coa_common.domain_models import (
     compute_schema_hash,
 )
 
+from ..progress import remaining_s
 from . import lf_grant
 from .base import ConnectionCheck, ConnectionTestResult, MetadataConnector
 from .filters import compile_filter, unmatched_regex_warning
@@ -203,6 +205,7 @@ class GlueCatalogConnector(MetadataConnector):
         if table_filter:
             paginate_kwargs["Expression"] = table_filter
 
+        list_start = time.monotonic()
         listed: list[str] = []
         for page in paginator.paginate(**paginate_kwargs):
             for glue_table in page.get("TableList", []):
@@ -220,6 +223,17 @@ class GlueCatalogConnector(MetadataConnector):
                     database_description,
                 )
                 tables.append(table)
+            # One line each time a page takes the count past a multiple of 500.
+            if len(listed) // 500 > (len(listed) - len(page.get("TableList", []))) // 500:
+                logger.info(
+                    "Glue listing progress: listed=%d kept=%d remaining_s=%s", len(listed), len(tables), remaining_s()
+                )
+        logger.info(
+            "Glue listing done: listed=%d kept=%d elapsed_s=%s",
+            len(listed),
+            len(tables),
+            round(time.monotonic() - list_start, 1),
+        )
 
         self._sample_enum_values(tables, database_name, catalog_id, region)
 

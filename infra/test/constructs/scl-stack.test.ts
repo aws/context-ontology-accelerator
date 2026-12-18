@@ -28,6 +28,16 @@ describe("SCLStack environment", () => {
     expect(stack.region).toBe("eu-central-1");
   });
 
+  it("takes the application deployment region when explicitly composed", () => {
+    process.env.CDK_DEFAULT_ACCOUNT = "0".repeat(12);
+    const app = new cdk.App({
+      context: { "@coa/deploymentRegion": "eu-central-1" },
+    });
+    const stack = new SCLStack(app, "S");
+    expect(stack.account).toBe("0".repeat(12));
+    expect(stack.region).toBe("eu-central-1");
+  });
+
   it("keeps an explicit env", () => {
     process.env.CDK_DEFAULT_ACCOUNT = "0".repeat(12);
     process.env.CDK_DEFAULT_REGION = "eu-central-1";

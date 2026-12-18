@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Test-only: RDFLib evaluation of GRAPH <iri> that answers an anchored read correctly.
 
-The service never sends an anchored read to RDFLib (the anchor is for the remote engine only), so this hook is
-registered only by the tests that check the anchor's answers on the local dataset, and removed after each.
+The service never sends an anchored read to RDFLib, so only the tests of the anchor's answers register this hook.
 """
 
 from __future__ import annotations
@@ -39,7 +38,7 @@ def graph_rows(ctx: QueryContext, part: CompValue) -> Generator[FrozenBindings, 
 
 
 def local_graph(ctx: QueryContext, part: CompValue) -> Generator[FrozenBindings, None, None]:
-    """A GRAPH over a fixed IRI; any other part is left to RDFLib."""
+    """The custom evaluation of RDFLib's hook: a GRAPH over a fixed IRI; any other part is left to RDFLib."""
     if part.name != "Graph" or not isinstance(part.get("term"), URIRef):
         raise NotImplementedError
     try:
@@ -51,6 +50,7 @@ def local_graph(ctx: QueryContext, part: CompValue) -> Generator[FrozenBindings,
 
 @pytest.fixture
 def local_graph_fix() -> Iterator[None]:
+    """Register the hook for one test."""
     CUSTOM_EVALS[HOOK] = local_graph
     try:
         yield

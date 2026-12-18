@@ -16,17 +16,36 @@ export function formatCloudscapeTimestamp(
   const date = value instanceof Date ? value : new Date(value);
   if (Number.isNaN(date.getTime())) return String(value);
   const japanese = locale.startsWith("ja");
-  const day = new Intl.DateTimeFormat(japanese ? "ja-JP" : "en-US", {
-    year: "numeric",
-    month: "long",
-    day: "numeric",
-  }).format(date);
+  const day = cloudscapeDay(date, japanese);
   const time = new Intl.DateTimeFormat("en-GB", {
     hour: "2-digit",
     minute: "2-digit",
     hourCycle: "h23",
   }).format(date);
   return `${day}${japanese ? " " : ", "}${time} (${utcOffset(date)})`;
+}
+
+/**
+ * The day alone in the Cloudscape absolute format, "November 19, 2026"
+ * (Japanese "2026年11月19日"). A missing value reads "-"; one that is not a
+ * time is shown as it is.
+ */
+export function formatCloudscapeDate(
+  value: string | number | Date | null | undefined,
+  locale: string = "en",
+): string {
+  if (value === null || value === undefined || value === "") return "-";
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  return cloudscapeDay(date, locale.startsWith("ja"));
+}
+
+function cloudscapeDay(date: Date, japanese: boolean): string {
+  return new Intl.DateTimeFormat(japanese ? "ja-JP" : "en-US", {
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+  }).format(date);
 }
 
 /** The viewer's offset from UTC at that time, as "UTC+9:00" or "UTC-5:00". */

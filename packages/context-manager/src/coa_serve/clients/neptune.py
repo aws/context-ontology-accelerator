@@ -29,6 +29,7 @@ from coa_common import resolve_region
 from rdflib import Graph
 
 from .base import instrumented
+from .limits import DEFAULT_MAX_RESULTS
 
 logger = structlog.get_logger(__name__)
 
@@ -55,13 +56,12 @@ _SPARQL_DATA_TOKEN = re.compile(
     r"|#[^\r\n]*"
 )
 
-DEFAULT_MAX_RESULTS = 10_000
 SERVER_TIMEOUT_MARGIN_MS = 1000
 
 
 def read_timeout_s() -> float:
-    """The client's read budget for one query (``NEPTUNE_TIMEOUT``, default 8 s)."""
-    return float(os.environ.get("NEPTUNE_TIMEOUT", "8"))
+    """The client's read budget for one query (``NEPTUNE_TIMEOUT``, default 30 s)."""
+    return float(os.environ.get("NEPTUNE_TIMEOUT", "30"))
 
 
 def server_timeout_ms() -> int:
@@ -140,6 +140,7 @@ class NeptuneGraphClient:
         enforce_read_only: bool = True,
         retry_timeouts: bool = True,
         max_body_bytes: int | None = None,
+        read_timeout: float | None = None,
     ):
         """Configure the Neptune endpoint, region, and port for signed requests.
 
@@ -153,6 +154,8 @@ class NeptuneGraphClient:
                 whose timed-out query would otherwise spend the caller's deadline twice.
             max_body_bytes: Refuse a response larger than this, uncompressed, while it streams. Set for a
                 data-endpoint client, whose LLM-written query can ask for one huge row.
+            read_timeout: The read budget in seconds, set per call site. When None the budget is ``NEPTUNE_TIMEOUT``
+                (:func:`read_timeout_s`).
 
         Raises:
             ValueError: If no endpoint is provided via arg or env var.
@@ -163,6 +166,7 @@ class NeptuneGraphClient:
         self._enforce_read_only = enforce_read_only
         self._retry_timeouts = retry_timeouts
         self._max_body_bytes = max_body_bytes
+        self._read_timeout = read_timeout
         self._transport: httpx.AsyncBaseTransport | None = None
         if not self._endpoint:
             raise ValueError("Neptune endpoint must be provided via constructor arg or NEPTUNE_ENDPOINT env var")
@@ -179,9 +183,9 @@ class NeptuneGraphClient:
             async with self._http_lock:
                 if self._http is None:
                     # Sync customer path: fast fixed connect timeout + a bounded
-                    # read budget (NEPTUNE_TIMEOUT, default 8s) so a hung graph
-                    # query cannot tie up request threads.
-                    read = read_timeout_s()
+                    # read budget (read_timeout, else NEPTUNE_TIMEOUT, default 30s)
+                    # so a hung graph query cannot tie up request threads.
+                    read = self._read_timeout if self._read_timeout is not None else read_timeout_s()
                     timeout = httpx.Timeout(connect=2.0, read=read, write=read, pool=read)
                     transport = self._transport
                     if self._max_body_bytes is not None:
@@ -279,6 +283,9 @@ class NeptuneGraphClient:
 
     async def _post_query(self, sparql: str, *, accept: str | None) -> httpx.Response:
         url = f"{self._base_url}/sparql"
+        # The exact statement sent to Neptune (SELECT, ASK and CONSTRUCT all pass here). DEBUG only
+        # (LOG_LEVEL=DEBUG): it can carry literals from the user's question.
+        logger.debug("neptune_sparql_query", sparql=sparql, sparql_length=len(sparql), accept=accept or "json")
         body = urlencode({"query": sparql})
         headers = await self._sign_request("POST", url, body)
         headers["Content-Type"] = "application/x-www-form-urlencoded"

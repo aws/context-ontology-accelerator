@@ -9,6 +9,7 @@ import json
 from unittest.mock import MagicMock, patch
 
 import pytest
+from coa_common.metadata_store.reader import VALIDATION_READ_CONFIG
 from coa_metrics.api.delete_metric import handler as delete_handler
 from coa_metrics.api.update_metric import handler as update_handler
 from coa_metrics.neptune_client import MetricDefinition, MetricDialect
@@ -117,7 +118,7 @@ class TestUpdateMetric:
         response = update_handler(_make_update_event(body=_valid_update_body()), None)
 
         assert response["statusCode"] == 200
-        mock_build_lookup.assert_called_once_with("test-ns")
+        mock_build_lookup.assert_called_once_with("test-ns", boto_config=VALIDATION_READ_CONFIG)  # bounded reads
         mock_table_exists.assert_called_once_with(
             "test-ns",
             "ds-abc123",

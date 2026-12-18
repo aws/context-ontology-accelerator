@@ -20,6 +20,7 @@ export const STEP_LABELS: Readonly<Record<string, AppMessage>> = {
   "t1.execute": "Running query",
   "t1.evaluate": "Evaluating with COA EvaluateMetrics",
   "t1.graph_match": "Matching graph segments",
+  "t1.governed_match": "Matching the governed catalog",
   "query.embed": "Embedding query",
   "routing.select": "Routing query",
   // Steps the routed plans add: the hybrid plan's report checks, and deep
@@ -45,6 +46,7 @@ export const STEP_LABELS: Readonly<Record<string, AppMessage>> = {
   "t2.sparql.validate": "Validating query",
   "t2.sparql.firewall": "Checking query safety",
   "t2.sparql.execute": "Querying the graph",
+  "t2.dropped": "Tier 2 result not used (low confidence)",
   "t3.retrieve": "Searching knowledge sources",
   "t3.vector_search": "Searching knowledge base",
   "t3.graph_traverse": "Traversing knowledge graph",
@@ -89,6 +91,10 @@ export const STEP_DISPLAY_NAMES: Readonly<Record<string, AppMessage>> = {
   "t1.execute": "Execute metric query",
   "t1.evaluate": "COA EvaluateMetrics",
   "t1.graph_match": "Match graph segments",
+  "t1.governed_match": "Governed call",
+  "t1.catalog": "Governed catalog",
+  "t1.match": "Match",
+  "t1.choose": "Choose subject",
   "query.embed": "Embed query",
   "routing.select": "Route intent",
   "hybrid.verify": "Check reports",
@@ -115,6 +121,7 @@ export const STEP_DISPLAY_NAMES: Readonly<Record<string, AppMessage>> = {
   "t2.sparql.execute": "Execute SPARQL on graph",
   "t2.sparql.failed": "NL→SPARQL strategy failed",
   "t2.strategy_selected": "Strategy selected",
+  "t2.dropped": "Tier 2 result not used (low confidence)",
   "t3.retrieve": "Parallel retrieval",
   "t3.vector_search": "Vector search",
   "t3.graph_traverse": "Graph traversal",
@@ -158,6 +165,7 @@ const TRACE_STEP_NAMES = {
   "t2.vkg.execute": "Vkg Execute",
   "t2.vkg.failed": "Vkg Failed",
   "t2.strategy_selected": "Strategy Selected",
+  "t2.dropped": "Tier 2 result not used (low confidence)",
   "t3.retrieve": "Retrieve",
   "t3.vector_search": "Vector Search",
   "t3.graph_traverse": "Graph Traverse",
@@ -187,17 +195,47 @@ const TRACE_STEP_NAMES = {
   llm_synthesize: "Llm Synthesize",
 } satisfies Record<string, AppMessage>;
 
+/**
+ * Labels for a strategy step serve records with status `deferred`: the engine's
+ * low-confidence result was kept as a fallback, so "strategy failed" is wrong.
+ */
+const DEFERRED_STEP_NAMES: Readonly<Record<string, AppMessage>> = {
+  "t2.sql.failed": "NL→SQL result kept as fallback",
+  "t2.vkg.failed": "VKG result kept as fallback",
+  "t2.sparql.failed": "NL→SPARQL result kept as fallback",
+};
+
+/** The deferred-step label, when the step was deferred and has one. */
+function deferredStepName(
+  stepId: string,
+  status: string | undefined,
+): AppMessage | undefined {
+  return status === "deferred" ? DEFERRED_STEP_NAMES[stepId] : undefined;
+}
+
 export function localizeLiveStep(t: AppTranslate, stepId: string): string {
   const message = STEP_LABELS[stepId as keyof typeof STEP_LABELS];
   return message ? t(message) : humanizeStepId(stepId);
 }
 
-export function localizeDisplayStep(t: AppTranslate, stepId: string): string {
-  const message = STEP_DISPLAY_NAMES[stepId as keyof typeof STEP_DISPLAY_NAMES];
+export function localizeDisplayStep(
+  t: AppTranslate,
+  stepId: string,
+  status?: string,
+): string {
+  const message =
+    deferredStepName(stepId, status) ??
+    STEP_DISPLAY_NAMES[stepId as keyof typeof STEP_DISPLAY_NAMES];
   return message ? t(message) : humanizeStepId(stepId);
 }
 
-export function localizeTraceStep(t: AppTranslate, stepId: string): string {
+export function localizeTraceStep(
+  t: AppTranslate,
+  stepId: string,
+  status?: string,
+): string {
+  const deferred = deferredStepName(stepId, status);
+  if (deferred) return t(deferred);
   // SHACL steps carry a curated display label (STEP_DISPLAY_NAMES) rather than
   // the compact trace name; TRACE_STEP_NAMES intentionally omits them so the one
   // reviewed wording ("Rule validation") is the single source of truth.
@@ -226,6 +264,7 @@ const TRACE_STATUS_LABELS: Readonly<Record<string, AppMessage>> = {
   error: "Error",
   denied: "Denied",
   failed: "Failed",
+  deferred: "Deferred",
   retry: "Retried",
   retrying: "Retrying",
   timeout: "Timed out",

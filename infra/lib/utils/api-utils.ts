@@ -160,6 +160,89 @@ export function stripOpenApiDescriptions(
 }
 
 /**
+ * Drops the response `headers` of every Lambda proxy (`aws_proxy`) method,
+ * in place, to keep the inlined spec inside the CloudFormation template limit.
+ *
+ * API Gateway passes a proxy method's response through as its Lambda wrote
+ * it, headers included, so the headers such a method declares (the model's,
+ * and the security headers `injectLambdaProxyIntegrations` adds) change
+ * nothing a caller receives. A mock integration (the CORS `OPTIONS` methods,
+ * `GET /health`) maps static values onto its declared method response
+ * headers, and API Gateway refuses a mapping to a header that is not
+ * declared, so those keep theirs, and so does a method without an
+ * integration. The generated `openapi.json` keeps every header for the API
+ * reference.
+ */
+export function stripProxyResponseHeaders(
+  spec: Record<string, unknown>,
+): Record<string, unknown> {
+  const isObject = (v: unknown): v is Record<string, unknown> =>
+    typeof v === "object" && v !== null && !Array.isArray(v);
+  const paths = isObject(spec.paths) ? spec.paths : {};
+  for (const methods of Object.values(paths)) {
+    if (!isObject(methods)) continue;
+    for (const operation of Object.values(methods)) {
+      if (!isObject(operation)) continue;
+      const integration = operation["x-amazon-apigateway-integration"];
+      if (!isObject(integration) || integration.type !== "aws_proxy") continue;
+      const responses = isObject(operation.responses)
+        ? operation.responses
+        : {};
+      for (const response of Object.values(responses)) {
+        if (isObject(response)) delete response.headers;
+      }
+    }
+  }
+  return spec;
+}
+
+/**
+ * `headers` as API Gateway response parameters: each name under `prefix`
+ * (`method.response.header.`, `gatewayresponse.header.`, or none where the
+ * construct adds it), each value quoted as a static value.
+ */
+export function headerMappings(
+  prefix: string,
+  headers: Readonly<Record<string, string>>,
+): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(headers).map(([name, value]) => [
+      `${prefix}${name}`,
+      `'${value}'`,
+    ]),
+  );
+}
+
+/**
+ * Adds `parameters` to the definition's own DEFAULT_4XX and DEFAULT_5XX
+ * gateway responses (`x-amazon-apigateway-gateway-responses`), in place,
+ * keeping theirs (Smithy's CORS origin, the message template).
+ *
+ * Whenever a changed definition is put, its gateway responses take precedence
+ * over the ones the stack puts on the API afterwards, which CloudFormation
+ * does not put again unless they changed; carried in the definition, the
+ * headers survive every definition change.
+ */
+export function addGatewayResponseParameters(
+  spec: Record<string, unknown>,
+  parameters: Readonly<Record<string, string>>,
+): Record<string, unknown> {
+  const isObject = (v: unknown): v is Record<string, unknown> =>
+    typeof v === "object" && v !== null && !Array.isArray(v);
+  const key = "x-amazon-apigateway-gateway-responses";
+  const responses = isObject(spec[key]) ? spec[key] : (spec[key] = {});
+  for (const type of ["DEFAULT_4XX", "DEFAULT_5XX"]) {
+    const existing = responses[type];
+    const response = isObject(existing) ? existing : (responses[type] = {});
+    const current = isObject(response.responseParameters)
+      ? response.responseParameters
+      : {};
+    response.responseParameters = { ...current, ...parameters };
+  }
+  return spec;
+}
+
+/**
  * Mapping of API path to the Lambda ARN(s) that handle it.
  *
  * - A string value routes all HTTP methods to that Lambda.

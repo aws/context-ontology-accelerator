@@ -5,7 +5,7 @@
 
 The console's COUNT form saves a governed segment, and the Evaluate panel counts its members
 (``metrics: [member_count]`` with the segment in the call). The same COUNT is also one metric record on the entity's
-graph dataset: ``{measure: {agg: COUNT_DISTINCT, field: households.household}, filters: [{segment: appAffinity}]}``
+graph dataset: ``{measure: {agg: COUNT_DISTINCT, field: housemates.housemate}, filters: [{segment: appAffinity}]}``
 with the segment's bound values. On the affinity graph demo both must answer the same, with the same SPARQL.
 
 Both COUNT and COUNT_DISTINCT of the member IRI translate to a registered MEMBER_COUNT measure, retaining the
@@ -31,18 +31,18 @@ from . import h2_recorder as h2
 pytestmark = [pytest.mark.unit]
 
 YOUTUBE = {"app": "https://example.test/affinity/id/app/youtube", "minScore": "0.8"}
-COUNT = "youtube_fan_households"
-GROUPINGS = {"total": {}, "by-dma": {"groupBy": [{"field": "households.dma"}]}}
+COUNT = "youtube_fan_housemates"
+GROUPINGS = {"total": {}, "by-dma": {"groupBy": [{"field": "housemates.dma"}]}}
 
 
 def _segment_count(grouping: dict[str, Any]) -> dict[str, Any]:
     """The Evaluate panel's call for the saved segment: member_count with the segment and its values."""
     segment = {"segment": "appAffinity", "params": {**YOUTUBE, "minScore": 0.8}}
-    return {"entity": "household", "metrics": ["member_count"], "segments": [segment], **grouping}
+    return {"entity": "housemate", "metrics": ["member_count"], "segments": [segment], **grouping}
 
 
 def _metric_count(grouping: dict[str, Any]) -> dict[str, Any]:
-    return {"entity": "household", "metrics": [COUNT], **grouping}
+    return {"entity": "housemate", "metrics": [COUNT], **grouping}
 
 
 def _with_count_metric(aggregate: str = "COUNT_DISTINCT") -> None:
@@ -50,9 +50,9 @@ def _with_count_metric(aggregate: str = "COUNT_DISTINCT") -> None:
     (segment,) = [s for s in catalog.segments(h2.NS) if s.name == "appAffinity"]
     document = {
         "name": COUNT,
-        "description": "Households that love YouTube",
-        "dataset": "households",
-        "measure": {"agg": aggregate, "field": "households.household"},
+        "description": "Housemates that love YouTube",
+        "dataset": "housemates",
+        "measure": {"agg": aggregate, "field": "housemates.housemate"},
         "filters": [{"segment": segment.segment_id, "values": YOUTUBE}],
     }
     catalog.create_metric(h2.NS, document, "author")
@@ -67,7 +67,7 @@ def _answers(grouping: dict[str, Any], aggregate: str = "COUNT_DISTINCT") -> tup
 
 
 @pytest.mark.parametrize("grouping", sorted(GROUPINGS))
-def test_the_segment_count_answers_nine_households(grouping: str) -> None:
+def test_the_segment_count_answers_nine_housemates(grouping: str) -> None:
     segment, _ = _answers(GROUPINGS[grouping])
     assert (segment["status"], segment["body"]["status"]) == (200, "ok"), segment
     if grouping == "total":

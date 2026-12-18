@@ -96,6 +96,20 @@ async def test_fully_read_empty_competing_class_allows_bare_lookup():
 
 
 @pytest.mark.asyncio
+async def test_model_cannot_supply_a_missing_class_on_partial_evidence():
+    from coa_serve.tier1.matcher.llm import LLMMatcher
+
+    service, _ = _service(None)
+    extractor = AsyncMock()
+    service._fragment_matcher = LLMMatcher(extractor)
+    with pytest.raises(NoResultError):
+        await _ask(service, "have Orange", execute=True)
+    await _ask(service, "have app affinity Orange", execute=True)
+    assert ".app = 'Orange'" in service._query_executor.execute.call_args.args[0]
+    extractor.extract.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("stored", "cap", "phrase", "matches"),
     [
@@ -103,7 +117,8 @@ async def test_fully_read_empty_competing_class_allows_bare_lookup():
         (["Orange (O1)", "Orange (O2)"], 8, "Orange", False),
         (["Amazon Prime Video Originals"], 1, "Prime Video", False),
         (["Orange"], 1, "orange", False),
-        (["Orange (O1)"], 8, "Orange", True),
+        (["Orange (O1)"], 8, "Orange", False),  # "Orange" covers under 80% of the letters of the whole name
+        (["Orange"], 8, "Orange", True),
     ],
 )
 async def test_a_partial_class_cannot_establish_an_alias_is_unique(stored, cap, phrase, matches):

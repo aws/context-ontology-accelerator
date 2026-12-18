@@ -15,6 +15,7 @@ from coa_common.governed_model.refusals import (
     UNSUPPORTED_KIND,
 )
 
+from coa_metrics.api import graph_timing
 from coa_metrics.api.graph_catalog import (
     entity_name as entity_name,
 )
@@ -41,6 +42,9 @@ from coa_metrics.api.graph_catalog import (
 )
 from coa_metrics.api.graph_catalog import (
     registered_files as registered_files,
+)
+from coa_metrics.api.graph_catalog import (
+    registered_max_rows as registered_max_rows,
 )
 from coa_metrics.api.graph_catalog import (
     stored_catalog_text as stored_catalog_text,
@@ -73,6 +77,9 @@ from coa_metrics.api.graph_contract import (
     CATALOG_GRAPH_BASE as CATALOG_GRAPH_BASE,
 )
 from coa_metrics.api.graph_contract import (
+    DEFAULT_MAX_MEMBERS as DEFAULT_MAX_MEMBERS,
+)
+from coa_metrics.api.graph_contract import (
     DEMO_ENV as DEMO_ENV,
 )
 from coa_metrics.api.graph_contract import (
@@ -92,6 +99,9 @@ from coa_metrics.api.graph_contract import (
     INCOMPATIBLE_MEMBER as INCOMPATIBLE_MEMBER,
 )
 from coa_metrics.api.graph_contract import (
+    MAX_MEMBERS_SETTING as MAX_MEMBERS_SETTING,
+)
+from coa_metrics.api.graph_contract import (
     MISSING_DECLARATION as MISSING_DECLARATION,
 )
 from coa_metrics.api.graph_contract import (
@@ -102,9 +112,6 @@ from coa_metrics.api.graph_contract import (
 )
 from coa_metrics.api.graph_contract import (
     PROFILE as PROFILE,
-)
-from coa_metrics.api.graph_contract import (
-    REGISTERED_MAX_ROWS as REGISTERED_MAX_ROWS,
 )
 from coa_metrics.api.graph_contract import (
     REGISTERED_MAX_SEGMENTS as REGISTERED_MAX_SEGMENTS,
@@ -144,6 +151,9 @@ from coa_metrics.api.graph_demo import (
 )
 from coa_metrics.api.graph_source_config import (
     cluster_claim_pk as cluster_claim_pk,
+)
+from coa_metrics.api.graph_source_config import (
+    compilable_config as compilable_config,
 )
 from coa_metrics.api.graph_source_config import (
     require_claim as require_claim,
@@ -212,9 +222,10 @@ def compile_graph(files: GraphFiles, request: dict[str, Any]) -> dict[str, Any]:
     """
     try:
         if in_lambda():
-            compiled = _deployed_entry_point().compile_graph(
-                *files, request=graph_request(request), executor=_executor(files)
-            )
+            with graph_timing.phase("engine"):
+                compiled = _deployed_entry_point().compile_graph(
+                    *files, request=graph_request(request), executor=_executor(files)
+                )
         else:
             runtime = _runtime()
             registration = runtime.register_measures(*files)
@@ -223,12 +234,14 @@ def compile_graph(files: GraphFiles, request: dict[str, Any]) -> dict[str, Any]:
         return {"status": "refused", "code": UNSUPPORTED_KIND}
     except Exception as exc:
         if isinstance(exc, _definition_refusal()):  # a definition the graph catalog refuses: as evaluate_graph answers
-            return {"status": "refused", "code": exc.payload.code}
+            return {"status": "refused", "code": exc.payload.code, "message": exc.payload.message}
         if _is_neptune_config_error(exc):
             raise GraphRouteUnavailable("the deployed graph route is not configured") from exc
         raise GraphRouteUnavailable("the graph compiler failed") from exc
     if compiled.get("status") != "ok":
-        return {"status": "refused", "code": compiled.get("code", "")}
+        message = compiled.get("message")
+        reason = {"message": message} if isinstance(message, str) and message else {}
+        return {"status": "refused", "code": compiled.get("code", ""), **reason}
     return {"status": "ok", "query": compiled["query"]}
 
 
@@ -239,9 +252,13 @@ def _evaluate_deployed(files: GraphFiles, request: dict[str, Any], budget_second
         logger.error("graph_route_unavailable", code=UNSUPPORTED_KIND, cause=type(exc).__name__, module=exc.name)
         return {"status": "refused", "code": UNSUPPORTED_KIND, "answerExecutions": 0}
     try:
-        answer = entry.evaluate_graph(
-            *files, request=graph_request(request), executor=_executor(files), budget_seconds=budget_seconds
-        )
+        with graph_timing.phase("engine"):
+            answer = entry.evaluate_graph(
+                *files,
+                request=graph_request(request),
+                executor=graph_timing.timed_engine(_executor(files)),
+                budget_seconds=budget_seconds,
+            )
     except ValueError as exc:  # only a missing or invalid Neptune configuration; any other error is a fault
         if not _is_neptune_config_error(exc):
             raise
@@ -251,7 +268,8 @@ def _evaluate_deployed(files: GraphFiles, request: dict[str, Any], budget_second
         logger.warning(
             "graph_route_refused", stage=answer.get("stage"), code=answer.get("code"), **engine_cause(answer)
         )
-    return to_wire(answer)
+    with graph_timing.phase("decode"):
+        return to_wire(answer)
 
 
 def engine_cause(answer: dict[str, Any]) -> dict[str, object]:

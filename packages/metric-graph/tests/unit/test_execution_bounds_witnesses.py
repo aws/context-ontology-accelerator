@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Witnesses for behaviour that already holds: max_rows is range-checked at source admission and an unusable
 source serves neither profile; invalid_member wins over row_limit on real RDFLib, because the compiled order
-puts a non-IRI member inside LIMIT n+1; a measure-profile predicate outside the source's allowed predicates
-refuses composition predicate_scope with 0 submissions (the twin of a reference case)."""
+puts a non-IRI member inside LIMIT n+1; a measure-profile predicate the source never declared is judged by its
+declarations alone (there is no predicate allowlist): an undeclared fact or value refuses fan_out_refused with 0
+submissions, an undeclared filter predicate is read."""
 
 from __future__ import annotations
 
@@ -30,7 +31,7 @@ BLANK_JAZZ_FAN = (
     '    <https://example.test/schema/strength> "9"^^<http://www.w3.org/2001/XMLSchema#decimal> ;\n'
     '    <https://example.test/schema/category> "direct" . }\n'
 )
-UNTRUSTED = SCHEMA + "untrusted"
+UNDECLARED = SCHEMA + "undeclared"  # in no declaration and on no list
 
 
 def policy(tmp_path: Path, max_rows: object, dataset: Path = DATASET) -> Path:
@@ -81,14 +82,11 @@ def test_a_non_iri_member_beyond_max_rows_refuses_invalid_member(tmp_path: Path)
 @pytest.mark.parametrize(
     "metric",
     [
-        {"aggregate": "SUM", "fact": PLACED, "value": UNTRUSTED, "valueScale": 2},
-        {"aggregate": "COUNT_FACTS", "fact": UNTRUSTED},
-        {"aggregate": "COUNT_FACTS", "fact": PLACED, "filters": [{"predicate": UNTRUSTED, "literal": "x"}]},
-        {"aggregate": "SUM", "fact": PLACED, "value": AMOUNT, "valueScale": 2,
-         "filters": [{"predicate": UNTRUSTED, "iri": SCHEMA + "x"}]},
+        {"aggregate": "SUM", "fact": PLACED, "value": UNDECLARED, "valueScale": 2},
+        {"aggregate": "COUNT_FACTS", "fact": UNDECLARED},
     ],
 )  # fmt: skip
-def test_a_measure_predicate_outside_the_allowed_predicates_refuses_before_submission(
+def test_an_undeclared_measure_fact_or_value_refuses_fan_out_before_submission(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, metric: dict[str, object]
 ) -> None:
     calls: list[object] = []
@@ -98,5 +96,21 @@ def test_a_measure_predicate_outside_the_allowed_predicates_refuses_before_submi
     catalog["measures"]["probe"] = metric  # type: ignore[index]
     paths = write_fixture(tmp_path, measures=catalog)
     result = measure_runtime.execute_measure(*paths, {"segments": [{"segment": "buyers"}], "metrics": ["probe"]})
-    assert (result["status"], result["stage"], result["code"]) == ("refused", "composition", "predicate_scope")
+    assert (result["status"], result["stage"], result["code"]) == ("refused", "composition", "fan_out_refused")
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("metric", "value"),
+    [
+        ({"aggregate": "COUNT_FACTS", "fact": PLACED, "filters": [{"predicate": UNDECLARED, "literal": "x"}]}, 0),
+        ({"aggregate": "SUM", "fact": PLACED, "value": AMOUNT, "valueScale": 2,
+          "filters": [{"predicate": UNDECLARED, "iri": SCHEMA + "x"}]}, None),
+    ],
+)  # fmt: skip
+def test_a_filter_predicate_on_no_allowlist_is_read(tmp_path: Path, metric: dict[str, object], value: object) -> None:
+    catalog = copy.deepcopy(MEASURES)
+    catalog["measures"]["probe"] = metric  # type: ignore[index]
+    paths = write_fixture(tmp_path, measures=catalog)
+    result = measure_runtime.execute_measure(*paths, {"segments": [{"segment": "buyers"}], "metrics": ["probe"]})
+    assert (result["status"], result["value"]) == ("ok", value), result

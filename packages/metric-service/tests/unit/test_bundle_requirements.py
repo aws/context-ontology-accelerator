@@ -15,6 +15,7 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -61,3 +62,15 @@ def test_evaluate_metrics_imports_without_the_shacl_runtime() -> None:
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+def _uv_locked(name: str) -> str:
+    lock = tomllib.loads((REPO / "uv.lock").read_text())
+    versions = {p["version"] for p in lock["package"] if p["name"] == name}
+    assert len(versions) == 1, versions
+    return versions.pop()
+
+
+def test_the_bundle_pins_sqlglot_to_the_locked_version() -> None:
+    pins = re.findall(r"^sqlglot\s*([=<>!~]=?)\s*([\w.]+)\s*$", (PACKAGE / "requirements.txt").read_text(), re.M)
+    assert pins == [("==", _uv_locked("sqlglot"))], pins

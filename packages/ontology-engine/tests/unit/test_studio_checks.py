@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 from unittest.mock import patch
 
 import pytest
@@ -188,7 +189,173 @@ def test_a_failing_dependency_fills_only_its_section(opened, caplog):
 def test_every_section_error_has_a_code():
     """The web app wrote a section's error as the engine's English text in every language."""
     # Every section's error has a code, and so does the structured check's.
-    assert set(checks.ERROR_CODES) == {checks.TABLES_ERROR, checks.METRICS_ERROR, checks.BASE_MAPPING_ERROR}
+    assert set(checks.ERROR_CODES) == {
+        checks.TABLES_ERROR,
+        checks.METRICS_ERROR,
+        checks.BASE_MAPPING_ERROR,
+        checks.RULES_ERROR,
+    }
+
+
+def _rules(aws, *rules: dict) -> None:
+    """The namespace's Governance > Rules, stored as the rules store keeps them; Active unless a rule says otherwise."""
+    stored = [
+        {"rule_id": f"r-{n}", "kind": "value", "source": "user_added", "status": "active", **r}
+        for n, r in enumerate(rules)
+    ]
+    body = json.dumps({"rules": stored})
+    aws.s3.put_object(Bucket=aws.bucket, Key=f"ontologies/{NS}/rules/config.json", Body=body)
+
+
+def _spec(path: str, kind: str = "required", **params: str) -> dict:
+    return {"property_path": path, "property_name": path, "constraint_type": kind, "params": params, "description": ""}
+
+
+_TURTLE_RULE = f"""@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+<{ONTO}VipShape> a sh:NodeShape ; sh:targetClass <{VIP}> ;
+    sh:property [ sh:path <{EMAIL}> ; sh:datatype xsd:string ] .
+"""
+
+
+# A rule that checks two attributes as text; the draft's email is text, its total a decimal.
+_BOTH_AS_TEXT = f"""@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+<{ONTO}TextShape> a sh:NodeShape ; sh:targetClass <{ORDER}> ;
+    sh:property [ sh:path <{TOTAL}> ; sh:datatype xsd:string ] , [ sh:path <{EMAIL}> ; sh:datatype xsd:string ] .
+"""
+
+
+def test_the_rules_section_lists_the_active_rules_that_refer_to_terms_the_draft_removed_or_renamed(opened):
+    """By the version the draft was built on: a rule naming a term that version did not have either, such as a class
+    of another ontology, is not this draft's doing, and neither is a rule that is not Active."""
+    from coa_ontology.studio import changes
+
+    _rules(
+        opened,
+        {"name": "Email required", "class_uri": CUSTOMER, "spec": _spec(EMAIL)},
+        {"name": "Total positive", "class_uri": ORDER, "spec": _spec(TOTAL, "positive")},
+        {"name": "VIP email", "kind": "cross_field", "class_uri": VIP, "turtle": _TURTLE_RULE},
+        {"name": "Off", "status": "disabled", "class_uri": ITEM, "spec": _spec(EMAIL)},
+        {"name": "Elsewhere", "class_uri": "https://example.org/other#Thing", "spec": _spec(EMAIL)},
+    )
+    read = checks.storage.require_version_file
+    with patch.object(checks.storage, "require_version_file", side_effect=read) as spy:
+        unchanged = checks.checks(NS, "p-1")["rules"]
+    # A draft removes or renames only terms of its own IRI space: another ontology's class needs no older version.
+    assert [c.args[2] for c in spy.call_args_list if c.args[2] == "ontology.ttl"] == []
+    assert unchanged == {
+        "active": 4,
+        "removed": {"count": 0, "rules": []},
+        "renamed": {"count": 0, "rules": []},
+        "datatypes": {"count": 0, "rules": []},
+        "error": None,
+    }
+    ops = [{"op": "delete_property", "iri": EMAIL}, {"op": "change_iri", "iri": ORDER, "newIri": f"{ONTO}Purchase"}]
+    changes.apply_change_set(NS, "p-1", ops, 0, author="a")
+    rules = checks.checks(NS, "p-1")["rules"]
+    email = {"iri": EMAIL, "label": "email"}
+    assert rules["removed"] == {
+        "count": 3,
+        "rules": [
+            {"ruleId": "r-4", "name": "Elsewhere", "terms": [email]},
+            {"ruleId": "r-0", "name": "Email required", "terms": [email]},
+            {"ruleId": "r-2", "name": "VIP email", "terms": [email]},
+        ],
+    }
+    assert rules["renamed"] == {
+        "count": 1,
+        "rules": [{"ruleId": "r-1", "name": "Total positive", "terms": [{"iri": ORDER, "newIri": f"{ONTO}Purchase"}]}],
+    }
+    assert rules["datatypes"] == {"count": 0, "rules": []} and rules["error"] is None
+
+
+def test_the_rules_section_reads_the_property_a_rule_hops_through_and_the_properties_it_compares(opened):
+    """A cross-node rule names the property it hops through in its spec, and a SHACL rule names the properties it
+    compares a value with: removing them stops the rule as removing its own property does."""
+    from coa_ontology.studio import changes
+
+    hop = _spec(TOTAL, "cross_field", other_property=EMAIL, operator="lessThan", other_subject_path=PLACED_BY)
+    compared = f"""@prefix sh: <http://www.w3.org/ns/shacl#> .
+<{ONTO}TotalShape> a sh:NodeShape ; sh:targetClass <{ORDER}> ;
+    sh:property [ sh:path <{TOTAL}> ; sh:lessThan <{PLACED_BY}> ] .
+"""
+    _rules(
+        opened,
+        {"name": "Hop", "kind": "cross_field", "class_uri": ORDER, "spec": hop},
+        {"name": "Compared", "class_uri": ORDER, "turtle": compared},
+    )
+    changes.apply_change_set(NS, "p-1", [{"op": "delete_property", "iri": PLACED_BY}], 0, author="a")
+    placed_by = {"iri": PLACED_BY, "label": "placed by"}
+    assert checks.checks(NS, "p-1")["rules"]["removed"] == {
+        "count": 2,
+        "rules": [
+            {"ruleId": "r-1", "name": "Compared", "terms": [placed_by]},
+            {"ruleId": "r-0", "name": "Hop", "terms": [placed_by]},
+        ],
+    }
+
+
+def test_the_rules_section_lists_a_rule_that_checks_a_datatype_other_than_its_attribute_s_range(opened):
+    _rules(
+        opened,
+        {
+            "name": "Total is an integer",
+            "class_uri": ORDER,
+            "spec": _spec(TOTAL, "datatype", xsd_type=str(XSD.integer)),
+        },
+        {"name": "Total is a decimal", "class_uri": ORDER, "spec": _spec(TOTAL, "datatype", xsd_type=str(XSD.decimal))},
+        {"name": "VIP email", "kind": "cross_field", "class_uri": VIP, "turtle": _TURTLE_RULE},
+        {"name": "Both as text", "class_uri": ORDER, "turtle": _BOTH_AS_TEXT},
+    )
+    text = str(XSD.string)
+    assert checks.checks(NS, "p-1")["rules"]["datatypes"] == {
+        "count": 2,
+        "rules": [
+            {
+                "ruleId": "r-3",
+                "name": "Both as text",
+                "attributes": [
+                    {"iri": TOTAL, "label": "total", "datatype": text, "range": str(XSD.decimal)},
+                ],
+            },
+            {
+                "ruleId": "r-0",
+                "name": "Total is an integer",
+                "attributes": [
+                    {"iri": TOTAL, "label": "total", "datatype": str(XSD.integer), "range": str(XSD.decimal)}
+                ],
+            },
+        ],
+    }
+
+
+def test_rules_that_cannot_be_read_fill_only_the_rules_section(opened, caplog):
+    opened.s3.put_object(Bucket=opened.bucket, Key=f"ontologies/{NS}/rules/config.json", Body="{not json")
+    result = checks.checks(NS, "p-1")
+    assert result["rules"] == {"error": checks.RULES_ERROR, "errorCode": "RULES_UNCHECKED"}
+    assert result["data"]["tables"]["error"] is None
+
+
+def test_a_rule_whose_own_shacl_does_not_parse_is_left_out_and_the_others_are_still_listed(opened, caplog):
+    """One rule a user wrote badly does not stop the section: it is left out with a warning, as publishing it
+    reports, and still counts as Active."""
+    from coa_ontology.studio import changes
+
+    _rules(
+        opened,
+        {"name": "Broken", "kind": "cross_field", "class_uri": CUSTOMER, "turtle": "@prefix sh: <"},
+        {"name": "Email required", "class_uri": CUSTOMER, "spec": _spec(EMAIL)},
+    )
+    changes.apply_change_set(NS, "p-1", [{"op": "delete_property", "iri": EMAIL}], 0, author="a")
+    with caplog.at_level("WARNING"):
+        rules = checks.checks(NS, "p-1")["rules"]
+    assert (rules["error"], rules["active"]) == (None, 2)
+    assert rules["removed"] == {
+        "count": 1,
+        "rules": [{"ruleId": "r-1", "name": "Email required", "terms": [{"iri": EMAIL, "label": "email"}]}],
+    }
+    assert any("rule r-0 could not be read" in r.getMessage() for r in caplog.records)
 
 
 def test_a_draft_without_a_mapping_skips_the_table_check(opened):

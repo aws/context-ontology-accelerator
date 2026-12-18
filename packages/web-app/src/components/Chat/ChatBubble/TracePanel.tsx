@@ -19,6 +19,9 @@ import {
   countText,
   getShaclSummary,
   groupLineText,
+  ruleLineText,
+  rulesHeadingText,
+  type ShaclSummary,
 } from "@components/Chat/shacl-summary";
 import {
   HIDDEN_UNLESS_DENIED,
@@ -104,7 +107,12 @@ function TraceStepRow({
   const [expanded, setExpanded] = useState(false);
   const warnings = step.conformanceWarnings ?? [];
   const hasWarnings = warnings.length > 0;
-  const hasDetail = Boolean(step.detail || step.toolUsed || hasWarnings);
+  const summary =
+    step.step === "shacl_validate" ? getShaclSummary([step]) : null;
+  const hasRules = summary && summary.ran && summary.rules.length > 0;
+  const hasDetail = Boolean(
+    step.detail || step.message || step.toolUsed || hasWarnings || hasRules,
+  );
   const durationLabel =
     step.wallMs != null
       ? t("{duration}ms wall", { duration: step.wallMs })
@@ -117,7 +125,7 @@ function TraceStepRow({
     : mapTraceStatus(step.status);
   // localizeTraceStep resolves the curated SHACL display label (via
   // STEP_DISPLAY_NAMES) for SHACL steps and the i18n label for all others.
-  const label = localizeTraceStep(t, step.step);
+  const label = localizeTraceStep(t, step.step, step.status);
 
   return (
     <div>
@@ -156,12 +164,12 @@ function TraceStepRow({
               {t("Tool: {tool}", { tool: step.toolUsed })}
             </Box>
           )}
-          {step.detail && (
-            <pre className="trace-step-code">
-              {formatStepDetail(step.step, step.detail, t)}
-            </pre>
+          {(step.detail || step.message) && (
+            <pre className="trace-step-code">{formatStepDetail(step, t)}</pre>
           )}
-          {hasWarnings && <ConformanceWarnings step={step} />}
+          {summary && (hasWarnings || hasRules) && (
+            <ConformanceWarnings summary={summary} />
+          )}
         </div>
       )}
       {childSteps.length > 0 && (
@@ -177,7 +185,7 @@ function TraceStepRow({
                   ├
                 </Box>
                 <StatusIndicator type={mapTraceStatus(child.status)}>
-                  {localizeTraceStep(t, child.step)}
+                  {localizeTraceStep(t, child.step, child.status)}
                 </StatusIndicator>
                 <Badge color="grey">
                   {t("{duration}ms", { duration: child.durationMs })}
@@ -208,33 +216,66 @@ function TraceStepRow({
  * is capped) and matches the full TraceDetail page. Informational — rows were
  * still returned to the user.
  */
-function ConformanceWarnings({ step }: { step: TraceStep }) {
+function ConformanceWarnings({ summary }: { summary: ShaclSummary }) {
   const { t } = useAppI18n();
   const MAX_SHOWN = 6;
-  const summary = getShaclSummary([step]);
-  if (!summary) return null;
+  const MAX_RULES = 6;
   const shown = summary.groups.slice(0, MAX_SHOWN);
   const hidden = summary.groups.length - shown.length;
+  const hasWarnings = summary.groups.length > 0;
+  const rules = summary.rules.slice(0, MAX_RULES);
+  const rulesTotal = summary.rulesTotal;
+  const hasRules = summary.ran && rules.length > 0;
+
+  if (!hasWarnings && !hasRules) return null;
+
   return (
     <Box padding={{ top: "xxs" }}>
-      <Box fontSize="body-s" color="text-status-warning" fontWeight="bold">
-        {summary.unit === "instance"
-          ? t("Rule warnings (informational — the answer was still returned):")
-          : t("Rule warnings (informational — rows were still returned):")}
-      </Box>
-      <ul className="shacl-warning-list">
-        {shown.map((g, i) => (
-          <li key={`${g.label}-${g.component}-${i}`}>
-            <Box variant="span" fontSize="body-s">
-              {groupLineText(g, summary.unit, t)}
+      {hasWarnings && (
+        <>
+          <Box fontSize="body-s" color="text-status-warning" fontWeight="bold">
+            {summary.unit === "instance"
+              ? t(
+                  "Rule warnings (informational — the answer was still returned):",
+                )
+              : t("Rule warnings (informational — rows were still returned):")}
+          </Box>
+          <ul className="shacl-warning-list">
+            {shown.map((g, i) => (
+              <li key={`${g.label}-${g.component}-${i}`}>
+                <Box variant="span" fontSize="body-s">
+                  {groupLineText(g, summary.unit, t)}
+                </Box>
+              </li>
+            ))}
+          </ul>
+          {hidden > 0 && (
+            <Box fontSize="body-s" color="text-body-secondary">
+              +{countText(hidden, "more rule group", t)}
             </Box>
-          </li>
-        ))}
-      </ul>
-      {hidden > 0 && (
-        <Box fontSize="body-s" color="text-body-secondary">
-          +{countText(hidden, "more rule group", t)}
-        </Box>
+          )}
+        </>
+      )}
+      {hasRules && (
+        <>
+          <Box
+            fontSize="body-s"
+            color="text-body-secondary"
+            fontWeight="bold"
+            margin={{ top: hasWarnings ? "xs" : undefined }}
+          >
+            {rulesHeadingText(rules.length, rulesTotal, t)}
+          </Box>
+          <ul className="shacl-warning-list">
+            {rules.map((rule, i) => (
+              <li key={`${rule.name}-${i}`}>
+                <Box variant="span" fontSize="body-s">
+                  {ruleLineText(rule, summary.unit, summary.groups, t)}
+                </Box>
+              </li>
+            ))}
+          </ul>
+        </>
       )}
     </Box>
   );

@@ -26,6 +26,8 @@ const TEST_CONTEXT = {
   "aws:cdk:bundling-stacks": [],
 };
 
+const TEST_ONTOLOGY_ENDPOINT = "http://ontology-engine.example.internal:8001";
+
 describe("NamespaceStack", () => {
   let template: Template;
 
@@ -48,12 +50,44 @@ describe("NamespaceStack", () => {
 
     template = Template.fromStack(
       new NamespaceStack(app, "TestNamespace", {
+        ontologyEngineEndpoint: TEST_ONTOLOGY_ENDPOINT,
         vpc,
         lambdaSecurityGroup,
         rolesTable,
         resourceRoleMappingsTable: rrmTable,
       }),
     );
+  });
+
+  it.each(["namespace-api", "ns-deletion-ontology"])(
+    "wires the configured ontology endpoint to %s",
+    (name) => {
+      template.hasResourceProperties("AWS::Lambda::Function", {
+        FunctionName: `${DEFAULT_RESOURCE_PREFIX}-${DEFAULT_ENV}-${name}`,
+        Environment: {
+          Variables: { ONTOLOGY_ENGINE_ENDPOINT: TEST_ONTOLOGY_ENDPOINT },
+        },
+      });
+    },
+  );
+
+  it("lets the namespace API stop the deletion pipeline's executions only", () => {
+    const stop = Object.values(template.findResources("AWS::IAM::Policy"))
+      .flatMap((p: any) => p.Properties.PolicyDocument.Statement)
+      .filter((s: any) => [s.Action].flat().includes("states:StopExecution"));
+    expect(stop).toHaveLength(1);
+    expect([stop[0].Action].flat()).toEqual(["states:StopExecution"]);
+    const resource = JSON.stringify(stop[0].Resource);
+    expect(resource).toContain(":execution:");
+    const machines = Object.entries(
+      template.findResources("AWS::StepFunctions::StateMachine"),
+    ).filter(([, r]: [string, any]) =>
+      JSON.stringify(r.Properties.StateMachineName).includes(
+        "namespace-deletion-pipeline",
+      ),
+    );
+    expect(machines).toHaveLength(1);
+    expect(resource).toContain(`{"Ref":"${machines[0][0]}"}`);
   });
 
   describe("CoaTableMetadata form and CoaRelationalTable asset type", () => {
@@ -118,6 +152,7 @@ describe("NamespaceStack", () => {
     });
     const tpl = Template.fromStack(
       new NamespaceStack(app, id, {
+        ontologyEngineEndpoint: TEST_ONTOLOGY_ENDPOINT,
         vpc,
         lambdaSecurityGroup,
         rolesTable,
@@ -559,6 +594,7 @@ describe("NamespaceStack", () => {
     });
     const mfaTemplate = Template.fromStack(
       new NamespaceStack(app, "TestNamespaceMfa", {
+        ontologyEngineEndpoint: TEST_ONTOLOGY_ENDPOINT,
         vpc,
         lambdaSecurityGroup,
         rolesTable,
@@ -814,6 +850,7 @@ describe("NamespaceStack", () => {
       });
       vkgTemplate = Template.fromStack(
         new NamespaceStack(app, "TestNamespaceVkg", {
+          ontologyEngineEndpoint: TEST_ONTOLOGY_ENDPOINT,
           vpc,
           lambdaSecurityGroup,
           rolesTable,
@@ -888,6 +925,7 @@ describe("NamespaceStack with a long resource_prefix", () => {
       });
     const template = Template.fromStack(
       new NamespaceStack(app, "TestNamespaceLongPrefix", {
+        ontologyEngineEndpoint: TEST_ONTOLOGY_ENDPOINT,
         vpc,
         lambdaSecurityGroup,
         rolesTable: table("Roles"),

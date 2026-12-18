@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+from coa_ontology.validation.job_slots import JobSlots
 from coa_ontology.validation.routers import validate as vr
 from coa_ontology.validation.schemas import (
     JobResponse,
@@ -17,7 +18,8 @@ from coa_ontology.validation.schemas import (
     ValidationRequest,
     ValidationTier,
 )
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
 
 pytestmark = pytest.mark.unit
 
@@ -32,9 +34,12 @@ ex:hasParty a owl:ObjectProperty ; rdfs:domain ex:Agreement ; rdfs:range ex:Part
 
 
 @pytest.fixture(autouse=True)
-def _clean_state():
+def _clean_state(monkeypatch: pytest.MonkeyPatch):
     vr._jobs.clear()
     vr._job_namespaces.clear()
+    # The concurrency pool is module state; give every test a fresh one so a
+    # test that patches ``Thread`` (and so never releases) cannot leak slots.
+    monkeypatch.setattr(vr, "_job_slots", JobSlots(vr.MAX_CONCURRENT_VALIDATION_JOBS))
     yield
     vr._jobs.clear()
     vr._job_namespaces.clear()
@@ -276,3 +281,172 @@ def test_start_validation_registers_job_and_starts_thread() -> None:
     assert vr._job_namespaces[resp.job_id] == "ns1"
     mock_thread.assert_called_once()
     mock_thread.return_value.start.assert_called_once()
+
+
+# ── tier de-duplication ──────────────────────────────────────────────
+
+
+def test_validation_request_repeated_tiers_are_deduped_in_order() -> None:
+    body = ValidationRequest(
+        ontology_id="ont-1",
+        tiers=[ValidationTier.tier3_review] * 50 + [ValidationTier.tier1_blocking, ValidationTier.tier3_review],
+    )
+    assert body.tiers == [ValidationTier.tier3_review, ValidationTier.tier1_blocking]
+
+
+def test_validation_request_default_tiers_unchanged() -> None:
+    assert ValidationRequest(ontology_id="ont-1").tiers == list(ValidationTier)
+
+
+def test_validation_request_many_distinct_junk_tiers_rejected() -> None:
+    """De-duplication runs on raw input before type validation; its early exit
+    keeps a huge list of distinct junk from costing quadratic time, and
+    ``max_length`` still rejects it."""
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="at most 3"):
+        ValidationRequest(ontology_id="ont-1", tiers=[f"junk-{i}" for i in range(50_000)])
+
+
+def test_dedupe_preserving_order_stops_one_past_its_limit() -> None:
+    from coa_ontology.validation.schemas import dedupe_preserving_order
+
+    assert dedupe_preserving_order(list(range(1000)), limit=3) == [0, 1, 2, 3]
+    assert dedupe_preserving_order([1, 1, 2, 2, 1], limit=3) == [1, 2]
+    assert dedupe_preserving_order([1, 1, 2]) == [1, 2]
+    assert dedupe_preserving_order("not-a-list") == "not-a-list"  # type: ignore[arg-type]
+
+
+def test_run_validation_repeated_tiers_run_each_validator_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``model_construct`` skips the schema, so this proves the worker's own guard."""
+    vr._jobs["j1"] = _job()
+    counting = MagicMock()
+    counting.validate.return_value = []
+    monkeypatch.setattr(vr, "_VALIDATORS", {ValidationTier.tier2_scoring: [counting]})
+    body = ValidationRequest.model_construct(
+        ontology_id="ont-1",
+        ontology_turtle=_TURTLE,
+        tiers=[ValidationTier.tier2_scoring] * 7,
+        shacl_shapes_turtle=None,
+        competency_questions=None,
+    )
+
+    with patch.object(vr, "dynamo_store") as mock_ds:
+        mock_ds.get_async_job.return_value = None
+        vr._run_validation("j1", body, namespace="ns1", config={"ontology_catalog_url": "http://oc"})
+
+    assert counting.validate.call_count == 1
+    report = vr._jobs["j1"].report
+    assert report is not None
+    assert report.tiers_run == [ValidationTier.tier2_scoring]
+
+
+# ── bounded concurrency ──────────────────────────────────────────────
+
+
+def _request() -> MagicMock:
+    request = MagicMock()
+    request.app.state.config = {"ontology_catalog_url": "http://oc"}
+    return request
+
+
+def _inline_thread(target, args, daemon):
+    """``Thread`` stand-in whose ``start()`` runs the target synchronously."""
+    return MagicMock(start=lambda: target(*args))
+
+
+def test_start_validation_over_limit_returns_429_with_retry_after() -> None:
+    """Workers that never finish hold every slot; the next request is refused
+    immediately (not queued) and leaves no job row behind."""
+    body = ValidationRequest(ontology_id="ont-1", ontology_turtle=_TURTLE)
+    with (
+        patch.object(vr, "dynamo_store") as mock_ds,
+        patch.object(vr, "Thread"),
+    ):
+        mock_ds.get_async_job.return_value = None
+        for _ in range(vr.MAX_CONCURRENT_VALIDATION_JOBS):
+            vr.start_validation(body, _request(), namespace="ns1")
+        assert len(vr._jobs) == vr.MAX_CONCURRENT_VALIDATION_JOBS
+
+        with pytest.raises(HTTPException) as exc:
+            vr.start_validation(body, _request(), namespace="ns1")
+
+    assert exc.value.status_code == 429
+    assert exc.value.headers == {"Retry-After": str(vr.RETRY_AFTER_SECONDS)}
+    assert len(vr._jobs) == vr.MAX_CONCURRENT_VALIDATION_JOBS
+
+
+def test_start_validation_429_reaches_the_http_response() -> None:
+    """The header survives FastAPI's HTTPException handling on the real route."""
+    app = FastAPI()
+    app.state.config = {"ontology_catalog_url": "http://oc"}
+    app.include_router(vr.router, prefix="/validate")
+    payload = {"ontology_id": "ont-1", "ontology_turtle": _TURTLE}
+
+    with (
+        patch.object(vr, "dynamo_store") as mock_ds,
+        patch.object(vr, "Thread"),
+    ):
+        mock_ds.get_async_job.return_value = None
+        http = TestClient(app)
+        statuses = [
+            http.post("/validate/", params={"namespace": "ns1"}, json=payload).status_code
+            for _ in range(vr.MAX_CONCURRENT_VALIDATION_JOBS)
+        ]
+        shed = http.post("/validate/", params={"namespace": "ns1"}, json=payload)
+
+    assert statuses == [202] * vr.MAX_CONCURRENT_VALIDATION_JOBS
+    assert shed.status_code == 429
+    assert shed.headers["retry-after"] == str(vr.RETRY_AFTER_SECONDS)
+
+
+def test_start_validation_failed_job_returns_its_slot() -> None:
+    """A job that ends FAILED (unparseable Turtle) still frees its slot, so more
+    requests than the limit are all accepted when each finishes first."""
+    body = ValidationRequest(ontology_id="ont-1", ontology_turtle="this is not turtle {")
+    with (
+        patch.object(vr, "dynamo_store") as mock_ds,
+        patch.object(vr, "Thread", side_effect=_inline_thread),
+    ):
+        mock_ds.get_async_job.return_value = None
+        for _ in range(vr.MAX_CONCURRENT_VALIDATION_JOBS + 2):
+            vr.start_validation(body, _request(), namespace="ns1")
+
+    assert len(vr._jobs) == vr.MAX_CONCURRENT_VALIDATION_JOBS + 2
+    assert {job.status for job in vr._jobs.values()} == {JobStatus.FAILED}
+
+
+def test_run_validation_guarded_releases_slot_when_worker_raises() -> None:
+    """Even an exception that escapes ``_run_validation`` returns the slot."""
+    body = ValidationRequest(ontology_id="ont-1", ontology_turtle=_TURTLE)
+    slots = JobSlots(1)
+    assert slots.try_acquire("j1")  # as start_validation does
+
+    def crash(*_args) -> None:
+        # The slot is held while the job runs, so the cap bounds the work.
+        assert slots.in_use() == 1
+        raise RuntimeError("worker crashed")
+
+    with (
+        patch.object(vr, "_run_validation", side_effect=crash),
+        pytest.raises(RuntimeError, match="worker crashed"),
+    ):
+        vr._run_validation_guarded(slots, "j1", body, "ns1", {})
+
+    assert slots.in_use() == 0
+
+
+def test_start_validation_thread_start_failure_returns_its_slot() -> None:
+    body = ValidationRequest(ontology_id="ont-1", ontology_turtle=_TURTLE)
+    failing = MagicMock()
+    failing.return_value.start.side_effect = RuntimeError("can't start new thread")
+    with (
+        patch.object(vr, "dynamo_store") as mock_ds,
+        patch.object(vr, "Thread", failing),
+    ):
+        mock_ds.get_async_job.return_value = None
+        for _ in range(vr.MAX_CONCURRENT_VALIDATION_JOBS + 1):
+            with pytest.raises(RuntimeError):
+                vr.start_validation(body, _request(), namespace="ns1")
+
+    assert vr._job_slots.in_use() == 0

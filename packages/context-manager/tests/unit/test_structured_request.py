@@ -15,13 +15,31 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from coa_common.constants import METRIC_SERVICE_LAMBDA_ARN_ENV
 from coa_serve import structured_request
+from coa_serve.exceptions import DataSourceUnavailableError
+from coa_serve.metric_lambda_client import LambdaEvaluateMetricsClient
 from coa_serve.models import ConfidenceScore, InvokeResponse, QueryResult, TraceStep
 from coa_serve.schema_visibility import FULL_VISIBILITY
+
+from .metric_route_stub import BUDGET_HEADER, FUNCTION, route_client
 
 pytestmark = pytest.mark.unit
 
 API = "https://api.example.test/prod/"
+
+
+class _AllowAll:
+    """A readMetric check that allows (the Cedar decision is covered in test_metric_lambda_transport)."""
+
+    def can_read_metrics(self, namespace, profile):
+        return True
+
+    def schema_flags(self, namespace, profile):
+        return {}
+
+
+_ALLOW = _AllowAll()
 FIXTURE = json.loads((Path(__file__).parents[1] / "fixtures/structured_request/route_replies.json").read_text())
 REPLIES = FIXTURE["replies"]
 TOKEN = "Bearer eyJ.caller.token"
@@ -29,7 +47,7 @@ CONTEXT = SimpleNamespace(request_headers={"Authorization": TOKEN})
 
 # The body the Playground sends today (use-playground-chat-sse.ts sendQuery), unchanged by structured requests.
 OLD_PLAYGROUND_BODY = {
-    "query": "How many households have a YouTube affinity above 0.8?",
+    "query": "How many housemates have a YouTube affinity above 0.8?",
     "namespace": "55b0d5f3-72aa-4c02-850f-901ccb2140b0",
     "requestId": "req-old",
     "options": {"mode": "standard"},
@@ -110,7 +128,8 @@ def serve(monkeypatch):
     monkeypatch.setattr(main_mod, "_session_metadata", None)
     monkeypatch.setattr(main_mod, "_sources_registry", None)
     monkeypatch.setattr(main_mod, "_structured_client", None)
-    monkeypatch.setenv(structured_request.API_URL_ENV, API)
+    monkeypatch.setenv(METRIC_SERVICE_LAMBDA_ARN_ENV, FUNCTION)
+    monkeypatch.setenv("ALLOW_BODY_IDENTITY", "true")  # the bodies here name no token identity
     with (
         patch("coa_serve.main._ensure_initialized", new_callable=AsyncMock),
         patch("coa_serve.main._authorize_namespace_access", new_callable=AsyncMock, return_value=(None, None)),
@@ -122,7 +141,7 @@ def _route(monkeypatch, name: str | None = None, status: int = 200, body: object
     import coa_serve.main as main_mod
 
     route = _Route(status, REPLIES[name]["body"] if name else body)
-    client = structured_request.EvaluateMetricsClient(API, transport=httpx.MockTransport(route))
+    client = route_client(route, API)
     monkeypatch.setattr(main_mod, "_structured_client", client)
     return route
 
@@ -147,6 +166,8 @@ class TestClientsFirst:
         assert str(sent.url) == f"{API}namespaces/{OLD_PLAYGROUND_BODY['namespace']}/evaluate-metrics"
         assert sent.headers["authorization"] == TOKEN
         assert json.loads(sent.content) == REPLIES["sql_single"]["call"]
+        # The budget serve gives the function: the request's remaining time, under the route cap (130 s).
+        assert 100_000 < int(sent.headers[BUDGET_HEADER]) <= 130_000
         assert result["tier"] == 1
         assert result["resultRows"] == [{"member_count": 9}]
 
@@ -192,10 +213,10 @@ class TestAnswerShape:
         _route(monkeypatch, name)
         result = _done(await _collect(_structured_body(name)))
         assert result["resultRows"] == [
-            {"households.dma": "Hill Country", "member_count": 1},
-            {"households.dma": "Lakeside", "member_count": 2},
-            {"households.dma": "Metro East", "member_count": 1},
-            {"households.dma": "Metro West", "member_count": 2},
+            {"housemates.dma": "Hill Country", "member_count": 1},
+            {"housemates.dma": "Lakeside", "member_count": 2},
+            {"housemates.dma": "Metro East", "member_count": 1},
+            {"housemates.dma": "Metro West", "member_count": 2},
         ]
 
     async def test_compiled_query_is_withheld_without_the_opt_in(self, monkeypatch):
@@ -242,9 +263,9 @@ class TestFailures:
 
     @pytest.mark.parametrize("member", [None, ["not", "an", "object"]], ids=["object", "not-an-object"])
     async def test_without_a_route_the_member_is_ignored_and_the_tiers_answer(self, serve, member, monkeypatch):
-        """With no EvaluateMetrics route configured (the default), a body carrying structuredRequest is answered as
+        """With no metric API function configured (the default), a body carrying structuredRequest is answered as
         one without it: the member is not read, so neither a 503 nor a 400 comes back."""
-        monkeypatch.delenv(structured_request.API_URL_ENV, raising=False)
+        monkeypatch.delenv(METRIC_SERVICE_LAMBDA_ARN_ENV, raising=False)
         route = _route(monkeypatch, "sql_single")
         extra = {} if member is None else {"structuredRequest": member}
         body = _structured_body("sql_single", **extra)
@@ -316,7 +337,7 @@ class TestQualifiersPassThrough:
             namespace="ns", call=reply["call"], answer=reply["body"], trace=TraceCollector(), include_sql=True
         )
         assert result.tier == 1
-        assert result.result_rows[0] == {"households.dma": "Hill Country", "member_count": 1}
+        assert result.result_rows[0] == {"housemates.dma": "Hill Country", "member_count": 1}
         assert result.query_used == reply["body"]["query"]
 
 
@@ -335,27 +356,22 @@ class TestQueryLanguageNeverRaises:
         assert result["queryUsed"] == body["query"]
 
 
-class TestRouteUrl:
-    """m3: only an https API Gateway execute-api URL is accepted; anything else fails closed."""
+class TestMetricFunction:
+    """Only a Lambda function name or ARN is accepted as the metric API; anything else fails closed."""
 
     @pytest.mark.parametrize(
-        "url",
-        [
-            "http://abc123def4.execute-api.us-west-2.amazonaws.com/prod/",
-            "https://example.test/prod/",
-            "https://abc123def4.execute-api.us-west-2.amazonaws.com.example.test/prod/",
-        ],
+        "function",
+        ["https://example.test/function", "arn:aws:lambda:us-west-2:123:function:x", "name with space", "a" * 65],
     )
-    def test_other_urls_fail_closed(self, url, monkeypatch):
-        monkeypatch.setenv(structured_request.API_URL_ENV, url)
+    def test_other_values_fail_closed(self, function, monkeypatch):
+        monkeypatch.setenv(METRIC_SERVICE_LAMBDA_ARN_ENV, function)
         with pytest.raises(structured_request.StructuredRequestsUnavailableError):
-            structured_request.client_from_env()
+            structured_request.client_from_env(_ALLOW)
 
-    def test_the_coa_dev_stage_url_is_accepted(self, monkeypatch):
-        monkeypatch.setenv(
-            structured_request.API_URL_ENV, "https://abc123def4.execute-api.us-west-2.amazonaws.com/prod/"
-        )
-        assert isinstance(structured_request.client_from_env(), structured_request.EvaluateMetricsClient)
+    @pytest.mark.parametrize("function", [FUNCTION, "coa-dev-metric-api"])
+    def test_a_function_arn_or_name_is_accepted(self, function, monkeypatch):
+        monkeypatch.setenv(METRIC_SERVICE_LAMBDA_ARN_ENV, function)
+        assert isinstance(structured_request.client_from_env(_ALLOW), LambdaEvaluateMetricsClient)
 
 
 class TestANonEntitledCallerGetsNoArtifacts:
@@ -381,20 +397,21 @@ class TestANonEntitledCallerGetsNoArtifacts:
 
 
 @pytest.mark.parametrize("preview", [False, True])
-@pytest.mark.parametrize(("setting", "remaining", "expected"), [("29", 90, 30), ("60", 90, 61), ("60", 12, 12)])
-async def test_governed_hop_uses_configured_and_remaining_budget(monkeypatch, preview, setting, remaining, expected):
+@pytest.mark.parametrize(("cap", "remaining", "expected"), [("130", 400, 130), ("130", 90, 90), ("60", 90, 60)])
+async def test_governed_hop_uses_the_route_cap_and_the_remaining_budget(monkeypatch, preview, cap, remaining, expected):
     from coa_serve.models import InvokeRequest
 
-    monkeypatch.setenv("QUERY_INTEGRATION_TIMEOUT_S", setting)
-    route = _Route(200, REPLIES["sql_single"]["body"])
-    client = structured_request.EvaluateMetricsClient(API, httpx.MockTransport(route))
+    monkeypatch.setenv(structured_request.ROUTE_SECONDS_ENV, cap)
+    route = _Route(503, {"message": "down"})  # the answer is not the subject: what the route was sent is
+    client = route_client(route, API)
     request = InvokeRequest(query="count", namespace="demo", options={"execute": not preview})
     call = REPLIES["sql_single"]["call"]
-    await structured_request.resolve(client, request, call, TOKEN, timeout_s=remaining)
+    with pytest.raises(DataSourceUnavailableError):
+        await structured_request.resolve(client, request, call, TOKEN, timeout_s=remaining)
     (sent,) = route.requests
-    assert sent.extensions["timeout"]["read"] == expected
     assert sent.headers["Authorization"] == TOKEN
-    if expected < int(setting):
-        assert sent.headers["X-Coa-Query-Budget-Ms"] == str(remaining * 1000)
-        if not preview:
-            assert json.loads(sent.content)["timeoutMs"] == remaining * 1000
+    if preview:
+        assert BUDGET_HEADER not in sent.headers  # CompileMetrics executes nothing and declares no timeoutMs
+        assert sent.url.path.endswith("/evaluate-metrics/compile")
+    else:
+        assert sent.headers[BUDGET_HEADER] == str(expected * 1000)

@@ -11,7 +11,10 @@ import json
 from pathlib import Path
 
 import pytest
+import structlog
 from coa_serve import routing_metrics
+from coa_serve.deadline import Deadline
+from coa_serve.exceptions import QueryRejectedError
 from coa_serve.router.task import SubQuestion, TaskPlan
 
 from tests.unit import test_orchestrator_routing as routing
@@ -210,8 +213,6 @@ class TestOrchestratorEmission:
         assert [c[3]["Outcome"] for c in _named(emitted, "RoutedRequests")] == ["client-error"]
 
     async def test_a_part_cut_off_at_the_deadline_leaves_its_routing_record(self, emitted, monkeypatch):
-        from coa_serve.deadline import Deadline
-
         classifier = routing._RoutingLLM(
             default=routing._COMPOUND_STRUCTURED_KNOWLEDGE,
             by_question={
@@ -238,6 +239,93 @@ class TestOrchestratorEmission:
         # Routed records and latency records line up per part.
         part_latency = [c for c in _named(emitted, "RoutedRequestLatency") if c[3]["Scope"] == "part"]
         assert len(part_latency) == len(parts)
+
+    @pytest.mark.parametrize("held", ["question", "parts"])
+    async def test_a_part_cut_off_before_its_plan_leaves_its_routing_record(self, emitted, held):
+        # Holding the question's classification spends the deadline before the parts
+        # start (timeout 0); holding the parts' classifications cuts them off mid-routing.
+        deadline = Deadline(budget_s=0.05)
+
+        class _OutlastingClassifier(routing._RoutingLLM):
+            async def converse(self, prompt, *, guard_content=None, **kw):
+                if self.calls == 0 and held == "question":
+                    while deadline.remaining_s() > 0:
+                        await asyncio.sleep(0.01)
+                elif self.calls > 0 and held == "parts":
+                    await asyncio.Event().wait()
+                return await super().converse(prompt, guard_content=guard_content, **kw)
+
+        classifier = _OutlastingClassifier(
+            default=routing._COMPOUND_STRUCTURED_KNOWLEDGE,
+            by_question={
+                "revenue": '{"tiers": ["structured"], "operation": "lookup"}',
+                "policy": '{"tiers": ["knowledge"], "operation": "lookup"}',
+            },
+        )
+        env = routing._build(
+            classifier_llm=classifier,
+            composition=routing._composition(structured=True, unstructured=True),
+            strategy_result=routing._strategy_result(rows=[{"region": "West"}], confidence=0.85),
+        )
+        with structlog.testing.capture_logs() as logs:
+            await env.orch.resolve(routing._request("net revenue and travel policy?"), deadline=deadline)
+        parts = [c[3] for c in _named(emitted, "RoutedRequests") if c[3]["Scope"] == "part"]
+        assert [(p["PlanType"], p["Outcome"]) for p in parts] == [("none", "cancelled"), ("none", "cancelled")]
+        part_latency = [c[3] for c in _named(emitted, "RoutedRequestLatency") if c[3]["Scope"] == "part"]
+        assert part_latency == [{"PlanType": "none", "Scope": "part"}] * 2
+        cut = [r for r in routing._route_logs(logs) if r["outcome"] == "cancelled"]
+        assert [(r["plan_type"], r["error_kind"]) for r in cut] == [(None, None), (None, None)]
+        if held == "question":  # cut off in the namespace lookup, before routing started
+            route_ms = [c[1] for c in _named(emitted, "RouteLatency") if c[3]["Scope"] == "part"]
+            assert route_ms == [0.0, 0.0]
+
+    async def test_a_request_cancelled_while_routing_leaves_one_request_record(self, emitted):
+        started = asyncio.Event()
+
+        class _HeldClassifier(routing._RoutingLLM):
+            async def converse(self, prompt, *, guard_content=None, **kw):
+                started.set()
+                await asyncio.Event().wait()
+
+        env = routing._build(
+            classifier_llm=_HeldClassifier(),
+            composition=routing._composition(structured=True, unstructured=True),
+        )
+        with structlog.testing.capture_logs() as logs:
+            task = asyncio.ensure_future(env.orch.resolve(routing._request("net revenue and travel policy?")))
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        routed = [c[3] for c in _named(emitted, "RoutedRequests")]
+        assert routed == [{"PlanType": "none", "Outcome": "cancelled", "Scope": "request"}]
+        latency = [c[3] for c in _named(emitted, "RoutedRequestLatency")]
+        assert latency == [{"PlanType": "none", "Scope": "request"}]
+        assert routing._route_log(logs)["outcome"] == "cancelled"
+
+    async def test_a_request_the_preflight_rejects_leaves_its_routing_record(self, emitted):
+        env = routing._build(verdict='{"tiers": ["structured"]}', system_preflight=routing._GibberishPreflight())
+        with structlog.testing.capture_logs() as logs, pytest.raises(QueryRejectedError):
+            await env.orch.resolve(routing._request())
+        routed = [c[3] for c in _named(emitted, "RoutedRequests")]
+        assert routed == [{"PlanType": "none", "Outcome": "client-error", "Scope": "request"}]
+        assert [c[3] for c in _named(emitted, "RoutedRequestLatency")] == [{"PlanType": "none", "Scope": "request"}]
+        log = routing._route_log(logs)
+        assert (log["outcome"], log["error_kind"]) == ("client-error", "QueryRejectedError")
+
+    async def test_a_request_whose_namespace_lookup_raises_leaves_its_routing_record(self, emitted):
+        env = routing._build(verdict='{"tiers": ["structured"]}')
+
+        async def broken(_namespace):
+            raise RuntimeError("lookup down")
+
+        env.orch._composition_for = broken
+        with pytest.raises(RuntimeError):
+            await env.orch.resolve(routing._request())
+        routed = [c[3] for c in _named(emitted, "RoutedRequests")]
+        assert routed == [{"PlanType": "none", "Outcome": "exception", "Scope": "request"}]
+        latency = [c for c in _named(emitted, "RouteLatency")]
+        assert [(c[1], c[3]) for c in latency] == [(0.0, {"PlanType": "none", "Scope": "request"})]
 
 
 _ORCHESTRATOR = Path(routing_metrics.__file__).with_name("orchestrator.py")

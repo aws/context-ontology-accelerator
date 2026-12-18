@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The checks on the deployed route's security paths each refuse on their own.
 
-SourceBound refuses a query issued for the catalog's graph with another predicate scope, and anything that is not an
-issued query; recheck re-runs the firewall even on an issued query whose seal holds, so a query the firewall would now
+SourceBound refuses a query issued for another graph than the catalog's, and anything that is not an issued query;
+recheck re-runs the firewall even on an issued query whose seal holds, so a query the firewall would now
 refuse is never sent.
 """
 
@@ -23,7 +23,8 @@ AFFINITY = Path(__file__).resolve().parents[1] / "fixtures" / "affinity" / "prot
 GRAPH = "https://example.test/affinity/graph"
 SCHEMA = "https://example.test/affinity/schema/"
 SELECT = f"SELECT ?member WHERE {{ GRAPH <{GRAPH}> {{ ?member <{SCHEMA}dma> ?d . }} }}"
-UNTRUSTED = f"SELECT ?member WHERE {{ GRAPH <{GRAPH}> {{ ?member <{SCHEMA}secret> ?d . }} }}"
+OTHER_GRAPH = "https://example.test/affinity/other-graph"
+UNTRUSTED = f"SELECT ?member WHERE {{ GRAPH <{OTHER_GRAPH}> {{ ?member <{SCHEMA}dma> ?d . }} }}"
 
 
 class Recording:
@@ -42,11 +43,11 @@ def source() -> Source:
     return load_sources(AFFINITY / "sources.json")["affinity"]
 
 
-def test_a_query_issued_for_the_same_graph_with_wider_predicates_is_never_sent(source: Source) -> None:
-    wider = source.model_copy(update={"predicates": (*source.predicates, f"{SCHEMA}secret")})
+def test_a_query_issued_for_another_graph_of_the_source_is_never_sent(source: Source) -> None:
+    other = source.model_copy(update={"graph": OTHER_GRAPH})
     engine = Recording()
     with pytest.raises(AdmissionError) as error:
-        SourceBound(engine, source).select(guarded(SELECT, wider), 5.0)
+        SourceBound(engine, source).select(guarded(UNTRUSTED, other), 5.0)
     assert (error.value.payload.stage, error.value.payload.code) == ("guard", "graph_scope")
     assert engine.sent == []
 
@@ -73,4 +74,4 @@ def test_recheck_runs_the_firewall_on_an_issued_query_whose_seal_holds(
         issued = guarded(UNTRUSTED, source)  # the seal holds: the text is exactly what was issued
     with pytest.raises(AdmissionError) as error:
         recheck(issued)
-    assert (error.value.payload.stage, error.value.payload.code) == ("guard", "predicate_scope")
+    assert (error.value.payload.stage, error.value.payload.code) == ("guard", "graph_scope")

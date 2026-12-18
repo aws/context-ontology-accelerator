@@ -30,7 +30,7 @@ from coa_serve.exceptions import (
 )
 from coa_serve.model_validation import ModelOverrideRefusedError
 from coa_serve.models import InvokeRequest
-from coa_serve.orchestrator import Orchestrator
+from coa_serve.orchestrator import Orchestrator, _TierAttempts
 from coa_serve.preflight import (
     RejectionCode,
     SystemPreflight,
@@ -49,7 +49,9 @@ from coa_serve.router import (
 )
 from coa_serve.router.types import Tier
 from coa_serve.step_ids import StepId
+from coa_serve.tier1.graph.route import GraphOutcome
 from coa_serve.tier1.metric_resolver import MetricMatch
+from coa_serve.tier1.metric_types import GRAPH_MATCH_SOURCE
 from coa_serve.tier2.strategy import StrategyOption, StrategyResult, StructuredQueryTier
 from coa_serve.tier3.knowledge_retriever import Tier3Result
 from coa_serve.trace import TraceCollector
@@ -1329,6 +1331,102 @@ async def test_routed_metric_decline_records_the_bypass_in_the_trace():
     assert step.detail["governedDefinitionForwarded"] is True
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tier", "residual", "match_source", "withheld"),
+    [
+        ("metric", "last quarter", "name", frozenset({"m1"})),
+        ("structured", "", "name", frozenset()),
+        # Fragment and graph declines carry joined ids or segments, not one metric.
+        ("metric", "last quarter", "fragment", frozenset()),
+        ("metric", "last quarter", GRAPH_MATCH_SOURCE, frozenset()),
+    ],
+)
+async def test_deep_reasoning_after_a_qualifier_decline_withholds_the_declined_metric(
+    tier, residual, match_source, withheld
+):
+    # Tier 1 declined "last quarter" and Tier 2 found no rows: deep reasoning must not
+    # answer with the metric run over its whole period. A structured plan that finds
+    # no rows escalates with nothing withheld.
+    match = MetricMatch(
+        found=True,
+        match_count=1,
+        metric_id="m1",
+        metric_name="revenue",
+        match_source=match_source,
+        matched_text="revenue",
+        residual=residual,
+        sql_template="SELECT sum(amount) AS total FROM orders",
+        columns=["total"],
+        data_source_id="ds-orders",
+    )
+    env = _build(
+        verdict=f'{{"tiers": ["{tier}"], "operation": "aggregate"}}',
+        metric_resolver=_FakeMetricResolver(match_result=match),
+        strategy_result=_strategy_result(rows=[], confidence=0.1),
+    )
+    resp = await env.orch.resolve(_request(f"revenue {residual}".strip()))
+    assert resp.result.synthesized_answer == "deep answer"
+    assert env.agentic.resolve.await_args.kwargs["withheld_metrics"] == withheld
+
+
+def _declined_revenue_match() -> MetricMatch:
+    return MetricMatch(
+        found=True,
+        match_count=1,
+        metric_id="m1",
+        metric_name="revenue",
+        match_source="name",
+        matched_text="revenue",
+        residual="last quarter",
+        sql_template="SELECT sum(amount) AS total FROM orders",
+        columns=["total"],
+        data_source_id="ds-orders",
+    )
+
+
+@pytest.mark.asyncio
+async def test_deep_reasoning_after_tier_2_raises_still_withholds_the_declined_metric():
+    # Tier 1 declined "last quarter", then Tier 2 raised: the execution-error fallback's
+    # deep reasoning must keep the decline, as the empty-answer fallback does.
+    env = _build(
+        verdict='{"tiers": ["metric"], "operation": "aggregate"}',
+        metric_resolver=_FakeMetricResolver(match_result=_declined_revenue_match()),
+    )
+    # A strategy's own error is caught inside the tier, so the tier itself raises here.
+    env.orch._structured_query_tier.resolve = AsyncMock(side_effect=RuntimeError("warehouse down"))
+    env.knowledge.resolve = AsyncMock(side_effect=RuntimeError("no index"))  # nothing left but deep reasoning
+    with structlog.testing.capture_logs() as logs:
+        resp = await env.orch.resolve(_request("revenue last quarter"))
+    assert _route_log(logs)["outcome"] == "execution-error-fallback"
+    assert resp.result.synthesized_answer == "deep answer"
+    assert env.agentic.resolve.await_args.kwargs["withheld_metrics"] == frozenset({"m1"})
+
+
+@pytest.mark.asyncio
+async def test_the_execution_error_fallback_to_relevant_documents_keeps_the_withheld_metrics():
+    # The fallback's other deep-reasoning call, taken when the document search found a
+    # relevant document (the test above takes the one after the remaining tiers).
+    env = _build()
+    attempts = _TierAttempts(tiers=[Tier.METRIC, Tier.STRUCTURED], withheld_metrics=frozenset({"m1"}))
+    await env.orch._execution_error_fallback(
+        Tier.METRIC,
+        _request("revenue last quarter"),
+        "revenue last quarter",
+        TraceCollector(),
+        composition=_composition(),
+        embedding=None,
+        model_id=None,
+        on_token=None,
+        conversation_history=None,
+        deadline=None,
+        documents_relevant=True,
+        error=RuntimeError("warehouse down"),
+        attempts=attempts,
+    )
+    assert env.agentic.resolve.await_args.kwargs["withheld_metrics"] == frozenset({"m1"})
+
+
 # ── Confident-empty and empty-answer fallback ─────────────────────────────────
 
 
@@ -2089,6 +2187,169 @@ def test_a_graph_only_namespace_allows_metric_plans_when_graph_tier1_is_configur
     assert Tier.METRIC in env.orch._composition_allowed_tiers(graph_only)
 
 
+_GRAPH_ONLY = SourceComposition(
+    has_structured_source=True,
+    has_unstructured_source=False,
+    structured_backends=frozenset({StructuredBackend.RDF_SPARQL}),
+)
+
+
+def _graph_tier1_answers(env, answers: bool) -> list[str]:
+    """Stand graph Tier 1 in for the Tier-1 routes: an answer (tier 1) or a decline; returns the questions read."""
+    read: list[str] = []
+
+    async def routes(request, gating, *_args, **_kwargs):
+        read.append(request.query)
+        assert not gating.skip_tier1
+        if not answers:
+            return None, None, None, None
+        return env.orch._empty_result_response(TraceCollector(), tier=1), None, None, None
+
+    env.orch._graph_tier1 = object()
+    env.orch._run_tier1_routes = routes
+    return read
+
+
+@pytest.mark.asyncio
+async def test_graph_tier1_runs_first_on_a_graph_namespace_for_a_structured_plan():
+    # A segments-only graph namespace has no governed SQL metric, so the router planned Tier 2
+    # and graph Tier 1 never ran: "How many households have YouTube above 0.8?" got no count.
+    env = _build(verdict='{"tiers": ["structured"], "operation": "lookup"}', composition=_GRAPH_ONLY)
+    read = _graph_tier1_answers(env, answers=True)
+    resp = await env.orch.resolve(_request("How many households have YouTube above 0.8?"))
+    assert read == ["How many households have YouTube above 0.8?"]
+    assert resp.result.tier == 1
+
+
+_GRAPH_AND_DOCUMENTS = SourceComposition(
+    has_structured_source=True,
+    has_unstructured_source=True,
+    structured_backends=frozenset({StructuredBackend.RDF_SPARQL}),
+)
+
+
+@pytest.mark.parametrize(
+    "tiers, plan",
+    [('["knowledge"]', "single_tier"), ('["structured"], "complex": true', "agentic")],
+    ids=["knowledge", "agentic"],
+)
+@pytest.mark.asyncio
+async def test_graph_tier1_never_preempts_a_knowledge_or_deep_reasoning_plan(tiers, plan):
+    env = _build(verdict='{"tiers": ' + tiers + ', "operation": "lookup"}', composition=_GRAPH_AND_DOCUMENTS)
+    read = _graph_tier1_answers(env, answers=True)
+    with structlog.testing.capture_logs() as logs:
+        await env.orch.resolve(_request("How many households have YouTube above 0.8?"))
+    assert read == []
+    assert _route_logs(logs)[0]["plan_type"] == plan
+
+
+@pytest.mark.asyncio
+async def test_graph_tier1_does_not_run_first_on_a_namespace_without_a_graph_source():
+    sql_only = SourceComposition(
+        has_structured_source=True,
+        has_unstructured_source=False,
+        structured_backends=frozenset({StructuredBackend.SQL}),
+    )
+    env = _build(
+        verdict='{"tiers": ["structured"], "operation": "lookup"}',
+        composition=sql_only,
+        strategy_result=_strategy_result(rows=[{"n": "3"}], confidence=0.85),
+    )
+    read = _graph_tier1_answers(env, answers=True)
+    await env.orch.resolve(_request("How many households have YouTube above 0.8?"))
+    assert read == []
+
+
+@pytest.mark.asyncio
+async def test_graph_tier1_does_not_run_first_for_a_compound_part():
+    compound = (
+        '{"tiers": ["structured"], "operation": "lookup", "relation": "independent", '
+        '"parts": [{"text": "households with YouTube", "tiers": ["structured"]}, '
+        '{"text": "households with Netflix", "tiers": ["structured"]}]}'
+    )
+    env = _build(
+        verdict=compound,
+        composition=_GRAPH_ONLY,
+        strategy_result=_strategy_result(rows=[{"n": "3"}], confidence=0.85),
+    )
+    read = _graph_tier1_answers(env, answers=True)
+    await env.orch.resolve(_request("How many households have YouTube, and how many have Netflix?"))
+    assert read == []
+
+
+class _GraphTier1:
+    """A graph Tier 1 that answers every question it reads, and records it."""
+
+    def __init__(self, env) -> None:
+        self.env, self.read = env, []
+
+    async def resolve(self, request, *_args, **_kwargs):
+        self.read.append(request.query)
+        return GraphOutcome(response=self.env.orch._empty_result_response(TraceCollector(), tier=1))
+
+
+@pytest.mark.asyncio
+async def test_graph_tier1_runs_first_without_governed_tier1_wired():
+    # With no governed Tier 1, the graph route stands in for it; the graph-first pass must reach it.
+    env = _build(verdict='{"tiers": ["structured"], "operation": "lookup"}', composition=_GRAPH_ONLY)
+    graph = _GraphTier1(env)
+    env.orch._governed_tier1, env.orch._graph_tier1 = None, graph
+    env.orch.guard_unvalidated_answer = AsyncMock(side_effect=lambda response, *_args: response)
+    resp = await env.orch.resolve(_request("How many households have YouTube above 0.8?"))
+    assert graph.read == ["How many households have YouTube above 0.8?"]
+    assert resp.result.tier == 1
+
+
+@pytest.mark.asyncio
+async def test_a_metric_plan_on_a_graph_namespace_reads_tier1_once():
+    env = _build(verdict='{"tiers": ["metric"], "operation": "lookup"}', composition=_GRAPH_ONLY)
+    read = _graph_tier1_answers(env, answers=False)
+    await env.orch.resolve(_request("How many households have YouTube above 0.8?"))
+    assert read == ["How many households have YouTube above 0.8?"]
+
+
+@pytest.mark.asyncio
+async def test_without_graph_tier1_a_graph_namespace_runs_only_its_plan():
+    env = _build(verdict='{"tiers": ["structured"], "operation": "lookup"}', composition=_GRAPH_ONLY)
+    read = _graph_tier1_answers(env, answers=True)
+    env.orch._graph_tier1 = None
+    await env.orch.resolve(_request("How many households have YouTube above 0.8?"))
+    assert read == []
+
+
+@pytest.mark.asyncio
+async def test_graph_tier1_first_never_preempts_a_clarification_or_its_reply():
+    clarify = (
+        '{"ambiguous": true, "tiers": ["structured"], "clarification": {"question": "which households?", '
+        '"options": [{"label": "a", "query": "households with YouTube above 0.8"}, '
+        '{"label": "b", "query": "households with Netflix above 0.8"}]}}'
+    )
+    env = _build(verdict=clarify, composition=_GRAPH_ONLY)
+    read = _graph_tier1_answers(env, answers=True)
+    resp = await env.orch.resolve(_request("How many streaming households?"))
+    assert read == []
+    assert resp.result.clarification is not None
+    opted = await env.orch.resolve(_request("How many streaming households?", options={"allowClarification": False}))
+    assert read == []
+    assert opted.result.clarification is None
+
+
+@pytest.mark.asyncio
+async def test_a_question_graph_tier1_declines_still_runs_the_plan():
+    env = _build(
+        verdict='{"tiers": ["structured"], "operation": "lookup"}',
+        composition=_GRAPH_ONLY,
+        strategy_result=_strategy_result(rows=[{"n": "3"}], confidence=0.85),
+    )
+    read = _graph_tier1_answers(env, answers=False)
+    trace = TraceCollector()
+    resp = await env.orch.resolve(_request("Which genres are related to sports?"), trace=trace)
+    assert read[:1] == ["Which genres are related to sports?"]
+    assert resp.result.tier != 1
+    declined = [s.detail for s in trace.steps if s.status == "as_asked_declined"]
+    assert declined == [{"asAsked": True, "reason": "graph_first"}]
+
+
 @pytest.mark.asyncio
 async def test_a_routed_knowledge_plan_gets_the_metric_catalog_like_the_cascade():
     env = _build(
@@ -2472,6 +2733,133 @@ async def test_a_follow_up_in_a_session_runs_as_the_rewritten_question():
     resp = await env.orch.resolve(_request("and in 1997?"), conversation_history=history)
     assert asked == [rewritten]
     assert resp.result.tier == 2
+
+
+class _AnswersOnly(_FakeMetricResolver):
+    """A Tier-1 resolver that matches one question, word for word, and declines every other."""
+
+    def __init__(self, question: str, match: MetricMatch) -> None:
+        super().__init__(match_result=match)
+        self._question = question
+
+    async def match(self, _query, _namespace, _permitted=None, *, compose_fragments=False) -> MetricMatch:  # noqa: ARG002
+        self.match_queries.append(_query)
+        return self._match if _query == self._question else MetricMatch(found=False)
+
+
+_BIG_SPENDERS = MetricMatch(
+    found=True,
+    metric_name="big_spenders",
+    match_count=1,
+    sql_template="SELECT COUNT(*) AS n FROM customers",
+    columns=["n"],
+    data_source_id="ds-shop",
+)
+
+
+@pytest.mark.parametrize("tiers", ['["metric"]', '["structured"]', '["knowledge"]'])
+@pytest.mark.asyncio
+async def test_a_question_tier1_answers_as_asked_is_not_rewritten_from_history(tiers):
+    # "Big spenders in Denver?" stands alone. The classifier, reading the earlier turn,
+    # rewrote it to "...who spent more than 500?" and Tier 1 answered that: 0, not 4.
+    asked = "Big spenders in Denver?"
+    verdict = (
+        '{"tiers": '
+        + tiers
+        + ', "operation": "lookup", "resolved_query": "Big spenders in Denver who spent more than 500?"}'
+    )
+    resolver = _AnswersOnly(asked, _BIG_SPENDERS)
+    env = _build(verdict=verdict, metric_resolver=resolver, executor_rows=[{"n": 4}])
+    history = [{"role": "user", "content": "Big spenders in Seattle who spent more than 500?"}]
+    resp = await env.orch.resolve(_request(asked), conversation_history=history)
+    assert resolver.match_queries[0] == asked
+    assert resp.result.tier == 1
+    assert not (resp.result.synthesized_answer or "").startswith("Answered as:")
+
+
+@pytest.mark.parametrize(
+    "asked",
+    [
+        "and big spenders?",
+        "What about big spenders?",
+        "How about big spenders?",
+        "Big spenders too?",
+        "Same with big spenders?",
+        "Only big spenders?",
+        "Big spenders as well.",
+        "Also big spenders?",
+        "Same for big spenders?",
+        "Big spenders instead?",
+        "Big spenders too!",
+        "Same thing for big spenders?",
+        "And what about big spenders?",
+        "And how about big spenders?",
+        "And the ones who spent over 500?",
+        "Also those whose total is over 500?",
+        "And also what about big spenders?",
+        "And the ones you know who left?",
+        "And the top 3 who spent most?",
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_follow_up_cue_keeps_the_rewrite_even_when_tier1_matches_as_asked(asked):
+    # "and big spenders?" after a Denver question means big spenders in Denver; Tier 1 would
+    # match the bare words and drop the city.
+    rewritten = "How many big spenders in Denver?"
+    verdict = '{"tiers": ["metric"], "operation": "lookup", "resolved_query": "' + rewritten + '"}'
+    resolver = _AnswersOnly(asked, _BIG_SPENDERS)
+    env = _build(verdict=verdict, metric_resolver=resolver, executor_rows=[{"n": 4}])
+    history = [{"role": "user", "content": "How many customers in Denver spent more than 500?"}]
+    await env.orch.resolve(_request(asked), conversation_history=history)
+    assert asked not in resolver.match_queries
+    assert rewritten in resolver.match_queries
+
+
+@pytest.mark.parametrize(
+    "asked",
+    [
+        "So how many big spenders in Denver?",
+        "Now how many big spenders in Denver?",
+        "How many big spenders are there then?",
+        "Only customers in Denver spent over 500, how many?",
+        "Also, how many customers in Denver spent more than 500?",
+        "How many big spenders were returned instead?",
+        "Which big spenders are in Denver as well?",
+        "How many big spenders and orders in Denver?",
+        "And, which big spenders are in Denver?",
+        "Also customers in Denver, who spent over 500?",
+        "And tell me which customers spent most?",
+        "And also show me who spent over 500?",
+        "Also list which customers spent most?",
+        "And show who ordered?",
+        "And count which customers?",
+        "And for which customers?",
+        "And by whom?",
+        "Do you know who spent over 500 too?",
+        "And customers who ordered what?",
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_complete_question_with_a_conversational_word_still_answers_as_asked(asked):
+    verdict = '{"tiers": ["metric"], "operation": "lookup", "resolved_query": "Big spenders in Denver over 500?"}'
+    resolver = _AnswersOnly(asked, _BIG_SPENDERS)
+    env = _build(verdict=verdict, metric_resolver=resolver, executor_rows=[{"n": 4}])
+    history = [{"role": "user", "content": "Big spenders in Seattle over 500?"}]
+    await env.orch.resolve(_request(asked), conversation_history=history)
+    assert resolver.match_queries[0] == asked
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_tier1_cannot_answer_as_asked_still_runs_rewritten():
+    rewritten = "Big spenders in Denver?"
+    verdict = '{"tiers": ["metric"], "operation": "lookup", "resolved_query": "' + rewritten + '"}'
+    resolver = _AnswersOnly(rewritten, _BIG_SPENDERS)
+    env = _build(verdict=verdict, metric_resolver=resolver, executor_rows=[{"n": 4}])
+    history = [{"role": "user", "content": "Big spenders in Seattle?"}]
+    resp = await env.orch.resolve(_request("and in Denver?"), conversation_history=history)
+    assert rewritten in resolver.match_queries
+    assert resp.result.tier == 1
+    assert (resp.result.synthesized_answer or "").startswith("Answered as:")
 
 
 @pytest.mark.asyncio

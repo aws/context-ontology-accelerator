@@ -72,7 +72,7 @@ def test_a_full_caller_and_a_pre_flag_request_get_the_catalog_as_stored() -> Non
 
 def test_withholding_keeps_what_binding_reads_and_drops_each_language_by_its_right() -> None:
     view = {
-        "entities": [{"entityId": "E", "name": "household", "dimensions": ["dma"]}],
+        "entities": [{"entityId": "E", "name": "housemate", "dimensions": ["dma"]}],
         "segments": [
             {"segmentId": "g", "name": "affinity", "scope": {"entityId": "E"}, "parameters": [], "presets": {},
              "body": {"sparql": {"pattern": "?m <urn:x:watches> ?app"}}},
@@ -80,9 +80,9 @@ def test_withholding_keeps_what_binding_reads_and_drops_each_language_by_its_rig
              "body": {"sql": {"predicate": {"all": []}}}},
         ],
         "metrics": [
-            {"metricId": "a", "name": "count", "measure": {"agg": "COUNT", "field": "household.id"}},
+            {"metricId": "a", "name": "count", "measure": {"agg": "COUNT", "field": "housemate.id"}},
             {"metricId": "q", "name": "graphq", "measure": {"sparqlStatement": {"query": "SELECT ?x WHERE {?x ?p ?o}"}},
-             "ontologyConcepts": ["urn:x:Household"]},
+             "ontologyConcepts": ["urn:x:Housemate"]},
             {"metricId": "f", "name": "frag", "dataset": "customers",
              "measure": {"fragment": {"spec": {"member_key": "c.id"}, "sourceTable": "customers",
                                       "dataSourceId": "S1"}}},
@@ -104,12 +104,41 @@ def test_withholding_keeps_what_binding_reads_and_drops_each_language_by_its_rig
     blind = withhold_catalog_schema(view, SchemaVisibility(source=False, ontology=False), graph)
     assert blind["metrics"][3]["measure"] == {"agg": "SUM"}
     ontology_only = withhold_catalog_schema(view, SchemaVisibility(source=False, ontology=True), graph)
-    assert ontology_only["metrics"][0]["measure"] == {"agg": "COUNT", "field": "household.id"}
+    assert ontology_only["metrics"][0]["measure"] == {"agg": "COUNT", "field": "housemate.id"}
     assert ontology_only["metrics"][3]["measure"] == {"agg": "SUM"}
     assert blind["metrics"][2]["measure"] == {"bodyKind": "sql"} and "dataset" not in blind["metrics"][2]
     assert blind["segments"][1]["scope"] == {} and blind["metricFilterFields"] == view["metricFilterFields"]
     assert blind["entities"] == view["entities"]
     assert withhold_catalog_schema(view, SchemaVisibility(source=True, ontology=True), graph) == view
+
+
+def test_withholding_drops_the_listed_datasets_relationships_and_identities_by_their_language() -> None:
+    sql_key = {"kind": "SQL_KEY", "dataset": "customers", "key": ["id"]}
+    rdf = {"kind": "RDF_IRI", "class": "urn:x:Housemate", "memberVariable": "member"}
+    view = {
+        "entities": [{"entityId": "C", "name": "customer", "identity": sql_key},
+                     {"entityId": "H", "name": "housemate", "identity": rdf}],
+        "datasets": [{"name": "customers", "source": {"dataSourceId": "S1", "table": "db.customers"}},
+                     {"name": "orders", "source": {"dataSourceId": "S1", "table": "db.orders"}},
+                     {"name": "housemates", "source": {"dataSourceId": "G1", "graphClass": "urn:x:Housemate"}},
+                     {"name": "apps", "source": {"dataSourceId": "G1", "graphClass": "urn:x:App"}}],
+        "relationships": [{"name": "orders_to_customers", "from": "orders", "to": "customers"},
+                          {"name": "watches", "from": "housemates", "to": "apps", "graph": {"predicate": "urn:x:w"}}],
+        "segments": [],
+        "metrics": [],
+    }  # fmt: skip
+    source_only = withhold_catalog_schema(view, SchemaVisibility(source=True, ontology=False))
+    assert [d["name"] for d in source_only["datasets"]] == ["customers", "orders"]
+    assert [r["name"] for r in source_only["relationships"]] == ["orders_to_customers"]
+    assert [("identity" in e) for e in source_only["entities"]] == [True, False]
+    ontology_only = withhold_catalog_schema(view, SchemaVisibility(source=False, ontology=True))
+    assert [d["name"] for d in ontology_only["datasets"]] == ["housemates", "apps"]
+    assert [r["name"] for r in ontology_only["relationships"]] == ["watches"]
+    assert [("identity" in e) for e in ontology_only["entities"]] == [False, True]
+    blind = withhold_catalog_schema(view, SchemaVisibility(source=False, ontology=False))
+    assert blind["datasets"] == [] and blind["relationships"] == []
+    assert [e["name"] for e in blind["entities"]] == ["customer", "housemate"]
+    assert not any("identity" in e for e in blind["entities"])
 
 
 @pytest.mark.parametrize(

@@ -17,7 +17,8 @@ import { solutionStackDescription } from "../solution";
  * stack that uses the VPC must share it (CDK refuses cross-stack references
  * between an environment-agnostic stack and a concrete one), so all stacks get
  * the account and region the CDK CLI resolved from the credentials. Without
- * `vpc_id` stacks stay environment-agnostic.
+ * `vpc_id` stacks stay environment-agnostic unless the application composition
+ * supplies its internal deployment-region context.
  */
 function importedVpcEnv(scope: Construct): cdk.Environment | undefined {
   if (!scope.node.tryGetContext("vpc_id")) {
@@ -34,6 +35,17 @@ function importedVpcEnv(scope: Construct): cdk.Environment | undefined {
     );
   }
   return { account, region };
+}
+
+function deploymentEnv(scope: Construct): cdk.Environment | undefined {
+  const imported = importedVpcEnv(scope);
+  if (imported) {
+    return imported;
+  }
+  const region = scope.node.tryGetContext("@coa/deploymentRegion");
+  return typeof region === "string" && region
+    ? { account: process.env.CDK_DEFAULT_ACCOUNT, region }
+    : undefined;
 }
 
 /**
@@ -74,7 +86,7 @@ export class SCLStack extends cdk.Stack {
       ...props,
       // AWS Solutions counts stack launches by the `(SO0376)` description prefix.
       description: props?.description ?? solutionStackDescription(id),
-      env: props?.env ?? importedVpcEnv(scope),
+      env: props?.env ?? deploymentEnv(scope),
     });
 
     const { envName, projectTag } = resolveContext(this.node);

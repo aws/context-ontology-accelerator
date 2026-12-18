@@ -258,6 +258,50 @@ class TestAdmissionControl:
 
     @patch.object(index, "sqs_client")
     @patch.object(index, "sfn_client")
+    def test_full_capacity_deferral_keeps_the_ontology_guide(self, mock_sfn, mock_sqs, semaphore_table):
+        # The deferred copy is already flattened, so its next delivery has no nested guide to read.
+        body = {
+            **_VALID_BODY,
+            "extraction_config": {"ontology_guide": {"ontology_s3_uri": "ns1/raw/u1/o.ttl", "authority": "strict"}},
+        }
+        semaphore_table.update_item.side_effect = self._conditional_failure()
+        semaphore_table.get_item.return_value = {"Item": {DOC_INGESTION_ACTIVE_EXECUTIONS_ATTR: {"other-1", "other-2"}}}
+
+        index.handler(_make_event(_make_record(body, "original-message")), None)
+
+        mock_sfn.start_execution.assert_not_called()
+        deferred_body = json.loads(mock_sqs.send_message.call_args.kwargs["MessageBody"])
+        assert deferred_body["extraction_config"]["ontology_s3_uri"] == "ns1/raw/u1/o.ttl"
+        assert deferred_body["extraction_config"]["ontology_authority"] == "strict"
+
+        semaphore_table.reset_mock()
+        semaphore_table.update_item.side_effect = None
+        index.handler(_make_event(_make_record(deferred_body, "deferred-message")), None)
+
+        ec = json.loads(mock_sfn.start_execution.call_args.kwargs["input"])["extraction_config"]
+        assert ec["ontology_s3_uri"] == "ns1/raw/u1/o.ttl"
+        assert ec["ontology_authority"] == "strict"
+        assert "ontology_guide" not in ec
+
+    @patch.object(index, "sqs_client")
+    @patch.object(index, "sfn_client")
+    def test_full_capacity_deferral_of_unguided_message_stays_unguided(self, mock_sfn, mock_sqs, semaphore_table):
+        semaphore_table.update_item.side_effect = self._conditional_failure()
+        semaphore_table.get_item.return_value = {"Item": {DOC_INGESTION_ACTIVE_EXECUTIONS_ATTR: {"other-1", "other-2"}}}
+
+        index.handler(_make_event(_make_record(_VALID_BODY, "original-message")), None)
+        deferred_body = json.loads(mock_sqs.send_message.call_args.kwargs["MessageBody"])
+
+        semaphore_table.reset_mock()
+        semaphore_table.update_item.side_effect = None
+        index.handler(_make_event(_make_record(deferred_body, "deferred-message")), None)
+
+        ec = json.loads(mock_sfn.start_execution.call_args.kwargs["input"])["extraction_config"]
+        assert ec["ontology_s3_uri"] == ""
+        assert ec["ontology_authority"] == ""
+
+    @patch.object(index, "sqs_client")
+    @patch.object(index, "sfn_client")
     def test_held_slot_retries_start_instead_of_deferring(
         self,
         mock_sfn,

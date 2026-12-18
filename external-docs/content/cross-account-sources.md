@@ -442,7 +442,8 @@ explicit owner-side grants above.
 
 **Cross-account JDBC**
 
-- [ ] Private network path established; DB SG opens engine port to `{prefix}-connector-sg`
+- [ ] Private network path established; DB SG opens engine port to `{prefix}-lambda-sg`, `{prefix}-connector-sg` **and the serve runtime group** (see [Cross-Network Connectivity](cross-network-connectivity.md#3-open-the-database-security-group))
+- [ ] Serve runtime group has egress to the DB's CIDR (`jdbc_peer_cidrs` / `jdbc_tgw_cidrs`) — otherwise scans pass and metric queries time out
 - [ ] Secret resource policy grants `{prefix}-sources-db-connector` + `{prefix}-federated-catalog-role` + the serve runtime role (`/{prefix}/{envName}/serve/runtime-role-arn` in SSM)
 - [ ] KMS key policy grants `kms:Decrypt` to those three roles (CMK-encrypted secrets only)
 - [ ] Source registered with owner-account `credentialSecretArn`

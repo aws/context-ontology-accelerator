@@ -45,12 +45,12 @@ def _youtube(segment: str, score: float) -> dict:
 @pytest.mark.parametrize(
     ("question", "name", "score"),
     [
-        pytest.param("How many households have revenue_2024 for YouTube?", "revenue_2024", 0.5, id="exact_name"),
-        pytest.param(f"How many households have {_UAT_NAME} for YouTube?", _UAT_NAME, 0.5, id="exact_uat_name"),
+        pytest.param("How many housemates have revenue_2024 for YouTube?", "revenue_2024", 0.5, id="exact_name"),
+        pytest.param(f"How many housemates have {_UAT_NAME} for YouTube?", _UAT_NAME, 0.5, id="exact_uat_name"),
         # the UAT's own question: its 'for' is filler, as 'with' is
         pytest.param(f"How many {_UAT_NAME} for YouTube above 0.8?", _UAT_NAME, 0.8, id="uat_name_and_threshold"),
         pytest.param(
-            "How many households have revenue_2024 YouTube above 10?", "revenue_2024", 10.0, id="name_and_threshold"
+            "How many housemates have revenue_2024 YouTube above 10?", "revenue_2024", 10.0, id="name_and_threshold"
         ),
     ],
 )
@@ -63,10 +63,10 @@ def test_a_name_with_a_number_binds(question, name, score):
 @pytest.mark.parametrize(
     "question",
     [
-        "How many households 5",
-        "How many households have YouTube above 0.8 2024?",
-        "How many households have 2024 YouTube above 0.8?",
-        "How many households have revenue_2025 YouTube above 0.8?",
+        "How many housemates 5",
+        "How many housemates have YouTube above 0.8 2024?",
+        "How many housemates have 2024 YouTube above 0.8?",
+        "How many housemates have revenue_2025 YouTube above 0.8?",
     ],
 )
 def test_a_stray_number_still_declines(question):
@@ -78,7 +78,7 @@ def test_a_stray_number_still_declines(question):
 def test_a_hidden_segments_number_is_not_a_name_word():
     # a segment the caller may not evaluate lends no words: its name declines as a name nobody saved does
     visible = frozenset(s.name for s in CATALOG.segments) - {"appAffinity"}
-    question = "How many households have revenue_2024 YouTube above 0.8?"
+    question = "How many housemates have revenue_2024 YouTube above 0.8?"
     hidden = _bind(question, "revenue_2024", evaluable=visible)
     missing = _bind(question, "unrelated", evaluable=visible)
     assert isinstance(hidden, GraphDecline), hidden
