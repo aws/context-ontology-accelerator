@@ -1119,6 +1119,55 @@ class TestExecutionToolErrorMapping:
         assert result.structuredContent["result"]["result"] == {"resultRows": []}
 
 
+# What bedrock-agentcore 1.18.1 sends when an exception escapes serve's entrypoint: no statusCode,
+# and the exception's own text in "error".
+_SDK_STREAM_ERROR = {
+    "error": "An error occurred (AccessDeniedException) when calling the ListEvents operation: "
+    "arn:aws:bedrock-agentcore:us-east-1:111122223333:memory/m-x",
+    "error_type": "ClientError",
+    "message": "An error occurred during streaming",
+}
+
+
+@pytest.mark.unit
+class TestQueryToolSdkStreamError:
+    """A successful answer has no statusCode either, so the SDK event's shape tells the two apart."""
+
+    @staticmethod
+    def _serve_answers(monkeypatch, answer: dict) -> list[dict]:
+        async def resolved(*args, **kwargs):
+            return server.CallerIdentity("alice", None, ["sales"], ["viewer"], {}), {"namespace": "sales"}
+
+        class FakeCm:
+            async def invoke(self, payload, bearer_token, *, runtime_session_id=None):
+                return dict(answer)
+
+        audits: list[dict] = []
+        monkeypatch.setattr(server, "_resolve_caller_and_profile", resolved)
+        monkeypatch.setattr(server, "_get_cm_client", FakeCm)
+        monkeypatch.setattr(server, "log_tool_invocation", lambda *args, **kwargs: audits.append(kwargs))
+        return audits
+
+    @pytest.mark.asyncio
+    async def test_the_sdk_error_event_is_a_failure_without_its_text(self, monkeypatch, _local_dev):
+        audits = self._serve_answers(monkeypatch, _SDK_STREAM_ERROR)
+        result = await server.query(None, "question", "sales", sessionId="s1")
+        assert result.isError is True
+        assert result.structuredContent["result"]["code"] == "SERVICE_UNAVAILABLE"
+        assert [entry.get("success") for entry in audits] == [False]
+        shown = json.dumps(result.structuredContent) + result.content[0].text + json.dumps(audits)
+        assert "memory/m-x" not in shown and "AccessDenied" not in shown
+
+    @pytest.mark.asyncio
+    async def test_a_success_without_a_status_code_stays_ok(self, monkeypatch, _local_dev):
+        answer = {"result": {"resultRows": [{"n": 1}]}, "requestId": "r1", "sessionId": "s1"}
+        audits = self._serve_answers(monkeypatch, answer)
+        result = await server.query(None, "question", "sales", sessionId="s1")
+        assert result.isError is False
+        assert result.structuredContent["result"]["state"] == "OK"
+        assert [entry.get("success", True) for entry in audits] == [True]
+
+
 @pytest.mark.unit
 class TestQueryToolClarificationReply:
     @pytest.mark.asyncio

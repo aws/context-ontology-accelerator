@@ -4,7 +4,13 @@
   "implicitDependencies": ["coa-web-app"],
   "targets": {
     "test": {
-      "inputs": ["default", "^default", "smithyModels"]
+      "inputs": [
+        "default",
+        "^default",
+        "smithyModels",
+        "{workspaceRoot}/scripts/lib/cdk-env-names.sh",
+        "{workspaceRoot}/scripts/lib/deploy-context.sh"
+      ]
     },
     "synth": {
       "command": "pnpm --filter coa-infra exec cdk synth",

@@ -16,13 +16,16 @@
 # us-east-1. deploy passes on to cdk deploy only the arguments that change how the reviewed assembly is deployed:
 # --exclusively/-e, --concurrency <n>, --progress bar|events, --verbose/-v, --debug, --ci and --no-color. It refuses,
 # first, any other argument (a second --app, --build, -p/--plugin, --parameters, -c/--context, --role-arn, a stack
-# name, ...), every variable whose name starts with CDK but CDK_DEFAULT_ACCOUNT, CDK_DEFAULT_REGION, CDK_DOCKER and
-# CDK_DISABLE_VERSION_CHECK (cdk reads each option from a CDK-prefixed variable too: CDK_ROLE_ARN, CDK_BUILD,
-# CDKPARAMETERS, ...), and a user
+# name, ...), every variable whose name starts with CDK but CDK_DEFAULT_ACCOUNT, CDK_DEFAULT_REGION, CDK_DOCKER,
+# CDK_DISABLE_VERSION_CHECK and CDK_DISABLE_CLI_TELEMETRY (cdk reads each option from a CDK-prefixed variable
+# too: CDK_ROLE_ARN, CDK_BUILD, CDKPARAMETERS, ...; and it takes the account from the cache under CDK_HOME
+# without asking STS), and a user
 # ~/.cdk.json (cdk merges its plugins, tags and toolkit stack): each would change what is deployed, or with what,
 # past the reviewed digest and the SSM check.
 set -euo pipefail
 INFRA="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=../../scripts/lib/cdk-env-names.sh
+source "$INFRA/../scripts/lib/cdk-env-names.sh"
 
 need() {
   for v in "$@"; do
@@ -96,12 +99,15 @@ case "$cmd" in
     need COA_DEPLOY_PROFILE COA_DEPLOY_REGION COA_DEPLOY_ACCOUNT
     [ $# -ge 3 ] || { echo "usage: $0 deploy <out dir> <normalized digest> [cdk deploy args...]" >&2; exit 2; }
     want="$3"; shift 3
-    for name in $(compgen -e); do
-      case "$name" in
-        CDK_DEFAULT_ACCOUNT | CDK_DEFAULT_REGION | CDK_DOCKER | CDK_DISABLE_VERSION_CHECK) ;;
-        CDK*) echo "$0: deploy refuses $name in the environment: it would change the reviewed assembly past its checks (see external-docs/content/deploying.md, 'Deploying a reviewed assembly')" >&2; exit 2 ;;
-      esac
-    done
+    # compgen -e lists only names that are valid shell identifiers, but bash (4.1 and later) still passes a name
+    # such as CDK-BUILD on to child processes. So the check reads the environment the children get, not compgen -e.
+    name="$(coa_cdk_env_refused CDK_DEFAULT_ACCOUNT CDK_DEFAULT_REGION CDK_DOCKER CDK_DISABLE_VERSION_CHECK CDK_DISABLE_CLI_TELEMETRY)" ||
+      { echo "$0: deploy could not check the names in the environment that start with CDK" >&2; exit 2; }
+    case "$name" in
+      "") ;;
+      CDK_HOME) echo "$0: deploy refuses CDK_HOME in the environment: cdk takes the account from the cache under it without asking STS (see external-docs/content/deploying.md, 'Deploying a reviewed assembly')" >&2; exit 2 ;;
+      *) printf "%s: deploy refuses %s in the environment: it would change the reviewed assembly past its checks (see external-docs/content/deploying.md, 'Deploying a reviewed assembly')\n" "$0" "$name" >&2; exit 2 ;;
+    esac
     [ ! -e "${HOME:-}/.cdk.json" ] || { echo "$0: deploy refuses ${HOME:-}/.cdk.json: cdk would merge its plugins, tags and toolkit stack (see external-docs/content/deploying.md, 'Deploying a reviewed assembly')" >&2; exit 2; }
     refuse() { echo "$0: deploy refuses $*: only --exclusively, --concurrency <n>, --progress bar|events, --verbose, --debug, --ci and --no-color pass (see external-docs/content/deploying.md, 'Deploying a reviewed assembly')" >&2; exit 2; }
     args=("$@")

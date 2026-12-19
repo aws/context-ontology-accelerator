@@ -353,11 +353,21 @@ describe("QueryConsole", () => {
     const CLOSED =
       "This proposal is accepted, so its draft can no longer be queried.";
 
-    it("says under the target why the draft is off", () => {
+    /** What the field says under the target, or null. */
+    function underTarget(): string | null {
+      const constraint = createWrapper().findFormField()!.findConstraint();
+      return constraint ? constraint.getElement().textContent : null;
+    }
+
+    it("says nothing under Database or Documents, which still run, about the draft being off", () => {
       renderConsole({ draftClosedReason: CLOSED });
+      expect(underTarget()).toBeNull();
       // Without opening the list of targets.
-      expect(screen.queryAllByRole("option")).toEqual([]);
-      expect(screen.getByText(CLOSED)).toBeTruthy();
+      expect(screen.queryByText(CLOSED)).toBeNull();
+      pickTarget("Documents");
+      expect(underTarget()).toBeNull();
+      pickTarget("Database");
+      expect(underTarget()).toBeNull();
     });
 
     it("leaves the draft and the accept out of what it is for, on a read-only draft", () => {
@@ -426,10 +436,13 @@ describe("QueryConsole", () => {
       expect(editor().value).toBe(query);
       expect(isDisabled(runButton())).toBe(true);
       expect(runButton()).toHaveAccessibleDescription(CLOSED);
+      // On the draft, the reason shows under the target too.
+      expect(underTarget()).toBe(CLOSED);
       fireEvent.click(runButton());
       fireEvent.keyDown(editor(), { key: "Enter", ctrlKey: true });
       expect(studio.runStudioQuery).not.toHaveBeenCalled();
       pickTarget("Database");
+      expect(underTarget()).toBeNull();
       expect(isDisabled(runButton())).toBe(false);
       fireEvent.click(runButton());
       await waitFor(() =>

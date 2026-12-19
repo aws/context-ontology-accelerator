@@ -249,3 +249,86 @@ def test_classify_command_matches_the_stacks_own_bucket(monkeypatch: pytest.Monk
     ]
     assert teardown_failures.main(argv) == 0
     assert [line.split("\t")[0] for line in capsys.readouterr().out.splitlines()] == ["empty-bucket", "foreign-bucket"]
+
+
+def _cdk_config(directory: Path, files: dict) -> list[str]:
+    """The three files, in the order the CDK CLI reads their context: cdk.json, cdk.context.json, ~/.cdk.json."""
+    paths = [directory / "cdk.json", directory / "cdk.context.json", directory / "home" / ".cdk.json"]
+    for path, name in zip(paths, ("cdk.json", "cdk.context.json", "home/.cdk.json"), strict=True):
+        if name in files:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(files[name]), encoding="utf-8")
+    return [str(path) for path in paths]
+
+
+def _prefixes(cdk_json: object = ..., cdk_context_json: object = ..., home: object = ...) -> dict:
+    """The files that set resource_prefix to these values (None for a null); one left out does not exist."""
+    files: dict = {}
+    if cdk_json is not ...:
+        files["cdk.json"] = {"context": {"resource_prefix": cdk_json}}
+    if cdk_context_json is not ...:
+        files["cdk.context.json"] = {"resource_prefix": cdk_context_json}
+    if home is not ...:
+        files["home/.cdk.json"] = {"context": {"resource_prefix": home}}
+    return files
+
+
+@pytest.mark.parametrize(
+    ("files", "found_in", "verdict", "shown"),
+    [
+        pytest.param(_prefixes("a", "b", "c"), 0, "differs", '"a"', id="cdk.json first"),
+        pytest.param(_prefixes(cdk_context_json="b", home="c"), 1, "differs", '"b"', id="then cdk.context.json"),
+        pytest.param(_prefixes(home="c"), 2, "differs", '"c"', id="then ~/.cdk.json"),
+        pytest.param({"cdk.json": {"context": {"env": "dev"}}}, None, "unset", "", id="in none of them"),
+        pytest.param(_prefixes(home="coa"), 2, "same", '"coa"', id="the default"),
+        # Only the value that wins counts, not one a file after it holds.
+        pytest.param(_prefixes("coa", home="foo"), 0, "same", '"coa"', id="cdk.json's coa over ~/.cdk.json's foo"),
+        pytest.param(
+            _prefixes(cdk_context_json="coa", home="foo"),
+            1,
+            "same",
+            '"coa"',
+            id="cdk.context.json's coa over ~/.cdk.json's foo",
+        ),
+        pytest.param(_prefixes("coa", "foo"), 0, "same", '"coa"', id="cdk.json's coa over cdk.context.json's foo"),
+        # A null wins as any value does, and the app takes it as unset: the default, as with no file.
+        pytest.param(_prefixes(None, home="foo"), None, "unset", "", id="a null in cdk.json"),
+        pytest.param(_prefixes(home=""), 2, "differs", '""', id="an empty value"),
+        # The whole string is compared, not its first line, and one with a control character is refused.
+        pytest.param(_prefixes(home="coa\nfoo"), 2, "control_character", '"coa\\nfoo"', id="coa, then a line break"),
+        pytest.param(_prefixes(home="coa\n"), 2, "control_character", '"coa\\n"', id="coa and a line break"),
+        pytest.param(_prefixes(home="coa\tfoo"), 2, "control_character", '"coa\\tfoo"', id="a tab"),
+        pytest.param(_prefixes(home="foo\u2028"), 2, "control_character", '"foo\\u2028"', id="a line separator"),
+        pytest.param(_prefixes(home="coa\x85"), 2, "control_character", '"coa\\u0085"', id="a next line"),
+        pytest.param(_prefixes(home="coa\x7f"), 2, "control_character", '"coa\\u007f"', id="a delete"),
+        # Whatever the Unicode version of the python3 on PATH: other characters only differ from the default.
+        pytest.param(_prefixes(home="coa\U0001f6d8"), 2, "differs", '"coa\\ud83d\\uded8"', id="a Unicode 16 one"),
+        pytest.param(_prefixes(home="coa\u200b"), 2, "differs", '"coa\\u200b"', id="a zero width space"),
+        # A value of another type is not the default, whatever it prints as, and is shown as its JSON.
+        pytest.param(_prefixes(home=True), 2, "not_a_string", "true", id="a boolean"),
+        pytest.param(_prefixes(home=["coa"]), 2, "not_a_string", '["coa"]', id="a list"),
+    ],
+)
+def test_the_context_command_compares_the_value_the_cdk_cli_gives_the_app(
+    tmp_path: Path, capsys, files: dict, found_in: int | None, verdict: str, shown: str
+) -> None:
+    paths = _cdk_config(tmp_path, files)
+    assert teardown_failures.main(["context", "resource_prefix", "coa", *paths]) == 0
+    assert capsys.readouterr().out == f"{verdict}\t{'' if found_in is None else paths[found_in]}\t{shown}\n"
+
+
+@pytest.mark.parametrize(
+    "top_level", [[], ["coa"], "coa", 1, None], ids=["an empty list", "a list", "a string", "a number", "null"]
+)
+@pytest.mark.parametrize("name", ["cdk.json", "cdk.context.json", "home/.cdk.json"])
+def test_the_context_command_refuses_a_file_whose_top_level_is_not_an_object(
+    tmp_path: Path, capsys, name: str, top_level: object
+) -> None:
+    """The file cannot be read as a CDK configuration: exit 1 naming it, as for a file that is not JSON."""
+    paths = _cdk_config(tmp_path, {name: top_level})
+    assert teardown_failures.main(["context", "resource_prefix", "coa", *paths]) == 1
+    out, err = capsys.readouterr()
+    assert (
+        out == ""
+        and err == f"{paths[('cdk.json', 'cdk.context.json', 'home/.cdk.json').index(name)]}: not a JSON object\n"
+    )

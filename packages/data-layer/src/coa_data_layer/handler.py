@@ -227,8 +227,36 @@ def _parse_first_sse_event(raw: str) -> dict:
     return json.loads(raw)
 
 
+# What a Context Manager call answers when an exception escaped serve's entrypoint, in place of that event.
+_ESCAPED_EXCEPTION_RESULT = {
+    "error": "InternalError",
+    "message": "Context Manager failed while answering",
+    "statusCode": 500,
+}
+
+
+def _escaped_exception(result: Any) -> bool:
+    """Whether serve answered with bedrock-agentcore's event for an exception that escaped its entrypoint.
+
+    The event has no ``statusCode``, as a successful answer has none, and no ``result``; it has an ``error_type``
+    and a string ``error``, the exception's text, which can hold a role or memory ARN. Its shape alone tells it
+    apart (its ``message`` is the SDK's wording), and none of it is passed on.
+    """
+    return (
+        isinstance(result, dict)
+        and "statusCode" not in result
+        and "result" not in result
+        and "error_type" in result
+        and isinstance(result.get("error"), str)
+    )
+
+
 def _invoke_context_manager(payload: dict, token: str) -> dict:
-    """Invoke the Context Manager via AgentCore Runtime HTTP endpoint."""
+    """Invoke the Context Manager via AgentCore Runtime HTTP endpoint.
+
+    An exception that escaped serve's entrypoint is answered as a 500 with a fixed message
+    (:func:`_escaped_exception`), so no route reads it as a 200 or passes its text on.
+    """
     data = json.dumps(payload).encode("utf-8")
     req = urllib_request.Request(
         INVOKE_URL,
@@ -254,7 +282,11 @@ def _invoke_context_manager(payload: dict, token: str) -> dict:
             raise TimeoutError("REST budget spent before the Context Manager call")
         try:
             raw = _read_within(req, remaining_s).decode("utf-8")
-            return _parse_first_sse_event(raw)
+            result = _parse_first_sse_event(raw)
+            if _escaped_exception(result):
+                logger.error("context_manager_exception_escaped error_type=%.100s", result["error_type"])
+                return dict(_ESCAPED_EXCEPTION_RESULT)
+            return result
         except HTTPError as exc:
             delay = _SESSION_CONFLICT_BACKOFF_S * 2**attempt
             retryable = (

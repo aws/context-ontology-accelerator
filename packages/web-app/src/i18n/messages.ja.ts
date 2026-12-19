@@ -3615,6 +3615,8 @@ export const MESSAGES_JA = {
   "OSI 1.0 (YAML)": "OSI 1.0（YAML）",
   "OSI 1.0": "OSI 1.0",
   "Ossie 0.2 (SQL definitions)": "Ossie 0.2（SQL の定義）",
+  "The Ossie field {field} does not read a single source column, so it cannot fill the form.":
+    "Ossie フィールド {field} は単一のソース列を読み取らないため、フォームに入力できません。",
   "All metric definitions (JSON)": "すべてのメトリクス定義（JSON）",
   "Target data source (optional)": "配置先のデータソース（任意）",
   "The data source in this workspace that the datasets of a file from another tool are placed in. A file exported from COA names its own sources.":

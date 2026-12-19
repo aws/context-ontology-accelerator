@@ -4,8 +4,8 @@
 """A file the previous release exported imports into this one with the same result.
 
 The previous releases, v0.3.6 and 384982ba (the frozen fragments branch), export OSI 1.0 only: ExportOsi is their one
-export route. So OSI 1.0 has one previous-release file per release, and Ossie 0.2, COA-native and the metric-record
-file have none. Each file under ``fixtures/compat/inputs`` was written by that release's own ExportOsi code, and what
+export route. So OSI 1.0 has one previous-release file per release, and Ossie 0.2.0.dev0, COA-native and metric-record
+files have none. Each file under ``fixtures/compat/inputs`` was written by that release's own ExportOsi code, and what
 that release's own import makes of it is recorded under ``fixtures/compat/previous_release_imports`` (PROVENANCE.md).
 
 This release imports each file through the real route. The stored metrics equal the recorded ones, apart from the
