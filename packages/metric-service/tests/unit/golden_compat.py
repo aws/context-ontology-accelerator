@@ -6,8 +6,8 @@
 ``local_store`` is a fresh local SPARQL store behind both metric stores, ``send`` calls a metric route on it, and
 the workspace builders (``DEMOS``) seed the demo namespaces. Each file COA accepts is kept under
 ``fixtures/compat/inputs`` (PROVENANCE.md). ``imported`` posts one to the route the console uses
-(ImportOsi for OSI 1.0, ImportMetrics with a format selector for Ossie 0.2 and COA-native v1) and returns what the route
-answered and the stored objects read back, with generated ids, the importing principal and today's date normalised.
+(ImportOsi for OSI 1.0, ImportMetrics with a format selector for Ossie 0.2 and COA-native v1). It returns the
+response and stored objects with generated ids, the importing principal and today's dates normalised.
 """
 
 from __future__ import annotations

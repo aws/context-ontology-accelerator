@@ -97,9 +97,12 @@ Stored raw graph queries also remain visible and are marked **SPARQL query**.
    [Fragment Metrics in Ossie](ossie-fragment-metrics.md)) fills the form
    whole, with its filters, parameters and presets. You then pick its data
    source, because the export names the exporting namespace's. A plain Ossie
-   metric keeps its data source only when it is one of this namespace's. If the console
-   can't read the metric's COA entry, it asks you to use **Import** instead.
-   Nothing is saved until you create the metric.
+   metric keeps its data source only when it is one of this namespace's. For an
+   Ossie metric the form reads the source column the measure's field points at,
+   including a double-quoted one (`SUM(sales."order")`); if that field does not
+   read a single source column the paste is refused rather than guessed at. If
+   the console can't read the metric's COA entry, it asks you to use **Import**
+   instead. Nothing is saved until you create the metric.
 4. Click **Create metric**. The metric service validates the definition as it
    saves it. To check a definition without saving it, see
    [Validate Without Saving](#validate-without-saving).
@@ -692,6 +695,22 @@ answer lists every error with the record and field it is about, for example
 
 ## Ossie 0.2 Files
 
+COA renders segment predicates and member counts in `ANSI_SQL`. Exported segment predicates use source column names.
+When a predicate's fields carry a column name different from the field name (a renamed or quoted column), the export
+also records the field names in a `predicateFields` list, one per comparison, so the predicate imports back to the
+same fields. An import refuses a `predicateFields` list that does not line up with the predicate — a different number
+of entries than the predicate has comparisons, a field the dataset does not have, or a field whose source column is
+not the one the comparison reads — rather than guessing which field each comparison meant.
+In field expressions, segment predicates and aggregate measures, COA double-quotes a column name that any SQL engine
+it exports for reserves — Trino, Athena, Redshift, Snowflake, Spark or DuckDB — or that ANSI SQL reserves. A quoted
+name keeps the exact case the catalog records for the column, which is its physical name: Trino, Athena and Redshift
+fold an unquoted name to lower case, and a catalog on those engines records it lower-case, so `"date"` names that
+column; a Snowflake catalog records the upper-case physical name, so it exports `"DATE"`. The quoted form therefore
+names the same column the unquoted name resolved to — unless a catalog records a name in a case different from the
+physical column, which is a catalog error.
+For example, a measure on the `order` field of `sales` exports as `SUM(sales."order")`. Apache Ossie defines `OSSIE_SQL_2026`,
+so other tools may interpret COA's expressions differently or ignore them.
+
 An Ossie export (`GET /namespaces/{namespaceId}/export-metrics?documentFormat=ossie`, or with `&format=s3` a download URL for a large file)
 writes the namespace's SQL definitions as one Apache Ossie 0.2 document: datasets, relationships, segments and
 metrics, raw SQL metrics included. COA's own fields travel in each object's COA extension
@@ -704,6 +723,9 @@ metrics, raw SQL metrics included. COA's own fields travel in each object's COA 
   `&fragmentMetrics=true` the file holds each fragment metric instead, and the import rebuilds it; see
   [Fragment Metrics in Ossie](ossie-fragment-metrics.md). `withheld` counts the objects your grant hides, without
   naming them.
+- **Fragment member fields.** The count reuses the governed field that reads the member column. If another field
+  already uses the column's name, the export declares a field with a free name such as `order_id_2` and reports
+  `fragment_member_field_conflict` with that name. The file retains the complete fragment record for re-import.
 - **A graph-only namespace** has no relational dataset Ossie can hold: the export is refused with
   `graph_only_namespace` and points to the COA-native export.
 - **Import** (`POST /namespaces/{namespaceId}/import-metrics`, `documentFormat: "ossie"`, the file in `content` or by `s3Key`) is all or nothing.
@@ -769,8 +791,10 @@ SQL when extending your definition. An expression alone does not say that
 On a graph source, a member count, a SUM, AVG, MIN or MAX of a member's own value, and a members read over segments that
 are all combined with AND run as one plain pattern: each member is counted or summed once however many ways it matches a
 segment. A members read checks that each member it lists is an IRI. A measure read checks that every value has the
-declared datatype and form, and a SUM or AVG refuses a member that has more than one value. A members read marks the
-answer `partial` when more members match than it returns. A read with OR, an exclusion, a grouping, a filter or a time
+declared datatype and form, and a SUM or AVG refuses a member that has more than one value. A members read returns
+every member of the set, up to `maxMembers`, or is refused `row_limit`; it is never cut to a first page. A
+`maxMembers` above the deployment's `METRIC_GRAPH_MAX_MEMBERS` (10,000 by default; see
+[Deploying](deploying.md#graph-tier-1-and-metric-refresh)) is refused `out_of_bounds`. A read with OR, an exclusion, a grouping, a filter or a time
 range is checked more broadly. The metric service's `METRIC_GRAPH_SIMPLE_READS` environment variable (`false`, `0` or `no`) turns
 the plain pattern off.
 
@@ -914,19 +938,24 @@ import (`ImportMetrics`, and its `dryRun: true` validation) and the create and u
 other documents of the same import, and they compare phrases ignoring case, spacing and `_` or `-`. A catalog stored
 earlier is never re-checked; only a write is.
 
+Three words below name parts of a segment. A **preset** is a named set of parameter values the segment declares
+under `presets` (a `vip` preset that sets `min_total` to `500`); a question uses it by its name. A **trigger** is a
+phrase under `matching.triggers` that introduces the segment's value ("bought", "fans of"). A **fixed condition** is
+a segment with no value to bind: at most a threshold.
+
 | Code | Refused when |
 |------|--------------|
-| `ambiguous_term` | Two metrics answer to the same name or `aiContext` synonym with different definitions. Two segments of one entity share a synonym (or one's synonym is the other's name). Two segments of one entity take values of the same class and define the same preset phrase at different levels (for example `love` as 0.95 on one and 0.8 on the other), unless each declares triggers and they share none. Two fixed conditions (segments with no value to bind) share a trigger or synonym. |
+| `ambiguous_term` | Two metrics answer to the same name or `aiContext` synonym with different definitions. Two segments of one entity share a synonym (or one's synonym is the other's name). Two segments of one entity take values of the same class and define the same preset phrase at different levels (for example `love` as 0.95 on one and 0.8 on the other), unless each declares triggers and they share none. Two fixed conditions share a trigger or synonym. |
 | `duplicate_definition` | A metric repeats the measure and filters of a stored metric and the two share a name or synonym. |
 
 A preset phrase shared by segments over different value classes is the intended design (the value says which segment
 is meant), and so is a trigger shared across classes; both stay accepted. A `replace` import never collides with the
 object it replaces.
 
-A segment with no value to bind (at most a threshold) is picked only by its name, a synonym or a trigger, never by
-a preset alone. With a `big_spenders` segment that has a `vip` preset, "how many VIP big spenders" applies the
-preset, while "how many VIP customers" names no segment and is declined. A segment that takes a value is picked by
-that value, so a preset beside the value is enough ("customers who love reality").
+A fixed condition is picked only by its name, a synonym or a trigger, never by a preset alone. With a `big_spenders`
+segment that has a `vip` preset, "how many VIP big spenders" applies the preset, while "how many VIP customers" names
+no segment and is declined. A segment that takes a value is picked by that value, so a preset beside the value is
+enough ("customers who love reality").
 
 Two ways to say what several segments share without a shared synonym:
 

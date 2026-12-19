@@ -69,6 +69,11 @@ RUN pip install --no-cache-dir uv==0.13.4 && \
 
 EXPOSE 8080
 
+# Only in this image does python -m coa_serve.main listen on every interface, where AgentCore
+# reaches it; a local run listens on 127.0.0.1. It also marks a deployed run: serve does not start
+# with its local-run switch for body identity on while it is set (coa_serve/identity.py).
+ENV COA_SERVE_LISTEN_ALL=1
+
 # Prefer IPv4 unless built with PREFER_IPV4=false. In a dual-stack subnet
 # without IPv6 egress to AWS, IPv6-first connects stall for minutes, long
 # enough to expire a request's SigV4 signature. Kept before USER (needs root).

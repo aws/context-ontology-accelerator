@@ -35,10 +35,15 @@ from .auth import TokenClaims
 logger = structlog.get_logger(__name__)
 
 BODY_IDENTITY_SWITCH = "ALLOW_BODY_IDENTITY"
-# What the hosting platform itself sets in a deployed runtime: AWS_EXECUTION_ENV values
-# of AgentCore Runtime (AWS_BedrockAgentCore_Runtime), ECS (AWS_ECS_FARGATE, AWS_ECS_EC2)
-# and Lambda, and the variables only the ECS agent and Lambda set. Credential-provider
-# variables are left out: CloudShell, aws-vault and EKS pods carry them on developer hosts.
+# Set by the serve image (packages/context-manager/Dockerfile), which every deployed serve
+# runtime runs: with it, ``python -m coa_serve.main`` listens on every interface, and the
+# switch refuses to start. A local run has neither.
+IMAGE_MARKER = "COA_SERVE_LISTEN_ALL"
+# A second check, on what a hosting platform may set: AWS_EXECUTION_ENV values for
+# AgentCore Runtime (AWS_BedrockAgentCore_Runtime, which no AWS document we found names),
+# ECS (AWS_ECS_FARGATE, AWS_ECS_EC2) and Lambda, and the variables only the ECS agent and
+# Lambda set. Credential-provider variables are left out: CloudShell, aws-vault and EKS
+# pods carry them on developer hosts.
 _DEPLOYED_EXECUTION_ENVS = ("AWS_BedrockAgentCore", "AWS_ECS_", "AWS_Lambda_")
 _DEPLOYED_RUNTIME_MARKERS = ("ECS_CONTAINER_METADATA_URI", "ECS_CONTAINER_METADATA_URI_V4", "AWS_LAMBDA_FUNCTION_NAME")
 
@@ -48,6 +53,11 @@ def body_identity_allowed() -> bool:
     return os.environ.get(BODY_IDENTITY_SWITCH, "").lower() == "true"
 
 
+def in_serve_image() -> bool:
+    """Whether this process runs in the serve image, whose Dockerfile sets ``COA_SERVE_LISTEN_ALL=1``."""
+    return os.environ.get(IMAGE_MARKER) == "1"
+
+
 def refuse_body_identity_when_deployed() -> None:
     """Raise at startup when ``ALLOW_BODY_IDENTITY=true`` is set inside a deployed runtime."""
     if not body_identity_allowed():
@@ -55,6 +65,8 @@ def refuse_body_identity_when_deployed() -> None:
     present = [name for name in _DEPLOYED_RUNTIME_MARKERS if os.environ.get(name)]
     if os.environ.get("AWS_EXECUTION_ENV", "").startswith(_DEPLOYED_EXECUTION_ENVS):
         present.insert(0, f"AWS_EXECUTION_ENV={os.environ['AWS_EXECUTION_ENV']}")
+    if in_serve_image():
+        present.insert(0, f"{IMAGE_MARKER}=1 of the serve image")
     if present:
         raise RuntimeError(
             f"{BODY_IDENTITY_SWITCH}=true is for local development only, but this is a deployed runtime "

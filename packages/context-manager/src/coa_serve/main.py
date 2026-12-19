@@ -12,13 +12,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import math
 import os
 import re
 import threading
 import time
+import traceback
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from typing import TYPE_CHECKING, Any
 
 import structlog
@@ -54,6 +56,7 @@ from .guardrail_config import GuardrailConfigProvider, build_guardrail_config_pr
 from .identity import (
     body_identity_allowed,
     extract_jwt_identity,
+    in_serve_image,
     refuse_body_identity_when_deployed,
     resolve_principal,
     resolve_user_id,
@@ -153,6 +156,44 @@ from .trace import TraceCollector
 
 setup_logging(os.environ.get("LOG_LEVEL", "INFO"))
 logger = structlog.get_logger(__name__)
+
+
+class _MemoryReadErrorText(logging.Filter):
+    """Keep bedrock-agentcore's log that a Memory read failed, without the error's text.
+
+    The SDK (1.18.1, memory/session.py) logs the ClientError with its text, a role or memory ARN,
+    before raising it. Where a query sets up its session (blocking or streaming), serve logs the
+    failure itself with the request id and the error type. Only the line exactly as 1.18.1 writes it
+    is changed: another line the SDK may add keeps its text, to be looked at.
+    """
+
+    _TEMPLATE = "Failed to get last K turns: %s"
+    _MESSAGE = "Failed to get last K turns"
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.msg == self._TEMPLATE:
+            record.msg, record.args, record.exc_info, record.exc_text = self._MESSAGE, (), None, None
+        return True
+
+
+logging.getLogger("bedrock_agentcore.memory.session").addFilter(_MemoryReadErrorText())
+
+
+def _failure_fields(exc: BaseException) -> dict[str, str]:
+    """Log fields that say what failed and where, without the error's text (a role or memory ARN).
+
+    The error type, the error code of an AWS ClientError, and the innermost frame of the traceback
+    (file:function:line), so a bug in the code can be told apart from a denied call.
+    """
+    fields = {"error_type": type(exc).__name__}
+    response = getattr(exc, "response", None)
+    code = response.get("Error", {}).get("Code") if isinstance(response, dict) else None
+    if isinstance(code, str) and code:
+        fields["error_code"] = code
+    frames = traceback.extract_tb(exc.__traceback__)
+    if frames:
+        fields["error_at"] = f"{os.path.basename(frames[-1].filename)}:{frames[-1].name}:{frames[-1].lineno}"
+    return fields
 
 
 @contextlib.asynccontextmanager
@@ -952,6 +993,28 @@ def _invalid_payload(details: list[dict], request_id: str, *, stream: bool) -> d
     }
 
 
+def _wrong_field_types(payload: dict) -> list[dict]:
+    """The fields of the body that have the wrong type for the actions that read them, for a 400.
+
+    ``namespace`` is a string and ``profile`` an object, either one left out or null;
+    getSessionHistory's ``cursor`` and ``limit``, when there, are numbers (or their digits).
+    """
+    details: list[dict] = []
+    if payload.get("namespace") is not None and not isinstance(payload["namespace"], str):
+        details.append({"field": "namespace", "type": "string_type"})
+    if payload.get("profile") is not None and not isinstance(payload["profile"], dict):
+        details.append({"field": "profile", "type": "dict_type"})
+    if payload.get("action") == "getSessionHistory":
+        for field in ("cursor", "limit"):
+            if field not in payload:
+                continue
+            try:
+                int(payload[field])
+            except (TypeError, ValueError, OverflowError):
+                details.append({"field": field, "type": "int_type"})
+    return details
+
+
 def _error(status_code: int, message: str, request_id: str) -> dict:
     return {
         "message": message,
@@ -1698,13 +1761,26 @@ async def _resolve_blocking(
     session_id: str | None = None
     conversation_history: list[dict[str, str]] | None = None
     if payload and (payload.get("sessionId") or payload.get("startSession") is True) and session_user_id:
-        session_id, conversation_history = await _setup_streaming_session(
-            payload=payload,
-            session_user_id=session_user_id,
-            namespace=request.namespace,
-            query=request.query,
-            profile=request.profile,
-        )
+        try:
+            session_id, conversation_history = await _setup_streaming_session(
+                payload=payload,
+                session_user_id=session_user_id,
+                namespace=request.namespace,
+                query=request.query,
+                profile=request.profile,
+            )
+        except Exception as exc:
+            # As on the streaming path: one 500 with a fixed message and the requestId. An exception that
+            # escaped this generator would reach the caller in bedrock-agentcore's own event, with its text,
+            # which can hold a role or memory ARN; so the event and the log line leave the text out.
+            logger.error("blocking_session_setup_failed", request_id=request_id, **_failure_fields(exc))
+            yield {
+                "error": "InternalError",
+                "message": "Query resolution failed",
+                "requestId": request_id,
+                "statusCode": 500,
+            }
+            return
     try:
         resolution = resolve(request, deadline=_build_deadline(request), conversation_history=conversation_history)
         response = await asyncio.wait_for(start_tracked_task(resolution, tracker), timeout=RESOLVE_TIMEOUT_S)
@@ -1815,7 +1891,7 @@ async def _stream_query(
         # escape the generator — AgentCore would otherwise close the stream with
         # no terminal event (a silent cut the web app and harness cannot tell
         # apart from a successful-but-empty response).
-        logger.error("sse_session_setup_failed", request_id=request_id, error_type=type(exc).__name__, exc_info=True)
+        logger.error("sse_session_setup_failed", request_id=request_id, **_failure_fields(exc))
         yield SSEEmitter(request_id).format_error("InternalError", "Query resolution failed", 500)
         return
 
@@ -2141,6 +2217,68 @@ async def _resolve_unscoped_profile(user_id: str, groups: list[str], namespace: 
         raise
 
 
+def _for_caller(payload: dict, error: dict) -> dict:
+    """A flat error dict as the caller reads it: a typed SSE error event when it streams.
+
+    The Playground drops an event without a type and a requestId; a blocking caller (MCP,
+    data-layer) reads the flat shape.
+    """
+    if not payload.get("stream"):
+        return error
+    event = SSEEmitter(error["requestId"]).format_error(
+        error["error"], error["message"], error["statusCode"], rejection_code=error.get("rejectionCode")
+    )
+    if "details" in error:
+        event["payload"]["details"] = error["details"]
+    return event
+
+
+# The caller's requestId goes into the response, its SSE events and the logs, so only a short
+# ASCII id (the Playground sends a UUID; the MCP server sends none) is kept: the Playground drops
+# an event whose requestId is not a string, and one UTF-8 cannot encode fails the SDK's SSE
+# encoding, which then sends its own error in place of this one.
+_CALLER_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+
+
+def _request_id(body: dict) -> str:
+    """The body's requestId when it has the form of one, else a new UUID."""
+    value = body.get("requestId")
+    if isinstance(value, str) and _CALLER_TOKEN.fullmatch(value):
+        return value
+    return str(uuid.uuid4())
+
+
+# The actions invoke branches on (a test checks the list against them). invoke's own log lines of
+# the body, written before the identity check, hold none of its key names, which can carry anything,
+# only its shape, and no action but a known one ("unknown" otherwise). Their requestId is the
+# caller's when it has the form of one, as in the response.
+_KNOWN_ACTIONS = frozenset(
+    {
+        "createSession",
+        "deleteSession",
+        "getRecentSession",
+        "getSessionHistory",
+        "graphTraverse",
+        "kbSearch",
+        "listSessions",
+        "sparqlQuery",
+        "translate",
+    }
+)
+
+
+def _known_action(action: object) -> str | None:
+    """The action for a log line written before the identity check: itself only when it is a known one."""
+    if action is None or (isinstance(action, str) and action in _KNOWN_ACTIONS):
+        return action
+    return "unknown"
+
+
+def _body_shape(body: dict) -> dict:
+    """What a log line written before the identity check may say of the body."""
+    return {"key_count": len(body), "has_query": "query" in body, "has_namespace": "namespace" in body}
+
+
 @app.entrypoint
 async def invoke(payload: dict, context=None):
     """Main entrypoint — AgentCore @app.entrypoint streaming handler.
@@ -2153,36 +2291,47 @@ async def invoke(payload: dict, context=None):
     - Streaming queries (Playground SSE): yield multiple SSE event strings
 
     Health checks use the built-in GET /ping endpoint per AgentCore protocol.
+
+    No exception leaves it. One that escapes the handling (:func:`_invoke`) ends the answer with a
+    fixed 500, a typed SSE error event for a streaming caller, that names none of it. The event
+    bedrock-agentcore would send instead carries the exception's text, which can hold a role or
+    memory ARN, and no ``statusCode``, so a caller that takes a missing status as 200 would pass it on.
     """
-    logger.info("invoke_entry", has_context=context is not None, payload_keys=list(payload.keys()) if payload else [])
-
-    action = payload.get("action")
+    # The body can be any JSON value (an array, null): only an object has fields to read.
+    body = payload if isinstance(payload, dict) else {}
+    request_id = _request_id(body)
     try:
-        await _ensure_initialized()
-        if action not in _ISOLATED_ACTIONS:
-            await _ensure_query_path_initialized()
-    except Exception as e:
-        logger.error("invoke_init_failed", error=str(e))
-        yield {"error": "InternalError", "message": "Initialization failed", "statusCode": 500}
-        return
+        async for event in _invoke(payload, context, body, request_id):
+            yield event
+    except Exception as exc:
+        logger.error("invoke_failed", request_id=request_id, **_failure_fields(exc))
+        yield _for_caller(
+            body,
+            {"error": "InternalError", "message": "Request failed", "requestId": request_id, "statusCode": 500},
+        )
 
-    if _orchestrator is None:
-        yield {"error": "InternalError", "message": "Service not ready", "statusCode": 503}
-        return
 
-    request_id = payload.get("requestId") or str(uuid.uuid4())
+async def _invoke(payload: Any, context: Any, body: dict, request_id: str) -> AsyncIterator[Any]:
+    """What :func:`invoke` answers ``payload`` (``body`` when it is an object, else ``{}``) with."""
+    # The identity check below must come first, with nothing assumed about the body.
+    logger.info("invoke_entry", has_context=context is not None, **_body_shape(body))
+
+    action = body.get("action")
     # A scope is bound below only for a namespace request; never inherit one.
     unbind_run_scope()
 
     # See identity.py for the full trust model explanation.
     _jwt_user_id, _jwt_email, _jwt_groups = extract_jwt_identity(context)
     if not context:
-        logger.info("invoke_no_context", payload_keys=list(payload.keys()))
+        logger.info("invoke_no_context", **_body_shape(body))
     # Every action acts for a caller: without a token identity there is none, unless a
-    # local run (ALLOW_BODY_IDENTITY=true) lets the body name one.
+    # local run (ALLOW_BODY_IDENTITY=true) lets the body name one. Refused before
+    # initialization, so such a caller gets this 401 alone whatever state the service is
+    # in. It is an event, not an HTTP status: the SDK streams this generator as HTTP 200
+    # (README, "Requests without a token").
     if not (_jwt_user_id or _jwt_email) and not body_identity_allowed():
-        logger.warning("invoke_no_identity", action=action, request_id=request_id)
-        if payload.get("stream"):  # the Playground reads only typed SSE events
+        logger.warning("invoke_no_identity", action=_known_action(action), request_id=request_id)
+        if body.get("stream"):  # the Playground reads only typed SSE events
             yield SSEEmitter(request_id).format_error("Unauthorized", "A signed-in identity is required", 401)
         else:
             yield {
@@ -2191,6 +2340,36 @@ async def invoke(payload: dict, context=None):
                 "requestId": request_id,
                 "statusCode": 401,
             }
+        return
+
+    if not isinstance(payload, dict):
+        yield _invalid_payload([{"field": "body", "type": "dict_type"}], request_id, stream=False)
+        return
+    wrong_types = _wrong_field_types(payload)
+    if wrong_types:
+        yield _invalid_payload(wrong_types, request_id, stream=bool(payload.get("stream")))
+        return
+    if "profile" in payload and payload["profile"] is None:
+        payload["profile"] = {}  # as when it is left out
+
+    try:
+        await _ensure_initialized()
+        if action not in _ISOLATED_ACTIONS:
+            await _ensure_query_path_initialized()
+    except Exception as e:
+        logger.error("invoke_init_failed", request_id=request_id, **_failure_fields(e))
+        yield _for_caller(
+            payload,
+            {"error": "InternalError", "message": "Initialization failed", "requestId": request_id, "statusCode": 500},
+        )
+        return
+
+    if _orchestrator is None:
+        logger.warning("invoke_not_ready", request_id=request_id)
+        yield _for_caller(
+            payload,
+            {"error": "InternalError", "message": "Service not ready", "requestId": request_id, "statusCode": 503},
+        )
         return
 
     if action == "getRecentSession" and _session_metadata:
@@ -2297,13 +2476,16 @@ async def invoke(payload: dict, context=None):
     # InvokeRequest.namespace so behavior is identical between paths.
     namespace = payload.get("namespace", "")
     if namespace and not _NAMESPACE_PATTERN.fullmatch(namespace):
-        yield {
-            "error": "ValidationError",
-            "message": "Invalid namespace format",
-            "details": [{"field": "namespace", "type": "pattern_mismatch"}],
-            "requestId": request_id,
-            "statusCode": 400,
-        }
+        yield _for_caller(
+            payload,
+            {
+                "error": "ValidationError",
+                "message": "Invalid namespace format",
+                "details": [{"field": "namespace", "type": "pattern_mismatch"}],
+                "requestId": request_id,
+                "statusCode": 400,
+            },
+        )
         return
 
     # A request for a namespace that does not exist returns 404 rather than a
@@ -2313,15 +2495,15 @@ async def invoke(payload: dict, context=None):
     if namespace and _sources_registry is not None:
         namespace_present = await _sources_registry.namespace_exists(namespace)
         if namespace_present is False:
-            yield NamespaceNotFoundError(f"Namespace '{namespace}' not found").to_dict(request_id)
+            yield _for_caller(payload, NamespaceNotFoundError(f"Namespace '{namespace}' not found").to_dict(request_id))
             return
         if namespace_present is None and _sources_registry.namespaces_configured:
             logger.warning("namespace_exists_indeterminate_fail_closed", namespace=namespace, request_id=request_id)
-            yield DataSourceUnavailableError("Unable to verify namespace").to_dict(request_id)
+            yield _for_caller(payload, DataSourceUnavailableError("Unable to verify namespace").to_dict(request_id))
             return
         language_error = await _bind_namespace_label_preference(namespace, namespace_present, request_id)
         if language_error is not None:
-            yield language_error
+            yield _for_caller(payload, language_error)
             return
         # Document readers return only committed runs.
         if _sources_registry.available:
@@ -2480,6 +2662,14 @@ async def invoke(payload: dict, context=None):
         structlog.contextvars.unbind_contextvars("request_id")
 
 
+def _listen_host() -> str:
+    """Every interface in the serve image (COA_SERVE_LISTEN_ALL=1), for AgentCore to reach; else this machine only.
+
+    A local run has no AgentCore JWT authorizer in front of it, and auth.py decodes a token
+    without checking its signature: anyone who could reach the port could name any caller.
+    """
+    return "0.0.0.0" if in_serve_image() else "127.0.0.1"
+
+
 if __name__ == "__main__":
-    # A local run that trusts the body (ALLOW_BODY_IDENTITY) listens on this machine only.
-    app.run(host="127.0.0.1" if body_identity_allowed() else "0.0.0.0", port=8080)
+    app.run(host=_listen_host(), port=8080)

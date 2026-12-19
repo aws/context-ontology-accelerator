@@ -76,7 +76,7 @@ const fail = (
 
 const RECORD_FILE = "coa-metric-records";
 const MEASURE =
-  /^(COUNT\(\s*DISTINCT\s+|SUM\(|COUNT\(|AVG\(|MIN\(|MAX\()\s*([A-Za-z_]\w*)\.([A-Za-z_]\w*)\s*\)$/i;
+  /^(COUNT\(\s*DISTINCT\s+|SUM\(|COUNT\(|AVG\(|MIN\(|MAX\()\s*("[A-Za-z_]\w*"|[A-Za-z_]\w*)\.("[A-Za-z_]\w*"|[A-Za-z_]\w*)\s*\)$/i;
 
 /** The one item of a file's list, or why there is not exactly one. */
 const one = <T>(items: unknown): T | PastedDefinition => {
@@ -161,6 +161,23 @@ function fragmentRecord(name: string, entry: unknown): PastedDefinition {
   return record(portable);
 }
 
+function sourceColumn(dataset: unknown, fieldName: string): string | undefined {
+  if (!isRecord(dataset) || !Array.isArray(dataset.fields)) return fieldName;
+  const field = dataset.fields.find((f) => isRecord(f) && f.name === fieldName);
+  if (!field) return fieldName;
+  const dialects = isRecord(field.expression)
+    ? field.expression.dialects
+    : undefined;
+  if (!Array.isArray(dialects)) return undefined;
+  const selected =
+    dialects.find((d) => isRecord(d) && d.dialect === "ANSI_SQL") ??
+    dialects[0];
+  if (!isRecord(selected) || typeof selected.expression !== "string")
+    return undefined;
+  const match = /^(["`]?)([A-Za-z_]\w*)\1$/.exec(selected.expression.trim());
+  return match?.[2];
+}
+
 function ossie(metric: unknown, datasets: unknown): PastedDefinition {
   if (!isRecord(metric) || typeof metric.name !== "string")
     return fail("An Ossie metric needs a name.");
@@ -181,7 +198,9 @@ function ossie(metric: unknown, datasets: unknown): PastedDefinition {
     );
   const m = MEASURE.exec(text.trim());
   if (!m) return notOneAggregate();
-  const [, head, dataset, column] = m;
+  const [, head, datasetToken, fieldToken] = m;
+  const dataset = datasetToken.replaceAll('"', "");
+  const fieldName = fieldToken.replaceAll('"', "");
   const upper = head.toUpperCase().replace(/\s+/g, "");
   const aggregate = upper.startsWith("COUNT(DISTINCT")
     ? "COUNT_DISTINCT"
@@ -190,6 +209,12 @@ function ossie(metric: unknown, datasets: unknown): PastedDefinition {
   const ds = Array.isArray(datasets)
     ? datasets.find((d) => isRecord(d) && d.name === dataset)
     : undefined;
+  const column = sourceColumn(ds, fieldName);
+  if (column === undefined)
+    return fail(
+      "The Ossie field {field} does not read a single source column, so it cannot fill the form.",
+      { field: `${dataset}.${fieldName}` },
+    );
   const source = isRecord(ds) && typeof ds.source === "string" ? ds.source : "";
   const ext = isRecord(ds) ? coaExtension(ds.custom_extensions) : {};
   return {
