@@ -1,0 +1,92 @@
+[
+  {
+    "side": "both",
+    "match": "aws_cloudwatch_log_group.api_proxy",
+    "attribute": "tags",
+    "reason": "the CDK's Custom::LogRetention creates this log group from a Lambda, untagged; the hand root's group takes the provider default tags"
+  },
+  {
+    "side": "both",
+    "match": "aws_ecs_service.ontology",
+    "attribute": "wait_for_steady_state",
+    "reason": "CloudFormation waits for the service to stabilize and fails the deploy when the circuit breaker rolls it back; the hand root asks Terraform to wait the same way (main.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_service_discovery_service.ontology",
+    "attribute": "namespace_id",
+    "reason": "the template also sets the top-level NamespaceId; the hand root names the same namespace in dns_config.namespace_id only, which the provider needs for a DNS namespace"
+  },
+  {
+    "side": "both",
+    "match": "aws_lambda_function.api_proxy",
+    "attribute": "environment[0].variables.ONTOLOGY_ENGINE_ENDPOINT",
+    "reason": "the CDK writes the service namespace's name, known at synth; the hand root reads it from the network root's service-namespace-name parameter, which the check masks as external"
+  },
+  {
+    "side": "both",
+    "match": "aws_ssm_parameter.cdk[\"endpoint\"]",
+    "attribute": "value",
+    "reason": "the CDK writes the service namespace's name, known at synth; the hand root reads it from the network root's service-namespace-name parameter, which the check masks as external"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_cloudwatch_dashboard.induction_dashboard_ba316_f0_a",
+    "reason": "not yet compared: awscc_cloudwatch_dashboard (cdk-tf) vs aws_cloudwatch_dashboard (hand root); the provider schemas differ"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_cloudwatch_dashboard.monitoring_dashboards_dashboard7_d19_b914",
+    "reason": "not yet compared: awscc_cloudwatch_dashboard (cdk-tf) vs aws_cloudwatch_dashboard (hand root); the provider schemas differ"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_ecs_task_definition.ontology_task_def_afe5078_a",
+    "reason": "not yet compared: awscc_ecs_task_definition (cdk-tf) vs aws_ecs_task_definition (hand root); the provider schemas differ"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_logs_metric_filter.oom_event_metric_filter291_cf42_c",
+    "reason": "not yet compared: awscc_logs_metric_filter (cdk-tf) vs aws_cloudwatch_log_metric_filter (hand root); the provider schemas differ"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_logs_metric_filter.proxy_grant_read_failed_filter_e8_e5_b28_a",
+    "reason": "not yet compared: awscc_logs_metric_filter (cdk-tf) vs aws_cloudwatch_log_metric_filter (hand root); the provider schemas differ"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_opensearchserverless_access_policy.oss_data_access_policy",
+    "reason": "not yet compared: awscc_opensearchserverless_access_policy (cdk-tf) vs aws_opensearchserverless_access_policy (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_cloudwatch_dashboard.induction",
+    "reason": "not yet compared: awscc_cloudwatch_dashboard (cdk-tf) vs aws_cloudwatch_dashboard (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_cloudwatch_dashboard.monitoring",
+    "reason": "not yet compared: awscc_cloudwatch_dashboard (cdk-tf) vs aws_cloudwatch_dashboard (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_cloudwatch_log_metric_filter.oom",
+    "reason": "not yet compared: awscc_logs_metric_filter (cdk-tf) vs aws_cloudwatch_log_metric_filter (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_cloudwatch_log_metric_filter.proxy_grant_read_failed",
+    "reason": "not yet compared: awscc_logs_metric_filter (cdk-tf) vs aws_cloudwatch_log_metric_filter (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_ecs_task_definition.ontology",
+    "reason": "not yet compared: awscc_ecs_task_definition (cdk-tf) vs aws_ecs_task_definition (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_opensearchserverless_access_policy.ontology",
+    "reason": "not yet compared: awscc_opensearchserverless_access_policy (cdk-tf) vs aws_opensearchserverless_access_policy (hand root); the provider schemas differ"
+  }
+]

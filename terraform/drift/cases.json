@@ -1,0 +1,113 @@
+{
+  "cases": [
+    {
+      "name": "dev",
+      "roots": "all"
+    },
+    {
+      "name": "jdbc-peering",
+      "context": {
+        "jdbc_peer_vpc_id": "vpc-0example",
+        "jdbc_peer_cidrs": "10.99.0.0/16",
+        "jdbc_peer_owner_id": "111122223333",
+        "jdbc_peer_region": "us-west-2"
+      },
+      "tfvars": [
+        "terraform/drift/cases/jdbc-peering.tfvars"
+      ],
+      "roots": [
+        "network",
+        "serve"
+      ]
+    },
+    {
+      "name": "custom-domain",
+      "context": {
+        "ui_domain": "app.example.test",
+        "ui_cert_arn": "arn:aws:acm:us-east-1:111122223333:certificate/00000000-0000-0000-0000-000000000001",
+        "api_domain": "api.example.test",
+        "api_cert_arn": "arn:aws:acm:us-east-1:111122223333:certificate/00000000-0000-0000-0000-000000000002",
+        "hosted_zone_id": "Z0EXAMPLE00000"
+      },
+      "tfvars": [
+        "terraform/drift/cases/custom-domain.tfvars"
+      ],
+      "roots": [
+        "api",
+        "data-layer",
+        "metric-service",
+        "namespace",
+        "ontology",
+        "sources",
+        "storage",
+        "web"
+      ]
+    },
+    {
+      "name": "ocsp-off",
+      "context": {
+        "connector_ocsp_egress": "false"
+      },
+      "tfvars": [
+        "terraform/drift/cases/ocsp-off.tfvars"
+      ],
+      "roots": [
+        "network"
+      ]
+    },
+    {
+      "name": "connector-egress-cidrs",
+      "context": {
+        "connector_egress_cidrs": "192.0.2.0/24,198.51.100.0/24"
+      },
+      "tfvars": [
+        "terraform/drift/cases/connector-egress-cidrs.tfvars"
+      ],
+      "roots": [
+        "network"
+      ]
+    },
+    {
+      "name": "api-supplied-role-and-waf",
+      "context": {
+        "api_gateway_cloudwatch_role": "false",
+        "api_web_acl_id": "arn:aws:wafv2:us-east-1:111122223333:regional/webacl/example/00000000-0000-0000-0000-000000000003"
+      },
+      "tfvars": [
+        "terraform/drift/cases/api-supplied-role-and-waf.tfvars"
+      ],
+      "roots": [
+        "api"
+      ]
+    },
+    {
+      "name": "api-regional-endpoint",
+      "context": {
+        "api_endpoint_type": "REGIONAL"
+      },
+      "tfvars": [
+        "terraform/drift/cases/api-regional-endpoint.tfvars"
+      ],
+      "roots": [
+        "api"
+      ]
+    },
+    {
+      "name": "graph-source-clusters",
+      "context": {
+        "graph_source_neptune_clusters": "cluster-EXAMPLE1"
+      },
+      "tfvars": [
+        "terraform/drift/cases/graph-source-clusters.tfvars"
+      ],
+      "roots": [
+        "metric-service",
+        "serve",
+        "sources"
+      ]
+    }
+  ],
+  "uncovered": {
+    "edge-waf": "the CDK app creates this stack only when CDK_DEFAULT_ACCOUNT is set, which needs real credentials"
+  }
+}

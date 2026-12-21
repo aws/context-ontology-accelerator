@@ -1,0 +1,5 @@
+{
+  "pairs": {
+    "aws_cloudwatch_event_target.ontology_task_oom_rule_a5651_e42_target_0": "aws_cloudwatch_event_target.oom"
+  }
+}

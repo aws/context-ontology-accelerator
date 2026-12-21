@@ -7,7 +7,11 @@
     },
     "test": {
       "inputs": ["default", "^default"],
-      "command": "uv run --no-sync pytest packages/metric-graph/tests/unit -n 2 -q --tb=short --junitxml=packages/metric-graph/junit.xml"
+      "command": "uv run --no-sync pytest packages/metric-graph/tests/unit -n ${METRIC_GRAPH_PYTEST_WORKERS:-2} -q --tb=short --junitxml=packages/metric-graph/junit.xml",
+      "options": { "env": { "METRIC_GRAPH_PYTEST_WORKERS": "2" } },
+      "configurations": {
+        "train": { "env": { "METRIC_GRAPH_PYTEST_WORKERS": "4" } }
+      }
     },
     "integ": {
       "inputs": ["default", "^default"],

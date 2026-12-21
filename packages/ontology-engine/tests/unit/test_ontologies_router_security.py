@@ -5,12 +5,34 @@
 
 from __future__ import annotations
 
+import builtins
+import contextlib
 import os
+import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 pytestmark = pytest.mark.unit
+
+
+@contextlib.contextmanager
+def _spy_opens():
+    """Yield the base names of the files opened through ``open`` or ``os.open`` meanwhile."""
+    names: list[str] = []
+    real_open, real_os_open = builtins.open, os.open
+
+    def spy_open(file, *args, **kwargs):
+        if isinstance(file, (str, bytes, os.PathLike)):
+            names.append(os.path.basename(os.fsdecode(file)))
+        return real_open(file, *args, **kwargs)
+
+    def spy_os_open(path, *args, **kwargs):
+        names.append(os.path.basename(os.fsdecode(path)))
+        return real_os_open(path, *args, **kwargs)
+
+    with patch.object(builtins, "open", spy_open), patch.object(os, "open", spy_os_open):
+        yield names
 
 
 class TestHTTPErrorMessageSanitization:
@@ -174,6 +196,94 @@ class TestPersistUploadPathTraversal:
         with pytest.raises(ValueError, match="Path traversal"):
             ontologies._persist_upload("ns", "ont", b"data", "turtle")
         assert not list(evil.iterdir()), "nothing may be written outside the storage root"
+
+    def test_a_hard_link_at_the_name_is_not_written_through(self, storage_root):
+        """A second name of another namespace's file: refused, and that file left as it was."""
+        from coa_ontology.catalog.routers import ontologies
+
+        (storage_root / "nsa").mkdir()
+        (storage_root / "nsb").mkdir()
+        (storage_root / "nsb" / "o.ttl").write_bytes(b"NSB-CONTENT")
+        os.link(storage_root / "nsb" / "o.ttl", storage_root / "nsa" / "http_ex_o.ttl")
+
+        with pytest.raises(ValueError, match="Refused to write ontology id 'http://ex/o'"):
+            ontologies._persist_upload("nsa", "http://ex/o", b"WRITTEN-BY-NSA", "turtle")
+        assert (storage_root / "nsb" / "o.ttl").read_bytes() == b"NSB-CONTENT"
+
+    @pytest.mark.parametrize("kind", ["fifo", "directory"])
+    def test_a_name_that_is_not_a_regular_file_is_not_written(self, storage_root, kind):
+        """Run in a thread: without O_NONBLOCK the open of a FIFO with no reader would never return."""
+        from coa_ontology.catalog.routers import ontologies
+
+        (storage_root / "nsa").mkdir()
+        name = storage_root / "nsa" / "http_ex_o.ttl"
+        os.mkfifo(name) if kind == "fifo" else name.mkdir()
+        outcome: list = []
+
+        def write():
+            try:
+                ontologies._persist_upload("nsa", "http://ex/o", b"data", "turtle")
+            except ValueError as e:
+                outcome.append(str(e))
+
+        worker = threading.Thread(target=write, daemon=True)
+        worker.start()
+        worker.join(timeout=10)
+        assert not worker.is_alive(), "the open blocked on the FIFO"
+        assert len(outcome) == 1 and outcome[0].startswith("Refused to write ontology id 'http://ex/o': ")
+
+    @pytest.mark.parametrize("failing", ["fstat", "ftruncate"])
+    def test_a_check_that_fails_closes_the_file(self, storage_root, monkeypatch, failing):
+        from coa_ontology.catalog.routers import ontologies
+
+        (storage_root / "ns").mkdir()
+        (storage_root / "ns" / "http_ex_o.ttl").write_bytes(b"old")  # there already: the write truncates
+
+        def fail(*args, **kwargs):
+            raise OSError(5, "Input/output error")
+
+        open_before = len(os.listdir("/dev/fd"))
+        monkeypatch.setattr(ontologies.os, failing, fail)
+        with pytest.raises(OSError, match="Input/output error"):
+            ontologies._persist_upload("ns", "http://ex/o", b"new", "turtle")
+        monkeypatch.undo()
+        assert len(os.listdir("/dev/fd")) == open_before, "the file's descriptor was left open"
+
+    def test_a_write_over_an_existing_file_truncates_it(self, storage_root):
+        """O_TRUNC is applied after the checks: a shorter upload leaves none of the old bytes."""
+        from coa_ontology.catalog.routers import ontologies
+
+        (storage_root / "ns").mkdir()
+        (storage_root / "ns" / "http_ex_o.ttl").write_bytes(b"OLD-LONGER-CONTENT")
+
+        dest = ontologies._persist_upload("ns", "http://ex/o", b"new", "turtle")
+
+        assert os.path.realpath(dest) == os.path.realpath(storage_root / "ns" / "http_ex_o.ttl")
+        assert (storage_root / "ns" / "http_ex_o.ttl").read_bytes() == b"new"
+
+    @pytest.mark.parametrize("relative", ["ns/sub/x.ttl", "other/x.ttl", "ns/../other/x.ttl", "x.ttl"])
+    def test_a_read_outside_the_namespace_directory_is_refused(self, storage_root, relative):
+        """Only a file directly in ``<root>/<namespace>`` is read: not a subdirectory's, not another namespace's."""
+        from coa_ontology.catalog.routers import ontologies
+
+        for directory in ("ns/sub", "other"):
+            (storage_root / directory).mkdir(parents=True, exist_ok=True)
+        for relative_file in ("ns/sub/x.ttl", "other/x.ttl", "x.ttl"):
+            (storage_root / relative_file).write_bytes(b"NOT-NS")
+
+        with pytest.raises(ValueError, match="is not directly in the storage directory of namespace 'ns'"):
+            ontologies._read_namespace_file("ns", str(storage_root / relative))
+
+    def test_a_namespace_directory_linked_to_another_namespace_is_not_written(self, storage_root):
+        """``nsa`` linked to ``nsb`` resolves inside the root: the write must still not land in nsb."""
+        from coa_ontology.catalog.routers import ontologies
+
+        (storage_root / "nsb").mkdir()
+        (storage_root / "nsa").symlink_to(storage_root / "nsb")
+
+        with pytest.raises(ValueError, match="Path traversal"):
+            ontologies._persist_upload("nsa", "http://ex/o", b"data", "turtle")
+        assert not list((storage_root / "nsb").iterdir()), "nothing may be written into another namespace"
 
     def test_distinct_ontology_iris_do_not_collide_on_one_filename(self, storage_root):
         """Ontology ids are IRIs that often differ only before the last ``/``.
@@ -344,6 +454,18 @@ class TestFetchDestinationIsNamespaceScoped:
         assert exc.value.status_code == 400
         assert not outside.exists(), "nothing may be written through the symlink"
 
+    def test_a_namespace_directory_linked_to_another_is_not_written(self, storage_root):
+        from fastapi import HTTPException
+
+        (storage_root / "nsb").mkdir()
+        (storage_root / "nsa").symlink_to(storage_root / "nsb")
+
+        with pytest.raises(HTTPException) as exc:
+            self._fetch("https://schema.org/", "nsa", b"<http://a> a <http://x> .")
+
+        assert exc.value.status_code == 400
+        assert not list((storage_root / "nsb").iterdir()), "nothing may be cached into another namespace"
+
     def test_filesystem_failure_returns_500_not_a_bare_oserror(self, storage_root, monkeypatch):
         """A disk/permission failure must surface as a handled 500."""
         from coa_ontology.catalog.routers import ontologies
@@ -465,6 +587,7 @@ class TestDownloadFallbackContainment:
             pytest.param("nsb", "nsa", id="another namespace's directory"),
             pytest.param("", "nsa", id="loose in the shared root"),
             pytest.param("nsb", "nsa/../nsb", id="namespace with a traversal"),
+            pytest.param("nsa/sub", "nsa", id="a subdirectory of the namespace's"),
         ],
     )
     def test_registry_file_path_outside_the_namespace_is_refused(self, storage_root, where, namespace):
@@ -520,3 +643,133 @@ class TestDownloadFallbackContainment:
         assert result["downloadUrl"] == "https://s3.example/presigned"
         # The bytes offloaded are the in-root file's own contents.
         assert "ex:A" in offload.call_args[0][2]
+
+    @staticmethod
+    def _download(namespace, file_path, offload):
+        """Run the local-file fallback for a registry ``file_path``, offloading through ``offload``."""
+        from coa_ontology.catalog.routers import ontologies
+
+        graph = MagicMock()
+        graph.get_graph_turtle.return_value = None
+        with (
+            patch.object(ontologies, "_graph", return_value=graph),
+            patch.object(ontologies.dynamo_store, "get_ontology_registry", return_value={"file_path": file_path}),
+            patch.object(ontologies.dynamo_store, "write_and_presign_ontology_download", offload),
+        ):
+            return ontologies.download_ontology_file("http://ex/onto", namespace=namespace)
+
+    def test_a_namespace_directory_linked_to_another_namespace_is_refused(self, storage_root):
+        """``nsa`` linked to ``nsb``: realpath on both sides would call nsb's file nsa's own."""
+        from fastapi import HTTPException
+
+        (storage_root / "nsb").mkdir()
+        (storage_root / "nsb" / "o.ttl").write_text("@prefix ex: <http://ex/> . ex:B a ex:Secret .", encoding="utf-8")
+        (storage_root / "nsa").symlink_to(storage_root / "nsb")
+        offload = MagicMock(return_value="https://s3.example/presigned")
+
+        with _spy_opens() as opened, pytest.raises(HTTPException) as exc:
+            self._download("nsa", str(storage_root / "nsa" / "o.ttl"), offload)
+
+        assert exc.value.status_code == 403
+        offload.assert_not_called()  # no download URL
+        assert "o.ttl" not in opened, "the other namespace's file was opened"
+
+    @pytest.mark.parametrize(
+        "target",
+        [
+            pytest.param("nsa/real.ttl", id="to a file of the same namespace"),
+            pytest.param("nsb/o.ttl", id="to another namespace's file"),
+        ],
+    )
+    def test_a_linked_file_is_refused(self, storage_root, target):
+        from fastapi import HTTPException
+
+        for rel in ("nsa/real.ttl", "nsb/o.ttl"):
+            (storage_root / rel).parent.mkdir(exist_ok=True)
+            (storage_root / rel).write_text("@prefix ex: <http://ex/> . ex:B a ex:Class .", encoding="utf-8")
+        link = storage_root / "nsa" / "link.ttl"
+        link.symlink_to(storage_root / target)
+        offload = MagicMock(return_value="https://s3.example/presigned")
+
+        with pytest.raises(HTTPException) as exc:
+            self._download("nsa", str(link), offload)
+
+        assert exc.value.status_code == 403
+        offload.assert_not_called()
+
+    def test_a_file_persist_upload_wrote_is_served(self, storage_root):
+        from coa_ontology.catalog.routers import ontologies
+
+        dest = ontologies._persist_upload("ns", "http://ex/onto", b"@prefix ex: <http://ex/> . ex:A a ex:C .", "turtle")
+        offload = MagicMock(return_value="https://s3.example/presigned")
+
+        result = self._download("ns", dest, offload)
+
+        assert result["downloadUrl"] == "https://s3.example/presigned"
+        assert "ex:A a ex:C" in offload.call_args[0][2]
+
+    def test_a_storage_root_that_is_itself_a_link_still_works(self, storage_root, tmp_path, monkeypatch):
+        """Nothing under the configured root may be a link; the root itself may be one."""
+        from coa_ontology.catalog.routers import ontologies
+
+        linked_root = tmp_path / "root-link"
+        linked_root.symlink_to(storage_root)
+        monkeypatch.setattr(ontologies, "ONTOLOGY_STORAGE_PATH", str(linked_root))
+        dest = ontologies._persist_upload("ns", "http://ex/onto", b"@prefix ex: <http://ex/> . ex:A a ex:C .", "turtle")
+        offload = MagicMock(return_value="https://s3.example/presigned")
+
+        result = self._download("ns", dest, offload)
+
+        assert (storage_root / "ns").is_dir()
+        assert result["downloadUrl"] == "https://s3.example/presigned"
+        assert "ex:A a ex:C" in offload.call_args[0][2]
+
+    def test_a_stored_file_that_is_not_utf8_is_an_error_not_a_refusal(self, storage_root):
+        """The namespace's own file: decoding fails as before (a 500), not as an access refusal (403)."""
+        from coa_ontology.catalog.routers import ontologies
+
+        latin1 = '<?xml version="1.0" encoding="ISO-8859-1"?><rdf:RDF/><!-- café -->'.encode("latin-1")
+        dest = ontologies._persist_upload("ns", "http://ex/onto", latin1, "rdf-xml")
+        offload = MagicMock(return_value="https://s3.example/presigned")
+
+        with pytest.raises(UnicodeDecodeError):
+            self._download("ns", dest, offload)
+        offload.assert_not_called()
+
+    def test_a_hard_link_to_another_namespaces_file_is_refused(self, storage_root):
+        from fastapi import HTTPException
+
+        (storage_root / "nsa").mkdir()
+        (storage_root / "nsb").mkdir()
+        (storage_root / "nsb" / "o.ttl").write_text("@prefix ex: <http://ex/> . ex:B a ex:Secret .", encoding="utf-8")
+        os.link(storage_root / "nsb" / "o.ttl", storage_root / "nsa" / "o.ttl")
+        offload = MagicMock(return_value="https://s3.example/presigned")
+
+        with pytest.raises(HTTPException) as exc:
+            self._download("nsa", str(storage_root / "nsa" / "o.ttl"), offload)
+
+        assert exc.value.status_code == 403
+        offload.assert_not_called()
+
+    @pytest.mark.parametrize("kind", ["fifo", "directory"])
+    def test_a_name_that_is_not_a_regular_file_is_refused_without_blocking(self, storage_root, kind):
+        from fastapi import HTTPException
+
+        (storage_root / "nsa").mkdir()
+        name = storage_root / "nsa" / "o.ttl"
+        os.mkfifo(name) if kind == "fifo" else name.mkdir()
+        offload = MagicMock(return_value="https://s3.example/presigned")
+        outcome: list = []
+
+        def download():
+            try:
+                self._download("nsa", str(name), offload)
+            except HTTPException as e:
+                outcome.append(e.status_code)
+
+        worker = threading.Thread(target=download, daemon=True)
+        worker.start()
+        worker.join(timeout=10)
+        assert not worker.is_alive(), "the open blocked on the FIFO"
+        assert outcome == [403]
+        offload.assert_not_called()

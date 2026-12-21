@@ -79,13 +79,25 @@ def _build_cm_profile(profile: dict) -> dict:
 
 
 def _raise_for_cm_error(response: dict) -> None:
-    """Raise ContextManagerError if CM signalled a >=400 status.
+    """Raise ContextManagerError if CM signalled a >=400 status, or failed with no status at all.
 
     Data-layer's handler forwards CM's ``statusCode`` verbatim; the MCP tool
     layer must not silently downgrade every failure to a 500. Callers that
     catch ``ContextManagerError`` can preserve the code, and tell two errors with
     one code apart by ``error_type`` (a 404 ``NoResultError`` is not a missing namespace).
+
+    An exception that escapes serve's entrypoint comes as bedrock-agentcore's own event, which has
+    no ``statusCode``, as a successful answer has none, and no ``result``, but an ``error_type`` and
+    a string ``error``, the exception's text. That shape alone tells it apart, whatever the SDK's
+    ``message`` says, and its text is not passed on.
     """
+    if (
+        "statusCode" not in response
+        and "result" not in response
+        and "error_type" in response
+        and isinstance(response.get("error"), str)
+    ):
+        raise ContextManagerError(500, "Context Manager failed while answering")
     status_code = response.get("statusCode")
     if isinstance(status_code, int) and status_code >= 400:
         message = response.get("message") or response.get("error") or "Context Manager error"

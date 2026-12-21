@@ -8,12 +8,17 @@
 prints `<action> <logical id> <physical id> <type>` per DELETE_FAILED resource. Actions:
 retain-runtime-sg, retain-deleted-runtime, empty-bucket, foreign-bucket, eni-pinned, unknown.
 `stacks <manifest.json>` prints `<artifact id> <stack name> <region>` per stack.
+`context <key> <default> <file>...` prints `<verdict> <file> <value as JSON>` for a key with a scalar value,
+such as resource_prefix, as the CDK CLI gives it to the app from these files' context, compared whole, type
+and all, with the app's default for it: unset, same, differs, not_a_string or control_character (see
+context_verdict).
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from collections.abc import Iterable
@@ -121,6 +126,56 @@ def assembly_stacks(manifest: dict, default_region: str = "") -> list[tuple[str,
     return stacks
 
 
+def context_value(key: str, files: list[str]) -> tuple[object, str] | None:
+    """`key` and the file it is in, as the CDK CLI gives the app a scalar value: the first file that has it
+    wins. (An object value it would merge with those of the files after it.)
+
+    Give the files in the CLI's order, cdk.json, cdk.context.json, ~/.cdk.json; a cdk.context.json is
+    the context itself, the others hold it under "context". A file that is missing is skipped, and one
+    that cannot be read, or whose top level is not a JSON object, raises ValueError naming it.
+    """
+    for path in files:
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8-sig") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError) as error:  # ValueError: not JSON, or not UTF-8
+            raise ValueError(f"{path}: {error}") from error
+        if not isinstance(data, dict):
+            raise ValueError(f"{path}: not a JSON object")
+        context = data if os.path.basename(path) == "cdk.context.json" else data.get("context", {})
+        if isinstance(context, dict) and key in context:
+            return context[key], path
+    return None
+
+
+# Control characters (C0, DEL, C1) and the line and paragraph separators: a fixed set, whatever the Unicode
+# version of the python3 that runs this, and the characters a shell reading the value would split it at.
+_CONTROL_CHARACTERS = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+def context_verdict(key: str, default: str, files: list[str]) -> tuple[str, str, str]:
+    """How the value the CDK CLI gives the app for `key` compares with the app's `default` for it.
+
+    Returns (verdict, the file it is in, the value as JSON), the verdict one of: unset (no file has it, or it
+    is null, which infra/lib/context.ts takes as unset and so the default), same (the very string), differs
+    (another string), not_a_string, or control_character (a string with a tab, line break or other control
+    character). The whole value is compared, so a shell reading one line of it cannot take a first line that
+    is the default for the value; the JSON of it is one line of ASCII.
+    """
+    found = context_value(key, files)
+    if found is None or found[0] is None:
+        return "unset", "", ""
+    value, path = found
+    shown = json.dumps(value)
+    if not isinstance(value, str):
+        return "not_a_string", path, shown
+    if _CONTROL_CHARACTERS.search(value):
+        return "control_character", path, shown
+    return ("same" if value == default else "differs"), path, shown
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Classify DELETE_FAILED stack resources for scripts/destroy.sh.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -134,7 +189,19 @@ def main(argv: list[str] | None = None) -> int:
     stacks_cmd = sub.add_parser("stacks")
     stacks_cmd.add_argument("manifest", help="cdk.out/manifest.json")
     stacks_cmd.add_argument("--default-region", default="", help="region of environment-agnostic stacks")
+    context_cmd = sub.add_parser("context")
+    context_cmd.add_argument("key", help="the context key")
+    context_cmd.add_argument("default", help="the app's default for it")
+    context_cmd.add_argument("files", nargs="+", help="cdk.json, cdk.context.json, ~/.cdk.json, in that order")
     args = parser.parse_args(argv)
+    if args.command == "context":
+        try:
+            verdict, path, shown = context_verdict(args.key, args.default, args.files)
+        except ValueError as error:
+            sys.stderr.write(f"{error}\n")
+            return 1
+        sys.stdout.write(f"{verdict}\t{path}\t{shown}\n")
+        return 0
     if args.command == "stacks":
         with open(args.manifest, encoding="utf-8") as handle:
             for artifact_id, name, region in assembly_stacks(json.load(handle), args.default_region):

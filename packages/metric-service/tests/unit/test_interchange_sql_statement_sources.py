@@ -16,6 +16,7 @@ written, as a dataset's is; one that is registered imports even when no dataset 
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from typing import Any
 from unittest.mock import patch
 
@@ -27,6 +28,7 @@ from coa_metrics import ossie
 from coa_metrics.api import evaluate_metrics
 from coa_metrics.governed_store import NeptuneEnvelopeStore, governed_request
 from coa_metrics.neptune_client import MetricDefinition, MetricDialect, MetricNeptuneClient
+from coa_metrics.source_status import PERMISSIVE_ENV
 
 from .governed_fixtures import AFFINITY, EXPORT_NATIVE, GRAPH_SOURCE, NAMESPACES, SQL_DOCUMENTS, SQL_SOURCE
 from .interchange_fixtures import dispatch
@@ -291,6 +293,119 @@ def test_with_fragment_metrics_a_graph_namespace_s_fragment_metric_exports_on_a_
     assert _legacy_losses(body) == [], body["losses"]
     record = _fragment_metric(doc, "console_fragment")
     assert record["_expression"] == [{"dialect": "ANSI_SQL", "expression": "COUNT(DISTINCT orders.id)"}], record
+    counted_field = record["_expression"][0]["expression"].removeprefix("COUNT(DISTINCT orders.").removesuffix(")")
+    assert counted_field in {field["name"] for field in doc["datasets"][0]["fields"]}
+
+
+@pytest.mark.parametrize(
+    ("stored_column", "member_column", "field"),
+    [("oid", "oid", "order_id"), ("order", "order", "order_id"), ("oid", "order", "order"), ("oid", "id", "id")],
+)
+def test_fragment_count_reads_the_declared_member_field_on_a_governed_table(
+    stored_column: str, member_column: str, field: str
+) -> None:
+    documents = deepcopy(SQL_DOCUMENTS)
+    documents[0]["document"]["fields"][0]["expr"] = {"column": stored_column}
+    _load("N1", "orders_db", documents)
+    _write("N1", _main_metric("members", expression_dialects=[], fragment=FragmentSpec(f"m.{member_column}")))
+    status, body = _send("GET", EXPORT_OSSIE, "N1", query=WITH_FRAGMENTS)
+    assert status == 200, body
+    doc = ossie.load(body["content"])
+    assert not [loss for loss in body["losses"] if loss["reason"] == "fragment_member_field_conflict"]
+    fields = {item["name"]: item for item in doc["datasets"][0]["fields"]}
+    sql_name = '"order"' if field == "order" else field
+    assert _fragment_metric(doc, "members")["_expression"][0]["expression"] == f"COUNT(DISTINCT orders.{sql_name})"
+    assert fields[field]["expression"]["dialects"][0]["expression"] == (
+        f'"{member_column}"' if member_column in {"order", "oid"} else member_column
+    )
+    with patch.dict("os.environ", {PERMISSIVE_ENV: "true"}):
+        status, report = _send("POST", IMPORT_OSSIE, "N3", {"content": body["content"]})
+    assert status == 200, report
+    assert ossie.load(_exported("N3"))["datasets"] == ossie.load(_exported("N1"))["datasets"]
+
+
+@pytest.mark.parametrize(
+    ("stored_column", "member_column", "counted_field"),
+    [("order_id", "ORDER_ID", "order_id"), ("oid", "order_id", "order_id_2"), ("oid", "ORDER_ID", "ORDER_ID_2")],
+)
+def test_fragment_member_field_clashes_round_trip(stored_column: str, member_column: str, counted_field: str) -> None:
+    documents = deepcopy(SQL_DOCUMENTS)
+    documents[0]["document"]["fields"][0]["expr"] = {"column": stored_column}
+    _load("N1", "orders_db", documents)
+    _write("N1", _main_metric("members", expression_dialects=[], fragment=FragmentSpec(f"m.{member_column}")))
+    status, body = _send("GET", EXPORT_OSSIE, "N1", query=WITH_FRAGMENTS)
+    assert status == 200, body
+    doc = ossie.load(body["content"])
+    record = _fragment_metric(doc, "members")
+    assert record["fragment"]["memberKey"] == f"m.{member_column}"
+    assert record["_expression"][0]["expression"] == f"COUNT(DISTINCT orders.{counted_field})"
+    conflicts = [loss for loss in body["losses"] if loss["reason"] == "fragment_member_field_conflict"]
+    if counted_field.endswith("_2"):
+        assert len(conflicts) == 1 and conflicts[0]["object"] == "metric:members"
+        assert conflicts[0]["message"] == (
+            f"dataset 'orders' already uses {member_column!r}; field {counted_field!r} reads the member column"
+        )
+    else:
+        assert not conflicts
+    fields = {f["name"]: f for f in doc["datasets"][0]["fields"]}
+    physical = fields[counted_field]["expression"]["dialects"][0]["expression"]
+    assert physical == (stored_column if counted_field == "order_id" else member_column)
+    with patch.dict("os.environ", {PERMISSIVE_ENV: "true"}):
+        status, report = _send("POST", IMPORT_OSSIE, "N3", {"content": body["content"]})
+    assert status == 200, report
+    status, rebuilt = _send("GET", EXPORT_OSSIE, "N3", query=WITH_FRAGMENTS)
+    assert status == 200, rebuilt
+    assert _fragment_metric(ossie.load(rebuilt["content"]), "members") == record
+    assert ossie.load(_exported("N3"))["datasets"] == ossie.load(_exported("N1"))["datasets"]
+
+
+@pytest.mark.parametrize("primary_key", [["order_id"], []], ids=["keyed", "keyless"])
+def test_fragments_reusing_a_suffixed_member_field_each_report_the_clash(primary_key: list[str]) -> None:
+    dataset = deepcopy(SQL_DOCUMENTS[0])
+    dataset["document"]["primaryKey"] = primary_key
+    dataset["document"]["fields"][0]["expr"] = {"column": "oid"}
+    _load("N1", "orders_db", [dataset])
+    for name in ("first_count", "second_count"):
+        _write("N1", _main_metric(name, expression_dialects=[], fragment=FragmentSpec("m.order_id")))
+    status, body = _send("GET", EXPORT_OSSIE, "N1", query=WITH_FRAGMENTS)
+    assert status == 200, body
+    doc = ossie.load(body["content"])
+    for name in ("first_count", "second_count"):
+        assert _fragment_metric(doc, name)["_expression"][0]["expression"] == "COUNT(DISTINCT orders.order_id_2)"
+    assert [loss for loss in body["losses"] if loss["reason"] == "fragment_member_field_conflict"] == [
+        {
+            "object": f"metric:{name}",
+            "path": "fragment.memberKey",
+            "reason": "fragment_member_field_conflict",
+            "message": "dataset 'orders' already uses 'order_id'; field 'order_id_2' reads the member column",
+        }
+        for name in ("first_count", "second_count")
+    ]
+
+
+@pytest.mark.parametrize("payload", [{"fragmentMemberOnly": False}, {"fragmentMemberOnly": True, "filterable": True}])
+def test_tampered_fragment_member_marker_refuses_import_atomically(payload: dict[str, object]) -> None:
+    _load("N1", "orders_db", SQL_DOCUMENTS)
+    _fragment_on("sales.orders", "members")
+    status, body = _send("GET", EXPORT_OSSIE, "N1", query=WITH_FRAGMENTS)
+    assert status == 200, body
+    doc = ossie.load(body["content"])
+    field = next(f for f in doc["datasets"][0]["fields"] if f["name"] == "id")
+    field["custom_extensions"][0]["data"] = json.dumps(payload)
+    before = NeptuneEnvelopeStore(["N3"]).snapshot()
+    status, error = _send("POST", IMPORT_OSSIE, "N3", {"content": ossie.dump(doc)})
+    assert (status, error["code"]) == (400, "schema_validation")
+    assert "fragmentMemberOnly must be true and stand alone" in error["message"]
+    assert NeptuneEnvelopeStore(["N3"]).snapshot() == before
+
+
+def test_synthesized_fragment_member_quotes_reserved_column() -> None:
+    _write("N1", _main_metric("members", expression_dialects=[], fragment=FragmentSpec("m.order")))
+    status, body = _send("GET", EXPORT_OSSIE, "N1", query=WITH_FRAGMENTS)
+    assert status == 200, body
+    doc = ossie.load(body["content"])
+    assert doc["datasets"][0]["fields"][0]["expression"]["dialects"][0]["expression"] == '"order"'
+    assert _fragment_metric(doc, "members")["_expression"][0]["expression"] == 'COUNT(DISTINCT orders."order")'
 
 
 def test_with_fragment_metrics_a_graph_namespace_exports_its_sql_and_fragment_metrics() -> None:
@@ -344,8 +459,56 @@ def test_with_fragment_metrics_dataset_names_stay_unique_and_only_the_fragments_
     assert counted == {
         "f_held": "COUNT(DISTINCT orders.id)",
         "f_new": "COUNT(DISTINCT brand_new_table.id)",
-        "f_other_orders": "COUNT(DISTINCT other.orders.id)",
+        "f_other_orders": 'COUNT(DISTINCT "other.orders".id)',
     }, counted
+
+
+@pytest.mark.parametrize("with_governed", [True, False])
+def test_fragment_members_on_one_table_in_two_sources_use_their_own_datasets(with_governed: bool) -> None:
+    if with_governed:
+        documents = deepcopy(SQL_DOCUMENTS)
+        documents[0]["document"]["fields"][0]["expr"] = {"column": "oid"}
+        _load("N1", "orders_db", documents)
+    for name, source, column in [("orders_count", "orders_db", "oid"), ("ledger_count", "ledger_db", "order_id")]:
+        _write(
+            "N1",
+            _main_metric(name, expression_dialects=[], data_source_id=source, fragment=FragmentSpec(f"m.{column}")),
+        )
+    status, body = _send("GET", EXPORT_OSSIE, "N1", query=WITH_FRAGMENTS)
+    assert status == 200, body
+    doc = ossie.load(body["content"])
+    datasets = {json.loads(d["custom_extensions"][0]["data"])["dataSourceId"]: d for d in doc["datasets"]}
+    assert set(datasets) == {"orders_db", "ledger_db"}
+    expected = {"orders_db": "orders" if with_governed else "sales.orders_2", "ledger_db": "sales.orders"}
+    assert {source: dataset["name"] for source, dataset in datasets.items()} == expected
+    for name, source, field in [
+        ("orders_count", "orders_db", "order_id" if with_governed else "oid"),
+        ("ledger_count", "ledger_db", "order_id"),
+    ]:
+        dataset = datasets[source]
+        assert field in {item["name"] for item in dataset["fields"]}
+        reference = f'"{dataset["name"]}"' if "." in dataset["name"] else dataset["name"]
+        sql_field = '"oid"' if field == "oid" else field
+        assert _fragment_metric(doc, name)["_expression"][0]["expression"] == f"COUNT(DISTINCT {reference}.{sql_field})"
+
+    with patch.dict("os.environ", {PERMISSIVE_ENV: "true"}):
+        status, report = _send("POST", IMPORT_OSSIE, "N3", {"content": body["content"]})
+    assert status == 200, report
+    status, rebuilt = _send("GET", EXPORT_OSSIE, "N3", query=WITH_FRAGMENTS)
+    assert status == 200, rebuilt
+    restored = ossie.load(rebuilt["content"])
+    assert restored["datasets"] == doc["datasets"]
+    for name in ("orders_count", "ledger_count"):
+        assert _fragment_metric(restored, name) == _fragment_metric(doc, name)
+
+
+def test_fragment_count_quotes_a_reserved_dataset_name() -> None:
+    _fragment_on("sales.order", "orders_count")
+    status, body = _send("GET", EXPORT_OSSIE, "N1", query=WITH_FRAGMENTS)
+    assert status == 200, body
+    doc = ossie.load(body["content"])
+    assert [d["name"] for d in doc["datasets"]] == ["order"]
+    assert _fragment_metric(doc, "orders_count")["_expression"][0]["expression"] == 'COUNT(DISTINCT "order".id)'
 
 
 def test_one_table_under_two_sources_exports_by_default_as_before() -> None:

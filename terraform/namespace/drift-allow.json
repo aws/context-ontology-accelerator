@@ -1,0 +1,63 @@
+[
+  {
+    "side": "hand",
+    "match": "aws_ssm_parameter.export[*]",
+    "reason": "Terraform-only parameter other roots read (parameters.tf); the CDK passes the domain id as a CloudFormation export"
+  },
+  {
+    "side": "hand",
+    "match": "time_sleep.domain_execution_role",
+    "reason": "DataZone assumes the new execution role on CreateDomain and fails with 403 while IAM has not propagated it; CloudFormation's slower pace hides this in the CDK (main.tf)"
+  },
+  {
+    "side": "generated",
+    "match": "terraform_data.coa_relational_table",
+    "reason": "cdk-tf's Delete event for the asset-type custom resource; the hand root sends none, as the domain it lives in is retained and deleted out of band (main.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_lambda_invocation.coa_relational_table",
+    "attribute": "input.RequestType",
+    "reason": "the hand root sends the Update event the provider framework sends (Update is create-or-update in the handler), once per change of the properties; cdk-tf sends Create (main.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_lambda_invocation.coa_relational_table",
+    "attribute": "input.RequestId",
+    "reason": "cdk-tf's framework request id, which the handler does not read"
+  },
+  {
+    "side": "both",
+    "match": "aws_lambda_invocation.coa_relational_table",
+    "attribute": "input.ResourceType",
+    "reason": "cdk-tf's framework resource type, which the handler does not read"
+  },
+  {
+    "side": "both",
+    "match": "aws_lambda_invocation.coa_relational_table",
+    "attribute": "input.StackId",
+    "reason": "cdk-tf's framework field, which the handler does not read"
+  },
+  {
+    "side": "both",
+    "match": "aws_lambda_invocation.coa_relational_table",
+    "attribute": "input.PhysicalResourceId",
+    "reason": "an Update event carries the physical id the handler returned on Create (main.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_lambda_invocation.coa_relational_table",
+    "attribute": "lifecycle_scope",
+    "reason": "the handler switches on RequestType, which lifecycle_scope CRUD cannot set, so the hand root invokes with the default scope once per change of the properties (main.tf)"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_opensearchserverless_access_policy.deletion_pipeline_ns_deletion_graphrag_index_access_cc2_eb134",
+    "reason": "not yet compared: awscc_opensearchserverless_access_policy (cdk-tf) vs aws_opensearchserverless_access_policy (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_opensearchserverless_access_policy.graphrag_index",
+    "reason": "not yet compared: awscc_opensearchserverless_access_policy (cdk-tf) vs aws_opensearchserverless_access_policy (hand root); the provider schemas differ"
+  }
+]

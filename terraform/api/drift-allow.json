@@ -1,0 +1,65 @@
+[
+  {
+    "side": "hand",
+    "match": "aws_ssm_parameter.export[*]",
+    "reason": "Terraform-only parameters later roots read (parameters.tf); the CDK stack passes these values as stack props"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_apigateway_gateway_response.rest_api_default*",
+    "reason": "not yet compared: awscc_apigateway_gateway_response (cdk-tf) vs aws_api_gateway_gateway_response (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_api_gateway_gateway_response.default[*]",
+    "reason": "not yet compared: awscc_apigateway_gateway_response (cdk-tf) vs aws_api_gateway_gateway_response (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "terraform_data.stage_deployment",
+    "reason": "moves the stage to a new deployment only when the definition changes, as the CDK stage follows its Deployment's logical id; the web root's CORS redeploy owns the stage otherwise (api.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_api_gateway_deployment.this",
+    "attribute": "triggers",
+    "reason": "the CDK makes a new Deployment by renaming its logical id after the definition hash; the hand root triggers on the same hash"
+  },
+  {
+    "side": "both",
+    "match": "aws_api_gateway_rest_api.this",
+    "attribute": "endpoint_configuration",
+    "reason": "the CDK and cdk-tf omit API Gateway's default EDGE endpoint configuration; the hand root states EDGE explicitly. Only that value is explained: a REGIONAL hand root against an omitting CDK is drift.",
+    "value": [
+      {
+        "ip_address_type": "<computed>",
+        "types": [
+          "EDGE"
+        ],
+        "vpc_endpoint_ids": []
+      }
+    ]
+  },
+  {
+    "side": "both",
+    "match": "aws_cloudwatch_log_group.cache_invalidation_fn",
+    "attribute": "tags",
+    "reason": "the CDK's Custom::LogRetention creates this log group from a Lambda, untagged; the hand root's group takes the provider default tags"
+  },
+  {
+    "side": "both",
+    "match": "aws_wafv2_web_acl.api[0]",
+    "attribute": "name_prefix",
+    "reason": "the CDK leaves the WebACL name to CloudFormation; the aws provider needs one, so the hand root gives it a generated suffix (api.tf)"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_cloudwatch_dashboard.monitoring_dashboards_dashboard7_d19_b914",
+    "reason": "not yet compared: awscc_cloudwatch_dashboard (cdk-tf) vs aws_cloudwatch_dashboard (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_cloudwatch_dashboard.api",
+    "reason": "not yet compared: awscc_cloudwatch_dashboard (cdk-tf) vs aws_cloudwatch_dashboard (hand root); the provider schemas differ"
+  }
+]

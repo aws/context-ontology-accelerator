@@ -31,7 +31,10 @@ const SECTIONS: NavSection[] = [
     { id: 'coa-native', label: 'COA-Native Files (not yet supported)' },
     { id: 'ossie-fragment-metrics', label: 'Fragment Metrics in Ossie (not yet supported)' },
   ]},
-  { stage: 'Serve', items: [{ id: 'serve', label: 'Serve' }] },
+  { stage: 'Serve', items: [
+    { id: 'serve', label: 'Serve' },
+    { id: 'asking-questions', label: 'Asking Questions' },
+  ]},
   { stage: 'Workflow Agents', items: [
     { id: 'workflow-agents', label: 'Overview' },
     { id: 'workflow-agents-guide', label: 'Guide' },
