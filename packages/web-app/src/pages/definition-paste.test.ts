@@ -263,6 +263,127 @@ describe("reading a pasted definition", () => {
     );
   });
 
+  it.each([
+    ['SUM("window"."order")', "SUM", "order"],
+    ['COUNT(DISTINCT window."order")', "COUNT_DISTINCT", "order"],
+    ['MAX("window".amount)', "MAX", "amount"],
+  ])(
+    "reads quoted simple identifiers from %s",
+    (expression, aggregate, column) => {
+      const doc = structuredClone(OSSIE);
+      doc.datasets[0].name = "window";
+      doc.metrics[0].expression.dialects[0].expression = expression;
+      expect(readDefinition(JSON.stringify(doc))).toMatchObject({
+        kind: "ossie",
+        measure: {
+          table: "orders",
+          column,
+          aggregate,
+          dataSourceId: "affinity_sql",
+        },
+      });
+    },
+  );
+
+  function fragmentCountWithMemberField(field: Record<string, unknown>) {
+    return JSON.stringify({
+      ...OSSIE,
+      datasets: [{ ...OSSIE.datasets[0], fields: [field] }],
+      metrics: [
+        {
+          name: "members",
+          expression: {
+            dialects: [
+              {
+                dialect: "ANSI_SQL",
+                expression: "COUNT(DISTINCT orders.order_id_2)",
+              },
+            ],
+          },
+        },
+      ],
+    });
+  }
+
+  function fragmentCountWithMember(expression: string, dialect = "ANSI_SQL") {
+    return fragmentCountWithMemberField({
+      name: "order_id_2",
+      expression: { dialects: [{ dialect, expression }] },
+    });
+  }
+
+  it.each([
+    ["order_id", "order_id"],
+    ['"order"', "order"],
+  ])(
+    "resolves a fragment's renamed field to source column %s",
+    (expression, column) => {
+      expect(readDefinition(fragmentCountWithMember(expression))).toMatchObject(
+        {
+          kind: "ossie",
+          measure: { aggregate: "COUNT_DISTINCT", table: "orders", column },
+        },
+      );
+    },
+  );
+
+  it.each([
+    ["SNOWFLAKE", "amount"],
+    ["DATABRICKS", "`amount`"],
+  ])("reads a source column from a %s-only field", (dialect, expression) => {
+    expect(
+      readDefinition(fragmentCountWithMember(expression, dialect)),
+    ).toMatchObject({
+      kind: "ossie",
+      measure: { column: "amount" },
+    });
+  });
+
+  it("refuses a declared Ossie field that computes its value", () => {
+    expect(readDefinition(fragmentCountWithMember("order_id + 1"))).toEqual({
+      kind: "error",
+      message:
+        "The Ossie field {field} does not read a single source column, so it cannot fill the form.",
+      values: { field: "orders.order_id_2" },
+    });
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ["has no dialects", { name: "order_id_2", expression: {} }],
+    [
+      "has a non-string expression",
+      {
+        name: "order_id_2",
+        expression: { dialects: [{ dialect: "ANSI_SQL", expression: 42 }] },
+      },
+    ],
+  ])(
+    "cannot fill the form when the counted field's expression %s",
+    (_description, field) => {
+      expect(readDefinition(fragmentCountWithMemberField(field))).toEqual({
+        kind: "error",
+        message:
+          "The Ossie field {field} does not read a single source column, so it cannot fill the form.",
+        values: { field: "orders.order_id_2" },
+      });
+    },
+  );
+
+  it("uses the counted token as the column when the dataset does not declare it as a field", () => {
+    const field = {
+      name: "elsewhere",
+      expression: { dialects: [{ dialect: "ANSI_SQL", expression: "amount" }] },
+    };
+    expect(readDefinition(fragmentCountWithMemberField(field))).toMatchObject({
+      kind: "ossie",
+      measure: {
+        aggregate: "COUNT_DISTINCT",
+        table: "orders",
+        column: "order_id_2",
+      },
+    });
+  });
+
   it("reads an Ossie 0.2.0 file in YAML as its JSON", () => {
     const yaml = `version: 0.2.0
 name: GOLDEN

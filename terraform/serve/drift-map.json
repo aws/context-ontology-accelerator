@@ -1,0 +1,8 @@
+{
+  "pairs": {
+    "aws_security_group.agent_core_sgc3461_d0_c": "aws_security_group.agentcore",
+    "aws_iam_role.session_memory_service_role1528_f90_c": "aws_iam_role.memory",
+    "awscc_bedrockagentcore_memory.session_memory207_e3021": "aws_bedrockagentcore_memory.session",
+    "awscc_bedrockagentcore_runtime.agent_core_runtime2_d1_b9_bf1": "aws_bedrockagentcore_agent_runtime.context_manager"
+  }
+}

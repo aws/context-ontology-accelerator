@@ -1,0 +1,5 @@
+{
+  "pairs": {
+    "aws_lambda_invocation.import_owner_format": "aws_lambda_invocation.import_owner_format"
+  }
+}

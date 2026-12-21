@@ -407,10 +407,10 @@ def test_deploy_env_refusals_point_at_a_section_that_names_what_deploy_allows() 
     assert len(pointers) == 1, f"deploy-env.sh should point at one deploying.md section, not {sorted(pointers)}"
     section = _deploying_section(pointers.pop())
     flags = re.search(r"^\s+(--exclusively \|[^)]*)\) ;;$", script, re.MULTILINE)
-    variables = re.search(r"^\s+(CDK_[A-Z_]+(?: \| CDK_[A-Z_]+)*)\) ;;$", script, re.MULTILINE)
-    assert flags and variables, "precondition: the allowlists are case patterns"
+    variables = re.search(r"coa_cdk_env_refused((?: CDK_[A-Z_]+)+)\)", script)
+    assert flags and variables, "precondition: the allowlists are a case pattern and coa_cdk_env_refused's names"
     allowed = [f.strip() for f in flags.group(1).split("|")] + ["--concurrency", "--progress"]
-    allowed += [v.strip() for v in variables.group(1).split("|")]
+    allowed += variables.group(1).split()
     assert [name for name in allowed if f"`{name}" not in section] == []
     for refused in ("--app", "--plugin", "--role-arn", "CDK_ROLE_ARN", "~/.cdk.json"):
         assert refused in section, f"the section never says {refused} is refused"

@@ -607,6 +607,35 @@ class TestRejectionCode:
             _raise_for_cm_error({"error": "NoResultError", "message": "No result", "statusCode": 404})
         assert (excinfo.value.status_code, excinfo.value.error_type) == (404, "NoResultError")
 
+    @pytest.mark.parametrize(
+        "message",
+        ["An error occurred during streaming", "Streaming failed", None],
+        ids=["the-sdk-wording", "a-reworded-message", "no-message"],
+    )
+    def test_the_sdk_event_for_an_escaped_exception_is_a_500_without_its_text(self, message):
+        """bedrock-agentcore sends an exception that escapes serve as an event with no statusCode: its shape, not
+        its wording, tells it apart, so an SDK upgrade that rewords the message changes nothing."""
+        from coa_mcp.clients.context_manager import ContextManagerError
+        from coa_mcp.tools.execution import _raise_for_cm_error
+
+        event = {
+            "error": "An error occurred (AccessDeniedException): arn:aws:bedrock-agentcore:us-east-1:1:memory/m-x",
+            "error_type": "ClientError",
+            **({"message": message} if message is not None else {}),
+        }
+        with pytest.raises(ContextManagerError) as excinfo:
+            _raise_for_cm_error(event)
+        assert excinfo.value.status_code == 500
+        assert "memory/m-x" not in excinfo.value.describe() and "AccessDenied" not in str(excinfo.value)
+
+    def test_an_answer_without_a_status_code_is_no_error(self):
+        from coa_mcp.tools.execution import _raise_for_cm_error
+
+        _raise_for_cm_error({"result": {"resultRows": []}, "requestId": "r1"})
+        _raise_for_cm_error({"result": {"message": "An error occurred during streaming"}})
+        # An answer has a result, so it is never taken for the SDK's event.
+        _raise_for_cm_error({"result": {"resultRows": []}, "error_type": "Warning", "error": "partial"})
+
     def test_other_errors_describe_as_before(self):
         from coa_mcp.clients.context_manager import ContextManagerError
 

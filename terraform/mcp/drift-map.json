@@ -1,0 +1,6 @@
+{
+  "pairs": {
+    "aws_security_group.mcp_sgb45_ec69_c": "aws_security_group.mcp",
+    "awscc_bedrockagentcore_runtime.mcp_runtime_c9_f015_e5": "aws_bedrockagentcore_agent_runtime.mcp"
+  }
+}

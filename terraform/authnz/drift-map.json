@@ -1,0 +1,12 @@
+{
+  "pairs": {
+    "aws_dynamodb_table_item.seed_group_mapping_adminplatformadmin72_e34_f23": "aws_dynamodb_table_item.group_mapping[\"Admin-platform-admin\"]",
+    "aws_dynamodb_table_item.seed_roledataanalyst_c8_ad1983": "aws_dynamodb_table_item.role[\"data-analyst\"]",
+    "aws_dynamodb_table_item.seed_roledatasteward7_ad67082": "aws_dynamodb_table_item.role[\"data-steward\"]",
+    "aws_dynamodb_table_item.seed_roledefault_b0_ef2_f25": "aws_dynamodb_table_item.role[\"default\"]",
+    "aws_dynamodb_table_item.seed_rolenamespacemaintainer8602_d067": "aws_dynamodb_table_item.role[\"namespace-maintainer\"]",
+    "aws_dynamodb_table_item.seed_rolenamespaceowner6_df7_e147": "aws_dynamodb_table_item.role[\"namespace-owner\"]",
+    "aws_dynamodb_table_item.seed_roleplatformadmin483_d30_a8": "aws_dynamodb_table_item.role[\"platform-admin\"]",
+    "aws_dynamodb_table_item.seed_roleplatformviewer_ea51623_f": "aws_dynamodb_table_item.role[\"platform-viewer\"]"
+  }
+}

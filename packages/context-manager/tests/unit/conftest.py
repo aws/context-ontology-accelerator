@@ -270,11 +270,12 @@ def _body_identity_for_unit_tests(monkeypatch):
     """Unit tests call the entrypoint as a local run does, naming the caller in ``profile``:
     serve trusts the body only with ALLOW_BODY_IDENTITY=true. A test of the refusal unsets it.
     A local run has none of the platform variables that make serve refuse the switch at startup,
-    so they are cleared too (a CI runner on ECS or Lambda would otherwise trip the import)."""
+    nor the serve image's COA_SERVE_LISTEN_ALL, so they are cleared too (a CI runner on ECS or
+    Lambda, or a shell that exported the marker, would otherwise trip the import)."""
     from coa_serve import identity
 
     monkeypatch.setenv("ALLOW_BODY_IDENTITY", "true")
-    for name in ("AWS_EXECUTION_ENV", *identity._DEPLOYED_RUNTIME_MARKERS):
+    for name in ("AWS_EXECUTION_ENV", identity.IMAGE_MARKER, *identity._DEPLOYED_RUNTIME_MARKERS):
         monkeypatch.delenv(name, raising=False)
 
 

@@ -25,6 +25,7 @@ nav:
     - "COA-Native Files (not yet supported)": user-guide/coa-native.md
     - "Fragment Metrics in Ossie (not yet supported)": user-guide/ossie-fragment-metrics.md
     - Serve: user-guide/serve.md
+    - Asking Questions: user-guide/asking-questions.md
   - Platform Guides:
     - Authentication Setup: guides/platform/authentication-setup.md
     - Namespace Management: guides/platform/namespace-management.md

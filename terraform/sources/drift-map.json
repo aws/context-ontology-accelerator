@@ -1,0 +1,8 @@
+{
+  "pairs": {
+    "aws_cloudwatch_event_rule.db_scan_reaper_rule97_c1_cddb": "aws_cloudwatch_event_rule.db_scan_reaper",
+    "aws_cloudwatch_event_rule.doc_ingestion_reaper_rule9361196_c": "aws_cloudwatch_event_rule.doc_ingestion_reaper",
+    "aws_cloudwatch_event_target.db_scan_reaper_rule97_c1_cddb_target_0": "aws_cloudwatch_event_target.db_scan_reaper",
+    "aws_cloudwatch_event_target.doc_ingestion_reaper_rule9361196_c_target_0": "aws_cloudwatch_event_target.doc_ingestion_reaper"
+  }
+}

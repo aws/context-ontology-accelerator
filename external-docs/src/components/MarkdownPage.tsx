@@ -39,6 +39,7 @@ const mdFileToPageId: Record<string, PageId> = {
   'ossie-fragment-metrics.md': 'ossie-fragment-metrics',
   'cross-network-connectivity.md': 'cross-network-connectivity',
   'serve.md': 'serve',
+  'asking-questions.md': 'asking-questions',
   'getting-started.md': 'getting-started',
   'package-guide.md': 'package-guide',
   'smithy-codegen.md': 'smithy-codegen'

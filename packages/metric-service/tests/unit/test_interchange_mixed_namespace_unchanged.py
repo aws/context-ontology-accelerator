@@ -152,7 +152,7 @@ def _diverges(name: str, reason: str) -> Any:
 
 _FRAGMENT_RECORD = (
     "the fragmentMetric record no longer carries the metric store's compiled SQL (expression), and the COA entry's "
-    "sources list the fragment metric's source (ds-1)"
+    "sources list the fragment metric's source (ds-1); synthesized datasets now declare the counted member column"
 )
 _FRAGMENT_LOSS = (
     "COA-native names the governed fragment metric an sql_object loss ('exported in Ossie') where the previous "
