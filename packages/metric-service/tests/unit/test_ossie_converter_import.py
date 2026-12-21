@@ -93,6 +93,22 @@ def test_quoted_and_three_part_table_names_import_without_loss() -> None:
     assert quoted == {"dataset:orders", "dataset:sales"}
 
 
+def test_quoted_aggregate_fields_in_foreign_files_import_as_measures() -> None:
+    text = _doc(
+        _dataset("orders", "public.orders", _field("id"), _field("amount", datatype="Decimal"), key=["id"]),
+        metrics=[
+            {"name": "revenue", "expression": _ansi('SUM("orders"."amount")')},
+            {"name": "members", "expression": _ansi('COUNT(DISTINCT "orders".id)')},
+        ],
+    )
+    status, answer, stored = _import(text)
+    assert status == 200 and not answer["losses"], answer
+    assert {name: metric["measure"] for name, metric in _documents(stored, "metric").items()} == {
+        "revenue": {"agg": "SUM", "field": "orders.amount"},
+        "members": {"agg": "COUNT_DISTINCT", "field": "orders.id"},
+    }
+
+
 def test_a_four_part_name_or_a_quoted_part_that_is_not_an_identifier_is_not_a_table() -> None:
     text = _doc(
         _dataset("orders", "a.b.c.d", _field("id"), key=["id"]),

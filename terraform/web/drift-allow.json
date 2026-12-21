@@ -1,0 +1,201 @@
+[
+  {
+    "side": "generated",
+    "match": "local_file.data_0_public_ui_deploy_website_custom_resource*",
+    "reason": "cdk-tf's staging of DeployWebsite's (s3deploy.BucketDeployment) runtime-config.json; the hand root writes it as aws_s3_object.runtime_config (deployment.tf)"
+  },
+  {
+    "side": "generated",
+    "match": "null_resource.deploy_public_ui_deploy_website_custom_resource*",
+    "reason": "cdk-tf's upload, runtime-config upload and invalidation for DeployWebsite (s3deploy.BucketDeployment); the hand root uses aws_s3_object per file and terraform_data.invalidation (deployment.tf)"
+  },
+  {
+    "side": "hand",
+    "match": "aws_s3_object.site[*]",
+    "reason": "replaces DeployWebsite's Source.asset(packages/web-app/dist), one object per file (deployment.tf)"
+  },
+  {
+    "side": "hand",
+    "match": "aws_s3_object.runtime_config",
+    "reason": "replaces DeployWebsite's Source.jsonData(runtime-config.json) (deployment.tf)"
+  },
+  {
+    "side": "hand",
+    "match": "terraform_data.invalidation[0]",
+    "reason": "replaces DeployWebsite's CloudFront invalidation of /*, waited for as the CDK does (deployment.tf)"
+  },
+  {
+    "side": "generated",
+    "match": "null_resource.update_api_cors*",
+    "reason": "the AwsCustomResources UpdateApiCors4XX/5XX, which cdk-tf emits as aws CLI putGatewayResponse calls, patch the api root's gateway responses; the hand root runs the same putGatewayResponse calls in terraform_data.api_cors, as the responses belong to the api root (patches.tf)"
+  },
+  {
+    "side": "generated",
+    "match": "null_resource.redeploy_api_*",
+    "reason": "the AwsCustomResource RedeployApi; the hand root redeploys the stage in terraform_data.api_cors after the CORS patch (patches.tf)"
+  },
+  {
+    "side": "hand",
+    "match": "terraform_data.api_cors[0]",
+    "reason": "replaces the AwsCustomResources UpdateApiCors4XX, UpdateApiCors5XX and RedeployApi (patches.tf)"
+  },
+  {
+    "side": "generated",
+    "match": "null_resource.update_cognito_callbacks*",
+    "reason": "the AwsCustomResource UpdateCognitoCallbacks; the hand root runs the same updateUserPoolClient call in terraform_data.cognito_callbacks (patches.tf)"
+  },
+  {
+    "side": "hand",
+    "match": "terraform_data.cognito_callbacks[*]",
+    "reason": "replaces the AwsCustomResource UpdateCognitoCallbacks, whose user pool client belongs to the auth root (patches.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_cloudfront_distribution.web[0]",
+    "attribute": "web_acl_id",
+    "reason": "synth gap, not an intended difference: the CDK attaches the edge-waf stack's WebACL only when synthesized with an account, and with one the app reads its SSM config, which needs credentials; the drift synth has none, while the hand root always reads the edge-waf root's parameter"
+  },
+  {
+    "side": "both",
+    "match": "aws_cloudfront_distribution.web[0]",
+    "attribute": "*target_origin_id",
+    "reason": "the CDK names the origin after its construct path; the hand root names it after the bucket (main.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_cloudfront_distribution.web[0]",
+    "attribute": "origin[0].origin_id",
+    "reason": "the CDK names the origin after its construct path; the hand root names it after the bucket (main.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_cloudfront_distribution.web[0]",
+    "attribute": "origin[0].s3_origin_config",
+    "reason": "the converter writes an empty origin access identity block; the origin uses the origin access control on both sides"
+  },
+  {
+    "side": "both",
+    "match": "aws_cloudfront_distribution.web[0]",
+    "attribute": "logging_config[0].include_cookies",
+    "reason": "the CDK leaves IncludeCookies unset (false); the hand root writes false"
+  },
+  {
+    "side": "both",
+    "match": "aws_cloudfront_origin_access_control.ui[0]",
+    "attribute": "name",
+    "reason": "the CDK names the origin access control after its construct path; the hand root after the bucket (main.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_cloudfront_origin_access_control.ui[0]",
+    "attribute": "description",
+    "reason": "the CDK sets none; the hand root writes an empty description, as the provider would otherwise write Managed by Terraform (main.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_s3_bucket_policy.access_logs[\"cf\"]",
+    "attribute": "policy.Statement",
+    "value": {
+      "Action": [
+        "s3:DeleteObject*",
+        "s3:GetBucket*",
+        "s3:List*",
+        "s3:PutBucketPolicy"
+      ],
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": [
+          "<ref:?aws_iam_role.custom_s3_auto_delete_objects_custom_resource_provider_b1_bd092#arn>"
+        ]
+      },
+      "Resource": [
+        "<ref:aws_s3_bucket.access_logs[\"cf\"]#arn>",
+        "<ref:aws_s3_bucket.access_logs[\"cf\"]#arn>/*"
+      ]
+    },
+    "reason": "only the CDK autoDeleteObjects provider's statement (s3:DeleteObject*, s3:GetBucket*, s3:List*, s3:PutBucketPolicy for its role); the hand root empties the bucket with force_destroy instead"
+  },
+  {
+    "side": "both",
+    "match": "aws_s3_bucket_policy.access_logs[\"ui\"]",
+    "attribute": "policy.Statement",
+    "value": {
+      "Action": [
+        "s3:DeleteObject*",
+        "s3:GetBucket*",
+        "s3:List*",
+        "s3:PutBucketPolicy"
+      ],
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": [
+          "<ref:?aws_iam_role.custom_s3_auto_delete_objects_custom_resource_provider_b1_bd092#arn>"
+        ]
+      },
+      "Resource": [
+        "<ref:aws_s3_bucket.access_logs[\"ui\"]#arn>",
+        "<ref:aws_s3_bucket.access_logs[\"ui\"]#arn>/*"
+      ]
+    },
+    "reason": "only the CDK autoDeleteObjects provider's statement (s3:DeleteObject*, s3:GetBucket*, s3:List*, s3:PutBucketPolicy for its role); the hand root empties the bucket with force_destroy instead"
+  },
+  {
+    "side": "both",
+    "match": "aws_s3_bucket_policy.ui",
+    "attribute": "policy.Statement",
+    "value": {
+      "Action": [
+        "s3:DeleteObject*",
+        "s3:GetBucket*",
+        "s3:List*",
+        "s3:PutBucketPolicy"
+      ],
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": [
+          "<ref:?aws_iam_role.custom_s3_auto_delete_objects_custom_resource_provider_b1_bd092#arn>"
+        ]
+      },
+      "Resource": [
+        "<ref:aws_s3_bucket.ui#arn>",
+        "<ref:aws_s3_bucket.ui#arn>/*"
+      ]
+    },
+    "reason": "only the CDK autoDeleteObjects provider's statement (s3:DeleteObject*, s3:GetBucket*, s3:List*, s3:PutBucketPolicy for its role); the hand root empties the bucket with force_destroy instead"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_lambda_version.public_ui_spa_origin_request_fn_current_version_*",
+    "reason": "the CDK's currentVersion of the SPA origin-request edge function; the hand root publishes the version on the function itself (publish = true, main.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_cloudfront_distribution.web[0]",
+    "attribute": "default_cache_behavior[0].lambda_function_association[*].lambda_arn",
+    "reason": "the same published version: the CDK references its awscc_lambda_version, the hand root the function's qualified_arn (publish = true, main.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_iam_role.spa_origin_request",
+    "attribute": "name",
+    "reason": "CloudFormation generates the SPA origin-request role's name; the hand root names it (main.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_iam_role.spa_origin_request",
+    "attribute": "assume_role_policy.Statement",
+    "reason": "the same trust: the CDK writes one statement per principal (lambda, edgelambda), the hand root one statement with both (main.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_lambda_function.spa_origin_request",
+    "attribute": "function_name",
+    "reason": "CloudFormation generates this function's name; Terraform requires one, so each side writes its own (main.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_lambda_function.spa_origin_request",
+    "attribute": "publish",
+    "reason": "the hand root publishes the version on the function (publish = true); the CDK publishes it as a separate currentVersion resource (main.tf)"
+  }
+]

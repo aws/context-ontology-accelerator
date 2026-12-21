@@ -50,14 +50,14 @@ class _FetchStub:
 
 @pytest.fixture
 def patched_loader():
-    """Patch create/fetch/ingest/stores/open and the DynamoDB IngestJob writes."""
+    """Patch create/fetch/ingest/stores, the cached-file read and the DynamoDB IngestJob writes."""
     with (
         patch("coa_ontology.catalog.routers.foundational.create_ontology") as create,
         patch("coa_ontology.catalog.routers.foundational.fetch_ontology_from_source") as fetch,
         patch("coa_ontology.catalog.ingest.ingest_ontology") as ingest,
         patch("coa_ontology.catalog.routers.ontologies._stores") as stores,
         patch("coa_ontology.catalog.routers.foundational.dynamo_store") as dynamo,
-        patch("builtins.open", create=True) as mocked_open,
+        patch("coa_ontology.catalog.routers.ontologies._read_namespace_file") as read_cached,
     ):
         # _stores returns (graph_store, vector_store). The worker waits for
         # the embeddings it wrote (entity_uris in the ingest result) to be
@@ -67,9 +67,7 @@ def patched_loader():
             return_value=["https://schema.org/Thing", "https://schema.org/name"]
         )
         stores.return_value = (object(), mock_vec)
-        mocked_open.return_value.__enter__.return_value.read.return_value = (
-            b"@prefix ex: <http://ex/> . ex:A a <http://www.w3.org/2002/07/owl#Class> ."
-        )
+        read_cached.return_value = b"@prefix ex: <http://ex/> . ex:A a <http://www.w3.org/2002/07/owl#Class> ."
         fetch.return_value = _FetchStub(
             parse_status="ok",
             file_path="/tmp/stub-ontology.ttl",
@@ -84,7 +82,7 @@ def patched_loader():
             "ingest": ingest,
             "stores": stores,
             "dynamo": dynamo,
-            "open": mocked_open,
+            "read_cached": read_cached,
         }
 
 
@@ -275,3 +273,29 @@ def test_worker_marks_its_ingest_as_platform_foundational(patched_loader):
     _run_foundational_load("job-1", _BY_KEY["schema-org"], namespace="ns-1")
 
     assert patched_loader["ingest"].call_args.kwargs["metadata"].platform_foundational is True
+
+
+def test_worker_reads_the_fetched_file_through_the_link_safe_reader(patched_loader):
+    """The cache fetch wrote is read back with the namespace and without following a link."""
+    from coa_ontology.catalog.routers.foundational import (
+        _BY_KEY,
+        _run_foundational_load,
+    )
+
+    _run_foundational_load("job-1", _BY_KEY["schema-org"], namespace="ns-1")
+
+    patched_loader["read_cached"].assert_called_once_with("ns-1", "/tmp/stub-ontology.ttl")
+
+
+def test_worker_fails_the_job_when_the_fetched_file_is_refused(patched_loader):
+    from coa_ontology.catalog.routers.foundational import (
+        _BY_KEY,
+        _run_foundational_load,
+    )
+
+    patched_loader["read_cached"].side_effect = ValueError("'o.ttl' is a link or not a regular file of this namespace")
+    _run_foundational_load("job-1", _BY_KEY["schema-org"], namespace="ns-1")
+
+    patched_loader["ingest"].assert_not_called()
+    final = patched_loader["dynamo"].update_ingest_job.call_args_list[-1]
+    assert final.args[1] == IngestJobState.FAILED

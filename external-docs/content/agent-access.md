@@ -313,6 +313,7 @@ context-manager logs which record SQL Firewall decisions.
 | Monitor DLQs and error rates | Agent failures are silent without monitoring |
 | Grant to Groups when possible | Manage access via IdP group membership |
 | Send `allowClarification: false` when no person can answer | A routed request (the default) may answer an ambiguous question with a follow-up (`result.clarification`) instead of an answer; a pinned request (`mode: "deep-reasoning"`, `tierOverride` or `startTier`) never does. An agent that can choose a meaning itself replies with `answersClarification`; one that cannot opts out and gets the most likely meaning. See [Follow-up questions](serve.md#follow-up-questions) |
+| Phrase questions the way Tier 1 reads them | A question that names a saved segment or metric the way the catalog does is answered exactly (`tier: 1`); others go to model-written tiers. See [Asking Questions](asking-questions.md) for the forms that work, the ones to avoid, and how to read the answer |
 | Start a session, then pass back `sessionId` to continue it | A `query` call is stateless by default: nothing of it is stored and its `sessionId` is null. Set `startSession: true` on the first question of a conversation you will follow up on; its result carries a `sessionId`. Send that value as the `sessionId` argument on each follow-up and the server resolves it ("What about Fresno County?") against the earlier turns. A follow-up sent without it is answered as a standalone question. A session belongs to the user the token represents |
 
 ## Troubleshooting

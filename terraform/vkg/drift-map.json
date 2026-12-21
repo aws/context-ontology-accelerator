@@ -1,0 +1,5 @@
+{
+  "pairs": {
+    "aws_iam_role.vkg_task_def_task_role11_b22_adf": "aws_iam_role.task"
+  }
+}

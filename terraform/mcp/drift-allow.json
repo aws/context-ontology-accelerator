@@ -1,0 +1,8 @@
+[
+  {
+    "side": "both",
+    "match": "aws_bedrockagentcore_agent_runtime.mcp",
+    "attribute": "type",
+    "reason": "not yet compared: awscc_bedrockagentcore_runtime (cdk-tf) vs aws_bedrockagentcore_agent_runtime (hand root); the provider schemas differ; paired in drift-map.json so references to it compare"
+  }
+]

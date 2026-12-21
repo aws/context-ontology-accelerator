@@ -103,7 +103,7 @@ Options:
 - `answersClarification` — marks the request as a reply to a follow-up:
   `{id}` or `{id, text}` (see [Follow-up questions](#follow-up-questions)).
 
-Structured requests are not yet supported. A deployment whose serve is named the metric API function
+A deployment whose serve is named the metric API function
 (`METRIC_SERVICE_LAMBDA_ARN`, which the CDK and Terraform deploys always set; see
 [Deploying](deploying.md#graph-tier-1-and-metric-refresh)) reads `structuredRequest` in a request body: an
 EvaluateMetrics call (`entity`, `segments`, `metrics`, `groupBy`, `filters`; see
@@ -1032,21 +1032,26 @@ Every word of the question must be one of the following, or the question decline
 | Shape | Words | Example |
 |---|---|---|
 | A value | a value one of your segments selects, read from the graph's labels; the words of the entity, class, segment, parameter and metric names | "YouTube app affinity" |
-| A threshold | `above`, `over`, `more than`, `greater than`, `higher than`, `at least`, `below`, `under`, `less than`, `lower than`, `at most`, and a number. It binds to a segment whose number parameter declares that comparison, inside its bounds, or to a metric whose only parameter is a number ("customers who spent over 50"). A count or list question without `or` may leave the threshold out, and then takes the segment's default. The question declines when a noun follows the number ("more than 6 orders"), because the metric declares no unit, and when one number-only metric is given two different values ("VIP big spenders who spent over 50") | "above 0.8" |
+| A threshold | `above`, `over`, `more than`, `greater than`, `higher than`, `at least`, `below`, `under`, `less than`, `lower than`, `at most`, and a number. It binds to a segment whose number parameter declares that comparison, inside its bounds. A count or list question without `or` may leave the threshold out, and then takes the segment's default | "above 0.8" |
 | Combining | `and`, `but`, `or`, a comma; `not`, `but not`, `and not`, `without`, `excluding`, `except`. Conditions combine in one AND or one OR; an exclusion only narrows an AND. One level of brackets groups conditions, and "A or B but not C" reads as (A or B) and not C | "A or B but not C" |
-| A count or a list | `how many`, `number of`, `count`; `which`, `list` (at most 100 members) | "Which housemates ..." |
+| A count or a list | `how many`, `number of`, `count`; `which`, `list` (Graph Tier 1 lists at most 100 members) | "Which housemates ..." |
 | Member examples | `give me N examples of` a member set, with a single positive integer. Returns up to `N` qualifying member identities, subject to `maxResults`. On a SQL source, `partial` is true when the sample is full, so more members may match. On a graph source the answer is the first `N` members of the qualifying set in sorted order, with `partial` true when more members qualify. | “Give me 5 examples of YouTube app fans” |
 | An aggregate | `average`, `mean`, `highest`, `maximum`, `top`, `lowest`, `minimum`, for a saved metric of that aggregate and one value, with no threshold, exclusion or grouping. The scope may be `of any`, `of all`, `across (all)`, `among (all)`, `over all`, or a trailing `have`/`has` | "What is the average YouTube app affinity score?" |
 | A grouping | `by`, `per`, `for each`, and a dimension the entity declares (not on a list) | "... by *dimension*" |
 | Filler | `a`, `an`, `the`, `have`, `has`, `with`, `whose`, `who`, `that`, `is`, `are`, `of`, `what`, `having`, `fan`, `fans` | |
 
-SQL fragment examples have a page ceiling of 999. Graph examples read the whole
-qualifying set and keep its first `N`. Graph Tier 1 reads at most 100 members; a
-governed fragment metric on a graph source reads up to the Tier 1 member ceiling
-(`SCL_TIER1_MAX_MEMBERS` at deploy, `TIER1_MAX_MEMBERS` at runtime, 10,000 by
-default). A larger set is refused `row_limit`, so for a 500-member cohort “give me
-1 example” gets one member (`partial`) from a fragment metric and `row_limit` from
-Graph Tier 1. The graph engine reads the whole qualifying set even when `N` is small.
+Each route has its own member ceiling:
+
+- Graph Tier 1 lists, and reads examples from, at most 100 members.
+- A governed fragment metric, answered through EvaluateMetrics, reads up to the Tier 1 member ceiling
+  (`SCL_TIER1_MAX_MEMBERS` at deploy, `TIER1_MAX_MEMBERS` at runtime, 10,000 by default; see
+  [Deploying](deploying.md#graph-tier-1-and-metric-refresh)). On a graph source the metric service's own
+  `METRIC_GRAPH_MAX_MEMBERS` (also 10,000 by default) bounds it too.
+- A fragment metric whose SQL serve composes itself pages examples at most 999 at a time.
+
+Graph examples read the whole qualifying set and keep its first `N`; the graph engine reads the whole set even
+when `N` is small. A set larger than the route's ceiling is refused `row_limit`, so for a set of 500 members
+“give me 1 example” gets one member (`partial`) from a governed fragment metric and `row_limit` from Graph Tier 1.
 Tier 1 declines ambiguous or invalid quantities
 such as “five or six” and “0”. Examples have no score-based ranking.
 
@@ -1160,6 +1165,11 @@ conditions on them (*"use the mobile app but not the website"*), numbers and ran
 deterministic matcher reads it, with a closed list of words for each role ("by" groups,
 "without" excludes, "at least" bounds a number). The SQL is composed from the metrics'
 definitions; no model writes it.
+
+A threshold ("above 0.8") binds to a segment whose number parameter declares that comparison, inside its bounds, or to
+a metric whose only parameter is a number ("customers who spent over 50"). The question declines when a noun follows
+the number ("more than 6 orders"), because the metric declares no unit, and when one number-only metric is given two
+different values ("VIP big spenders who spent over 50").
 
 Ask about a fragment metric here, in a question. EvaluateMetrics does not evaluate fragment metrics: a call that
 names one is refused `unknown_metric` (see

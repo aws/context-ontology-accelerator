@@ -1,0 +1,123 @@
+[
+  {
+    "side": "hand",
+    "match": "aws_ssm_parameter.export[*]",
+    "reason": "Terraform-only parameters other roots read (parameters.tf); the CDK passes these values as CloudFormation exports"
+  },
+  {
+    "side": "both",
+    "match": "aws_s3_bucket_policy.access_logs",
+    "attribute": "policy.Statement",
+    "value": {
+      "Action": [
+        "s3:DeleteObject*",
+        "s3:GetBucket*",
+        "s3:List*",
+        "s3:PutBucketPolicy"
+      ],
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": [
+          "<ref:?aws_iam_role.custom_s3_auto_delete_objects_custom_resource_provider_b1_bd092#arn>"
+        ]
+      },
+      "Resource": [
+        "<ref:aws_s3_bucket.access_logs#arn>",
+        "<ref:aws_s3_bucket.access_logs#arn>/*"
+      ]
+    },
+    "reason": "only the CDK autoDeleteObjects provider's statement (s3:DeleteObject*, s3:GetBucket*, s3:List*, s3:PutBucketPolicy for its role); the hand root empties the bucket with force_destroy instead"
+  },
+  {
+    "side": "both",
+    "match": "aws_s3_bucket_policy.data[\"athena-results\"]",
+    "attribute": "policy.Statement",
+    "value": {
+      "Action": [
+        "s3:DeleteObject*",
+        "s3:GetBucket*",
+        "s3:List*",
+        "s3:PutBucketPolicy"
+      ],
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": [
+          "<ref:?aws_iam_role.custom_s3_auto_delete_objects_custom_resource_provider_b1_bd092#arn>"
+        ]
+      },
+      "Resource": [
+        "<ref:aws_s3_bucket.data[\"athena-results\"]#arn>",
+        "<ref:aws_s3_bucket.data[\"athena-results\"]#arn>/*"
+      ]
+    },
+    "reason": "only the CDK autoDeleteObjects provider's statement (s3:DeleteObject*, s3:GetBucket*, s3:List*, s3:PutBucketPolicy for its role); the hand root empties the bucket with force_destroy instead"
+  },
+  {
+    "side": "both",
+    "match": "aws_s3_bucket_policy.data[\"athena-spill\"]",
+    "attribute": "policy.Statement",
+    "value": {
+      "Action": [
+        "s3:DeleteObject*",
+        "s3:GetBucket*",
+        "s3:List*",
+        "s3:PutBucketPolicy"
+      ],
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": [
+          "<ref:?aws_iam_role.custom_s3_auto_delete_objects_custom_resource_provider_b1_bd092#arn>"
+        ]
+      },
+      "Resource": [
+        "<ref:aws_s3_bucket.data[\"athena-spill\"]#arn>",
+        "<ref:aws_s3_bucket.data[\"athena-spill\"]#arn>/*"
+      ]
+    },
+    "reason": "only the CDK autoDeleteObjects provider's statement (s3:DeleteObject*, s3:GetBucket*, s3:List*, s3:PutBucketPolicy for its role); the hand root empties the bucket with force_destroy instead"
+  },
+  {
+    "side": "both",
+    "match": "aws_s3_bucket_policy.data[\"ontology-artifacts\"]",
+    "attribute": "policy.Statement",
+    "value": {
+      "Action": [
+        "s3:DeleteObject*",
+        "s3:GetBucket*",
+        "s3:List*",
+        "s3:PutBucketPolicy"
+      ],
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": [
+          "<ref:?aws_iam_role.custom_s3_auto_delete_objects_custom_resource_provider_b1_bd092#arn>"
+        ]
+      },
+      "Resource": [
+        "<ref:aws_s3_bucket.data[\"ontology-artifacts\"]#arn>",
+        "<ref:aws_s3_bucket.data[\"ontology-artifacts\"]#arn>/*"
+      ]
+    },
+    "reason": "only the CDK autoDeleteObjects provider's statement (s3:DeleteObject*, s3:GetBucket*, s3:List*, s3:PutBucketPolicy for its role); the hand root empties the bucket with force_destroy instead"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_opensearchserverless_security_policy.oss_encryption_policy",
+    "reason": "not yet compared: awscc_opensearchserverless_security_policy (cdk-tf) vs aws_opensearchserverless_security_policy (hand root); the provider schemas differ"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_opensearchserverless_security_policy.oss_network_policy",
+    "reason": "not yet compared: awscc_opensearchserverless_security_policy (cdk-tf) vs aws_opensearchserverless_security_policy (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_opensearchserverless_security_policy.encryption",
+    "reason": "not yet compared: awscc_opensearchserverless_security_policy (cdk-tf) vs aws_opensearchserverless_security_policy (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_opensearchserverless_security_policy.network",
+    "reason": "not yet compared: awscc_opensearchserverless_security_policy (cdk-tf) vs aws_opensearchserverless_security_policy (hand root); the provider schemas differ"
+  }
+]

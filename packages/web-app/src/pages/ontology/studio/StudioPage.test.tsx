@@ -3059,7 +3059,7 @@ describe("StudioPage", () => {
       expect(asks()).toEqual([]);
     });
 
-    it("starts the query console on the VKG once the proposal is no longer under review, and says why", async () => {
+    it("starts the query console on the VKG once the proposal is no longer under review, and says why on the draft only", async () => {
       // The engine refuses a draft query then: 409 ProposalNotEditable.
       studio.getStudioDraft.mockResolvedValue(
         draft({ editable: false, status: "accepted" }),
@@ -3079,12 +3079,13 @@ describe("StudioPage", () => {
         .getAllByRole("option")
         .find((o) => within(o).queryAllByText("This draft").length > 0);
       expect(draftTarget).toHaveAttribute("aria-disabled", "true");
-      // In the list, and under the target too.
+      // In the list only: under Database, which still runs, it would read as
+      // if the database could not be queried either.
       expect(
         screen.getAllByText(
           "This proposal is accepted, so its draft can no longer be queried.",
         ),
-      ).toHaveLength(2);
+      ).toHaveLength(1);
     });
 
     describe("while the accept runs", () => {
