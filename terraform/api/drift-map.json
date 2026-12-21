@@ -1,0 +1,14 @@
+{
+  "pairs": {
+    "aws_api_gateway_account.rest_api_account7_c83_cf5_a": "aws_api_gateway_account.this[0]",
+    "aws_lambda_permission.api_gw_invoke1": "aws_lambda_permission.api[\"namespace/api-fn-arn\"]",
+    "aws_lambda_permission.api_gw_invoke2": "aws_lambda_permission.api[\"sources/api-fn-arn\"]",
+    "aws_lambda_permission.api_gw_invoke3": "aws_lambda_permission.api[\"namespace/platform-roles-api-fn-arn\"]",
+    "aws_lambda_permission.api_gw_invoke4": "aws_lambda_permission.api[\"namespace/roles-api-fn-arn\"]",
+    "aws_lambda_permission.api_gw_invoke5": "aws_lambda_permission.api[\"namespace/grants-api-fn-arn\"]",
+    "aws_lambda_permission.api_gw_invoke7": "aws_lambda_permission.api[\"ontology-engine/api-fn-arn\"]",
+    "aws_wafv2_web_acl.api_waf_resource": "aws_wafv2_web_acl.api[0]",
+    "awscc_wafv2_web_acl_association.api_waf_association": "aws_wafv2_web_acl_association.api",
+    "awscc_apigateway_base_path_mapping.rest_api_custom_domain_mapcoadevapi_rest_api062_af01_dccfd5_ad0": "aws_api_gateway_base_path_mapping.api[0]"
+  }
+}

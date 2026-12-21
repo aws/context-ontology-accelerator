@@ -167,13 +167,16 @@ class ContextManagerClient:
 class ContextManagerError(Exception):
     """Raised when a Context Manager invocation fails, at any layer.
 
-    One type for transport failures (raised here) and CM-signalled errors (raised
-    by ``tools.execution`` from a ``statusCode >= 400`` in the response), so the
-    tool layer maps every CM failure to the same ``CM <code>: <message>`` error.
-    ``status_code`` is the HTTP status when AgentCore/the CM returned one;
-    otherwise the gateway-style code for the failure: 504 for a timeout, 502 for
-    a transport error or an empty response stream. ``error_type`` is the CM's
-    ``error`` (for example ``NoResultError``) when it signalled one.
+    One type for transport failures (raised here) and for the errors the CM signals
+    (raised by ``tools.execution``), so the tool layer maps every CM failure to the
+    same ``CM <code>: <message>`` error.
+
+    ``status_code`` is the HTTP status when AgentCore or the CM returned one (a
+    response's ``statusCode`` of 400 or more), and 500 for bedrock-agentcore's event
+    for an exception that escaped serve, which has no ``statusCode``. Otherwise it is
+    the gateway-style code for the failure: 504 for a timeout, 502 for a transport
+    error or an empty response stream. ``error_type`` is the CM's ``error`` (for
+    example ``NoResultError``) when it signalled one.
     """
 
     def __init__(

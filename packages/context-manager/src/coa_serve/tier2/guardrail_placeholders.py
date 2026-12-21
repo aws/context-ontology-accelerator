@@ -1,13 +1,15 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Detect SQL that filters on a value the primary guardrail anonymized.
+"""Detect SQL or SPARQL that filters on a value the primary guardrail anonymized.
 
-The primary guardrail anonymizes PII entities in the question
-(``infra/lib/stacks/foundation/guardrail-stack.ts``, ``PII_ENTITIES_CONFIG``), so a
-name in "royalties for Saltmarsh Requiem" reaches the SQL writer as ``{NAME}``.
-SQL comparing against that placeholder answers a different question than the one
-asked, and an aggregate over no rows still returns a confident number.
+The primary guardrail (``infra/lib/stacks/foundation/guardrail-stack.ts``,
+``PII_ENTITIES_CONFIG``) anonymizes PII in both the model's input and its output.
+EMAIL, PHONE, SSN and card numbers are masked on the way in, so they reach the
+SQL/SPARQL writer already as ``{EMAIL}`` etc.; NAME is masked on the output only,
+so a name the writer emits comes back anonymized to ``{NAME}``. Either way a query
+comparing against one of these placeholders answers a different question than the
+one asked, and an aggregate over no rows still returns a confident number.
 """
 
 from __future__ import annotations
@@ -33,6 +35,17 @@ _READ_DIALECT = "trino"
 _STRING_TOKENS = frozenset({TokenType.STRING, TokenType.NATIONAL_STRING, TokenType.UNICODE_STRING})
 _SQL_STRING_LITERAL = re.compile(r"'((?:[^']|'')*)'")
 
+# SPARQL string literals in all four quote forms (``"..."``, ``'...'`` and their
+# triple-quoted variants), matched whole so a placeholder is detected only inside a
+# literal — never in a graph-pattern brace (``{ ?s ?p ?o }``) or a variable name.
+# A lang tag (``@en``) or datatype (``^^xsd:string``) suffix sits outside the match.
+_SPARQL_STRING_LITERAL = re.compile(
+    r'"""(?:[^\\]|\\.|"(?!""))*"""'
+    r"|'''(?:[^\\]|\\.|'(?!''))*'''"
+    r'|"(?:[^"\\\n]|\\.)*"'
+    r"|'(?:[^'\\\n]|\\.)*'"
+)
+
 logger = structlog.get_logger(__name__)
 
 
@@ -46,8 +59,21 @@ def _string_literals(sql: str) -> list[str]:
         return _SQL_STRING_LITERAL.findall(sql)
 
 
+def _any_placeholder(literals: list[str]) -> bool:
+    """True if any string literal contains a guardrail PII placeholder."""
+    return any(placeholder in literal for literal in literals for placeholder in GUARDRAIL_PII_PLACEHOLDERS)
+
+
 def masked_literal_in_sql(sql: str) -> bool:
     """True if a string literal in ``sql`` contains a guardrail placeholder."""
-    return any(
-        placeholder in literal for literal in _string_literals(sql) for placeholder in GUARDRAIL_PII_PLACEHOLDERS
-    )
+    return _any_placeholder(_string_literals(sql))
+
+
+def masked_literal_in_sparql(sparql: str) -> bool:
+    """True if a string literal in ``sparql`` contains a guardrail placeholder.
+
+    The SPARQL analogue of :func:`masked_literal_in_sql`: a masked value the writer
+    emits (e.g. ``"{EMAIL}"`` from an input-masked question, or an output-masked
+    ``"{NAME}"``) makes the query answer a different question than the one asked.
+    """
+    return _any_placeholder(_SPARQL_STRING_LITERAL.findall(sparql))

@@ -1,0 +1,60 @@
+[
+  {
+    "side": "hand",
+    "match": "aws_ssm_parameter.export[*]",
+    "reason": "Terraform-only parameter other roots read (main.tf); the CDK passes the cluster ARN as a CloudFormation export"
+  },
+  {
+    "side": "generated",
+    "match": "aws_lambda_invocation.vkg_image_rollout*",
+    "reason": "the AwsCustomResource VkgImageRollout (vkg-stack.ts); the hand root replaces it with terraform_data.image_rollout, which runs the same rollout with the AWS CLI"
+  },
+  {
+    "side": "generated",
+    "match": "aws_cloudwatch_log_group.vkg_image_rollout_logs*",
+    "reason": "the log group of the AwsCustomResource VkgImageRollout's provider function, which the hand root replaces with terraform_data.image_rollout"
+  },
+  {
+    "side": "hand",
+    "match": "terraform_data.image_rollout",
+    "reason": "replaces the AwsCustomResource VkgImageRollout (vkg-stack.ts) and its provider function (main.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_cloudwatch_log_group.reload",
+    "attribute": "tags",
+    "reason": "the CDK's Custom::LogRetention creates this log group from a Lambda, untagged; the hand root's group takes the provider default tags"
+  },
+  {
+    "side": "both",
+    "match": "aws_cloudwatch_log_group.container",
+    "attribute": "name_prefix",
+    "reason": "ecs.LogDrivers.awsLogs creates an unnamed group that CloudFormation names <stack>-<logical id>-<suffix>; the hand root reproduces that prefix (main.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_ssm_parameter.endpoint",
+    "attribute": "value",
+    "reason": "the CDK writes the service namespace's name, known at synth; the hand root reads it from the network root's service-namespace-name parameter, which the check masks as external"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_cloudwatch_dashboard.monitoring_dashboards_dashboard7_d19_b914",
+    "reason": "not yet compared: awscc_cloudwatch_dashboard (cdk-tf) vs aws_cloudwatch_dashboard (hand root); the provider schemas differ"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_ecs_task_definition.vkg_task_def_d59_c44_dc",
+    "reason": "not yet compared: awscc_ecs_task_definition (cdk-tf) vs aws_ecs_task_definition (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_cloudwatch_dashboard.vkg",
+    "reason": "not yet compared: awscc_cloudwatch_dashboard (cdk-tf) vs aws_cloudwatch_dashboard (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_ecs_task_definition.vkg",
+    "reason": "not yet compared: awscc_ecs_task_definition (cdk-tf) vs aws_ecs_task_definition (hand root); the provider schemas differ"
+  }
+]

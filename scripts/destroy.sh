@@ -25,7 +25,10 @@
 # else a failure. `make destroy-dev` reports any non-zero status as 2.
 #
 # Mirrors deploy.sh's context resolution so `make destroy-dev` tears
-# down exactly what `make deploy-dev` created.
+# down exactly what `make deploy-dev` created, but passes resource_prefix
+# always (SCL_PREFIX, default coa), and without SCL_PREFIX stops when
+# the CDK config's resource_prefix, which deploy.sh would then have
+# used, is not the default.
 set -uo pipefail
 
 ENV="${1:-dev}"
@@ -35,8 +38,10 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=lib/resolve-region.sh source-path=SCRIPTDIR
 source "${REPO_ROOT}/scripts/lib/resolve-region.sh"
 REGION="$(coa_resolve_region)"
-# The CDK CLI reads AWS_REGION first, this resolver CDK_DEFAULT_REGION: refuse a
-# split instead of acting on two regions, then pin one for every child process.
+# The CDK CLI reads AWS_REGION first of these, this resolver CDK_DEFAULT_REGION: refuse a
+# split instead of acting on two regions, then pin one for every child process. CDK_REGION and a
+# "region" in cdk.json or ~/.cdk.json go before AWS_REGION in the CDK CLI, so both cdk commands
+# below get --region, which beats them.
 for REGION_VAR in AWS_REGION AWS_DEFAULT_REGION CDK_DEFAULT_REGION; do
   if [ -n "${!REGION_VAR:-}" ] && [ "${!REGION_VAR}" != "$REGION" ]; then
     echo "ERROR: $REGION_VAR=${!REGION_VAR} but the region resolves to $REGION; set them to the same region." >&2
@@ -44,6 +49,51 @@ for REGION_VAR in AWS_REGION AWS_DEFAULT_REGION CDK_DEFAULT_REGION; do
   fi
 done
 export AWS_REGION="$REGION" AWS_DEFAULT_REGION="$REGION" CDK_DEFAULT_REGION="$REGION"
+# Only the CDK CLI's own lookup may say which account cdk acts in. It sets CDK_DEFAULT_ACCOUNT
+# only when it can read its credentials, and otherwise passes an exported one through, which
+# would let the app's check of the approved account pass for a CLI that has no account.
+unset CDK_DEFAULT_ACCOUNT
+# The CDK CLI reads every exported name that starts with CDK as one of its options (yargs
+# .env("CDK"), camelCased: CDK_REGION is --region, CDKAPP and CDK_A --app, CDK_All --all), so any
+# could change the app, the region, the credentials or the stacks cdk acts on; and it takes the
+# account from the cache under CDK_HOME without asking STS. As infra/scripts/deploy-env.sh does,
+# refuse all but those that change none of that, even when empty, taking the names from the
+# environment this script's children get (a name that is not an identifier, CDK-BUILD, included).
+# shellcheck source=lib/cdk-env-names.sh source-path=SCRIPTDIR
+source "${REPO_ROOT}/scripts/lib/cdk-env-names.sh"
+if ! CDK_VAR="$(coa_cdk_env_refused CDK_DEFAULT_REGION CDK_DOCKER CDK_DISABLE_VERSION_CHECK CDK_DISABLE_CLI_TELEMETRY)"; then
+  echo "ERROR: could not check the names in the environment that start with CDK; nothing was changed." >&2
+  exit 1
+fi
+case "$CDK_VAR" in
+  "") ;;
+  CDK_HOME)
+    echo "ERROR: CDK_HOME is set: the CDK CLI takes the account from the cache under it without asking STS," >&2
+    echo "  so the check of the approved account could pass for another. Unset it and run again." >&2
+    exit 1 ;;
+  *)
+    printf 'ERROR: %s is set, which the CDK CLI reads as one of its options: it can change\n' "$CDK_VAR" >&2
+    echo "  what cdk ls and cdk destroy act on. Unset it (env -u <name> for one that is not a shell" >&2
+    echo "  identifier, such as a name with a hyphen) and run again." >&2
+    exit 1 ;;
+esac
+# A "region" in cdk.json or ~/.cdk.json goes before AWS_REGION in the CDK CLI too, and the
+# deployment may be in that region: stop on a split rather than tear down another region.
+# ~ unquoted: bash finds it as the CDK CLI does, in the passwd database when HOME is unset.
+for CDK_CONFIG in "$REPO_ROOT/infra/cdk.json" ~/.cdk.json; do
+  [ -f "$CDK_CONFIG" ] || continue
+  if ! CONFIG_REGION=$(python3 -I -c '
+import json, sys
+region = json.load(open(sys.argv[1], encoding="utf-8-sig")).get("region")  # as the CDK CLI, past a BOM
+print("" if region is None else region)' "$CDK_CONFIG" 2>/dev/null); then
+    echo "ERROR: could not read $CDK_CONFIG, which the CDK CLI reads; fix it and run again." >&2
+    exit 1
+  fi
+  if [ -n "$CONFIG_REGION" ] && [ "$CONFIG_REGION" != "$REGION" ]; then
+    echo "ERROR: $CDK_CONFIG sets region $CONFIG_REGION but the region resolves to $REGION; set them to the same region." >&2
+    exit 1
+  fi
+done
 # Default MUST match the CDK app's DEFAULT_RESOURCE_PREFIX
 # (libs/ts-shared/src/constants.ts, resolved in infra/lib/context.ts).
 # A mismatch means this script resolves scl-* names / /scl SSM parameters
@@ -78,10 +128,45 @@ if [ -n "${SCL_VPC_ID:-}" ] && [ -z "${SCL_AOSS_VPC_ENDPOINT_ID:-}" ]; then
 fi
 
 CONTEXT="--context env=$ENV"
-[ -n "${SCL_PREFIX:-}" ]      && CONTEXT="$CONTEXT --context resource_prefix=$SCL_PREFIX"
+# Always, the default included: the CDK CLI merges the context of ~/.cdk.json into the app, and a
+# resource_prefix there would make the synth another deployment's than the one the prompt names.
+CONTEXT="$CONTEXT --context resource_prefix=$PREFIX"
 [ -n "${SCL_PROJECT_TAG:-}" ] && CONTEXT="$CONTEXT --context project_tag=$SCL_PROJECT_TAG"
 [ -n "${SCL_VPC_ID:-}" ]      && CONTEXT="$CONTEXT --context vpc_id=$SCL_VPC_ID"
 [ -n "${SCL_AOSS_VPC_ENDPOINT_ID:-}" ] && CONTEXT="$CONTEXT --context aoss_vpc_endpoint_id=$SCL_AOSS_VPC_ENDPOINT_ID"
+# make deploy-dev passes resource_prefix only when SCL_PREFIX is set. With SCL_PREFIX this run passes it
+# as well, and the command line wins over every file, as it did for the deploy. Without it, the deploy
+# took the resource_prefix of the context the CDK CLI reads from these files, the first that has one
+# winning, and the default for a null: if that is not the default, the deployment meant may not be
+# $STACK_PREFIX, so stop and say to check which prefix it was made with, before anything is looked up
+# or changed. The classifier compares the whole value, type and all, and this reads only its verdict.
+if [ -z "${SCL_PREFIX:-}" ]; then
+  if ! CONFIG_ROW=$(python3 -I "$REPO_ROOT/scripts/lib/teardown_failures.py" context resource_prefix "$PREFIX" \
+      "$REPO_ROOT/infra/cdk.json" "$REPO_ROOT/infra/cdk.context.json" ~/.cdk.json); then
+    echo "ERROR: could not read the CDK config file above, which the CDK CLI reads; fix it and run again." >&2
+    exit 1
+  fi
+  # "<verdict><tab><file><tab><value as JSON>"; the file and the value are only for the message.
+  IFS=$'\t' read -r CONFIG_VERDICT CONFIG_FILE CONFIG_VALUE <<< "$CONFIG_ROW"
+  case "$CONFIG_VERDICT" in
+    unset | same) ;;
+    differs | not_a_string | control_character)
+      case "$CONFIG_VERDICT" in
+        differs) CONFIG_WHY="which a make deploy-dev without SCL_PREFIX gives the app as its prefix" ;;
+        not_a_string) CONFIG_WHY="which is not a string" ;;
+        *) CONFIG_WHY="which holds a tab, line break or other control character" ;;
+      esac
+      echo "ERROR: without SCL_PREFIX this run tears down $STACK_PREFIX-*, but the CDK config sets resource_prefix" >&2
+      # printf, not echo: bash in POSIX mode or with xpg_echo would turn the JSON's \n back into a line break.
+      printf '  %s (%s), %s.\n' "$CONFIG_VALUE" "$CONFIG_FILE" "$CONFIG_WHY" >&2
+      echo "  Check which prefix the deployment you mean to tear down was made with, and set SCL_PREFIX to that prefix." >&2
+      exit 1 ;;
+    *)
+      echo "ERROR: the check of the CDK config's resource_prefix gave no known verdict ('$CONFIG_VERDICT'), so" >&2
+      echo "  this run changes nothing." >&2
+      exit 1 ;;
+  esac
+fi
 
 # Statuses that mean "this stack still exists and owns resources", for step 6's connector sweep.
 # REVIEW_IN_PROGRESS is deliberately absent: change-set-only stacks are not this deployment's to delete.
@@ -245,28 +330,49 @@ echo "CDK context: $CONTEXT"
 CDK_OUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/coa-destroy.XXXXXX")"
 trap 'rm -rf "$CDK_OUT_DIR"' EXIT
 CLASSIFIER="$REPO_ROOT/scripts/lib/teardown_failures.py"
+# The CDK CLI picks its own credentials (a "profile" in ~/.cdk.json or cdk.json beats AWS_PROFILE),
+# so the app fails this synth unless they are for the approved account, and its own region, so
+# both commands get --region "$REGION": step 7's `cdk destroy` then acts where steps 1-6 do.
+# `cdk destroy --app "$CDK_OUT_DIR"` does not synthesize again.
 # shellcheck disable=SC2086 # CONTEXT is a list of --context flags
-if ! pnpm --filter coa-infra exec cdk ls $CONTEXT --output "$CDK_OUT_DIR" >/dev/null; then
-  err "cdk synth failed, so this script cannot tell which stacks the app owns."
+if ! pnpm --filter coa-infra exec cdk ls $CONTEXT --context "destroy_expected_account=$APPROVED_ACCOUNT" \
+    --output "$CDK_OUT_DIR" --region "$REGION" >/dev/null; then
+  err "cdk synth failed (see above), so this script cannot tell which stacks the app owns, and deletes nothing."
   exit 1
 fi
 
 # This app's exact stacks and their regions: a name prefix could also match a
-# sibling deployment.
+# sibling deployment. The app names every stack {prefix}-{env}-<name>, its artifact id the same, so
+# any other stack, no network stack, or nothing but it (step 7 would then get no stack to name)
+# means the synth is not this deployment's: stop here, before step 1 changes anything.
 APP_STACKS=()
 APP_STACK_REGIONS=()
 NON_NETWORK_IDS=()
 NON_NETWORK_STACKS=()
+NOT_OURS=()
+NETWORK_COUNT=0
 while IFS=$'\t' read -r ARTIFACT_ID NAME STACK_REGION; do
   [ -z "$NAME" ] && continue
+  if [ "$ARTIFACT_ID" != "$NAME" ] || [[ "$NAME" != "$STACK_PREFIX-"* ]]; then
+    NOT_OURS+=("$ARTIFACT_ID ($NAME)")
+    continue
+  fi
   APP_STACKS+=("$NAME")
   APP_STACK_REGIONS+=("$STACK_REGION")
-  [ "$NAME" == "$NETWORK_STACK" ] && continue
+  if [ "$NAME" == "$NETWORK_STACK" ]; then NETWORK_COUNT=$((NETWORK_COUNT + 1)); continue; fi
   NON_NETWORK_IDS+=("$ARTIFACT_ID")
   NON_NETWORK_STACKS+=("$NAME")
 done < <(python3 "$CLASSIFIER" stacks "$CDK_OUT_DIR/manifest.json" --default-region "$REGION")
-if [ ${#APP_STACKS[@]} -eq 0 ]; then
+if [ ${#APP_STACKS[@]} -eq 0 ] && [ ${#NOT_OURS[@]} -eq 0 ]; then
   err "The synthesized app has no stacks — check the CDK context above."
+  exit 1
+fi
+if [ ${#NOT_OURS[@]} -gt 0 ] || [ "$NETWORK_COUNT" -ne 1 ] || [ ${#NON_NETWORK_IDS[@]} -eq 0 ]; then
+  STRAYS="none"
+  [ ${#NOT_OURS[@]} -gt 0 ] && STRAYS="${NOT_OURS[*]}"
+  err "The synthesized app is not exactly this deployment's ($STACK_PREFIX-*, with one $NETWORK_STACK), so"
+  err "this script changes nothing. Stacks not of it: $STRAYS; $NETWORK_STACK stacks: $NETWORK_COUNT;"
+  err "other stacks of it: ${#NON_NETWORK_IDS[@]}."
   exit 1
 fi
 
@@ -1130,14 +1236,39 @@ print(json.dumps({"Objects": objects[:1000], "Quiet": True}) if objects else "")
   done
 }
 
+# Prints empty_versioned_bucket's way as a command to run by hand: 1000 versions or delete markers
+# a page, the batch on stdin, until a page lists none. A page that comes back unchanged after its
+# delete is tried twice more, 5 s apart, then given up. POSIX shell in a subshell, so bash, zsh and
+# sh all run it as printed; it exits 0 only once the bucket is empty.
+print_empty_command() {
+  echo "    (b=$1 r=$2 a=$3 prev= tries=0"
+  sed 's/^/    /' <<'EOF'
+while batch=$(aws s3api list-object-versions --bucket "$b" --region "$r" --expected-bucket-owner "$a" \
+    --max-keys 1000 --no-paginate --output json \
+    --query '{Objects: [Versions || `[]`, DeleteMarkers || `[]`][].{Key: Key, VersionId: VersionId}, Quiet: `true`}'); do
+  case "$batch" in *'"Key"'*) ;; *) echo "Emptied $b."; exit 0 ;; esac
+  if [ "$batch" = "$prev" ]; then
+    tries=$((tries + 1))
+    [ "$tries" -lt 3 ] || { echo "Could not delete every version in $b: see the errors above."; exit 1; }
+    sleep 5
+  else tries=0; fi
+  prev=$batch
+  printf '%s' "$batch" | AWS_PAGER= aws s3api delete-objects --bucket "$b" --region "$r" --expected-bucket-owner "$a" \
+    --delete file:///dev/stdin --output json || exit 1
+done; exit 1)
+EOF
+}
+
 # Whether step 7 may empty bucket $3 of stack $1: the classifier already matched the name to
 # one of that stack's own access-log buckets (never in prod), and the stack must be in the
 # approved account too. Emptying deletes every old version for good.
 may_empty_log_bucket() {
   local name="$1" region="$2" bucket="$3" stack_id stack_account
+  # stderr kept apart: a warning the CLI prints on success must not become part of the StackId.
+  # The file is under $CDK_OUT_DIR, which the EXIT trap removes.
   if ! stack_id=$(aws cloudformation describe-stacks --stack-name "$name" --region "$region" \
-      --query 'Stacks[0].StackId' --output text 2>&1); then
-    err "$name: not emptying $bucket: could not read the stack's account: $stack_id"
+      --query 'Stacks[0].StackId' --output text 2>"$CDK_OUT_DIR/stack-lookup.err"); then
+    err "$name: not emptying $bucket: could not read the stack's account: $(cat "$CDK_OUT_DIR/stack-lookup.err")"
     return 1
   fi
   stack_account=$(echo "$stack_id" | cut -d: -f5)
@@ -1147,8 +1278,10 @@ may_empty_log_bucket() {
   fi
 }
 
-# Buckets step 7 refused to empty (not the stack's own): the closing report prints no fix for them.
-REFUSED_BUCKETS=()
+# <stack>/<bucket> for each bucket step 7 found failing to delete now, named as that stack's own
+# access-log bucket outside prod, in a stack of the approved account: the only buckets it empties,
+# and the only ones the closing report prints an emptying command for.
+CLEARED_BUCKETS=()
 
 # Fix what a DELETE_FAILED stack is known to fail on (see teardown_failures.py)
 # and delete it again. Returns 0 on progress, 1 when it needs a person.
@@ -1175,7 +1308,6 @@ fix_failed_stack() {
         empty-bucket) buckets+=("$physical") ;;
         foreign-bucket)
           err "$name: not emptying $physical: not one of this stack's access-log buckets in account $APPROVED_ACCOUNT (or a prod one)."
-          REFUSED_BUCKETS+=("$physical")
           unknown+=("$logical ($rtype)") ;;
         *) unknown+=("$logical ($rtype)") ;;
       esac
@@ -1195,6 +1327,10 @@ fix_failed_stack() {
     # Every bucket is checked before any is emptied.
     for bucket in ${buckets[@]+"${buckets[@]}"}; do
       may_empty_log_bucket "$name" "$stack_region" "$bucket" || return 1
+    done
+    # All of them confirmed: each gets the report's command even if emptying an earlier one fails.
+    for bucket in ${buckets[@]+"${buckets[@]}"}; do
+      [[ " ${CLEARED_BUCKETS[*]-} " == *" $name/$bucket "* ]] || CLEARED_BUCKETS+=("$name/$bucket")
     done
     for bucket in ${buckets[@]+"${buckets[@]}"}; do
       info "$name: access-log bucket $bucket refilled after its auto-delete — emptying it"
@@ -1221,7 +1357,7 @@ DESTROY_EXIT=1
 for PASS in $(seq "$DESTROY_MAX_PASSES"); do
   info "cdk destroy, pass $PASS (concurrency $DESTROY_CONCURRENCY)"
   pnpm --filter coa-infra exec cdk destroy "${NON_NETWORK_IDS[@]}" --exclusively \
-    --app "$CDK_OUT_DIR" --force --concurrency "$DESTROY_CONCURRENCY"
+    --app "$CDK_OUT_DIR" --force --concurrency "$DESTROY_CONCURRENCY" --region "$REGION"
   DESTROY_EXIT=$?
   [ "$DESTROY_EXIT" -eq 0 ] && break
   PROGRESS=false
@@ -1763,58 +1899,117 @@ if [ -n "$REMAINING" ]; then
   echo "The following stacks did not fully delete:" >&2
   echo "$REMAINING" >&2
   echo "" >&2
-  # S3 autoDeleteObjects can fail on a tag-propagation race (GetBucketTagging AccessDenied,
-  # NoSuchTagSet) that this script cannot prevent. Print remediation for each failed stack.
+  NO_TAG_SET=false  # set when a resource fails on NoSuchTagSet: a re-run fails it the same way
+  # The S3 autoDeleteObjects custom resource can fail its tag check, on a policy-propagation race
+  # (GetBucketTagging AccessDenied) or on a bucket with no tags at all (NoSuchTagSet), which this
+  # script cannot prevent. Print remediation for what fails in each
+  # stack now: an earlier run's DELETE_FAILED events can name a bucket that is gone, or not the
+  # stack's any more. One line per resource failing now: logical id, physical id, its bucket ("-"
+  # when none is known), reason. A Custom::S3AutoDeleteObjects resource's physical id is a
+  # request id, so its bucket is the stack's AWS::S3::Bucket whose logical id is the custom
+  # resource's up to "AutoDeleteObjectsCustomResource" plus CDK's 8-character hash.
+  FAILING_NOW_PY='
+import json, re, sys
+try:
+    resources = json.load(sys.stdin).get("StackResourceSummaries") or []
+except ValueError:
+    sys.exit("its list-stack-resources answer is not JSON")
+buckets = {r.get("LogicalResourceId", ""): r.get("PhysicalResourceId", "")
+           for r in resources if r.get("ResourceType") == "AWS::S3::Bucket"}
+for r in resources:
+    if r.get("ResourceStatus") != "DELETE_FAILED":
+        continue
+    logical, physical = r.get("LogicalResourceId", ""), r.get("PhysicalResourceId", "")
+    bucket = physical if r.get("ResourceType") == "AWS::S3::Bucket" else ""
+    if r.get("ResourceType") == "Custom::S3AutoDeleteObjects":
+        prefix = logical.split("AutoDeleteObjectsCustomResource", 1)[0]
+        found = [b for name, b in buckets.items() if re.fullmatch(re.escape(prefix) + "[0-9A-F]{8}", name)]
+        bucket = found[0] if len(found) == 1 else ""
+    reason = " ".join((r.get("ResourceStatusReason") or "").split())
+    print("\t".join([logical, physical or "-", bucket or "-", reason]))
+'
   while IFS=$'\t' read -r STACK_NAME _; do
     [ -z "$STACK_NAME" ] && continue
-    EVENTS=$(aws cloudformation describe-stack-events --stack-name "$STACK_NAME" \
-      --region "$(region_of "$STACK_NAME")" \
-      --query "StackEvents[?ResourceStatus=='DELETE_FAILED']" --output json 2>/dev/null || echo "[]")
+    REPORT_REGION=$(region_of "$STACK_NAME")
+    # stderr kept apart, as in may_empty_log_bucket: a warning on success must not break the JSON.
+    if ! RESOURCES=$(aws cloudformation list-stack-resources --stack-name "$STACK_NAME" \
+          --region "$REPORT_REGION" --output json 2>"$CDK_OUT_DIR/report.err") \
+        || ! FAILING_NOW=$(printf '%s' "$RESOURCES" | python3 -c "$FAILING_NOW_PY" 2>>"$CDK_OUT_DIR/report.err"); then
+      echo "Could not read what fails in $STACK_NAME: $(cat "$CDK_OUT_DIR/report.err")" >&2
+      echo "  Check its resources by hand; this script prints no fix for it." >&2
+      echo "" >&2
+      continue
+    fi
 
-    while IFS=$'\t' read -r LOGICAL_ID PHYSICAL_ID REASON; do
+    while IFS=$'\t' read -r LOGICAL_ID PHYSICAL_ID BUCKET REASON; do
       [ -z "$LOGICAL_ID" ] && continue
       case "$REASON" in
-        *GetBucketTagging*AccessDenied*|*NoSuchTagSet*)
-          echo "KNOWN ISSUE: $STACK_NAME/$LOGICAL_ID — S3 autoDeleteObjects" >&2
-          echo "  custom-resource race (upstream CDK; not fixable in this repo)." >&2
-          echo "  Bucket: $PHYSICAL_ID" >&2
-          echo "  Fix: re-tag the bucket so the custom resource recognizes it," >&2
-          echo "  then re-run this script:" >&2
-          echo "    aws s3api put-bucket-tagging --bucket $PHYSICAL_ID --region $REGION \\" >&2
-          echo "      --tagging 'TagSet=[{Key=aws-cdk:auto-delete-objects,Value=true}]'" >&2
+        *GetBucketTagging*AccessDenied*|*AccessDenied*GetBucketTagging*|*NoSuchTagSet*)
+          # No command: re-tagging replaces every tag on the bucket, and the next delete then empties
+          # it for good, past the checks step 7 makes before it empties a bucket (staging and prod
+          # buckets have autoDeleteObjects too). A denied lookup is for a person to look into.
+          case "$REASON" in
+            *NoSuchTagSet*) TAG_CHECK="custom resource found no tags on its bucket" ;;
+            *) TAG_CHECK="custom-resource race (upstream CDK; not fixable in this repo)" ;;
+          esac
+          echo "KNOWN ISSUE: $STACK_NAME/$LOGICAL_ID — S3 autoDeleteObjects $TAG_CHECK." >&2
+          echo "  This script prints no command for it." >&2
+          if [ "$BUCKET" = "-" ]; then
+            echo "  Bucket: could not tell from the stack's resources which bucket it is." >&2
+          else
+            echo "  Bucket: $BUCKET" >&2
+          fi
+          echo "  The custom resource's BucketName in the stack's template is a Ref to its bucket's logical" >&2
+          echo "  id; describe-stack-resource with that id gives the bucket's name." >&2
+          case "$REASON" in
+            *NoSuchTagSet*)
+              # What the custom resource saw then is no sign of the tags now or that the bucket may
+              # be emptied, and step 7 confirms that only for the stacks' own access-log buckets
+              # ("not empty" below); prod has versioned autoDeleteObjects buckets too.
+              NO_TAG_SET=true
+              echo "  The custom resource found no tags on the bucket when it ran (NoSuchTagSet). That shows" >&2
+              echo "  neither its tags now nor that it may be emptied, and this run checked neither. Before" >&2
+              echo "  changing anything, read the bucket's owner account and its tags now. While it has no" >&2
+              echo "  tags, running this script again fails the same way." >&2
+              ;;
+            *)
+              echo "  Reading the bucket's tags was denied, so the tag is most likely still on it and" >&2
+              echo "  re-tagging is no fix: find out why the read was denied (a bucket policy, an SCP," >&2
+              echo "  a permissions boundary) before changing anything." >&2
+              ;;
+          esac
           echo "" >&2
           ;;
         *BucketNotEmpty*|*"bucket is not empty"*|*"not empty"*)
-          if [[ " ${REFUSED_BUCKETS[*]-} " == *" $PHYSICAL_ID "* ]]; then
-            echo "NOT EMPTIED: $STACK_NAME/$LOGICAL_ID — $PHYSICAL_ID is not one of this stack's" >&2
-            echo "  access-log buckets in account $APPROVED_ACCOUNT, so this script deletes nothing in it." >&2
-            echo "  Find out who owns it and what it holds before deleting anything." >&2
+          if [[ " ${CLEARED_BUCKETS[*]-} " != *" $STACK_NAME/$PHYSICAL_ID "* ]]; then
+            echo "NOT EMPTIED: $STACK_NAME/$LOGICAL_ID — $PHYSICAL_ID: this run did not confirm it is" >&2
+            echo "  one of this stack's own access-log buckets in account $APPROVED_ACCOUNT, outside prod," >&2
+            echo "  so it prints no command for it. Check by hand who owns it and what it holds" >&2
+            echo "  before deleting anything." >&2
             echo "" >&2
             continue
           fi
           echo "KNOWN ISSUE: $STACK_NAME/$LOGICAL_ID — bucket not empty" >&2
           echo "  (autoDeleteObjects custom resource didn't fully clear it —" >&2
           echo "  same upstream CDK race as above). Bucket: $PHYSICAL_ID" >&2
-          echo "  Fix: empty it manually (handles versioned buckets too)," >&2
+          echo "  Fix: delete every version and delete marker in it, 1000 a page as this script does," >&2
           echo "  then re-run this script:" >&2
-          echo "    aws s3api delete-objects --bucket $PHYSICAL_ID --region $REGION \\" >&2
-          echo "      --expected-bucket-owner $APPROVED_ACCOUNT --delete \"\$(" >&2
-          echo "      aws s3api list-object-versions --bucket $PHYSICAL_ID --region $REGION \\" >&2
-          echo "        --expected-bucket-owner $APPROVED_ACCOUNT \\" >&2
-          echo "        --output json --query '{Objects: Versions[].{Key:Key,VersionId:VersionId}}')\"" >&2
+          print_empty_command "$PHYSICAL_ID" "$REPORT_REGION" "$APPROVED_ACCOUNT" >&2
           echo "" >&2
           ;;
       esac
-    done < <(echo "$EVENTS" | python3 -c "
-import json, sys
-for e in json.load(sys.stdin):
-    print(f\"{e.get('LogicalResourceId','')}\t{e.get('PhysicalResourceId','')}\t{e.get('ResourceStatusReason','')}\")
-" 2>/dev/null)
+    done <<< "$FAILING_NOW"
   done < <(echo "$REMAINING")
 
   echo "Check aws cloudformation describe-stack-events --stack-name <name> for" >&2
-  echo "the full failure detail, then re-run this script: every step picks up" >&2
-  echo "where the last run left off." >&2
+  if [ "$NO_TAG_SET" = true ]; then
+    echo "the full failure detail. A NoSuchTagSet above fails the same way on a re-run while the" >&2
+    echo "bucket has no tags; for anything else, re-run this script: every step picks up where" >&2
+    echo "the last run left off." >&2
+  else
+    echo "the full failure detail, then re-run this script: every step picks up" >&2
+    echo "where the last run left off." >&2
+  fi
   exit 1
 fi
 

@@ -1,0 +1,294 @@
+[
+  {
+    "side": "generated",
+    "match": "awscc_athena_work_group.sources_discovery_work_group",
+    "reason": "not yet compared: awscc_athena_work_group (cdk-tf) vs aws_athena_workgroup (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_athena_workgroup.discovery",
+    "reason": "not yet compared: awscc_athena_work_group (cdk-tf) vs aws_athena_workgroup (hand root); the provider schemas differ"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_scheduler_schedule_group.rescan_schedule_group",
+    "reason": "not yet compared: awscc_scheduler_schedule_group (cdk-tf) vs aws_scheduler_schedule_group (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_scheduler_schedule_group.rescan",
+    "reason": "not yet compared: awscc_scheduler_schedule_group (cdk-tf) vs aws_scheduler_schedule_group (hand root); the provider schemas differ"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_lambda_event_invoke_config.db_scan_reaper_fn_event_invoke_config*",
+    "reason": "not yet compared: awscc_lambda_event_invoke_config (cdk-tf) vs aws_lambda_function_event_invoke_config (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_lambda_function_event_invoke_config.db_scan_reaper",
+    "reason": "not yet compared: awscc_lambda_event_invoke_config (cdk-tf) vs aws_lambda_function_event_invoke_config (hand root); the provider schemas differ"
+  },
+  {
+    "side": "generated",
+    "match": "terraform_data.federation_provisioner_lf_admin*",
+    "reason": "cdk-tf's Delete event for the LakeFormationAdmin custom resource; the hand root's terraform_data.lf_admin_delete sends it (federation.tf)"
+  },
+  {
+    "side": "hand",
+    "match": "terraform_data.lf_admin_delete",
+    "reason": "the LakeFormationAdmin custom resource's Delete, which deregisters the role before the function and its role go (federation.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_lambda_function.lf_admin",
+    "attribute": "function_name",
+    "reason": "CloudFormation generates this function's name; Terraform requires one, so each side writes its own (federation.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_lambda_invocation.lf_admin",
+    "attribute": "input.LogicalResourceId",
+    "reason": "the custom resource's logical id; the hand root sends it without the CDK's hash suffix, which the handler does not read"
+  },
+  {
+    "side": "both",
+    "match": "aws_lambda_invocation.lf_admin",
+    "attribute": "input.RequestId",
+    "reason": "cdk-tf's framework request id, which the handler does not read"
+  },
+  {
+    "side": "both",
+    "match": "aws_lambda_invocation.lf_admin",
+    "attribute": "input.ResourceType",
+    "reason": "cdk-tf's framework resource type, which the handler does not read"
+  },
+  {
+    "side": "both",
+    "match": "aws_lambda_invocation.lf_admin",
+    "attribute": "input.StackId",
+    "reason": "cdk-tf's framework stack id, which the handler does not read"
+  },
+  {
+    "side": "both",
+    "match": "aws_lambda_invocation.lf_admin",
+    "attribute": "lifecycle_scope",
+    "reason": "cdk-tf invokes on create only and sends Delete from terraform_data; the hand root sends Create once per role ARN and Delete from terraform_data.lf_admin_delete (federation.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_cloudwatch_event_rule.*_reaper",
+    "attribute": "name",
+    "reason": "the CDK leaves the reaper rules' names to CloudFormation; cdk-tf names them after their address, the hand root reproduces CloudFormation's prefix with name_prefix"
+  },
+  {
+    "side": "both",
+    "match": "aws_cloudwatch_event_rule.*_reaper",
+    "attribute": "name_prefix",
+    "reason": "CloudFormation names a rule <stack>-<logical id>-<suffix>; the hand root reproduces that prefix"
+  },
+  {
+    "side": "both",
+    "match": "aws_cloudwatch_event_target.*_reaper",
+    "attribute": "rule",
+    "reason": "cdk-tf writes the rule's name it chose; the hand root references the rule, whose name comes from name_prefix"
+  },
+  {
+    "side": "both",
+    "match": "aws_cloudwatch_log_group.doc_ingestion_trigger",
+    "attribute": "tags",
+    "reason": "the CDK's Custom::LogRetention creates this log group from a Lambda, untagged; the hand root's group takes the provider default tags"
+  },
+  {
+    "side": "both",
+    "match": "aws_cloudwatch_log_group.claim_release[\"GraphVerify\"]",
+    "attribute": "tags",
+    "reason": "the CDK's Custom::LogRetention creates this log group from a Lambda, untagged; the hand root's group takes the provider default tags"
+  },
+  {
+    "side": "both",
+    "match": "aws_cloudwatch_log_group.claim_release[\"SourceDeleteWorker\"]",
+    "attribute": "tags",
+    "reason": "the CDK's Custom::LogRetention creates this log group from a Lambda, untagged; the hand root's group takes the provider default tags"
+  },
+  {
+    "side": "both",
+    "match": "aws_cloudwatch_log_group.claim_release[\"SourcesApi\"]",
+    "attribute": "tags",
+    "reason": "the CDK's Custom::LogRetention creates this log group from a Lambda, untagged; the hand root's group takes the provider default tags"
+  },
+  {
+    "side": "both",
+    "match": "aws_s3_bucket_lifecycle_configuration.data",
+    "attribute": "rule[0].id",
+    "reason": "the CDK's lifecycle rule has no id; cdk-tf numbers it rule-0, the hand root names it expire-extracted"
+  },
+  {
+    "side": "both",
+    "match": "aws_s3_bucket_policy.this[\"access_logs\"]",
+    "attribute": "policy.Statement",
+    "value": {
+      "Action": [
+        "s3:DeleteObject*",
+        "s3:GetBucket*",
+        "s3:List*",
+        "s3:PutBucketPolicy"
+      ],
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": [
+          "<ref:?aws_iam_role.custom_s3_auto_delete_objects_custom_resource_provider_b1_bd092#arn>"
+        ]
+      },
+      "Resource": [
+        "<ref:aws_s3_bucket.access_logs#arn>",
+        "<ref:aws_s3_bucket.access_logs#arn>/*"
+      ]
+    },
+    "reason": "only the CDK autoDeleteObjects provider's statement (s3:DeleteObject*, s3:GetBucket*, s3:List*, s3:PutBucketPolicy for its role); the hand root empties the bucket with force_destroy instead"
+  },
+  {
+    "side": "both",
+    "match": "aws_s3_bucket_policy.this[\"data\"]",
+    "attribute": "policy.Statement",
+    "value": {
+      "Action": [
+        "s3:DeleteObject*",
+        "s3:GetBucket*",
+        "s3:List*",
+        "s3:PutBucketPolicy"
+      ],
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": [
+          "<ref:?aws_iam_role.custom_s3_auto_delete_objects_custom_resource_provider_b1_bd092#arn>"
+        ]
+      },
+      "Resource": [
+        "<ref:aws_s3_bucket.data#arn>",
+        "<ref:aws_s3_bucket.data#arn>/*"
+      ]
+    },
+    "reason": "only the CDK autoDeleteObjects provider's statement (s3:DeleteObject*, s3:GetBucket*, s3:List*, s3:PutBucketPolicy for its role); the hand root empties the bucket with force_destroy instead"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_cloudwatch_dashboard.monitoring_dashboards_dashboard7_d19_b914",
+    "reason": "not yet compared: awscc_cloudwatch_dashboard (cdk-tf) vs aws_cloudwatch_dashboard (hand root); the provider schemas differ"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_cloudwatch_dashboard.scan_dashboard_ce7541_aa",
+    "reason": "not yet compared: awscc_cloudwatch_dashboard (cdk-tf) vs aws_cloudwatch_dashboard (hand root); the provider schemas differ"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_ecs_task_definition.db_enrichment_task_def85725333",
+    "reason": "not yet compared: awscc_ecs_task_definition (cdk-tf) vs aws_ecs_task_definition (hand root); the provider schemas differ"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_ecs_task_definition.sources_kg_build_task_def_fb457567",
+    "reason": "not yet compared: awscc_ecs_task_definition (cdk-tf) vs aws_ecs_task_definition (hand root); the provider schemas differ"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_ecs_task_definition.sources_pre_processing_task_def1423_e3_dc",
+    "reason": "not yet compared: awscc_ecs_task_definition (cdk-tf) vs aws_ecs_task_definition (hand root); the provider schemas differ"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_logs_metric_filter.databricks_unexpected_parameter_write_filter8770001_b",
+    "reason": "not yet compared: awscc_logs_metric_filter (cdk-tf) vs aws_cloudwatch_log_metric_filter (hand root); the provider schemas differ"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_logs_metric_filter.doc_ingestion_slot_reconciliation_failed_filter_f0_aa74_ca",
+    "reason": "not yet compared: awscc_logs_metric_filter (cdk-tf) vs aws_cloudwatch_log_metric_filter (hand root); the provider schemas differ"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_logs_metric_filter.doc_kg_build_fenced_write_rejected_filter257_dd09_f",
+    "reason": "not yet compared: awscc_logs_metric_filter (cdk-tf) vs aws_cloudwatch_log_metric_filter (hand root); the provider schemas differ"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_logs_metric_filter.graph_verify_claim_release_failed_filter24_ba970_f",
+    "reason": "not yet compared: awscc_logs_metric_filter (cdk-tf) vs aws_cloudwatch_log_metric_filter (hand root); the provider schemas differ"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_logs_metric_filter.source_delete_worker_claim_release_failed_filter_a79_fd7_f4",
+    "reason": "not yet compared: awscc_logs_metric_filter (cdk-tf) vs aws_cloudwatch_log_metric_filter (hand root); the provider schemas differ"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_logs_metric_filter.sources_api_claim_release_failed_filter49846_d6_e",
+    "reason": "not yet compared: awscc_logs_metric_filter (cdk-tf) vs aws_cloudwatch_log_metric_filter (hand root); the provider schemas differ"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_opensearchserverless_access_policy.sources_oss_data_access_policy",
+    "reason": "not yet compared: awscc_opensearchserverless_access_policy (cdk-tf) vs aws_opensearchserverless_access_policy (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_cloudwatch_dashboard.monitoring",
+    "reason": "not yet compared: awscc_cloudwatch_dashboard (cdk-tf) vs aws_cloudwatch_dashboard (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_cloudwatch_dashboard.scan",
+    "reason": "not yet compared: awscc_cloudwatch_dashboard (cdk-tf) vs aws_cloudwatch_dashboard (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_cloudwatch_log_metric_filter.databricks_unexpected_parameter_write",
+    "reason": "not yet compared: awscc_logs_metric_filter (cdk-tf) vs aws_cloudwatch_log_metric_filter (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_cloudwatch_log_metric_filter.doc_ingestion_slot_reconciliation_failed",
+    "reason": "not yet compared: awscc_logs_metric_filter (cdk-tf) vs aws_cloudwatch_log_metric_filter (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_cloudwatch_log_metric_filter.doc_kg_build_fenced_write_rejected",
+    "reason": "not yet compared: awscc_logs_metric_filter (cdk-tf) vs aws_cloudwatch_log_metric_filter (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_cloudwatch_log_metric_filter.claim_release[\"GraphVerify\"]",
+    "reason": "not yet compared: awscc_logs_metric_filter (cdk-tf) vs aws_cloudwatch_log_metric_filter (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_cloudwatch_log_metric_filter.claim_release[\"SourceDeleteWorker\"]",
+    "reason": "not yet compared: awscc_logs_metric_filter (cdk-tf) vs aws_cloudwatch_log_metric_filter (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_cloudwatch_log_metric_filter.claim_release[\"SourcesApi\"]",
+    "reason": "not yet compared: awscc_logs_metric_filter (cdk-tf) vs aws_cloudwatch_log_metric_filter (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_ecs_task_definition.db_enrichment",
+    "reason": "not yet compared: awscc_ecs_task_definition (cdk-tf) vs aws_ecs_task_definition (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_ecs_task_definition.kg_build",
+    "reason": "not yet compared: awscc_ecs_task_definition (cdk-tf) vs aws_ecs_task_definition (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_ecs_task_definition.preprocessing",
+    "reason": "not yet compared: awscc_ecs_task_definition (cdk-tf) vs aws_ecs_task_definition (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_opensearchserverless_access_policy.kg_build",
+    "reason": "not yet compared: awscc_opensearchserverless_access_policy (cdk-tf) vs aws_opensearchserverless_access_policy (hand root); the provider schemas differ"
+  }
+]

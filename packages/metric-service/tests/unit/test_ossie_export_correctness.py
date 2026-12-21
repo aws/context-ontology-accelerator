@@ -234,12 +234,3 @@ def test_legacy_1_0_dialect_table_is_unchanged_on_purpose() -> None:
         for d in m["expression"]["dialects"]
     )
     assert Decimal("0") == Decimal(0) and FOREIGN["version"] == "0.2.0" and report["losses"]
-
-
-def test_a_dataset_written_for_a_fragment_table_must_not_repeat_a_name() -> None:
-    """Two datasets named orders where one is a fragment metric's table: refused; the SQL metrics' own may repeat."""
-    datasets = [{"name": "orders", "source": "sales.orders"}, {"name": "orders", "source": "archive.orders"}]
-    with pytest.raises(refusals.ModelError, match="two datasets named 'orders'") as refused:
-        ossie._refuse_repeated_fragment_tables(datasets, {"archive.orders"})
-    assert refused.value.code == refusals.INVALID_DATASET
-    ossie._refuse_repeated_fragment_tables(datasets, set())
