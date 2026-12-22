@@ -6,7 +6,17 @@ Serve layer orchestration service hosted on Bedrock AgentCore Runtime. Receives 
 
 ### POST /invocations
 
-Standard AgentCore entrypoint for synchronous request/response.
+Standard AgentCore entrypoint for synchronous request/response. Its body has the fields of the [request message](#request-message) below.
+
+#### Requests without a token
+
+A request without a token identity (no token, or a token without a `sub` claim, even one with an `email`) whose body parses as JSON is refused before serve initializes anything, so the answer is the same whatever state the service is in: one `Unauthorized` event with `statusCode` 401 (a typed SSE `error` event when `stream` is true), and nothing after it. The HTTP status stays 200: bedrock-agentcore 1.18.1 sends an async-generator entrypoint as an HTTP 200 event stream, and passes an HTTP status through only for a `Response` that a non-generator handler returns. The data-layer REST API turns the event's `statusCode` into its own HTTP status.
+
+A body the SDK cannot parse never reaches serve, token or not: bedrock-agentcore 1.18.1 answers one that `json.loads` rejects with a `JSONDecodeError` (an empty body, one that is not JSON) with HTTP 400 `Invalid JSON`, bytes it cannot decode with HTTP 400 `Invalid encoding`, and one nested too deeply or holding an integer of more than 4,300 digits with a plain-text HTTP 500. Some bodies that are not plain UTF-8 JSON do parse, so they reach serve and get the 401 above: UTF-16 and UTF-32, surrogates written in UTF-8, and `NaN` or `Infinity`. With a token identity, a body that parses but is not a JSON object gets a 400 `ValidationError`.
+
+#### Errors
+
+With a token identity, a body whose `namespace` is not a string, whose `profile` is not an object, or, for `getSessionHistory`, whose `cursor` or `limit` is not a number gets a 400 `ValidationError` naming the field. No exception leaves the entrypoint: one that escapes serve's handling ends the answer with one `InternalError` event, `statusCode` 500 and the message `Request failed` (a typed SSE `error` event when `stream` is true), which names none of it. bedrock-agentcore's own event for an escaped exception would carry the exception's text, which can hold a role or memory ARN, and no `statusCode`; the data-layer REST API and the MCP server still answer that event, should it come, with a 500 that names none of it.
 
 ### GET /ping
 
@@ -26,7 +36,7 @@ Bidirectional streaming endpoint for the Playground UI. Maintains a persistent c
 
 > **Note:** Browser clients cannot access the VPC endpoint directly. Use the CloudFront or ALB route. Obtain `AlbDnsName` from the `coa-dev-serve` CDK stack output.
 
-**Authentication:** JWT Access Token via `Authorization: Bearer <token>` header. See [infra/README.md](../../infra/README.md#serve-stack-coa-dev-serve) for auth configuration details. User identity (`sub` claim) scopes sessions — each user gets isolated conversation history per namespace. A request without a token identity (no `sub` or `email` claim) is refused with `Unauthorized` (401), whatever the body says, unless a local run sets `ALLOW_BODY_IDENTITY=true`.
+**Authentication:** JWT Access Token via `Authorization: Bearer <token>` header. See [infra/README.md](../../infra/README.md#serve-stack-coa-dev-serve) for auth configuration details. User identity (`sub` claim) scopes sessions — each user gets isolated conversation history per namespace. A request without a token identity (no token, or a token without a `sub` claim) is refused with `Unauthorized` (401), whatever a body that parses as JSON says ([Requests without a token](#requests-without-a-token)), unless a local run sets `ALLOW_BODY_IDENTITY=true`.
 
 #### Request message
 
@@ -47,7 +57,7 @@ Bidirectional streaming endpoint for the Playground UI. Maintains a persistent c
 | `namespace` | string (1–128 chars, `^[a-zA-Z0-9][a-zA-Z0-9_-]*$`) | yes | Target namespace |
 | `profile` | object | no | User/session context |
 | `options` | object | no | Resolution options (e.g., `tierOverride`) |
-| `requestId` | string | no | Caller-provided correlation ID (auto-generated if omitted) |
+| `requestId` | string (1–128 chars, `^[A-Za-z0-9][A-Za-z0-9._:-]*$`) | no | Caller-provided correlation ID; a server UUID if omitted or of any other form |
 | `sessionId` | string | no | Resume an existing session. If omitted, session is scoped to `user_id + namespace` automatically. |
 
 #### Connected event
@@ -330,7 +340,8 @@ All executed queries are subject to a `max_rows` cap (default: 10,000):
 | `SQL_FUNCTION_POLICY` | No | `enforce` | Governs the SQL firewall's **function allowlist** (`coa_common.sql_safety`), the per-dialect list of scalar/aggregate/window/date-time/string/math/conditional/cast functions a `SELECT` may call. `enforce` (default; any unrecognised value also enforces and is logged once as `sql_function_policy_unrecognised`) refuses every call outside the list — an unknown or user-defined function (a sqlglot `Anonymous` node), a schema-qualified call (`schema.fn(...)`), and a quoted case-sensitive function identifier (`"Fn"(...)`). `log` is a **log-only trial**: an unlisted call is allowed through but logged (`sql_firewall_function_not_in_allowlist` / `metric_sql_function_not_in_allowlist`) so operators can collect what a stack would refuse before turning enforcement on. Read live on every request (no restart needed) and shared by `validate`, `evaluate` and the metric write path (`check_select_shape`). Governs the allowlist ONLY — the always-blocked **function denylist** (dangerous built-ins such as `pg_read_file`/`query_to_xml`, refused separately and first) is enforced in both modes, so a dangerous function is refused even under `log`. |
 | `ROLES_TABLE_NAME` | Yes | unset (deny all queries) | Roles table the Cedar role policies are read from. Always set by the serve stack. Unset → every query is denied unless `ALLOW_WITHOUT_ROLES=true`. |
 | `ALLOW_WITHOUT_ROLES` | No | unset (deny) | **Dev/test only.** `true` makes serve evaluate the shipped seed policies when `ROLES_TABLE_NAME` is unset (local runs, unit tests). No effect when a Roles table is configured. Never set on a deployed runtime. |
-| `ALLOW_BODY_IDENTITY` | No | unset (refuse) | **Local runs only.** `true` lets a request without a token identity name its caller in `profile.userId`, `profile.email` and `profile.groups`, and makes `python -m coa_serve.main` listen on `127.0.0.1` only. Unset, such a request gets 401. Serve refuses to start with it set where the platform marks a deployed runtime (`AWS_EXECUTION_ENV` of AgentCore Runtime, ECS or Lambda, the ECS container metadata variables, `AWS_LAMBDA_FUNCTION_NAME`). Never set on a deployed runtime. |
+| `ALLOW_BODY_IDENTITY` | No | unset (refuse) | **Local runs only.** `true` lets a request without a token identity name its caller in `profile.userId`, `profile.email` and `profile.groups`. Unset, such a request gets 401. Serve refuses to start with it set in the serve image (which sets `COA_SERVE_LISTEN_ALL=1`), and also when `AWS_EXECUTION_ENV` starts with `AWS_BedrockAgentCore`, `AWS_ECS_` or `AWS_Lambda_`, or `ECS_CONTAINER_METADATA_URI`, `ECS_CONTAINER_METADATA_URI_V4` or `AWS_LAMBDA_FUNCTION_NAME` is set. Never set on a deployed runtime. |
+| `COA_SERVE_LISTEN_ALL` | No | unset (`127.0.0.1`) | `1` makes `python -m coa_serve.main` listen on every interface (`0.0.0.0`); otherwise it listens on `127.0.0.1`. The serve image's Dockerfile sets it, for AgentCore to reach the server, and it marks the image: `ALLOW_BODY_IDENTITY=true` does not start there. Leave it unset locally: with no AgentCore in front, serve decodes a token without checking its signature. For the same reason, do not expose the serve image's port anywhere a request can reach it without a JWT authorizer that checks the token against this deployment's user pool and app clients, as the deployed AgentCore runtime does. |
 | `SCL_CEDAR_POLICY_CACHE_TTL_S` | No | `60` | Seconds a role's Roles-table policy is served from cache before it is re-read. |
 | `SCL_CEDAR_POLICY_MAX_STALE_S` | No | `900` | Seconds a role's last successfully loaded policy may still be used while the Roles table cannot be read (or reads back empty). Past this the query is denied with `authorization_policies_unavailable`. A value below `SCL_CEDAR_POLICY_CACHE_TTL_S` is raised to the TTL (logged as `cedar_policy_max_stale_below_ttl`), so with `0` a cached policy is never used past the TTL, and queries are not denied while the table is healthy. |
 | `SCL_CEDAR_FAIL_OPEN_NO_ROLES` | No | unset (fail-closed) | `true` lets callers with **no resolved roles** pass Cedar's `query` gate (dev/pre-provisioning E2E convenience). It never grants `viewSource`/`viewOntology`, so such a caller is served schema-blind. Leave unset in production: no roles → deny. |
@@ -395,9 +406,9 @@ uv run mypy src/                # type check
 ```bash
 # No Roles table locally: opt into the shipped seed policies, or every query is denied.
 # No AgentCore in front to pass a token: ALLOW_BODY_IDENTITY lets a request name its
-# caller in profile.userId / profile.groups, and the server then listens on 127.0.0.1
-# only. Local runs only: without it a request with no token identity gets 401, and a
-# deployed runtime with it set refuses to start.
+# caller in profile.userId / profile.groups. Local runs only: without it a request with
+# no token identity gets 401, and the serve image with it set refuses to start. A local
+# run listens on 127.0.0.1 only (COA_SERVE_LISTEN_ALL, which the image sets, opens it).
 ALLOW_WITHOUT_ROLES=true ALLOW_BODY_IDENTITY=true uv run python -m coa_serve.main
 # Server starts on http://localhost:8080
 # WebSocket available at ws://localhost:8080/ws

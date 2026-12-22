@@ -1,0 +1,49 @@
+[
+  {
+    "side": "hand",
+    "match": "aws_ssm_parameter.export[*]",
+    "reason": "Terraform-only parameter other roots read (parameters.tf); the CDK passes the runtime ARN as a CloudFormation export"
+  },
+  {
+    "side": "both",
+    "match": "aws_bedrockagentcore_agent_runtime.context_manager",
+    "attribute": "type",
+    "reason": "not yet compared: awscc_bedrockagentcore_runtime (cdk-tf) vs aws_bedrockagentcore_agent_runtime (hand root); the provider schemas differ; paired in drift-map.json so references to it compare"
+  },
+  {
+    "side": "both",
+    "match": "aws_bedrockagentcore_memory.session",
+    "attribute": "type",
+    "reason": "not yet compared: awscc_bedrockagentcore_memory (cdk-tf) vs aws_bedrockagentcore_memory (hand root); the provider schemas differ; paired in drift-map.json so references to it compare"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_cloudwatch_dashboard.monitoring_dashboards_dashboard7_d19_b914",
+    "reason": "not yet compared: awscc_cloudwatch_dashboard (cdk-tf) vs aws_cloudwatch_dashboard (hand root); the provider schemas differ"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_opensearchserverless_access_policy.oss_proxy_data_access",
+    "reason": "not yet compared: awscc_opensearchserverless_access_policy (cdk-tf) vs aws_opensearchserverless_access_policy (hand root); the provider schemas differ"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_opensearchserverless_access_policy.oss_serve_data_access",
+    "reason": "not yet compared: awscc_opensearchserverless_access_policy (cdk-tf) vs aws_opensearchserverless_access_policy (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_cloudwatch_dashboard.serve",
+    "reason": "not yet compared: awscc_cloudwatch_dashboard (cdk-tf) vs aws_cloudwatch_dashboard (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_opensearchserverless_access_policy.proxy",
+    "reason": "not yet compared: awscc_opensearchserverless_access_policy (cdk-tf) vs aws_opensearchserverless_access_policy (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_opensearchserverless_access_policy.serve",
+    "reason": "not yet compared: awscc_opensearchserverless_access_policy (cdk-tf) vs aws_opensearchserverless_access_policy (hand root); the provider schemas differ"
+  }
+]

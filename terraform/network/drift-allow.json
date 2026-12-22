@@ -1,0 +1,7 @@
+[
+  {
+    "side": "hand",
+    "match": "aws_ssm_parameter.export[*]",
+    "reason": "Terraform-only parameters other roots read (main.tf); the CDK passes these security group, endpoint and namespace ids as CloudFormation exports"
+  }
+]

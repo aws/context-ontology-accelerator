@@ -1,0 +1,5 @@
+{
+  "pairs": {
+    "awscc_neptune_db_subnet_group.neptune_subnet_group": "awscc_neptune_db_subnet_group.neptune"
+  }
+}

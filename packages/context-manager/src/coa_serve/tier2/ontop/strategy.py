@@ -26,6 +26,7 @@ from ...role_resolver import metric_allowed
 from ...step_ids import TOOL_FOR_STEP, StepId
 from ...tier1.value_index import _profile_key as profile_key  # the caller's grant fields, as Tier 1 caches by
 from ...trace import TraceCollector, client_error_detail
+from ..guardrail_placeholders import masked_literal_in_sparql
 from ..sparql.name_lookup import NameChecks, NameLookup, NameTrace, bounded_check, empty_answer
 from ..sparql.stored_labels import NameFinding, trace_names
 from ..strategy import (
@@ -205,6 +206,23 @@ class OntopStrategy:
         if not (sparql_result.valid and sparql_result.sparql):
             return None
 
+        # SPARQL that compares a label with a value the guardrail anonymized
+        # (``{NAME}``) answers a different question than the one asked, so it is
+        # never run — the SPARQL analogue of the NL→SQL ``_gate_statement`` gate.
+        # This path is shared by Deep Reasoning's ``nl_to_sparql`` tool.
+        if masked_literal_in_sparql(sparql_result.sparql):
+            trace.record(
+                StepId.T2_VKG_FAILED,
+                "error",
+                0,
+                detail={
+                    "reason": "guardrail_masked_literal",
+                    "message": "The question contained a value the privacy filter masked, so the query was not run.",
+                },
+            )
+            logger.warning("ontop_guardrail_masked_literal", namespace=namespace)
+            return None
+
         first = sparql_result
         refusal = _not_answerable_reason(first.sparql)  # a refusal names nothing to look up
         if refusal is None:
@@ -224,6 +242,24 @@ class OntopStrategy:
                 row_count=1,
                 truncated=False,
             )
+
+        # The stored-name rewrite is a re-translation, so gate the query that will
+        # actually run — not only the first translation checked above. (The
+        # ``first`` fallback below is that already-gated first translation; the
+        # VKG-error retry inside ``_resolve_with_retry`` re-translates the same
+        # question, which cannot introduce a placeholder the first lacked.)
+        if sparql_result is not first and masked_literal_in_sparql(sparql_result.sparql):
+            trace.record(
+                StepId.T2_VKG_FAILED,
+                "error",
+                0,
+                detail={
+                    "reason": "guardrail_masked_literal",
+                    "message": "The question contained a value the privacy filter masked, so the query was not run.",
+                },
+            )
+            logger.warning("ontop_guardrail_masked_literal", namespace=namespace)
+            return None
 
         tier2_result = await self._resolve_with_retry(
             query,

@@ -207,8 +207,10 @@ export interface QueryConsoleProps {
    * Why the draft cannot be queried, set while its accept runs and once its
    * proposal is no longer under review: the engine then refuses a draft query
    * (409 ProposalNotEditable), and drops the draft's graph when the review
-   * ends. The Draft target stays in the list but is off, the reason shows
-   * under the target, and the console starts on the VKG.
+   * ends. The Draft target stays in the list but is off, and the console
+   * starts on the VKG. The reason shows under the target only while the
+   * console is on the draft: Documents and Database read no draft, so they
+   * still run.
    */
   draftClosedReason?: string;
   /** The served version, which a database query reads through the VKG; null when unknown. */
@@ -419,8 +421,11 @@ export function QueryConsole({
               "Not sure how to write the query? Insert a sample or ask the assistant.",
             )}
       </Box>
-      {/* The Draft target is off only inside the list: the reason shows
-          under it too. The field shows the whole target, what it reads too. */}
+      {/* The Draft target is off inside the list, with its reason. Under the
+          target the reason shows only while the draft is chosen (a draft
+          query handed over from the chat or a question): under Database or
+          Documents it would read as if they could not run either. The field
+          shows the whole target, what it reads too. */}
       <FormField
         label={t("Query")}
         info={
@@ -432,7 +437,7 @@ export function QueryConsole({
             {t("Info")}
           </Link>
         }
-        constraintText={draftClosedReason}
+        constraintText={draftClosed ? draftClosedReason : undefined}
       >
         <Select
           triggerVariant="option"

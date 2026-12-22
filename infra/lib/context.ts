@@ -386,6 +386,39 @@ export function assertNoRetiredContextKeys(node: Node): void {
 }
 
 /**
+ * `-c destroy_expected_account=<id>`, which scripts/destroy.sh passes: the account its operator approved, the one
+ * the AWS CLI sees. The CDK CLI picks its own credentials. Without a profile both CLIs use AWS_ACCESS_KEY_ID and
+ * AWS_SECRET_ACCESS_KEY first, then AWS_PROFILE. The common ways they part: a "profile" in ~/.cdk.json or
+ * cdk.json, --profile or CDK_PROFILE, which the CDK CLI then uses alone, ignoring AWS_PROFILE and the key
+ * variables; AWS_DEFAULT_PROFILE, which AWS CLI v1 reads before AWS_PROFILE and the CDK CLI after it;
+ * AMAZON_ACCESS_KEY_ID with AMAZON_SECRET_ACCESS_KEY, which only the CDK CLI reads; and the web identity variables
+ * (AWS_WEB_IDENTITY_TOKEN_FILE, AWS_ROLE_ARN), which the AWS CLI reads before the profile files except an
+ * assume-role profile (role_arn with source_profile or credential_source), and the CDK CLI only after the profile
+ * files. So `cdk destroy` could act in another account. A
+ * synth for another account, or for none (`account` is CDK_DEFAULT_ACCOUNT, which the CLI sets only when it reads
+ * its credentials; destroy.sh unsets an exported one), fails here, before the script deletes anything. Without the
+ * context, nothing is checked.
+ */
+export function assertDestroyAccount(
+  node: Node,
+  account: string | undefined,
+): void {
+  const expected = node.tryGetContext("destroy_expected_account");
+  if (expected === undefined) return;
+  if (account === String(expected)) return;
+  throw new Error(
+    `destroy_expected_account is ${expected}, but the CDK CLI's credentials are for ` +
+      `${account ? `account ${account}` : "no account"}. Make the CDK CLI and the AWS CLI use the same account: ` +
+      `check "profile" in ~/.cdk.json and infra/cdk.json, CDK_PROFILE, AWS_DEFAULT_PROFILE, ` +
+      `AMAZON_ACCESS_KEY_ID and AWS_WEB_IDENTITY_TOKEN_FILE.` +
+      (account
+        ? ""
+        : " With no account, the CDK CLI may lack the session token the AWS CLI uses: " +
+          "it reads AWS_SESSION_TOKEN, not AWS_SECURITY_TOKEN."),
+  );
+}
+
+/**
  * A CDK context flag: true or false, as a JSON boolean (cdk.json) or the string "true" or "false" in any case,
  * trimmed (`-c key=value`, a deploy context file); absent, it reads as `fallback`. Anything else fails the synth,
  * naming the key, where a loose comparison read "0" or "off" as on for a negated flag and "1" or "yes" as off for

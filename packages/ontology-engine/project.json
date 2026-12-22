@@ -8,7 +8,11 @@
         },
         "test": {
             "inputs": ["default", "^default", "smithyModels", "{workspaceRoot}/tests/unit/fixtures/studio-checks-summary.json"],
-            "command": "COVERAGE_FILE=packages/ontology-engine/.coverage uv run --no-sync pytest packages/ontology-engine -m unit -n 2 --tb=short --cov=packages/ontology-engine/src --cov-config=packages/ontology-engine/pyproject.toml --cov-report=term-missing --cov-report=xml:packages/ontology-engine/coverage.xml --cov-fail-under=80 --junitxml=packages/ontology-engine/junit.xml"
+            "command": "COVERAGE_FILE=packages/ontology-engine/.coverage uv run --no-sync pytest packages/ontology-engine -m unit -n ${ONTOLOGY_ENGINE_PYTEST_WORKERS:-2} --tb=short --cov=packages/ontology-engine/src --cov-config=packages/ontology-engine/pyproject.toml --cov-report=term-missing --cov-report=xml:packages/ontology-engine/coverage.xml --cov-fail-under=80 --junitxml=packages/ontology-engine/junit.xml",
+            "options": { "env": { "ONTOLOGY_ENGINE_PYTEST_WORKERS": "2" } },
+            "configurations": {
+                "train": { "env": { "ONTOLOGY_ENGINE_PYTEST_WORKERS": "4" } }
+            }
         },
         "format": {"command": "uv run --no-sync ruff format packages/ontology-engine"},
         "format:check": {"command": "uv run --no-sync ruff format --check packages/ontology-engine"}

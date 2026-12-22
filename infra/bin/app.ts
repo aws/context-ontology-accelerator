@@ -12,6 +12,7 @@ import {
   DEFAULT_BEDROCK_ROUTER_MODEL_ID,
 } from "../lib/constants";
 import {
+  assertDestroyAccount,
   assertNoRetiredContextKeys,
   contextFlag,
   resolveAgentAccessEnabled,
@@ -75,6 +76,8 @@ import {
 } from "../lib/stacks/services";
 
 const app = new cdk.App();
+// First, before anything reads AWS: scripts/destroy.sh's synth must be for the account its operator approved.
+assertDestroyAccount(app.node, process.env.CDK_DEFAULT_ACCOUNT);
 assertNoRetiredContextKeys(app.node);
 // Lambda@Edge needs a concrete region at synthesis, and every stack that
 // exchanges references with WebStack must use the same environment. Keep this
