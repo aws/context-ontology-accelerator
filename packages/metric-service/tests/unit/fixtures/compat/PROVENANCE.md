@@ -29,4 +29,4 @@ Every file COA accepts today, frozen, and what the previous releases' own import
 ## previous_release_imports/
 - `<input>.json` is what that release's own import makes of its own export: its `parse_osi_yaml` and `_osi_metric_to_definition`, run offline in a checkout of that release, with each stored definition as plain JSON by name and the fields an import sets (authorship, dates) left out.
 - `test_previous_release_exports.py` imports each file into this release through ImportOsi and compares. The only difference allowed is a field this release added, holding its empty value (`fragment: null` on v0.3.6's SQL metrics).
-- Neither previous release has another export route (ExportOsi is v0.3.6's and 384982ba's only one), so Ossie 0.2, COA-native and the metric-record file have no previous-release file.
+- Both revisions exported only OSI 1.0 through ExportOsi. There are no historical fixtures from either revision for Ossie 0.2, COA-native or the metric-record format.

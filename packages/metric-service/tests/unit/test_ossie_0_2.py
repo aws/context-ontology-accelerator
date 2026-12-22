@@ -315,7 +315,11 @@ def test_another_ossie_version_is_refused_naming_what_is_supported(version: str)
 
 def test_version_and_unknown_keys_refused_nothing_stored() -> None:
     doc, _ = ossie.export_ossie(_catalog(), "N1", name="n1")
-    for bad in ({**doc, "version": 0.2}, {k: v for k, v in doc.items() if k != "version"}):
+    for bad in (
+        {**doc, "version": 0.2},
+        {**doc, "version": ["0.2.0.dev0"]},
+        {k: v for k, v in doc.items() if k != "version"},
+    ):
         _refused(json.dumps(bad), "unsupported_version")
     tampered = json.loads(json.dumps(doc))
     ext = tampered["datasets"][0]["custom_extensions"][0]
@@ -647,3 +651,152 @@ def test_foreign_metric_outside_the_grammar_refused_nothing_stored() -> None:
         ossie.import_ossie(json.dumps(bad), target, "N1", principal="R", data_source_id="S1")
     assert caught.value.code == refusals.UNSUPPORTED_SYNTAX
     assert target.record_keys("N1") == []
+
+
+@pytest.mark.parametrize(
+    ("column", "expression"),
+    [
+        ("amt", "amt >= 100"),
+        *(
+            (word, f'"{word}" >= 100')
+            for word in (
+                "and",
+                "order",
+                "group",
+                "by",
+                "user",
+                "value",
+                "key",
+                "window",
+                "array",
+                "qualify",
+                "limit",
+                "partition",
+                "offset",
+                "primary",
+                "check",
+                "true",
+                "false",
+                "null",
+            )
+        ),
+    ],
+)
+def test_segment_source_column_round_trip(column: str, expression: str) -> None:
+    catalog = _fresh()
+    fields = [*_strings("id"), {"name": "amount", "datatype": "integer", "expr": {"column": column}}]
+    catalog.create_dataset("N1", _dataset("orders", "id", fields))
+    segment = catalog.create_segment(
+        "N1", {"name": "large", "scope": {"dataset": "orders"}, "body": {"sql": {"predicate": "amount >= 100"}}}
+    )
+    doc, _ = ossie.export_ossie(catalog, "N1", name="orders")
+    field = next(f for f in doc["datasets"][0]["fields"] if f["name"] == "large")
+    assert field["expression"]["dialects"][0]["expression"] == expression
+    target = _fresh()
+    ossie.import_ossie(ossie.dump(doc), target, "N1", principal="R")
+    assert target.segments("N1")[0].body == segment.body
+
+
+@pytest.mark.parametrize(
+    ("names", "reason"),
+    [
+        ([], "predicateFields must name a field for each comparison"),
+        ("is_test", "predicateFields must name a field for each comparison"),
+        (["unknown"], "predicateFields names unknown field 'unknown' for source column 'is_test'"),
+        (["region"], "field 'region' reads source column 'region', but the predicate uses 'is_test'"),
+    ],
+)
+def test_segment_predicate_fields_must_match_each_source_column(names: object, reason: str) -> None:
+    doc, _ = ossie.export_ossie(_catalog(), "N1", name="customers")
+    dataset = next(d for d in doc["datasets"] if d["name"] == "customers")
+    field = next(f for f in dataset["fields"] if f["name"] == "real_customers")
+    extension = next(e for e in field["custom_extensions"] if e["vendor_name"] == "COA")
+    payload = json.loads(extension["data"])
+    payload["segment"]["predicateFields"] = names
+    extension["data"] = json.dumps(payload)
+    with pytest.raises(refusals.ModelError) as error:
+        ossie.import_ossie(ossie.dump(doc), _fresh(), "N1", principal="R")
+    assert error.value.code == refusals.SCHEMA_VALIDATION
+    assert error.value.message == f"field:customers.real_customers: {reason}"
+
+
+@pytest.mark.parametrize(
+    ("agg", "native"), [("SUM", 'SUM("window"."order")'), ("COUNT_DISTINCT", 'COUNT(DISTINCT "window"."order")')]
+)
+def test_aggregate_reserved_identifiers_round_trip(agg: str, native: str) -> None:
+    source = _fresh()
+    source.create_dataset("N1", _dataset("window", "id", [*_strings("id"), {"name": "order", "datatype": "integer"}]))
+    metric = source.create_metric(
+        "N1", {"name": "total", "dataset": "window", "measure": {"agg": agg, "field": "window.order"}}, "P"
+    )
+    doc, _ = ossie.export_ossie(source, "N1", name="orders")
+    assert doc["metrics"][0]["expression"]["dialects"][0]["expression"] == native
+    target = _fresh()
+    ossie.import_ossie(ossie.dump(doc), target, "N1", principal="R")
+    assert target.metrics("N1")[0].measure == metric.measure
+    field = next(f for f in target.datasets("N1")[0].fields if f.name == "order")
+    # the quoted field imports back to its name/column, not "order" quoted or empty
+    assert (field.column or field.name) == "order"
+
+
+def test_a_quoted_reserved_column_keeps_its_recorded_case() -> None:
+    """A quoted identifier keeps the catalog's exact recorded column case: DATE exports "DATE", date exports "date"."""
+    source = _fresh()
+    fields = [
+        {"name": "upper", "datatype": "integer", "expr": {"column": "DATE"}},
+        {"name": "lower", "datatype": "integer", "expr": {"column": "date"}},
+    ]
+    source.create_dataset("N1", _dataset("orders", "id", [*_strings("id"), *fields]))
+    source.create_segment(
+        "N1",
+        {"name": "d", "scope": {"dataset": "orders"}, "body": {"sql": {"predicate": "upper >= 1 AND lower >= 2"}}},
+    )
+    doc, _ = ossie.export_ossie(source, "N1", name="orders")
+    field = next(f for f in doc["datasets"][0]["fields"] if f["name"] == "d")
+    assert field["expression"]["dialects"][0]["expression"] == '"DATE" >= 1 AND "date" >= 2'
+
+
+def test_swapped_segment_columns_restore_both_comparisons() -> None:
+    source = _fresh()
+    fields = [
+        {"name": name, "datatype": "integer", "expr": {"column": column}}
+        for name, column in [("a", "window"), ("window", "a")]
+    ]
+    source.create_dataset("N1", _dataset("orders", "id", [*_strings("id"), *fields]))
+    segment = source.create_segment(
+        "N1",
+        {"name": "large", "scope": {"dataset": "orders"}, "body": {"sql": {"predicate": "window >= 4 AND a <= 9"}}},
+    )
+    doc, _ = ossie.export_ossie(source, "N1", name="orders")
+    field = next(f for f in doc["datasets"][0]["fields"] if f["name"] == "large")
+    assert field["expression"]["dialects"][0]["expression"] == 'a >= 4 AND "window" <= 9'
+    target = _fresh()
+    ossie.import_ossie(ossie.dump(doc), target, "N1", principal="R")
+    assert target.segments("N1")[0].body == segment.body
+
+
+def test_reserved_set_is_the_sqlglot_union_plus_the_residual_file() -> None:
+    """The reserved set is sqlglot's per-dialect union plus the residual data file: a word only one target engine
+    reserves ('struct', DuckDB) and a residual-file word ('date') are both quoted, a plain column is left bare, and
+    it all round-trips back through import."""
+    source = _fresh()
+    fields = [
+        {"name": "only_duckdb", "datatype": "integer", "expr": {"column": "struct"}},
+        {"name": "residual", "datatype": "integer", "expr": {"column": "date"}},
+        {"name": "plain", "datatype": "integer", "expr": {"column": "amount"}},
+    ]
+    source.create_dataset("N1", _dataset("orders", "id", [*_strings("id"), *fields]))
+    segment = source.create_segment(
+        "N1",
+        {
+            "name": "hot",
+            "scope": {"dataset": "orders"},
+            "body": {"sql": {"predicate": "only_duckdb >= 1 AND residual >= 2 AND plain >= 3"}},
+        },
+    )
+    doc, _ = ossie.export_ossie(source, "N1", name="orders")
+    field = next(f for f in doc["datasets"][0]["fields"] if f["name"] == "hot")
+    assert field["expression"]["dialects"][0]["expression"] == '"struct" >= 1 AND "date" >= 2 AND amount >= 3'
+    target = _fresh()
+    ossie.import_ossie(ossie.dump(doc), target, "N1", principal="R")
+    assert target.segments("N1")[0].body == segment.body

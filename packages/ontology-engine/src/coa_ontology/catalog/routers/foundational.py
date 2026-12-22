@@ -229,7 +229,7 @@ def _run_foundational_load(job_id: str, entry: FoundationalOntology, namespace: 
         IngestMetadata,
         ingest_ontology_and_wait,
     )
-    from coa_ontology.catalog.routers.ontologies import _stores
+    from coa_ontology.catalog.routers.ontologies import _read_namespace_file, _stores
 
     # Not once the job was recorded failed for not starting in time (dynamo_store.sweep_stale_ingest_job).
     if not dynamo_store.start_ingest_job(job_id, namespace=namespace):
@@ -267,8 +267,8 @@ def _run_foundational_load(job_id: str, entry: FoundationalOntology, namespace: 
             )
             return
 
-        with open(fetched_file_path, "rb") as f:
-            content = f.read()
+        # Read as /download reads it, without following a link swapped in since the fetch wrote it.
+        content = _read_namespace_file(namespace, fetched_file_path)
 
         # ── 2. Full ingest (parse + projection + embeddings + registry sync) ──
         graph_store, vector_store = _stores(namespace)

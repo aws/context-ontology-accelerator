@@ -11,11 +11,15 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping
+from functools import cache
 from pathlib import Path
 from urllib.parse import parse_qs
 
 import pytest
 from rdflib import Dataset
+from rdflib.plugins.sparql.algebra import translateUpdate
+from rdflib.plugins.sparql.parser import parseUpdate
+from rdflib.plugins.sparql.sparql import Update
 
 from coa_metric_graph import load_runner
 from coa_metric_graph.neptune_executor import HttpResponse, without_query_hints
@@ -36,6 +40,12 @@ def environment(sha: str = hashlib.sha256(INSERT).hexdigest()) -> dict[str, str]
     }
 
 
+@cache
+def translated_update(text: str) -> Update:
+    """rdflib's translation of a large INSERT DATA is quadratic in its triples, so each text is translated once."""
+    return translateUpdate(parseUpdate(text))
+
+
 class Endpoint:
     """A SPARQL endpoint over an RDFLib dataset: query= answers, update= applies; every call recorded."""
 
@@ -50,7 +60,7 @@ class Endpoint:
         self.calls.append((kind, text))
         if kind == "update":
             if self.update_status == 200:
-                self.dataset.update(text)
+                self.dataset.update(translated_update(text))
             return HttpResponse(
                 self.update_status, b'{"code": "BadRequestException"}' if self.update_status != 200 else b"{}"
             )
@@ -77,26 +87,27 @@ GRAPH = "<https://example.test/affinity/graph>"
 H01 = "<https://example.test/affinity/id/hh/H01>"
 DMA = "<https://example.test/affinity/schema/dma>"
 INSERT_TEXT = INSERT.decode("ascii")
+SMALL_INSERT = f'INSERT DATA {{\n  GRAPH {GRAPH} {{\n    {H01} {DMA} "Metro West" .\n    {H01} {DMA} "x" .\n  }}\n}}\n'
 NOT_ONE_INSERT = {  # anything but one INSERT DATA into the affinity graph is refused
-    "then_drop_all": INSERT_TEXT + " ; DROP ALL",
-    "then_clear_default": INSERT_TEXT + " ; CLEAR DEFAULT",
-    "then_drop_graph": INSERT_TEXT + f" ; DROP GRAPH {GRAPH}",
-    "then_load": INSERT_TEXT + f" ; LOAD <https://evil.test/x.nt> INTO GRAPH {GRAPH}",
-    "then_default_insert": INSERT_TEXT + f' ; INSERT DATA {{ {H01} {DMA} "x" }}',
-    "then_copy_all": INSERT_TEXT + f" ; INSERT {{ GRAPH {GRAPH} {{ ?s ?p ?o }} }} WHERE {{ GRAPH ?g {{ ?s ?p ?o }} }}",
-    "two_inserts": INSERT_TEXT + " ; " + INSERT_TEXT,
+    "then_drop_all": SMALL_INSERT + " ; DROP ALL",
+    "then_clear_default": SMALL_INSERT + " ; CLEAR DEFAULT",
+    "then_drop_graph": SMALL_INSERT + f" ; DROP GRAPH {GRAPH}",
+    "then_load": SMALL_INSERT + f" ; LOAD <https://evil.test/x.nt> INTO GRAPH {GRAPH}",
+    "then_default_insert": SMALL_INSERT + f' ; INSERT DATA {{ {H01} {DMA} "x" }}',
+    "then_copy_all": SMALL_INSERT + f" ; INSERT {{ GRAPH {GRAPH} {{ ?s ?p ?o }} }} WHERE {{ GRAPH ?g {{ ?s ?p ?o }} }}",
+    "two_inserts": SMALL_INSERT + " ; " + SMALL_INSERT,
     "default_graph_triple": f'INSERT DATA {{ {H01} {DMA} "x" . GRAPH {GRAPH} {{ {H01} {DMA} "y" }} }}',
     "other_graph": f'INSERT DATA {{ GRAPH <urn:other> {{ {H01} {DMA} "x" }} }}',
     "insert_where": f"INSERT {{ GRAPH {GRAPH} {{ ?s {DMA} ?o }} }} WHERE {{ GRAPH {GRAPH} {{ ?s {DMA} ?o }} }}",
     "delete_data": f'DELETE DATA {{ GRAPH {GRAPH} {{ {H01} {DMA} "Metro West" }} }}',
     "not_sparql": "INSERT DATA {",
-    "comment_cr_then_drop": INSERT_TEXT + " # c\r; DROP ALL",  # rdflib reads one comment, SPARQL two operations
-    "carriage_return": INSERT_TEXT.replace("\n", "\r\n", 1),
-    "comment": INSERT_TEXT + "# a comment\n",
-    "unicode_escape_in_iri": INSERT_TEXT.replace("<https://example.test/affinity/graph>",
+    "comment_cr_then_drop": SMALL_INSERT + " # c\r; DROP ALL",  # rdflib reads one comment, SPARQL two operations
+    "carriage_return": SMALL_INSERT.replace("\n", "\r\n", 1),
+    "comment": SMALL_INSERT + "# a comment\n",
+    "unicode_escape_in_iri": SMALL_INSERT.replace("<https://example.test/affinity/graph>",
                                                  "<https://example.test/affinity/gr\\u0061ph>", 1),
-    "control_character": INSERT_TEXT + "\x0b",
-    "non_ascii": INSERT_TEXT.replace("Metro West", "Metro W\u00e9st", 1),
+    "control_character": SMALL_INSERT + "\x0b",
+    "non_ascii": SMALL_INSERT.replace("Metro West", "Metro W\u00e9st", 1),
     "empty": "",  # refused, not raised
     "unknown_prefix": f'INSERT DATA {{ GRAPH undefined:g {{ {H01} {DMA} "x" }} }}',
     "empty_insert": "INSERT DATA { }",
@@ -104,7 +115,7 @@ NOT_ONE_INSERT = {  # anything but one INSERT DATA into the affinity graph is re
 }  # fmt: skip
 
 
-def test_the_affinity_graph_is_loaded_and_the_flow_answers() -> None:
+def test_the_affinity_graph_is_loaded_the_flow_answers_and_a_second_run_changes_nothing() -> None:
     endpoint = Endpoint()
     seen, fetch = fetched()
     report = load_runner.run(environment(), http=endpoint, signer=signer, fetch=fetch)
@@ -120,10 +131,7 @@ def test_the_affinity_graph_is_loaded_and_the_flow_answers() -> None:
     assert "before" not in report and "after" not in report
     json.dumps(report)  # the Lambda returns it as JSON
 
-
-def test_a_second_run_is_the_same_load_and_changes_nothing() -> None:
-    endpoint = Endpoint()
-    load_runner.run(environment(), http=endpoint, signer=signer, fetch=fetched()[1])
+    # A second run is the same load and changes nothing.
     endpoint.dataset.update(f'INSERT DATA {{ GRAPH {GRAPH} {{ {H01} <urn:foreign> "kept" }} }}')
     report = load_runner.run(environment(), http=endpoint, signer=signer, fetch=fetched()[1])
     assert (report["status"], report["passed"]) == ("ok", 7)
@@ -154,6 +162,10 @@ def test_only_one_insert_data_into_the_affinity_graph_is_accepted(name: str) -> 
 
 def test_the_committed_load_file_is_one_insert_data_into_the_affinity_graph() -> None:
     assert load_runner.insert_only(INSERT_TEXT) == 1476
+
+
+def test_the_insert_the_refused_variants_start_from_is_accepted() -> None:
+    assert load_runner.insert_only(SMALL_INSERT) == 2
 
 
 def test_a_load_object_that_does_not_match_the_pin_sends_nothing() -> None:

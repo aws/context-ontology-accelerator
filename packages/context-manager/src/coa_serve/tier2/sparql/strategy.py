@@ -58,6 +58,7 @@ from ...step_ids import StepId
 from ...tier1.metric_types import GRAPH_MATCH_SOURCE
 from ...timeouts import env_count, env_seconds
 from ...trace import client_error_detail
+from ..guardrail_placeholders import masked_literal_in_sparql
 from ..ontop.nl_to_sparql import PipelineStep, TranslationError, TranslationResult
 from ..ontop.tbox_context import TBoxContext
 from ..ontop.types import VectorHit
@@ -498,6 +499,17 @@ class SparqlStrategy:
             self._fail(context, "sparql_strategy_misconfigured")
             return None
         if not (translation.valid and translation.sparql):
+            return None
+
+        # SPARQL that filters on a value the guardrail masked ({EMAIL}/{PHONE}/... in
+        # the question, or an output-masked {NAME}) answers a different question, so it
+        # is never run — as the flat NL->SQL, writer-first agent and Ontop paths refuse
+        # it. The authored-metric path (run_metric_query) needs no gate: its SPARQL is
+        # the steward's stored query, run as written with no dimensions, so a guardrail
+        # placeholder cannot appear there.
+        if masked_literal_in_sparql(translation.sparql):
+            self._fail(context, "guardrail_masked_literal")
+            logger.warning("sparql_guardrail_masked_literal", namespace=namespace)
             return None
 
         resolved = await self._resolve_source(namespace, self._pick_source_id(context.options, hits))

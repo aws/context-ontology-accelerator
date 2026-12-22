@@ -27,6 +27,7 @@ import metrics from '@docs/metrics.md?raw'
 import coaNative from '@docs/coa-native.md?raw'
 import ossieFragmentMetrics from '@docs/ossie-fragment-metrics.md?raw'
 import serve from '@docs/serve.md?raw'
+import askingQuestions from '@docs/asking-questions.md?raw'
 import gettingStarted from '@docs/getting-started.md?raw'
 import packageGuide from '@docs/package-guide.md?raw'
 import smithyCodegen from '@docs/smithy-codegen.md?raw'
@@ -58,6 +59,7 @@ export type PageId =
   | 'coa-native'
   | 'ossie-fragment-metrics'
   | 'serve'
+  | 'asking-questions'
   | 'getting-started'
   | 'package-guide'
   | 'smithy-codegen'
@@ -89,6 +91,7 @@ export const pages: Record<PageId, string> = {
   'coa-native': coaNative,
   'ossie-fragment-metrics': ossieFragmentMetrics,
   serve,
+  'asking-questions': askingQuestions,
   'getting-started': gettingStarted,
   'package-guide': packageGuide,
   'smithy-codegen': smithyCodegen

@@ -1,0 +1,7 @@
+[
+  {
+    "side": "hand",
+    "match": "terraform_data.primary_config",
+    "reason": "replaces the primary guardrail when its arguments change, as Cloud Control cannot update it in place (RegexesConfig read back as []); CloudFormation updates it in place (main.tf)"
+  }
+]

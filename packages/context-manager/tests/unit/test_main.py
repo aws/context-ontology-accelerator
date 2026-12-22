@@ -2174,6 +2174,184 @@ class TestBlockingSession:
         assert out["sessionId"] == "new-1"
         persist.assert_awaited_once()
 
+    @pytest.mark.parametrize("session", [{"sessionId": "s1"}, {"startSession": True}])
+    @patch("coa_serve.main._ensure_initialized")
+    async def test_a_session_memory_cannot_read_is_one_fixed_500(self, mock_init, session):
+        """Memory failing under an MCP session request: one 500 with the requestId and none of the error's text.
+
+        Escaping the generator, the error's text would go out as the SDK's own event, with no statusCode.
+        """
+        import coa_serve.main as main_mod
+
+        mock_init.return_value = None
+        orch = MagicMock()
+        orch.schema_visibility = MagicMock(return_value=FULL_VISIBILITY)
+        orch.resolve = AsyncMock(return_value=InvokeResponse(result=_sb_query_result()))
+        main_mod._orchestrator = orch
+        main_mod._session_manager = MagicMock()
+        denied = "AccessDeniedException: arn:aws:bedrock-agentcore:us-east-1:111122223333:memory/m-x"
+        main_mod._session_manager.create_or_resume = AsyncMock(side_effect=RuntimeError(denied))
+        main_mod._session_metadata = None
+        with (
+            patch("coa_serve.main.resolve_principal", return_value=("u1", [])),
+            patch("coa_serve.main.resolve_profile", return_value=_analyst_resolved_profile()),
+        ):
+            out = await _invoke_collect({"query": "total?", "namespace": "demo", "requestId": "r1", **session})
+        assert out == {
+            "error": "InternalError",
+            "message": "Query resolution failed",
+            "requestId": "r1",
+            "statusCode": 500,
+        }
+        orch.resolve.assert_not_called()
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @patch("coa_serve.main._ensure_initialized")
+    async def test_a_memory_error_s_text_reaches_neither_the_answer_nor_any_log(self, mock_init, caplog, stream):
+        """Through the real SDK call: bedrock-agentcore logs the ClientError's text before raising it."""
+        import logging
+
+        import boto3
+        import coa_serve.main as main_mod
+        import structlog.testing
+        from bedrock_agentcore.memory import MemorySessionManager
+        from botocore.exceptions import ClientError
+        from coa_serve.session import SessionManager
+
+        marker = "arn:aws:bedrock-agentcore:us-east-1:111122223333:memory/m-marker"
+        sdk = MemorySessionManager(
+            memory_id="m-1",
+            boto3_session=boto3.Session(region_name="us-east-1", aws_access_key_id="x", aws_secret_access_key="x"),
+        )
+        sdk._data_plane_client = MagicMock()
+        sdk._data_plane_client.list_events.side_effect = ClientError(
+            {"Error": {"Code": "AccessDeniedException", "Message": f"not authorized on {marker}"}}, "ListEvents"
+        )
+        manager = SessionManager.__new__(SessionManager)
+        manager._manager = sdk
+        mock_init.return_value = None
+        orch = MagicMock()
+        orch.schema_visibility = MagicMock(return_value=FULL_VISIBILITY)
+        main_mod._orchestrator = orch
+        main_mod._session_manager = manager
+        main_mod._session_metadata = None
+        payload = {"query": "total?", "namespace": "demo", "requestId": "r1", "sessionId": "s1", "stream": stream}
+        with (
+            caplog.at_level(logging.DEBUG),
+            structlog.testing.capture_logs() as logs,
+            patch("coa_serve.main.resolve_principal", return_value=("u1", [])),
+            patch("coa_serve.main.resolve_profile", return_value=_analyst_resolved_profile()),
+        ):
+            out = await _invoke_collect(payload)
+        assert marker not in repr(out)
+        assert "500" in repr(out) and "Query resolution failed" in repr(out)
+        sdk_errors = [
+            record
+            for record in caplog.records
+            if record.name == "bedrock_agentcore.memory.session" and record.levelno >= logging.ERROR
+        ]
+        # The SDK still logs that the read failed, and only that.
+        assert [(record.getMessage(), record.exc_info) for record in sdk_errors] == [
+            ("Failed to get last K turns", None)
+        ]
+        setup = [entry for entry in logs if entry["event"].endswith("session_setup_failed")]
+        assert [(entry["request_id"], entry["error_type"], entry["error_code"]) for entry in setup] == [
+            ("r1", "ClientError", "AccessDeniedException")
+        ]
+        assert re.fullmatch(r"[\w.]+\.py:\w+:\d+", setup[0]["error_at"]), setup[0]
+        assert "exc_info" not in setup[0] and marker not in repr(logs)
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @patch("coa_serve.main._ensure_initialized")
+    async def test_a_bug_in_session_setup_logs_where_it_failed(self, mock_init, stream):
+        """A code bug is told apart from a denied call: the log names the frame that raised, not the text."""
+        import coa_serve.main as main_mod
+        import structlog.testing
+
+        async def broken_setup(**_kwargs):
+            raise KeyError("arn:aws:iam::111122223333:role/marker")
+
+        mock_init.return_value = None
+        orch = MagicMock()
+        orch.schema_visibility = MagicMock(return_value=FULL_VISIBILITY)
+        main_mod._orchestrator = orch
+        main_mod._session_manager = MagicMock()
+        main_mod._session_metadata = None
+        payload = {"query": "total?", "namespace": "demo", "requestId": "r1", "sessionId": "s1", "stream": stream}
+        with (
+            structlog.testing.capture_logs() as logs,
+            patch("coa_serve.main._setup_streaming_session", broken_setup),
+            patch("coa_serve.main.resolve_principal", return_value=("u1", [])),
+            patch("coa_serve.main.resolve_profile", return_value=_analyst_resolved_profile()),
+        ):
+            await _invoke_collect(payload)
+        [entry] = [entry for entry in logs if entry["event"].endswith("session_setup_failed")]
+        assert entry["error_type"] == "KeyError" and "error_code" not in entry
+        assert entry["error_at"].startswith("test_main.py:broken_setup:"), entry
+        assert "marker" not in repr(logs)
+
+    def test_the_memory_log_filter_changes_only_the_sdk_s_own_line(self):
+        """The SDK's one line as 1.18.1 writes it, and no other line of that logger, a similar one included."""
+        import logging
+
+        from coa_serve.main import _MemoryReadErrorText
+
+        def record(msg, *args):
+            return logging.LogRecord("bedrock_agentcore.memory.session", logging.ERROR, __file__, 1, msg, args, None)
+
+        exact = record("Failed to get last K turns: %s", "arn:aws:bedrock-agentcore:us-east-1:111122223333:memory/m")
+        other = record("Failed to get last K turns for %s", "actor-1")
+        assert _MemoryReadErrorText().filter(exact) and exact.getMessage() == "Failed to get last K turns"
+        assert _MemoryReadErrorText().filter(other) and other.getMessage() == "Failed to get last K turns for actor-1"
+
+    @patch("coa_serve.main._ensure_initialized")
+    async def test_the_rendered_logs_of_a_memory_error_hold_none_of_its_text(self, mock_init, capfd):
+        """As the service writes them (setup_logging's JSON lines), the SDK's line and serve's alike."""
+        import boto3
+        import coa_serve.main as main_mod
+        from bedrock_agentcore.memory import MemorySessionManager
+        from botocore.exceptions import ClientError
+        from coa_serve.session import SessionManager
+
+        marker = "arn:aws:bedrock-agentcore:us-east-1:111122223333:memory/m-rendered"
+        sdk = MemorySessionManager(
+            memory_id="m-1",
+            boto3_session=boto3.Session(region_name="us-east-1", aws_access_key_id="x", aws_secret_access_key="x"),
+        )
+        sdk._data_plane_client = MagicMock()
+        sdk._data_plane_client.list_events.side_effect = ClientError(
+            {"Error": {"Code": "AccessDeniedException", "Message": f"not authorized on {marker}"}}, "ListEvents"
+        )
+        manager = SessionManager.__new__(SessionManager)
+        manager._manager = sdk
+        mock_init.return_value = None
+        orch = MagicMock()
+        orch.schema_visibility = MagicMock(return_value=FULL_VISIBILITY)
+        main_mod._orchestrator = orch
+        main_mod._session_manager = manager
+        main_mod._session_metadata = None
+        # setup_logging's root handler took the stderr of the moment it ran (collection): point it at this
+        # test's, so the SDK's rendered line is captured as well as serve's.
+        import logging
+        import sys
+
+        handlers = [h for h in logging.getLogger().handlers if isinstance(h, logging.StreamHandler)]
+        streams = [h.stream for h in handlers]
+        for handler in handlers:
+            handler.setStream(sys.stderr)
+        try:
+            with (
+                patch("coa_serve.main.resolve_principal", return_value=("u1", [])),
+                patch("coa_serve.main.resolve_profile", return_value=_analyst_resolved_profile()),
+            ):
+                await _invoke_collect({"query": "total?", "namespace": "demo", "requestId": "r1", "sessionId": "s1"})
+        finally:
+            for handler, stream in zip(handlers, streams, strict=True):
+                handler.setStream(stream)
+        written = "".join(capfd.readouterr())
+        assert "Failed to get last K turns" in written and "blocking_session_setup_failed" in written, written
+        assert marker not in written and "Traceback" not in written
+
     @patch("coa_serve.main._ensure_initialized")
     async def test_blocking_request_without_session_id_starts_no_session(self, mock_init):
         import coa_serve.main as main_mod

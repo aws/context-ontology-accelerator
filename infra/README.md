@@ -265,14 +265,17 @@ these:
    and network, and CFN deletes none of those while serve exists.
 
    Anything else stops the script. If a stack is still `DELETE_FAILED`, the
-   script scans its stack events for two known upstream CDK
-   `autoDeleteObjects` failure modes —
-   `GetBucketTagging`/`NoSuchTagSet` (the custom resource's tag check
-   racing bucket-policy propagation) and "bucket not empty" (the same
-   race leaving objects undeleted) — and prints the exact remediation
-   command for the specific bucket. These are a known upstream CDK
-   limitation: the script detects them and prints the fix, it doesn't
-   prevent them.
+   script looks at what fails in it now (not at earlier runs' events) for
+   known upstream CDK `autoDeleteObjects` failures: the custom resource's tag
+   check failing (`GetBucketTagging` denied, racing bucket-policy propagation,
+   or `NoSuchTagSet`, the bucket having no tags when it ran) and "bucket not
+   empty" (the race leaving objects undeleted). For "bucket not empty" it prints the
+   emptying command only for a bucket the step above confirmed it may empty;
+   for any other it prints `NOT EMPTIED` and no command, to be checked by hand.
+   For a tag-check failure it prints no command either, only the stack, the
+   custom resource and its bucket to check: re-tagging replaces the bucket's
+   tags and lets the next delete empty it past those checks. These are a known
+   upstream CDK limitation: the script detects them, it doesn't prevent them.
 8. **Finish the network stack.** Wait for the connector stacks, delete any
    federated Glue connection created while step 7 ran, and wait up to 30
    minutes for Glue to release the deleted connections' ENIs (about 19 minutes
@@ -302,7 +305,39 @@ these:
 Prompts for confirmation before starting, naming the account. To skip the
 prompt (e.g. in CI), and in any run without a terminal, set both
 `SCL_DESTROY_YES=1` and `SCL_DESTROY_ACCOUNT=<account id>`; the script stops
-before deleting anything when that is not the credentials' account. Every step
+before deleting anything when that is not the credentials' account. The app's
+synth fails, again before anything is deleted, unless the CDK CLI's credentials
+are for the approved account too (the common ways the two CLIs part: a
+`profile` in `~/.cdk.json` or `cdk.json`, or `CDK_PROFILE`, which the CDK CLI
+then uses alone; `AWS_DEFAULT_PROFILE`, which AWS CLI v1 reads before
+`AWS_PROFILE`; `AMAZON_ACCESS_KEY_ID`, which only the CDK CLI reads; and the
+web identity variables, which the AWS CLI reads before the profile files
+except an assume-role profile (`role_arn` with `source_profile` or
+`credential_source`), and the CDK CLI only after the profile files), so
+`cdk destroy` cannot act in another one, as the credentials stood at synth
+time. The script also stops before deleting
+anything on an exported variable whose name starts with `CDK` (but
+`CDK_DEFAULT_REGION`, `CDK_DOCKER`, `CDK_DISABLE_VERSION_CHECK` and
+`CDK_DISABLE_CLI_TELEMETRY`; `CDK_HOME` stops it too, as the CDK CLI takes the
+account from the cache under it without asking STS; an exported
+`CDK_DEFAULT_ACCOUNT` is not refused but unset), which the CDK CLI
+reads as one of its options (the script reads those names with the interpreter
+that the `python3` on `PATH` runs, started directly, and goes on only when that
+interpreter reports, for this run, that it went through them all, so a shim or
+wrapper in front of `python3` hides none of them; this takes the `PATH` it runs
+with, your own environment, as trusted), and on a `region` in `cdk.json` or
+`~/.cdk.json` other than the region it resolved. `SCL_PREFIX` (default `coa`)
+always goes to cdk as `resource_prefix`, ahead of any in the config files, as
+a set `SCL_PREFIX` is for the deploy. Without `SCL_PREFIX`, the script stops
+before it changes any deployed resource when the `resource_prefix` the CDK CLI
+reads from `infra/cdk.json`, `infra/cdk.context.json` or `~/.cdk.json` (the
+first that has one, a null counting as the default) is not the default, since
+a `make deploy-dev` without `SCL_PREFIX` would name its stacks with it: check
+which prefix the deployment was made with. Either way, it stops before it
+changes any deployed resource when a synthesized stack is not named
+`<prefix>-<env>-*` with the same artifact id, or the network stack is missing
+or alone.
+Every step
 is idempotent: re-running the script picks up from an already-deleted or
 in-progress state. The variables are listed in the same section of the
 deployment guide.
@@ -311,6 +346,19 @@ CDK destroys stacks in reverse of the dependency graph: the `addDependency()`
 calls in `bin/app.ts` plus the dependencies cross-stack references create
 (storage → network, for example). This script does not hand-roll that
 ordering; it only keeps network for step 8.
+
+**Rolling back the versioned access-log buckets.** The access-log buckets are
+versioned (`lib/constructs/access-logs-bucket.ts`, and the Terraform roots
+alike), and S3 never turns versioning off again: `versioned: false`, or
+removing the Terraform resource, at most suspends it, and the bucket keeps its
+versions and delete markers. So a revert of the change that turned it on must
+keep the rules that expire old versions and delete markers (the
+`noncurrentVersionExpiration` and `expiredObjectDeleteMarker` lifecycle rules
+there, and the Terraform roots' same rules) and destroy.sh's emptying by version
+(`empty_versioned_bucket` and the checks before it in `scripts/destroy.sh`): on
+such a bucket `aws s3 rm --recursive` only adds delete markers, and step 7 stops
+on `BucketNotEmpty`. A checkout of destroy.sh from before that change stops
+there the same way on infrastructure that has it.
 
 ### Pruning stale asset images (`make gc-assets`)
 

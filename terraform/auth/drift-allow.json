@@ -1,0 +1,47 @@
+[
+  {
+    "side": "generated",
+    "match": "aws_iam_role.admin_user_lambda_service_role*",
+    "reason": "the UserPoolUser custom resource's provider Lambda (user-pool-user.ts); the hand root replaces it with aws_cognito_user, aws_cognito_user_group and aws_cognito_user_in_group"
+  },
+  {
+    "side": "generated",
+    "match": "aws_iam_role_policy.admin_user_lambda_service_role_default_policy*",
+    "reason": "the UserPoolUser custom resource's provider Lambda policy; replaced by native Cognito resources in the hand root"
+  },
+  {
+    "side": "generated",
+    "match": "aws_lambda_function.admin_user_lambda*",
+    "reason": "the UserPoolUser custom resource's provider Lambda (admin-user-handler.ts); replaced by native Cognito resources in the hand root"
+  },
+  {
+    "side": "generated",
+    "match": "aws_lambda_invocation.admin_user_*",
+    "reason": "cdk-tf's invocation of the UserPoolUser custom resource; the hand root creates the user, group and membership natively"
+  },
+  {
+    "side": "generated",
+    "match": "terraform_data.admin_user_*",
+    "reason": "cdk-tf's lifecycle record of the UserPoolUser custom resource; the hand root creates the user, group and membership natively"
+  },
+  {
+    "side": "hand",
+    "match": "aws_cognito_user.admin[*]",
+    "reason": "replaces the UserPoolUser custom resource's AdminCreateUser (admin-user-handler.ts)"
+  },
+  {
+    "side": "hand",
+    "match": "aws_cognito_user_group.admin[*]",
+    "reason": "replaces the UserPoolUser custom resource's CreateGroup (admin-user-handler.ts)"
+  },
+  {
+    "side": "hand",
+    "match": "aws_cognito_user_in_group.admin[*]",
+    "reason": "replaces the UserPoolUser custom resource's AdminAddUserToGroup (admin-user-handler.ts)"
+  },
+  {
+    "side": "hand",
+    "match": "aws_ssm_parameter.published[*]",
+    "reason": "Terraform-only parameters the authnz and web roots read; the CDK passes these values as stack props in app.ts"
+  }
+]
