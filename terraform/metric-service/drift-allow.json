@@ -1,0 +1,137 @@
+[
+  {
+    "side": "generated",
+    "match": "terraform_data.import_owner_format",
+    "reason": "cdk-tf's Delete event for Custom::MetricImportOwnerFormat; the handler's Delete does nothing, so the hand root sends none (functions.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_lambda_invocation.import_owner_format",
+    "attribute": "input.RequestId",
+    "reason": "cdk-tf's framework RequestId, which the handler does not read; the hand root sends only the Create event's fields it reads (functions.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_lambda_invocation.import_owner_format",
+    "attribute": "input.ResourceType",
+    "reason": "cdk-tf's framework ResourceType, which the handler does not read; the hand root sends only the Create event's fields it reads (functions.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_lambda_invocation.import_owner_format",
+    "attribute": "input.StackId",
+    "reason": "cdk-tf's framework StackId, which the handler does not read; the hand root sends only the Create event's fields it reads (functions.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_lambda_invocation.import_owner_format",
+    "attribute": "lifecycle_scope",
+    "reason": "cdk-tf invokes on create only and sends Delete from terraform_data; the hand root invokes once with the default scope, as the properties never change (functions.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_lambda_function.import_drain_check",
+    "attribute": "function_name",
+    "reason": "CloudFormation generates this function's name; Terraform requires one, so each side writes its own (functions.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_s3_bucket_lifecycle_configuration.osi",
+    "attribute": "rule[0].id",
+    "reason": "the CDK's lifecycle rule has no id; cdk-tf numbers it rule-0, the hand root names it expire-osi"
+  },
+  {
+    "side": "both",
+    "match": "aws_cloudwatch_log_group.fn[*]",
+    "attribute": "tags",
+    "reason": "the CDK's Custom::LogRetention creates these log groups from a Lambda, untagged; the hand root's groups take the provider default tags"
+  },
+  {
+    "side": "both",
+    "match": "aws_s3_bucket_policy.this[\"access_logs\"]",
+    "attribute": "policy.Statement",
+    "value": {
+      "Action": [
+        "s3:DeleteObject*",
+        "s3:GetBucket*",
+        "s3:List*",
+        "s3:PutBucketPolicy"
+      ],
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": [
+          "<ref:?aws_iam_role.custom_s3_auto_delete_objects_custom_resource_provider_b1_bd092#arn>"
+        ]
+      },
+      "Resource": [
+        "<ref:aws_s3_bucket.access_logs#arn>",
+        "<ref:aws_s3_bucket.access_logs#arn>/*"
+      ]
+    },
+    "reason": "only the CDK autoDeleteObjects provider's statement (s3:DeleteObject*, s3:GetBucket*, s3:List*, s3:PutBucketPolicy for its role); the hand root empties the bucket with force_destroy instead"
+  },
+  {
+    "side": "both",
+    "match": "aws_s3_bucket_policy.this[\"osi\"]",
+    "attribute": "policy.Statement",
+    "value": {
+      "Action": [
+        "s3:DeleteObject*",
+        "s3:GetBucket*",
+        "s3:List*",
+        "s3:PutBucketPolicy"
+      ],
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": [
+          "<ref:?aws_iam_role.custom_s3_auto_delete_objects_custom_resource_provider_b1_bd092#arn>"
+        ]
+      },
+      "Resource": [
+        "<ref:aws_s3_bucket.osi#arn>",
+        "<ref:aws_s3_bucket.osi#arn>/*"
+      ]
+    },
+    "reason": "only the CDK autoDeleteObjects provider's statement (s3:DeleteObject*, s3:GetBucket*, s3:List*, s3:PutBucketPolicy for its role); the hand root empties the bucket with force_destroy instead"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_cloudwatch_dashboard.monitoring_dashboards_dashboard7_d19_b914",
+    "reason": "not yet compared: awscc_cloudwatch_dashboard (cdk-tf) vs aws_cloudwatch_dashboard (hand root); the provider schemas differ"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_logs_metric_filter.import_worker_metric_grant_read_failed_filter33759711",
+    "reason": "not yet compared: awscc_logs_metric_filter (cdk-tf) vs aws_cloudwatch_log_metric_filter (hand root); the provider schemas differ"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_logs_metric_filter.metric_grant_read_failed_filter_d6204_ad5",
+    "reason": "not yet compared: awscc_logs_metric_filter (cdk-tf) vs aws_cloudwatch_log_metric_filter (hand root); the provider schemas differ"
+  },
+  {
+    "side": "generated",
+    "match": "awscc_opensearchserverless_access_policy.oss_data_access_policy",
+    "reason": "not yet compared: awscc_opensearchserverless_access_policy (cdk-tf) vs aws_opensearchserverless_access_policy (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_cloudwatch_dashboard.monitoring",
+    "reason": "not yet compared: awscc_cloudwatch_dashboard (cdk-tf) vs aws_cloudwatch_dashboard (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_cloudwatch_log_metric_filter.grant_read_failed[\"ImportWorkerFn\"]",
+    "reason": "not yet compared: awscc_logs_metric_filter (cdk-tf) vs aws_cloudwatch_log_metric_filter (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_cloudwatch_log_metric_filter.grant_read_failed[\"MetricApiFn\"]",
+    "reason": "not yet compared: awscc_logs_metric_filter (cdk-tf) vs aws_cloudwatch_log_metric_filter (hand root); the provider schemas differ"
+  },
+  {
+    "side": "hand",
+    "match": "aws_opensearchserverless_access_policy.metric",
+    "reason": "not yet compared: awscc_opensearchserverless_access_policy (cdk-tf) vs aws_opensearchserverless_access_policy (hand root); the provider schemas differ"
+  }
+]

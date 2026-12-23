@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Callable
+from itertools import chain, zip_longest
 from typing import TYPE_CHECKING, Any
 
 import structlog
@@ -72,6 +73,30 @@ _MAX_QUESTION_CHARS = 2000
 # Cap on how many edge types are enumerated in the context summary so a large
 # ontology cannot blow the prompt.
 _MAX_EDGE_TYPES_IN_SUMMARY = 50
+
+
+def _edge_types_for_summary(labels: list[str], *, source: str, interleave: bool) -> str:
+    """Render at most ``_MAX_EDGE_TYPES_IN_SUMMARY`` labels, saying so when some are left out.
+
+    ``interleave`` takes ASCII and non-ASCII labels alternately, so a sorted list
+    does not drop every non-ASCII label behind 50 ASCII ones. Pass ``False`` for a
+    list that is already in a meaningful order. Labels in the same script keep list
+    order; they are not ranked by relevance to the question.
+    """
+    total = len(labels)
+    if total <= _MAX_EDGE_TYPES_IN_SUMMARY:
+        return ", ".join(labels) or "(none)"
+    if interleave:
+        ascii_labels = [e for e in labels if e.isascii()]
+        other_labels = [e for e in labels if not e.isascii()]
+        picked = [e for e in chain.from_iterable(zip_longest(ascii_labels, other_labels)) if e is not None]
+        keep = set(picked[:_MAX_EDGE_TYPES_IN_SUMMARY])
+        shown = [e for e in labels if e in keep][:_MAX_EDGE_TYPES_IN_SUMMARY]
+    else:
+        shown = labels[:_MAX_EDGE_TYPES_IN_SUMMARY]
+    logger.info("planner_edge_types_cut", source=source, total=total, shown=len(shown))
+    return f"{', '.join(shown)} ({len(shown)} of {total} edge types shown)"
+
 
 # Cap on how many gathered entities are listed (with their ids) in the context
 # summary so the planner can anchor an edge_typed traversal without the prompt
@@ -821,7 +846,7 @@ class BedrockStepPlanner:
             onto_line = "Ontology not yet resolved for this namespace."
         else:
             edge_types = list(getattr(ontology, "edge_types", ()) or ())
-            shown = ", ".join(edge_types[:_MAX_EDGE_TYPES_IN_SUMMARY]) or "(none)"
+            shown = _edge_types_for_summary(edge_types, source="ontology", interleave=True)
             onto_line = f"Ontology resolved. Edge types available for traversal: {shown}"
         rows = getattr(context, "rows", []) or []
         summary = (
@@ -842,7 +867,7 @@ class BedrockStepPlanner:
         # ontology may omit — the planner may traverse them with 'edge_typed'.
         present_edges = list(getattr(context, "present_edge_types", ()) or ())
         if present_edges:
-            shown = ", ".join(present_edges[:_MAX_EDGE_TYPES_IN_SUMMARY]) or "(none)"
+            shown = _edge_types_for_summary(present_edges, source="present", interleave=False)
             summary += (
                 "\nEdge types discovered present on the anchored entities (usable for an "
                 f"'edge_typed' traversal even if absent from the ontology): {shown}"

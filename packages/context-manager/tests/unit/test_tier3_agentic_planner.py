@@ -241,6 +241,47 @@ class TestPlannerCallShape:
         assert "COMPETES_WITH" in prompt
         assert "HAS_FINANCIALS" in prompt
 
+    @staticmethod
+    def _summary(edge_types, present=()):
+        ctx = SimpleNamespace(
+            chunks=[], entities=[], rows=[], ontology=SimpleNamespace(edge_types=edge_types), present_edge_types=present
+        )
+        return BedrockStepPlanner._context_summary(ctx)
+
+    def test_context_summary_keeps_non_ascii_edge_type_past_the_cap(self):
+        """50 ASCII labels sort first; the non-ASCII one must still reach the planner (#1874)."""
+        edge_types = tuple(sorted([f"relatesTo{i:02d}" for i in range(50)] + ["稼働する"]))
+        summary = self._summary(edge_types)
+        assert "稼働する" in summary
+        assert "50 of 51 edge types shown" in summary
+
+    def test_context_summary_takes_equal_numbers_of_each_script_in_list_order(self):
+        ascii_labels = [f"rel{i:02d}" for i in range(40)]
+        other_labels = [f"関係{i:02d}" for i in range(40)]
+        summary = self._summary(tuple(sorted(ascii_labels + other_labels)))
+        shown = summary.split("Edge types available for traversal: ")[1].split(" (50 of")[0].split(", ")
+        assert [e for e in shown if e.isascii()] == ascii_labels[:25]
+        assert [e for e in shown if not e.isascii()] == other_labels[:25]
+        assert shown == sorted(shown)
+        assert "50 of 80 edge types shown" in summary
+
+    def test_context_summary_cuts_a_list_of_only_non_ascii_labels_at_the_cap(self):
+        labels = tuple(f"関係{i:02d}" for i in range(60))
+        summary = self._summary(labels)
+        assert "関係49" in summary and "関係50" not in summary
+        assert "50 of 60 edge types shown" in summary
+
+    def test_context_summary_does_not_mention_a_cut_under_the_cap(self):
+        summary = self._summary(("COMPETES_WITH", "稼働する"))
+        assert "COMPETES_WITH, 稼働する" in summary
+        assert "edge types shown" not in summary
+
+    def test_context_summary_counts_cut_present_edge_types_in_order(self):
+        present = tuple(f"p{i:02d}" for i in range(52))
+        summary = self._summary(("A",), present)
+        assert "p49" in summary and "p50" not in summary
+        assert "50 of 52 edge types shown" in summary
+
     @pytest.mark.asyncio
     async def test_system_prompt_carries_graph_exploration_workflow(self):
         """The standing graph-exploration workflow (resolve ontology → anchor

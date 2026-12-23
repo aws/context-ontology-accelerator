@@ -42,6 +42,6 @@ def emit_metric(name: str, value: float, unit: str = "None", **dimensions: str) 
             name: value,
             **dims,
         }
-        print(json.dumps(doc))
+        print(json.dumps(doc))  # noqa: T201 - EMF metrics are read from stdout
     except Exception as exc:  # noqa: BLE001 — emission must not crash the caller
         logger.warning("metric_emission_failed", metric_name=name, error=str(exc))

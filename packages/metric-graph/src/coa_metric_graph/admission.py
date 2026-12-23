@@ -156,7 +156,7 @@ def decode_yaml(raw: str) -> dict[str, object]:
     try:
         if any(isinstance(token, (AliasToken, AnchorToken, TagToken)) for token in yaml.scan(raw)):
             raise AdmissionError("import", "unsupported_yaml", "YAML tags, anchors and aliases are unsupported")
-        result: object = yaml.load(raw, Loader=StrictLoader)
+        result: object = yaml.load(raw, Loader=StrictLoader)  # nosec B506  # SafeLoader subclass
     except (yaml.YAMLError, RecursionError) as error:
         raise AdmissionError("import", "malformed_yaml", "Malformed YAML document") from error
     return mapping(result, "import")

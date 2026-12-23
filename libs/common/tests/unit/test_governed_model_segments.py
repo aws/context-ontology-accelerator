@@ -142,6 +142,17 @@ def test_exact_decimal_parameters_survive_storage() -> None:
     assert segment.parameters[1].default == Decimal("0.30000000000000000001")
 
 
+def test_quoted_sql_column_and_bare_column_in_one_predicate() -> None:
+    body = parse_sql_predicate('"order" >= 100 AND amt = 1', quoted_columns=True)
+    assert [condition.field for condition in body.conditions] == ["order", "amt"]
+
+
+def test_quoted_sql_columns_do_not_allow_double_quoted_values() -> None:
+    with pytest.raises(refusals.ModelError) as caught:
+        parse_sql_predicate('"order" = "x"', quoted_columns=True)
+    assert caught.value.code == refusals.UNSUPPORTED_SYNTAX
+
+
 def test_bodies_stored_as_ast_roundtrip_fixed_point() -> None:
     ast = parse_sql_predicate("status = 'it''s' AND amount > 10.50 AND paid = TRUE AND tier <> :tier")
     text = render_sql(ast)
@@ -261,3 +272,8 @@ def test_a_stored_segment_without_a_description_encodes_byte_identically() -> No
     assert json.dumps(encoded, sort_keys=True) == json.dumps(REAL_STORED, sort_keys=True)
     described = {**REAL_STORED, "description": "Housemates with an app affinity above the threshold."}
     assert encode_segment(decode_segment(described, "appAffinity")) == described
+
+
+def test_authored_predicate_refuses_double_quoted_value_at_original_offset() -> None:
+    with pytest.raises(refusals.ModelError, match="unsupported text at offset 9$"):
+        parse_sql_predicate('status = "completed"')

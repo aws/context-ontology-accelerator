@@ -166,7 +166,8 @@ def test_base_url_trailing_slash_is_normalized(coa_client):
 
 
 @pytest.mark.parametrize("status_code", [400, 403, 404, 409, 500, 503])
-def test_non_2xx_response_raises_coa_api_error_with_status_and_body(status_code, coa_client):
+def test_non_2xx_response_raises_coa_api_error_with_status_and_body(status_code, coa_client, monkeypatch):
+    monkeypatch.setattr("coa_workflow_agents.clients.coa_api_client.time.sleep", lambda _s: None)
     client = coa_client
     with patch.object(client._session, "request") as mock_request:
         resp = _fake_response(status_code, content=b'{"message": "boom"}')
@@ -181,6 +182,44 @@ def test_non_2xx_response_raises_coa_api_error_with_status_and_body(status_code,
     # The gate (polling.py's _is_retryable_fetch_error) depends on this
     # attribute existing and being the real HTTP status.
     assert exc_info.value.status_code == status_code
+
+
+@pytest.mark.parametrize("status_code", [500, 502, 503, 504])
+def test_a_get_is_retried_on_a_backend_5xx_and_honors_retry_after(status_code, coa_client, monkeypatch):
+    sleeps: list[float] = []
+    monkeypatch.setattr("coa_workflow_agents.clients.coa_api_client.time.sleep", sleeps.append)
+    busy = _fake_response(status_code, content=b'{"message": "busy"}')
+    busy.headers = {"Retry-After": "7"}
+    ok = _fake_response(200, {"ok": True})
+    with patch.object(coa_client._session, "request", side_effect=[busy, ok]) as mock_request:
+        assert coa_client.get("/namespaces/ns1/schema") == {"ok": True}
+    assert mock_request.call_count == 2
+    assert sleeps == [7.0]
+
+
+@pytest.mark.parametrize(("retry_after", "slept"), [("120", 30.0), ("Wed, 21 Oct 2026 07:28:00 GMT", 1.0)])
+def test_a_get_caps_retry_after_and_falls_back_to_backoff_on_a_date(retry_after, slept, coa_client, monkeypatch):
+    sleeps: list[float] = []
+    monkeypatch.setattr("coa_workflow_agents.clients.coa_api_client.time.sleep", sleeps.append)
+    busy = _fake_response(503, content=b"x")
+    busy.headers = {"Retry-After": retry_after}
+    with patch.object(coa_client._session, "request", side_effect=[busy, _fake_response(200, {"ok": True})]):
+        coa_client.get("/namespaces/ns1/schema")
+    assert sleeps == [slept]
+
+
+def test_a_get_gives_up_after_three_attempts_and_a_write_is_never_retried(coa_client, monkeypatch):
+    sleeps: list[float] = []
+    monkeypatch.setattr("coa_workflow_agents.clients.coa_api_client.time.sleep", sleeps.append)
+    with patch.object(coa_client._session, "request", return_value=_fake_response(503, content=b"x")) as mock_request:
+        with pytest.raises(CoaApiError):
+            coa_client.get("/namespaces/ns1/schema")
+        assert mock_request.call_count == 3
+        mock_request.reset_mock()
+        with pytest.raises(CoaApiError):
+            coa_client.put("/namespaces/ns1/x", {})
+        assert mock_request.call_count == 1
+    assert sleeps == [1.0, 2.0]
 
 
 # API Gateway's body when COA's authorizer denies the caller's role the operation.

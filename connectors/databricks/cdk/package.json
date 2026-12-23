@@ -15,17 +15,17 @@
     "test": "jest --runInBand"
   },
   "dependencies": {
-    "aws-cdk-lib": "^2.273.0",
+    "aws-cdk-lib": "^2.279.0",
     "coa-connector-cdk": "workspace:*",
-    "constructs": "^10.0.0"
+    "constructs": "^10.8.1"
   },
   "devDependencies": {
-    "@types/jest": "^29.5.0",
-    "@types/node": "^24.19.4",
-    "aws-cdk": "^2.1127.0",
+    "@types/jest": "^29.5.14",
+    "@types/node": "^24.19.5",
+    "aws-cdk": "^2.1151.0",
     "jest": "^29.7.0",
-    "ts-jest": "^29.2.0",
+    "ts-jest": "^29.4.15",
     "ts-node": "^10.9.2",
-    "typescript": "~5.7.0"
+    "typescript": "~5.9.3"
   }
 }

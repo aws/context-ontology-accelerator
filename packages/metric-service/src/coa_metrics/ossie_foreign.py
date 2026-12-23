@@ -61,11 +61,24 @@ def column(expression: Mapping[str, Any]) -> str | None:
     return next((c[0] for text in _sql_expressions(expression) if (c := _identifier(text.strip()))), None)
 
 
+_QUOTED_REFERENCE = re.compile(rf'(?<=\()(\s*(?:DISTINCT\s+)?)("{_NAME}"|{_NAME})\.("{_NAME}"|{_NAME})(?=\s*\)\s*$)')
+
+
+def parse_measure(text: str) -> AggMeasure:
+    """Read the qualified identifiers in an Ossie aggregate using the governed measure grammar."""
+
+    def unquote(match: re.Match[str]) -> str:
+        prefix, dataset, field = match.groups()
+        return prefix + dataset.strip('"') + "." + field.strip('"')
+
+    return parse_measure_text(_QUOTED_REFERENCE.sub(unquote, text))
+
+
 def measure(expression: Mapping[str, Any]) -> AggMeasure | None:
     """The one-column aggregate a metric's SQL expression is (``SUM(orders.amount)``); None outside the grammar."""
     for text in _sql_expressions(expression):
         try:
-            return parse_measure_text(text)
+            return parse_measure(text)
         except ModelError:
             continue
     return None

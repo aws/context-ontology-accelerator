@@ -183,6 +183,24 @@ class AgenticStrategy:
             )
             raise AccessDeniedError(outcome.denied_reason)
 
+        # A statement that filtered on a guardrail-masked value ({NAME} etc.) was
+        # refused before execution (SqlExecutionService), and the agent flagged it.
+        # Terminal for the strategy, checked BEFORE the success path: the agent must
+        # not "recover" by dropping the masked filter and returning an unfiltered —
+        # wrong — result. Mirrors the flat NL→SQL strategy's _gate_statement (MR !1535).
+        if outcome.masked_literal:
+            trace.record(
+                StepId.T2_SQL_FAILED,
+                "error",
+                t_ms,
+                detail={
+                    "reason": "guardrail_masked_literal",
+                    "message": "The question contained a value the privacy filter masked, so the SQL was not run.",
+                },
+            )
+            logger.warning("agentic_guardrail_masked_literal", namespace=namespace)
+            return None
+
         if not outcome.succeeded:
             trace.record(
                 StepId.T2_SQL_GENERATE, "error", t_ms, detail="agent_produced_no_executed_sql", tool_used="bedrock"

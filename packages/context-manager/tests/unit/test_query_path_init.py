@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import os
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from coa_serve.config import ServiceConfig
@@ -149,6 +149,6 @@ async def test_a_failed_build_is_tried_again_by_the_next_query(new_session):
     with patch.object(Orchestrator, "resolve", autospec=True, side_effect=_answer):
         failed = await _invoke({"query": "How many orders shipped?", "namespace": NS})
         answered = await _invoke({"query": "How many orders shipped?", "namespace": NS})
-    assert failed == {"error": "InternalError", "message": "Initialization failed", "statusCode": 500}
+    assert failed == {"error": "InternalError", "message": "Initialization failed", "requestId": ANY, "statusCode": 500}
     assert answered["result"]["tier"] == 2
     assert new_session.lexical.call_count == 2 and new_session.registry.call_count == 1

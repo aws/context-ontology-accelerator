@@ -18,6 +18,8 @@ relationship is written once even across repeated runs.
 
 from __future__ import annotations
 
+import copy
+import dataclasses
 import logging
 import time
 from collections.abc import Callable
@@ -29,9 +31,11 @@ from coa_control_plane_server.models.source_status import SourceStatus
 
 from coa_sources.database.enrichment.bedrock_client import BedrockClient
 from coa_sources.database.enrichment.cross_source_relationship_inferrer import (
+    _has_equivalent_cross_source_fk,
     apply_cross_source_relationships,
     infer_cross_source_relationships,
 )
+from coa_sources.database.enrichment.relationship_inferrer import _has_protected_fk
 from coa_sources.database.pipeline.enrichment_metrics import EnrichmentMetricEmitter
 
 logger = logging.getLogger(__name__)
@@ -102,6 +106,54 @@ def _release_namespace_lock(dao: DynamoDBDAO, namespace_id: str) -> None:
         )
 
 
+def _rebase_on_fresh(
+    changed: list[Table],
+    snapshots: dict[int, Table],
+    read_tables: Callable[[str], list[Table]],
+    emitter: EnrichmentMetricEmitter,
+) -> tuple[list[Table], int, int]:
+    """Re-read changed tables, carry only the new FKs onto the fresh copy; return (tables, FKs added, re-read skips)."""
+    fresh_by_ds: dict[str, dict[str, Table]] = {}
+    failed_ds: set[str] = set()
+    out: list[Table] = []
+    added = 0
+    reread_skipped = 0
+    for t in changed:
+        before = snapshots[id(t)]
+        if t.data_source_id in failed_ds:
+            reread_skipped += 1
+            continue
+        if t.data_source_id not in fresh_by_ds:
+            try:
+                fresh_by_ds[t.data_source_id] = {f.table_id: f for f in read_tables(t.data_source_id)}
+            except Exception:
+                logger.exception("cross_source_reread_failed: datasource=%s — skipping its tables", t.data_source_id)
+                emitter.emit_metric("CrossSourceReadFailed", 1, "Count")
+                failed_ds.add(t.data_source_id)
+                reread_skipped += 1
+                continue
+        fresh = fresh_by_ds[t.data_source_id].get(t.table_id)
+        # Any non-FK change skips (fail closed, next pass retries); a read-to-write window remains.
+        no_fks: dict[str, list] = {"foreign_keys": []}
+        if fresh is None or dataclasses.replace(fresh, **no_fks) != dataclasses.replace(before, **no_fks):
+            logger.info("cross_source_table_changed_since_read: table=%s — skipping", t.table_id)
+            continue
+        appended = 0
+        for fk in (fk for fk in t.foreign_keys if fk not in before.foreign_keys):
+            cand = {"column": fk.column, "target_column": fk.target_column}
+            # Re-apply the apply-time guards against the FRESH FKs so steward/equivalent FKs win.
+            if _has_protected_fk(fresh, fk.column) or _has_equivalent_cross_source_fk(
+                fresh, cand, fk.target_table, fk.target_datasource_id
+            ):
+                continue
+            fresh.foreign_keys.append(fk)
+            appended += 1
+        if appended:
+            added += appended
+            out.append(fresh)
+    return out, added, reread_skipped
+
+
 def run_cross_source_inference(
     *,
     datasource_ids: list[str],
@@ -141,11 +193,12 @@ def run_cross_source_inference(
         logger.info("cross-source inference skipped: only %d readable source(s)", read_ok)
         return {"sources": read_ok, "relationships_written": 0, "tables_updated": 0}
 
-    fk_counts_before = {id(t): len(t.foreign_keys) for t in tables}
+    snapshots = {id(t): copy.deepcopy(t) for t in tables}
     candidates = infer_cross_source_relationships(tables, client, emitter, focus_datasource_id=focus_datasource_id)
-    applied = apply_cross_source_relationships(tables, candidates)
+    apply_cross_source_relationships(tables, candidates)
 
-    changed = [t for t in tables if len(t.foreign_keys) != fk_counts_before[id(t)]]
+    changed = [t for t in tables if len(t.foreign_keys) != len(snapshots[id(t)].foreign_keys)]
+    changed, applied, reread_skipped = _rebase_on_fresh(changed, snapshots, read_tables, emitter)
     if changed:
         try:
             write_tables(changed)
@@ -163,7 +216,12 @@ def run_cross_source_inference(
         applied,
         len(changed),
     )
-    return {"sources": read_ok, "relationships_written": applied, "tables_updated": len(changed)}
+    return {
+        "sources": read_ok,
+        "relationships_written": applied,
+        "tables_updated": len(changed),
+        "reread_skipped": reread_skipped,
+    }
 
 
 def enriched_datasource_ids(

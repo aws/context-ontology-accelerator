@@ -36,9 +36,10 @@ a namespace, onboards data sources through its OnboardingAgent, runs ontology in
 
 - **The caller's token, always.** The client holds no credentials; every call carries the token its
   `token_provider` returns, so COA applies the caller's own grants.
-- **Retries.** Only POSTs that carry a `clientToken` are retried: a timeout, a connection error or a
+- **Retries.** A POST that carries a `clientToken` is retried: a timeout, a connection error or a
   503 is retried with the same token, which COA de-duplicates, and a 409 saying the token's first
-  request is still running is waited out. Every other call is sent once.
+  request is still running is waited out. A GET that gets 500, 502, 503 or 504 is re-sent (3 attempts,
+  honoring `Retry-After`, waits capped at 30 s). Writes are never re-sent this way. Every other call is sent once.
 - **New log events.** Every event the package logs must be declared in `log_policy.EVENT_FIELDS`,
   with its fields; a unit test fails otherwise. Never log caller data.
 - **New endpoints.** A new request path's literal words must be added to `_ROUTE_WORDS` (logged routes

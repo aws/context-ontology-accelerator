@@ -498,9 +498,13 @@ deploy it with other credentials.
 
 cdk also reads each of its options from an environment variable whose name starts with `CDK` (`CDK_ROLE_ARN`,
 `CDK_BUILD`, `CDK_TAGS`, `CDKPARAMETERS`, ...), so `deploy` refuses every such variable except `CDK_DEFAULT_ACCOUNT`, `CDK_DEFAULT_REGION`,
-`CDK_DOCKER` and `CDK_DISABLE_VERSION_CHECK`. It also refuses to run while a user `~/.cdk.json` exists, because cdk
-merges that file's plugins, tags and toolkit stack name into the deploy. Unset the variable or move the file, then
-run `deploy` again; the reviewed assembly is unchanged.
+`CDK_DOCKER`, `CDK_DISABLE_VERSION_CHECK` and `CDK_DISABLE_CLI_TELEMETRY`; `CDK_HOME` is refused too, as cdk takes the account from the cache under it without asking STS. It also refuses to run while a user `~/.cdk.json` exists, because cdk
+merges that file's plugins, tags and toolkit stack name into the deploy. Unset the variable (with `env -u <name>` for
+a name that is not a shell identifier, such as one with a hyphen) or move the file, then run `deploy` again; the
+reviewed assembly is unchanged. `deploy` reads those names with the interpreter that the `python3` on `PATH` runs,
+started directly, and goes on only when that interpreter reports, for this run, that it went through them all: then
+a shim or wrapper in front of `python3` hides none of them. This takes the `PATH` it runs with, your own
+environment, as trusted, and it does not see a variable that a launcher adds only when it runs cdk.
 
 ### Stacks Deployed
 
@@ -1045,7 +1049,7 @@ Changing the tier updates the existing guardrails in place, and their IDs stay t
 
 The user-query guardrail (`coa-dev-guardrail`) anonymizes email addresses, phone numbers, US Social Security numbers and card numbers on both the question and the answer, so that personal data is masked in what the model reads and returns. Names are masked in the answer only: a question names the entities it asks about (shows, artists, brands, customers), and a name masked on the way in would reach the model as `{NAME}` instead. The question is not shown to anyone else, and data is read under the caller's own grants. The retrieval guardrail masks nothing, because named entities are what ingested documents are about. The Ontology designer's assistant is screened with the retrieval guardrail, so a name in a steward's message, in the draft or in the documents reaches the assistant as it is written.
 
-The NL-to-SQL strategy refuses to run SQL that filters on a masked placeholder (see [Tier 2](serve.md#tier-2--structured-query-nl-to-sql)), so a question whose value the guardrail masked does not return a confident wrong number. The VKG (Ontop) strategy and Deep Reasoning do not yet apply this check.
+Every structured strategy refuses to run a query that filters on a masked placeholder (see [Tier 2](serve.md#tier-2--structured-query-nl-to-sql)): the flat NL-to-SQL strategy, the writer-first SQL agent, the native SPARQL strategy and the VKG (Ontop) strategy, and through them Deep Reasoning's structured tools and the hybrid candidate query. So a question whose value the guardrail masked does not return a confident wrong number. A governed SPARQL metric's stored query is exempt — it runs as written with no dimensions, so a placeholder cannot appear in it.
 
 For benchmarking only, a non-production deployment can make serve ignore both guardrails with `npx cdk deploy <prefix>-dev-serve --exclusively -c serve_guardrails_disabled=true`. This also removes the prompt-attack and denied-topic filters from serve, so it is refused in `env=prod`, and serve logs `guardrails_disabled_by_configuration` at ERROR on every cold start. There is no per-request or per-entity switch.
 
@@ -1136,6 +1140,8 @@ The value must be `true` or `false`; CDK fails synth otherwise. `scripts/deploy.
 
 Images passed in pre-built through the `*_image_uri` context keys (`context_manager_image_uri`, `ontology_engine_image_uri`, `sources_db_enrichment_image_uri`, `sources_preprocessing_image_uri`, `sources_kg_build_image_uri`), as CI and `scripts/deploy-serve.sh` do, were built without this argument and keep the Dockerfile default, so they prefer IPv4. `prefer_ipv4=false` cannot change them: synth still checks the value and prints a warning naming each such image. To opt out there, build the image with `--build-arg PREFER_IPV4=false`.
 
+A serve image built from anything but `packages/context-manager/Dockerfile` must also set `COA_SERVE_LISTEN_ALL=1`, as that Dockerfile does. Without it, `python -m coa_serve.main` listens on `127.0.0.1` only, and AgentCore cannot reach the server. Do not expose a serve image's port anywhere a request can reach it without a JWT authorizer that checks the token against this deployment's user pool and app clients, as the AgentCore runtime this repository deploys does: serve takes the caller from that token.
+
 #### Governed metrics API and metric interchange
 
 Every deployment includes the governed-metrics API and metric interchange:
@@ -1210,22 +1216,24 @@ console are not affected. Reconnect MCP clients after the deploy so that they li
 
 #### Graph Tier 1 and metric refresh
 
-These are CDK context keys with no `SCL_*` pass-through in `scripts/deploy.sh`
-or `scripts/deploy-serve.sh`. Set them with `cdk deploy -c key=value` from
-`infra/`, or persist them in the `context` object of `infra/cdk.json` so a later
-Serve-only deployment uses the same values.
+These are CDK context keys. `scripts/deploy.sh` and `scripts/deploy-serve.sh` pass a key through from the `SCL_*`
+variable its row names ("Deploy script: …"). A key with none (`serve_graph_tier1`, `serve_tier1_refresh_interval_s`)
+is set with `cdk deploy -c key=value` from `infra/`. Any key can also be persisted in the `context` object of
+`infra/cdk.json`, so a later Serve-only deployment uses the same values.
 
 | Context key | Default | Values and effect |
 |---|---|---|
 | `serve_graph_tier1` | Off | Sets `SERVE_GRAPH_TIER1`. The runtime enables graph Tier 1 ahead of the SQL Tier-1 steps for `1`, `true`, `on` or `yes` (case-insensitive, with surrounding whitespace ignored). Other values keep it off. For example, `-c serve_graph_tier1=true`. |
-| `resolve_timeout_s` | `200` | Sets `RESOLVE_TIMEOUT_S`, serve's whole-request budget, from `10` to `300`. It sits above `serve_tier1_route_seconds`: the timeout chain of a governed Tier 1 call is MCP invoke `210` > serve request `200` > one governed call `130` <= metric API budget `140` < metric API Lambda `150` (seconds). |
-| `serve_tier1_route_seconds` | `130` (or the metric API budget when lower) | Sets `SERVE_TIER1_ROUTE_SECONDS`, the most one governed Tier 1 call may take; serve's own default is `130` too, so the variable is set only for another value. Must be below `resolve_timeout_s` and within `metric_mcp_budget_s`. |
-| `metric_api_timeout_s` | `150` | The metric API Lambda's timeout in seconds, `30` to `900`. A direct invocation (serve's governed Tier 1, the MCP server) is not bounded by API Gateway's 29 s, only by this and the budget below. |
-| `metric_mcp_budget_s` | `140` (or 5 s under `metric_api_timeout_s` when lower) | Sets `METRIC_MCP_BUDGET_S`: the longest a direct invocation of the metric API may work. The caller's `timeoutMs` can only narrow it. Must be at least 5 s under `metric_api_timeout_s`, which the function needs to return its typed answer, so raising it past `140` means raising `metric_api_timeout_s` first (the MCP server's read timeout follows that timeout plus 5 s). The function takes the value as set and still stops early when the Lambda has less than the budget left. |
-| `metric_graph_source_timeout_s` | `metric_mcp_budget_s` + `5` | Sets `METRIC_GRAPH_SOURCE_TIMEOUT_S`, a registered graph source's own query ceiling, above the budget so the call's deadline ends a long count. At most `metric_api_timeout_s`. |
-| `metric_api_memory_mb` | `1769` | The metric API Lambda's memory, `128` to `10240`. The graph route is CPU-bound and Lambda CPU scales with memory: one vCPU at `1769` MB (a count that took 35 to 48 s at `512` MB took 4 to 5 s at `1769`). |
-| `mcp_cm_invoke_timeout_s` | `210` | Sets `CM_INVOKE_TIMEOUT_S` on the MCP server: how long it waits for serve, over serve's request cap. |
+| `resolve_timeout_s` | `200` | Deploy script: `SCL_RESOLVE_TIMEOUT_SECONDS`. Sets `RESOLVE_TIMEOUT_S`, serve's whole-request budget, from `10` to `300`. It sits above `serve_tier1_route_seconds`: the timeout chain of a governed Tier 1 call is MCP invoke `210` > serve request `200` > one governed call `130` <= metric API budget `140` < metric API Lambda `150` (seconds). |
+| `serve_tier1_route_seconds` | `130` (or the metric API budget when lower) | Deploy script: `SCL_SERVE_TIER1_ROUTE_SECONDS`. Sets `SERVE_TIER1_ROUTE_SECONDS`, the most one governed Tier 1 call may take; serve's own default is `130` too, so the variable is set only for another value. Must be below `resolve_timeout_s` and within `metric_mcp_budget_s`. |
+| `metric_api_timeout_s` | `150` | Deploy script: `SCL_METRIC_API_TIMEOUT_SECONDS`. The metric API Lambda's timeout in seconds, `30` to `900`. A direct invocation (serve's governed Tier 1, the MCP server) is not bounded by API Gateway's 29 s, only by this and the budget below. |
+| `metric_mcp_budget_s` | `140` (or 5 s under `metric_api_timeout_s` when lower) | Deploy script: `SCL_METRIC_MCP_BUDGET_SECONDS`. Sets `METRIC_MCP_BUDGET_S`: the longest a direct invocation of the metric API may work. The caller's `timeoutMs` can only narrow it. Must be at least 5 s under `metric_api_timeout_s`, which the function needs to return its typed answer, so raising it past `140` means raising `metric_api_timeout_s` first (the MCP server's read timeout follows that timeout plus 5 s). The function takes the value as set and still stops early when the Lambda has less than the budget left. |
+| `metric_graph_source_timeout_s` | `metric_mcp_budget_s` + `5` | Deploy script: `SCL_METRIC_GRAPH_SOURCE_TIMEOUT_SECONDS`. Sets `METRIC_GRAPH_SOURCE_TIMEOUT_S`, a registered graph source's own query ceiling, above the budget so the call's deadline ends a long count. At most `metric_api_timeout_s`. |
+| `metric_api_memory_mb` | `1769` | Deploy script: `SCL_METRIC_API_MEMORY_MB`. The metric API Lambda's memory, `128` to `10240`. The graph route is CPU-bound and Lambda CPU scales with memory: one vCPU at `1769` MB (a count that took 35 to 48 s at `512` MB took 4 to 5 s at `1769`). |
+| `mcp_cm_invoke_timeout_s` | `210` | Deploy script: `SCL_MCP_CM_INVOKE_TIMEOUT_SECONDS`. Sets `CM_INVOKE_TIMEOUT_S` on the MCP server: how long it waits for serve, over serve's request cap. |
 | `serve_tier1_refresh_interval_s` | `3600` seconds (one hour) | Sets `SERVE_TIER1_REFRESH_INTERVAL_S`, the periodic metric refresh interval. CDK accepts whole seconds from `60` through `86400` and rejects other values. For example, `-c serve_tier1_refresh_interval_s=60`. |
+| `tier1_max_members` | `10000` | Deploy script: `SCL_TIER1_MAX_MEMBERS`. Sets `TIER1_MAX_MEMBERS`, the most members a governed Tier 1 members or examples answer reads (a positive whole number). A larger member set is refused `row_limit`. Keep it at or below `metric_graph_max_members`: a governed graph read that asks for more members than the graph source allows is refused `out_of_bounds`. |
+| `metric_graph_max_members` | `10000` | Deploy script: `SCL_METRIC_GRAPH_MAX_MEMBERS`. Sets `METRIC_GRAPH_MAX_MEMBERS` on the metric API: the most members one graph members read returns, kept at least one below the graph executor's row cap. A larger member set is refused `row_limit`. |
 
 Serve reaches EvaluateMetrics, its catalog and CompileMetrics by invoking the metric API function directly (the
 `METRIC_SERVICE_LAMBDA_ARN` the MCP server reads too), not through API Gateway, so a long count is not cut off at 29 s.
@@ -1377,6 +1385,9 @@ when tuning a large or pathological source.
 | `RETRIEVAL_GUARDRAIL_ID`, `RETRIEVAL_GUARDRAIL_VERSION` | `ontology-stack.ts`, from the `/<prefix>/bedrock/retrieval-guardrail-id` and `/<prefix>/bedrock/retrieval-guardrail-version` parameters | The retrieval guardrail that the Ontology designer's assistant screens with (see [Guardrail Observability](#guardrail-observability)). The stack reads them when it deploys, as the document KG build's task does, so a guardrail replaced under a new id reaches the assistant once the ontology stack deploys again. Absent with `deny_bedrock=true`, which has no guardrail. |
 | `OOPS_ENDPOINT` | `ontology-stack.ts`, from the `oops_endpoint` context | REST endpoint of the OoPS! pitfall scanner used by Tier-3 ontology validation. **Unset by default**, which turns the scan off (no outbound request). When set, the serialised ontology is sent to it — see *Configuration Options*. |
 | `OOPS_TIMEOUT_SECONDS` | Not set by the stack (`tier3.py` default). To change it, add it to the ontology-engine container's environment in `ontology-stack.ts` and redeploy | Timeout for one OoPS! call, in seconds (default `120`). Each network operation (connecting, sending, each socket read) gets this timeout, and once the headers have arrived the response is abandoned at the first read that ends after the call has run this long, counted from when the request was sent. There is no overall limit before the headers arrive: a server that sends them slowly, each read just inside the timeout, can hold the call much longer. Point `OOPS_ENDPOINT` only at a service you trust. A slow response is reported as `OOPS_UNAVAILABLE`, a response over 2 MiB as `OOPS_RESPONSE_TOO_LARGE`, and a compressed response (the request asks for `identity`) as `OOPS_ERROR`. A value that is not a number from `1` to `300` is logged and falls back to `120`. Only used when `OOPS_ENDPOINT` is set. |
+| `REASONER_TIMEOUT_SECONDS` | Not set by the stack (`tier1.py` default). To change it, add it to the ontology-engine container's environment in `ontology-stack.ts` and redeploy | Seconds the HermiT reasoner may run in one Tier-1 consistency check before it is stopped and reported as `REASONER_ERROR` (default `300`). Applies to proposal validation, the standalone `POST /validate` route and an ontology upload with `validate_tier1`. A value that is not a whole number from `1` to `3600` is logged and falls back to `300`. See *Validation concurrency*. |
+| `MAX_CONCURRENT_PROPOSAL_VALIDATIONS` | Not set by the stack (`proposals.py` default). To change it, add it to the ontology-engine container's environment in `ontology-stack.ts` and redeploy | Proposal validations one ontology-engine task runs at once (default `4`); a request over the limit gets HTTP 429. Read when the task starts. A value that is not a whole number from `1` to `16` is logged and falls back to `4`. See *Validation concurrency*. |
+| `MAX_CONCURRENT_VALIDATION_JOBS` | Not set by the stack (`validate.py` default). To change it, add it to the ontology-engine container's environment in `ontology-stack.ts` and redeploy | The same limit for the engine's standalone `POST /validate` route (default `4`), counted separately. Read when the task starts. A value that is not a whole number from `1` to `16` is logged and falls back to `4`. |
 | `SCL_CM_SESSION_SCOPE` | MCP server `config.py` default | How MCP tool calls map onto Context Manager runtime sessions. `mcp_session` (default): one per (caller, MCP session). `caller`: one per (caller, namespace), shared across that caller's MCP sessions, for clients that open a new MCP session per tool call. Not set by `mcp-stack.ts`; to change it, add it to the MCP runtime's environment there. |
 | `MCP_METRIC_WRITE_TOOLS_ENABLED` | `mcp-stack.ts`, only with the `mcp_metric_write_tools` context (Terraform: the `mcp` root's variable of that name) | `"true"` registers the MCP metric tools that write or delete. Absent by default. See [MCP metric write tools](#mcp-metric-write-tools). |
 | `SCL_MCP_MODE` | `mcp-stack.ts` | Switches the container entrypoint between Context Manager (default) and MCP Server. When set to `"true"`, the container starts in MCP mode. |
@@ -1489,34 +1500,36 @@ it.
 
 **Validation concurrency.** Separately from the throttles above, each
 ontology-engine task runs at most 4 proposal validations
-(`POST /namespaces/{namespaceId}/proposals/{proposalId}/validate`) at once.
-The engine's standalone `POST /validate` route has its own limit of 4. That
-route is not in the API model, so API Gateway does not route it, and only
-callers that reach the ontology engine directly can use it. The two limits are
-counted separately, so one task can run up to 8 validation jobs at once. Size
-the task for that.
+(`POST /namespaces/{namespaceId}/proposals/{proposalId}/validate`) at once by
+default (`MAX_CONCURRENT_PROPOSAL_VALIDATIONS`, 1 to 16). The engine's
+standalone `POST /validate` route has its own limit, 4 by default
+(`MAX_CONCURRENT_VALIDATION_JOBS`, 1 to 16). That route is not in the API
+model, so API Gateway does not route it, and only callers that reach the
+ontology engine directly can use it. The two limits are counted separately, so
+one task can run up to 8 validation jobs at once with the defaults. Size the
+task for the sum of the two limits.
 
-A request that arrives while all slots are busy is not started: it gets
-**HTTP 429** with a `Retry-After: 30` header and creates no job. Each slot is
-freed when its job finishes, whether it completes or fails. The HermiT
-reasoner is stopped after 300 seconds and reported as a `REASONER_ERROR`
-finding. Two steps have no overall time limit, so a job stuck in either keeps
-its slot until the task restarts: SHACL validation against caller-supplied
-shapes (`shacl_shapes_turtle`, which may contain SHACL-SPARQL constraints),
-and an OoPS! call to an endpoint that sends its response headers slowly (see
-`OOPS_TIMEOUT_SECONDS`). Each refused request logs
+A request that arrives while all slots are busy is not started: it gets **HTTP
+429** with a `Retry-After: 30` header and creates no job. Each slot is freed
+when its job finishes, whether it completes or fails. The HermiT reasoner is
+stopped after `REASONER_TIMEOUT_SECONDS` (default 300) and reported as a
+`REASONER_ERROR` finding. Two steps have no overall time limit, so a job stuck
+in either keeps its slot until the task restarts: SHACL validation against
+caller-supplied shapes (`shacl_shapes_turtle`, which may contain SHACL-SPARQL
+constraints), and an OoPS! call to an endpoint that sends its response headers
+slowly (see `OOPS_TIMEOUT_SECONDS`). Each refused request logs
 `proposal_validation_rejected` or `validation_job_rejected` with
-`oldest_job_age_s`, the time the oldest running job has held its slot. A
-value far above a normal validation's duration means the slots are held by
-jobs that are not finishing, and the task should be replaced. The limits are
-the `MAX_CONCURRENT_VALIDATION_JOBS` and `MAX_CONCURRENT_PROPOSAL_VALIDATIONS`
-constants in the ontology engine.
+`oldest_job_age_s`, the time the oldest running job has held its slot. A value
+far above a normal validation's duration means the slots are held by jobs that
+are not finishing, and the task should be replaced. The limits and the
+reasoner timeout are environment variables of the ontology-engine container
+that the stack does not set; see *Internal Environment Variables*.
 
 An ontology upload with `validate_tier1` set runs the same HermiT reasoner, so
-it is also stopped after 300 seconds. An upload whose reasoning takes longer
-is refused with a `REASONER_ERROR` finding instead of finishing slowly. Uploads
-run outside the 4 + 4 slot limits above: concurrent uploads add HermiT JVMs
-beyond the 8 that the limits allow, so size the task for that.
+it is also stopped after `REASONER_TIMEOUT_SECONDS`. An upload whose reasoning
+takes longer is refused with a `REASONER_ERROR` finding instead of finishing
+slowly. Uploads run outside the two slot limits above: concurrent uploads add
+HermiT JVMs beyond the ones the limits allow, so size the task for that.
 
 ## Environments and production hardening
 
@@ -2417,7 +2430,7 @@ Additional destroy-specific variables:
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `SCL_DESTROY_YES` | unset | Set to `1`, together with `SCL_DESTROY_ACCOUNT`, to skip the interactive confirmation prompt (e.g. in CI). A run without a terminal needs both, or it stops before deleting anything. |
-| `SCL_DESTROY_ACCOUNT` | unset | The AWS account ID the teardown may delete in. Required with `SCL_DESTROY_YES=1` and without a terminal; when it is not the account of the credentials, the script stops before deleting anything. |
+| `SCL_DESTROY_ACCOUNT` | unset | The AWS account ID the teardown may delete in. Required with `SCL_DESTROY_YES=1` and without a terminal; when it is not the account of the credentials, the script stops before deleting anything. The CDK CLI's account is checked too: when its credentials are for another account, the synth fails and nothing is deleted. The common ways the two CLIs part: a `profile` in `~/.cdk.json` or `infra/cdk.json`, or `CDK_PROFILE`, which the CDK CLI then uses alone; `AWS_DEFAULT_PROFILE`, which AWS CLI v1 reads before `AWS_PROFILE`; `AMAZON_ACCESS_KEY_ID`, which only the CDK CLI reads; and the web identity variables (`AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_ARN`), which the AWS CLI reads before the profile files except an assume-role profile (`role_arn` with `source_profile` or `credential_source`), and the CDK CLI only after the profile files. |
 | `SCL_DESTROY_DELETE_GUARDDUTY_ENDPOINT` | unset | Set to `1` to let step 8 delete the endpoint and security group GuardDuty Runtime Monitoring added to the VPC COA created. See [GuardDuty Runtime Monitoring endpoint blocks the VPC](#guardduty-runtime-monitoring-endpoint-blocks-the-vpc). |
 | `SCL_ENI_WAIT_MAX_SECONDS` | `0` | Step 8: how long to wait for AWS to release the runtimes' ENIs before exiting 3. The wait starts once the NAT gateway and endpoints are deleted; `32400` (9 h) finishes in one run. |
 | `SCL_DESTROY_CONCURRENCY` | `4` | Stacks `cdk destroy` deletes in parallel, dependencies permitting. |
@@ -2426,6 +2439,8 @@ Additional destroy-specific variables:
 | `SCL_DOMAIN_WAIT_MAX_SECONDS` | `300` | Max wait for the DataZone domain to finish deleting. |
 | `SCL_CONNECTOR_DELETE_WAIT_MAX_SECONDS` | `1800` | Max wait for each connector stack to delete. |
 
+`make destroy-dev` also stops before deleting anything on an exported variable whose name starts with `CDK` (but `CDK_DEFAULT_REGION`, `CDK_DOCKER`, `CDK_DISABLE_VERSION_CHECK` and `CDK_DISABLE_CLI_TELEMETRY`; `CDK_HOME` stops it too, as the CDK CLI takes the account from the cache under it without asking STS; an exported `CDK_DEFAULT_ACCOUNT` is not refused but unset), which the CDK CLI reads as one of its options (`make destroy-dev` reads those names with the interpreter that the `python3` on `PATH` runs, started directly, and goes on only when that interpreter reports, for this run, that it went through them all, so a shim or wrapper in front of `python3` hides none of them; this takes the `PATH` it runs with, your own environment, as trusted), and on a `region` in `infra/cdk.json` or `~/.cdk.json` other than the region it resolved. `SCL_PREFIX` (default `coa`) always goes to cdk as `resource_prefix`, ahead of any in the config files, as a set `SCL_PREFIX` is for the deploy. Without `SCL_PREFIX`, `make destroy-dev` stops before it changes any deployed resource when the `resource_prefix` the CDK CLI reads from `infra/cdk.json`, `infra/cdk.context.json` or `~/.cdk.json` (the first that has one, a null counting as the default) is not the default, since a `make deploy-dev` without `SCL_PREFIX` would name its stacks with it: check which prefix the deployment was made with. Either way, it stops before it changes any deployed resource when a synthesized stack is not named `<prefix>-<env>-*` with the same artifact id, or the network stack is missing or alone.
+
 Exit status of `scripts/destroy.sh`: `0` everything deleted, `3` only the network resources above left for a re-run, anything else a failure to inspect. `make destroy-dev` reports any non-zero status as make's own exit `2` (its message says `Error 3`), so call the script directly to tell a deferred teardown from a failed one.
 
 Every step is idempotent — if the script exits early or a step warns and continues, re-running it later picks up from an already-deleted/in-progress state.
@@ -2433,7 +2448,7 @@ Every step is idempotent — if the script exits early or a step warns and conti
 !!! warning
     This deletes all resources including databases and stored data. Neptune and OpenSearch data is not recoverable after deletion.
 
-If `make destroy-dev` reports stacks that didn't fully delete, it also scans their CloudFormation events for two known failure signatures and prints the exact fix — see [Troubleshooting](#troubleshooting) below. For anything else, inspect the specific failure with:
+If `make destroy-dev` reports stacks that didn't fully delete, it also checks what still fails in each of them (not earlier runs' events) for two known failure signatures and prints the exact fix where it can — see [Troubleshooting](#troubleshooting) below. For anything else, inspect the specific failure with:
 
 ```bash
 aws cloudformation describe-stack-events --stack-name <PREFIX>-dev-<stack> --region <REGION>
@@ -2672,17 +2687,12 @@ Received response status [FAILED] from custom resource.
 Message returned: NoSuchTagSet: The TagSet does not exist
 ```
 
-**Cause:** this is a known, currently-open timing issue in CDK's `Custom::S3AutoDeleteObjects` custom resource — its delete handler checks the bucket's `aws-cdk:auto-delete-objects` tag before proceeding, and that check can race the bucket policy that grants it access. This isn't caused by a missing IAM grant in Context Ontology Accelerator's own code (the grant is present and correctly ordered in the template) — it's an upstream CDK library limitation.
+**Cause:** CDK's `Custom::S3AutoDeleteObjects` custom resource reads the bucket's `aws-cdk:auto-delete-objects` tag before it empties the bucket. `GetBucketTagging` denied is a known, currently-open timing issue: that read can race the bucket policy that grants it access. This isn't caused by a missing IAM grant in Context Ontology Accelerator's own code (the grant is present and correctly ordered in the template) — it's an upstream CDK library limitation. `NoSuchTagSet` is no race: the read was allowed, and the bucket had no tags at all when the custom resource ran.
 
-**Fix:** re-tag the bucket so the custom resource recognizes it, then retry:
+**Fix:** check the bucket by hand before changing anything. `make destroy-dev` names the stack, the custom resource and, when the stack's resources show it, the bucket the custom resource is for (the custom resource's own ID is a request ID, not the bucket; its `BucketName` in the stack's template is a `Ref` to the bucket's logical ID, and `aws cloudformation describe-stack-resource` with that ID gives the bucket's name). It prints no command, because putting the tag back writes: it replaces the bucket's whole tag set, and once the tag is back, the next delete empties the bucket, every version, for good, staging and `prod` buckets with `autoDeleteObjects` included.
 
-```bash
-aws s3api put-bucket-tagging --bucket <bucket-name> --region <REGION> \
-  --tagging 'TagSet=[{Key=aws-cdk:auto-delete-objects,Value=true}]'
-make destroy-dev
-```
-
-`make destroy-dev` detects this failure signature automatically in its post-destroy check and prints the exact command with the specific bucket name filled in — you don't need to identify the bucket yourself.
+- `GetBucketTagging` denied: the tag is most likely still on the bucket, so re-tagging is no fix. Find out why the read was denied (a bucket policy, an SCP, a permissions boundary).
+- `NoSuchTagSet`: the custom resource found no tags on the bucket when it ran. That shows neither the bucket's tags now nor that it may be emptied, and `make destroy-dev` checks neither: before changing anything, read the bucket's owner account and its tags now. While the bucket has no tags, `make destroy-dev` fails the same way on every run.
 
 ### A bucket fails to delete because it's "not empty"
 
@@ -2690,16 +2700,28 @@ make destroy-dev
 
 **Cause:** same upstream `Custom::S3AutoDeleteObjects` race as above, just surfacing as leftover objects instead of a tag-check failure.
 
-**Fix:** force-delete every object version, then retry. `--expected-bucket-owner` makes both calls fail unless the bucket is in your account. If the script printed "NOT EMPTIED" for the bucket, it is not one of the stack's own access-log buckets: find out who owns it and what it holds before deleting anything.
+**Fix:** delete every object version and delete marker, 1,000 a page (the most one `delete-objects` call takes), with each batch on stdin rather than as one command-line argument, which the operating system limits (128 KiB for one argument on Linux); then retry. `--expected-bucket-owner` makes both calls fail unless the bucket is in your account. If the script printed "NOT EMPTIED" for the bucket, it could not confirm that the bucket is one of the stack's own access-log buckets in your account, outside prod: find out who owns it and what it holds before deleting anything.
 
 ```bash
-aws s3api delete-objects --bucket <bucket-name> --region <REGION> --expected-bucket-owner <ACCOUNT_ID> --delete "$(
-  aws s3api list-object-versions --bucket <bucket-name> --region <REGION> --expected-bucket-owner <ACCOUNT_ID> \
-    --output json --query '{Objects: Versions[].{Key:Key,VersionId:VersionId}}')"
-make destroy-dev
+(b=<bucket-name> r=<REGION> a=<ACCOUNT_ID> prev= tries=0
+while batch=$(aws s3api list-object-versions --bucket "$b" --region "$r" --expected-bucket-owner "$a" \
+    --max-keys 1000 --no-paginate --output json \
+    --query '{Objects: [Versions || `[]`, DeleteMarkers || `[]`][].{Key: Key, VersionId: VersionId}, Quiet: `true`}'); do
+  case "$batch" in *'"Key"'*) ;; *) echo "Emptied $b."; exit 0 ;; esac
+  if [ "$batch" = "$prev" ]; then
+    tries=$((tries + 1))
+    [ "$tries" -lt 3 ] || { echo "Could not delete every version in $b: see the errors above."; exit 1; }
+    sleep 5
+  else tries=0; fi
+  prev=$batch
+  printf '%s' "$batch" | AWS_PAGER= aws s3api delete-objects --bucket "$b" --region "$r" --expected-bucket-owner "$a" \
+    --delete file:///dev/stdin --output json || exit 1
+done; exit 1) && make destroy-dev
 ```
 
-`make destroy-dev` detects this failure signature automatically and prints the exact command with the specific bucket name filled in.
+**Permissions:** emptying a versioned bucket, by this command or by `make destroy-dev` itself, needs `s3:ListBucketVersions` on the bucket, and `s3:DeleteObjectVersion` and `s3:DeleteObject` on its objects (a `DeleteObjects` request can be checked against `s3:DeleteObject` too). `aws s3 rm` uses only `s3:ListBucket` and `s3:DeleteObject`, which is not enough. Deleting a version takes `s3:DeleteObjectVersion` even when its version ID is `null`.
+
+`make destroy-dev` detects this failure signature automatically and prints the exact command with the specific bucket name filled in, for a bucket that fails now and that it confirmed as the stack's own; for any other it prints "NOT EMPTIED" and no command.
 
 After a `DELETE_FAILED` stack is resolved (via any of the fixes above), verify no orphaned resources remain:
 

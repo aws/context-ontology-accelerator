@@ -19,6 +19,7 @@ from coa_serve.tier2.sparql.firewall import (
     UnsafeSPARQLError,
 )
 from rdflib.plugins.sparql import prepareQuery
+from rdflib.plugins.sparql.parser import parseQuery
 
 pytestmark = pytest.mark.unit
 
@@ -657,6 +658,34 @@ class TestDeniedPredicates:
         _check(_EX + "SELECT ?t ?p ?v WHERE { ?t a ex:Ticket ; ?p ?v }")
 
 
+class TestParseCache:
+    """Each text is parsed once, so a check must only read the cached views: a second check sees what the first did."""
+
+    _QUERY = _EX + "SELECT ?t ?n WHERE { ?t a ex:Ticket ; ex:name ?n . FILTER EXISTS { ?t ex:owner ?o } }"
+
+    def test_a_check_leaves_each_cached_view_as_a_fresh_parse_makes_it(self):
+        def check() -> SafeQuery:
+            return _check(self._QUERY, denied_predicates=frozenset({_TITLE}), query_timeout_ms=1000)
+
+        first = check()
+        assert check() == first
+        for text in (self._QUERY, first.sparql):
+            assert repr(firewall._tree_of(text)) == repr(parseQuery(text))
+            assert repr(firewall._prepared(text).algebra) == repr(prepareQuery(text).algebra)
+            assert repr(firewall._expanded_tree_of(text)) == repr(firewall._expanded_tree(parseQuery(text)))
+
+    @pytest.mark.parametrize("cold", [True, False], ids=["cold-cache", "warm-cache"])
+    def test_a_query_with_an_anonymous_blank_node_has_one_outcome(self, cold):
+        """Each parse gives a blank node a new id, so whether the parse is cached must not change the outcome."""
+        query = "SELECT ?s WHERE { ?s <http://e/p> [ <http://e/q> ?o ] } LIMIT 5"
+        if cold:
+            for cached in (firewall._parses, firewall._prepared, firewall._tree_of, firewall._expanded_tree_of):
+                cached.cache_clear()
+        else:
+            firewall._prepared(query)
+        _rejected(query, FirewallRule.FAIL_CLOSED)
+
+
 class TestEscapesOutsideLiterals:
     """A backslash escape outside a string literal is refused: the IRI it spells is not the one the checks see."""
 
@@ -971,8 +1000,7 @@ class TestDeepNestingStaysLinear:
     @pytest.mark.parametrize("view", ["algebra", "parse-tree"])
     def test_every_walk_is_quick_on_both_views(self, view):
         query = _nested_subqueries(self._DEPTH)
-        tree = firewall._tree_of(query)
-        node = SPARQLFirewall._parse(query) if view == "algebra" else firewall._expanded_tree(tree)
+        node = SPARQLFirewall._parse(query) if view == "algebra" else firewall._expanded_tree_of(query)
         walks = {
             "walk": lambda: list(firewall._walk(node)),
             "iris": lambda: list(firewall._iris(node)),
@@ -1061,6 +1089,18 @@ class TestUnexpectedParserFailuresFailClosed:
     """The firewall's broad excepts around the parser never let a query through: any failure refuses it."""
 
     _QUERY = f"SELECT ?s WHERE {{ GRAPH <{_G}> {{ ?s ?p ?o }} }}"
+
+    @pytest.fixture(autouse=True)
+    def _no_cached_parses(self):
+        """These tests break the parser, so no view may come from a parse made before, or during, the break."""
+
+        def clear() -> None:
+            for cached in (firewall._parses, firewall._prepared, firewall._tree_of, firewall._expanded_tree_of):
+                cached.cache_clear()
+
+        clear()
+        yield
+        clear()
 
     def test_a_rewritten_query_the_parser_cannot_read_is_refused(self, monkeypatch):
         real = firewall.prepareQuery

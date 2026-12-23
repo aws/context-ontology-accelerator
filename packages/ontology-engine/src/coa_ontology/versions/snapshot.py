@@ -712,8 +712,18 @@ def stamp_version(g: Graph, ontology_id: str, version: int) -> None:
 
     Every other ``owl:versionInfo`` in the graph goes too (an imported ontology's,
     say): VKG reads the first one it finds, so ours must be the only one.
+
+    The inducers write the ontology header on the prefix without its trailing ``#``
+    or ``/``. That node's annotations move onto ``ontology_id`` and the node goes, so
+    the file declares one ``owl:Ontology`` (OWL 2 Mapping to RDF, 3.1.2).
     """
     subject = URIRef(ontology_id)
+    if ontology_id.endswith(("#", "/")):
+        stale = URIRef(ontology_id[:-1])
+        if (stale, RDF.type, OWL.Ontology) in g:
+            for p, o in list(g.predicate_objects(stale)):
+                g.add((subject, p, o))
+            g.remove((stale, None, None))
     g.remove((None, OWL.versionInfo, None))
     g.add((subject, RDF.type, OWL.Ontology))
     g.add((subject, OWL.versionInfo, Literal(f"v{version}")))

@@ -39,6 +39,7 @@ select = ["E", "F", "I", "UP", "B", "SIM", "D", "C901"]
 extend-select = [
   "PGH004", "PIE790", "PIE794", "PIE796", "PIE804", "PLR0133", "PLW0120", "PLW0127", "PLW0128", "PLW0129",
   "PT010", "PT014", "PT015", "PT024", "PT025", "PT026", "PT027", "RUF018",
+  "T20",
 ]
 
 [tool.ruff.lint.mccabe]
@@ -48,7 +49,8 @@ max-complexity = 10
 convention = "google"
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["E402", "D"]
+"tests/**" = ["E402", "D", "T20"]
+"demo/**" = ["T20"]
 
 [tool.uv.sources]
 coa-common = { workspace = true }

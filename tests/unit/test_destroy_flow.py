@@ -6,9 +6,12 @@ teardown seen on COA dev deployments."""
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import shutil
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -41,6 +44,30 @@ _MCP_FAILURES = {
     "unknown": _failed("SomeRole", "role", "AWS::IAM::Role", "Internal failure"),
     "rtfailed": _RUNTIME,
 }
+# A bucket of the stack that is not failing, and a failing Custom::S3AutoDeleteObjects whose physical id
+# is the request id of its Create (the CDK handler returns none), not its bucket.
+_STORAGE_LOGS_LIVE = _failed("AccessLogsBucketCD784A59", _STORAGE_LOGS, "AWS::S3::Bucket", "").replace(
+    '"DELETE_FAILED"', '"CREATE_COMPLETE"'
+)
+_TAG_RACE_REQUEST_ID = "5f0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d"
+# Two of the stack's buckets whose logical ids both match the custom resource's.
+_TWO_LOGS_LIVE = (
+    _STORAGE_LOGS_LIVE,
+    _STORAGE_LOGS_LIVE.replace("AccessLogsBucketCD784A59", "AccessLogsBucket0F0F0F0F"),
+)
+_NO_TAG_SET = "Message returned: NoSuchTagSet: The TagSet does not exist"
+
+
+def _tag_race(reason: str, *stack_buckets: str) -> str:
+    custom = _failed(
+        "AccessLogsBucketAutoDeleteObjectsCustomResource1A2B3C4D",
+        _TAG_RACE_REQUEST_ID,
+        "Custom::S3AutoDeleteObjects",
+        reason,
+    )
+    return ",".join([custom, *stack_buckets])
+
+
 # The storage stack's refilled access-log bucket (bucket* scenarios).
 _STORAGE_FAILURES = {
     "bucket": _BUCKET,
@@ -48,11 +75,36 @@ _STORAGE_FAILURES = {
     "bucketflaky": _BUCKET,
     "bucketstack": _BUCKET,  # the stack is in another account
     "bucketlookup": _BUCKET,  # the stack's account cannot be read
+    "bucketwarn": _BUCKET,  # the account lookup succeeds with a warning on stderr
     # the sources stack's bucket name, failing in the storage stack
     "bucketname": _failed(
         "AccessLogsBucketCD784A59", f"coa-dev-sources-logs-{_ACCOUNT}", "AWS::S3::Bucket", "The bucket is not empty"
     ),
+    # the log bucket failed on an earlier run (an old event); something else fails now
+    "bucketpast": _failed("SomeRole", "role", "AWS::IAM::Role", "Internal failure"),
+    # buckettag*: the CDK auto-delete custom resource could not read its bucket's tags (denied, or
+    # none), with the bucket found among the stack's resources, missing, or ambiguous.
+    "buckettag": _tag_race("Failed to empty the bucket: GetBucketTagging AccessDenied", _STORAGE_LOGS_LIVE),
+    "buckettagset": _tag_race(_NO_TAG_SET, _STORAGE_LOGS_LIVE),
+    "buckettagnone": _tag_race("Failed to empty the bucket: GetBucketTagging AccessDenied"),
+    "buckettagtwo": _tag_race("Failed to empty the bucket: GetBucketTagging AccessDenied", *_TWO_LOGS_LIVE),
+    "buckettagsetnone": _tag_race(_NO_TAG_SET),
+    "buckettagsettwo": _tag_race(_NO_TAG_SET, *_TWO_LOGS_LIVE),
+    # a confirmed bucket S3 will not empty, and the closing report's own lookup warns or fails
+    "bucketreportwarn": _BUCKET,
+    "bucketreportfail": _BUCKET,
 }
+# The web stack's two refilled access-log buckets (web* scenarios); webname's second is not the stack's.
+_UI_LOGS_FAILURE = _failed("UiAccessLogsBucket1A2B3C4D", f"coa-dev-ui-logs-{_ACCOUNT}", "AWS::S3::Bucket", "not empty")
+_WEB_FAILURES = {
+    "webflaky": _UI_LOGS_FAILURE
+    + ","
+    + _failed("CfAccessLogsBucket5E6F7A8B", f"coa-dev-cf-logs-{_ACCOUNT}", "AWS::S3::Bucket", "not empty"),
+    "webname": _UI_LOGS_FAILURE
+    + ","
+    + _failed("CfAccessLogsBucket5E6F7A8B", _STORAGE_LOGS, "AWS::S3::Bucket", "not empty"),
+}
+_WEB_FAILURES["webdeny"] = _WEB_FAILURES["webflaky"]  # both confirmed; S3 refuses to empty the first
 _SUBNET = _failed("Subnet1", "subnet-1", "AWS::EC2::Subnet", "The subnet has dependencies and cannot be deleted.")
 _NAMESPACE = _failed("Ns", "ns-1", "AWS::ServiceDiscovery::PrivateDnsNamespace", "Namespace has services")
 _NETWORK_SG = _failed(
@@ -416,12 +468,11 @@ _FAKE_AWS = textwrap.dedent(
         for s in ${stacks:-}; do  # only the states --stack-status-filter asks for
           [[ "$a" == *" ${s#*:} "* ]] && printf '%s\t%s\n' "${s%%:*}" "${s#*:}"
         done ;;
-      *"describe-stack-events"*"coa-dev-storage"*)  # the refused bucket's own event, for the closing report
-        if [ "$S" = bucketname ]; then
-          echo '[{"LogicalResourceId":"AccessLogsBucketCD784A59",
-            "PhysicalResourceId":"coa-dev-sources-logs-123456789012",
-            "ResourceStatusReason":"The bucket you tried to delete is not empty"}]'
-        else echo "[]"; fi ;;
+      # Its DELETE_FAILED events, an earlier run's too. destroy.sh must not read them (the tests check
+      # it makes no such call); they are here for a report that went back to reading events.
+      *"describe-stack-events"*"coa-dev-storage"*)
+        if [ "$S" = bucketpast ]; then echo "[$FAKE_STORAGE_FAILURE,$FAKE_BUCKET_EVENT]"
+        else echo "[$FAKE_STORAGE_FAILURE]"; fi ;;
       *"describe-stack-events"*) echo "[]" ;;
       *"describe-stacks"*"-coa-connector"*)
         if [ "$S" = connretry ] && [ ! -f "$ST/conn-redeleted" ]; then echo DELETE_FAILED
@@ -450,6 +501,7 @@ _FAKE_AWS = textwrap.dedent(
         case "$S" in domainerror|domainmismatch) echo CREATE_COMPLETE ;; *) gone coa-dev-namespace ;; esac ;;
       *"describe-stacks"*"coa-dev-storage"*"StackId"*)  # the account the stack is in
         [ "$S" = bucketlookup ] && { echo "An error occurred (Throttling): Rate exceeded" >&2; exit 254; }
+        [ "$S" = bucketwarn ] && echo "Note: AWS CLI version 2.30.0 is available: see https://example.invalid/x" >&2
         acct=123456789012; [ "$S" = bucketstack ] && acct=999999999999
         echo "arn:aws:cloudformation:us-east-1:$acct:stack/coa-dev-storage/00000000-0000-0000-0000-000000000001" ;;
       *"describe-stacks"*"coa-dev-storage"*)
@@ -457,7 +509,20 @@ _FAKE_AWS = textwrap.dedent(
         [ "$S" = review ] && { echo REVIEW_IN_PROGRESS; exit 0; }
         if [ -f "$ST/storage-failed" ] && [ ! -f "$ST/storage-fixed" ]; then echo DELETE_FAILED; exit 0; fi
         gone coa-dev-storage ;;
-      *"list-stack-resources"*"coa-dev-storage"*) echo "{\"StackResourceSummaries\":[$FAKE_STORAGE_FAILURE]}" ;;
+      *"list-stack-resources"*"coa-dev-storage"*)  # bucketreport*: the closing report's lookup is the second
+        n=$(cat "$ST/storage-lists" 2>/dev/null || echo 0); echo $((n + 1)) > "$ST/storage-lists"
+        if [ "$S" = bucketreportfail ] && [ "$n" -ge 1 ]; then
+          echo "An error occurred (Throttling) when calling the ListStackResources operation: Rate exceeded" >&2
+          exit 254
+        fi
+        [ "$S" = bucketreportwarn ] && echo "Note: AWS CLI version 2.30.0 is available" >&2
+        echo "{\"StackResourceSummaries\":[$FAKE_STORAGE_FAILURE]}" ;;
+      *"describe-stacks"*"coa-dev-web"*"StackId"*)  # webflaky: the lookup for the second bucket is throttled
+        n=$(cat "$ST/web-lookups" 2>/dev/null || echo 0); echo $((n + 1)) > "$ST/web-lookups"
+        [ "$S" = webflaky ] && [ "$n" -ge 1 ] && { echo "An error occurred (Throttling): Rate exceeded" >&2; exit 254; }
+        echo "arn:aws:cloudformation:us-east-1:123456789012:stack/coa-dev-web/00000000-0000-0000-0000-000000000002" ;;
+      *"describe-stacks"*"coa-dev-web"*) [ -f "$ST/web-failed" ] && { echo DELETE_FAILED; exit 0; }; gone coa-dev-web ;;
+      *"list-stack-resources"*"coa-dev-web"*) echo "{\"StackResourceSummaries\":[$FAKE_WEB_FAILURES]}" ;;
       *"describe-stacks"*) gone other ;;
       *"list-stack-resources"*"coa-dev-mcp"*)
         if [ "$S" = retry ]; then
@@ -478,6 +543,7 @@ _FAKE_AWS = textwrap.dedent(
         echo "{\"StackResourceSummaries\":[$f]}" ;;
       *"list-stack-resources"*"coa-dev-network"*"ConnectorSG"*) [ "$S" = glue_nosg ] || echo sg-connector ;;
       *"list-stack-resources"*"coa-dev-network"*) printf 'AWS::EC2::VPC\tvpc-123\n' ;;
+      *"list-stack-resources"*) echo '{"StackResourceSummaries":[]}' ;;  # any other stack left
       *"delete-stack"*"coa-integ-aoss-inspect"*) touch "$ST/inspect-deleted" ;;
       *"delete-stack"*"-coa-connector"*)
         if [ -f "$ST/conn-deleted" ]; then touch "$ST/conn-redeleted"; else touch "$ST/conn-deleted"; fi ;;
@@ -485,7 +551,7 @@ _FAKE_AWS = textwrap.dedent(
         if [ "$S" = retry ] && [ ! -f "$ST/retain1" ]; then touch "$ST/retain1"; else touch "$ST/mcp-fixed"; fi ;;
       *"delete-stack"*"coa-dev-network"*)
         case "$S" in
-          clean|bucket|bucketflaky|rerun|rerundeleting|onefail|sgnotfound|imported|sibling|connretry|conninprogress|listfail|enideny|foreign)
+          clean|bucket|bucketflaky|bucketwarn|rerun|rerundeleting|onefail|sgnotfound|imported|sibling|connretry|conninprogress|listfail|enideny|foreign)
             touch "$ST/network-gone" ;;
           ownerlive|throttle|orphan|rerunsgfail|review|sgretry|otherenv|ourdomain|sgfailonce|connbusy)
             touch "$ST/network-gone" ;;
@@ -516,7 +582,8 @@ _FAKE_AWS = textwrap.dedent(
       *"s3api delete-objects"*)  # the batch comes in on stdin; a quiet delete with no errors prints nothing
         cat >> "$ST/deleted.log"
         n=$(cat "$ST/deletes" 2>/dev/null || echo 0); echo $((n + 1)) > "$ST/deletes"
-        if [ "$S" = bucketdeny ]; then echo '{"Errors":[{"Key":"a.log","VersionId":"v1","Code":"AccessDenied"}]}'
+        if [[ "$S" == bucketdeny || "$S" == bucketreport* || "$S" == webdeny ]]; then
+          echo '{"Errors":[{"Key":"a.log","VersionId":"v1","Code":"AccessDenied"}]}'
         elif [ "$S" = bucketflaky ] && [ "$n" -eq 0 ]; then
           echo '{"Errors":[{"Key":"a.log","VersionId":"v1","Code":"InternalError"}]}'
         else touch "$ST/versions-deleted" "$ST/storage-fixed"; fi ;;
@@ -531,20 +598,64 @@ _FAKE_PNPM = textwrap.dedent(
     r"""
     #!/usr/bin/env bash
     ST=$FAKE_STATE; echo "pnpm $* AWS_REGION=$AWS_REGION" >> "$ST/calls.log"; a="$*"
+    # The region the CDK CLI acts in: --region, then CDK_REGION (it reads CDK_<OPTION> as --<option>),
+    # then (not modelled) a "region" in cdk.json or ~/.cdk.json, then AWS_REGION.
+    if [[ "$a" == *"cdk ls"* || "$a" == *"cdk destroy"* ]]; then
+      if [[ "$a" == *"--region "* ]]; then r=$(echo "$a" | sed -E 's/.*--region ([^ ]+).*/\1/')
+      else r=${CDK_REGION:-$AWS_REGION}; fi
+      echo "$(echo "$a" | grep -oE 'cdk (ls|destroy)') $r" >> "$ST/cdk-regions.log"
+    fi
     if [[ "$a" == *"cdk ls"* ]]; then
       [ "$FAKE_SCENARIO" = synthfail ] && exit 1
+      # The CDK CLI's own account (a "profile" in ~/.cdk.json wins), checked as bin/app.ts checks it.
+      # "none": the CLI cannot read its credentials and passes on an exported CDK_DEFAULT_ACCOUNT.
+      if [ "${FAKE_CDK_ACCOUNT:-}" = none ]; then cdk_account=${CDK_DEFAULT_ACCOUNT:-}
+      else cdk_account=${FAKE_CDK_ACCOUNT:-123456789012}; fi
+      if [[ "$a" == *"--context destroy_expected_account="* ]]; then
+        expected=$(echo "$a" | sed -E 's/.*--context destroy_expected_account=([^ ]+).*/\1/')
+        if [ "$expected" != "$cdk_account" ]; then
+          echo "Error: destroy_expected_account is $expected, but the CDK CLI is on $cdk_account" >&2
+          exit 1
+        fi
+      fi
       out=$(echo "$a" | sed -E 's/.*--output ([^ ]+).*/\1/'); mkdir -p "$out"
-      printf '%s' '{"artifacts":{
-        "coa-dev-network":{"type":"aws:cloudformation:stack","environment":"aws://unknown-account/unknown-region"},
-        "coa-dev-mcp":{"type":"aws:cloudformation:stack","environment":"aws://unknown-account/unknown-region"},
-        "coa-dev-storage":{"type":"aws:cloudformation:stack","environment":"aws://unknown-account/unknown-region"}}}' \
-        > "$out/manifest.json"
+      # The prefix the app names its stacks with. The CDK CLI gives it the command line's resource_prefix,
+      # else the first one of the context of cdk.json, cdk.context.json and ~/.cdk.json (pnpm runs cdk in
+      # infra/); the app takes a null there, or none at all, as its default, coa.
+      if [[ "$a" == *"--context resource_prefix="* ]]; then
+        p=$(echo "$a" | sed -E 's/.*--context resource_prefix=([^ ]+).*/\1/')
+      else
+        p=$(python3 -I -c 'import json, os
+    def context(path, whole):
+        data = json.load(open(path, encoding="utf-8-sig")) if os.path.isfile(path) else {}
+        return data if whole else data.get("context", {})
+    home = os.path.expanduser("~/.cdk.json")
+    bags = [context("infra/cdk.json", False), context("infra/cdk.context.json", True), context(home, False)]
+    value = next((bag["resource_prefix"] for bag in bags if "resource_prefix" in bag), None)
+    print("coa" if value is None else value)')
+      fi
+      env_agnostic='"environment":"aws://unknown-account/unknown-region"'
+      stack() {
+        printf '"%s":{"type":"aws:cloudformation:stack",%s,"properties":{"stackName":"%s"}}' "$1" "$env_agnostic" "$2"
+      }
+      body=""
+      [ "${FAKE_NO_NETWORK:-}" = 1 ] || body="$(stack "$p-dev-network" "$p-dev-network")"
+      # FAKE_NETWORK_ONLY: an app that synthesizes nothing but the network stack
+      if [ "${FAKE_NETWORK_ONLY:-}" != 1 ]; then
+        body="$body${body:+,}$(stack "$p-dev-mcp" "$p-dev-mcp"),$(stack "$p-dev-storage" "$p-dev-storage")"
+      fi
+      # web* scenarios: the web stack, with its two access-log buckets
+      [[ "$FAKE_SCENARIO" == web* ]] && body="$body,$(stack "$p-dev-web" "$p-dev-web")"
+      # FAKE_EXTRA_STACKS: "<artifact id>=<stack name> ..." the app synthesizes too
+      for extra in ${FAKE_EXTRA_STACKS:-}; do body="$body,$(stack "${extra%%=*}" "${extra#*=}")"; done
+      printf '{"artifacts":{%s}}' "$body" > "$out/manifest.json"
       exit 0
     fi
     if [[ "$a" == *"cdk destroy"* ]]; then
-      [[ "$a" == *"coa-dev-network"* ]] && { echo "network must wait for step 8" >&2; exit 9; }
+      for w in $a; do [[ "$w" == *-network ]] && { echo "network must wait for step 8" >&2; exit 9; }; done
       case "$FAKE_SCENARIO" in
         bucket*) [ -f "$ST/storage-fixed" ] && exit 0; touch "$ST/storage-failed"; exit 1 ;;
+        web*) touch "$ST/web-failed"; exit 1 ;;
         clean|lambda|imported|netfail|netpinned|heldnetfail|sgnotfound|natleft|refused|enideny|foreign) exit 0 ;;
         listfail|sibling|connretry|conninprogress|onefail|ownerlive|throttle) exit 0 ;;
         orphan|rerunsgfail|review|sgretry|netsgpinned|lambdapinned|released|otherenv|ourdomain) exit 0 ;;
@@ -573,12 +684,52 @@ _FAKE_DATE = textwrap.dedent(
 ).lstrip()
 
 
-def _run(tmp_path: Path, scenario: str, **extra_env: str) -> tuple[int, str, str]:
+def _bashes() -> list:
+    """One bash on this host per version, macOS's 3.2 and a bash 5 among them where both are installed."""
+    found: dict[str, str] = {}
+    for candidate in (
+        "/bin/bash",
+        "/usr/bin/bash",
+        "/opt/homebrew/bin/bash",
+        "/usr/local/bin/bash",
+        shutil.which("bash"),
+    ):
+        if not candidate or not os.access(candidate, os.X_OK):
+            continue
+        try:  # one that does not run here (another CPU's binary) is skipped
+            probe = subprocess.run(
+                [candidate, "-c", 'echo "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"'],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if probe.returncode == 0 and probe.stdout.strip():
+            found.setdefault(probe.stdout.strip(), candidate)
+    return [pytest.param(path, id=f"bash {version}") for version, path in sorted(found.items())]
+
+
+# bash 4.1 and later pass on to children a name that is not an identifier (CDK-BUILD) without listing it in
+# compgen -e, while 3.2 lists it: the checks of the CDK names must hold on both.
+_BASHES = _bashes()
+
+
+def _run(
+    tmp_path: Path, scenario: str, repo: Path | None = None, bash: str = "bash", **extra_env: str
+) -> tuple[int, str, str]:
+    # A copy of the repo's scripts and infra/cdk.json: the script reads infra/cdk.context.json too, which git
+    # ignores, and a developer's own must not decide the result.
+    repo = repo or _repo_with(tmp_path)
     bin_dir = tmp_path / "bin"
     state = tmp_path / "state"  # kept between runs on one tmp_path: the second is a re-run
+    home = tmp_path / "home"
     bin_dir.mkdir(exist_ok=True)
     state.mkdir(exist_ok=True)
+    home.mkdir(exist_ok=True)
     (state / "calls.log").unlink(missing_ok=True)
+    (state / "cdk-regions.log").unlink(missing_ok=True)
     fakes = (
         ("aws", _FAKE_AWS),
         ("pnpm", _FAKE_PNPM),
@@ -589,29 +740,44 @@ def _run(tmp_path: Path, scenario: str, **extra_env: str) -> tuple[int, str, str
         path = bin_dir / name
         path.write_text(body)
         path.chmod(0o755)
+    # With the empty home below, a python3 shim (asdf, mise) on PATH may find no install: use this one.
+    if not (bin_dir / "python3").exists():
+        (bin_dir / "python3").symlink_to(sys.executable)
     # The caller's own deployment settings must not leak into the scenario.
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("SCL_", "AWS_", "CDK_"))}
+    # The script refuses every exported name that starts with CDK, as CDKTF_HOME or CDK8S_* do.
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("SCL_", "AWS_", "CDK"))}
     env.update(
         {
             "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            # An empty home: the script reads ~/.cdk.json, and the developer's own must not decide the result.
+            "HOME": str(home),
             "FAKE_SCENARIO": scenario,
             "FAKE_STATE": str(state),
             "FAKE_MCP_FAILURE": _MCP_FAILURES.get(scenario, ""),
             "FAKE_STORAGE_FAILURE": _STORAGE_FAILURES.get(scenario, ""),
+            "FAKE_BUCKET_EVENT": _BUCKET,
+            "FAKE_WEB_FAILURES": _WEB_FAILURES.get(scenario, ""),
             "FAKE_NETWORK_FAILURE": _NETWORK_FAILURES.get(scenario, _SUBNET),
             "FAKE_SG_FAILURE": _SG,
             "FAKE_NETWORK_SG_FAILURE": _NETWORK_SG,
             "FAKE_SIBLING_STATUS": "UPDATE_COMPLETE",
             "FAKE_RUNTIME_FAILURE": _RUNTIME,
+            # Knobs a scenario sets itself: one left exported in the shell must not change every run.
+            "FAKE_CDK_ACCOUNT": "",
+            "FAKE_EXTRA_STACKS": "",
+            "FAKE_NETWORK_ONLY": "",
+            "FAKE_NO_NETWORK": "",
             "SCL_DESTROY_YES": "1",
             "SCL_DESTROY_ACCOUNT": _ACCOUNT,
+            # Set, as most shells have it: with no region variable at all, destroy.sh reads the AWS CLI's
+            # config (aws configure get region, no API call) before its other checks.
             "AWS_REGION": "us-east-1",
             **extra_env,
         }
     )
     proc = subprocess.run(
-        ["bash", str(_SCRIPT), "dev"],
-        cwd=_REPO,
+        [bash, str(repo / "scripts" / "destroy.sh"), "dev"],
+        cwd=repo,
         env=env,
         stdin=subprocess.DEVNULL,  # no terminal: the run must not stop at the prompt
         capture_output=True,
@@ -635,12 +801,263 @@ def test_clean_teardown_deletes_network_last_and_exits_zero(tmp_path: Path) -> N
     assert "delete-security-group --group-id sg-mcp" in calls
 
 
-def test_cdk_destroys_the_app_synthesized_for_this_deployment(tmp_path: Path) -> None:
-    code, output, calls = _run(tmp_path, "clean", SCL_PREFIX="coa")
+def _repo_with(tmp_path: Path, cdk_json: object = ..., cdk_context_json: object = ..., home: object = ...) -> Path:
+    """A copy of the scripts destroy.sh runs and of infra/cdk.json, with resource_prefix set to these values
+    (None for a null) in the files the CDK CLI reads it from, ~/.cdk.json the one of _run's home. A file left
+    out does not have it, and cdk.context.json is then not there, as in a fresh checkout. Made again for a
+    second run on the same tmp_path."""
+    repo = tmp_path / "repo"
+    lib = _REPO / "scripts" / "lib"
+    shutil.copytree(lib, repo / "scripts" / "lib", ignore=shutil.ignore_patterns("__pycache__"), dirs_exist_ok=True)
+    shutil.copy2(_SCRIPT, repo / "scripts" / "destroy.sh")
+    config = json.loads((_REPO / "infra" / "cdk.json").read_text(encoding="utf-8"))
+    config["context"].pop("resource_prefix", None)
+    if cdk_json is not ...:
+        config["context"]["resource_prefix"] = cdk_json
+    (repo / "infra").mkdir(exist_ok=True)
+    (repo / "infra" / "cdk.json").write_text(json.dumps(config), encoding="utf-8")
+    if cdk_context_json is not ...:
+        (repo / "infra" / "cdk.context.json").write_text(
+            json.dumps({"resource_prefix": cdk_context_json}), encoding="utf-8"
+        )
+    if home is not ...:
+        _home_with_cdk_json(tmp_path, json.dumps({"context": {"resource_prefix": home}}))
+    return repo
+
+
+def _cdk_ls(calls: str) -> str:
+    """The run's one cdk ls call, with the arguments it passed."""
+    synths = [line for line in calls.splitlines() if " cdk ls " in line]
+    assert len(synths) == 1, calls
+    return synths[0]
+
+
+# The fake cdk ls on its own, run as destroy.sh runs it, in a repo copy. It names the stacks as the app
+# would, so a run that passed no resource_prefix would synthesize, and give cdk destroy, those of the
+# prefix these files hold, and the tests below would see it.
+@pytest.mark.parametrize(
+    ("config", "context", "prefix"),
+    [
+        pytest.param({}, [], "coa", id="the app's default"),
+        pytest.param({"home": "u"}, [], "u", id="~/.cdk.json"),
+        pytest.param({"cdk_context_json": "x", "home": "u"}, [], "x", id="cdk.context.json before ~/.cdk.json"),
+        pytest.param({"cdk_json": "j", "cdk_context_json": "x", "home": "u"}, [], "j", id="cdk.json before both"),
+        pytest.param({"cdk_json": None, "home": "u"}, [], "coa", id="a null in cdk.json, the app's default"),
+        pytest.param(
+            {"cdk_json": "j", "cdk_context_json": "x", "home": "u"},
+            ["--context", "resource_prefix=c"],
+            "c",
+            id="the command line before every file",
+        ),
+    ],
+)
+def test_the_fake_cdk_takes_the_prefix_as_the_cdk_cli_and_the_app_do(
+    tmp_path: Path, config: dict, context: list, prefix: str
+) -> None:
+    repo = _repo_with(tmp_path, **config)
+    fake, bin_dir, state = tmp_path / "pnpm", tmp_path / "bin", tmp_path / "state"
+    fake.write_text(_FAKE_PNPM)
+    bin_dir.mkdir()
+    state.mkdir()
+    (bin_dir / "python3").symlink_to(sys.executable)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("SCL_", "AWS_", "CDK", "FAKE_"))}
+    env.update(PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", HOME=str(tmp_path / "home"))
+    env.update(FAKE_STATE=str(state), FAKE_SCENARIO="clean", AWS_REGION="us-east-1")
+    # A relative --output, in the repo copy: the fake reads it up to a space, as tmp_path may hold one.
+    args = ["--filter", "coa-infra", "exec", "cdk", "ls", "--context", "env=dev", *context, "--output", "out"]
+    subprocess.run(["bash", str(fake), *args], cwd=repo, env=env, check=True, timeout=60)
+    artifacts = json.loads((repo / "out" / "manifest.json").read_text())["artifacts"].values()
+    names = {a["properties"]["stackName"] for a in artifacts}
+    assert names == {f"{prefix}-dev-network", f"{prefix}-dev-mcp", f"{prefix}-dev-storage"}
+
+
+@pytest.mark.parametrize(
+    "scl_prefix", [pytest.param({}, id="without SCL_PREFIX"), pytest.param({"SCL_PREFIX": "coa"}, id="SCL_PREFIX=coa")]
+)
+def test_cdk_destroys_the_app_synthesized_for_this_deployment(tmp_path: Path, scl_prefix: dict) -> None:
+    code, output, calls = _run(tmp_path, "clean", **scl_prefix)
     assert code == 0, output
-    synth = re.search(r"cdk ls --context env=dev --context resource_prefix=coa --output (\S+)", calls)
+    synth = re.search(
+        r"cdk ls --context env=dev --context resource_prefix=coa "
+        r"--context destroy_expected_account=123456789012 --output (\S+)",
+        _cdk_ls(calls),
+    )
     assert synth, calls
     assert f"--app {synth.group(1)} --force" in calls
+
+
+# The files the CDK CLI reads a resource_prefix from, by _repo_with's names.
+_CONFIG_FILES = ["home", "cdk_json", "cdk_context_json"]
+
+
+# Why each verdict stops the run, as the message gives it.
+_STOP_REASONS = {
+    "differs": "which a make deploy-dev without SCL_PREFIX gives the app as its prefix.",
+    "not_a_string": "which is not a string.",
+    "control_character": "which holds a tab, line break or other control character.",
+}
+
+
+@pytest.mark.parametrize(
+    ("config", "shown", "path", "reason"),
+    [
+        pytest.param({"home": "foo"}, '"foo"', "/.cdk.json", "differs", id="~/.cdk.json"),
+        pytest.param({"cdk_json": "foo"}, '"foo"', "/infra/cdk.json", "differs", id="infra/cdk.json"),
+        pytest.param(
+            {"cdk_context_json": "foo"}, '"foo"', "/infra/cdk.context.json", "differs", id="infra/cdk.context.json"
+        ),
+        # The value that wins, which the CDK CLI gave the app.
+        pytest.param(
+            {"cdk_json": "foo", "home": "coa"},
+            '"foo"',
+            "/infra/cdk.json",
+            "differs",
+            id="cdk.json's foo over ~/.cdk.json's coa",
+        ),
+        pytest.param(
+            {"cdk_context_json": "foo", "home": "coa"},
+            '"foo"',
+            "/infra/cdk.context.json",
+            "differs",
+            id="cdk.context.json's foo over ~/.cdk.json's coa",
+        ),
+        pytest.param(
+            {"cdk_json": "foo", "cdk_context_json": "coa"},
+            '"foo"',
+            "/infra/cdk.json",
+            "differs",
+            id="cdk.json's foo over cdk.context.json's coa",
+        ),
+        pytest.param({"home": ""}, '""', "/.cdk.json", "differs", id="an empty value, not coa"),
+        # The whole value counts, not its first line: coa there is not this deployment's prefix.
+        pytest.param(
+            {"home": "coa\nfoo"}, '"coa\\nfoo"', "/.cdk.json", "control_character", id="coa, then a line break"
+        ),
+        pytest.param({"cdk_json": "coa\tfoo"}, '"coa\\tfoo"', "/infra/cdk.json", "control_character", id="a tab"),
+        # Not the default whatever it prints as, as the app would not name a stack with it as coa.
+        pytest.param({"home": True}, "true", "/.cdk.json", "not_a_string", id="a boolean"),
+        pytest.param({"cdk_json": ["coa"]}, '["coa"]', "/infra/cdk.json", "not_a_string", id="a list"),
+    ],
+)
+@pytest.mark.parametrize("scl_prefix", [pytest.param({}, id="unset"), pytest.param({"SCL_PREFIX": ""}, id="empty")])
+def test_without_scl_prefix_another_resource_prefix_in_the_cdk_config_stops_the_run(
+    tmp_path: Path, config: dict, shown: str, path: str, reason: str, scl_prefix: dict
+) -> None:
+    # make deploy-dev without SCL_PREFIX, or with an empty one, named its stacks with the resource_prefix the
+    # CDK CLI read from these files: coa-dev may not be the deployment meant. The run stops before it asks STS
+    # for the account, the value shown as its JSON.
+    code, output, calls = _run(tmp_path, "clean", repo=_repo_with(tmp_path, **config), **scl_prefix)
+    assert code == 1, output
+    said = re.escape(f"the CDK config sets resource_prefix {shown} (") + ".+?" + re.escape(f"{path}), ")
+    assert re.search(said + re.escape(_STOP_REASONS[reason]), _flat(output)), output
+    # Not a prefix to run with: which deployment was meant is for the operator to check.
+    assert "Check which prefix the deployment you mean to tear down was made with" in _flat(output), output
+    assert "SCL_PREFIX=" not in output
+    assert calls == "", calls
+
+
+def test_the_value_stays_one_line_where_echo_reads_backslashes(tmp_path: Path) -> None:
+    # bash in POSIX mode (macOS's /bin/bash 3.2) or with xpg_echo (bash 4.1 on) turns \n in echo's argument
+    # into a line break: the JSON of the value must reach the terminal as it is.
+    repo = _repo_with(tmp_path, home="coa\nfoo")
+    code, output, calls = _run(tmp_path, "clean", repo=repo, POSIXLY_CORRECT="1", BASHOPTS="xpg_echo")
+    assert code == 1, output
+    assert '  "coa\\nfoo" (' in output, output
+    assert calls == "", calls
+
+
+def test_a_verdict_the_script_does_not_know_stops_the_run(tmp_path: Path) -> None:
+    repo = _repo_with(tmp_path)
+    (repo / "scripts" / "lib" / "teardown_failures.py").write_text('import sys\nsys.stdout.write("bogus\\t\\t\\n")\n')
+    code, output, calls = _run(tmp_path, "clean", repo=repo)
+    assert code == 1, output
+    assert "gave no known verdict ('bogus')" in _flat(output), output
+    assert calls == "", calls
+
+
+def test_a_cdk_config_file_that_cannot_be_read_is_named(tmp_path: Path) -> None:
+    # The region check reads infra/cdk.json and ~/.cdk.json first, so this check is the first to read
+    # infra/cdk.context.json.
+    repo = _repo_with(tmp_path)
+    (repo / "infra" / "cdk.context.json").write_text("{", encoding="utf-8")
+    code, output, calls = _run(tmp_path, "clean", repo=repo)
+    assert code == 1, output
+    assert f"{repo}/infra/cdk.context.json: Expecting property name" in output, output
+    assert calls == "", calls
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        pytest.param({"cdk_json": "coa", "home": "foo"}, id="cdk.json's coa over ~/.cdk.json's foo"),
+        pytest.param({"cdk_context_json": "coa", "home": "foo"}, id="cdk.context.json's coa over ~/.cdk.json's foo"),
+        pytest.param({"cdk_json": "coa", "cdk_context_json": "foo"}, id="cdk.json's coa over cdk.context.json's foo"),
+        pytest.param({"cdk_json": None, "home": "foo"}, id="a null in cdk.json, which the app takes as coa"),
+    ],
+)
+def test_without_scl_prefix_a_resource_prefix_the_cdk_cli_does_not_take_stops_nothing(
+    tmp_path: Path, config: dict
+) -> None:
+    # The deploy got the one value the CDK CLI gives the app, coa here: the foo of a file after it named nothing.
+    code, output, calls = _run(tmp_path, "clean", repo=_repo_with(tmp_path, **config))
+    assert code == 0, output
+    assert " --context resource_prefix=coa " in _cdk_ls(calls), calls
+    assert "cdk destroy coa-dev-mcp coa-dev-storage --exclusively" in calls, calls
+
+
+@pytest.mark.parametrize("config", _CONFIG_FILES)
+@pytest.mark.parametrize(("scl_prefix", "in_file"), [("foo", "bar"), ("bar", "foo")])
+def test_an_scl_prefix_wins_over_the_cdk_config_as_for_the_deploy(
+    tmp_path: Path, scl_prefix: str, in_file: str, config: str
+) -> None:
+    # make deploy-dev passes SCL_PREFIX on the command line, which wins over any file's resource_prefix.
+    code, output, calls = _run(tmp_path, "clean", repo=_repo_with(tmp_path, **{config: in_file}), SCL_PREFIX=scl_prefix)
+    assert code == 0, output
+    assert f" --context resource_prefix={scl_prefix} " in _cdk_ls(calls), calls
+    assert f"cdk destroy {scl_prefix}-dev-mcp {scl_prefix}-dev-storage --exclusively" in calls, calls
+    assert f"{in_file}-dev" not in calls, calls
+
+
+def test_scl_prefix_goes_to_cdk_as_resource_prefix(tmp_path: Path) -> None:
+    code, output, calls = _run(tmp_path, "clean", SCL_PREFIX="foo")
+    assert code == 0, output
+    assert " --context resource_prefix=foo " in _cdk_ls(calls), calls
+    assert "cdk destroy foo-dev-mcp foo-dev-storage --exclusively" in calls, calls
+
+
+@pytest.mark.parametrize("config", _CONFIG_FILES)
+def test_the_same_resource_prefix_in_the_cdk_config_runs_as_usual(tmp_path: Path, config: str) -> None:
+    code, output, calls = _run(tmp_path, "clean", repo=_repo_with(tmp_path, **{config: "coa"}))
+    assert code == 0, output
+    assert " --context resource_prefix=coa " in _cdk_ls(calls), calls
+    assert "cdk destroy coa-dev-mcp coa-dev-storage --exclusively" in calls, calls
+
+
+def _changes_nothing(calls: str) -> bool:
+    """Only the credentials' account and the synth: no call that changes anything."""
+    return all(line.startswith("aws sts get-caller-identity") or " cdk ls " in line for line in calls.splitlines())
+
+
+@pytest.mark.parametrize(
+    "stacks",
+    [
+        pytest.param({"FAKE_EXTRA_STACKS": "foo-dev-storage=foo-dev-storage"}, id="another prefix"),
+        pytest.param({"FAKE_EXTRA_STACKS": "coa-dev2-storage=coa-dev2-storage"}, id="a similar prefix"),
+        pytest.param({"FAKE_EXTRA_STACKS": "coa-devnetwork=coa-devnetwork"}, id="the prefix without its hyphen"),
+        pytest.param({"FAKE_EXTRA_STACKS": "coa-dev-cache=foo-dev-cache"}, id="an artifact id not its stack's name"),
+        pytest.param({"FAKE_EXTRA_STACKS": "coa-dev-cache=coa-dev-cache2"}, id="an artifact id other than its name"),
+        pytest.param(
+            {"FAKE_EXTRA_STACKS": "coa-dev-network2=coa-dev-network"}, id="a network stack under another artifact id"
+        ),
+        pytest.param({"FAKE_NETWORK_ONLY": "1"}, id="nothing but the network stack"),
+        pytest.param({"FAKE_NO_NETWORK": "1"}, id="no network stack"),
+    ],
+)
+def test_a_synth_that_is_not_exactly_this_deployment_changes_nothing(tmp_path: Path, stacks: dict) -> None:
+    code, output, calls = _run(tmp_path, "clean", **stacks)
+    assert code == 1, output
+    assert "is not exactly this deployment's" in _flat(output), output
+    assert _changes_nothing(calls), calls
 
 
 def test_cdk_runs_in_the_region_the_script_resolved(tmp_path: Path) -> None:
@@ -649,6 +1066,294 @@ def test_cdk_runs_in_the_region_the_script_resolved(tmp_path: Path) -> None:
     cdk_calls = [line for line in calls.splitlines() if line.startswith("pnpm ")]
     assert cdk_calls, calls
     assert all(line.endswith("AWS_REGION=eu-west-1") for line in cdk_calls), cdk_calls
+
+
+def _home_with_cdk_json(tmp_path: Path, text: str) -> str:
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    (home / ".cdk.json").write_text(text, encoding="utf-8")
+    return str(home)
+
+
+@pytest.mark.parametrize(
+    ("region", "code", "said"),
+    [
+        pytest.param("us-east-1", 0, "", id="the resolved region"),
+        pytest.param("eu-west-1", 1, "sets region eu-west-1 but the region resolves to", id="another region"),
+    ],
+)
+def test_a_cdk_json_with_a_byte_order_mark_is_read_as_the_cdk_cli_reads_it(
+    tmp_path: Path, region: str, code: int, said: str
+) -> None:
+    home = _home_with_cdk_json(tmp_path, "\ufeff" + json.dumps({"region": region}))
+    got, output, _ = _run(tmp_path, "clean", HOME=home)
+    assert got == code and said in output, output
+
+
+def test_a_cdk_json_in_the_same_region_runs_both_cdk_commands_there(tmp_path: Path) -> None:
+    # A stack without an env goes to the CDK CLI's region: both commands get the resolved one.
+    code, output, _ = _run(tmp_path, "clean", HOME=_home_with_cdk_json(tmp_path, '{"region": "us-east-1"}'))
+    assert code == 0, output
+    regions = (tmp_path / "state" / "cdk-regions.log").read_text().splitlines()
+    assert regions == ["cdk ls us-east-1", "cdk destroy us-east-1"], regions
+
+
+@pytest.mark.parametrize(
+    ("text", "error"),
+    [
+        pytest.param('{"region": "eu-west-1"}', "sets region eu-west-1 but the region resolves to", id="another"),
+        pytest.param('{"region": 7}', "sets region 7 but the region resolves to us-east-1", id="not a string"),
+        pytest.param("{", "could not read", id="not JSON"),
+    ],
+)
+def test_a_cdk_json_region_the_run_did_not_resolve_stops_it(tmp_path: Path, text: str, error: str) -> None:
+    # The CDK CLI takes it before AWS_REGION: the deployment it made may be in that region, not this one.
+    code, output, calls = _run(tmp_path, "clean", HOME=_home_with_cdk_json(tmp_path, text))
+    assert code == 1, output
+    assert error in output
+    assert calls == "", calls
+
+
+# yargs .env("CDK") reads every exported name that starts with CDK as an option, camelCased.
+@pytest.mark.parametrize(
+    "variable",
+    # CDK_HOME too: the CDK CLI takes the account from the cache under it without asking STS.
+    [
+        "CDK_APP",
+        "CDKAPP",
+        "CDK_A",
+        "CDK_PROFILE",
+        "CDK_PLUGIN",
+        "CDK_ALL",
+        "CDK_All",
+        "CDK_REGION",
+        "CDK_ROLE_ARN",
+        "CDK_HOME",
+    ],
+)
+@pytest.mark.parametrize("value", ["x", ""])
+@pytest.mark.parametrize("bash", _BASHES)
+def test_a_cdk_variable_stops_the_run(tmp_path: Path, variable: str, value: str, bash: str) -> None:
+    # Another app, region or credentials, or every stack: none of these is the run the operator approved.
+    code, output, calls = _run(tmp_path, "clean", bash=bash, **{variable: value})
+    assert code == 1, output
+    assert f"ERROR: {variable} is set" in output
+    assert calls == "", calls
+
+
+@pytest.mark.parametrize("bash", _BASHES)
+@pytest.mark.parametrize(
+    ("name", "shown"),
+    [
+        pytest.param("CDK-BUILD", "CDK-BUILD", id="CDK-BUILD"),
+        pytest.param("CDK.ROLE.ARN", "CDK.ROLE.ARN", id="CDK.ROLE.ARN"),
+        # One line of the message still, and what the name is: the name as its JSON.
+        pytest.param("CDK\nX", '"CDK\\nX"', id="a line break in the name"),
+        pytest.param("CDK_DOCKER ", '"CDK_DOCKER "', id="an allowed name and a space"),
+    ],
+)
+def test_a_cdk_name_that_is_not_an_identifier_stops_the_run(tmp_path: Path, bash: str, name: str, shown: str) -> None:
+    # The CDK CLI reads it as one of its options (CDK-BUILD as --build), and bash 4.1 and later pass it on to
+    # the CDK CLI without listing it in compgen -e: stopped before any AWS API call or CDK run, on every bash.
+    code, output, calls = _run(tmp_path, "clean", bash=bash, **{name: "x"})
+    assert code == 1, output
+    assert f"ERROR: {shown} is set" in output
+    assert calls == "", calls
+
+
+@pytest.mark.parametrize("bash", _BASHES)
+def test_cdk_home_is_refused_for_what_the_cdk_cli_does_with_it(tmp_path: Path, bash: str) -> None:
+    # Not an option: the CDK CLI keeps its account cache under it.
+    code, output, calls = _run(tmp_path, "clean", bash=bash, CDK_HOME=str(tmp_path / "cdk-home"))
+    assert code == 1 and calls == "", output
+    assert "the CDK CLI takes the account from the cache under it without asking STS" in _flat(output), output
+
+
+@pytest.mark.parametrize("bash", _BASHES)
+@pytest.mark.parametrize(
+    "body",
+    [
+        # A shim, as pyenv's and asdf's are: it runs the interpreter with all it got.
+        pytest.param(f'exec "{sys.executable}" "$@"', id="a shim"),
+        # A wrapper that hands the interpreter less than the CDK CLI gets: harmless here.
+        pytest.param(f'exec env -u CDK-X "{sys.executable}" "$@"', id="a wrapper that drops a name"),
+    ],
+)
+def test_a_script_in_front_of_python3_hides_no_name_from_the_check(tmp_path: Path, bash: str, body: str) -> None:
+    # The check asks the python3 on PATH which interpreter it runs, and runs that one directly: what stands in
+    # front of it cannot hand the check another environment than bash hands the CDK CLI.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "python3").write_text(f"#!/bin/sh\n{body}\n")
+    (bin_dir / "python3").chmod(0o755)
+    code, output, calls = _run(tmp_path, "clean", bash=bash, **{"CDK-X": "x"})
+    assert code == 1, output
+    assert "ERROR: CDK-X is set" in output
+    assert calls == "", calls
+
+
+@pytest.mark.parametrize("bash", _BASHES)
+def test_a_python3_shim_in_front_of_the_interpreter_runs_as_usual(tmp_path: Path, bash: str) -> None:
+    # pyenv's and asdf's shims, the workshop image's python3 among them, are scripts that run the interpreter.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "python3").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+    (bin_dir / "python3").chmod(0o755)
+    code, output, _ = _run(tmp_path, "clean", bash=bash)
+    assert code == 0, output
+
+
+@pytest.mark.parametrize("bash", _BASHES)
+def test_a_python3_shell_function_does_not_stand_for_the_python3_on_path(tmp_path: Path, bash: str) -> None:
+    # export -f python3, or a BASH_ENV, defines a function bash would run for the name: the check takes the
+    # python3 file on PATH, as the CDK CLI's own shell does not see the function. This one runs the interpreter
+    # for the script's own python3 calls, but names one that is not there when asked which it runs: had the
+    # check asked the function, the run would stop there.
+    function = (
+        '() { case "$*" in *sys.executable*) echo /nonexistent/python3-of-a-function; return 0 ;; esac\n'
+        f'"{sys.executable}" "$@"\n'
+        "}"
+    )
+    code, output, _ = _run(tmp_path, "clean", bash=bash, **{"BASH_FUNC_python3%%": function})
+    assert code == 0, output
+    assert "is not an executable file" not in _flat(output), output
+
+
+def test_an_interpreter_python3_names_that_is_not_an_executable_stops_the_run(tmp_path: Path) -> None:
+    # A python3 that names itself, a script, as its interpreter: there is nothing to run directly.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "python3").write_text('#!/bin/sh\necho "$0"\n')
+    (bin_dir / "python3").chmod(0o755)
+    code, output, calls = _run(tmp_path, "clean")
+    assert code == 1, output
+    assert "is not an executable file" in _flat(output), output
+    assert calls == "", calls
+
+
+def test_a_check_of_the_cdk_names_that_cannot_run_stops_the_run(tmp_path: Path) -> None:
+    # An executable python3 that fails: nothing tells which names the CDK CLI would get, so nothing is called.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    false = shutil.which("false")
+    assert false, "precondition: false on PATH"
+    (bin_dir / "python3").symlink_to(false)
+    code, output, calls = _run(tmp_path, "clean")
+    assert code == 1, output
+    assert "did not say which interpreter it runs" in _flat(output), output
+    assert "could not check the names in the environment that start with CDK" in _flat(output), output
+    assert "is not an executable file" not in _flat(output), output
+    assert calls == "", calls
+
+
+# A native program that runs no check: it prints what FAKE_CHECK_OUTPUT holds and exits 0. Built with the
+# host's C compiler, once per worker: required under CI, else a skip.
+_STAND_IN_C = """\
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(void) {
+  const char *text = getenv("FAKE_CHECK_OUTPUT");
+  if (text != NULL) fputs(text, stdout);
+  return 0;
+}
+"""
+
+
+@pytest.fixture(scope="session")
+def stand_in(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    compiler = next((c for c in ("cc", "gcc", "clang") if shutil.which(c)), None)
+    # macOS's /usr/bin/cc without the Command Line Tools only asks to install them.
+    if sys.platform == "darwin" and subprocess.run(["xcode-select", "-p"], capture_output=True, check=False).returncode:
+        compiler = None
+    built = None
+    if compiler is not None:
+        work = tmp_path_factory.mktemp("stand-in")
+        (work / "stand-in.c").write_text(_STAND_IN_C)
+        built = subprocess.run(
+            [compiler, "-o", str(work / "stand-in"), str(work / "stand-in.c")],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+        if built.returncode == 0:
+            return work / "stand-in"
+    reason = (
+        f"the C compiler could not build the stand-in: {built.stderr.strip()[:200]}"
+        if built is not None
+        else "no C compiler on this host to build a native stand-in for the interpreter"
+    )
+    if os.environ.get("CI"):
+        pytest.fail(f"{reason}; the CI test images have gcc")
+    pytest.skip(reason)
+
+
+@pytest.mark.parametrize("bash", _BASHES)
+@pytest.mark.parametrize(
+    ("interpreter", "printed", "said"),
+    [
+        pytest.param("true", "", "did not report that it finished", id="no output and status 0 (true)"),
+        pytest.param("echo", "", "did not report that it finished", id="several lines (echo)"),
+        pytest.param(
+            "stand-in", "pass " + "0" * 32, "did not report that it finished", id="the pass line of another run"
+        ),
+        pytest.param("stand-in", "pass", "did not report that it finished", id="a line of another shape"),
+        pytest.param(
+            "stand-in",
+            "CDK_SAMPLE\nCDK_OTHER",
+            "did not report that it finished",
+            id="several lines that start with CDK",
+        ),
+        pytest.param("false", "", "ended with status 1", id="status 1 (false)"),
+    ],
+)
+def test_an_interpreter_that_reports_no_finished_check_stops_the_run(
+    tmp_path: Path, bash: str, interpreter: str, printed: str, said: str, request: pytest.FixtureRequest
+) -> None:
+    # python3 names an executable file, so the check runs it, but what it prints is not the line the check
+    # prints once it has gone through every name, or it fails: nothing counts as checked, and nothing is called.
+    if interpreter == "stand-in":
+        path = str(request.getfixturevalue("stand_in"))
+    else:
+        found = shutil.which(interpreter)
+        if found is None:
+            pytest.skip(f"no {interpreter} on PATH")
+        path = found
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "python3").write_text(
+        f'#!/bin/sh\ncase "$*" in *sys.executable*) echo "{path}"; exit 0 ;; esac\nexec "{sys.executable}" "$@"\n'
+    )
+    (bin_dir / "python3").chmod(0o755)
+    code, output, calls = _run(tmp_path, "clean", bash=bash, FAKE_CHECK_OUTPUT=printed)
+    assert code == 1, output
+    assert said in _flat(output), output
+    assert "could not check the names in the environment that start with CDK" in _flat(output), output
+    assert calls == "", calls
+
+
+def test_the_cdk_name_check_without_python3_on_path_says_so(tmp_path: Path) -> None:
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    lib = _REPO / "scripts" / "lib" / "cdk-env-names.sh"
+    proc = subprocess.run(
+        ["/bin/bash", "-c", f'source "{lib}"; coa_cdk_env_refused'],
+        env={"PATH": str(empty)},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 1, proc.stderr
+    assert "python3 is not on PATH" in proc.stderr
+
+
+@pytest.mark.parametrize("bash", _BASHES)
+@pytest.mark.parametrize("variable", ["CDK_DOCKER", "CDK_DISABLE_VERSION_CHECK", "CDK_DISABLE_CLI_TELEMETRY"])
+def test_a_cdk_variable_that_changes_no_target_passes(tmp_path: Path, variable: str, bash: str) -> None:
+    code, output, _ = _run(tmp_path, "clean", bash=bash, **{variable: "1"})
+    assert code == 0, output
 
 
 def test_pointers_to_another_envs_runtimes_and_domain_are_left_alone(tmp_path: Path) -> None:
@@ -684,6 +1389,26 @@ def test_a_failing_synth_stops_the_run_before_anything_is_deleted(tmp_path: Path
     assert code == 1, output
     assert "cdk synth failed" in output
     assert "delete-agent-runtime" not in calls
+
+
+def test_a_cdk_cli_on_another_account_stops_the_run_before_anything_is_deleted(tmp_path: Path) -> None:
+    # The operator approved 123456789012 (what the AWS CLI sees); a CDK profile points cdk at another account.
+    code, output, calls = _run(tmp_path, "clean", FAKE_CDK_ACCOUNT="999999999999")
+    assert code == 1, output
+    assert "cdk synth failed" in output
+    lines = calls.splitlines()
+    assert lines[0].startswith("aws sts get-caller-identity"), calls
+    assert len(lines) == 2 and "cdk ls --context env=dev" in lines[1], calls
+    assert "--context destroy_expected_account=123456789012" in lines[1]
+
+
+def test_an_exported_cdk_account_does_not_stand_in_for_the_cdk_clis_own(tmp_path: Path) -> None:
+    # The shell exports the approved account; the CDK CLI cannot read its own credentials.
+    code, output, calls = _run(tmp_path, "clean", FAKE_CDK_ACCOUNT="none", CDK_DEFAULT_ACCOUNT=_ACCOUNT)
+    assert code == 1, output
+    assert "cdk synth failed" in output
+    lines = calls.splitlines()
+    assert len(lines) == 2 and "cdk ls" in lines[1], calls
 
 
 def test_a_failed_runtime_group_lookup_in_step_1_is_looked_up_again(tmp_path: Path) -> None:
@@ -1596,7 +2321,31 @@ def test_a_bucket_it_refused_gets_no_manual_fix_in_the_report(tmp_path: Path) ->
     code, output, _ = _run(tmp_path, "bucketname")
     assert code == 1, output
     assert f"NOT EMPTIED: coa-dev-storage/AccessLogsBucketCD784A59 — coa-dev-sources-logs-{_ACCOUNT}" in output
-    assert "delete-objects --bucket coa-dev-sources-logs" not in output
+    assert _s3_commands(output) == []
+
+
+@pytest.mark.parametrize(
+    ("scenario", "refusal"),
+    [
+        pytest.param(
+            "webflaky", f"not emptying coa-dev-cf-logs-{_ACCOUNT}: could not read", id="the second lookup fails"
+        ),
+        pytest.param("webname", f"not emptying {_STORAGE_LOGS}: not one of", id="the second is not the stack's"),
+    ],
+)
+def test_one_refused_bucket_leaves_the_other_unemptied_too(tmp_path: Path, scenario: str, refusal: str) -> None:
+    # The web stack owns two access-log buckets; every one is checked before any is emptied.
+    code, output, calls = _run(tmp_path, scenario)
+    assert code == 1, output
+    assert refusal in output
+    assert "s3api" not in calls
+
+
+def test_a_warning_from_the_stack_lookup_does_not_refuse_the_stacks_bucket(tmp_path: Path) -> None:
+    code, output, calls = _run(tmp_path, "bucketwarn")
+    assert code == 0, output
+    assert calls.count(f"s3api delete-objects --bucket {_STORAGE_LOGS}") == 1
+    assert "not emptying" not in output
 
 
 def test_an_unreadable_stack_account_is_reported_as_a_lookup_failure(tmp_path: Path) -> None:
@@ -1606,8 +2355,311 @@ def test_an_unreadable_stack_account_is_reported_as_a_lookup_failure(tmp_path: P
     assert "s3api" not in calls
 
 
+def _s3_commands(output: str) -> list[str]:
+    """The printed lines of an S3 command for the operator to run, continuation lines included."""
+    command = re.compile(r"\baws s3(api)? |--expected-bucket-owner|--delete |--tagging |--query '\{Objects|^\s*\(b=")
+    return [line for line in output.splitlines() if command.search(line)]
+
+
+_UNCONFIRMED = f"NOT EMPTIED: coa-dev-storage/AccessLogsBucketCD784A59 — {_STORAGE_LOGS}"
+
+
+# Emptying a bucket, by the script or by hand, deletes every old version for good: both need a
+# resource failing now, the stack's own bucket name, the stack's account confirmed, and no prod.
+@pytest.mark.parametrize(
+    ("scenario", "notice"),
+    [
+        pytest.param("bucketlookup", _UNCONFIRMED, id="the stack's account could not be read"),
+        pytest.param("bucketstack", _UNCONFIRMED, id="the stack is in another account"),
+        pytest.param("bucketpast", None, id="only an earlier DELETE_FAILED event"),
+        pytest.param(
+            "bucketname",
+            f"NOT EMPTIED: coa-dev-storage/AccessLogsBucketCD784A59 — coa-dev-sources-logs-{_ACCOUNT}",
+            id="another stack's bucket name",
+        ),
+        pytest.param(
+            "webname", f"NOT EMPTIED: coa-dev-web/CfAccessLogsBucket5E6F7A8B — {_STORAGE_LOGS}", id="web: one foreign"
+        ),
+        pytest.param(
+            "webflaky",
+            f"NOT EMPTIED: coa-dev-web/CfAccessLogsBucket5E6F7A8B — coa-dev-cf-logs-{_ACCOUNT}",
+            id="web: the second lookup fails",
+        ),
+    ],
+)
+def test_an_unconfirmed_bucket_is_not_emptied_and_gets_no_command(
+    tmp_path: Path, scenario: str, notice: str | None
+) -> None:
+    code, output, calls = _run(tmp_path, scenario)
+    assert code == 1, output
+    assert "s3api" not in calls
+    assert _s3_commands(output) == []
+    # The report reads what fails now, never a stack's events (the fake still has an earlier
+    # run's event for bucketpast, which a report reading events would turn into a notice).
+    assert "describe-stack-events" not in calls
+    if notice:
+        assert notice in output
+        assert "Check by hand" in output
+    else:
+        assert "NOT EMPTIED" not in output
+
+
+def test_a_bucket_confirmed_all_four_ways_is_emptied_and_gets_the_command(tmp_path: Path) -> None:
+    code, output, calls = _run(tmp_path, "bucketdeny")  # S3 keeps refusing one version
+    assert code == 1, output
+    assert calls.count(f"s3api delete-objects --bucket {_STORAGE_LOGS}") == 3
+    commands = "\n".join(_s3_commands(output))
+    assert f"(b={_STORAGE_LOGS} r=us-east-1 a={_ACCOUNT} prev=" in commands
+    for call in ("list-object-versions", "delete-objects"):
+        assert f'aws s3api {call} --bucket "$b" --region "$r" --expected-bucket-owner "$a"' in commands
+    assert "NOT EMPTIED" not in output
+
+
+def test_every_confirmed_bucket_gets_the_command_when_emptying_one_fails(tmp_path: Path) -> None:
+    code, output, calls = _run(tmp_path, "webdeny")  # both web buckets confirmed; ui-logs will not empty
+    assert code == 1, output
+    assert calls.count(f"s3api delete-objects --bucket coa-dev-ui-logs-{_ACCOUNT}") == 3
+    commands = "\n".join(_s3_commands(output))
+    for bucket in (f"coa-dev-ui-logs-{_ACCOUNT}", f"coa-dev-cf-logs-{_ACCOUNT}"):
+        assert f"(b={bucket} r=us-east-1 a={_ACCOUNT} prev=" in commands
+    assert "NOT EMPTIED" not in output
+
+
+# Re-tagging replaces every tag on the bucket and lets the next delete empty it, staging buckets
+# and prod ones included: a tag race gets what to check, never a write command. Nothing in the
+# report confirms the bucket may be emptied, and the reason is what the custom resource saw then,
+# not the tags now, so no case is told to put the tag back either.
+_DENIED = "Reading the bucket's tags was denied"
+_UNTAGGED = "The custom resource found no tags on the bucket when it ran"
+_UNKNOWN_BUCKET = "Bucket: could not tell from the stack's resources which bucket it is."
+_FIND_THE_BUCKET = "The custom resource's BucketName in the stack's template is a Ref to its bucket's logical id"
+_CHECK_BY_HAND = "Before changing anything, read the bucket's owner account and its tags now."
+_SAME_FAILURE = "While it has no tags, running this script again fails the same way."
+# A denied read can be the policy race, which a re-run may get past; a bucket without tags cannot.
+_NO_TAGS_CLOSING = (
+    "A NoSuchTagSet above fails the same way on a re-run while the bucket has no tags; "
+    "for anything else, re-run this script"
+)
+_RETAG_ANYWHERE = ("put aws-cdk:auto-delete-objects", "put-bucket-tagging", "--tagging")
+
+
+def _flat(text: str) -> str:
+    """The output with every run of whitespace one space, so a sentence is found across its echo lines."""
+    return " ".join(text.split())
+
+
+@pytest.mark.parametrize(
+    ("scenario", "bucket_line", "cause"),
+    [
+        pytest.param("buckettag", f"Bucket: {_STORAGE_LOGS}", _DENIED, id="the tag lookup was denied"),
+        pytest.param("buckettagset", f"Bucket: {_STORAGE_LOGS}", _UNTAGGED, id="NoSuchTagSet"),
+        pytest.param("buckettagnone", _UNKNOWN_BUCKET, _DENIED, id="no bucket of the stack matches"),
+        pytest.param("buckettagtwo", _UNKNOWN_BUCKET, _DENIED, id="two buckets match"),
+        pytest.param("buckettagsetnone", _UNKNOWN_BUCKET, _UNTAGGED, id="NoSuchTagSet, no bucket matches"),
+        pytest.param("buckettagsettwo", _UNKNOWN_BUCKET, _UNTAGGED, id="NoSuchTagSet, two buckets match"),
+    ],
+)
+def test_a_tag_race_gets_what_to_check_and_no_write_command(
+    tmp_path: Path, scenario: str, bucket_line: str, cause: str
+) -> None:
+    code, output, calls = _run(tmp_path, scenario)
+    assert code == 1, output
+    assert "s3api" not in calls
+    assert _s3_commands(output) == []
+    flat = _flat(output)
+    known = "KNOWN ISSUE: coa-dev-storage/AccessLogsBucketAutoDeleteObjectsCustomResource1A2B3C4D"
+    assert known in flat
+    # Up to the next resource's report or the closing lines.
+    block = flat.split(known, 1)[1].split("KNOWN ISSUE:", 1)[0].split("Check aws cloudformation describe-stack", 1)[0]
+    assert bucket_line in block
+    assert flat.count(_FIND_THE_BUCKET) == 1
+    assert cause in block and ({_DENIED, _UNTAGGED} - {cause}).pop() not in flat
+    assert not [advice for advice in _RETAG_ANYWHERE if advice in flat], block
+    assert "re-run this script" not in block and "run this again" not in block, block
+    assert (_CHECK_BY_HAND in block and _SAME_FAILURE in block) == (cause == _UNTAGGED), block
+    assert ("race" in block) == (cause == _DENIED), block  # a bucket without tags is no race
+    assert (_NO_TAGS_CLOSING in flat) == (cause == _UNTAGGED)
+    assert _TAG_RACE_REQUEST_ID not in output
+
+
+def test_a_warning_from_the_reports_own_lookup_keeps_the_fix(tmp_path: Path) -> None:
+    code, output, _ = _run(tmp_path, "bucketreportwarn")
+    assert code == 1, output
+    assert "KNOWN ISSUE: coa-dev-storage/AccessLogsBucketCD784A59 — bucket not empty" in output
+    assert f"(b={_STORAGE_LOGS} r=us-east-1 a={_ACCOUNT} prev=" in output
+
+
+def test_a_report_that_cannot_read_the_stack_says_so_and_prints_no_command(tmp_path: Path) -> None:
+    code, output, _ = _run(tmp_path, "bucketreportfail")
+    assert code == 1, output
+    assert "Could not read what fails in coa-dev-storage: An error occurred (Throttling)" in output
+    assert _s3_commands(output) == []
+
+
 def test_credentials_without_a_readable_account_stop_the_run(tmp_path: Path) -> None:
     code, output, calls = _run(tmp_path, "stsgarbage")
     assert code == 1, output
     assert "Could not read the account of the credentials (got 'None')" in output
     assert all(line.startswith("aws sts get-caller-identity") for line in calls.splitlines()), calls
+
+
+# A versioned bucket as the AWS CLI shows it: list-object-versions gives one page with --no-paginate
+# (--max-keys entries) and every page merged without, --query is applied client-side, and
+# delete-objects has S3's limits. State: a JSON list of [key, version id, is a delete marker, S3 refuses
+# its delete: false, true (always) or "once" (a transient error)]; each delete-objects call adds a line to
+# <state>.deletes.
+_FAKE_S3 = textwrap.dedent(
+    r"""
+    import json, os, sys
+
+    import jmespath
+
+    state, args = sys.argv[1], sys.argv[2:]
+    if any(len(arg.encode()) > 131072 for arg in args):  # Linux's limit on one argument
+        sys.exit("aws: Argument list too long")
+    def opt(name, default=None):
+        return args[args.index(name) + 1] if name in args else default
+    if opt("--bucket") != os.environ["FAKE_S3_BUCKET"] or opt("--expected-bucket-owner") != os.environ["FAKE_S3_OWNER"]:
+        sys.exit("An error occurred (AccessDenied): not this bucket, or not this owner")
+    with open(state) as fh:
+        entries = json.load(fh)
+    if args[:2] == ["s3api", "list-object-versions"]:
+        page = entries[: int(opt("--max-keys", "1000"))] if "--no-paginate" in args else entries
+        response = {}
+        versions = [{"Key": k, "VersionId": v, "IsLatest": False} for k, v, marker, _ in page if not marker]
+        markers = [{"Key": k, "VersionId": v, "IsLatest": True} for k, v, marker, _ in page if marker]
+        if versions:
+            response["Versions"] = versions
+        if markers:
+            response["DeleteMarkers"] = markers
+        query = opt("--query")
+        print(json.dumps(jmespath.search(query, response) if query else response))
+    elif args[:2] == ["s3api", "delete-objects"]:
+        spec = opt("--delete")
+        spec = json.loads(sys.stdin.read() if spec == "file:///dev/stdin" else spec)
+        objects = spec.get("Objects")
+        if not isinstance(objects, list):
+            sys.exit("Parameter validation failed: Invalid type for parameter Delete.Objects, value: None")
+        if not objects or len(objects) > 1000:
+            sys.exit("An error occurred (MalformedXML) when calling the DeleteObjects operation")
+        with open(state + ".deletes", "a") as fh:
+            fh.write("delete\n")
+        asked = {(o["Key"], o["VersionId"]) for o in objects}
+        refused = [e for e in entries if (e[0], e[1]) in asked and e[3]]
+        kept = [e for e in entries if (e[0], e[1]) not in asked or e[3]]
+        for e in kept:
+            if e[3] == "once":
+                e[3] = False
+        with open(state, "w") as fh:
+            json.dump(kept, fh)
+        if refused:
+            print(json.dumps({"Errors": [{"Key": e[0], "VersionId": e[1], "Code": "InternalError"} for e in refused]}))
+    else:
+        sys.exit("unexpected: aws " + " ".join(args))
+    """
+).lstrip()
+
+
+@pytest.fixture(scope="module")
+def printed_fix(tmp_path_factory: pytest.TempPathFactory) -> str:
+    """The emptying command the closing report prints for a confirmed bucket it could not empty."""
+    code, output, _ = _run(tmp_path_factory.mktemp("bucketdeny"), "bucketdeny")
+    assert code == 1, output
+    block = output.split("— bucket not empty", 1)[1].split("then re-run this script:\n", 1)[1]
+    return textwrap.dedent(block.split("\n\n", 1)[0])
+
+
+def _empty_by_hand(tmp_path: Path, command: str, shell: str, entries: list) -> tuple[subprocess.CompletedProcess, list]:
+    bin_dir = tmp_path / "s3bin"
+    bin_dir.mkdir()
+    state = tmp_path / "bucket.json"
+    state.write_text(json.dumps(entries))
+    (tmp_path / "fake_s3.py").write_text(_FAKE_S3)
+    aws = bin_dir / "aws"
+    aws.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{tmp_path / "fake_s3.py"}" "{state}" "$@"\n')
+    aws.chmod(0o755)
+    (bin_dir / "sleep").write_text("#!/bin/sh\nexit 0\n")  # the 5 s waits between retries
+    (bin_dir / "sleep").chmod(0o755)
+    env = {
+        "PATH": f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin",
+        "FAKE_S3_BUCKET": _STORAGE_LOGS,
+        "FAKE_S3_OWNER": _ACCOUNT,
+    }
+    proc = subprocess.run([shell, "-c", command], env=env, capture_output=True, text=True, timeout=120, check=False)
+    return proc, json.loads(state.read_text())
+
+
+_SHELLS = [s for s in ("bash", "sh", "zsh") if shutil.which(s)]
+_LONG_KEY = "k" * 190
+
+
+@pytest.mark.parametrize("shell", _SHELLS)
+@pytest.mark.parametrize(
+    "entries",
+    [
+        pytest.param(
+            [[f"logs/{i:05d}.log", f"v{i}", i % 5 == 0, False] for i in range(2500)], id="2500 versions and markers"
+        ),
+        pytest.param([["a.log", "m1", True, False], ["b.log", "m2", True, False]], id="delete markers only"),
+        pytest.param(
+            [[f"{_LONG_KEY}{i:05d}.log", f"v{i}", False, False] for i in range(900)], id="900 long keys, over 128 KiB"
+        ),
+    ],
+)
+def test_the_printed_fix_empties_the_bucket(tmp_path: Path, printed_fix: str, shell: str, entries: list) -> None:
+    proc, left = _empty_by_hand(tmp_path, printed_fix, shell, entries)
+    assert left == [], proc.stdout + proc.stderr
+    assert proc.returncode == 0
+    assert f"Emptied {_STORAGE_LOGS}." in proc.stdout
+
+
+def test_the_printed_fix_turns_the_cli_pager_off_for_its_deletes(printed_fix: str) -> None:
+    # The delete prints the keys S3 refuses; past a screenful, CLI v2's pager would stop every try.
+    # An empty AWS_PAGER turns it off in every v2 and is ignored by v1 (--no-cli-pager is v2.0.43+).
+    assert "| AWS_PAGER= aws s3api delete-objects --bucket" in printed_fix
+    assert "--no-cli-pager" not in printed_fix
+
+
+def test_the_deployment_guide_gives_the_same_fix(printed_fix: str) -> None:
+    guide = (_REPO / "external-docs" / "content" / "deploying.md").read_text(encoding="utf-8")
+    section = guide.split('### A bucket fails to delete because it\'s "not empty"', 1)[1]
+    block = section.split("```bash\n", 1)[1].split("```", 1)[0]
+    placeholders = printed_fix.replace(
+        f"(b={_STORAGE_LOGS} r=us-east-1 a={_ACCOUNT} prev=", "(b=<bucket-name> r=<REGION> a=<ACCOUNT_ID> prev="
+    )
+    assert block == placeholders + " && make destroy-dev\n"
+
+
+_TAG_RACE_HEADING = "### `GetBucketTagging: AccessDenied` or `NoSuchTagSet` on a bucket cleanup custom resource\n"
+
+
+def _tag_race_section(guide: str) -> str:
+    assert guide.count(_TAG_RACE_HEADING) == 1
+    return guide.split(_TAG_RACE_HEADING, 1)[1].split("\n### ", 1)[0]
+
+
+def test_the_deployment_guide_gives_no_command_for_a_tag_race() -> None:
+    # As the report, the guide's tag-race section gives no command: putting the tag back lets the
+    # next delete empty the bucket for good, so none may come back there.
+    section = _tag_race_section((_REPO / "external-docs" / "content" / "deploying.md").read_text(encoding="utf-8"))
+    assert not re.search(r"```(bash|sh|shell|console)\b", section), section
+    assert "put-bucket-tagging" not in section and "--tagging" not in section, section
+
+
+def test_the_printed_fix_retries_a_transient_refusal(tmp_path: Path, printed_fix: str) -> None:
+    proc, left = _empty_by_hand(
+        tmp_path, printed_fix, "bash", [["a.log", "v1", False, "once"], ["a.log", "m1", True, "once"]]
+    )
+    assert left == [], proc.stdout + proc.stderr
+    assert proc.returncode == 0
+
+
+def test_the_printed_fix_gives_up_on_a_version_s3_keeps_and_fails(tmp_path: Path, printed_fix: str) -> None:
+    proc, left = _empty_by_hand(
+        tmp_path, printed_fix, "bash", [["a.log", "v1", False, True], ["b.log", "v2", False, False]]
+    )
+    assert left == [["a.log", "v1", False, True]]
+    assert proc.returncode == 1
+    assert f"Could not delete every version in {_STORAGE_LOGS}" in proc.stdout
+    # The page holding only the kept version is deleted three times, as empty_versioned_bucket does.
+    assert (tmp_path / "bucket.json.deletes").read_text().count("delete") == 4

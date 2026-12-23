@@ -4,19 +4,16 @@
 # After editing it, run scripts/relock-python-requirements.sh.
 structlog>=24.4.0
 python-dateutil>=2.9.0.post0
-pydantic>=2.14.2
-pydantic-settings>=2.15.0
+pydantic>=2.14.4
+pydantic-settings>=2.16.4
 python-ulid>=3.2.1
-pg8000>=1.31.5
-# pg8000 1.31.5 calls scramp.make_channel_binding(), which scramp 1.5.0 removed
-# (#1376). Drop this cap once a pg8000 release supports scramp 1.5.
-scramp<1.5
+pg8000>=1.31.8
 # JDBC discovery dialects (pure-Python drivers preferred for Lambda packaging):
-pymysql>=1.2.3           # MySQL
+pymysql>=1.2.4           # MySQL
 oracledb>=2.5.1          # Oracle (thin mode — no Oracle client needed)
 python-tds>=1.17.1       # SQL Server (import: pytds — pure Python, no ODBC)
 # 4.8.1 fixes CVE-2026-123859 (write_pandas column names); the lock already pins it.
 snowflake-connector-python>=4.8.1  # Snowflake (needs a warehouse in config; heavier bundle)
 # 2026.10.19 is the first certifi bundle without the roots behind the compromised
 # emSign intermediates. botocore also uses certifi's bundle over its own when installed.
-certifi>=2026.10.19
+certifi>=2026.11.20

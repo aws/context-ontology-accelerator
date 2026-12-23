@@ -1,0 +1,24 @@
+[
+  {
+    "side": "hand",
+    "match": "aws_ssm_parameter.published[*]",
+    "reason": "Terraform-only parameters the api, mcp, namespace and serve roots read; the CDK passes these table names and ARNs as CloudFormation exports (main.tf)"
+  },
+  {
+    "side": "hand",
+    "match": "time_static.*_seeded[*]",
+    "reason": "the CDK stamps each seed item's createdAt/updatedAt with the synth time; the hand root's time_static changes the stamp only when the item's content does (seed.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_dynamodb_table_item.role[*]",
+    "attribute": "item.*At.S",
+    "reason": "createdAt/updatedAt: the CDK stamps the synth time on every deploy, the hand root the time of the item's last content change (time_static, seed.tf)"
+  },
+  {
+    "side": "both",
+    "match": "aws_dynamodb_table_item.group_mapping[*]",
+    "attribute": "item.grantedAt.S",
+    "reason": "grantedAt: the CDK stamps the synth time on every deploy, the hand root the time of the item's last content change (time_static, seed.tf)"
+  }
+]

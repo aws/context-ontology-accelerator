@@ -26,6 +26,7 @@ from typing import Any
 import structlog
 
 from .clients.base import QueryExecutor
+from .tier2.guardrail_placeholders import masked_literal_in_sql
 from .tier2.sql_firewall import SQLFirewall, UnsafeSQLError
 
 logger = structlog.get_logger(__name__)
@@ -42,6 +43,7 @@ class SqlExecutionStatus(StrEnum):
     OK = "ok"  # Authorized and executed; rows/columns are populated
     UNSAFE = "unsafe"  # Failed structural safety validation (never executed)
     DENIED = "denied"  # Firewall/Cedar policy denial (never executed)
+    MASKED = "masked"  # Filters on a value the PII guardrail anonymized (never executed)
     ERROR = "error"  # Authorized, but the engine raised on execution
     UNAVAILABLE = "unavailable"  # No executor wired (e.g. Tier-3 reuse of a strategy)
 
@@ -142,6 +144,15 @@ class SqlExecutionService:
                 status=SqlExecutionStatus.UNAVAILABLE,
                 reason="no query_executor configured",
                 duration_ms=elapsed_ms(),
+            )
+
+        # SQL that filters on a value the PII guardrail anonymized (``{NAME}`` etc.)
+        # answers a different question than the one asked, so it is never run — the
+        # chokepoint every statement an agent loop executes passes through, so a
+        # masked statement cannot run even if the agent self-corrects around it.
+        if masked_literal_in_sql(sql):
+            return SqlExecutionOutcome(
+                status=SqlExecutionStatus.MASKED, reason="guardrail_masked_literal", duration_ms=elapsed_ms()
             )
 
         try:

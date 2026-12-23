@@ -1570,9 +1570,12 @@ each an instance and its class. The database sample leaves out the documents'
 topics, which an unstructured induction adds to the ontology as SKOS concepts;
 the VKG could otherwise answer from them alone. **Insert sample** puts it in
 the box; it is off while the box already holds the sample. Once the proposal is
-accepted, rejected or cancelled, the console starts on **Database**, and the
-reason **This draft** is off shows under the target, for example "This proposal
-is accepted, so its draft can no longer be queried."
+accepted, rejected or cancelled, the console starts on **Database**, and **This
+draft** is off in the list of targets with the reason, for example "This
+proposal is accepted, so its draft can no longer be queried." **Documents** and
+**Database** read no draft, so they still run, and the reason shows under the
+target only while **This draft** is chosen, as it is for a draft query opened
+from the chat or a question.
 
 IRIs in the results open the term in the Inspector. A query the assistant ran
 shows in the chat with **Open in Query console** and the query's first 80

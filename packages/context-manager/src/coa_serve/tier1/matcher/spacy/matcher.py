@@ -1913,6 +1913,8 @@ def _one_copy_per_number_metric(conditions: list[Condition]) -> list[Condition] 
     "big spenders who SPENT over 50" names big_spenders twice: the copy that states a value wins, and
     the default-valued copies go, wherever they sit. Two copies stating different values ("VIP big
     spenders who spent over 50") are two cutoffs for one parameter, which no single condition holds.
+    Excluded copies with different cutoffs decline too: "not big spenders and did not spend over 250"
+    means not over 100, but keeping the stated copy would answer not over 250.
     """
     kept: list[Condition] = []
     for cond in conditions:
@@ -1922,6 +1924,8 @@ def _one_copy_per_number_metric(conditions: list[Condition]) -> list[Condition] 
         same = next((n for n, c in enumerate(kept) if c.metric is cond.metric and c.polarity is cond.polarity), None)
         if same is None:
             kept.append(cond)
+        elif cond.polarity is Polarity.EXCLUDE and cond.params != kept[same].params:
+            return MatchDecline(f"{cond.metric.name!r} is excluded with two different cutoffs", final=True)
         elif cond.params and kept[same].params and cond.params != kept[same].params:
             return MatchDecline(f"{cond.metric.name!r} is given two different values", final=True)
         elif cond.params:

@@ -135,7 +135,7 @@ def _parsed(text: str) -> tuple[Any, Any]:
         raise
     except (ValueError, RecursionError):  # not JSON, a number of more digits than Python reads, or too deep
         try:
-            exact = yaml.load(text, Loader=_ExactLoader)  # noqa: S506  (a SafeLoader subclass)
+            exact = yaml.load(text, Loader=_ExactLoader)  # nosec B506  # SafeLoader subclass
         except (yaml.YAMLError, TypeError, RecursionError) as exc:  # TypeError: a list as a key
             raise ValueError("the file is neither JSON nor YAML") from exc
     try:

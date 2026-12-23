@@ -3,8 +3,33 @@
 
 """A non-blocking per-process cap on running validation jobs."""
 
+import logging
 import time
 from threading import Lock
+
+from coa_common.settings import env_count
+
+_log = logging.getLogger(__name__)
+
+# Upper bound on a configured pool size: a typo (40 for 4) must not admit more
+# validation jobs, each with its own HermiT JVM, than a task can hold (#1262).
+_MAX_JOB_LIMIT = 16
+
+
+def limit_from_env(name: str, default: int) -> int:
+    """Read a pool size from the environment variable ``name``.
+
+    Returns:
+        A whole number from 1 to 16, otherwise ``default``. A rejected value is
+        logged, never raised, so a typo cannot stop the engine from starting.
+    """
+    value = env_count(name, default)
+    if not 1 <= value <= _MAX_JOB_LIMIT:
+        _log.warning(
+            "job_limit_rejected setting=%s value=%d allowed=1..%d using=%d", name, value, _MAX_JOB_LIMIT, default
+        )
+        return default
+    return value
 
 
 class JobSlots:

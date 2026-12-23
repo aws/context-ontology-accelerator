@@ -103,7 +103,7 @@ Options:
 - `answersClarification` — marks the request as a reply to a follow-up:
   `{id}` or `{id, text}` (see [Follow-up questions](#follow-up-questions)).
 
-Structured requests are not yet supported. A deployment whose serve is named the metric API function
+A deployment whose serve is named the metric API function
 (`METRIC_SERVICE_LAMBDA_ARN`, which the CDK and Terraform deploys always set; see
 [Deploying](deploying.md#graph-tier-1-and-metric-refresh)) reads `structuredRequest` in a request body: an
 EvaluateMetrics call (`entity`, `segments`, `metrics`, `groupBy`, `filters`; see
@@ -1032,21 +1032,26 @@ Every word of the question must be one of the following, or the question decline
 | Shape | Words | Example |
 |---|---|---|
 | A value | a value one of your segments selects, read from the graph's labels; the words of the entity, class, segment, parameter and metric names | "YouTube app affinity" |
-| A threshold | `above`, `over`, `more than`, `greater than`, `higher than`, `at least`, `below`, `under`, `less than`, `lower than`, `at most`, and a number. It binds to a segment whose number parameter declares that comparison, inside its bounds, or to a metric whose only parameter is a number ("customers who spent over 50"). A count or list question without `or` may leave the threshold out, and then takes the segment's default. The question declines when a noun follows the number ("more than 6 orders"), because the metric declares no unit, and when one number-only metric is given two different values ("VIP big spenders who spent over 50") | "above 0.8" |
+| A threshold | `above`, `over`, `more than`, `greater than`, `higher than`, `at least`, `below`, `under`, `less than`, `lower than`, `at most`, and a number. It binds to a segment whose number parameter declares that comparison, inside its bounds. A count or list question without `or` may leave the threshold out, and then takes the segment's default | "above 0.8" |
 | Combining | `and`, `but`, `or`, a comma; `not`, `but not`, `and not`, `without`, `excluding`, `except`. Conditions combine in one AND or one OR; an exclusion only narrows an AND. One level of brackets groups conditions, and "A or B but not C" reads as (A or B) and not C | "A or B but not C" |
-| A count or a list | `how many`, `number of`, `count`; `which`, `list` (at most 100 members) | "Which housemates ..." |
+| A count or a list | `how many`, `number of`, `count`; `which`, `list` (Graph Tier 1 lists at most 100 members) | "Which housemates ..." |
 | Member examples | `give me N examples of` a member set, with a single positive integer. Returns up to `N` qualifying member identities, subject to `maxResults`. On a SQL source, `partial` is true when the sample is full, so more members may match. On a graph source the answer is the first `N` members of the qualifying set in sorted order, with `partial` true when more members qualify. | “Give me 5 examples of YouTube app fans” |
 | An aggregate | `average`, `mean`, `highest`, `maximum`, `top`, `lowest`, `minimum`, for a saved metric of that aggregate and one value, with no threshold, exclusion or grouping. The scope may be `of any`, `of all`, `across (all)`, `among (all)`, `over all`, or a trailing `have`/`has` | "What is the average YouTube app affinity score?" |
 | A grouping | `by`, `per`, `for each`, and a dimension the entity declares (not on a list) | "... by *dimension*" |
 | Filler | `a`, `an`, `the`, `have`, `has`, `with`, `whose`, `who`, `that`, `is`, `are`, `of`, `what`, `having`, `fan`, `fans` | |
 
-SQL fragment examples have a page ceiling of 999. Graph examples read the whole
-qualifying set and keep its first `N`. Graph Tier 1 reads at most 100 members; a
-governed fragment metric on a graph source reads up to the Tier 1 member ceiling
-(`SCL_TIER1_MAX_MEMBERS` at deploy, `TIER1_MAX_MEMBERS` at runtime, 10,000 by
-default). A larger set is refused `row_limit`, so for a 500-member cohort “give me
-1 example” gets one member (`partial`) from a fragment metric and `row_limit` from
-Graph Tier 1. The graph engine reads the whole qualifying set even when `N` is small.
+Each route has its own member ceiling:
+
+- Graph Tier 1 lists, and reads examples from, at most 100 members.
+- A governed fragment metric, answered through EvaluateMetrics, reads up to the Tier 1 member ceiling
+  (`SCL_TIER1_MAX_MEMBERS` at deploy, `TIER1_MAX_MEMBERS` at runtime, 10,000 by default; see
+  [Deploying](deploying.md#graph-tier-1-and-metric-refresh)). On a graph source the metric service's own
+  `METRIC_GRAPH_MAX_MEMBERS` (also 10,000 by default) bounds it too.
+- A fragment metric whose SQL serve composes itself pages examples at most 999 at a time.
+
+Graph examples read the whole qualifying set and keep its first `N`; the graph engine reads the whole set even
+when `N` is small. A set larger than the route's ceiling is refused `row_limit`, so for a set of 500 members
+“give me 1 example” gets one member (`partial`) from a governed fragment metric and `row_limit` from Graph Tier 1.
 Tier 1 declines ambiguous or invalid quantities
 such as “five or six” and “0”. Examples have no score-based ranking.
 
@@ -1161,6 +1166,12 @@ deterministic matcher reads it, with a closed list of words for each role ("by" 
 "without" excludes, "at least" bounds a number). The SQL is composed from the metrics'
 definitions; no model writes it.
 
+A threshold ("above 0.8") binds to a segment whose number parameter declares that comparison, inside its bounds, or to
+a metric whose only parameter is a number ("customers who spent over 50"). The question declines when a noun follows
+the number ("more than 6 orders"), because the metric declares no unit, when one number-only metric is given two
+different values ("VIP big spenders who spent over 50"), and when it is excluded with two different cutoffs ("not big
+spenders and did not spend over 250").
+
 Ask about a fragment metric here, in a question. EvaluateMetrics does not evaluate fragment metrics: a call that
 names one is refused `unknown_metric` (see
 [Metrics → Evaluating Metrics Directly](metrics.md#evaluating-metrics-directly)).
@@ -1207,7 +1218,7 @@ ImportMetrics) is answered through EvaluateMetrics and Tier 1, not through Tier 
 
 The SQL Firewall validates all generated SQL before execution (only SELECT allowed, table/column access controls enforced).
 
-The primary guardrail anonymizes personal data in the question before the SQL writer sees it: email addresses, phone numbers, US Social Security numbers and card numbers become `{EMAIL}`, `{PHONE}`, `{US_SOCIAL_SECURITY_NUMBER}` and `{CREDIT_DEBIT_CARD_NUMBER}`. Names are left as written in the question, because a question names the entities it asks about, and are masked in the answer (`{NAME}`). NL-to-SQL never runs SQL whose string literal contains one of these placeholders (a placeholder assembled from pieces, for example by concatenation, is not caught): the attempt counts as a failed generation (trace step `t2.sql.failed`, reason `guardrail_masked_literal`) and the question moves on to the next strategy or tier, which may still not be able to answer it. If an earlier attempt for the same question already returned a clean empty result, that result is the answer. The VKG (Ontop) strategy and Deep Reasoning do not apply this check yet. See [PII masking in questions](deploying.md#pii-masking-in-questions).
+The primary guardrail anonymizes personal data in the question before the SQL writer sees it: email addresses, phone numbers, US Social Security numbers and card numbers become `{EMAIL}`, `{PHONE}`, `{US_SOCIAL_SECURITY_NUMBER}` and `{CREDIT_DEBIT_CARD_NUMBER}`. Names are left as written in the question, because a question names the entities it asks about, and are masked in the answer (`{NAME}`). NL-to-SQL never runs SQL whose string literal contains one of these placeholders (a placeholder assembled from pieces, for example by concatenation, is not caught): the attempt counts as a failed generation (trace step `t2.sql.failed`, reason `guardrail_masked_literal`) and the question moves on to the next strategy or tier, which may still not be able to answer it. If an earlier attempt for the same question already returned a clean empty result, that result is the answer. The same refusal is made by the writer-first SQL agent — its shared execution step refuses a masked statement before it runs, so the agent cannot drop the masked filter and return an unfiltered result instead (`t2.sql.failed`) — and, over SPARQL string literals, by the native SPARQL strategy (`t2.sparql.failed`) and the VKG (Ontop) strategy (`t2.vkg.failed`), all with the reason `guardrail_masked_literal`. Deep Reasoning's structured `nl_to_sql`/`nl_to_sparql` tools and the hybrid candidate query reuse these same strategies, so they are covered too. A governed SPARQL metric's own authored query (run as written, with no dimensions) is not gated, because a guardrail placeholder cannot appear in a stored definition. See [PII masking in questions](deploying.md#pii-masking-in-questions).
 
 Two kinds of strategy result are never used as the Tier 2 answer while another strategy or Tier 3 can
 still run, on every Tier 2 path: the default `nl_to_sql_first`, `ontop_first`, a pinned strategy, the
@@ -1690,6 +1701,7 @@ See these operations in the [API Reference](#/api-reference) for their full requ
 | `Function '<name>' writes an argument back as SQL when the statement is rendered for an engine` | The query passes a name, a time unit, a digest size or an interval step as text where the engine's renderer writes that text back as SQL — for example `STRUCT_EXTRACT(c, 'col')`, `DATE_TRUNC('<not-a-unit>', ts)`, `SHA2(x, '<not-a-size>')` or `GENERATE_SERIES(1, 1, '<not-an-interval>')`. A name hidden in such a string would reach the database as an identifier. | Write the column, unit, size or interval directly rather than as a string. The unit, digest-size and interval-step checks honour a log-only trial with `SQL_FUNCTION_POLICY=log`; the identifier-building functions (`DYNAMIC_IDENTIFIER`, `XMLELEMENT`, `JSON_TABLE`, `STRUCT_EXTRACT`, `GAP_FILL`) are always refused. |
 | `Function not allowed: <name>` | The query calls a function outside the per-dialect allowlist (an unknown/user-defined function, or a schema-qualified or quoted-identifier call) — or a function on the always-on dangerous-function denylist | Rewrite the query to use a recognised built-in. To find such calls before enforcing, run a log-only trial with `SQL_FUNCTION_POLICY=log` (allowlist only; the denylist still rejects dangerous functions). |
 | `… is not a column of '<table>' and reads as a whole-row reference …` / `Qualified name '…' is not a column of its source` | A qualified name (`alias.name`) is not a real column of the relation its qualifier names; PostgreSQL/Redshift would run it as a function call on the row. | Use a real column name. For a CTE, derived table, `LATERAL`, `VALUES` or row generator (`UNNEST`/`generate_series`), declare the columns, e.g. `UNNEST(arr) AS t(a, b)`. |
+| `NATURAL JOIN is not allowed in a query over '<table>', which has restricted columns` | The query has a `NATURAL JOIN` (anywhere, including a CTE or subquery) and reads a table with a column denylist, so the firewall cannot prove the join columns exclude denied ones. | Write the join with an explicit `ON` condition, or `USING` on columns that are not denied. |
 | `the columns of '<table>' are not available …` / `… could not be read …` | Under a column denylist the firewall could not read the table's columns (never scanned, the catalog asset is missing, or the engine catalog lookup failed), so it fails closed. | Rescan the source so the table's columns are recorded; a column added since the last scan is queryable after the scan plus the cache TTL (`SCL_TABLE_COLUMNS_TTL_S`, default 120 s). If this denies legitimate traffic across a tenant during an incident, `SCL_SQL_FIREWALL_STORED_NAME_RULE=off` turns the stored-name rule off — an emergency switch only: it restores the behaviour in which `c.row_to_json` on PostgreSQL and Redshift can read denied columns. |
 | `Qualified name '<name>' is a blocked function on this engine` | A qualified name on a stored table spells a function on the always-on dangerous-function denylist (`c.pg_read_file`, `c.query_to_xml`). It is refused without reading the table's columns, so a table whose column is genuinely named that is refused too. | Rename the column, or project it through a view under a different name. |
 | `The statement sent to the engine reads references the checked statement did not: …` | The grant, namespace-scope and catalog decisions were taken on the query as written; the text the executor finally sends (dialect transpile, schema/catalog qualification, row limit) reads a table or column the checked text did not — typically because a string argument was written back as SQL. | Not caller-fixable in general: rewrite the query without the function whose string argument is re-rendered (the message names the added reference), or report it. Nothing was sent to the engine. |

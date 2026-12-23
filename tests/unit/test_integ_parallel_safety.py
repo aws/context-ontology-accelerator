@@ -113,24 +113,105 @@ def test_own_namespace_grant_files_still_grant_only_on_their_own_namespace() -> 
         )
 
 
-def test_grant_mutating_integ_tests_are_marked_serial() -> None:
-    """A test that writes grants must carry the marker that keeps it out of the fan-out.
+def _writes_grants(source: str) -> bool:
+    return "/grants" in source and ("requests.post" in source or "tableAllowlist" in source)
 
-    Grants are ambient to the integ user, not scoped to the test, so an unmarked
-    one reintroduces the race for every file querying the same namespace.
+
+# The ways the integ tests name the shared integ user: its stored credentials (the secret and
+# fixtures' two readers of it) or fixtures' constant for its username. Not the address itself:
+# files that only create a namespace pass it as the namespace's owner.
+_INTEG_USER_REFS = ("INTEG_SECRET_ARN", "_get_credentials(", "_integ_creds(", "_INTEG_USERNAME")
+
+
+def _grants_integ_user(source: str) -> bool:
+    """Whether a grant-writing file can grant the shared integ user: it names that user."""
+    return any(ref in source for ref in _INTEG_USER_REFS)
+
+
+_UNMARKED_INTEG_USER_GRANT = "unmarked integ-user grant"
+_NO_OWN_GRANTEE = "no user of its own to grant"
+
+
+def _serial_rule_violation(name: str, source: str) -> str | None:
+    """Why a test file breaks the rule in the test below, or None."""
+    if not _writes_grants(source) or _MARKER in source or name in _OWN_NAMESPACE_GRANT_FILES:
+        return None
+    if _grants_integ_user(source):
+        return _UNMARKED_INTEG_USER_GRANT
+    if "_upsert_cognito_user(" not in source:
+        return _NO_OWN_GRANTEE
+    return None
+
+
+# The files that grant the shared integ user today. The rule below finds them by how they name
+# that user, so this pins that it still does; drop a file here once it grants a user of its own instead.
+_INTEG_USER_GRANT_FILES = frozenset(
+    {
+        "test_deep_reasoning_hidden_metric_integ.py",
+        "test_email_keyed_grant_enforcement_integ.py",
+        "test_trace_table_allowlist_integ.py",
+    }
+)
+
+
+def test_grant_mutating_integ_tests_are_marked_serial() -> None:
+    """A file that grants the shared integ user must carry the marker that keeps it out of the fan-out.
+
+    Every fan-out test calls as the integ user, so a grant on it (deny-all, one table, no
+    metrics) changes what other workers' queries return. A grant to a user the file creates
+    for itself changes only that user's queries, because a grant applies to the caller it
+    names, so those files run in the fan-out. Any other grant-writing file must therefore
+    be marked, create the users it grants to, or grant only on a namespace of its own.
     """
-    unmarked = []
+    found: dict[str, list[str]] = {_UNMARKED_INTEG_USER_GRANT: [], _NO_OWN_GRANTEE: []}
     for path in sorted(_INTEG_DIR.glob("test_*.py")):
-        source = path.read_text()
-        writes_grants = "/grants" in source and ("requests.post" in source or "tableAllowlist" in source)
-        if writes_grants and _MARKER not in source and path.name not in _OWN_NAMESPACE_GRANT_FILES:
-            unmarked.append(path.name)
+        if violation := _serial_rule_violation(path.name, path.read_text()):
+            found[violation].append(path.name)
+    unmarked, unknown_grantee = found[_UNMARKED_INTEG_USER_GRANT], found[_NO_OWN_GRANTEE]
 
     assert not unmarked, (
-        f"{unmarked} write grants for the integ user but are not marked "
-        f"`pytest.mark.{_MARKER}`, so they run inside the parallel fan-out and will "
-        "deny other workers' queries at random."
+        f"{unmarked} grant the integ user but are not marked `pytest.mark.{_MARKER}`, so they "
+        "run inside the parallel fan-out and will deny other workers' queries at random."
     )
+    assert not unknown_grantee, (
+        f"{unknown_grantee} write grants but create no user to grant them to, so they may grant "
+        f"the integ user: grant a user the file creates, or mark it `pytest.mark.{_MARKER}`."
+    )
+
+
+def test_integ_user_grant_files_are_still_recognised() -> None:
+    for name in sorted(_INTEG_USER_GRANT_FILES):
+        source = (_INTEG_DIR / name).read_text()
+        assert _writes_grants(source) and _grants_integ_user(source), (
+            f"{name} no longer looks like it grants the integ user, so the rule above can't see such files"
+        )
+        assert _MARKER in source, f"{name} grants the integ user: it must stay marked `pytest.mark.{_MARKER}`"
+
+
+_GRANT = 'requests.post(f"{api}/namespaces/{ns}/grants", json={"principalId": user})\n'
+_OWN_USER = '_upsert_cognito_user(cognito, pool, user, password, "Users")\n'
+
+
+@pytest.mark.parametrize(
+    ("source", "violation"),
+    [
+        pytest.param(_GRANT + _OWN_USER, None, id="own-users-only"),
+        pytest.param("creds = _integ_creds()\n", None, id="no-grants"),
+        pytest.param(_GRANT + "creds = _integ_creds()\n" + f"pytest.mark.{_MARKER}\n", None, id="marked"),
+        *(
+            pytest.param(_GRANT + _OWN_USER + line, _UNMARKED_INTEG_USER_GRANT, id=f"own-user-plus-{name}")
+            for name, line in (
+                ("secret-arn", 'arn = os.environ["INTEG_SECRET_ARN"]\n'),
+                ("get-credentials", "creds = _shared._get_credentials(arn)\n"),
+                ("integ-creds", "creds = _shared._integ_creds()\n"),
+                ("integ-username", "user = _shared._INTEG_USERNAME\n"),
+            )
+        ),
+        pytest.param(_GRANT, _NO_OWN_GRANTEE, id="no-user-of-its-own"),
+    ],
+)
+def test_serial_rule_on_made_up_sources(source: str, violation: str | None) -> None:
+    assert _serial_rule_violation("test_made_up_integ.py", source) == violation
 
 
 # ---------------------------------------------------------------------------

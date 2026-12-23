@@ -4,7 +4,7 @@
 # to the base image's repo snapshot, so without it the update only sees fixes
 # already in the pinned base. Renovate keeps this digest current (dockerfile
 # manager + pinDigests, held to the 17 line).
-FROM public.ecr.aws/amazoncorretto/amazoncorretto:17-al2023@sha256:e641ce3a71bf3fb398dcb7f4adedcd353d217971cc53ea66fa86f29277fb4beb
+FROM public.ecr.aws/amazoncorretto/amazoncorretto:17-al2023@sha256:7c362f5889b329e5168a52743480d3091830a69070d9f6ec9737fd57c1876483
 
 ARG ONTOP_VERSION=5.5.0
 ARG ONTOP_SHA256=430dff312e68e8ad41d26e6113160ca2365c28c4fe911926193000a33299458f

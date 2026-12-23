@@ -615,7 +615,9 @@ def build_ontology_tools(client: CoaApiClient, namespace_id: str) -> list[AgentT
         Args:
             ontology_id: The registered ontology to refresh.
             source_url: Override URL to fetch from; must be ``https://`` (COA
-                refuses hosts that do not resolve to public addresses).
+                refuses hosts that do not resolve to public addresses, redirects
+                with 400, a body over 64 MB with 413, and a compressed body other
+                than gzip or deflate with 502).
 
         Returns:
             COA's fetch summary as COA sent it, minus the server-side

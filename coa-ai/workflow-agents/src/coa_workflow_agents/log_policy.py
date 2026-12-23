@@ -86,6 +86,7 @@ EVENT_FIELDS: Mapping[str, frozenset[str]] = {
     "grant_write_busy": frozenset({"tool_name"}),
     # clients/coa_api_client
     "coa_api_error": frozenset({"method", "route", "status_code", "error_type"}),
+    "coa_api_retry": frozenset({"method", "route", "status_code", "attempt", "wait_s"}),
     "coa_api_client.idempotent_post_retry": frozenset(
         {"route", "transient_failures", "in_progress_conflicts", "reason"}
     ),
