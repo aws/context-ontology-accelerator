@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 import boto3
 import pytest
 from coa_common.dao import DynamoDBDAO
-from coa_common.domain_models import Column, Table
+from coa_common.domain_models import Column, EnrichmentSource, ForeignKey, ReviewStatus, Table
 from coa_sources.database.enrichment import cross_source_orchestrator as orch
 from moto import mock_aws
 
@@ -20,6 +20,19 @@ def _table(name: str, ds: str, columns: list[str]) -> Table:
     return Table(
         name=name, database="db", data_source_id=ds, columns=[Column(name=c, data_type="INTEGER") for c in columns]
     )
+
+
+def _fk(**kw) -> ForeignKey:
+    base = {
+        "column": "customer_id",
+        "target_table": "customers",
+        "target_column": "id",
+        "source": EnrichmentSource.AI_INFERRED,
+        "confidence": 0.9,
+        "review_status": ReviewStatus.PENDING_REVIEW,
+        "target_datasource_id": "DS#2",
+    }
+    return ForeignKey(**{**base, **kw})
 
 
 class TestRunCrossSourceInference:
@@ -34,6 +47,8 @@ class TestRunCrossSourceInference:
         write.assert_not_called()
 
     def test_reads_all_sources_and_writes_only_changed(self, monkeypatch):
+        import copy
+
         xref = _table("account_xref", "DS#1", ["customer_id", "account_id"])
         customers = _table("customers", "DS#2", ["id", "name"])
         tables_by_ds = {"DS#1": [xref], "DS#2": [customers]}
@@ -57,7 +72,7 @@ class TestRunCrossSourceInference:
         written: list[list[Table]] = []
         result = orch.run_cross_source_inference(
             datasource_ids=["DS#1", "DS#2"],
-            read_tables=lambda ds: tables_by_ds[ds],
+            read_tables=lambda ds: copy.deepcopy(tables_by_ds[ds]),
             write_tables=lambda changed: written.append(changed),
             client=MagicMock(),
             emitter=MagicMock(),
@@ -65,8 +80,220 @@ class TestRunCrossSourceInference:
         assert result["relationships_written"] == 1
         assert result["tables_updated"] == 1
         # Only the child table (which gained the FK) is written back — not customers.
-        assert len(written) == 1 and written[0] == [xref]
-        assert xref.foreign_keys[0].target_datasource_id == "DS#2"
+        assert len(written) == 1 and len(written[0]) == 1 and written[0][0].table_id == xref.table_id
+        assert written[0][0].foreign_keys[0].target_datasource_id == "DS#2"
+
+    def test_concurrent_restore_between_read_and_write_is_not_overwritten(self, monkeypatch):
+        import copy
+
+        xref = _table("account_xref", "DS#1", ["customer_id", "account_id"])
+        xref.business_metadata.description = "enriched"
+        customers = _table("customers", "DS#2", ["id", "name"])
+        store = {"DS#1": [xref], "DS#2": [customers]}
+        candidate = {
+            "source_table": "ds1.account_xref",
+            "column": "customer_id",
+            "target_table": "ds2.customers",
+            "target_column": "id",
+            "confidence": 0.9,
+            "rationale": "x",
+        }
+
+        def infer_then_restore(tables, client, emitter, **kw):
+            store["DS#1"] = [_table("account_xref", "DS#1", ["customer_id", "account_id"])]  # reject restores backup
+            return [candidate]
+
+        monkeypatch.setattr(orch, "infer_cross_source_relationships", infer_then_restore)
+
+        def write(changed):
+            store["DS#1"] = changed + [t for t in store["DS#1"] if t.table_id not in {c.table_id for c in changed}]
+
+        result = orch.run_cross_source_inference(
+            datasource_ids=["DS#1", "DS#2"],
+            read_tables=lambda ds: copy.deepcopy(store[ds]),
+            write_tables=write,
+            client=MagicMock(),
+            emitter=MagicMock(),
+        )
+        assert result["relationships_written"] == 0 and result["tables_updated"] == 0
+        # The restored table (changed since the pass read it) must survive untouched.
+        assert store["DS#1"][0].business_metadata.description == ""
+        assert store["DS#1"][0].foreign_keys == []
+
+    def test_unchanged_table_gets_only_new_fks_on_fresh_copy(self, monkeypatch):
+        import copy
+
+        xref = _table("account_xref", "DS#1", ["customer_id", "account_id"])
+        customers = _table("customers", "DS#2", ["id", "name"])
+        store = {"DS#1": [xref], "DS#2": [customers]}
+        monkeypatch.setattr(
+            orch,
+            "infer_cross_source_relationships",
+            lambda tables, client, emitter, **kw: [
+                {
+                    "source_table": "ds1.account_xref",
+                    "column": "customer_id",
+                    "target_table": "ds2.customers",
+                    "target_column": "id",
+                    "confidence": 0.9,
+                    "rationale": "x",
+                }
+            ],
+        )
+        written: list[list[Table]] = []
+        result = orch.run_cross_source_inference(
+            datasource_ids=["DS#1", "DS#2"],
+            read_tables=lambda ds: copy.deepcopy(store[ds]),
+            write_tables=written.append,
+            client=MagicMock(),
+            emitter=MagicMock(),
+        )
+        assert written[0][0] is not xref  # the re-read copy, not the in-memory object
+        assert len(written[0][0].foreign_keys) == 1
+        assert result["relationships_written"] == 1 and result["tables_updated"] == 1
+
+    @pytest.mark.parametrize(
+        ("concurrent_fk", "expected_fks", "expected_written"),
+        [
+            pytest.param(
+                _fk(source=EnrichmentSource.STEWARD_SPECIFIED, target_table="other", target_datasource_id="DS#9"),
+                [("STEWARD_SPECIFIED", "other")],
+                0,
+                id="steward-fk-on-same-column",
+            ),
+            pytest.param(
+                _fk(review_status=ReviewStatus.REJECTED, confidence=0.3),
+                [("AI_INFERRED", "customers")],
+                0,
+                id="equivalent-rejected-fk",
+            ),
+            pytest.param(
+                _fk(),
+                [("AI_INFERRED", "customers")],
+                0,
+                id="identical-fk-written-concurrently",
+            ),
+            pytest.param(None, [("AI_INFERRED", "customers")], 1, id="fk-deleted-concurrently"),
+            pytest.param(
+                _fk(column="account_id", confidence=0.1),
+                [("AI_INFERRED", "customers"), ("AI_INFERRED", "customers")],
+                1,
+                id="other-fk-edited-concurrently",
+            ),
+        ],
+    )
+    def test_fk_level_changes_between_read_and_write(self, monkeypatch, concurrent_fk, expected_fks, expected_written):
+        import copy
+
+        xref = _table("account_xref", "DS#1", ["customer_id", "account_id"])
+        base = _fk(column="account_id", confidence=0.9)
+        xref.foreign_keys = [base]
+        store = {"DS#1": [xref], "DS#2": [_table("customers", "DS#2", ["id", "name"])]}
+        cand = {
+            "source_table": "ds1.account_xref",
+            "column": "customer_id",
+            "target_table": "ds2.customers",
+            "target_column": "id",
+            "confidence": 0.9,
+            "rationale": "x",
+        }
+
+        def infer_then_mutate(tables, client, emitter, **kw):
+            fresh = copy.deepcopy(xref)
+            if concurrent_fk is None:  # steward deleted the unrelated FK
+                fresh.foreign_keys = []
+            elif concurrent_fk.column == "account_id":  # steward edited the unrelated FK
+                fresh.foreign_keys = [concurrent_fk]
+            else:
+                fresh.foreign_keys.append(concurrent_fk)
+            store["DS#1"] = [fresh]
+            return [cand]
+
+        monkeypatch.setattr(orch, "infer_cross_source_relationships", infer_then_mutate)
+        written: list[list[Table]] = []
+        result = orch.run_cross_source_inference(
+            datasource_ids=["DS#1", "DS#2"],
+            read_tables=lambda ds: copy.deepcopy(store[ds]),
+            write_tables=written.append,
+            client=MagicMock(),
+            emitter=MagicMock(),
+        )
+        assert result["relationships_written"] == expected_written
+        assert result["tables_updated"] == expected_written
+        if not expected_written:
+            assert written == []
+            return
+        fks = written[0][0].foreign_keys
+        pending = [f for f in fks if f.column == "customer_id" and f.review_status == ReviewStatus.PENDING_REVIEW]
+        assert len(pending) == 1
+        if concurrent_fk is None:
+            assert [f.column for f in fks] == ["customer_id"]
+        else:
+            assert concurrent_fk in fks
+
+    @pytest.mark.parametrize(
+        "concurrent_fk",
+        [
+            (_fk(source=EnrichmentSource.STEWARD_SPECIFIED, target_table="other", target_datasource_id="DS#9")),
+            (_fk(review_status=ReviewStatus.REJECTED, confidence=0.3)),
+            (_fk()),
+        ],
+        ids=["steward", "rejected-equivalent", "identical"],
+    )
+    def test_concurrent_fk_survives_without_duplicate(self, monkeypatch, concurrent_fk):
+        import copy
+
+        xref = _table("account_xref", "DS#1", ["customer_id"])
+        store = {"DS#1": [xref], "DS#2": [_table("customers", "DS#2", ["id"])]}
+        cand = {"source_table": "ds1.account_xref", "column": "customer_id", "target_table": "ds2.customers"}
+
+        def infer_then_mutate(tables, client, emitter, **kw):
+            store["DS#1"] = [copy.deepcopy(xref)]
+            store["DS#1"][0].foreign_keys = [concurrent_fk]
+            return [{**cand, "target_column": "id", "confidence": 0.9}]
+
+        monkeypatch.setattr(orch, "infer_cross_source_relationships", infer_then_mutate)
+        written: list[list[Table]] = []
+        result = orch.run_cross_source_inference(
+            datasource_ids=["DS#1", "DS#2"],
+            read_tables=lambda ds: copy.deepcopy(store[ds]),
+            write_tables=written.append,
+            client=MagicMock(),
+            emitter=MagicMock(),
+        )
+        assert written == [] and result["relationships_written"] == 0
+        assert store["DS#1"][0].foreign_keys == [concurrent_fk]
+
+    def test_reread_failure_is_emitted_cached_and_counted(self, monkeypatch):
+        import copy
+
+        xref = _table("xref", "DS#1", ["a", "b"])
+        xref2 = _table("xref2", "DS#1", ["a", "b"])
+        customers = _table("customers", "DS#2", ["id"])
+        store = {"DS#1": [xref, xref2], "DS#2": [customers]}
+        reads = {"DS#1": 0}
+
+        def read(ds):
+            if ds == "DS#1":
+                reads["DS#1"] += 1
+                if reads["DS#1"] > 1:
+                    raise RuntimeError("datazone 500")
+            return copy.deepcopy(store[ds])
+
+        cands = [
+            {"source_table": f"ds1.{n}", "column": "a", "target_table": "ds2.customers", "target_column": "id"}
+            for n in ("xref", "xref2")
+        ]
+        monkeypatch.setattr(orch, "infer_cross_source_relationships", lambda t, c, e, **kw: cands)
+        emitter = MagicMock()
+        write = MagicMock()
+        result = orch.run_cross_source_inference(
+            datasource_ids=["DS#1", "DS#2"], read_tables=read, write_tables=write, client=MagicMock(), emitter=emitter
+        )
+        assert reads["DS#1"] == 2  # initial read + ONE failed re-read, not one per table
+        assert result["reread_skipped"] == 2 and result["tables_updated"] == 0
+        assert [c.args[0] for c in emitter.emit_metric.call_args_list] == ["CrossSourceReadFailed"]
+        write.assert_not_called()
 
     def test_no_candidates_no_write(self, monkeypatch):
         monkeypatch.setattr(orch, "infer_cross_source_relationships", lambda tables, client, emitter, **kw: [])
@@ -229,6 +456,8 @@ class TestReadWriteResilience:
         assert "CrossSourceReadFailed" in emitted
 
     def test_write_failure_is_reported_not_raised(self, monkeypatch):
+        import copy
+
         # A failed write must not raise (relationships are re-derived by the next
         # idempotent pass) but must be observable via a metric + result flag.
         xref = _table("xref", "DS#1", ["customer_id"])
@@ -252,7 +481,7 @@ class TestReadWriteResilience:
 
         result = orch.run_cross_source_inference(
             datasource_ids=["DS#1", "DS#2"],
-            read_tables=lambda ds: {"DS#1": [xref], "DS#2": [cust]}[ds],
+            read_tables=lambda ds: copy.deepcopy({"DS#1": [xref], "DS#2": [cust]}[ds]),
             write_tables=write,
             client=MagicMock(),
             emitter=emitter,

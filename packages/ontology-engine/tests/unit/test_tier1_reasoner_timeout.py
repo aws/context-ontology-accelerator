@@ -13,6 +13,7 @@ subprocess call or changes what it hands to the JVM.
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import stat
@@ -54,7 +55,7 @@ def test_a_reasoner_that_never_finishes_is_stopped_and_reported(
     # Both the validator's and owlready2's temporary files land here.
     monkeypatch.setattr(tempfile, "tempdir", os.fspath(scratch))
     _fake_java(tmp_path, "exec sleep 60\n", monkeypatch)
-    monkeypatch.setattr(tier1, "REASONER_TIMEOUT_SECONDS", 1)
+    monkeypatch.setenv("REASONER_TIMEOUT_SECONDS", "1")
 
     started = time.monotonic()
     findings = ConsistencyValidator().validate(_graph("timeout-test"))
@@ -69,6 +70,37 @@ def test_a_reasoner_that_never_finishes_is_stopped_and_reported(
     assert "did not finish within 1 seconds" in finding.message
     # owlready2 keeps its copy of the input after a failed run; the validator removes it.
     assert list(scratch.iterdir()) == []
+
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_unset_reasoner_timeout_uses_the_default(monkeypatch: pytest.MonkeyPatch, value: str | None) -> None:
+    if value is None:
+        monkeypatch.delenv("REASONER_TIMEOUT_SECONDS", raising=False)
+    else:
+        monkeypatch.setenv("REASONER_TIMEOUT_SECONDS", value)
+    assert tier1._reasoner_timeout_seconds() == tier1.DEFAULT_REASONER_TIMEOUT_SECONDS == 300
+
+
+@pytest.mark.parametrize(("value", "expected"), [("1", 1), ("2", 2), ("600", 600), (" 900 ", 900), ("3600", 3600)])
+def test_configured_reasoner_timeout_is_used(monkeypatch: pytest.MonkeyPatch, value: str, expected: int) -> None:
+    monkeypatch.setenv("REASONER_TIMEOUT_SECONDS", value)
+    assert tier1._reasoner_timeout_seconds() == expected
+
+
+@pytest.mark.parametrize("value", ["abc", "1.5", "-5", "nan", "inf"])
+def test_malformed_reasoner_timeout_falls_back_to_the_default(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv("REASONER_TIMEOUT_SECONDS", value)
+    assert tier1._reasoner_timeout_seconds() == 300
+
+
+@pytest.mark.parametrize("value", ["0", "3601"])
+def test_out_of_range_reasoner_timeout_falls_back_to_the_default(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, value: str
+) -> None:
+    monkeypatch.setenv("REASONER_TIMEOUT_SECONDS", value)
+    with caplog.at_level(logging.WARNING, logger=tier1.__name__):
+        assert tier1._reasoner_timeout_seconds() == 300
+    assert any("reasoner_timeout_rejected" in r.getMessage() for r in caplog.records)
 
 
 def test_each_run_gives_the_reasoner_only_its_own_ontology(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

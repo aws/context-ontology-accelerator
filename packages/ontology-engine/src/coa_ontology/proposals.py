@@ -52,7 +52,7 @@ from coa_ontology.query_params import require_enum_value
 from coa_ontology.studio import changes as studio_changes
 from coa_ontology.studio import draft as studio_draft
 from coa_ontology.studio import queries as studio_queries
-from coa_ontology.validation.job_slots import JobSlots
+from coa_ontology.validation.job_slots import JobSlots, limit_from_env
 from coa_ontology.validation.schemas import MAX_VALIDATION_TIERS, ValidationTier, dedupe_preserving_order
 from coa_ontology.versions import deploy as version_deploy
 from coa_ontology.versions import principal as version_principal
@@ -2760,7 +2760,7 @@ _validation_jobs: dict[str, dict] = {}
 # Each proposal-validation request used to start its own daemon thread with no
 # upper bound. Cap the in-flight jobs per process and shed extra requests with
 # a 429 instead of queueing them invisibly.
-MAX_CONCURRENT_PROPOSAL_VALIDATIONS = 4
+MAX_CONCURRENT_PROPOSAL_VALIDATIONS = limit_from_env("MAX_CONCURRENT_PROPOSAL_VALIDATIONS", 4)
 _proposal_validation_slots = JobSlots(MAX_CONCURRENT_PROPOSAL_VALIDATIONS)
 
 # Sent as ``Retry-After`` on the 429. A typical job finishes well inside this.

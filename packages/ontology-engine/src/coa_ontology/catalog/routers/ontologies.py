@@ -29,6 +29,7 @@ does not use it: accept publishes an ontology version, which a deployment
 """
 
 import contextlib
+import errno
 import hashlib
 import ipaddress
 import logging
@@ -36,8 +37,10 @@ import math
 import os
 import re
 import socket
+import stat
 import urllib.parse
 import uuid
+import zlib
 from datetime import UTC, datetime
 from threading import Thread
 from typing import Annotated, Any, Literal
@@ -133,6 +136,113 @@ def _is_within_dir(directory: str, candidate: str) -> bool:
     except ValueError:
         # Mixed absolute/relative or different drives — cannot be inside.
         return False
+
+
+# What os.open reports for a link it may not follow: ELOOP (Linux, macOS), EMLINK
+# (FreeBSD), or ENOTDIR when a namespace's name is not a directory at all.
+_LINK_ERRNOS = frozenset({errno.ELOOP, errno.EMLINK, errno.ENOTDIR})
+
+# A namespace name as a storage directory takes it: no separator, no dot segment.
+_NAMESPACE_NAME = re.compile(r"[a-zA-Z0-9_\-]+")
+
+
+def _check_namespace(namespace: str) -> None:
+    """``ValueError`` unless ``namespace`` is a valid storage directory name.
+
+    ``fullmatch`` (not ``match`` with ``$``) because ``$`` also matches just before a
+    trailing newline, which would let a name that ends in a line break through.
+    """
+    if not _NAMESPACE_NAME.fullmatch(namespace):
+        raise ValueError(f"Invalid namespace: {namespace!r}")
+
+
+def _open_namespace_dir(namespace: str, *, create: bool = False) -> int:
+    """Open ``ONTOLOGY_STORAGE_PATH/<namespace>`` and return its directory descriptor.
+
+    The directory is opened by name from the storage root without following a
+    link. realpath on both sides of a containment check would let a namespace
+    directory linked to another namespace's pass (both resolve inside the root);
+    this raises ``ValueError`` for it instead. The root itself is configuration
+    and may be a link. ``create`` makes a missing root and namespace directory.
+    """
+    _check_namespace(namespace)
+    root = os.path.realpath(ONTOLOGY_STORAGE_PATH)
+    if create:
+        os.makedirs(root, exist_ok=True)
+    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if create:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(namespace, dir_fd=root_fd)
+        try:
+            return os.open(namespace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+        except OSError as e:
+            if e.errno in _LINK_ERRNOS:
+                raise ValueError(f"Path traversal detected in namespace: {namespace!r} is not a directory") from e
+            raise
+    finally:
+        os.close(root_fd)
+
+
+# What os.open reports for a name that is not a regular file it may open: a link (above), a
+# directory (EISDIR), a FIFO with no reader (ENXIO) or a socket (EOPNOTSUPP, ENXIO on Linux).
+_NOT_A_FILE_ERRNOS = _LINK_ERRNOS | {
+    errno.EISDIR,
+    errno.ENXIO,
+    errno.EOPNOTSUPP,
+    getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
+}
+
+
+def _open_namespace_file(ns_fd: int, name: str, flags: int) -> int:
+    """Open ``name`` in the namespace directory ``ns_fd`` without following a link.
+
+    ``ValueError`` for a symbolic link, for a hard link (a second name of a file,
+    perhaps another namespace's) and for anything but a regular file. O_TRUNC is
+    applied only once the file has passed, so a refused one is left as it was.
+    O_NONBLOCK keeps a FIFO planted at the name from blocking the open; a regular
+    file ignores it.
+    """
+    try:
+        fd = os.open(name, (flags & ~os.O_TRUNC) | os.O_NOFOLLOW | os.O_NONBLOCK, 0o666, dir_fd=ns_fd)
+    except OSError as e:
+        if e.errno in _NOT_A_FILE_ERRNOS:
+            raise ValueError(f"{name!r} is a link or not a regular file of this namespace") from e
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError(f"{name!r} is not a regular file of this namespace alone")
+        if flags & os.O_TRUNC:
+            os.ftruncate(fd, 0)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_namespace_file(namespace: str, path: str) -> bytes:
+    """The bytes of ``path``, a file directly in ``ONTOLOGY_STORAGE_PATH/<namespace>/``.
+
+    Neither the namespace directory nor the file is opened through a link (see
+    ``_open_namespace_dir`` and ``_open_namespace_file``). ``ValueError`` when the
+    namespace is invalid, when ``path`` is not directly in that directory, and when
+    the directory or the file is a symbolic link, a hard link or not a regular
+    file. An ``OSError`` of the open, such as ``FileNotFoundError``, passes through.
+    The caller decodes.
+    """
+    _check_namespace(namespace)  # before the name goes into a path
+    parent, name = os.path.split(os.path.abspath(path))
+    roots = {os.path.abspath(ONTOLOGY_STORAGE_PATH), os.path.realpath(ONTOLOGY_STORAGE_PATH)}
+    if parent not in {os.path.join(root, namespace) for root in roots}:
+        raise ValueError(f"{path!r} is not directly in the storage directory of namespace {namespace!r}")
+    ns_fd = _open_namespace_dir(namespace)
+    try:
+        fd = _open_namespace_file(ns_fd, name, os.O_RDONLY)
+    finally:
+        os.close(ns_fd)
+    with os.fdopen(fd, "rb") as fh:
+        return fh.read()
 
 
 def _stores(namespace: str | None) -> tuple[GraphStore, VectorStore]:
@@ -363,16 +473,20 @@ def download_ontology_file(ontology_id: str, namespace: str = "default"):
         )
     # SECURITY: the file must be inside this namespace's own directory, where
     # _persist_upload writes it. Inside the storage root is not enough: every other
-    # namespace's directory is inside it too.
+    # namespace's directory is inside it too. Neither that directory nor the file
+    # may be a link (a namespace directory linked to another namespace's resolves
+    # inside the root), so it is read without following one.
     real_fp = os.path.realpath(fp)
     if not _is_within_storage_root(real_fp):
         raise HTTPException(403, "Access denied: file path outside storage boundary")
-    ns_dir = os.path.join(os.path.realpath(ONTOLOGY_STORAGE_PATH), namespace)
-    if not re.fullmatch(r"[a-zA-Z0-9_\-]+", namespace) or not _is_within_dir(ns_dir, real_fp):
-        raise HTTPException(403, "Access denied: the file is not in this namespace's storage directory")
+    try:
+        raw = _read_namespace_file(namespace, fp)
+    except ValueError as e:
+        log.warning("download: refused the local file %s for %s in %s: %s", fp, ontology_id, namespace, e)
+        raise HTTPException(403, "Access denied: the file is not in this namespace's storage directory") from e
+    # Decoded outside the refusal above: a stored file that is not UTF-8 is an error, not a refusal.
+    body = raw.decode("utf-8")
     log.info("download: offloading local-file fallback %s for %s in %s", fp, ontology_id, namespace)
-    with open(real_fp, encoding="utf-8") as fh:
-        body = fh.read()
     download_url = dynamo_store.write_and_presign_ontology_download(namespace, ontology_id, body)
     return {"downloadUrl": download_url, "expiresInSeconds": _DOWNLOAD_URL_TTL_S}
 
@@ -1648,7 +1762,8 @@ def fetch_ontology_from_source(
         "application/rdf+xml",
         "application/ld+json",
     ]
-    headers = {"Accept": ", ".join(accept_formats)}
+    # Ask for an uncompressed body: httpx decompresses before the byte cap below sees a chunk.
+    headers = {"Accept": ", ".join(accept_formats), "Accept-Encoding": "identity"}
 
     import certifi
     import httpx as _httpx  # local to keep module import surface small
@@ -1684,14 +1799,22 @@ def fetch_ontology_from_source(
             if resp.status_code in (301, 302, 303, 307, 308):
                 raise HTTPException(400, "Redirects are not allowed for source_url")
             resp.raise_for_status()
+            # Some servers compress despite the identity request, so gzip and deflate are inflated here
+            # from the raw bytes, never past the cap. Other encodings are refused.
+            encoding = resp.headers.get("content-encoding", "").strip().lower()
+            if encoding not in ("", "identity", "gzip", "x-gzip", "deflate"):
+                raise HTTPException(502, f"source_url returned an unsupported Content-Encoding: {encoding[:40]}")
+            inflater = zlib.decompressobj(32 + zlib.MAX_WBITS) if encoding not in ("", "identity") else None
             buf = bytearray()
-            for chunk in resp.iter_bytes():
-                buf.extend(chunk)
-                if len(buf) > _FETCH_MAX_RESPONSE_BYTES:
-                    raise HTTPException(
-                        413,
-                        f"source_url response exceeds {_FETCH_MAX_RESPONSE_BYTES} bytes",
-                    )
+            try:
+                for chunk in resp.iter_raw():
+                    if inflater:
+                        chunk = inflater.decompress(chunk, _FETCH_MAX_RESPONSE_BYTES + 1 - len(buf))
+                    buf.extend(chunk)
+                    if len(buf) > _FETCH_MAX_RESPONSE_BYTES:
+                        raise HTTPException(413, f"source_url response exceeds {_FETCH_MAX_RESPONSE_BYTES} bytes")
+            except zlib.error as e:
+                raise HTTPException(502, "source_url returned a corrupt compressed response") from e
             content = bytes(buf)
     except _httpx.HTTPError as e:
         log.warning("source_url_fetch_failed: url=%s error_type=%s", source_url, type(e).__name__)
@@ -1969,24 +2092,17 @@ def _persist_upload(namespace: str, identifier: str, content: bytes, fmt: str) -
     Returns the destination path. File name is a slugified version of the
     ontology id so the path stays filesystem-safe.
     """
-    # SECURITY: reject path traversal characters in namespace. ``fullmatch`` (not
-    # ``match`` + ``$``) because ``$`` also matches just before a trailing
-    # newline, which would let ``"ns\n"`` through.
-    if not re.fullmatch(r"[a-zA-Z0-9_\-]+", namespace):
-        raise ValueError(f"Invalid namespace: {namespace!r}")
-    root = os.path.realpath(ONTOLOGY_STORAGE_PATH)
-    ns_dir = os.path.realpath(os.path.join(root, namespace))
-    if not _is_within_storage_root(ns_dir):
-        raise ValueError(f"Path traversal detected in namespace: {namespace!r}")
-    os.makedirs(ns_dir, exist_ok=True)
+    # SECURITY: reject path traversal characters in namespace, before the slug.
+    _check_namespace(namespace)
 
     # Reduce the caller-supplied ontology id to a filesystem-safe slug. The
-    # substitution maps every path separator to ``_``, and the resolved-dest
-    # check below is the actual containment guarantee — so the FULL id is kept
-    # rather than just its basename. Ontology ids are IRIs, and many differ only
-    # before the last ``/`` (``https://schema.org/`` vs
-    # ``http://purl.org/dc/terms/``); slugifying only the basename would collapse
-    # them onto one filename and each upload would overwrite the last.
+    # substitution maps every path separator to ``_``, and opening the file by
+    # that one name in the namespace directory is the actual containment
+    # guarantee — so the FULL id is kept rather than just its basename. Ontology
+    # ids are IRIs, and many differ only before the last ``/``
+    # (``https://schema.org/`` vs ``http://purl.org/dc/terms/``); slugifying only
+    # the basename would collapse them onto one filename and each upload would
+    # overwrite the last.
     full_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", identifier)
     if len(full_slug) > 200:
         # Truncation alone would merge any two ids sharing a 200-char prefix, so
@@ -2004,14 +2120,22 @@ def _persist_upload(namespace: str, identifier: str, content: bytes, fmt: str) -
     ext_map = {"turtle": "ttl", "rdf-xml": "xml", "owl-xml": "xml", "json-ld": "jsonld"}
     ext = ext_map.get((fmt or "turtle").lower(), "ttl")
 
-    dest = os.path.realpath(os.path.join(ns_dir, f"{slug}.{ext}"))
-    # Final belt-and-braces containment check on the resolved file path — this
-    # is the value that actually reaches ``open()``.
-    if os.path.dirname(dest) != ns_dir:
-        raise ValueError(f"Path traversal detected in ontology id: {identifier!r}")
-    with open(dest, "wb") as f:
+    name = f"{slug}.{ext}"
+    # SECURITY: the namespace directory and the file are opened by name from the
+    # storage root, neither through a link (see _open_namespace_dir), so the bytes
+    # land in this namespace's own directory: not through a namespace directory
+    # linked to another namespace's, and not through a link planted at the name.
+    ns_fd = _open_namespace_dir(namespace, create=True)
+    try:
+        fd = _open_namespace_file(ns_fd, name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+    except ValueError as e:
+        # A link, a second name of a file, a directory or a FIFO at the name: not always a traversal.
+        raise ValueError(f"Refused to write ontology id {identifier!r}: {e}") from e
+    finally:
+        os.close(ns_fd)
+    with os.fdopen(fd, "wb") as f:
         f.write(content)
-    return dest
+    return os.path.join(os.path.realpath(ONTOLOGY_STORAGE_PATH), namespace, name)
 
 
 # ── Presigned URL upload ──────────────────────────────────────────────

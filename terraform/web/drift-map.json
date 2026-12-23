@@ -1,0 +1,6 @@
+{
+  "pairs": {
+    "aws_iam_role.public_ui_spa_origin_request_fn_service_role_df7_ad07_b": "aws_iam_role.spa_origin_request",
+    "aws_lambda_function.public_ui_spa_origin_request_fn_f2_c1_f34_b": "aws_lambda_function.spa_origin_request"
+  }
+}

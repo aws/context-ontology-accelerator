@@ -1,8 +1,8 @@
 # The Lambdas install from requirements.lock.txt (hash-pinned), not this file.
 # After editing it, run scripts/relock-python-requirements.sh.
-cedarpy>=4.12.1
-pydantic>=2.14.2
-pydantic-settings>=2.15.0
+cedarpy>=4.12.2
+pydantic>=2.14.4
+pydantic-settings>=2.16.4
 structlog>=24.4.0
 cryptography>=50.0.2
 PyJWT>=2.15.1
@@ -16,4 +16,4 @@ requests>=2.34.2
 opensearch-py>=2.8.0
 # 2026.10.19 is the first certifi bundle without the roots behind the compromised
 # emSign intermediates. botocore also uses certifi's bundle over its own when installed.
-certifi>=2026.10.19
+certifi>=2026.11.20

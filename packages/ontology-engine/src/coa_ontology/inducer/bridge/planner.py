@@ -596,12 +596,19 @@ class BridgePlan:
     failed_tables: list[str] = field(default_factory=list)
 
 
+# A sentence ends at a Latin mark followed by a space, or at a CJK full stop.
+_SENTENCE_STOP = re.compile(r"[.!?](?= )|[。！？]")
+# CJK punctuation, kana, ideographs and full-width forms. CJK text closes a sentence
+# with "。" and takes no space before the next one; other text uses ". ".
+_CJK = re.compile("[\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff01-\uff9f]")
+
+
 def _clip(text: str, limit: int) -> str:
     text = " ".join(str(text or "").split())
     if len(text) <= limit:
         return text
     cut = text[:limit]
-    stop = cut.rfind(". ")
+    stop = max((m.start() for m in _SENTENCE_STOP.finditer(cut)), default=-1)
     return cut[: stop + 1] if stop > limit // 2 else cut.rstrip() + "…"
 
 
@@ -620,7 +627,16 @@ def merge_comment(
         return definition, True, "model"
     if definition.lower() in existing.lower():
         return existing, False, ""
-    return f"{existing.rstrip(' .')}. {definition}", False, ""
+    end = existing.rstrip()
+    # A CJK description can end in an ASCII name ("顧客の ID"); a CJK definition then decides.
+    if _CJK.match(end[-1:]) or (_CJK.search(end) and _CJK.match(definition)):
+        end = end.rstrip(" .")
+        sep = "" if end.endswith(("。", "！", "？")) else "。"
+    elif end.endswith(("!", "?")):
+        sep = " "
+    else:
+        end, sep = end.rstrip(" ."), ". "
+    return f"{end}{sep}{definition}", False, ""
 
 
 def _links(raw: Any, refs: dict[str, str]) -> list[tuple[str, str]]:

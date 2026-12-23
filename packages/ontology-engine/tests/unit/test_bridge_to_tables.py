@@ -308,6 +308,48 @@ class TestApplyAnswer:
         )
         assert text == "Amount billed in cents, excluding tax" and not replaced
 
+    @pytest.mark.parametrize(
+        ("existing", "definition", "expected"),
+        [
+            ("返却された日時。", "返却処理で設定される。", "返却された日時。返却処理で設定される。"),
+            ("異常の ID（anomaly_event_id）", "異常検知の記録。", "異常の ID（anomaly_event_id）。異常検知の記録。"),
+            ("返却された日時", "返却処理で設定される。", "返却された日時。返却処理で設定される。"),
+            ("顧客の ID", "顧客を識別する番号。", "顧客の ID。顧客を識別する番号。"),
+            ("顧客の ID.", "顧客を識別する番号。", "顧客の ID。顧客を識別する番号。"),
+            ("顧客の ID. ", "顧客を識別する番号。", "顧客の ID。顧客を識別する番号。"),
+            ("Customer ID for 顧客 records", "Set at check-in.", "Customer ID for 顧客 records. Set at check-in."),
+            ("반납 일시", "반납 처리에서 설정된다.", "반납 일시. 반납 처리에서 설정된다."),
+            ("Is the loan still open?", "Set at check-in.", "Is the loan still open? Set at check-in."),
+            ("Moment the book came back.", "Set at check-in.", "Moment the book came back. Set at check-in."),
+        ],
+    )
+    def test_appended_definition_follows_the_sentence_end_of_the_existing_script(self, existing, definition, expected):
+        text, replaced, _ = merge_comment(existing, definition, names=["returned_at"], llm_says_boilerplate=False)
+        assert text == expected and not replaced
+
+    @pytest.mark.parametrize(
+        ("definition", "chars", "expected"),
+        [
+            ("貸" * 50 + "。" + "出" * 50 + "。", 80, "貸" * 50 + "。"),
+            ("Is the loan still open? " + "x" * 80, 40, "Is the loan still open?"),
+            ("x" * 25 + "?" + "y" * 30, 40, "x" * 25 + "?" + "y" * 14 + "…"),
+        ],
+    )
+    def test_definition_is_clipped_at_its_last_sentence_end(self, definition, chars, expected):
+        table = _subs_table()
+        plan = BridgePlan()
+        apply_answer(
+            plan,
+            table,
+            table.columns,
+            {"columns": [{"name": "status", "definition": definition}]},
+            {},
+            include_table=False,
+            table_chars=600,
+            column_chars=chars,
+        )
+        assert plan.updates[f"{T}loans_status"].definition == expected
+
     def test_close_match_wins_when_both_proposed(self):
         links = {("s", "relatedMatch", "d"), ("s", "closeMatch", "d"), ("s", "relatedMatch", "e")}
         assert dedupe_links(links) == {("s", "closeMatch", "d"), ("s", "relatedMatch", "e")}

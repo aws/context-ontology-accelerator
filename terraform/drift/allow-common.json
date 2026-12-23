@@ -1,0 +1,109 @@
+[
+  {
+    "side": "generated",
+    "match": "null_resource.publish_asset_*",
+    "reason": "cdk-tf uploads each CDK asset zip to the bootstrap asset bucket for s3_bucket/s3_key; the hand roots point filename at the zips build-lambda-assets.mjs builds"
+  },
+  {
+    "side": "both",
+    "match": "aws_lambda_function.*",
+    "attribute": "filename",
+    "reason": "code packaging: the hand roots deploy the local zips build-lambda-assets.mjs builds, the CDK deploys from its asset bucket (s3_bucket/s3_key)"
+  },
+  {
+    "side": "both",
+    "match": "aws_lambda_function.*",
+    "attribute": "source_code_hash",
+    "reason": "code packaging: the hand roots hash the local zip they upload; the CDK names the asset object by its hash instead (s3_key)"
+  },
+  {
+    "side": "both",
+    "match": "aws_lambda_function.*",
+    "attribute": "s3_bucket",
+    "reason": "code packaging: the CDK deploys from its bootstrap asset bucket; the hand roots upload a local zip (filename)"
+  },
+  {
+    "side": "both",
+    "match": "aws_lambda_function.*",
+    "attribute": "s3_key",
+    "reason": "code packaging: the CDK deploys the asset object named by its hash; the hand roots upload a local zip (filename)"
+  },
+  {
+    "side": "both",
+    "match": "aws_lambda_function.*",
+    "attribute": "timeouts",
+    "reason": "cdk-tf gives every function a 30-minute delete timeout (VPC ENI release); a Terraform operation setting, not deployed configuration"
+  },
+  {
+    "side": "both",
+    "match": "aws_iam_role.*",
+    "attribute": "path",
+    "reason": "the converter writes IAM's default path /; the hand roots leave it unset, which is the same path"
+  },
+  {
+    "side": "both",
+    "match": "aws_iam_policy.*",
+    "attribute": "path",
+    "reason": "the converter writes IAM's default path /; the hand roots leave it unset, which is the same path"
+  },
+  {
+    "side": "both",
+    "match": "aws_iam_role.*",
+    "attribute": "name_prefix",
+    "reason": "the CDK names a role <stack>-<construct id>-<suffix>; the hand roots reproduce that prefix with name_prefix, while the converter leaves the name to Terraform"
+  },
+  {
+    "side": "both",
+    "match": "aws_sqs_queue.*",
+    "attribute": "max_message_size",
+    "reason": "the CDK leaves MaximumMessageSize unset (the SQS default, 1 MiB); the hand roots write 1048576 because the aws provider would otherwise send 256 KiB",
+    "value": 1048576
+  },
+  {
+    "side": "both",
+    "match": "aws_cloudwatch_event_rule.*",
+    "attribute": "state",
+    "reason": "the converter writes state = ENABLED, the rule's default state, which the hand roots leave unset",
+    "value": "ENABLED"
+  },
+  {
+    "side": "both",
+    "match": "aws_cloudwatch_log_group.*",
+    "attribute": "skip_destroy",
+    "reason": "the hand roots keep on destroy the log groups the CDK's Custom::LogRetention creates and leaves (true), and write the default (false) on the others"
+  },
+  {
+    "side": "both",
+    "match": "aws_security_group.*",
+    "attribute": "name_prefix",
+    "reason": "CloudFormation names a security group <stack>-<logical id>-<suffix>; the hand roots reproduce that prefix with name_prefix, while the converter leaves the name to Terraform"
+  },
+  {
+    "side": "generated",
+    "match": "aws_iam_role.custom_s3_auto_delete_objects_custom_resource_provider_*",
+    "reason": "the role of the CDK's autoDeleteObjects custom-resource provider; the hand roots empty their buckets on destroy with force_destroy instead"
+  },
+  {
+    "side": "generated",
+    "match": "aws_lambda_function.custom_s3_auto_delete_objects_custom_resource_provider_*",
+    "reason": "the CDK's autoDeleteObjects custom-resource provider; the hand roots empty their buckets on destroy with force_destroy instead"
+  },
+  {
+    "side": "both",
+    "match": "aws_lambda_permission.*",
+    "attribute": "statement_id",
+    "reason": "AWS::Lambda::Permission has no statement id; cdk-tf names one after the resource, the hand roots let Terraform pick it"
+  },
+  {
+    "side": "both",
+    "match": "aws_iam_policy.*",
+    "attribute": "tags",
+    "reason": "AWS::IAM::ManagedPolicy takes no tags in CloudFormation; the hand roots' provider default tags reach the policy"
+  },
+  {
+    "side": "both",
+    "match": "aws_iam_policy.*",
+    "attribute": "name_prefix",
+    "reason": "CloudFormation names a managed policy <stack>-<logical id>-<suffix>; the hand roots reproduce that prefix with name_prefix, while the converter leaves the name to Terraform"
+  }
+]

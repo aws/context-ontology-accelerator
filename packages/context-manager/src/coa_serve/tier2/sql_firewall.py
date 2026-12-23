@@ -811,6 +811,9 @@ class _QueryRefs:
     # Set when a relation names no stored table (a table function or pass-through
     # query): the label from ``table_source_reason``, and every other field is empty.
     unattributed_relation: str | None = None
+    # Set when any NATURAL join in the statement (CTEs and subqueries included) compares
+    # columns the statement never names; statement-wide on purpose, like unqualified columns.
+    natural_join: bool = False
 
 
 @dataclass(frozen=True)
@@ -1352,9 +1355,9 @@ class SQLFirewall:
         """Return a denial reason if the query exposes denied columns of ``table``.
 
         Fail-closed on ``SELECT *`` / ``table.*``, on a whole-row reference to
-        ``table`` and on a column alias list over it (cannot prove denied columns
-        are excluded), and treats unqualified columns as potentially belonging to
-        any in-scope table.
+        ``table``, on a column alias list over it and on a NATURAL join (cannot
+        prove denied columns are excluded), and treats unqualified and USING
+        columns as potentially belonging to any in-scope table.
         """
         if not denied:
             return None
@@ -1364,6 +1367,8 @@ class SQLFirewall:
             return f"Access denied: whole-row reference may expose restricted columns of '{table}'"
         if table in refs.renamed_tables:
             return f"Access denied: column alias list may rename restricted columns of '{table}'"
+        if refs.natural_join:
+            return f"Access denied: NATURAL JOIN is not allowed in a query over '{table}', which has restricted columns"
         blocked = (refs.columns_by_table.get(table, set()) | set(refs.unqualified_columns)) & denied
         if blocked:
             cols = ", ".join(f"{table}.{c}" for c in sorted(blocked))
@@ -1842,6 +1847,12 @@ class SQLFirewall:
                     columns_by_table.setdefault(table, set()).add(name_lc)
             else:
                 unqualified.add(name_lc)
+        # A USING column is a bare Identifier read from both sides, so charge it like an unqualified column.
+        joins = list(parsed.find_all(sqlglot.exp.Join))
+        for join in joins:
+            for ident in join.args.get("using") or []:
+                if ident.name:
+                    unqualified.add(ident.name.lower())
 
         return _QueryRefs(
             tables=frozenset(tables),
@@ -1852,6 +1863,7 @@ class SQLFirewall:
             table_refs=frozenset(table_refs),
             whole_row_tables=frozenset(whole_row_tables),
             renamed_tables=frozenset(renamed_tables),
+            natural_join=any(join.method == "NATURAL" for join in joins),
         )
 
     @staticmethod

@@ -17,8 +17,10 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
+from functools import cache
+from importlib.resources import files
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -26,7 +28,7 @@ import jsonschema  # type: ignore[import-untyped, unused-ignore]  # stubs: only 
 import structlog
 import yaml
 from coa_common.governed_model import _shape
-from coa_common.governed_model.bodies import SqlBody, parse_sql_predicate, render_sql
+from coa_common.governed_model.bodies import SqlBody, encode_body, parse_sql_predicate, render_sql
 from coa_common.governed_model.catalog import Catalog
 from coa_common.governed_model.datasets import Dataset, Field, encode_dataset
 from coa_common.governed_model.entities import Entity, encode_entity
@@ -36,7 +38,6 @@ from coa_common.governed_model.metrics import (
     Metric,
     SqlStatementMeasure,
     encode_metric,
-    parse_measure_text,
 )
 from coa_common.governed_model.refusals import (
     CORRUPT_RECORD,
@@ -49,6 +50,7 @@ from coa_common.governed_model.refusals import (
 )
 from coa_common.governed_model.relationships import Relationship
 from coa_common.governed_model.segments import Segment, encode_segment
+from sqlglot.dialects.dialect import Dialect
 
 from coa_metrics import interchange_sources, ossie_foreign, sql_contract
 from coa_metrics.governed_sides import (
@@ -109,7 +111,9 @@ _MESSAGE = 200
 _PAYLOAD_KEYS = {
     "model": frozenset({"formatVersion", "segments", "metrics", "relationships", "sources"}),
     "dataset": frozenset({"dataSourceId", "sourceKind", "entity"}),
-    "field": frozenset({"dimension", "filterable", "scale", "datatype", "predicate", "segment", "entityClass"}),
+    "field": frozenset(
+        {"dimension", "filterable", "scale", "datatype", "predicate", "segment", "entityClass", "fragmentMemberOnly"}
+    ),
     "relationship": frozenset({"cardinality"}),
     "metric": frozenset({"metric", "fragmentMetric"}),
 }
@@ -245,7 +249,7 @@ def load(text: str) -> Any:
     if text.lstrip().startswith("{"):
         return _json(text)
     try:
-        return yaml.load(text, Loader=_StrictLoader)  # noqa: S506 - SafeLoader subclass
+        return yaml.load(text, Loader=_StrictLoader)  # nosec B506  # SafeLoader subclass
     except ModelError:
         raise
     except (yaml.YAMLError, ValueError, TypeError, RecursionError) as exc:  # TypeError: a list as a mapping key
@@ -466,7 +470,7 @@ def _native_dimension(f: dict[str, Any], carried: Any, datatype: str) -> Any:
 def _export_field(catalog: Catalog, namespace: str, dataset: Dataset, f: Field) -> dict[str, Any]:
     out: dict[str, Any] = {
         "name": f.name,
-        "expression": _expression(f.column or f.name),
+        "expression": _expression(_sql_identifier(f.column or f.name)),
         "datatype": _TO_OSSIE[f.datatype],
     }
     if f.datatype in _TIME_TYPES or f.dimension is not None:
@@ -488,15 +492,48 @@ def _export_field(catalog: Catalog, namespace: str, dataset: Dataset, f: Field) 
     return {**out, "custom_extensions": exts} if exts else out
 
 
+# Engines COA writes SQL for; it quotes a name reserved by any of them.
+_SQL_WRITE_DIALECTS = ("trino", "athena", "redshift", "snowflake", "spark", "duckdb")
+
+
+@cache
+def _sql_reserved() -> frozenset[str]:
+    """Upper-cased words COA double-quotes in exported SQL.
+
+    The union of each target engine's reserved keywords (from sqlglot's per-dialect generators), plus the residual
+    ANSI words read from the ``sql_reserved_extra.txt`` data file. sqlglot's per-dialect lists are incomplete, so the
+    data file fills the gaps; it should shrink as sqlglot marks more of these words reserved.
+    """
+    words = {
+        keyword.strip().upper()
+        for dialect in _SQL_WRITE_DIALECTS
+        for keyword in (Dialect.get_or_raise(dialect).generator().RESERVED_KEYWORDS or ())
+    }
+    extra = files("coa_metrics").joinpath("sql_reserved_extra.txt").read_text(encoding="utf-8")
+    words.update(word.upper() for line in extra.splitlines() if not line.startswith("#") for word in line.split())
+    return frozenset(words)
+
+
+def _sql_identifier(name: str) -> str:
+    if _IDENT.fullmatch(name) and name.upper() not in _sql_reserved():
+        return name
+    return '"' + name.replace('"', '""') + '"'
+
+
 def _export_segment_field(catalog: Catalog, namespace: str, dataset: Dataset, segment: Segment) -> dict[str, Any]:
     assert isinstance(segment.body, SqlBody)
     extra = {
         k: v for k, v in encode_segment(segment).items() if k not in ("name", "scope", "body") and v not in ([], {})
     }
     payload = {"segment": {"segmentId": segment.segment_id, **extra}}
+    columns = {f.name: f.column or f.name for f in dataset.fields}
+    conditions = segment.body.conditions
+    physical = tuple(replace(c, field=_sql_identifier(columns[c.field])) for c in conditions)
+    if physical != conditions:
+        payload["segment"]["predicateFields"] = [c.field for c in conditions]
     field: dict[str, Any] = {
         "name": segment.name,
-        "expression": _expression(render_sql(segment.body)),
+        "expression": _expression(render_sql(SqlBody(physical))),
         "datatype": "Boolean",
     }
     if segment.description is not None:
@@ -580,9 +617,11 @@ def _export_sql_statement(
 
 def _render_measure(measure: AggMeasure) -> str:
     """ANSI text for one measure: COUNT_DISTINCT is COUNT(DISTINCT x), never a non-SQL function name."""
+    dataset, field = measure.field.split(".", 1)
+    reference = f"{_sql_identifier(dataset)}.{_sql_identifier(field)}"
     if measure.agg == "COUNT_DISTINCT":
-        return f"COUNT(DISTINCT {measure.field})"
-    return f"{measure.agg}({measure.field})"
+        return f"COUNT(DISTINCT {reference})"
+    return f"{measure.agg}({reference})"
 
 
 def _table_dataset(catalog: Catalog, namespace: str, metric: Metric) -> bool:
@@ -788,6 +827,16 @@ def _legacy_tables(catalog: Catalog, namespace: str) -> list[tuple[str, str]]:
     )
 
 
+def _available_name(name: str, taken: set[str]) -> str:
+    candidate = name
+    suffix = 2
+    while candidate.casefold() in taken:
+        candidate = f"{name}_{suffix}"
+        suffix += 1
+    taken.add(candidate.casefold())
+    return candidate
+
+
 def _synthesized_datasets(
     catalog: Catalog,
     namespace: str,
@@ -803,9 +852,18 @@ def _synthesized_datasets(
     if not tables:
         raise ModelError(INVALID_DATASET, "the namespace has nothing Ossie can hold: no datasets and no legacy metrics")
     short = [table.rsplit(".", 1)[-1] for table, _ in tables]
+    taken_names = {name.casefold() for name in taken or ()}
+    names = [
+        name if short.count(name) == 1 and name.casefold() not in taken_names else table
+        for (table, _), name in zip(tables, short, strict=True)
+    ]
+    fragment_tables = set(extra)
+    used = {name.casefold() for pair, name in zip(tables, names, strict=True) if pair not in fragment_tables}
+    used.update(taken_names)
     out = []
-    for (table, source_id), name in zip(tables, short, strict=True):
-        name = name if short.count(name) == 1 and name not in (taken or ()) else table
+    for (table, source_id), name in zip(tables, names, strict=True):
+        if (table, source_id) in fragment_tables:
+            name = _available_name(name, used)
         payload = {"dataSourceId": source_id, "sourceKind": "table"}
         out.append({"name": name, "source": table, "custom_extensions": [_ext(payload)]})
         report.loss(
@@ -862,7 +920,7 @@ def export_ossie(
     _legacy_store_losses(legacy_store, report)
     exported = [_export_dataset(catalog, namespace, d, as_fields[d.name]) for d in datasets]
     datasets_out = _with_fragment_datasets(catalog, namespace, exported, fragment_metrics, report)
-    metrics += _fragment_metrics(catalog, namespace, fragment_metrics, datasets_out)
+    metrics += _fragment_metrics(catalog, namespace, fragment_metrics, datasets_out, report)
     doc: dict[str, Any] = {"version": VERSION, "name": name, "datasets": datasets_out}
     if relationships:
         doc["relationships"] = relationships
@@ -878,10 +936,6 @@ def export_ossie(
     return doc, report.as_dict()
 
 
-def _dataset_of_table(datasets: list[dict[str, Any]]) -> dict[str, str]:
-    return {str(d["source"]): str(d["name"]) for d in datasets if isinstance(d.get("source"), str)}
-
-
 def _with_fragment_datasets(
     catalog: Catalog,
     namespace: str,
@@ -889,42 +943,68 @@ def _with_fragment_datasets(
     fragments: Sequence[FragmentMetric],
     report: _Report,
 ) -> list[dict[str, Any]]:
-    """The datasets: the exported ones, or the synthesized ones, with one for each fragment table none holds."""
-    held = _dataset_of_table(exported)
-    extra = sorted({(f.source_table, f.data_source_id) for f in fragments if f.source_table not in held})
+    """The exported datasets plus a dataset for each unread fragment pair.
+
+    When no datasets are exported the synthesized ones stand in, and each (table, data source)
+    pair no exported dataset reads gets its own dataset.
+    """
+    held = {(d["source"], _coa_data(d)["dataSourceId"]) for d in exported}
+    extra = sorted({(f.source_table, f.data_source_id) for f in fragments} - held)
     if exported and not extra:
         return exported
     if not exported:
-        out = _synthesized_datasets(catalog, namespace, report, extra)
-    else:
-        added = _synthesized_datasets(catalog, namespace, report, extra, taken={d["name"] for d in exported})
-        out = sorted([*exported, *added], key=lambda d: d["name"])
-    _refuse_repeated_fragment_tables(out, {table for table, _ in extra})
-    return out
+        return _synthesized_datasets(catalog, namespace, report, extra)
+    added = _synthesized_datasets(catalog, namespace, report, extra, taken={d["name"] for d in exported})
+    return sorted([*exported, *added], key=lambda d: d["name"])
 
 
-def _refuse_repeated_fragment_tables(datasets: list[dict[str, Any]], tables: set[str]) -> None:
-    """A dataset written for a fragment metric's table must have a name no other dataset has.
-
-    The metric-store SQL metrics' own datasets keep the names they always had, even a repeated one.
-    """
-    names = [d["name"] for d in datasets]
-    repeated = sorted({d["name"] for d in datasets if d["source"] in tables and names.count(d["name"]) > 1})
-    if repeated:
-        raise ModelError(INVALID_DATASET, f"the export would write two datasets named {repeated[0]!r}")
+def _fragment_member_field(dataset: dict[str, Any], column: str, catalog: Catalog, namespace: str) -> tuple[str, bool]:
+    """Resolve the counted field; the flag is True when export had to add a suffixed field for it."""
+    fields = dataset.setdefault("fields", [])
+    expression = _sql_identifier(column)
+    for field in fields:
+        sql = _ansi(field["expression"])
+        if sql == expression or (sql and _IDENT.fullmatch(sql) and sql.casefold() == expression.casefold()):
+            return str(field["name"]), False
+    name = _available_name(column, {field["name"].casefold() for field in fields})
+    added: dict[str, Any] = {"name": name, "expression": _expression(expression)}
+    if dataset.get("primary_key"):
+        # Import drops these export-only fields on keyed datasets. It skips keyless datasets entirely.
+        added["custom_extensions"] = _extensions(
+            catalog, namespace, f"field:{dataset['name']}.{name}", {"fragmentMemberOnly": True}
+        )
+    fields.append(added)
+    return name, name != column
 
 
 def _fragment_metrics(
-    catalog: Catalog, namespace: str, fragments: Sequence[FragmentMetric], datasets: list[dict[str, Any]]
+    catalog: Catalog,
+    namespace: str,
+    fragments: Sequence[FragmentMetric],
+    datasets: list[dict[str, Any]],
+    report: _Report,
 ) -> list[dict[str, Any]]:
     """Each fragment metric as a native metric: the member count a plain Ossie reader sees, and the record."""
-    dataset = _dataset_of_table(datasets)
+    by_table = {(d["source"], _coa_data(d)["dataSourceId"]): d for d in datasets}
+    suffixed: set[tuple[str, str]] = set()
     out = []
     for f in sorted(fragments, key=lambda f: f.name):
-        key = f.member_key.rpartition(".")[2]
+        source = (f.source_table, f.data_source_id)
+        dataset = by_table[source]
+        column = f.member_key.rpartition(".")[2]
+        field, renamed = _fragment_member_field(dataset, column, catalog, namespace)
+        if renamed:
+            suffixed.add((dataset["name"], field))
+        if (dataset["name"], field) in suffixed:
+            report.loss(
+                f"metric:{f.name}",
+                "fragment.memberKey",
+                "fragment_member_field_conflict",
+                f"dataset {dataset['name']!r} already uses {column!r}; field {field!r} reads the member column",
+            )
         metric: dict[str, Any] = {
             "name": f.name,
-            "expression": _expression(f"COUNT(DISTINCT {dataset[f.source_table]}.{key})"),
+            "expression": _expression(f"COUNT(DISTINCT {_sql_identifier(dataset['name'])}.{_sql_identifier(field)})"),
         }
         if f.description:
             metric["description"] = f.description
@@ -1079,12 +1159,19 @@ class _Importer:
         if self.foreign:
             return ossie_foreign.column(f["expression"]) or ""
         text = _ansi(f["expression"]) or ""
+        if text.startswith('"') and text.endswith('"'):
+            column = text[1:-1]
+            return column if _IDENT.fullmatch(column) else ""
         return text if _IDENT.match(text) else ""
 
     def _field(self, dataset: dict[str, Any], f: dict[str, Any], foreign: bool, graph: bool) -> dict[str, Any] | None:
         path = f"field:{dataset['name']}.{f['name']}"
         coa, carried = _split(f.get("custom_extensions", []), "field", path, self.report)
         self._keep(path, carried)
+        if "fragmentMemberOnly" in coa:
+            if len(coa) != 1 or coa["fragmentMemberOnly"] is not True:
+                raise ModelError(SCHEMA_VALIDATION, f"{path}: fragmentMemberOnly must be true and stand alone")
+            return None
         if "segment" in coa:
             self.field_segments.append({"dataset": dataset["name"], "field": f, "segment": coa["segment"]})
             return None
@@ -1238,6 +1325,28 @@ def _import_relationships(imp: _Importer, model: dict[str, Any]) -> None:
         imp.report["imported"] += 1
 
 
+def _restore_predicate_fields(text: str, names: Any, dataset: Dataset, path: str) -> SqlBody:
+    conditions = parse_sql_predicate(text, quoted_columns=True).conditions
+    if not isinstance(names, list) or len(names) != len(conditions):
+        raise ModelError(SCHEMA_VALIDATION, f"{path}: predicateFields must name a field for each comparison")
+    restored = []
+    for condition, name in zip(conditions, names, strict=True):
+        field = dataset.field(name)
+        if field is None:
+            raise ModelError(
+                SCHEMA_VALIDATION,
+                f"{path}: predicateFields names unknown field {name!r} for source column {condition.field!r}",
+            )
+        column = field.column or field.name
+        if column != condition.field:
+            raise ModelError(
+                SCHEMA_VALIDATION,
+                f"{path}: field {name!r} reads source column {column!r}, but the predicate uses {condition.field!r}",
+            )
+        restored.append(replace(condition, field=field.name))
+    return SqlBody(tuple(restored))
+
+
 def _import_segments(imp: _Importer, model: dict[str, Any]) -> None:
     for seg in model.get("segments", []):
         imp.catalog.create_segment(
@@ -1246,8 +1355,13 @@ def _import_segments(imp: _Importer, model: dict[str, Any]) -> None:
         imp.report["imported"] += 1
     for item in imp.field_segments:
         text = _ansi(item["field"]["expression"]) or ""
-        body = {"sql": {"predicate": parse_sql_predicate(text) and text}}
         extra = {k: v for k, v in item["segment"].items() if k != "segmentId"}
+        names = extra.pop("predicateFields", None)
+        body = {"sql": {"predicate": text}}
+        if names is not None:
+            dataset = imp.catalog.get_dataset(imp.ns, item["dataset"])
+            path = f"field:{dataset.name}.{item['field']['name']}"
+            body = encode_body(_restore_predicate_fields(text, names, dataset, path))
         if "description" in item["field"]:  # the field's own description wins, as a metric's native one does
             extra["description"] = item["field"]["description"]
         imp.catalog.create_segment(
@@ -1288,7 +1402,7 @@ def _metric_measure(imp: _Importer, m: dict[str, Any]) -> AggMeasure:
         found = ossie_foreign.measure(m["expression"])
         if found is not None:
             return ossie_foreign.stored_measure(found, imp.plan)
-    return parse_measure_text(_ansi(m["expression"]) or "")
+    return ossie_foreign.parse_measure(_ansi(m["expression"]) or "")
 
 
 def _import_metrics(imp: _Importer, model: dict[str, Any]) -> None:

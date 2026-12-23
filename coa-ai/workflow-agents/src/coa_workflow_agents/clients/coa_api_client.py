@@ -9,9 +9,10 @@ logic (that is the tool layer's job): build the call, attach the bearer token,
 raise ``CoaApiError`` on an HTTP error. Transport errors propagate as ``requests``
 exceptions.
 
-The only retry is for POSTs that carry a ``clientToken``: a timeout, connection
+Two kinds of call are retried. A POST that carries a ``clientToken``: a timeout, connection
 error or HTTP 503 is retried with the same token, which COA de-duplicates, and a
-409 saying the token's first request is still running is waited out. Every other
+409 saying the token's first request is still running is waited out. A GET that
+gets 500/502/503/504 is re-sent (3 attempts, ``Retry-After`` honored). Every other
 call is sent once.
 """
 
@@ -162,6 +163,11 @@ _IDEMPOTENT_RETRY_ATTEMPTS = 3
 _IDEMPOTENT_RETRY_BACKOFF_S = 1.0
 _RETRYABLE_HTTP_STATUS = 503
 _CLIENT_TOKEN_FIELD = "clientToken"
+# GETs are idempotent: re-send on a backend 5xx (never a write).
+_GET_RETRY_STATUSES = frozenset({500, 502, 503, 504})
+_GET_RETRY_ATTEMPTS = 3
+_GET_RETRY_BACKOFF_S = 1.0
+_GET_RETRY_MAX_WAIT_S = 30.0
 # A retry that reaches COA while the token's first request still runs gets a 409
 # with this text (coa_common.idempotency). Wait for it: the first response is
 # then replayed, rather than failing a job that did start.
@@ -354,7 +360,22 @@ class CoaApiClient:
         token = self.token_provider.get_id_token()
         headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
         try:
-            resp = self._session.request(method, url, json=json_body, headers=headers, timeout=self.timeout_s)
+            for attempt in range(1, _GET_RETRY_ATTEMPTS + 1):
+                resp = self._session.request(method, url, json=json_body, headers=headers, timeout=self.timeout_s)
+                if method != "GET" or resp.status_code not in _GET_RETRY_STATUSES or attempt == _GET_RETRY_ATTEMPTS:
+                    break
+                retry_after = resp.headers.get("Retry-After")
+                wait_s = float(retry_after) if isinstance(retry_after, str) and retry_after.isdigit() else None
+                wait_s = min(wait_s if wait_s is not None else _GET_RETRY_BACKOFF_S * attempt, _GET_RETRY_MAX_WAIT_S)
+                logger.warning(
+                    "coa_api_retry",
+                    method=method,
+                    route=sanitized_route(path),
+                    status_code=resp.status_code,
+                    attempt=attempt,
+                    wait_s=wait_s,
+                )
+                time.sleep(wait_s)
         except requests.RequestException as exc:
             logger.warning(
                 "coa_api_error",

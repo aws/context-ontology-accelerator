@@ -114,7 +114,7 @@ def _ci_jobs() -> dict[str, dict[str, Any]]:
     defined: dict[str, Any] = {}
     for path in [*sorted(_CI_DIR.glob("*.yml")), ROOT / ".gitlab-ci.yml"]:
         if path.exists():
-            defined.update(yaml.load(path.read_text(encoding="utf-8"), Loader=_CiLoader) or {})
+            defined.update(yaml.load(path.read_text(encoding="utf-8"), Loader=_CiLoader) or {})  # nosec B506  # SafeLoader subclass
 
     def resolved(name: str) -> dict[str, Any]:
         job = defined.get(name)

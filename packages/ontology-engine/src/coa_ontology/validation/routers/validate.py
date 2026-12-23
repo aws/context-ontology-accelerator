@@ -15,7 +15,7 @@ from fastapi import APIRouter, HTTPException, Request
 from rdflib import Graph
 
 from coa_ontology import dynamo_store
-from coa_ontology.validation.job_slots import JobSlots
+from coa_ontology.validation.job_slots import JobSlots, limit_from_env
 from coa_ontology.validation.schemas import (
     JobResponse,
     JobStatus,
@@ -51,7 +51,7 @@ _job_namespaces: dict[str, str] = {}  # job_id → namespace
 # burst of requests grew CPU, memory and thread count in the task until it
 # slowed down or was killed. Cap the in-flight jobs per process and shed extra
 # requests with a 429 instead of queueing them invisibly.
-MAX_CONCURRENT_VALIDATION_JOBS = 4
+MAX_CONCURRENT_VALIDATION_JOBS = limit_from_env("MAX_CONCURRENT_VALIDATION_JOBS", 4)
 _job_slots = JobSlots(MAX_CONCURRENT_VALIDATION_JOBS)
 
 # Sent as ``Retry-After`` on the 429. A typical job finishes well inside this.

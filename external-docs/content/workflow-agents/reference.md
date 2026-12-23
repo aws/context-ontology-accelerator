@@ -1029,7 +1029,7 @@ COA fetches the source (`ontology_id` must already be registered, or COA returns
 **Arguments**
 
 - `ontology_id` (string, required): The registered ontology to refresh.
-- `source_url` (string, optional): Override URL to fetch from; must be `https://` (COA refuses hosts that do not resolve to public addresses).
+- `source_url` (string, optional): Override URL to fetch from; must be `https://` (COA refuses hosts that do not resolve to public addresses, redirects with 400, a body over 64 MB with 413, and a compressed body other than gzip or deflate with 502).
 
 **Returns**
 

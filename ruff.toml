@@ -10,6 +10,7 @@ select = ["E", "F", "I", "UP", "B", "SIM", "D"]
 extend-select = [
   "PGH004", "PIE790", "PIE794", "PIE796", "PIE804", "PLR0133", "PLW0120", "PLW0127", "PLW0128", "PLW0129",
   "PT010", "PT014", "PT015", "PT024", "PT025", "PT026", "PT027", "RUF018",
+  "T20",
 ]
 
 [lint.pydocstyle]
@@ -18,12 +19,17 @@ convention = "google"
 [lint.per-file-ignores]
 # Docstrings (D) are required only on distributed library/service code under src/
 # and deployed handlers. Tests, demos, and dev scripts are exempt.
-"**/tests/**" = ["E402", "D"]
-"**/test/**" = ["D"]
-"**/demo/**" = ["D"]
-"**/demos/**" = ["D"]
-"**/scripts/**" = ["D"]
+"**/tests/**" = ["E402", "D", "T20"]
+"**/test/**" = ["D", "T20"]
+"**/demo/**" = ["D", "T20"]
+"**/demos/**" = ["D", "T20"]
+"**/scripts/**" = ["D", "T20"]
+"**/examples/**" = ["T20"]
+# CLIs and CI scripts write to stdout on purpose; the vkg-reload Lambda logs through print until it moves to structlog.
+"context-edition/coa-cli/**" = ["T20"]
+"ci/**" = ["T20"]
+"infra/lambda/vkg-reload/**" = ["T20"]
 # Benchmark strategies embed verbatim LLM prompt literals. Reflowing them to fit
 # the line limit would change the bytes sent to the model and break run-to-run
 # comparability, so E501 is exempt here too.
-"benchmarks/**" = ["D", "E501"]
+"benchmarks/**" = ["D", "E501", "T20"]

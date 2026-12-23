@@ -73,6 +73,7 @@ from rdflib.plugins.sparql import prepareQuery
 from rdflib.plugins.sparql.algebra import translatePName, translatePrologue, traverse
 from rdflib.plugins.sparql.parser import parseQuery
 from rdflib.plugins.sparql.parserutils import CompValue
+from rdflib.plugins.sparql.sparql import Query
 
 from ...clients.neptune import DEFAULT_MAX_RESULTS
 
@@ -233,6 +234,13 @@ def _without_comments(sparql: str) -> str:
     return "".join(kept).strip()
 
 
+# A check parses the text it is given, its rewrites and its probes several times over, at tens of
+# milliseconds a parse, so each text is parsed once. A cached tree or query is only read: the one view
+# that rewrites a tree in place, its prefixed names expanded, is made from a parse of its own.
+_CACHED_TEXTS = 128
+
+
+@functools.lru_cache(maxsize=_CACHED_TEXTS)
 def _parses(sparql: str) -> bool:
     try:
         parseQuery(sparql)
@@ -250,9 +258,14 @@ def _parser_reads_a_comment(sparql: str) -> bool:
     return "#" in sparql and not _parses(sparql.replace("#", _COMMENT_PROBE))
 
 
-def _algebra_of(sparql: str) -> CompValue | None:
+@functools.lru_cache(maxsize=_CACHED_TEXTS)
+def _prepared(sparql: str) -> Query:
+    return prepareQuery(sparql)
+
+
+def _algebra_of(sparql: str, prepare: Callable[[str], Query] = _prepared) -> CompValue | None:
     try:
-        return prepareQuery(sparql).algebra
+        return prepare(sparql).algebra
     except Exception:
         return None
 
@@ -368,12 +381,20 @@ def _walk(node: Any) -> Iterator[CompValue]:
     return (n for n in _once(node, _children) if isinstance(n, CompValue))
 
 
+@functools.lru_cache(maxsize=_CACHED_TEXTS)
 def _tree_of(sparql: str) -> ParseResults:
     """The parse tree: unlike the algebra, it keeps every pattern the text has."""
     try:
         return parseQuery(sparql)
     except Exception as e:
         raise UnsafeSPARQLError(FirewallRule.FAIL_CLOSED, "Query does not parse as a tree") from e
+
+
+@functools.lru_cache(maxsize=_CACHED_TEXTS)
+def _expanded_tree_of(sparql: str) -> Any:
+    """The parse tree's query part with its prefixed names expanded, from a parse that is not the cached tree."""
+    _tree_of(sparql)  # refuses a text that does not parse, as the tree does
+    return _expanded_tree(parseQuery(sparql))
 
 
 def _iris(node: Any) -> Iterator[URIRef]:
@@ -448,9 +469,8 @@ class SPARQLFirewall:
         if _names_a_hint(text, algebra):
             raise UnsafeSPARQLError(FirewallRule.WORK_BOUND, "Engine query hints are not allowed")
         _refuse_escapes_outside_literals(text)  # F4: names must be compared as the engine reads them
-        tree = _tree_of(text)
-        _refuse_repeated_prefix_labels(tree)
-        submitted = _check_iris(tree)
+        _refuse_repeated_prefix_labels(_tree_of(text))
+        submitted = _check_iris(text)
         self._check_patterns(text, algebra, named_graph, submitted=True)  # F5, F2, F4
         if form == QueryForm.DESCRIBE:
             raise UnsafeSPARQLError(
@@ -468,7 +488,7 @@ class SPARQLFirewall:
         if denied_predicates:
             _check_denied_predicates(algebra, denied_predicates)  # F7, on the algebra
             # and on the parse tree, which keeps the patterns rdflib's translation can lose
-            _check_denied_predicates(_expanded_tree(_tree_of(text)), denied_predicates)
+            _check_denied_predicates(_expanded_tree_of(text), denied_predicates)
         _check_work_bound(submitted, query_timeout_ms)
         if query_timeout_ms is not None:
             text = self._with_timeout(text, form, named_graph, limit, query_timeout_ms)  # F6
@@ -485,7 +505,7 @@ class SPARQLFirewall:
         if not sparql or not sparql.strip():
             raise UnsafeSPARQLError(FirewallRule.FAIL_CLOSED, "Empty SPARQL")
         try:
-            algebra = prepareQuery(sparql).algebra
+            algebra = _prepared(sparql).algebra
         except Exception as e:
             # Every update form lands here: the query grammar cannot parse it.
             raise UnsafeSPARQLError(FirewallRule.READ_ONLY, f"Not a read-only SPARQL query ({type(e).__name__})") from e
@@ -645,14 +665,18 @@ class SPARQLFirewall:
     def _verify(
         cls, text: str, form: QueryForm, named_graph: str | None, limit: int | None, checked: CompValue | None = None
     ) -> None:
-        """F4 on the final text, the one executed: every rule again, and the checked query plus only the rewrites."""
-        algebra = _algebra_of(text)
+        """F4 on the final text, the one executed: every rule again, and the checked query plus only the rewrites.
+
+        The final text is parsed afresh, never taken from the cache: when it is the checked text, a cached parse would
+        be the checked query itself, and the comparison would then depend on whether the cache still held it.
+        """
+        algebra = _algebra_of(text, prepareQuery)
         if algebra is None:
             raise UnsafeSPARQLError(FirewallRule.FAIL_CLOSED, "Rewritten query does not parse")
         if algebra.name != form.value:
             raise UnsafeSPARQLError(FirewallRule.FAIL_CLOSED, "Rewritten query changed form")
         _refuse_escapes_outside_literals(text)
-        _check_iris(_tree_of(text))
+        _check_iris(text)
         cls._check_patterns(text, algebra, named_graph)  # F5, F2, F4
         cls._check_scope(algebra, named_graph)
         cls._check_bound(algebra, limit)  # F3
@@ -695,20 +719,21 @@ _SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
 _DOT_SEGMENT_RE = re.compile(r"/\.\.?(?:/|#|\?|$)")
 
 
-def _check_iris(tree: ParseResults) -> CompValue:
+def _check_iris(text: str) -> CompValue:
     """Refuse BASE, IRIs without a scheme and IRIs with dot segments, read from the parse tree.
 
     A relative IRI resolves against a base the checks never compare, and an engine that removes
     dot segments reads ``x/../o#title`` as ``o#title``. Read from the parse tree, so words such as
     ``base:name`` and comparisons such as ``?n<5&&?m>3`` are not mistaken for either.
     """
+    tree = _tree_of(text)
     prologue = tree[0] if len(tree) else []
     if any(isinstance(decl, CompValue) and decl.name == "Base" for decl in prologue):
         raise UnsafeSPARQLError(FirewallRule.FAIL_CLOSED, "BASE is not allowed")
     for iri in _iris(tree):
         if not _SCHEME_RE.match(iri):
             raise UnsafeSPARQLError(FirewallRule.FAIL_CLOSED, "Relative IRIs are not allowed")
-    expanded = _expanded_tree(tree)
+    expanded = _expanded_tree_of(text)
     for iri in _iris(expanded):
         if _DOT_SEGMENT_RE.search(iri):
             raise UnsafeSPARQLError(FirewallRule.FAIL_CLOSED, "IRIs with dot segments are not allowed")

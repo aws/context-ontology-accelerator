@@ -3794,7 +3794,7 @@ export class SourcesStack extends SCLStack {
         architecture: "arm64",
       }),
       timeout: cdk.Duration.seconds(30),
-      memorySize: 256,
+      memorySize: 512,
       vpc,
       vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
       securityGroups: [lambdaSecurityGroup],

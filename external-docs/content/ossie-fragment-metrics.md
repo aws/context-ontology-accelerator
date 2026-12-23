@@ -29,10 +29,23 @@ applied:
 }
 ```
 
-The dataset it counts on is written too (`customers` here). When no exported dataset reads the metric's table, the
-export writes one for that table, with no key, and reports it as a `synthesized_dataset` loss. Its name is the
-table's last part, or the whole table name when another dataset already has that name (`other.orders`). A tool that
-ignores COA's extension sees an unconditioned count of members; the parameters and conditions live in the COA entry.
+The count uses the dataset for the fragment's source and table (`customers` here). On a governed dataset it
+reuses the field that reads the member column, even when the field has another name. Unquoted column names
+match regardless of case. Export double-quotes reserved names in their stored spelling. On Snowflake, for example,
+`"rank"` and `"RANK"` identify different columns. If no field reads the column, export declares one for the count. When its name is
+already taken, `fragment_member_field_conflict` in the loss report names the new field. For example, if the
+field `order_id` reads `oid` and the fragment counts the physical column `order_id`, the count uses
+`orders.order_id_2`. Re-import restores the complete fragment and the original governed fields.
+
+A field that export declares only for the count on a keyed dataset carries the COA extension
+`"fragmentMemberOnly": true`. Re-import drops those fields (the governed dataset keeps its own); it refuses the
+file with a schema error if the marker is anything other than `true` or if that extension also carries other COA
+keys. Another tool should leave the marker alone.
+
+When no exported dataset reads that source and table, export declares each counted member column on a keyless
+dataset and reports `synthesized_dataset`. The dataset takes the table's last name, then the qualified table
+name if needed (`other.orders`), with a suffix if that also collides (`other.orders_2`). A tool that ignores
+COA's extension sees an unconditioned count of members. The parameters and conditions live in the COA entry.
 
 ## The COA entry: `fragmentMetric`
 

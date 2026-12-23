@@ -13,9 +13,11 @@ Checks:
 """
 
 import contextlib
+import logging
 import os
 import subprocess
 
+from coa_common.settings import env_count
 from rdflib import OWL, RDF, RDFS, XSD, Graph, Literal, URIRef
 
 from coa_ontology.datatype_canonicalizer import (
@@ -28,7 +30,31 @@ from coa_ontology.validation.validators import OntologyValidator
 # HermiT runs as a Java subprocess, and a validation job holds its concurrency
 # slot until the reasoner returns. Without a limit, one ontology the reasoner
 # cannot finish would keep that slot until the task restarts.
-REASONER_TIMEOUT_SECONDS = 300
+DEFAULT_REASONER_TIMEOUT_SECONDS = 300
+_MAX_REASONER_TIMEOUT_SECONDS = 3600
+
+_log = logging.getLogger(__name__)
+
+
+def _reasoner_timeout_seconds() -> int:
+    """Read ``REASONER_TIMEOUT_SECONDS`` at call time, falling back to the default.
+
+    Returns:
+        A whole number of seconds from 1 to 3600, otherwise
+        ``DEFAULT_REASONER_TIMEOUT_SECONDS``. A rejected value is logged, never
+        raised: a timeout typo must not stop validation.
+    """
+    value = env_count("REASONER_TIMEOUT_SECONDS", DEFAULT_REASONER_TIMEOUT_SECONDS)
+    if not 1 <= value <= _MAX_REASONER_TIMEOUT_SECONDS:
+        _log.warning(
+            "reasoner_timeout_rejected value=%d allowed=1..%d using=%d",
+            value,
+            _MAX_REASONER_TIMEOUT_SECONDS,
+            DEFAULT_REASONER_TIMEOUT_SECONDS,
+        )
+        return DEFAULT_REASONER_TIMEOUT_SECONDS
+    return value
+
 
 # HermiT enforces the OWL 2 datatype map (https://www.w3.org/TR/owl2-syntax/#Datatype_Maps)
 # and throws UnsupportedDatatypeException — aborting the WHOLE reasoning run — on ANY
@@ -133,6 +159,7 @@ class ConsistencyValidator(OntologyValidator):
         reasoner-only copy of the graph before invoking HermiT.
         """
         findings: list[ValidationFinding] = []
+        timeout_seconds = _reasoner_timeout_seconds()
         try:
             import tempfile
 
@@ -183,7 +210,7 @@ class ConsistencyValidator(OntologyValidator):
                     # the JVM. subprocess kills the JVM when the timeout expires.
                     # test_tier1_reasoner_timeout pins this against the installed
                     # owlready2, so a release that drops the dict fails the tests.
-                    owlready2.reasoning._subprocess_kargs["timeout"] = REASONER_TIMEOUT_SECONDS
+                    owlready2.reasoning._subprocess_kargs["timeout"] = timeout_seconds
                     with onto:
                         owlready2.sync_reasoner_hermit(world, infer_property_values=False)
 
@@ -230,8 +257,8 @@ class ConsistencyValidator(OntologyValidator):
                     tier=ValidationTier.tier1_blocking,
                     severity=Severity.error,
                     code="REASONER_ERROR",
-                    message=f"Reasoner did not finish within {REASONER_TIMEOUT_SECONDS} seconds and was stopped",
-                    details={"timeout_seconds": REASONER_TIMEOUT_SECONDS},
+                    message=f"Reasoner did not finish within {timeout_seconds} seconds and was stopped",
+                    details={"timeout_seconds": timeout_seconds},
                 )
             )
         except Exception as e:

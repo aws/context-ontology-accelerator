@@ -38,6 +38,7 @@ OPS = {"=": "EQ", "<>": "NE", "!=": "NE", ">": "GT", "<": "LT", ">=": "GTE", "<=
 _RENDER_OPS = {"EQ": "=", "NE": "<>", "GT": ">", "LT": "<", "GTE": ">=", "LTE": "<="}
 _TOKEN = re.compile(
     r"\s*(?:(?P<string>'(?:[^']|'')*')|(?P<number>[+-]?(?:\d+(?:\.\d*)?|\.\d+))(?![\w.])"
+    r'|(?P<quoted>"[A-Za-z_][A-Za-z0-9_]*")'
     r"|(?P<param>:[A-Za-z_][A-Za-z0-9_]*)|(?P<op><>|!=|>=|<=|=|>|<)|(?P<word>[A-Za-z_][A-Za-z0-9_]*))"
 )
 
@@ -123,12 +124,14 @@ class SparqlBody:
 # -- SQL predicate grammar ---------------------------------------------------------------
 
 
-def _tokens(text: str) -> list[tuple[str, str]]:
+def _tokens(text: str, *, quoted_columns: bool) -> list[tuple[str, str]]:
     tokens, pos = [], 0
     while pos < len(text.rstrip()):
         match = _TOKEN.match(text, pos)
         if match is None or match.lastgroup is None:
             raise ModelError(UNSUPPORTED_SYNTAX, f"unsupported text at offset {pos}")
+        if match.lastgroup == "quoted" and not quoted_columns:
+            raise ModelError(UNSUPPORTED_SYNTAX, f"unsupported text at offset {match.start('quoted')}")
         tokens.append((match.lastgroup, match.group(match.lastgroup)))
         pos = match.end()
     return tokens
@@ -152,11 +155,13 @@ def _comparison(tokens: list[tuple[str, str]]) -> Comparison:
     return Comparison(tokens[0][1], OPS[tokens[1][1]], _value(*tokens[2]))
 
 
-def parse_sql_predicate(text: str) -> SqlBody:
+def parse_sql_predicate(text: str, *, quoted_columns: bool = False) -> SqlBody:
     """Parse authoring text such as ``status = 'completed' AND score >= :threshold``."""
     groups: list[list[tuple[str, str]]] = [[]]
-    for kind, raw in _tokens(text):
-        if kind == "word" and raw.upper() == "AND":
+    for kind, raw in _tokens(text, quoted_columns=quoted_columns):
+        if quoted_columns and kind == "quoted" and not groups[-1]:
+            groups[-1].append(("word", raw[1:-1]))
+        elif kind == "word" and raw.upper() == "AND":
             groups.append([])
         else:
             groups[-1].append((kind, raw))

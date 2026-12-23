@@ -3,12 +3,12 @@
 # API proxy Lambda (coa_ontology.api_proxy_handler). It imports coa_common, so
 # the bundle needs libs/common's runtime deps; they are listed here because the
 # Lambda has no package requirements of its own.
-cedarpy>=4.8.0
-pydantic>=2.14.2
-pydantic-settings>=2.0
-structlog>=24.0
+cedarpy>=4.12.2
+pydantic>=2.14.4
+pydantic-settings>=2.16.4
+structlog>=24.4.0
 cryptography>=50.0.2
 PyJWT>=2.15.1
 requests>=2.34.2
 # First certifi without the roots behind the compromised emSign intermediates.
-certifi>=2026.10.19
+certifi>=2026.11.20

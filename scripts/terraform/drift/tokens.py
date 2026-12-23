@@ -30,6 +30,8 @@ SAME_AS = {
     # A state machine's id is its ARN; a DataZone domain's Cloud Control id is its domain id.
     ("aws_sfn_state_machine", "id"): "arn",
     ("awscc_datazone_domain", "domain_id"): "id",
+    # A Lambda version's Cloud Control id is its version ARN.
+    ("awscc_lambda_version", "id"): "function_arn",
 }
 
 

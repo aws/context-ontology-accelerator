@@ -43,6 +43,6 @@ def emit_metric(
         }
         # Flushed per line: stdout is block-buffered in the runtime, so without it a
         # metric waits for the next log line and the last request's metrics are lost.
-        print(json.dumps(doc), flush=True)
+        print(json.dumps(doc), flush=True)  # noqa: T201 - EMF metrics are read from stdout
     except Exception:  # noqa: BLE001
         pass

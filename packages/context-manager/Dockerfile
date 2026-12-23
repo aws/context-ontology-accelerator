@@ -4,7 +4,7 @@
 # supply-chain integrity only, NOT patch currency — see the dnf upgrade below.
 # amazonlinux:2023-minimal (not Debian python:3.12-slim, whose OS findings are
 # mostly unfixed upstream), digest resolved from the tag on 2026-12-10.
-FROM --platform=linux/arm64 public.ecr.aws/amazonlinux/amazonlinux:2023-minimal@sha256:8593714071eb75a20fc307c831d4330a4270ebb3b6a9eb0f0f3d0b4ed4f51166
+FROM --platform=linux/arm64 public.ecr.aws/amazonlinux/amazonlinux:2023-minimal@sha256:115cd96018a95d1e173735e9f947986b0fe2bd6015e4e3f6e9dea9130f303c65
 
 WORKDIR /app
 
@@ -68,6 +68,11 @@ RUN pip install --no-cache-dir uv==0.13.4 && \
     hash -r && ! command -v uv && ! command -v uvx
 
 EXPOSE 8080
+
+# Only in this image does python -m coa_serve.main listen on every interface, where AgentCore
+# reaches it; a local run listens on 127.0.0.1. It also marks a deployed run: serve does not start
+# with its local-run switch for body identity on while it is set (coa_serve/identity.py).
+ENV COA_SERVE_LISTEN_ALL=1
 
 # Prefer IPv4 unless built with PREFER_IPV4=false. In a dual-stack subnet
 # without IPv6 egress to AWS, IPv6-first connects stall for minutes, long

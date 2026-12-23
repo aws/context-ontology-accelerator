@@ -1,9 +1,9 @@
 # The Lambda installs from requirements.lock.txt (hash-pinned), not this file.
 # After editing it, run scripts/relock-python-requirements.sh.
-boto3>=1.43.108
+boto3>=1.45.1
 structlog>=24.4.0
-pydantic>=2.14.2
-pydantic-settings>=2.15.0
+pydantic>=2.14.4
+pydantic-settings>=2.16.4
 # 2026.10.19 is the first certifi bundle without the roots behind the compromised
 # emSign intermediates. botocore also uses certifi's bundle over its own when installed.
-certifi>=2026.10.19
+certifi>=2026.11.20

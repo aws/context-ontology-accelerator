@@ -20,14 +20,70 @@ const ALL_ON = path.join(INFRA, "test", "fixtures", "contexts", "all-on.json");
 const WRAPPER = path.join(INFRA, "scripts", "deploy-env.sh");
 const DIGEST = path.join(INFRA, "scripts", "cdkout_digest.py");
 
-function run(args: string[], env: Record<string, string>) {
-  return spawnSync("bash", [WRAPPER, ...args], {
+// An empty home of the tests' own: the wrapper refuses a user ~/.cdk.json, and the developer's must not
+// decide the result. A test that wants one passes HOME itself.
+const EMPTY_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "deploy-env-home-"));
+// With a home of its own, a python3 shim (asdf, mise) on PATH may find no install: put the
+// interpreter this run's python3 resolves to first on the wrapper's PATH. Asked with -I -S, so no start-up
+// hook (a sitecustomize, a .pth) can add a line to what it prints.
+const PY_BIN = fs.mkdtempSync(path.join(os.tmpdir(), "deploy-env-bin-"));
+fs.symlinkSync(
+  execFileSync(
+    "python3",
+    ["-I", "-S", "-c", "import sys; print(sys.executable)"],
+    {
+      encoding: "utf8",
+    },
+  ).trim(),
+  path.join(PY_BIN, "python3"),
+);
+
+function withPython(env: Record<string, string>): Record<string, string> {
+  return {
+    ...env,
+    PATH: `${PY_BIN}${path.delimiter}${env.PATH ?? process.env.PATH ?? ""}`,
+  };
+}
+
+function run(args: string[], env: Record<string, string>, bash = "bash") {
+  return spawnSync(bash, [WRAPPER, ...args], {
     encoding: "utf8",
-    env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", ...env },
+    env: withPython({ HOME: EMPTY_HOME, ...env }),
   });
 }
 
+// One bash on this host per version, macOS's 3.2 and a bash 5 among them where both are installed: bash 4.1
+// and later pass on to children a name that is not an identifier (CDK-BUILD) without listing it in
+// compgen -e, while 3.2 lists it, and the check of the CDK names must hold on both.
+const BASHES: string[] = (() => {
+  const found = new Map<string, string>();
+  const onPath = spawnSync("bash", ["-c", 'printf %s "$BASH"'], {
+    encoding: "utf8",
+  }).stdout;
+  for (const candidate of [
+    "/bin/bash",
+    "/usr/bin/bash",
+    "/opt/homebrew/bin/bash",
+    "/usr/local/bin/bash",
+    onPath,
+  ]) {
+    if (!candidate || !fs.existsSync(candidate)) continue;
+    // One that does not run here (another CPU's binary) gives no status, and is skipped.
+    const probe = spawnSync(
+      candidate,
+      ["-c", 'echo "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"'],
+      { encoding: "utf8", timeout: 10000 },
+    );
+    const version = (probe.stdout ?? "").trim();
+    if (probe.status === 0 && version && !found.has(version)) {
+      found.set(version, candidate);
+    }
+  }
+  return [...found.values()];
+})();
+
 function python(args: string[]): string {
+  // -I as the wrapper runs it, so a digest computed here is the one the wrapper compares.
   return execFileSync("python3", ["-I", DIGEST, ...args], {
     encoding: "utf8",
   }).trim();
@@ -222,45 +278,342 @@ describe("deploy-env.sh", () => {
   );
 
   // cdk reads every option from CDK_<OPTION> too (a command-line value wins), so only these may be set.
-  it.each([
-    "CDK_PARAMETERS",
-    "CDK_PLUGIN",
-    "CDK_CONTEXT",
-    "CDK_CONTEXT_JSON",
-    "CDK_ROLE_ARN",
-    "CDK_BUILD",
-    "CDK_HOTSWAP",
-    "CDK_TAGS",
-    "CDK_TOOLKIT_STACK_NAME",
-    "CDKPARAMETERS",
-    "CDKPLUGIN",
-    "CDKAPP",
-    "CDKROLEARN",
-  ])("refuses, before any check or AWS call, %s in the environment", (name) => {
+  it.each(
+    [
+      "CDK_PARAMETERS",
+      "CDK_PLUGIN",
+      "CDK_CONTEXT",
+      "CDK_CONTEXT_JSON",
+      "CDK_ROLE_ARN",
+      "CDK_BUILD",
+      "CDK_HOTSWAP",
+      "CDK_TAGS",
+      "CDK_TOOLKIT_STACK_NAME",
+      "CDKPARAMETERS",
+      "CDKPLUGIN",
+      "CDKAPP",
+      "CDKROLEARN",
+      // cdk takes the account from the cache under CDK_HOME without asking STS.
+      "CDK_HOME",
+    ].flatMap((name) => BASHES.map((bash) => [name, bash])),
+  )(
+    "refuses, before any check or AWS call, %s in the environment, on %s",
+    (name, bash) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cdkout-"));
+      const out = run(
+        ["deploy", dir, "0".repeat(64)],
+        { ...DEPLOYMENT, [name]: "x" },
+        bash,
+      );
+      expect(out.status).toBe(2);
+      expect(out.stderr).toContain(`refuses ${name}`);
+    },
+  );
+
+  // cdk reads such a name as an option too (CDK-BUILD as --build), from the environment it gets.
+  it.each(
+    BASHES.flatMap((bash) =>
+      ["CDK-BUILD", "CDK.ROLE.ARN"].map((name) => [bash, name]),
+    ),
+  )(
+    "refuses, before any check or AWS call, on %s, %s in the environment, a name that is not an identifier",
+    (bash, name) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cdkout-"));
+      const out = run(
+        ["deploy", dir, "0".repeat(64)],
+        { ...DEPLOYMENT, [name]: "x" },
+        bash,
+      );
+      expect(out.status).toBe(2);
+      expect(out.stderr).toContain(`refuses ${name}`);
+    },
+  );
+
+  it.each(BASHES)(
+    "refuses, on %s, a name with a line break, shown as its JSON on one line",
+    (bash) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cdkout-"));
+      const out = run(
+        ["deploy", dir, "0".repeat(64)],
+        { ...DEPLOYMENT, "CDK\nX": "x" },
+        bash,
+      );
+      expect(out.status).toBe(2);
+      expect(out.stderr).toContain('refuses "CDK\\nX" in the environment');
+    },
+  );
+
+  it.each(BASHES)(
+    "refuses, on %s, an allowed name with a space after it, shown as its JSON",
+    (bash) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cdkout-"));
+      const out = run(
+        ["deploy", dir, "0".repeat(64)],
+        { ...DEPLOYMENT, "CDK_DOCKER ": "x" },
+        bash,
+      );
+      expect(out.status).toBe(2);
+      expect(out.stderr).toContain('refuses "CDK_DOCKER " in the environment');
+    },
+  );
+
+  // The check asks the python3 on PATH which interpreter it runs and runs that one directly: a script in front
+  // of it (a shim, or a wrapper handing it less, here without a harmless name) hides nothing from the check.
+  const SCRIPTS: [string, string][] = [
+    ["a shim", `exec "${path.join(PY_BIN, "python3")}" "$@"`],
+    [
+      "a wrapper that drops a name",
+      `exec env -u CDK-X "${path.join(PY_BIN, "python3")}" "$@"`,
+    ],
+  ];
+  function withScript(body: string): string {
+    const bin = fs.mkdtempSync(path.join(os.tmpdir(), "deploy-env-script-"));
+    fs.writeFileSync(path.join(bin, "python3"), `#!/bin/sh\n${body}\n`, {
+      mode: 0o755,
+    });
+    return bin;
+  }
+
+  it.each(
+    BASHES.flatMap((bash) =>
+      SCRIPTS.map(([label, body]) => [bash, label, body]),
+    ),
+  )(
+    "refuses deploy, on %s, with %s in front of python3, for the name it would hide",
+    (bash, _label, body) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cdkout-"));
+      const out = spawnSync(bash, [WRAPPER, "deploy", dir, "0".repeat(64)], {
+        encoding: "utf8",
+        env: {
+          HOME: EMPTY_HOME,
+          PATH: `${withScript(body)}${path.delimiter}${process.env.PATH ?? ""}`,
+          ...DEPLOYMENT,
+          "CDK-X": "x",
+        },
+      });
+      expect(out.status).toBe(2);
+      expect(out.stderr).toContain("refuses CDK-X in the environment");
+    },
+  );
+
+  it.each(BASHES)(
+    "lets deploy through to the checks, on %s, with a python3 shim in front of the interpreter",
+    (bash) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cdkout-"));
+      fs.writeFileSync(
+        path.join(dir, "a.template.json"),
+        JSON.stringify({ Resources: {} }),
+      );
+      const out = spawnSync(bash, [WRAPPER, "deploy", dir, "0".repeat(64)], {
+        encoding: "utf8",
+        env: {
+          HOME: EMPTY_HOME,
+          PATH: `${withScript(SCRIPTS[0][1])}${path.delimiter}${process.env.PATH ?? ""}`,
+          ...DEPLOYMENT,
+        },
+      });
+      expect(out.status).toBe(3);
+    },
+  );
+
+  it("refuses deploy when it cannot check the CDK names in the environment", () => {
+    // An executable python3 that fails: nothing tells which names cdk would get.
+    const bin = fs.mkdtempSync(path.join(os.tmpdir(), "deploy-env-nopython-"));
+    const failing = ["/usr/bin/false", "/bin/false"].find((p) =>
+      fs.existsSync(p),
+    );
+    expect(failing).toBeDefined();
+    fs.symlinkSync(failing as string, path.join(bin, "python3"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cdkout-"));
+    const out = spawnSync("bash", [WRAPPER, "deploy", dir, "0".repeat(64)], {
+      encoding: "utf8",
+      env: {
+        HOME: EMPTY_HOME,
+        PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`,
+        ...DEPLOYMENT,
+      },
+    });
+    expect(out.status).toBe(2);
+    expect(out.stderr).toContain("did not say which interpreter it runs");
+    expect(out.stderr).toContain(
+      "could not check the names in the environment that start with CDK",
+    );
+    expect(out.stderr).not.toContain("is not an executable file");
+  });
+
+  it.each(BASHES)(
+    "says why the check of the CDK names failed, on %s in POSIX mode too",
+    (bash) => {
+      // A shell in POSIX mode hands -e on to a command substitution: the check's status must still be told.
+      const failing = native("false");
+      expect(failing).toBeDefined();
+      const bin = withScript(
+        `case "$*" in *sys.executable*) echo "${failing}"; exit 0 ;; esac\nexec "${path.join(PY_BIN, "python3")}" "$@"`,
+      );
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cdkout-"));
+      const out = spawnSync(bash, [WRAPPER, "deploy", dir, "0".repeat(64)], {
+        encoding: "utf8",
+        env: {
+          HOME: EMPTY_HOME,
+          PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`,
+          ...DEPLOYMENT,
+          POSIXLY_CORRECT: "1",
+        },
+      });
+      expect(out.status).toBe(2);
+      expect(out.stderr).toContain("ended with status 1");
+    },
+  );
+
+  // A native program that runs no check: it prints what FAKE_CHECK_OUTPUT holds and exits 0. Built with the
+  // host's C compiler: required under CI, else the cases that need it are skipped, saying why.
+  const STAND_IN: { path?: string; reason?: string } = (() => {
+    const compiler = ["cc", "gcc", "clang"].find(
+      (c) => spawnSync("sh", ["-c", `command -v ${c}`]).status === 0,
+    );
+    // macOS's /usr/bin/cc without the Command Line Tools only asks to install them.
+    const tools =
+      process.platform !== "darwin" ||
+      spawnSync("xcode-select", ["-p"]).status === 0;
+    if (!compiler || !tools) {
+      return {
+        reason: "no C compiler on this host to build a native stand-in",
+      };
+    }
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "deploy-env-stand-in-"));
+    fs.writeFileSync(
+      path.join(dir, "stand-in.c"),
+      [
+        "#include <stdio.h>",
+        "#include <stdlib.h>",
+        "int main(void) {",
+        '  const char *text = getenv("FAKE_CHECK_OUTPUT");',
+        "  if (text != NULL) fputs(text, stdout);",
+        "  return 0;",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    const built = spawnSync(
+      compiler,
+      ["-o", path.join(dir, "stand-in"), path.join(dir, "stand-in.c")],
+      { encoding: "utf8", timeout: 120000 },
+    );
+    if (built.status === 0) return { path: path.join(dir, "stand-in") };
+    const why = String(built.error ?? built.stderr)
+      .trim()
+      .slice(0, 200);
+    return { reason: `the C compiler could not build the stand-in: ${why}` };
+  })();
+  if (STAND_IN.reason) {
+    (process.env.CI ? it : it.skip)(
+      `refuses deploy when the interpreter prints a line of its own: ${STAND_IN.reason}`,
+      () => {
+        throw new Error(`${STAND_IN.reason}; the CI test images have gcc`);
+      },
+    );
+  }
+  const native = (name: string) =>
+    [`/usr/bin/${name}`, `/bin/${name}`].find((p) => fs.existsSync(p));
+  const NO_VERDICT: [string, string | undefined, string, string][] = [
+    ["no output and status 0 (true)", native("true"), "", "did not report"],
+    ["several lines (echo)", native("echo"), "", "did not report"],
+    [
+      "the pass line of another run",
+      STAND_IN.path,
+      `pass ${"0".repeat(32)}`,
+      "did not report",
+    ],
+    ["a line of another shape", STAND_IN.path, "pass", "did not report"],
+    [
+      "several lines that start with CDK",
+      STAND_IN.path,
+      "CDK_SAMPLE\nCDK_OTHER",
+      "did not report",
+    ],
+    ["status 1 (false)", native("false"), "", "ended with status 1"],
+  ];
+
+  it.each(
+    BASHES.flatMap((bash) =>
+      NO_VERDICT.flatMap(
+        ([label, interpreter, printed, said]): [
+          string,
+          string,
+          string,
+          string,
+          string,
+        ][] => (interpreter ? [[bash, label, interpreter, printed, said]] : []),
+      ),
+    ),
+  )(
+    "refuses deploy, on %s, before any AWS or cdk call, when the interpreter python3 names gives %s",
+    (bash, _label, interpreter, printed, said) => {
+      // python3 names an executable file, so the check runs it, but what it prints is not the line the check
+      // prints once it has gone through every name, or it fails: nothing counts as checked.
+      const bin = withScript(
+        `case "$*" in *sys.executable*) echo "${interpreter}"; exit 0 ;; esac\nexec "${path.join(PY_BIN, "python3")}" "$@"`,
+      );
+      const log = path.join(bin, "calls.log");
+      for (const name of ["aws", "npx", "cdk"]) {
+        fs.writeFileSync(
+          path.join(bin, name),
+          `#!/bin/sh\necho "${name} $*" >> "${log}"\nexit 1\n`,
+          { mode: 0o755 },
+        );
+      }
+      // A reviewed assembly and its digest: had the check passed, deploy would go on to its AWS calls.
+      const dir = assembly({ "a.template.json": { Resources: {} } });
+      const reviewed = python(["normalized", dir]);
+      const out = spawnSync(bash, [WRAPPER, "deploy", dir, reviewed], {
+        encoding: "utf8",
+        env: {
+          HOME: EMPTY_HOME,
+          PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`,
+          ...DEPLOYMENT,
+          FAKE_CHECK_OUTPUT: printed,
+        },
+      });
+      expect(out.status).toBe(2);
+      expect(out.stderr).toContain(said);
+      expect(out.stderr).toContain(
+        "could not check the names in the environment that start with CDK",
+      );
+      expect(fs.existsSync(log)).toBe(false);
+    },
+  );
+
+  it("says why it refuses CDK_HOME: cdk takes the account from the cache under it", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cdkout-"));
     const out = run(["deploy", dir, "0".repeat(64)], {
       ...DEPLOYMENT,
-      [name]: "x",
+      CDK_HOME: "/nonexistent/cdk-home",
     });
     expect(out.status).toBe(2);
-    expect(out.stderr).toContain(`refuses ${name}`);
+    expect(out.stderr).toContain(
+      "takes the account from the cache under it without asking STS",
+    );
   });
 
-  it.each([
-    "CDK_DEFAULT_ACCOUNT",
-    "CDK_DEFAULT_REGION",
-    "CDK_DOCKER",
-    "CDK_DISABLE_VERSION_CHECK",
-  ])("lets %s through to the checks", (name) => {
+  it.each(
+    [
+      "CDK_DEFAULT_ACCOUNT",
+      "CDK_DEFAULT_REGION",
+      "CDK_DOCKER",
+      "CDK_DISABLE_VERSION_CHECK",
+      "CDK_DISABLE_CLI_TELEMETRY",
+    ].flatMap((name) => BASHES.map((bash) => [name, bash])),
+  )("lets %s through to the checks, on %s", (name, bash) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cdkout-"));
     fs.writeFileSync(
       path.join(dir, "a.template.json"),
       JSON.stringify({ Resources: {} }),
     );
-    const out = run(["deploy", dir, "0".repeat(64)], {
-      ...DEPLOYMENT,
-      [name]: "x",
-    });
+    const out = run(
+      ["deploy", dir, "0".repeat(64)],
+      { ...DEPLOYMENT, [name]: "x" },
+      bash,
+    );
     expect(out.status).toBe(3);
   });
 
@@ -273,7 +626,7 @@ describe("deploy-env.sh", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cdkout-"));
     const out = spawnSync("bash", [WRAPPER, "deploy", dir, "0".repeat(64)], {
       encoding: "utf8",
-      env: { PATH: process.env.PATH ?? "", HOME: home, ...DEPLOYMENT },
+      env: withPython({ HOME: home, ...DEPLOYMENT }),
     });
     expect(out.status).toBe(2);
     expect(out.stderr).toContain(path.join(home, ".cdk.json"));
@@ -365,7 +718,7 @@ describe("deploy-env.sh", () => {
     try {
       execFileSync("bash", [WRAPPER, "deploy", dir, reviewed], {
         encoding: "utf8",
-        env: { ...hermetic, ...DEPLOYMENT },
+        env: withPython({ ...hermetic, ...DEPLOYMENT }),
         stdio: "pipe",
       });
     } catch (err: unknown) {

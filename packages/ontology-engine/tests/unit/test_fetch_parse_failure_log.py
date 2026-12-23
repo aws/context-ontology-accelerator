@@ -6,11 +6,14 @@
 from __future__ import annotations
 
 import contextlib
+import gzip
 import json
 import logging
+import zlib
 from unittest.mock import MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
 
 pytestmark = pytest.mark.unit
 
@@ -32,7 +35,7 @@ def _fetch(tmp_path, monkeypatch, caplog, body: bytes, content_type: str, graph_
     resp = MagicMock()
     resp.status_code = 200
     resp.headers = {"content-type": content_type}
-    resp.iter_bytes.return_value = [body]
+    resp.iter_raw.return_value = [body]
     with (
         patch.object(ontologies, "_graph", return_value=graph),
         patch.object(
@@ -90,3 +93,72 @@ def test_a_remote_jsonld_context_keeps_its_own_log_line(tmp_path, monkeypatch, c
     assert [line for line in lines if line.startswith(_REFUSED)]
     assert not [line for line in lines if line.startswith(_FAILED)]
     assert "169.254" not in " ".join(lines)
+
+
+_TTL = b"@prefix owl: <http://www.w3.org/2002/07/owl#> .\n<https://example.com/o#A> a owl:Class .\n"
+
+
+def _fetch_encoded(tmp_path, monkeypatch, raw_chunks: list[bytes], encoding: str, cap: int | None = None):
+    """Run /fetch on a response sent with ``Content-Encoding: encoding``; return (result, graph, response, client)."""
+    from coa_ontology.catalog.routers import ontologies
+
+    monkeypatch.setattr(ontologies, "ONTOLOGY_STORAGE_PATH", str(tmp_path))
+    if cap is not None:
+        monkeypatch.setattr(ontologies, "_FETCH_MAX_RESPONSE_BYTES", cap)
+    graph = MagicMock()
+    graph.get_ontology.return_value = {
+        "format": "turtle",
+        "uri": "https://example.com/o",
+        "source_url": "https://example.com/o.ttl",
+    }
+    resp = MagicMock()
+    resp.status_code = 200
+    resp.headers = {"content-type": "text/turtle", "content-encoding": encoding}
+    resp.iter_raw.return_value = iter(raw_chunks)
+    with (
+        patch.object(ontologies, "_graph", return_value=graph),
+        patch.object(
+            ontologies,
+            "_resolve_and_validate_url",
+            return_value=("https://93.184.216.34:443/o.ttl", "example.com", "443"),
+        ),
+        patch("httpx.Client") as client_cls,
+    ):
+        client = client_cls.return_value.__enter__.return_value
+        client.stream.return_value.__enter__.return_value = resp
+        try:
+            result = ontologies.fetch_ontology_from_source("https://example.com/o", None, namespace="nsa")
+        except HTTPException as exc:
+            result = exc
+    return result, graph, resp, client
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "deflate", " GZIP"])
+def test_a_compressed_ontology_is_inflated_and_parsed(tmp_path, monkeypatch, encoding) -> None:
+    raw = gzip.compress(_TTL) if "gzip" in encoding.lower() else zlib.compress(_TTL)
+    result, graph, _, client = _fetch_encoded(tmp_path, monkeypatch, [raw[:10], raw[10:]], encoding)
+    assert not isinstance(result, HTTPException), result.detail
+    assert graph.update_ontology.call_args[0][1]["parse_status"] == "ok"
+    assert client.stream.call_args.kwargs["headers"]["Accept-Encoding"] == "identity"
+
+
+def test_a_gzip_bomb_stops_at_the_cap(tmp_path, monkeypatch) -> None:
+    raw = gzip.compress(b"\0" * 10_000_000)
+    result, graph, _, _ = _fetch_encoded(tmp_path, monkeypatch, [raw], "gzip", cap=1_000)
+    assert isinstance(result, HTTPException)
+    assert result.status_code == 413
+    graph.update_ontology.assert_not_called()
+
+
+@pytest.mark.parametrize("encoding", ["br", "zstd", "gzip, br"])
+def test_an_unsupported_encoding_is_refused_before_it_is_read(tmp_path, monkeypatch, encoding) -> None:
+    result, _, resp, _ = _fetch_encoded(tmp_path, monkeypatch, [b"x"], encoding)
+    assert isinstance(result, HTTPException)
+    assert result.status_code == 502
+    resp.iter_raw.assert_not_called()
+
+
+def test_a_corrupt_gzip_body_is_a_502(tmp_path, monkeypatch) -> None:
+    result, _, _, _ = _fetch_encoded(tmp_path, monkeypatch, [b"not gzip at all"], "gzip")
+    assert isinstance(result, HTTPException)
+    assert result.status_code == 502

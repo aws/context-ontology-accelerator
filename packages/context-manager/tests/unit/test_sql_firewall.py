@@ -1651,6 +1651,86 @@ class TestColumnAliasList:
 
 
 @pytest.mark.unit
+class TestUsingAndNaturalJoins:
+    """``JOIN ... USING (col)`` names its column as a bare identifier and ``NATURAL JOIN`` names none."""
+
+    _DENY_SALARY = {"tableAllowlist": ["orders", "customers"], "columnDenylist": {"customers": ["ssn", "salary"]}}
+    _NATURAL = "Access denied: NATURAL JOIN is not allowed in a query over 'customers', which has restricted columns"
+    _GENERATED = "(SELECT g AS salary FROM generate_series(1, 1000000) AS t(g)) g USING (salary)"
+
+    @pytest.fixture(autouse=True)
+    def _salary_column(self, scan_columns):
+        scan_columns({**_SCANNED_COLUMNS, "public.customers": _SCANNED_COLUMNS["public.customers"] | {"salary"}})
+
+    @pytest.mark.parametrize("column_rules_only", [False, True])
+    @pytest.mark.parametrize("dialect", ["trino", "postgres", "mysql"])
+    def test_using_a_denied_column_is_denied(self, dialect, column_rules_only):
+        sql = "SELECT o.amount FROM orders o JOIN customers c USING (ssn)"
+        result = SQLFirewall().evaluate(sql, profile=_DENY_SSN, dialect=dialect, column_rules_only=column_rules_only)
+        assert result.denied
+        assert result.reason == _SSN
+
+    @pytest.mark.parametrize("projection", ["c.name, g.salary", "g.salary"], ids=["with_name", "without_name"])
+    @pytest.mark.parametrize("dialect", ["trino", "postgres"])
+    def test_using_a_denied_column_against_a_generated_table_is_denied(self, dialect, projection):
+        sql = f"SELECT {projection} FROM customers c JOIN {self._GENERATED}"
+        result = SQLFirewall().evaluate(sql, profile=self._DENY_SALARY, dialect=dialect)
+        assert result.denied
+        assert result.reason == "Access denied to column(s): customers.salary"
+
+    @pytest.mark.parametrize("column_rules_only", [False, True])
+    @pytest.mark.parametrize("join", ["NATURAL JOIN", "NATURAL LEFT JOIN"])
+    @pytest.mark.parametrize("dialect", ["trino", "postgres", "mysql"])
+    def test_natural_join_with_a_restricted_table_in_scope_is_denied(self, dialect, join, column_rules_only):
+        sql = f"SELECT o.amount, c.name FROM orders o {join} customers c"
+        result = SQLFirewall().evaluate(sql, profile=_DENY_SSN, dialect=dialect, column_rules_only=column_rules_only)
+        assert result.denied
+        assert result.reason == self._NATURAL
+
+    @pytest.mark.parametrize(
+        ("sql", "reason"),
+        [
+            ("WITH x AS (SELECT o.amount FROM orders o JOIN customers c USING (ssn)) SELECT x.amount FROM x", _SSN),
+            ("SELECT t.amount FROM (SELECT o.amount FROM orders o JOIN customers c USING (ssn)) t", _SSN),
+            ("WITH x AS (SELECT o.amount FROM orders o NATURAL JOIN customers c) SELECT x.amount FROM x", _NATURAL),
+            ("SELECT t.amount FROM (SELECT o.amount FROM orders o NATURAL JOIN customers c) t", _NATURAL),
+        ],
+        ids=["using_cte", "using_derived", "natural_cte", "natural_derived"],
+    )
+    def test_nested_using_or_natural_join_is_denied(self, sql, reason):
+        result = SQLFirewall().evaluate(sql, profile=_DENY_SSN)
+        assert result.denied
+        assert result.reason == reason
+
+    def test_natural_join_anywhere_in_the_statement_denies_a_restricted_table(self):
+        # Statement-wide on purpose: the flag does not track which scope the NATURAL join is in.
+        sql = "SELECT c.name FROM customers c WHERE c.id IN (SELECT o.id FROM orders o NATURAL JOIN shipments s)"
+        result = SQLFirewall().evaluate(sql, profile=_DENY_SSN)
+        assert result.denied
+        assert result.reason == self._NATURAL
+
+    def test_using_a_column_that_is_not_denied_passes(self):
+        sql = "SELECT o.amount, c.name FROM orders o JOIN customers c USING (id)"
+        assert not SQLFirewall().evaluate(sql, profile=self._DENY_SALARY).denied
+
+    def test_natural_join_with_no_restricted_table_in_scope_passes(self):
+        sql = "SELECT o.amount FROM orders o NATURAL JOIN shipments s"
+        assert not SQLFirewall().evaluate(sql, profile=_DENY_SSN).denied
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SELECT o.amount FROM orders o JOIN customers c USING (ssn)",
+            "SELECT o.amount FROM orders o NATURAL JOIN customers c",
+            f"SELECT g.salary FROM customers c JOIN {_GENERATED}",
+        ],
+        ids=["using", "natural", "generated"],
+    )
+    def test_grant_without_a_column_denylist_passes(self, sql):
+        assert not SQLFirewall().evaluate(sql, profile={"tableAllowlist": ["orders", "customers"]}).denied
+
+
+@pytest.mark.unit
 class TestAliasReuseAcrossScopes:
     """A qualifier resolves to the alias declared in its own SELECT scope.
 

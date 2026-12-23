@@ -263,6 +263,11 @@ class SqlAgentOutcome:
         tables: Every table the agent inspected (sorted).
         denied_reason: Set when the firewall/Cedar gate refused a statement —
             terminal for the request, which the caller surfaces as a 403.
+        masked_literal: Set when any statement the agent tried filtered on a value
+            the PII guardrail anonymized (``{NAME}`` etc.). Terminal for the
+            strategy: the question cannot be answered by querying, and the agent
+            must not "recover" by dropping the unusable filter and returning an
+            unfiltered — wrong — result.
         unavailable: True when the Strands dependency is missing, so no run
             happened at all (distinct from a run that produced nothing).
         duration_ms: Wall time of the run.
@@ -276,6 +281,7 @@ class SqlAgentOutcome:
     data_source_id: str = ""
     tables: list[str] = field(default_factory=list)
     denied_reason: str = ""
+    masked_literal: bool = False
     unavailable: bool = False
     duration_ms: int = 0
 
@@ -638,6 +644,18 @@ class SqlAgent:
             )
             if result.status is SqlExecutionStatus.UNSAFE:
                 return json.dumps({"error": f"unsafe_sql: {result.reason[:150]}"})
+            if result.status is SqlExecutionStatus.MASKED:
+                # The value this statement filters on was anonymized by the PII
+                # guardrail. Terminal for the request: tell the writer the question
+                # cannot be queried rather than let it drop the filter and return an
+                # unfiltered (wrong) answer. The strategy declines on this flag.
+                outcome.masked_literal = True
+                return json.dumps(
+                    {
+                        "error": "guardrail_masked_literal: the question named a value the privacy filter masked; "
+                        "it cannot be answered by querying. Do not retry without the filter."
+                    }
+                )
             if result.denied:
                 # A deny is terminal for the whole request; the caller turns this
                 # into a 403 once the loop unwinds.
